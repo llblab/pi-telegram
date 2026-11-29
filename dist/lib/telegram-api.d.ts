@@ -297,6 +297,8 @@ export interface TelegramApiCallOptions {
     /** Local per-call effect authority; independent of source completion and transport ownership. */
     assertAuthority?: () => void;
     signal?: AbortSignal;
+    /** Origin-local synchronous guard around request issuance only, not the response lifetime. */
+    withRequestIssuance?: (issue: () => Promise<Response>) => Promise<Response>;
     /** Origin-local observation at the actual HTTP boundary; never transported as authority. */
     onRequestIssued?: () => void;
     /** Private origin-local positive identity observation before late authority checks. */

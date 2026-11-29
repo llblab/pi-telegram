@@ -4276,6 +4276,106 @@ test("Update journal reconstructs ordered segments, rejects foreign identity, an
   });
 });
 
+test("Damaged journal reset preserves confirmed abandonment before deleting its history", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const events: string[] = [];
+    let refuseSnapshotPublication = false;
+    const store = createStore(path, {
+      onRecovery: event => events.push(event.kind),
+      onPublicationBoundary(boundary, target) {
+        if (refuseSnapshotPublication && boundary === "after-write-before-rename" && target === path)
+          throw new Error("fixture interrupted reset before snapshot rename");
+      },
+    });
+    const journalBindingKey = createTelegramUpdateJournalBindingKey({ path, profileName: "work", botIdentity: identity });
+    const scope = { directory: dir, pollingPath: path, profile: "work", botIdentity: identity,
+      limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 } };
+    const references = createTelegramUpdateJournalReferenceRegistry();
+    const serialize = createTelegramJournalSourceSerialization(() => join(dir, "sources.transaction"));
+    const clear = () => serialize(() => isTelegramThreadCleanupJournalNamespaceClear({ ...scope,
+      requiredJournalBindingKeys: [journalBindingKey], cleanup: { target: { chatId: 7, threadId: 99 }, ownInputs: [] },
+      withSourceReference: (_path, read) => references.withReference({ referenceClass: "operator-disposition", recoveryKey: journalBindingKey }, read),
+    }));
+    const original = { update_id: 1, message: { chat: { id: 7, type: "private" }, message_thread_id: 20 } };
+    store.appendBatch([original], 1);
+    const cancelled = store.abandonPending({ entry: store.read().entries[0]!, journalBindingKey,
+      operatorAuthorityId: "telegram-owner:7", isCurrent: () => true });
+    const retained = await readFile(cancelled.retainedPath);
+    assert.equal(clear(), true);
+    store.appendBatch([{ update_id: 2 }], 2);
+    const segments = `${path}.segments`;
+    const names = (await readdir(segments)).sort();
+    const final = names.at(-1)!;
+    await writeFile(join(segments, final), "{");
+    const beforeRecovery = await readJournalFixtureTree(dir);
+    refuseSnapshotPublication = true;
+    assert.throws(() => store.read(), error => isJournalError(error, "io"));
+    assert.deepEqual(await readJournalFixtureTree(dir), beforeRecovery,
+      "Interrupted preservation must leave the only committed proof available to retry");
+    assert.equal(events.length, 0);
+
+    refuseSnapshotPublication = false;
+    const originalRm = fs.rmSync;
+    fs.rmSync = (target, options) => {
+      if (target === segments) {
+        originalRm(join(segments, names.at(-2)!));
+        throw Object.assign(new Error("fixture interrupted segment removal after snapshot rename"), { code: "EACCES" });
+      }
+      return originalRm(target, options);
+    };
+    syncBuiltinESMExports();
+    try { assert.throws(() => store.read(), error => isJournalError(error, "io")); }
+    finally { fs.rmSync = originalRm; syncBuiltinESMExports(); }
+    assert.equal(events.length, 0);
+    assert.equal(existsSync(join(segments, final)), true);
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).operatorDispositions, [cancelled.disposition]);
+    assert.throws(clear, error => isJournalError(error, "io"), "Strict protection remains read-only and detects the interrupted cleanup");
+
+    const restarted = createStore(path, { onRecovery: event => events.push(event.kind) });
+    const reset = restarted.read();
+    assert.deepEqual(events, ["reset"], "A fresh writable owner resumes the interrupted reset");
+    assert.deepEqual(reset.entries, [], "The reset cannot restore accepted work");
+    assert.equal(reset.acceptedThroughUpdateId, undefined, "The reset does not publish the discarded admission cursor");
+    assert.deepEqual(reset.operatorDispositions, [cancelled.disposition]);
+    assert.equal(reset.revision, Number(final.slice(0, 16)) - 1, "The snapshot covers only the validated prefix");
+    assert.equal(existsSync(segments), false);
+    assert.deepEqual(await readFile(cancelled.retainedPath), retained);
+    assert.deepEqual(restarted.appendBatch([original], 1).addedUpdateIds, [], "Confirmed abandoned work cannot replay after recovery");
+    assert.equal(clear(), true, "A witnessed terminal archive does not hold another Thread");
+    assert.deepEqual(references.list(), []);
+  });
+});
+
+test("Damaged journal reset does not upgrade archive-only abandonment evidence", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const segments = `${path}.segments`;
+    let interruptCancellation = false;
+    const store = createStore(path, { onPublicationBoundary(boundary, target) {
+      if (interruptCancellation && boundary === "after-write-before-rename" && dirname(target) === segments)
+        throw new Error("fixture interrupted disposition publication");
+    } });
+    const journalBindingKey = createTelegramUpdateJournalBindingKey({ path, profileName: "work", botIdentity: identity });
+    store.appendBatch([{ update_id: 1 }], 1);
+    const entry = store.read().entries[0]!;
+    interruptCancellation = true;
+    assert.throws(() => store.abandonPending({ entry, journalBindingKey,
+      operatorAuthorityId: "telegram-owner:7", isCurrent: () => true }), error => isJournalError(error, "io"));
+    interruptCancellation = false;
+    const [copyName] = await readdir(`${path}.retained`);
+    const copyPath = join(`${path}.retained`, copyName!);
+    const copy = await readFile(copyPath);
+    store.appendBatch([{ update_id: 2 }], 2);
+    await writeFile(join(segments, (await readdir(segments)).sort().at(-1)!), "{");
+    const reset = store.read();
+    assert.deepEqual(reset.entries, []);
+    assert.equal(reset.operatorDispositions, undefined);
+    assert.deepEqual(await readFile(copyPath), copy);
+    const scope = { directory: dir, pollingPath: path, profile: "work", botIdentity: identity,
+      limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 } };
+    assert.equal(inspectTelegramSessionJournalNamespace(scope).retainedInputs?.[0]?.state, "uncommitted");
+  });
+});
+
 test("Follower, recipient and path journal bindings expose the same exact queue receipt ports as the leader", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-binding-ports-")));
   try {

@@ -2952,6 +2952,8 @@ export interface TelegramUpdateJournalRetentionInspection {
     updateId: number;
     state: "committed" | "uncommitted";
     originalTarget?: TelegramUpdateJournalAbandonedPendingEvidence["originalTarget"];
+    /** Archive-time address only: never a commit, execution, or deletion acknowledgement. */
+    waitingTextAddress?: { chatId: number; threadId: number; authorizedAtMs: number };
   }[];
 }
 
@@ -3409,8 +3411,11 @@ function acquireTelegramUpdateJournalFamily(
             current.entries.some((value) => value.updateId === entry.updateId))
         )
           fail("private retention contradicts its journal disposition");
-        const originalTarget = committed && "dispositionKind" in disposition && disposition.dispositionKind === "legacy-custody"
-          ? projectCommittedAbandonmentTarget(entry, disposition.operatorAuthorityId) : undefined;
+        const abandonment = disposition as TelegramUpdateJournalLegacyCustodyDisposition;
+        const originalTarget = committed
+          ? projectCommittedAbandonmentTarget(entry, abandonment.operatorAuthorityId) : undefined;
+        const waitingTextAddress = !committed
+          ? projectDetachedWaitingTextAddress(entry, abandonment) : undefined;
         retainedInputs.push({
           path: target,
           journalBindingKey: raw.journalBindingKey,
@@ -3418,6 +3423,7 @@ function acquireTelegramUpdateJournalFamily(
           updateId: entry.updateId,
           state: committed ? "committed" : "uncommitted",
           ...(originalTarget ? { originalTarget } : {}),
+          ...(waitingTextAddress ? { waitingTextAddress } : {}),
         });
       }
     }
@@ -3899,6 +3905,13 @@ const TELEGRAM_CLEANUP_PLAIN_UPDATE_KINDS = [
   "message_reaction",
 ] as const;
 
+/** Exact creation and first-source evidence from a resolved one-shot Forward frame only. */
+export interface TelegramForwardedTabJournalScope {
+  journalBindingKey: string;
+  updateId: number;
+  createdAtMs: number;
+}
+
 /** Complete-empty protection only; caller holds source serialization through consumption. Never deletion authority. */
 export function isTelegramThreadCleanupJournalNamespaceClear(
   input: TelegramJournalNamespaceInspectionInput & {
@@ -3917,6 +3930,7 @@ export function isTelegramThreadCleanupJournalNamespaceClear(
         journalBindingKey: string;
         updateIds: readonly number[];
       }[];
+      forwardedTab?: TelegramForwardedTabJournalScope;
     };
   },
 ): boolean {
@@ -3955,9 +3969,6 @@ export function isTelegramThreadCleanupJournalNamespaceClear(
   if (
     namespace.sources.filter((source) => source.role === "polling").length !==
       1 ||
-    namespace.retainedInputs?.some(
-      (original) => original.state !== "committed",
-    ) ||
     [...requiredPaths].some(
       (path) =>
         !namespace.sources.some(
@@ -3975,6 +3986,27 @@ export function isTelegramThreadCleanupJournalNamespaceClear(
     const ids = ownPaths.get(path) ?? new Set<number>();
     for (const id of own.updateIds) ids.add(id);
     ownPaths.set(path, ids);
+  }
+  const unconfirmed = namespace.retainedInputs?.filter(original => original.state !== "committed");
+  if (unconfirmed?.length) {
+    const tab = cleanup?.forwardedTab;
+    const pollingPath = namespace.sources.find(source => source.role === "polling")!.path;
+    if (!cleanup || !tab || !input.requiredJournalBindingKeys.includes(tab.journalBindingKey) ||
+        getTelegramUpdateJournalBindingPath(tab.journalBindingKey) !== pollingPath ||
+        !cleanup.ownInputs.some(group => group.journalBindingKey === tab.journalBindingKey && group.updateIds.includes(tab.updateId)) ||
+        !isSafePositiveInteger(tab.createdAtMs)) return false;
+    const activeIds = new Set<number>();
+    for (const { evidence } of namespace.sources)
+      if (evidence.kind === "present") for (const entry of evidence.file.entries) activeIds.add(entry.updateId);
+    const ownIds = new Set(cleanup.ownInputs.flatMap(group => group.updateIds));
+    // Clear only this tab's protection. The archive remains unconfirmed in every other consumer.
+    if (unconfirmed.some(original => {
+      const address = original.waitingTextAddress;
+      return !address || original.journalPath !== pollingPath || original.journalBindingKey !== tab.journalBindingKey ||
+        original.updateId >= tab.updateId || ownIds.has(original.updateId) || activeIds.has(original.updateId) ||
+        address.chatId !== cleanup.target.chatId || address.threadId === cleanup.target.threadId ||
+        address.authorizedAtMs >= tab.createdAtMs;
+    })) return false;
   }
   // Custody-bearing, failed or unreadable work protects every tab: its reply target is not its message address.
   const isUnrelatedPlainInput = (
@@ -4364,6 +4396,34 @@ function createPendingRetentionReference(input: {
     };
   };
   return { evidenceSha256, failureId, retainedPath, read };
+}
+
+function projectDetachedWaitingTextAddress(
+  entry: TelegramUpdateJournalEntry,
+  disposition: TelegramUpdateJournalLegacyCustodyDisposition,
+): TelegramUpdateJournalRetentionInspection["retainedInputs"][number]["waitingTextAddress"] {
+  const message = entry.update.message, lifetime = entry.routingInput, chooser = lifetime?.chooser;
+  // Exclude unknown carriers, custody, and any evidence that the original could already have routed.
+  if (entry.preApprovalExcluded || entry.queueKind || entry.queueReceiptId || entry.queueOwner ||
+      entry.queueHandoff || entry.inputClaim || entry.inputProvenance || entry.privateTextReply || entry.failure ||
+      lifetime?.phase !== "waiting" || !chooser || !isSafePositiveInteger(chooser.chatId) || chooser.threadId === undefined ||
+      disposition.authorizedAtMs < lifetime.publishedAtMs ||
+      Object.keys(entry.update).length !== 2 || !isRecord(message) ||
+      !hasOnlyKeys(message, ["chat", "date", "entities", "from", "is_topic_message", "message_id", "message_thread_id", "reply_to_message", "text"]) ||
+      typeof message.text !== "string" || !isSafePositiveInteger(message.message_id) ||
+      !isRecord(message.chat) || message.chat.type !== "private" || message.chat.id !== chooser.chatId ||
+      !isRecord(message.from) || message.from.id !== chooser.chatId || message.from.is_bot !== false ||
+      lifetime.operatorUserId !== chooser.chatId || disposition.operatorAuthorityId !== `telegram-owner:${chooser.chatId}`)
+    return undefined;
+  if (message.message_thread_id === undefined) {
+    if (message.is_topic_message !== undefined || message.reply_to_message !== undefined) return undefined;
+  } else {
+    if (message.message_thread_id !== chooser.threadId || message.is_topic_message !== true) return undefined;
+    const reply = message.reply_to_message;
+    if (reply !== undefined && (!isRecord(reply) || !isRecord(reply.chat) || reply.chat.id !== chooser.chatId ||
+        reply.message_thread_id !== chooser.threadId || reply.reply_to_message !== undefined || reply.external_reply !== undefined)) return undefined;
+  }
+  return { chatId: chooser.chatId, threadId: chooser.threadId, authorizedAtMs: disposition.authorizedAtMs };
 }
 
 /** Projects body-free locator facts only after the caller has validated committed original retention. */
@@ -5597,6 +5657,10 @@ function createJournalStoreCore(
 
   const readCurrentStrict = (
     allowReconciliation = true,
+    observeValidatedPrefix?: (
+      file: TelegramUpdateJournalFile,
+      observedIdentity: TelegramUpdateJournalBotIdentity,
+    ) => void,
   ): ReadTelegramUpdateJournalResult => {
     let source: string;
     let recoveringMissingSnapshot = false;
@@ -5661,6 +5725,7 @@ function createJournalStoreCore(
     let file = parseJournalFile(parsed, path, version);
     const storedProfile = file.profile;
     const storedIdentity = file.botIdentity;
+    if (!recoveringMissingSnapshot) observeValidatedPrefix?.(file, storedIdentity);
     const segmentDirectory = getTelegramUpdateJournalSegmentDirectory(path);
     let segmentNames: string[] = [];
     try {
@@ -5815,6 +5880,7 @@ function createJournalStoreCore(
         version,
       );
       revision = segment.revision;
+      if (!recoveringMissingSnapshot) observeValidatedPrefix?.(file, segment.botIdentity);
     }
     const identityChanged =
       storedProfile !== profile ||
@@ -5892,8 +5958,15 @@ function createJournalStoreCore(
   };
 
   const readCurrent = (): ReadTelegramUpdateJournalResult => {
+    let validatedPrefix: TelegramUpdateJournalFile | undefined;
+    let exactRecoveryIdentity = true;
     try {
-      return readCurrentStrict();
+      return readCurrentStrict(true, (file, observedIdentity) => {
+        exactRecoveryIdentity &&= file.profile === profile &&
+          observedIdentity.botId === expectedIdentity.botId &&
+          observedIdentity.tokenSha256 === expectedIdentity.tokenSha256;
+        validatedPrefix = exactRecoveryIdentity ? file : undefined;
+      });
     } catch (error) {
       if (
         withPairingAdmission ||
@@ -6017,14 +6090,34 @@ function createJournalStoreCore(
         }
         deletedPaths.push(target);
       };
-      deleteDamaged(segmentDirectory, "journal segment history");
-      // A regular snapshot is replaced atomically below; anything else cannot be a rename target.
-      if (snapshotExists && !lstatSync(path).isFile())
-        deleteDamaged(path, "journal snapshot");
       const reset = emptyFile();
+      const lastSegmentName = segmentNames.at(-1)!;
+      const lastSegmentRevision = Number(lastSegmentName.slice(0, 16));
+      // A single torn terminal segment cannot supersede a proven discard. An unverified
+      // predecessor, later suffix, or changed identity cannot earn this preservation path.
+      const provedDiscards = validatedPrefix?.version === TELEGRAM_UPDATE_JOURNAL_VERSION &&
+        Number.isSafeInteger(lastSegmentRevision) && lastSegmentRevision < Number.MAX_SAFE_INTEGER &&
+        lastSegmentRevision === (validatedPrefix.revision ?? 0) + 1 &&
+        error.cause instanceof SyntaxError && error.path === join(segmentDirectory, lastSegmentName)
+        ? validatedPrefix.operatorDispositions?.filter(disposition =>
+            "dispositionKind" in disposition && disposition.dispositionKind === "legacy-custody" && disposition.action === "discard" &&
+            /^abandon-[a-f0-9]{64}$/u.test(disposition.failureId))
+        : undefined;
+      if (provedDiscards?.length) {
+        // Seal the terminal evidence before removing its only durable predecessors.
+        // Leave the invalid tail above the seal so the next writable reader can resume an interrupted removal.
+        reset.revision = validatedPrefix?.revision;
+        reset.operatorDispositions = provedDiscards;
+      }
       const serialized = serializeJournalFile(reset);
       const serializedBytes = assertCapacity(reset, serialized);
-      writeJournalFile(path, serialized, onPublicationBoundary);
+      if (provedDiscards?.length) writeJournalFile(path, serialized, onPublicationBoundary);
+      deleteDamaged(segmentDirectory, "journal segment history");
+      // Keep the original segment-first reset when there is no terminal evidence to preserve.
+      if (!provedDiscards?.length) {
+        if (snapshotExists && !lstatSync(path).isFile()) deleteDamaged(path, "journal snapshot");
+        writeJournalFile(path, serialized, onPublicationBoundary);
+      }
       if (snapshotExists && !deletedPaths.includes(path))
         deletedPaths.push(path);
       notifyRecovery({

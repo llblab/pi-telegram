@@ -92,7 +92,7 @@ See [Outbound Handlers](./outbound.md) for exact markup forms.
 
 ## Configuration API
 
-Configuration lives in `~/.pi/agent/telegram.json` unless `PI_CODING_AGENT_DIR` changes the agent root.
+The bridge reads `<agent-dir>/telegram.json` and stores its runtime data under `<agent-dir>/tmp/pi-telegram`. In Pi, the agent directory defaults to `~/.pi/agent`; set `PI_CODING_AGENT_DIR` before launch to select a different root. `PI_TELEGRAM_CONFIG` is not an override. See [Multiple Launchers](../README.md#multiple-launchers) for choosing between named profiles and separate roots.
 
 Stable config keys:
 

@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
@@ -70,6 +70,7 @@ import * as Updates from "../lib/updates.ts";
 import {
   createTelegramBridgeApiRuntime,
   createTelegramApiClient,
+  setTelegramApiHttpsFetchForTesting,
   TelegramApiAuthorityError,
   type TelegramApiClient,
   type TelegramBridgeApiRuntime,
@@ -6430,6 +6431,119 @@ for (const supersedingCommand of ["abort", "stop"] as const) {
     assert.equal(events.includes("next-send"), true);
   });
 }
+
+for (const family of ["auto", "ipv4"] as const)
+test(`Production Forward holds journal serialization only through native delete issuance (${family})`, async (t) => {
+  await isolateRetainedRuntimeAgentFixture(t);
+  const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
+  const sessionId = "native-forward-serialization", botToken = "123:fixture-forward-serialization";
+  const ctx = createRuntimeExtensionContext({ cwd: dir, sessionManager: { getSessionId: () => sessionId } });
+  const dispatched = Promise.withResolvers<void>();
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage() { dispatched.resolve(); } });
+  const writer = `
+    import assert from "node:assert/strict";
+    import { withTelegramFileTransaction } from "./lib/locks.ts";
+    import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalStore } from "./lib/journal.ts";
+    const path = ${JSON.stringify(Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir))};
+    const guard = ${JSON.stringify(join(Paths.resolveTelegramRuntimeDir(dir), "journals.transaction"))};
+    const journal = createTelegramUpdateJournalStore({ path, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: ${JSON.stringify(botToken)}, botId: 123 }) });
+    const serialize = createTelegramJournalSourceSerialization(() => guard);
+    const append = () => {
+      const before = journal.read();
+      assert.equal(before.acceptedThroughUpdateId, 102, "Writer must address the live polling journal");
+      const result = journal.appendBatch([{ update_id: 900, message: { message_id: 900, message_thread_id: 71, chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: "unrelated admitted input" } }], 900);
+      assert.deepEqual(result.addedUpdateIds, [900]);
+      assert.ok(journal.read().entries.some(entry => entry.updateId === 900));
+    };
+  `;
+  const oldFamily = process.env.PI_TELEGRAM_NETWORK_FAMILY;
+  process.env.PI_TELEGRAM_NETWORK_FAMILY = family;
+  const reply = Promise.withResolvers<void>(), issued = Promise.withResolvers<ReturnType<typeof spawnSync>>();
+  const pending: unknown[] = [];
+  let poll: (() => void) | undefined, polls = 0, creations = 0, forwards = 0, deletes = 0, acked = false;
+  let chooser: { data: string; threadId: number } | undefined;
+  const evidence: unknown[] = [];
+  const submit = (value: unknown) => { pending.push(value); poll?.(); };
+  const from = { id: 77, is_bot: false, first_name: "Owner" }, chat = { id: 77, type: "private" };
+  const respond: typeof fetch = async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {};
+    evidence.push({ method, body });
+    const response = createRuntimeTelegramApiResponse;
+    if (method === "getMe") return response({ id: 123, has_topics_enabled: true });
+    if (method === "createForumTopic") return response({ message_thread_id: 40 + ++creations, name: "Fixture" });
+    if (method === "getUpdates") {
+      if (++polls === 1) return response([]);
+      return await new Promise<Response>((resolve, reject) => {
+        const stop = () => { poll = undefined; reject(new DOMException("fixture stop", "AbortError")); };
+        poll = () => {
+          if (!pending.length) return;
+          poll = undefined; init?.signal?.removeEventListener("abort", stop); resolve(response(pending.splice(0)));
+        };
+        if (init?.signal?.aborted) stop(); else { init?.signal?.addEventListener("abort", stop, { once: true }); poll(); }
+      });
+    }
+    if (method === "sendMessage" || method === "sendRichMessage" || method === "editMessageText") {
+      const data = JSON.stringify(body.reply_markup ?? {}).match(/reroutemenu:[a-z0-9]+\b|reroute:[a-z0-9]+:41\b/u)?.[0];
+      if (data) chooser = { data, threadId: Number(body.message_thread_id) };
+      return response({ message_id: 500, chat, message_thread_id: body.message_thread_id });
+    }
+    if (method === "forwardMessage" || method === "copyMessage") {
+      if (body.message_thread_id === 41) forwards++;
+      return response({ message_id: body.message_thread_id === 41 ? 502 : 501, chat, message_thread_id: body.message_thread_id });
+    }
+    if (method === "deleteForumTopic") {
+      deletes++;
+      assert.equal(body.message_thread_id, 42);
+      // An independent process attempts the real transaction while native issuance is still on the stack.
+      issued.resolve(spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module"], {
+        input: writer + `assert.throws(() => withTelegramFileTransaction(guard, append, { attempts: 1, recoverAbandoned: false }), /Timed out acquiring Telegram lock transaction/u); console.log("blocked");`,
+        encoding: "utf8", timeout: 12000,
+      }));
+      await reply.promise;
+      acked = true;
+    }
+    return response(true);
+  };
+  const restoreFetch = setTestFetch(family === "auto" ? respond : async () => assert.fail("Forced family used global fetch"));
+  const restoreHttps = setTelegramApiHttpsFetchForTesting(family === "ipv4" ? respond : async () => assert.fail("Auto used forced-family HTTPS"));
+  try {
+    await config.write({ botToken, botId: 123, botUsername: "test_bot", allowedUserId: 77, threads: { automaticCleanup: true } });
+    await writeRuntimeTelegramLocks({});
+    (await getRuntimeTelegramExtension())(pi);
+    await handlers.get("session_start")?.({}, ctx);
+    await commands.get("telegram-connect")?.handler("", ctx);
+    submit({ update_id: 100, message: { message_id: 100, date: Math.floor(Date.now() / 1000), chat, from, text: "route this" } });
+    await waitForCondition(() => chooser !== undefined, 5000).catch(async cause => {
+      throw new Error(JSON.stringify({ evidence, logs: await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8").catch(() => undefined) }), { cause });
+    });
+    assert.equal(chooser!.threadId, 42);
+    const click = (update_id: number) => submit({ update_id, callback_query: { id: `forward-${update_id}`, data: chooser!.data, from,
+      message: { message_id: 500, message_thread_id: 42, chat, date: Math.floor(Date.now() / 1000) } } });
+    click(101);
+    await waitForCondition(() => chooser?.data.startsWith("reroute:") === true, 5000);
+    click(102);
+    await Promise.race([dispatched.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("Forward did not dispatch"))]);
+    assert.equal(forwards, 1);
+    await handlers.get("agent_start")?.({}, ctx);
+    const contended = await Promise.race([issued.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("No delete issuance"))]);
+    assert.ifError(contended.error);
+    assert.equal(contended.status, 0, contended.stderr?.toString());
+    assert.match(String(contended.stdout), /blocked/u);
+    const appended = await runNodeEval(writer + `serialize(append); console.log("published");`);
+    assert.equal(appended.code, 0, appended.stderr);
+    assert.match(appended.stdout, /published/u);
+    assert.equal(acked, false);
+    assert.equal(deletes, 1);
+  } finally {
+    reply.resolve();
+    try { await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx); }
+    finally {
+      restoreHttps(); restoreFetch();
+      if (oldFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY;
+      else process.env.PI_TELEGRAM_NETWORK_FAMILY = oldFamily;
+    }
+  }
+}, 40000);
 
 test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-connect ownership", async (t) => {
   await isolateRetainedRuntimeAgentFixture(t);

@@ -1656,6 +1656,33 @@ test("Per-call API authority captures its guard before asynchronous response wor
   } finally { restoreFetch(); }
 });
 
+for (const mode of ["synchronous", "deferred", "duplicate"] as const) {
+  test(`Local request issuance guard admits only one synchronous native call (${mode})`, async () => {
+    let calls = 0;
+    let savedIssue: (() => Promise<Response>) | undefined;
+    const restoreEnv = setApiTestNetworkFamily("auto");
+    const restoreFetch = setTestFetch(async () => { calls++; return createApiJsonResponse(true); });
+    try {
+      const request = callTelegram("123:fixture", "deleteForumTopic", { chat_id: 7, message_thread_id: 42 }, {
+        maxAttempts: 1,
+        retrySafety: "non-idempotent",
+        withRequestIssuance(issue) {
+          savedIssue = issue;
+          if (mode === "deferred") return Promise.resolve(createApiJsonResponse(true));
+          const response = issue();
+          if (mode === "duplicate") void issue();
+          return response;
+        },
+      });
+      if (mode === "synchronous") assert.equal(await request, true);
+      else await assert.rejects(request, { name: "TelegramApiAuthorityError", requestIssued: mode === "duplicate" });
+      assert.ok(savedIssue);
+      assert.throws(savedIssue, { name: "TelegramApiAuthorityError" });
+      assert.equal(calls, mode === "deferred" ? 0 : 1);
+    } finally { restoreFetch(); restoreEnv(); }
+  });
+}
+
 for (const status of [429, 503]) {
   test(`Per-call API authority loss during HTTP ${status} wait cannot reissue`, async () => {
     let current = true, calls = 0, sleeps = 0;

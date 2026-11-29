@@ -406,6 +406,8 @@ export interface TelegramApiCallOptions {
   /** Local per-call effect authority; independent of source completion and transport ownership. */
   assertAuthority?: () => void;
   signal?: AbortSignal;
+  /** Origin-local synchronous guard around request issuance only, not the response lifetime. */
+  withRequestIssuance?: (issue: () => Promise<Response>) => Promise<Response>;
   /** Origin-local observation at the actual HTTP boundary; never transported as authority. */
   onRequestIssued?: () => void;
   /** Private origin-local positive identity observation before late authority checks. */
@@ -1670,16 +1672,37 @@ async function callTelegramWithRetry<TResponse>(
   method: string,
   request: (
     family: TelegramNetworkFamily | undefined,
-    beforeRequest: () => void,
+    issueRequest: (issue: () => Promise<Response>) => Promise<Response>,
   ) => Promise<Response>,
   options: TelegramApiCallOptions | undefined,
 ): Promise<TResponse> {
   const assertAuthority = options?.assertAuthority;
+  const withRequestIssuance = options?.withRequestIssuance;
   let requestIssued = false;
-  const beforeRequest = () => {
+  const issueRequest = (issue: () => Promise<Response>): Promise<Response> => {
     assertTelegramApiCallAuthority(assertAuthority, requestIssued);
-    requestIssued = true;
-    options?.onRequestIssued?.();
+    const issueNow = () => {
+      requestIssued = true;
+      options?.onRequestIssued?.();
+      return issue();
+    };
+    if (!withRequestIssuance) return issueNow();
+    let open = true, entered = false, issued: Promise<Response> | undefined;
+    try {
+      const returned = withRequestIssuance(() => {
+        if (!open || entered) throw new TelegramApiAuthorityError(requestIssued);
+        entered = true;
+        return issued = issueNow();
+      });
+      if (!issued || returned !== issued) {
+        void Promise.resolve(returned).catch(() => {});
+        throw new TelegramApiAuthorityError(requestIssued);
+      }
+      return issued;
+    } catch (error) {
+      void issued?.catch(() => {});
+      throw new TelegramApiAuthorityError(requestIssued, { cause: error });
+    } finally { open = false; }
   };
   const retrySafe =
     options?.retrySafety === "safe" ||
@@ -1718,7 +1741,7 @@ async function callTelegramWithRetry<TResponse>(
         method,
         await parseTelegramApiResponse<TResponse>(
           await callTelegramTransportRequest(
-            (family) => request(family, beforeRequest),
+            (family) => request(family, issueRequest),
             retrySafe,
           ),
           method,
@@ -1816,10 +1839,9 @@ export async function callTelegram<TResponse>(
   try {
     return await callTelegramWithRetry(
       method,
-      async (family, beforeRequest) => {
+      async (family, issueRequest) => {
         const encodedBody = JSON.stringify(body);
-        beforeRequest();
-        return telegramFetch(
+        return issueRequest(() => telegramFetch(
           `${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`,
           {
             method: "POST",
@@ -1828,7 +1850,7 @@ export async function callTelegram<TResponse>(
             signal: options?.signal,
           },
           family,
-        );
+        ));
       },
       options,
     );
@@ -1883,7 +1905,7 @@ async function callTelegramBlobMultipart<TResponse>(
   try {
     return await callTelegramWithRetry(
       method,
-      async (family, beforeRequest) => {
+      async (family, issueRequest) => {
         if (family) {
           const multipart = await buildTelegramMultipartBody(
             fields,
@@ -1891,8 +1913,7 @@ async function callTelegramBlobMultipart<TResponse>(
             fileBlob,
             fileName,
           );
-          beforeRequest();
-          return telegramFetch(
+          return issueRequest(() => telegramFetch(
             `${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`,
             {
               method: "POST",
@@ -1901,22 +1922,21 @@ async function callTelegramBlobMultipart<TResponse>(
               signal: options?.signal,
             },
             family,
-          );
+          ));
         }
         const form = new FormData();
         for (const [key, value] of Object.entries(fields)) {
           form.set(key, value);
         }
         form.set(fileField, fileBlob, fileName);
-        beforeRequest();
-        return telegramFetch(
+        return issueRequest(() => telegramFetch(
           `${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`,
           {
             method: "POST",
             body: form,
             signal: options?.signal,
           },
-        );
+        ));
       },
       options,
     );

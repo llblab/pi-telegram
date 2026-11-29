@@ -623,7 +623,7 @@ export function createTelegramBusAwareApiRuntime(
       return withPublication(method, body, (body, assertPublisher, direct) => {
         if (direct) return deps.directRuntime.call<TResponse>(method, body, options);
         // A process-local authority callback cannot cross IPC as an enforceable grant.
-        if (options?.assertAuthority) return Promise.reject(new TelegramApiAuthorityError(false));
+        if (options?.assertAuthority || options?.withRequestIssuance) return Promise.reject(new TelegramApiAuthorityError(false));
         if (assertPublisher) return deps.callFollowerApi("call", [method, body, { ...options, maxAttempts: 1, retrySafety: "non-idempotent" }], { assertAuthority: assertPublisher }) as Promise<TResponse>;
         return deps.callFollowerApi("call", [method, body, options]) as Promise<TResponse>;
       });
@@ -645,7 +645,7 @@ export function createTelegramBusAwareApiRuntime(
           fileName,
           options,
         );
-      if (options?.assertAuthority)
+      if (options?.assertAuthority || options?.withRequestIssuance)
         return Promise.reject(new TelegramApiAuthorityError(false));
       return deps.callFollowerApi("callMultipart", [
         method,

@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- `Routing cleanup`: A successfully forwarded temporary Thread can clean itself up when older retained inputs are proven unrelated to that tab. Unknown or same-tab inputs still block removal. Recovery of an invalid final v1 journal segment now preserves previously confirmed cancellations. Archives stay intact and no queued work is replayed.
+- `Setup docs`: Document how to run different bots with named profiles or isolate Telegram settings and runtime data with separate Pi agent directories. Clarify that `PI_TELEGRAM_CONFIG` is not a supported file override.
+
 ## 0.60.1: Named Profile Continuity Hotfix
 
 - `Profiles`: A same-process `/new`, `/fork`, or `/reload` with an exact successor session file reconnects the active named profile. The successor selects that profile before restoring transport and its Thread, and confirms a Telegram `/new` only after reconnecting. It does not fall back to another bot if the carried profile is unavailable. Default startup and explicit profile selection in a fresh process are unchanged. Closes #388.

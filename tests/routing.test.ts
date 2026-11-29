@@ -8620,7 +8620,10 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     async callApi(method, body, options) {
       if (["closeForumTopic", "deleteForumTopic"].includes(method) && body.message_thread_id === 55) {
         assert.equal(restoreStore.listTemporaryThreads()[0]?.cleanupIssued, true, "durable issuance precedes every temporary cleanup API call");
-        assert.deepEqual(options, { maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: options?.assertAuthority }, "temporary cleanup disables retries and fallback");
+        assert.equal(options?.maxAttempts, 1, "temporary cleanup disables retries");
+        assert.equal(options?.retrySafety, "non-idempotent", "temporary cleanup disables fallback");
+        assert.equal(typeof options?.assertAuthority, "function");
+        if (method === "deleteForumTopic") assert.equal(typeof options?.withRequestIssuance, "function");
         assert.equal(typeof options?.assertAuthority, "function", "temporary authority reaches the HTTP boundary");
         options?.assertAuthority?.();
       }
@@ -10910,6 +10913,184 @@ for (const role of ["local", "follower"] as const) for (const kind of ["text", "
   });
 }
 
+for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", "later-other-tab", "same-tab", "unknown-address", "active-counterpart", "foreign-binding", "selected", "another-own-group", "missing-forward-issuance", "late-admission-before-http", "native-http-clear"] as const) {
+  test(`Voice Forward cleanup after journal reset (${archive})`, async () => {
+    await fixture(async frame => {
+      const agentDir = join(await realpath(dirname(frame.path)), "reset-agent");
+      const directory = Paths.resolveTelegramTempDir(agentDir);
+      const pollingPath = Paths.resolveTelegramSessionPollingJournalPath("leader", agentDir);
+      const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:all" });
+      const key = (path: string) => Journal.createTelegramUpdateJournalBindingKey({ path, botIdentity });
+      const archiveTime = archive === "later-other-tab" ? 1500 : 500;
+      const archivePath = archive === "foreign-binding"
+        ? Paths.resolveTelegramSessionPollingJournalPath("former-leader", agentDir) : pollingPath;
+      const archiveBindingKey = key(archivePath);
+      const archiveJournal = Journal.createTelegramUpdateJournalStore({ path: archivePath, botIdentity, getNowMs: () => archiveTime });
+      const journal = archivePath === pollingPath ? archiveJournal : Journal.createTelegramUpdateJournalStore({ path: pollingPath, botIdentity });
+      await mkdir(dirname(archivePath), { recursive: true });
+      const tab = archive === "same-tab" ? 55 : 30;
+      archiveJournal.appendBatch([{ update_id: 1, message: { message_id: 1, text: "fixture old input",
+        chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false },
+        ...(archive === "addressed-other-tab" ? { message_thread_id: tab, is_topic_message: true,
+          reply_to_message: { message_id: 30, message_thread_id: tab, chat: { id: 7, type: "private" } } } : {}) } }], 1);
+      const authority = { journalBindingKey: archiveBindingKey, operatorUserId: 7, isCurrent: () => true };
+      let entry = archive === "unknown-address" ? archiveJournal.read().entries[0]! : archiveJournal.routingInputs!.arm({
+        ...authority, entries: archiveJournal.read().entries,
+        publishedAtMs: archiveTime, chooser: { chatId: 7, threadId: tab, messageId: 2 },
+      })[0]!;
+      if (archive === "selected") {
+        const selected = archiveJournal.routingInputs!.select({ ...authority, entries: [entry] });
+        assert.equal(selected.issued, true);
+        entry = selected.entries[0]!;
+        assert.equal(entry.routingInput?.phase, "selected");
+      }
+      const old = archiveJournal.abandonPending({ entry, journalBindingKey: archiveBindingKey,
+        operatorAuthorityId: "telegram-owner:7", isCurrent: () => true });
+      const copy = await readFile(old.retainedPath);
+      const segments = `${archivePath}.segments`;
+      const discard = fs.readdirSync(segments).sort().at(-1)!;
+      archiveJournal.appendBatch([{ update_id: 2 }], 2);
+      const final = fs.readdirSync(segments).sort().at(-1)!;
+      await writeFile(join(segments, archive === "committed" ? final : discard), "{");
+      const reset = archiveJournal.read();
+      assert.deepEqual(reset.entries, [], "Use actual recovery before starting the routing worker");
+      assert.deepEqual(reset.operatorDispositions, archive === "committed" ? [old.disposition] : undefined);
+      if (archive === "foreign-binding" || archive === "selected" || archive === "another-own-group") {
+        const { retainedInputs } = Journal.inspectTelegramUpdateJournalRetention({ directory, path: archivePath,
+          profile: "default", botIdentity, limits: { maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 } });
+        assert.equal(retainedInputs.length, 1);
+        assert.equal(retainedInputs[0]?.journalBindingKey, archiveBindingKey);
+        assert.equal(retainedInputs[0]?.state, "uncommitted");
+        assert.deepEqual(retainedInputs[0]?.waitingTextAddress, archive === "selected" ? undefined : { chatId: 7, threadId: 30, authorizedAtMs: archiveTime });
+      }
+      if (archive === "active-counterpart") {
+        const shared = Paths.resolveTelegramSessionJournalPath("other", "manual:shared", agentDir);
+        Journal.createTelegramUpdateJournalStore({ path: shared, botIdentity }).appendBatch([
+          { update_id: 1, message: { message_thread_id: 30, chat: { id: 7, type: "private" } } },
+        ]);
+      }
+
+      const f = createAllCommandFixture("visibility-local", frame, pollingPath);
+      const references = Journal.createTelegramUpdateJournalReferenceRegistry();
+      const serialize = Journal.createTelegramJournalSourceSerialization(() => join(dirname(frame.path), "journals.transaction"));
+      let censusInvoked = false, enteredDelete = false, httpRequests = 0;
+      const nativeHttp = archive === "late-admission-before-http" || archive === "native-http-clear";
+      const originalApi = f.harness.routingDeps.callApi!;
+      const originalFetch = globalThis.fetch;
+      const networkFamily = process.env.PI_TELEGRAM_NETWORK_FAMILY;
+      const appendLate = (threadId: number) => serialize(() => journal.appendBatch([{ update_id: 900,
+        message: { message_id: 901, message_thread_id: threadId, chat: { id: 7, type: "private" },
+          from: { id: 7, is_bot: false }, text: "fresh source" } }]));
+      const clear = (requiredJournalBindingKeys: readonly string[], cleanup: NonNullable<Parameters<typeof Journal.isTelegramThreadCleanupJournalNamespaceClear>[0]["cleanup"]>) =>
+        Journal.isTelegramThreadCleanupJournalNamespaceClear({ directory, profile: "default", botIdentity, pollingPath, requiredJournalBindingKeys, cleanup,
+          limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 },
+          withSourceReference(path, read) {
+            return references.withReference({ referenceClass: "operator-disposition", recoveryKey: key(path) }, read);
+          },
+        });
+      if (nativeHttp) {
+        process.env.PI_TELEGRAM_NETWORK_FAMILY = "auto";
+        globalThis.fetch = async input => {
+          assert.ok(String(input).endsWith("/deleteForumTopic"));
+          httpRequests++;
+          // The transport has been issued but not acknowledged; another source writer must be able to enter.
+          await Promise.resolve();
+          if (archive === "native-http-clear") appendLate(77);
+          return Response.json({ ok: true, result: true });
+        };
+      }
+      f.harness = f.createHarness({
+        async downloadFile() { return frame.path; },
+        async callApi<T>(method: string, body: Record<string, unknown>, options?: Parameters<typeof originalApi>[2]) {
+          if (!nativeHttp || method !== "deleteForumTopic") return originalApi<T>(method, body, options);
+          assert.equal(enteredDelete, false);
+          enteredDelete = true;
+          await Promise.resolve();
+          if (archive === "late-admission-before-http") appendLate(55);
+          return TelegramApi.callTelegram<T>("123:synthetic", method, body, options);
+        },
+        inspectTemporaryThreadSources(target, requiredJournalBindingKeys, ownInputs, forwardedTab) {
+          assert.ok(target.threadId !== undefined && ownInputs);
+          if (archive === "foreign-binding" || archive === "selected" || archive === "another-own-group") {
+            assert.equal(forwardedTab?.journalBindingKey, key(pollingPath), "The settled Forward qualifies for the scoped check");
+            assert.equal(ownInputs.some(group => group.updateIds.includes(1)), archive === "another-own-group");
+          }
+          censusInvoked = true;
+          return serialize(() => clear(requiredJournalBindingKeys, { target: { chatId: target.chatId, threadId: target.threadId! }, ownInputs, forwardedTab }) ? [] : undefined);
+        },
+        withTemporaryThreadSourceClearance(scope, issue) {
+          return serialize(() => {
+            if (!clear(scope.required, scope)) throw new TelegramApi.TelegramApiAuthorityError(false);
+            return issue();
+          });
+        },
+      });
+      try {
+        if (archive === "missing-forward-issuance") {
+          // The Workspace codec can retain a completed group without an issuance marker.
+          const auth = { ...frame.auth, executor: { ...frame.auth.executor, instanceId: "old" } };
+          const group = { journalBindingKey: f.bindingKey, updateIds: [123] };
+          const reserved = f.store.reserveTemporaryThread({ journalBindingKey: f.bindingKey, updateId: 123 }, "d".repeat(32), auth)!.entry;
+          const claimed = f.store.acknowledgeTemporaryThread(reserved, { chatId: 7, threadId: 55 }, auth)!;
+          const completed = f.store.recordTemporaryThreadInputCompletion(claimed, group, auth)!;
+          assert.deepEqual(completed.completedInputs, [group]);
+          assert.equal(completed.forwardedInputs, undefined);
+          f.harness.routeRuntime.onDeliverySettled({ cwd: "/repo" });
+          await f.harness.routeRuntime.waitForRestoreSettlement();
+          assert.equal(censusInvoked, true, "The unissued frame reaches exact-target protection inspection");
+          assert.deepEqual(f.deletions(), [], "Completion without exact issuance cannot clear an unconfirmed archive");
+          assert.deepEqual(f.store.listTemporaryThreads(), [completed]);
+          return;
+        }
+        await f.start(visibilityUpdates("voice"));
+        const route = f.routeOf(0);
+        await f.click(route);
+        const target = f.store.listTemporaryThreads()[0]!.target;
+        assert.equal(target?.threadId, 55);
+        assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "queued");
+        assert.deepEqual(f.deletions(), [], "A visible Forward and queued input are not cleanup authority");
+        if (archive === "another-own-group") {
+          // Model a second, previously completed group on this same tab whose archive has since lost its discard proof.
+          const current = f.store.listTemporaryThreads()[0]!;
+          const group = { journalBindingKey: archiveBindingKey, updateIds: [1] };
+          const frameAuthority = { executor: current.executor, operatorUserId: current.operatorUserId, isCurrent: () => true };
+          const grouped = f.store.recordTemporaryThreadInput(current, group, frameAuthority);
+          assert.ok(grouped);
+          const issued = f.store.recordTemporaryThreadForwardIssued(grouped, group, frameAuthority);
+          assert.ok(issued);
+          assert.ok(f.store.recordTemporaryThreadInputCompletion(issued, group, frameAuthority));
+        }
+        await f.handOffQueuedInput(123);
+        await f.harness.routeRuntime.waitForRestoreSettlement();
+        assert.equal(censusInvoked, true, "The created frame reaches strict source protection inspection");
+        if (nativeHttp) {
+          assert.equal(enteredDelete, true, "The native client runs after Routing's last pre-transport check");
+          assert.equal(journal.read().entries.some(entry => entry.updateId === 900), true);
+        }
+        const clears = archive === "committed" || archive === "earlier-other-tab" || archive === "addressed-other-tab" || archive === "native-http-clear";
+        const deletionCount = () => nativeHttp ? httpRequests : f.deletions().length;
+        assert.equal(deletionCount(), clears ? 1 : 0, f.diagnose());
+        if (clears && !nativeHttp) assert.equal(f.deletions()[0]!.body.message_thread_id, target.threadId);
+        assert.equal(f.store.listTemporaryThreads().length, clears ? 0 : 1);
+        if (archive === "late-admission-before-http") assert.equal(f.store.listTemporaryThreads()[0]?.cleanupIssued, true, "A veto does not silently reopen a durably prepared attempt");
+        await f.click(route);
+        assert.equal(deletionCount(), clears ? 1 : 0, "The old chooser cannot issue a second delete");
+        assert.deepEqual(await readFile(old.retainedPath), copy, "Cleanup does not erase the archive");
+        if (archive !== "committed") assert.equal(archiveJournal.inspectAbandonedPending(1), undefined, "A different tab's cleanup does not certify cancellation");
+      } finally {
+        try { await f.stop(); }
+        finally {
+          if (nativeHttp) {
+            globalThis.fetch = originalFetch;
+            if (networkFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY;
+            else process.env.PI_TELEGRAM_NETWORK_FAMILY = networkFamily;
+          }
+        }
+      }
+    });
+  });
+}
+
 for (const outcome of ["drained", "drain-wakeup", "replacement-drain", "album", "authority-lost", "live-target-added", "new-input", "uncertain-delete", "unverifiable"] as const) {
   test(`Temporary follower cleanup reobserves recipient protection after source ACK (${outcome})`, async () => {
     await fixture(async frame => {
@@ -11310,8 +11491,10 @@ for (const fault of ["lost-delete-reply", "negative-delete-reply", "input-during
         if (method === "createForumTopic") return { message_thread_id: 55 } as never;
         if (method === "closeForumTopic" || method === "deleteForumTopic") {
           assert.equal(f.store.listTemporaryThreads()[0]?.cleanupIssued, true);
-          assert.deepEqual(options, { maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: options?.assertAuthority });
+          assert.equal(options?.maxAttempts, 1);
+          assert.equal(options?.retrySafety, "non-idempotent");
           assert.equal(typeof options?.assertAuthority, "function"); options?.assertAuthority?.();
+          if (method === "deleteForumTopic") assert.equal(typeof options?.withRequestIssuance, "function");
         }
         if (method === "deleteForumTopic" && fault === "input-during-delete") {
           f.journal.appendBatch([{ update_id: 151, message: { message_id: 31, message_thread_id: 55, date: 1,

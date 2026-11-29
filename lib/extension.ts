@@ -1445,6 +1445,7 @@ export default function (
     target: Targets.TelegramTarget,
     requiredJournalBindingKeys: readonly string[],
     ownInputs?: readonly Threads.TelegramTemporaryThreadInput[],
+    forwardedTab?: Journal.TelegramForwardedTabJournalScope,
   ): Parameters<typeof Journal.isTelegramThreadCleanupJournalNamespaceClear>[0] | undefined {
     const binding = resolveTelegramUpdateJournalBinding();
     const botToken = configStore.getBotToken();
@@ -1456,7 +1457,8 @@ export default function (
       pollingPath: telegramLeaderJournalPath.resolve(configStore.getActiveProfileName()),
       requiredJournalBindingKeys: [binding.recoveryKey, ...requiredJournalBindingKeys],
       ...(target.threadId !== undefined && ownInputs
-        ? { cleanup: { target: { chatId: target.chatId, threadId: target.threadId }, ownInputs } } : {}),
+        ? { cleanup: { target: { chatId: target.chatId, threadId: target.threadId }, ownInputs,
+          ...(forwardedTab ? { forwardedTab } : {}) } } : {}),
       limits: { maxDirectoryEntries: 10_000, maxFiles: 4096, maxBytes: 64 * 1024 * 1024,
         maxEntries: 10_000, maxWork: 100_000 },
       withSourceReference(path, operation) {
@@ -1604,11 +1606,20 @@ export default function (
         },
       );
     },
-    inspectTemporaryThreadSources(target, requiredJournalBindingKeys, ownInputs) {
-      const input = prepareTemporaryThreadJournalInspection(target, requiredJournalBindingKeys, ownInputs);
+    inspectTemporaryThreadSources(target, requiredJournalBindingKeys, ownInputs, forwardedTab) {
+      const input = prepareTemporaryThreadJournalInspection(target, requiredJournalBindingKeys, ownInputs, forwardedTab);
       if (!input) return undefined;
       return withTelegramJournalSourceSerialization(function () {
         return Journal.isTelegramThreadCleanupJournalNamespaceClear(input) ? [] : undefined;
+      });
+    },
+    withTemporaryThreadSourceClearance(scope, issue) {
+      const input = prepareTemporaryThreadJournalInspection(scope.target, scope.required, scope.ownInputs, scope.forwardedTab);
+      if (!input) throw new TelegramApi.TelegramApiAuthorityError(false);
+      // The source guard covers the synchronous native call, not its eventual response.
+      return withTelegramJournalSourceSerialization(() => {
+        if (!Journal.isTelegramThreadCleanupJournalNamespaceClear(input)) throw new TelegramApi.TelegramApiAuthorityError(false);
+        return issue();
       });
     },
     recoverTemporaryThreadDeadQueueOwners(target, requiredJournalBindingKeys, ownInputs, isCurrent) {
