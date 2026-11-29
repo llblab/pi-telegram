@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.61.0: Forward Cleanup And Thread Naming
+
 - `Routing cleanup`: A successfully forwarded temporary Thread can clean itself up when older retained inputs are proven unrelated to that tab. Unknown or same-tab inputs still block removal. Recovery of an invalid final v1 journal segment now preserves previously confirmed cancellations. Archives stay intact and no queued work is replayed.
 - `Setup docs`: Document how to run different bots with named profiles or isolate Telegram settings and runtime data with separate Pi agent directories. Clarify that `PI_TELEGRAM_CONFIG` is not a supported file override.
 - `Thread naming`: `/telegram-connect [profile] --name <Thread name>` connects and then applies a manual display name to this instance's Threaded Mode tab through the same leader/follower rename path as Telegram `/name`. The name is validated before connecting and kept until `/name` reset. Classic mode and a 30-second wait without a Thread give a notice. A superseded attempt cannot start a rename or announce a stale result; requests already sent are not recalled.
