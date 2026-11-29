@@ -6,6 +6,7 @@
 
 - `Routing cleanup`: A successfully forwarded temporary Thread can clean itself up when older retained inputs are proven unrelated to that tab. Unknown or same-tab inputs still block removal. Recovery of an invalid final v1 journal segment now preserves previously confirmed cancellations. Archives stay intact and no queued work is replayed.
 - `Setup docs`: Document how to run different bots with named profiles or isolate Telegram settings and runtime data with separate Pi agent directories. Clarify that `PI_TELEGRAM_CONFIG` is not a supported file override.
+- `Thread naming`: `/telegram-connect [profile] --name <Thread name>` connects and then applies a manual display name to this instance's Threaded Mode tab through the same leader/follower rename path as Telegram `/name`. The name is validated before connecting, applied once the Thread exists, kept until `/name` reset, and refused with a notice in classic mode, after session replacement or when no Thread appears within 30 seconds.
 
 ## 0.60.1: Named Profile Continuity Hotfix
 
