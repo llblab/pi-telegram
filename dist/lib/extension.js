@@ -1163,19 +1163,21 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
     const telegramThreadDisplayNameResetBinding = Commands.createTelegramThreadDisplayNameResetBinding();
     const connectThreadNameRuntime = Commands.createTelegramConnectThreadNameRuntime({
         getLocalTarget() {
-            return telegramBusFollowerRegistrationState.isRegistered()
-                ? telegramBusFollowerRegistrationState.getTarget()
-                : telegramBusLeaderState.getTarget();
+            if (telegramBusFollowerRegistrationState.isRegistered())
+                return telegramBusFollowerRegistrationState.getTarget();
+            return ownsTelegramDirectDelivery() ? telegramBusLeaderState.getTarget() : undefined;
         },
         isThreadModeDisabled() {
             return threadStore.getBotState().threadMode === "disabled";
         },
         rename: telegramThreadDisplayNameRenameBinding.rename,
         validate: ThreadNaming.getTelegramManualThreadDisplayNameValidationError,
-        captureSession(ctx) {
+        captureConnection(ctx) {
             const generation = telegramSessionContextStore.getGeneration();
+            const profile = getTelegramActiveProfileKey(), botToken = configStore.getBotToken();
             return function () {
-                return telegramSessionContextStore.isCurrent(ctx, generation);
+                return telegramSessionContextStore.isCurrent(ctx, generation) &&
+                    getTelegramActiveProfileKey() === profile && configStore.getBotToken() === botToken;
             };
         },
         notify(ctx, message, level) {
@@ -1340,7 +1342,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             if (!input)
                 throw new TelegramApi.TelegramApiAuthorityError(false);
             // The source guard covers the synchronous native call, not its eventual response.
-            return withTelegramJournalSourceSerialization(() => {
+            return withTelegramJournalSourceSerialization(function () {
                 if (!Journal.isTelegramThreadCleanupJournalNamespaceClear(input))
                     throw new TelegramApi.TelegramApiAuthorityError(false);
                 return issue();
@@ -2313,7 +2315,9 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 const assertCaller = options?.assertAuthority;
                 assertCaller?.();
                 if (telegramBusFollowerRegistrationState.isRegistered()) {
-                    if (assertCaller)
+                    // A local connect attempt can fence socket issuance, not remote effects after the write.
+                    // Telegram commands carrying a recipient guard still require the direct recipient path.
+                    if (assertCaller && options?.source !== "connect")
                         return {
                             ok: false,
                             message: "Guarded follower Workspace Thread rename is unavailable.",
@@ -2327,7 +2331,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                     const renamedThreadName = await telegramBusFollowerRegistration.renameThread?.({
                         chatId: expectedTarget.chatId,
                         threadId: expectedTarget.threadId,
-                    }, threadName);
+                    }, threadName, assertCaller);
+                    assertCaller?.();
                     if (!renamedThreadName) {
                         return {
                             ok: false,
@@ -2364,7 +2369,9 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                         getAuthority: threadNameRecipientAuthority.getAuthority,
                     })
                     : undefined;
-                const renamed = await telegramBusLeaderRuntime.renameLeaderThreadAdmitted(threadName, target, recipient?.assertAuthority);
+                const renamed = options?.source === "connect"
+                    ? await telegramBusLeaderRuntime.renameLeaderThread(threadName, target, recipient?.assertAuthority)
+                    : await telegramBusLeaderRuntime.renameLeaderThreadAdmitted(threadName, target, recipient?.assertAuthority);
                 recipient?.assertResult(renamed);
                 telegramBusLeaderState.set({
                     target: renamed.target,

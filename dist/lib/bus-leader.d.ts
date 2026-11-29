@@ -23,7 +23,7 @@ export interface TelegramBusLeaderRuntime<TContext> {
         changed: number;
     }>;
     setThreadDisplayMode?: (mode: TelegramThreadDisplayMode) => Promise<void>;
-    renameLeaderThread?: (threadName: string) => Promise<Threads.TelegramTopicTargetRecord>;
+    renameLeaderThread?: (threadName: string, expectedTarget?: Threads.TelegramTopicTargetRecord["target"], assertRecipientAuthority?: () => void) => Promise<Threads.TelegramTopicTargetRecord>;
     startPolling: (ctx: TContext) => Promise<void>;
     stopPolling: () => Promise<void>;
     routeQueueHandoff: (input: TelegramBusLeaderQueueHandoffOffer) => Promise<TelegramBusEnvelope>;
@@ -134,6 +134,7 @@ export declare function createTelegramBusFollowerSessionReplacementAuthority(dep
     settle: TelegramBusFollowerSessionReplacementOperation;
 };
 export declare function createTelegramBusLeaderRuntimeAssembly<TContext>(deps: TelegramBusLeaderRuntimeAssemblyDeps<TContext>): TelegramBusLeaderRuntime<TContext> & {
+    renameLeaderThread: NonNullable<TelegramBusLeaderRuntime<TContext>["renameLeaderThread"]>;
     renameLeaderThreadAdmitted: (threadName: string, expectedTarget?: Threads.TelegramTopicTargetRecord["target"], assertRecipientAuthority?: () => void) => Promise<Threads.TelegramTopicTargetRecord>;
     resetLeaderThreadName: (expectedTarget: Threads.TelegramTopicTargetRecord["target"], assertRecipientAuthority?: () => void) => Promise<{
         threadName: string;

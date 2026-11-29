@@ -3526,6 +3526,11 @@ export interface TelegramBusFollowerRegistry {
     instanceId: string,
     nowMs: number,
   ) => TelegramBusFollowerView | undefined;
+  /** Name projection is not a new registration or a membership change. */
+  setThreadName: (
+    expected: Pick<TelegramBusFollowerView, "instanceId" | "registrationGeneration" | "registrationIncarnation">,
+    threadName: string,
+  ) => boolean;
   get: (instanceId: string) => TelegramBusFollowerView | undefined;
   getByTarget: (target: TelegramTarget) => TelegramBusFollowerView | undefined;
   list: () => TelegramBusFollowerView[];
@@ -3668,6 +3673,13 @@ export function createTelegramBusFollowerRegistry(): TelegramBusFollowerRegistry
       const next = { ...existing, lastHeartbeatMs: nowMs };
       followers.set(instanceId, next);
       return clone(next);
+    },
+    setThreadName(expected, threadName) {
+      const current = followers.get(expected.instanceId);
+      if (!current || !expected.registrationIncarnation || current.registrationIncarnation !== expected.registrationIncarnation ||
+          current.registrationGeneration !== expected.registrationGeneration) return false;
+      followers.set(current.instanceId, { ...current, threadName });
+      return true;
     },
     get: (instanceId) => {
       const existing = followers.get(instanceId);

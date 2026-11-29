@@ -183,7 +183,7 @@ A target-scoped reply refusal cannot prove that a command made no prior effects.
 
 ## Name the connected Thread from Pi
 
-- [ ] Qualify optional `/telegram-connect [profile] --name <Thread name>` before accepting the contribution. In an isolated run of the contributed code, a held rename reached its effect after a newer connect, disconnect, or session replacement; the first two also emitted obsolete success notices. Fence the exact connect attempt through direct Workspace issuance and follower socket write and ACK publication, without promising to undo an issued request. Prove old/new attempts, profile/session replacement, and both authority paths. Preserve the original author commit; prepare any required adaptation separately on a maintainer branch rooted at the contributor head when direct push permission is unavailable. Defer this feature from a release if those gates are not met.
+- [ ] Qualify `/telegram-connect [profile] --name <Thread name>` on the release candidate CI matrix. The local command and root tests cover supersession, disconnect, session/profile/target changes, direct Workspace commit, follower socket write and ACK projection. An issued request is not recalled. Check a real leader and follower with disposable Threads during operator-controlled acceptance; keep the original contribution in merge history.
 
 ## Follower liveness under leader load
 

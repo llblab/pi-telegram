@@ -1201,7 +1201,7 @@ function createConnectThreadNameHarness(
   } = {},
 ) {
   let target: { chatId: number; threadId?: number } | undefined;
-  let current = true;
+  let current = true, profile = "default";
   const renames: Array<{ target: unknown; name: string }> = [];
   const notifications: Array<{ message: string; level: string }> = [];
   const runtime = Commands.createTelegramConnectThreadNameRuntime<string>({
@@ -1214,7 +1214,10 @@ function createConnectThreadNameHarness(
         return { ok: true, threadName: name };
       }),
     validate: () => undefined,
-    captureSession: () => () => current,
+    captureConnection() {
+      const expected = profile;
+      return () => current && profile === expected;
+    },
     notify: (_ctx, message, level) => notifications.push({ message, level }),
     timeoutMs: options.timeoutMs ?? 60_000,
   });
@@ -1228,6 +1231,9 @@ function createConnectThreadNameHarness(
     },
     loseSession() {
       current = false;
+    },
+    changeProfile() {
+      profile = "replacement";
     },
   };
 }
@@ -1289,6 +1295,40 @@ test("Connect Thread name is dropped after session replacement or cancel", async
   cancelled.setTarget({ chatId: 7, threadId: 42 });
   await settleMicrotasks();
   assert.deepEqual(cancelled.renames, []);
+});
+
+for (const invalidation of ["supersede", "disconnect", "session", "profile", "target-round-trip"] as const)
+for (const boundary of ["before-effect", "after-effect"] as const)
+test(`Connect Thread name cannot use or report obsolete authority (${invalidation}/${boundary})`, async () => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const effects: string[] = [];
+  const harness = createConnectThreadNameHarness({ async rename(_target, name, options) {
+    assert.equal(options?.source, "connect");
+    assert.ok(options.assertAuthority);
+    if (name === "Original" && boundary === "before-effect") {
+      entered.resolve(); await release.promise;
+    }
+    options.assertAuthority(); effects.push(name);
+    if (name === "Original" && boundary === "after-effect") {
+      entered.resolve(); await release.promise;
+    }
+    return { ok: true, threadName: name };
+  } });
+  harness.setTarget({ chatId: 7, threadId: 42 });
+  harness.runtime.request("ctx", "Original");
+  await entered.promise;
+  if (invalidation === "supersede") harness.runtime.request("ctx", "Replacement");
+  if (invalidation === "disconnect") harness.runtime.cancel();
+  if (invalidation === "session") harness.loseSession();
+  if (invalidation === "profile") harness.changeProfile();
+  if (invalidation === "target-round-trip") {
+    harness.setTarget({ chatId: 7, threadId: 43 });
+    harness.setTarget({ chatId: 7, threadId: 42 });
+  }
+  release.resolve(); await settleMicrotasks();
+  assert.deepEqual(effects, [...(boundary === "after-effect" ? ["Original"] : []), ...(invalidation === "supersede" ? ["Replacement"] : [])]);
+  assert.deepEqual(harness.notifications, invalidation === "supersede"
+    ? [{ message: 'Telegram Thread named "Replacement".', level: "info" }] : []);
 });
 
 test("Connect Thread name refuses classic mode and times out without a Thread", async () => {

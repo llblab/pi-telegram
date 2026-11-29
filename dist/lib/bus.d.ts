@@ -814,6 +814,8 @@ export interface TelegramBusFollowerRegistry {
     /** Native whole-roster codec compatibility; membership churn spends the capture, heartbeat alone does not. Not a write grant. */
     captureOrphanIntentReaderCompatibility?: (local: TelegramBusProtocolIdentity, mode?: "intent" | "cleanup") => (() => boolean) | undefined;
     heartbeat: (instanceId: string, nowMs: number) => TelegramBusFollowerView | undefined;
+    /** Name projection is not a new registration or a membership change. */
+    setThreadName: (expected: Pick<TelegramBusFollowerView, "instanceId" | "registrationGeneration" | "registrationIncarnation">, threadName: string) => boolean;
     get: (instanceId: string) => TelegramBusFollowerView | undefined;
     getByTarget: (target: TelegramTarget) => TelegramBusFollowerView | undefined;
     list: () => TelegramBusFollowerView[];

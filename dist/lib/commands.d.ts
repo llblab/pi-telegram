@@ -232,8 +232,8 @@ export interface TelegramConnectThreadNameRuntimeDeps<TContext> {
     isThreadModeDisabled?: () => boolean;
     rename: TelegramThreadDisplayNameRenamePort;
     validate: (threadName: string) => string | undefined;
-    /** Captures the command's session authority; the returned check must fail after replacement. */
-    captureSession: (ctx: TContext) => () => boolean;
+    /** Captures the connected session and profile; replacement must revoke the attempt. */
+    captureConnection: (ctx: TContext) => () => boolean;
     notify: (ctx: TContext, message: string, level: "info" | "warning" | "error") => void;
     recordRuntimeEvent?: (category: string, error: unknown) => void;
     timeoutMs?: number;
@@ -256,7 +256,9 @@ export declare function createTelegramConnectThreadNameRuntime<TContext>(deps: T
 export type TelegramThreadDisplayNameRenamePort = (target: {
     chatId: number;
     threadId?: number;
-}, threadName: string, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<{
+}, threadName: string, options?: Pick<TelegramApiCallOptions, "assertAuthority"> & {
+    source?: "connect";
+}) => Promise<{
     ok: boolean;
     threadName?: string;
     message?: string;

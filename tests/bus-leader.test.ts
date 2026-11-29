@@ -6063,7 +6063,7 @@ test("Leader assembly applies display titles and publishes them through heartbea
   }
 });
 
-for (const drift of ["current", "recipient", "epoch", "operator", "profile", "session", "slot", "owner", "binding", "admission", "persistence"] as const) {
+for (const drift of ["current", "recipient", "epoch", "operator", "profile", "session", "slot", "owner", "binding", "admission", "attempt-during-admission", "persistence"] as const) {
   test(`Guarded leader manual rename retains exact recipient authority (${drift})`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-telegram-guarded-leader-name-"));
     const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
@@ -6084,13 +6084,16 @@ for (const drift of ["current", "recipient", "epoch", "operator", "profile", "se
       if (drift === "persistence") current = false;
       return publishName(...args);
     };
+    const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const runtime = createTelegramBusLeaderRuntimeAssembly({
       runtime: { socketPath: join(dir, "bus.sock"), followerRegistry: createTelegramBusFollowerRegistry(),
         protocolIdentity: TEST_BUS_PROTOCOL_IDENTITY, startPolling() {}, stopPolling() {} },
       getAllowedUserId: () => user, getTelegramProfile: () => profile,
       instanceId: "leader", getCurrentLeaderEpoch: () => epoch, topicTargetStore: store,
-      runWorkspaceOperation: async (_input, operation) => {
+      runWorkspaceOperation: async (input, operation) => {
+        assert.equal(input.operationKind, "workspace.rename-leader");
         if (drift === "admission") epoch++;
+        if (drift === "attempt-during-admission") { waiting.resolve(); await release.promise; }
         return operation();
       },
       async callApi<TResponse>(_method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions) {
@@ -6117,10 +6120,15 @@ for (const drift of ["current", "recipient", "epoch", "operator", "profile", "se
       getSyncState: () => ({}), setSyncState() {}, setLeaderTarget() {}, recordRuntimeEvent() {},
     });
     try {
-      const pending = drift === "admission" ? runtime.renameLeaderThread!("Azure")
-        : runtime.renameLeaderThreadAdmitted("Azure", target, () => {
-          if (!current) throw new Error("Recipient authority lost.");
-        });
+      const assertCurrent = () => { if (!current) throw new Error("Recipient authority lost."); };
+      const pending = drift === "admission" || drift === "attempt-during-admission"
+        ? runtime.renameLeaderThread("Azure", target, assertCurrent)
+        : runtime.renameLeaderThreadAdmitted("Azure", target, assertCurrent);
+      if (drift === "attempt-during-admission") {
+        await waiting.promise;
+        current = false;
+        release.resolve();
+      }
       if (drift === "current") {
         const renamed = await pending;
         assert.equal(renamed.manualThreadName, "Azure");
@@ -6128,7 +6136,7 @@ for (const drift of ["current", "recipient", "epoch", "operator", "profile", "se
         await reopened.load();
         assert.equal(reopened.getWorkspaceBindingByTarget(target, "session")?.manualThreadName, "Azure");
       } else await assert.rejects(pending, /authority|changed|ownership/);
-      assert.equal(edits, drift === "admission" ? 0 : 1);
+      assert.equal(edits, drift === "admission" || drift === "attempt-during-admission" ? 0 : 1);
       assert.equal(persistence, drift === "current" || drift === "persistence" ? 1 : 0);
       assert.deepEqual(store.listWorkspaceBindings().find(value => value.sessionId === "other-session"), unrelated);
       if (drift === "persistence") {

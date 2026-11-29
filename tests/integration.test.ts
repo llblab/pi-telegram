@@ -6545,6 +6545,84 @@ test(`Production Forward holds journal serialization only through native delete 
   }
 }, 40000);
 
+for (const artifact of ["source", "compiled"] as const)
+for (const role of ["leader", "follower"] as const)
+test(`Production connect --name keeps rename scoped to the current attempt (${artifact}/${role})`, async (t) => {
+  await isolateRetainedRuntimeAgentFixture(t);
+  const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
+  const leader = createRuntimePiHarness(), follower = createRuntimePiHarness();
+  const notices: string[] = [];
+  const leaderCtx = createRuntimeExtensionContext({ cwd: join(dir, "leader"), sessionManager: { getSessionId: () => "connect-name-leader" } });
+  const followerCtx = createRuntimeExtensionContext({ cwd: join(dir, "follower"), sessionManager: { getSessionId: () => "connect-name-follower" } });
+  const root = role === "leader" ? leader : follower, ctx = role === "leader" ? leaderCtx : followerCtx;
+  Object.assign(ctx.ui, { notify(message: string) { notices.push(message); }, confirm: async () => false });
+  const target = role === "leader" ? 41 : 42;
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const replacementEntered = Promise.withResolvers<void>(), releaseReplacement = Promise.withResolvers<void>();
+  const edits: unknown[] = [];
+  let creations = 0, polls = 0, oldNameAtReplacement: string | undefined;
+  const manualName = () => Threads.parseTelegramWorkspaceStateSection(
+    Locks.readTelegramRuntimeState(Paths.resolveTelegramStatePath(dir)).profiles.default?.workspace, "default",
+  )?.workspaceBindings?.find(binding => binding.target.threadId === target)?.manualThreadName;
+  const respond: typeof fetch = async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {};
+    const response = createRuntimeTelegramApiResponse;
+    if (method === "getMe") return response({ id: 123, has_topics_enabled: true });
+    if (method === "createForumTopic") return response({ message_thread_id: 40 + ++creations, name: "Fixture" });
+    if (method === "getUpdates") {
+      if (++polls === 1) return response([]);
+      return await new Promise<Response>((_resolve, reject) => {
+        const stop = () => reject(new DOMException("fixture stop", "AbortError"));
+        if (init?.signal?.aborted) stop(); else init?.signal?.addEventListener("abort", stop, { once: true });
+      });
+    }
+    if (method === "editForumTopic" && ["Obsolete", "Navigator"].includes(String(body.name))) {
+      edits.push([body.message_thread_id, body.name]);
+      if (body.name === "Obsolete") { entered.resolve(); await release.promise; }
+      else {
+        oldNameAtReplacement = manualName();
+        replacementEntered.resolve(); await releaseReplacement.promise;
+      }
+    }
+    return response(method === "sendMessage" ? { message_id: 500 } : true);
+  };
+  const restoreFetch = setTestFetch(respond), restoreHttps = setTelegramApiHttpsFetchForTesting(respond);
+  try {
+    await config.write({ botToken: "123:fixture-connect-name", botId: 123, allowedUserId: 77, threads: { automaticCleanup: false } });
+    await writeRuntimeTelegramLocks({});
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(leader.pi);
+    await leader.handlers.get("session_start")?.({}, leaderCtx);
+    if (role === "follower") {
+      await leader.commands.get("telegram-connect")!.handler("", leaderCtx);
+      await waitForCondition(() => polls >= 2, 5000);
+      extension(follower.pi);
+      await follower.handlers.get("session_start")?.({}, followerCtx);
+    }
+    const connect = root.commands.get("telegram-connect")!;
+    await connect.handler("--name Obsolete", ctx);
+    await Promise.race([entered.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => { throw new Error(JSON.stringify({ notices, edits, creations, polls })); })]);
+    await root.commands.get("telegram-disconnect")!.handler("", ctx);
+    release.resolve();
+    await connect.handler("--name Navigator", { ...ctx });
+    await Promise.race([replacementEntered.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("No replacement rename"))]);
+    // Pi supplies fresh command context objects even during one in-flight same-session rename.
+    await root.commands.get("telegram-status")!.handler("", { ...ctx });
+    releaseReplacement.resolve();
+    await waitForCondition(() => notices.includes('Telegram Thread named "Navigator".'), 5000);
+    assert.deepEqual(edits, [[target, "Obsolete"], [target, "Navigator"]]);
+    assert.equal(oldNameAtReplacement, role === "leader" ? undefined : "Obsolete", "Only the remote request already on the wire can still publish");
+    assert.equal(manualName(), "Navigator");
+    assert.equal(notices.some(text => /Thread named "Obsolete"/u.test(text)), false);
+  } finally {
+    release.resolve(); releaseReplacement.resolve();
+    try {
+      await follower.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, followerCtx);
+      await leader.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, leaderCtx);
+    } finally { restoreHttps(); restoreFetch(); }
+  }
+}, 25000);
+
 test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-connect ownership", async (t) => {
   await isolateRetainedRuntimeAgentFixture(t);
   const telegramConfig = await createRuntimeTelegramConfigFixture();
