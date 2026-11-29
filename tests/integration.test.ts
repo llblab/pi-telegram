@@ -6552,7 +6552,8 @@ test(`Production connect --name keeps rename scoped to the current attempt (${ar
   const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
   const leader = createRuntimePiHarness(), follower = createRuntimePiHarness();
   const notices: string[] = [];
-  const leaderCtx = createRuntimeExtensionContext({ cwd: join(dir, "leader"), sessionManager: { getSessionId: () => "connect-name-leader" } });
+  // Pi supplies the host spelling, whereas the durable Workspace stores a normalized directory identity.
+  const leaderCtx = createRuntimeExtensionContext({ cwd: `${join(dir, "leader")}/.`, sessionManager: { getSessionId: () => "connect-name-leader" } });
   const followerCtx = createRuntimeExtensionContext({ cwd: join(dir, "follower"), sessionManager: { getSessionId: () => "connect-name-follower" } });
   const root = role === "leader" ? leader : follower, ctx = role === "leader" ? leaderCtx : followerCtx;
   Object.assign(ctx.ui, { notify(message: string) { notices.push(message); }, confirm: async () => false });

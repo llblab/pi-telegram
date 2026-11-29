@@ -9515,11 +9515,12 @@ function captureTelegramWorkspaceThreadNameRecipient(
   const target = { ...deps.target };
   assertCaller();
   const capture = () => {
-    const { context, ...identity } = getAuthority();
+    const { context, cwd, ...identity } = getAuthority();
     return {
       context,
       identity: {
         ...identity,
+        cwd: cwd && normalizeTelegramWorkspacePath(cwd),
         localTarget: identity.localTarget && { ...identity.localTarget },
       },
     };

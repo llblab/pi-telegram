@@ -183,7 +183,7 @@ A target-scoped reply refusal cannot prove that a command made no prior effects.
 
 ## Name the connected Thread from Pi
 
-- [ ] Qualify `/telegram-connect [profile] --name <Thread name>` on the release candidate CI matrix. The local command and root tests cover supersession, disconnect, session/profile/target changes, direct Workspace commit, follower socket write and ACK projection. An issued request is not recalled. Check a real leader and follower with disposable Threads during operator-controlled acceptance; keep the original contribution in merge history.
+- [ ] Qualify `/telegram-connect [profile] --name <Thread name>` on the corrected release head. The initial Windows integration run refused both leader variants before HTTP: Pi supplied a host-spelled CWD but the name recipient compared it directly with the normalized Workspace directory. The equivalent-spelling regression reproduces that refusal locally; the correction must also keep a different Workspace refused. Preserve the original CI result and require fresh supported-platform CI. Separately check a real leader and follower on disposable Threads during operator-controlled acceptance.
 
 ## Follower liveness under leader load
 
