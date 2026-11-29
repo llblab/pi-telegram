@@ -1504,6 +1504,27 @@ for (const layout of ["standalone", "consolidated"] as const) {
 }
 
 for (const operation of ["rename", "reset"] as const) {
+  test(`Thread name recipient compares canonical Workspace directory (${operation})`, async () => {
+    await withWorkspaceRelocationFixture("leader", async (store) => {
+      const target = { chatId: 7, threadId: 10 }, context = {};
+      let cwd = "/repo/./";
+      const deps = { store, instanceId: "old", target, assertAuthority() {},
+        getAuthority: (): TelegramWorkspaceThreadRenameAuthority => ({
+          context, sessionId: "session", sessionGeneration: 1, cwd, profileName: "default",
+          botToken: "123:fixture", operatorUserId: 7, leaderEpoch: "epoch", ownsDirectDelivery: true,
+          followerRegistered: false, localTarget: target, localSlot: "A",
+        }),
+      };
+      const prepare = operation === "rename" ? createTelegramWorkspaceThreadRenameRecipient : createTelegramWorkspaceThreadResetRecipient;
+      const recipient = prepare(deps);
+      cwd = "/repo";
+      assert.doesNotThrow(recipient.assertAuthority, "Equivalent spelling must retain exact Workspace authority");
+      cwd = "/different-repo";
+      assert.throws(recipient.assertAuthority, /lost recipient authority/u);
+      assert.throws(() => prepare(deps), /recipient authority is unavailable/u);
+    });
+  });
+
   for (const boundary of ["capture-observation", "authority-observation", "result-observation", "authority-getter"] as const) {
     for (const loss of ["caller", "session", ...(boundary === "result-observation" ? ["local", "canonical"] as const : [])] as const) {
       test(`Thread name recipient refuses post-observation loss (${operation}, ${boundary}, ${loss})`, async () => {

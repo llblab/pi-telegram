@@ -3441,31 +3441,41 @@ test("Bus follower registration runtime registers and explicitly disconnects", a
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-bus-follower-"));
   const socketPath = join(dir, "bus.sock");
   const registry = createTelegramBusFollowerRegistry();
-  const leaderProtocol = createTelegramBusProtocolIdentity({
-    runtimeBuild: "0.28.0",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME],
-  });
-  const followerProtocol = createTelegramBusProtocolIdentity({
-    runtimeBuild: "0.28.1",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME],
-  });
+  const capabilities = [TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
+    TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY];
+  const leaderProtocol = createTelegramBusProtocolIdentity({ runtimeBuild: "0.28.0", capabilities });
+  const followerProtocol = createTelegramBusProtocolIdentity({ runtimeBuild: "0.28.1", capabilities });
+  const authSecret = "fixture-rename-secret";
   const registrationState = createTelegramBusFollowerRegistrationState();
   let disconnects = 0;
   const renames: string[] = [];
+  const enteredRename = Promise.withResolvers<void>(), releaseRename = Promise.withResolvers<void>();
   const server = createTelegramBusLocalServer({
     socketPath,
     handleEnvelope: createTelegramBusLeaderEnvelopeHandler({
       followerRegistry: registry,
       protocolIdentity: leaderProtocol,
+      authSecret,
       getNowMs: () => 1000,
+      getTelegramProfile: () => "default",
+      getAllowedUserId: () => 7,
+      getCurrentLeaderEpoch: () => "epoch",
+      captureApiTransport: () => () => true,
+      authorizeFollowerApiCall: () => true,
+      async callApi(_method, args) {
+        const options = args[2] as { assertAuthority(): void; onRequestIssued(): void };
+        options.assertAuthority(); options.onRequestIssued();
+        return { message_id: 55, chat: { id: 7 }, message_thread_id: 42 };
+      },
       provisionFollowerTarget() {
         return { chatId: 7, threadId: 42, slot: "A" };
       },
       onFollowerDisconnected() {
         disconnects += 1;
       },
-      renameFollowerThread(_follower, threadName) {
+      async renameFollowerThread(_follower, threadName) {
         renames.push(threadName);
+        if (threadName === "Issued") { enteredRename.resolve(); await releaseRename.promise; }
         return { threadName };
       },
       resetFollowerThreadName() {
@@ -3487,13 +3497,7 @@ test("Bus follower registration runtime registers and explicitly disconnects", a
   });
   try {
     await server.start();
-    assert.equal(
-      await follower.registerWithLeader(
-        { cwd: "/repo" },
-        { busSocketPath: socketPath },
-      ),
-      true,
-    );
+    assert.equal(await follower.registerWithLeader({ cwd: "/repo" }, { busSocketPath: socketPath, busSecret: authSecret }), true);
     assert.deepEqual(registry.get("inst-a"), {
       instanceId: "inst-a",
       profileKey: "cwd:/repo",
@@ -3512,21 +3516,54 @@ test("Bus follower registration runtime registers and explicitly disconnects", a
       slot: "A",
     });
     assert.deepEqual(registrationState.getLeaderProtocol(), leaderProtocol);
-    assert.equal(await follower.renameThread?.(
-      { chatId: 7, threadId: 42 }, "Navigator",
-    ), "Navigator");
-    assert.deepEqual(renames, ["Navigator"]);
+    const registration = registrationState.capturePublicationRegistration!()!;
+    const initialThreadName = registrationState.getThreadName();
+    const target = { chatId: 7, threadId: 42 };
+    const rename = follower.renameThread!;
+    let current = true;
+    const assertCurrent = () => { if (!current) throw new Error("Superseded connect attempt"); };
+    const unsent = assert.rejects(rename(target, "Unsent", assertCurrent), { name: "TelegramBusLocalAuthorityError", requestIssued: false });
+    current = false;
+    await unsent;
+    assert.deepEqual(renames, []);
+    current = true;
+    const obsoleteAck = assert.rejects(rename(target, "Issued", assertCurrent), { name: "TelegramBusLocalAuthorityError", requestIssued: true });
+    await enteredRename.promise;
+    current = false;
+    releaseRename.resolve();
+    await obsoleteAck;
+    assert.deepEqual(renames, ["Issued"], "An already issued operation is not undone or retried");
+    assert.equal(registrationState.getThreadName(), initialThreadName, "An obsolete ACK does not publish the name locally");
+    current = true;
+    assert.equal(await rename(target, "Navigator", assertCurrent), "Navigator");
+    assert.deepEqual(renames, ["Issued", "Navigator"]);
+    const verifyRegistration = async (requestId: string) => {
+      assert.equal(registration.isCurrent(), true, "Name changes must not replace the follower registration");
+      assert.ok(registration.apiIncarnation);
+      assert.equal(registry.get("inst-a")?.registrationIncarnation, registration.apiIncarnation);
+      const response = await sendTelegramBusLocalEnvelope({ socketPath, envelope: {
+        kind: "follower.callApi", requestId, auth: authSecret, instanceId: "inst-a",
+        registrationGeneration: "inst-a:1", apiRegistrationIncarnation: registration.apiIncarnation, sentAtMs: 1000,
+        method: "call", args: ["sendMessage", { chat_id: 7, message_thread_id: 42, text: "Guarded after name change" },
+          { maxAttempts: 1, retrySafety: "non-idempotent" }],
+      } });
+      assert.equal(response?.kind, "bus.ack");
+      assert.equal(response?.ok, true, JSON.stringify(response));
+    };
     assert.equal(registry.get("inst-a")?.threadName, "Navigator");
     assert.equal(registrationState.getThreadName(), "Navigator");
+    await verifyRegistration("after-rename");
     assert.equal(await follower.resetThreadName?.(
       { chatId: 7, threadId: 42 },
     ), "A");
     assert.equal(registry.get("inst-a")?.threadName, "A");
     assert.equal(registrationState.getThreadName(), "A");
+    await verifyRegistration("after-reset");
     assert.equal(await follower.disconnectFromLeader?.(), true);
     assert.equal(disconnects, 1);
     assert.equal(registry.get("inst-a"), undefined);
   } finally {
+    releaseRename.resolve();
     follower.stop();
     await server.stop();
     rmSync(dir, { recursive: true, force: true });

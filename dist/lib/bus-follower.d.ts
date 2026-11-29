@@ -54,9 +54,10 @@ export interface TelegramBusFollowerRegistrationRuntime<TContext> {
     }) => Promise<boolean>;
     setContext: (ctx: TContext) => void | Promise<void>;
     disconnectFromLeader?: () => Promise<boolean>;
+    /** The optional connect-attempt fence stays local; the leader receives ordinary rename authority. */
     renameThread?: (target: TelegramTarget & {
         threadId: number;
-    }, threadName: string) => Promise<string>;
+    }, threadName: string, assertAuthority?: () => void) => Promise<string>;
     resetThreadName?: (target: TelegramTarget & {
         threadId: number;
     }) => Promise<string>;
@@ -104,6 +105,8 @@ export interface TelegramBusFollowerRegistrationState {
     getThreadName: () => string | undefined;
     getDisplayTitle: () => string | undefined;
     setDisplayTitle: (title: string, generation: string) => boolean;
+    /** Projects an acknowledged rename without replacing live registration authority. */
+    setThreadName: (name: string, target: TelegramTarget, generation: string) => boolean;
     getGeneration: () => string | undefined;
     /** Native acknowledged registration lifetime only; neither publication nor file/source authority. */
     capturePublicationRegistration?: () => {

@@ -169,12 +169,14 @@ export default function (
       onAvailabilityChanged: modelContextAvailabilityBinding.reconcile,
       onRegistrationChanged() {
         deliveryLifecycleRuntime.requestTransportRefresh();
+        connectThreadNameRuntime.onTargetChanged();
       },
     });
   const telegramBusLeaderState =
     Threads.createTelegramLeaderThreadStateRuntime({
       onTargetChanged() {
         deliveryLifecycleRuntime.requestTransportRefresh();
+        connectThreadNameRuntime.onTargetChanged();
       },
     });
   const telegramThreadCapabilityState =
@@ -1429,6 +1431,31 @@ export default function (
     Commands.createTelegramThreadDisplayNameRenameBinding();
   const telegramThreadDisplayNameResetBinding =
     Commands.createTelegramThreadDisplayNameResetBinding();
+  const connectThreadNameRuntime =
+    Commands.createTelegramConnectThreadNameRuntime<Pi.ExtensionContext>({
+      getLocalTarget() {
+        if (telegramBusFollowerRegistrationState.isRegistered())
+          return telegramBusFollowerRegistrationState.getTarget();
+        return ownsTelegramDirectDelivery() ? telegramBusLeaderState.getTarget() : undefined;
+      },
+      isThreadModeDisabled() {
+        return threadStore.getBotState().threadMode === "disabled";
+      },
+      rename: telegramThreadDisplayNameRenameBinding.rename,
+      validate: ThreadNaming.getTelegramManualThreadDisplayNameValidationError,
+      captureConnection(ctx) {
+        const generation = telegramSessionContextStore.getGeneration();
+        const profile = getTelegramActiveProfileKey(), botToken = configStore.getBotToken();
+        return function () {
+          return telegramSessionContextStore.isCurrent(ctx, generation) &&
+            getTelegramActiveProfileKey() === profile && configStore.getBotToken() === botToken;
+        };
+      },
+      notify(ctx, message, level) {
+        ctx.ui.notify(message, level);
+      },
+      recordRuntimeEvent,
+    });
   const observeLiveTargetWork = Bindings.createTelegramLiveTargetWorkObserver({
     queue: telegramQueueStore,
     activeTurn: activeTurnRuntime,
@@ -1445,6 +1472,7 @@ export default function (
     target: Targets.TelegramTarget,
     requiredJournalBindingKeys: readonly string[],
     ownInputs?: readonly Threads.TelegramTemporaryThreadInput[],
+    forwardedTab?: Journal.TelegramForwardedTabJournalScope,
   ): Parameters<typeof Journal.isTelegramThreadCleanupJournalNamespaceClear>[0] | undefined {
     const binding = resolveTelegramUpdateJournalBinding();
     const botToken = configStore.getBotToken();
@@ -1456,7 +1484,8 @@ export default function (
       pollingPath: telegramLeaderJournalPath.resolve(configStore.getActiveProfileName()),
       requiredJournalBindingKeys: [binding.recoveryKey, ...requiredJournalBindingKeys],
       ...(target.threadId !== undefined && ownInputs
-        ? { cleanup: { target: { chatId: target.chatId, threadId: target.threadId }, ownInputs } } : {}),
+        ? { cleanup: { target: { chatId: target.chatId, threadId: target.threadId }, ownInputs,
+          ...(forwardedTab ? { forwardedTab } : {}) } } : {}),
       limits: { maxDirectoryEntries: 10_000, maxFiles: 4096, maxBytes: 64 * 1024 * 1024,
         maxEntries: 10_000, maxWork: 100_000 },
       withSourceReference(path, operation) {
@@ -1604,11 +1633,20 @@ export default function (
         },
       );
     },
-    inspectTemporaryThreadSources(target, requiredJournalBindingKeys, ownInputs) {
-      const input = prepareTemporaryThreadJournalInspection(target, requiredJournalBindingKeys, ownInputs);
+    inspectTemporaryThreadSources(target, requiredJournalBindingKeys, ownInputs, forwardedTab) {
+      const input = prepareTemporaryThreadJournalInspection(target, requiredJournalBindingKeys, ownInputs, forwardedTab);
       if (!input) return undefined;
       return withTelegramJournalSourceSerialization(function () {
         return Journal.isTelegramThreadCleanupJournalNamespaceClear(input) ? [] : undefined;
+      });
+    },
+    withTemporaryThreadSourceClearance(scope, issue) {
+      const input = prepareTemporaryThreadJournalInspection(scope.target, scope.required, scope.ownInputs, scope.forwardedTab);
+      if (!input) throw new TelegramApi.TelegramApiAuthorityError(false);
+      // The source guard covers the synchronous native call, not its eventual response.
+      return withTelegramJournalSourceSerialization(function () {
+        if (!Journal.isTelegramThreadCleanupJournalNamespaceClear(input)) throw new TelegramApi.TelegramApiAuthorityError(false);
+        return issue();
       });
     },
     recoverTemporaryThreadDeadQueueOwners(target, requiredJournalBindingKeys, ownInputs, isCurrent) {
@@ -2785,7 +2823,9 @@ export default function (
           const assertCaller = options?.assertAuthority;
           assertCaller?.();
           if (telegramBusFollowerRegistrationState.isRegistered()) {
-            if (assertCaller)
+            // A local connect attempt can fence socket issuance, not remote effects after the write.
+            // Telegram commands carrying a recipient guard still require the direct recipient path.
+            if (assertCaller && options?.source !== "connect")
               return {
                 ok: false,
                 message:
@@ -2804,7 +2844,9 @@ export default function (
                   threadId: expectedTarget.threadId,
                 },
                 threadName,
+                assertCaller,
               );
+            assertCaller?.();
             if (!renamedThreadName) {
               return {
                 ok: false,
@@ -2843,12 +2885,9 @@ export default function (
                 getAuthority: threadNameRecipientAuthority.getAuthority,
               })
             : undefined;
-          const renamed =
-            await telegramBusLeaderRuntime.renameLeaderThreadAdmitted(
-              threadName,
-              target,
-              recipient?.assertAuthority,
-            );
+          const renamed = options?.source === "connect"
+            ? await telegramBusLeaderRuntime.renameLeaderThread(threadName, target, recipient?.assertAuthority)
+            : await telegramBusLeaderRuntime.renameLeaderThreadAdmitted(threadName, target, recipient?.assertAuthority);
           recipient?.assertResult(renamed);
           telegramBusLeaderState.set({
             target: renamed.target,
@@ -2978,6 +3017,7 @@ export default function (
     isContextCurrent: telegramSessionContextStore.isCurrent,
     getSessionGeneration: telegramSessionContextStore.getGeneration,
     connectionIntent,
+    connectThreadName: connectThreadNameRuntime,
     buttonActionStore,
     sendMarkdownReply,
     async sendChannelMarkdownMessage(channel, markdown, options) {

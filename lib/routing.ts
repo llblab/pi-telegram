@@ -14,6 +14,7 @@ import { resolveTelegramBotToken, type TelegramConfigStore } from "./config.ts";
 import * as Delivery from "./delivery.ts";
 import type { TelegramInboundHandlerRuntime } from "./inbound.ts";
 import type {
+  TelegramForwardedTabJournalScope,
   TelegramUpdateJournalAbandonedPendingEvidence,
   TelegramUpdateJournalQueuedCompletion,
   TelegramUpdateJournalQueuedReceiptEvidence,
@@ -1473,6 +1474,13 @@ export function createTelegramInboundBusProjectionRuntime(deps: {
   };
 }
 
+interface TelegramTemporaryThreadSourceScope {
+  target: Queue.TelegramQueueTarget & { threadId: number };
+  required: readonly string[];
+  ownInputs: readonly Threads.TelegramTemporaryThreadInput[];
+  forwardedTab?: TelegramForwardedTabJournalScope;
+}
+
 /** Fenced temporary-Thread authority; see `captureTemporaryThreadAuthority`. */
 interface TemporaryThreadAuthority {
   store: Threads.TelegramWorkspaceRestore;
@@ -1684,7 +1692,13 @@ export interface TelegramInboundRouteRuntimeDeps<
     target: Queue.TelegramQueueTarget,
     requiredJournalBindingKeys: readonly string[],
     ownInputs?: readonly Threads.TelegramTemporaryThreadInput[],
+    forwardedTab?: TelegramForwardedTabJournalScope,
   ) => readonly number[] | undefined;
+  /** Consumes a fresh census under source serialization through synchronous request issuance only. */
+  withTemporaryThreadSourceClearance?: (
+    scope: TelegramTemporaryThreadSourceScope,
+    issue: () => Promise<Response>,
+  ) => Promise<Response>;
   /** Explicit cleanup-only recovery; never called by a read-only protection observer. */
   recoverTemporaryThreadDeadQueueOwners?: (
     target: Queue.TelegramQueueTarget,
@@ -2689,6 +2703,18 @@ export function createTelegramInboundRouteRuntime<
     target: Queue.TelegramQueueTarget,
     own: Threads.TelegramTemporaryThreadEntry,
   ): boolean => hasPendingRerouteForTarget(target, isOwnTemporaryChooser(own));
+  const getTemporaryThreadSourceScope = (frame: Threads.TelegramTemporaryThreadEntry): TelegramTemporaryThreadSourceScope | undefined => {
+    if (!frame.target) return undefined;
+    const ownInputs = Threads.getTelegramTemporaryThreadInputs(frame);
+    const required = [...new Set([
+      deps.getAdmissionJournalBinding?.(), frame.source.journalBindingKey, ...ownInputs.map(input => input.journalBindingKey),
+    ].filter((key): key is string => !!key))];
+    const forwardedTab = frame.phase === "created" && frame.forwardProtocol === "one-shot-v1" &&
+      frame.completedInputs?.some(completed => frame.forwardedInputs?.some(issued => isDeepStrictEqual(issued, completed))) &&
+      Threads.isTelegramTemporaryThreadFullyResolved(frame)
+      ? { ...frame.source, createdAtMs: frame.createdAtMs } : undefined;
+    return { target: frame.target, required, ownInputs, forwardedTab };
+  };
   const applyThreadCleanupPlan = async (
     plan: ThreadReconciler.ThreadReconciliationPlan,
     assertExecutionCurrent?: () => void,
@@ -2704,6 +2730,7 @@ export function createTelegramInboundRouteRuntime<
     let protectedTarget = false,
       temporaryDeleteConfirmed = false,
       temporaryTransportUncertain = false;
+    const consumeSourceClearance = deps.withTemporaryThreadSourceClearance;
     deps.recordThreadReconciliationPlan?.(plan);
     const result = await ThreadReconciler.applyThreadReconciliationPlan(plan, {
       skipCloseBeforeDelete: (temporaryCleanup?.target?.chatId ?? 0) > 0,
@@ -2739,6 +2766,15 @@ export function createTelegramInboundRouteRuntime<
                   maxAttempts: 1,
                   retrySafety: "non-idempotent",
                   assertAuthority: assertExecutionCurrent,
+                  ...(method === "deleteForumTopic" && temporaryCleanup.phase === "created" ? {
+                    withRequestIssuance(issue: () => Promise<Response>) {
+                      const scope = getTemporaryThreadSourceScope(temporaryCleanup);
+                      if (!scope || !consumeSourceClearance || deps.withTemporaryThreadSourceClearance !== consumeSourceClearance ||
+                          body.chat_id !== scope.target.chatId || body.message_thread_id !== scope.target.threadId)
+                        throw new TelegramApi.TelegramApiAuthorityError(false);
+                      return consumeSourceClearance(scope, issue);
+                    },
+                  } : {}),
                 });
                 assertExecutionCurrent?.();
                 if (result !== true)
@@ -2981,24 +3017,8 @@ export function createTelegramInboundRouteRuntime<
       )
     ) {
       try {
-        const required = [
-          ...new Set(
-            [
-              deps.getAdmissionJournalBinding?.(),
-              ownTemporary!.source.journalBindingKey,
-              ...Threads.getTelegramTemporaryThreadInputs(ownTemporary!).map(
-                (input) => input.journalBindingKey,
-              ),
-            ].filter((key): key is string => !!key),
-          ),
-        ];
-        if (
-          deps.inspectTemporaryThreadSources?.(
-            { chatId: target.chatId, threadId: target.threadId! },
-            required,
-            Threads.getTelegramTemporaryThreadInputs(ownTemporary!),
-          )?.length !== 0
-        )
+        const scope = getTemporaryThreadSourceScope(ownTemporary!);
+        if (!scope || deps.inspectTemporaryThreadSources?.(scope.target, scope.required, scope.ownInputs, scope.forwardedTab)?.length !== 0)
           return true;
       } catch {
         return true;

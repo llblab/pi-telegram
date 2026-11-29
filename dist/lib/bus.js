@@ -2344,6 +2344,14 @@ export function createTelegramBusFollowerRegistry() {
             followers.set(instanceId, next);
             return clone(next);
         },
+        setThreadName(expected, threadName) {
+            const current = followers.get(expected.instanceId);
+            if (!current || !expected.registrationIncarnation || current.registrationIncarnation !== expected.registrationIncarnation ||
+                current.registrationGeneration !== expected.registrationGeneration)
+                return false;
+            followers.set(current.instanceId, { ...current, threadName });
+            return true;
+        },
         get: (instanceId) => {
             const existing = followers.get(instanceId);
             return existing ? clone(existing) : undefined;

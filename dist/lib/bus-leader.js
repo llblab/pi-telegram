@@ -547,7 +547,9 @@ export function createTelegramBusLeaderRuntimeAssembly(deps) {
         };
     };
     const resetThreadNameAdmitted = async (target, assertTargetCurrent = () => undefined) => prepareThreadNameReset(target, assertTargetCurrent)();
-    const renameLeaderThread = async (threadName) => {
+    const renameLeaderThread = async (threadName, expectedTarget, assertRecipientAuthority) => {
+        assertRecipientAuthority?.();
+        const target = expectedTarget && { ...expectedTarget };
         const getEpoch = deps.getCurrentLeaderEpoch, getProfile = deps.getTelegramProfile;
         const getUser = deps.getAllowedUserId, store = deps.topicTargetStore;
         const epoch = getEpoch?.(), profile = getProfile?.(), user = getUser();
@@ -561,7 +563,7 @@ export function createTelegramBusLeaderRuntimeAssembly(deps) {
                 getUser() !== user ||
                 deps.topicTargetStore !== store)
                 throw new Error("Telegram Workspace Thread rename lost leader ownership during admission.");
-            return renameLeaderThreadAdmitted(threadName);
+            return renameLeaderThreadAdmitted(threadName, target, assertRecipientAuthority);
         });
     };
     const resetLeaderThreadName = async (expectedTarget, assertRecipientAuthority) => {
@@ -658,8 +660,8 @@ export function createTelegramBusLeaderRuntimeAssembly(deps) {
                             throw new Error("Telegram Workspace Thread rename lost leader ownership.");
                         }
                         const current = deps.runtime.followerRegistry.get(follower.instanceId);
-                        if (current?.registrationGeneration !==
-                            follower.registrationGeneration ||
+                        if (current?.registrationGeneration !== follower.registrationGeneration ||
+                            current?.registrationIncarnation !== follower.registrationIncarnation ||
                             current?.target?.chatId !== follower.target?.chatId ||
                             current?.target?.threadId !== follower.target?.threadId) {
                             throw new Error("Telegram follower Workspace Thread target changed.");
@@ -700,8 +702,8 @@ export function createTelegramBusLeaderRuntimeAssembly(deps) {
             };
             return resetThreadNameAdmitted(target, () => {
                 const current = deps.runtime.followerRegistry.get(follower.instanceId);
-                if (current?.registrationGeneration !==
-                    follower.registrationGeneration ||
+                if (current?.registrationGeneration !== follower.registrationGeneration ||
+                    current?.registrationIncarnation !== follower.registrationIncarnation ||
                     current?.target?.chatId !== target.chatId ||
                     current?.target?.threadId !== target.threadId) {
                     throw new Error("Telegram follower Workspace Thread target changed.");
@@ -2157,15 +2159,8 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
             return rejectTelegramBusRequest(envelope.requestId, `Telegram Workspace Thread ${action} is unavailable.`);
         try {
             const result = await apply(follower);
-            const current = deps.followerRegistry.get(follower.instanceId);
-            if (!current ||
-                current.registrationGeneration !== follower.registrationGeneration)
+            if (!deps.followerRegistry.setThreadName(follower, result.threadName))
                 return rejectTelegramBusRequest(envelope.requestId, "Stale Telegram bus follower registration generation.");
-            deps.followerRegistry.register({
-                ...current,
-                threadName: result.threadName,
-                connectedAtMs: current.connectedAtMs,
-            });
             return {
                 kind: "bus.ack",
                 requestId: envelope.requestId,

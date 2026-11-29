@@ -109,6 +109,8 @@ export interface TelegramBusLeaderRuntime<TContext> {
   setThreadDisplayMode?: (mode: TelegramThreadDisplayMode) => Promise<void>;
   renameLeaderThread?: (
     threadName: string,
+    expectedTarget?: Threads.TelegramTopicTargetRecord["target"],
+    assertRecipientAuthority?: () => void,
   ) => Promise<Threads.TelegramTopicTargetRecord>;
   startPolling: (ctx: TContext) => Promise<void>;
   stopPolling: () => Promise<void>;
@@ -433,6 +435,7 @@ export function createTelegramBusFollowerSessionReplacementAuthority(deps: {
 export function createTelegramBusLeaderRuntimeAssembly<TContext>(
   deps: TelegramBusLeaderRuntimeAssemblyDeps<TContext>,
 ): TelegramBusLeaderRuntime<TContext> & {
+  renameLeaderThread: NonNullable<TelegramBusLeaderRuntime<TContext>["renameLeaderThread"]>;
   renameLeaderThreadAdmitted: (
     threadName: string,
     expectedTarget?: Threads.TelegramTopicTargetRecord["target"],
@@ -1034,7 +1037,13 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
     assertTargetCurrent: () => void = () => undefined,
   ): Promise<{ threadName: string }> =>
     prepareThreadNameReset(target, assertTargetCurrent)();
-  const renameLeaderThread = async (threadName: string) => {
+  const renameLeaderThread = async (
+    threadName: string,
+    expectedTarget?: Threads.TelegramTopicTargetRecord["target"],
+    assertRecipientAuthority?: () => void,
+  ) => {
+    assertRecipientAuthority?.();
+    const target = expectedTarget && { ...expectedTarget };
     const getEpoch = deps.getCurrentLeaderEpoch,
       getProfile = deps.getTelegramProfile;
     const getUser = deps.getAllowedUserId,
@@ -1058,7 +1067,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
           throw new Error(
             "Telegram Workspace Thread rename lost leader ownership during admission.",
           );
-        return renameLeaderThreadAdmitted(threadName);
+        return renameLeaderThreadAdmitted(threadName, target, assertRecipientAuthority);
       },
     );
   };
@@ -1192,8 +1201,8 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
                 follower.instanceId,
               );
               if (
-                current?.registrationGeneration !==
-                  follower.registrationGeneration ||
+                current?.registrationGeneration !== follower.registrationGeneration ||
+                current?.registrationIncarnation !== follower.registrationIncarnation ||
                 current?.target?.chatId !== follower.target?.chatId ||
                 current?.target?.threadId !== follower.target?.threadId
               ) {
@@ -1255,8 +1264,8 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
               follower.instanceId,
             );
             if (
-              current?.registrationGeneration !==
-                follower.registrationGeneration ||
+              current?.registrationGeneration !== follower.registrationGeneration ||
+              current?.registrationIncarnation !== follower.registrationIncarnation ||
               current?.target?.chatId !== target.chatId ||
               current?.target?.threadId !== target.threadId
             ) {
@@ -3267,20 +3276,11 @@ export function createTelegramBusLeaderEnvelopeHandler(
           );
         try {
           const result = await apply(follower);
-          const current = deps.followerRegistry.get(follower.instanceId);
-          if (
-            !current ||
-            current.registrationGeneration !== follower.registrationGeneration
-          )
+          if (!deps.followerRegistry.setThreadName(follower, result.threadName))
             return rejectTelegramBusRequest(
               envelope.requestId,
               "Stale Telegram bus follower registration generation.",
             );
-          deps.followerRegistry.register({
-            ...current,
-            threadName: result.threadName,
-            connectedAtMs: current.connectedAtMs,
-          });
           return {
             kind: "bus.ack",
             requestId: envelope.requestId,

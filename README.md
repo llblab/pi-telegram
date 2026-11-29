@@ -200,12 +200,13 @@ Run these inside Pi.
 | `/telegram-setup <profile>` | Save or update a named-profile bot token |
 | `/telegram-connect` / `/telegram-connect default` | Activate `profiles.default` and acquire its transport ownership |
 | `/telegram-connect <profile>` | Activate a named profile and acquire its transport ownership |
+| `/telegram-connect [profile] --name <Thread name>` | Connect, then give this instance's Threaded Mode tab a manual display name, the same as Telegram `/name` |
 | `/telegram-disconnect` | Confirm, then stop polling, release ownership, and delete this instance's Threaded Mode tab; graceful Pi quit always preserves restart ownership and independently deletes the tab only when automatic cleanup is enabled |
 | `/telegram-status` | Inspect connection, mode, separate polling/worker progress, journal depth, queue, transport, automatic retry state, and recent diagnostics |
 
 A validated connect can reset damaged shared state, including before profile-switch teardown. Unverifiable guards and Restore-history conflicts stop connection rather than grant permission to reset files. Inspect `/telegram-status --debug` and the [damaged-state recovery instructions](./docs/architecture.md#damaged-state-reset-operator-approved).
 
-Named profile identifiers contain only lowercase ASCII letters and digits (maximum 32 characters); `default`, `main`, and `active` remain reserved. If graceful thread deletion was interrupted, a same-profile replacement reuses its still-active thread and cancels the superseded cleanup instead of deleting and recreating the tab during startup.
+Named profile identifiers contain only lowercase ASCII letters and digits (maximum 32 characters); `default`, `main`, and `active` remain reserved. For separate bots or separate settings per launcher, see [Multiple Launchers](#multiple-launchers). If graceful thread deletion was interrupted, a same-profile replacement reuses its still-active thread and cancels the superseded cleanup instead of deleting and recreating the tab during startup.
 
 ## Main Surfaces
 
@@ -301,6 +302,13 @@ Most controls live in Pi commands or the Telegram menu. Environment variables re
 | Outbound attachment limit | `PI_TELEGRAM_OUTBOUND_ATTACHMENT_MAX_BYTES`, `TELEGRAM_MAX_ATTACHMENT_SIZE_BYTES` |
 
 Defaults are chosen for ordinary private-bot use: saved config in `~/.pi/agent`, inbound temp files in `~/.pi/agent/tmp/pi-telegram`, `assistant: { rendering: "rich", draftPreviews: true, activity: "verbose", timeInjection: "interval" }` for assistant output and activity, and native Telegram active status for long-running turns.
+
+### Multiple Launchers
+
+- **Different bots, shared settings:** Run `/telegram-setup work` once in Pi to save a separate bot, then use `/telegram-connect work` in the sessions that should use it. The profiles share one `telegram.json`; each has its own bot and paired user, but handlers and Settings-menu preferences are shared. Command completion lists saved names and marks the active profile for this Pi instance.
+- **Different settings and runtime data:** Set a distinct `PI_CODING_AGENT_DIR` before starting each Pi launcher, for example `PI_CODING_AGENT_DIR="$HOME/.pi-work/agent" pi` in a POSIX shell. This changes Pi's entire agent data directory, not just the Telegram file. Make the extension available in that Pi environment, then configure its bot with `/telegram-setup`. Use different bots for independently running roots: the same bot must not be polled from both.
+
+`PI_TELEGRAM_CONFIG` is not read. There is no override for just the Telegram config file while keeping the same Pi agent directory. See [Configuration API](./docs/public-api.md#configuration-api) for the file layout.
 
 ## Extension Platform
 

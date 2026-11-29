@@ -214,9 +214,11 @@ export interface TelegramBusFollowerRegistrationRuntime<TContext> {
   ) => Promise<boolean>;
   setContext: (ctx: TContext) => void | Promise<void>;
   disconnectFromLeader?: () => Promise<boolean>;
+  /** The optional connect-attempt fence stays local; the leader receives ordinary rename authority. */
   renameThread?: (
     target: TelegramTarget & { threadId: number },
     threadName: string,
+    assertAuthority?: () => void,
   ) => Promise<string>;
   resetThreadName?: (
     target: TelegramTarget & { threadId: number },
@@ -287,6 +289,8 @@ export interface TelegramBusFollowerRegistrationState {
   getThreadName: () => string | undefined;
   getDisplayTitle: () => string | undefined;
   setDisplayTitle: (title: string, generation: string) => boolean;
+  /** Projects an acknowledged rename without replacing live registration authority. */
+  setThreadName: (name: string, target: TelegramTarget, generation: string) => boolean;
   getGeneration: () => string | undefined;
   /** Native acknowledged registration lifetime only; neither publication nor file/source authority. */
   capturePublicationRegistration?: () => { incarnation?: string; apiIncarnation?: string; isCurrent: () => boolean } | undefined;
@@ -2508,6 +2512,12 @@ export function createTelegramBusFollowerRegistrationState(
       displayTitle = title;
       return true;
     },
+    setThreadName(name, expected, expectedGeneration) {
+      if (!registered || generation !== expectedGeneration || target?.chatId !== expected.chatId || target?.threadId !== expected.threadId)
+        return false;
+      threadName = name;
+      return true;
+    },
     getGeneration: () => generation,
     getSessionId: (currentSessionId) =>
       registered && generation && currentSessionId === sessionId
@@ -3332,6 +3342,73 @@ export function createTelegramBusFollowerRegistrationRuntime<
       return false;
     }
   };
+  const changeThreadName = async (
+    target: TelegramTarget & { threadId: number },
+    threadName?: string,
+    assertAuthority?: () => void,
+  ): Promise<string> => {
+    const action = threadName === undefined ? "reset" : "rename";
+    assertAuthority?.();
+    if (!activeLeaderSocketPath || !activeRegistrationGeneration) {
+      throw new Error("Telegram follower is not registered with the leader.");
+    }
+    if (
+      deps.registrationState &&
+      !hasTelegramBusCapability(
+        deps.registrationState.getLeaderProtocol(),
+        TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
+      )
+    ) {
+      throw new Error(
+        `The active Telegram leader does not support Workspace Thread ${action}. Update or restart that Pi instance.`,
+      );
+    }
+    const expectedLeaderSocketPath = activeLeaderSocketPath;
+    const expectedRegistrationGeneration = activeRegistrationGeneration;
+    const expectedAuthSecret = activeAuthSecret;
+    const state = deps.registrationState;
+    const registration = state?.capturePublicationRegistration?.();
+    const expectedTarget = { ...target };
+    const assertCurrent = () => {
+      assertAuthority?.();
+      const currentTarget = state?.getTarget();
+      if (!isLeaderSessionCurrent(expectedLeaderSocketPath, expectedRegistrationGeneration) ||
+          activeAuthSecret !== expectedAuthSecret ||
+          (state && (!registration?.isCurrent() || currentTarget?.chatId !== expectedTarget.chatId ||
+            currentTarget?.threadId !== expectedTarget.threadId)))
+        throw new Error(`Telegram Workspace Thread ${action} lost its follower registration.`);
+    };
+    assertCurrent();
+    const requestId = deps.createRequestId();
+    const response = await sendTelegramBusOperation(
+      expectedLeaderSocketPath,
+      registrationTimeoutMs,
+      {
+        requestId,
+        auth: expectedAuthSecret,
+        instanceId: deps.instanceId,
+        registrationGeneration: expectedRegistrationGeneration,
+        target: expectedTarget,
+        ...(threadName === undefined
+          ? { kind: "follower.resetThreadName" as const }
+          : { kind: "follower.renameThread" as const, threadName }),
+        sentAtMs: getNowMs(),
+      },
+      assertAuthority ? assertCurrent : undefined,
+    );
+    assertCurrent();
+    if (response?.kind !== "bus.ack" || response.requestId !== requestId)
+      throw new Error(`Telegram Workspace Thread ${action} was not acknowledged.`);
+    if (!response.ok)
+      throw new Error(response.message ?? `Telegram Workspace Thread ${action} was rejected.`);
+    const acknowledgedName = isRecord(response.result) ? response.result.threadName : undefined;
+    if (typeof acknowledgedName !== "string" || !acknowledgedName.trim())
+      throw new Error(`Telegram Workspace Thread ${action} acknowledgement has no name.`);
+    if (state && !state.setThreadName(acknowledgedName, expectedTarget, expectedRegistrationGeneration))
+      throw new Error(`Telegram Workspace Thread ${action} lost its follower registration.`);
+    lastKnownThreadName = acknowledgedName;
+    return acknowledgedName;
+  };
   return {
     probeRegistration,
     captureAttachmentPublicationRegistration() {
@@ -3750,142 +3827,8 @@ export function createTelegramBusFollowerRegistrationRuntime<
         );
       }
     },
-    async renameThread(target, threadName) {
-      if (!activeLeaderSocketPath || !activeRegistrationGeneration) {
-        throw new Error("Telegram follower is not registered with the leader.");
-      }
-      if (
-        deps.registrationState &&
-        !hasTelegramBusCapability(
-          deps.registrationState.getLeaderProtocol(),
-          TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
-        )
-      ) {
-        throw new Error(
-          "The active Telegram leader does not support Workspace Thread rename. Update or restart that Pi instance.",
-        );
-      }
-      const expectedLeaderSocketPath = activeLeaderSocketPath;
-      const expectedRegistrationGeneration = activeRegistrationGeneration;
-      const expectedAuthSecret = activeAuthSecret;
-      const response = await sendTelegramBusOperation(
-        expectedLeaderSocketPath,
-        registrationTimeoutMs,
-        {
-          kind: "follower.renameThread",
-          requestId: deps.createRequestId(),
-          auth: expectedAuthSecret,
-          instanceId: deps.instanceId,
-          registrationGeneration: expectedRegistrationGeneration,
-          target,
-          threadName,
-          sentAtMs: getNowMs(),
-        },
-      );
-      if (response?.kind !== "bus.ack" || !response.ok) {
-        throw new Error(
-          response?.kind === "bus.ack"
-            ? (response.message ??
-                "Telegram Workspace Thread rename was rejected.")
-            : "Telegram Workspace Thread rename was not acknowledged.",
-        );
-      }
-      if (
-        !isLeaderSessionCurrent(
-          expectedLeaderSocketPath,
-          expectedRegistrationGeneration,
-        )
-      ) {
-        throw new Error(
-          "Telegram Workspace Thread rename completed for a stale follower registration.",
-        );
-      }
-      const renamedThreadName =
-        response.result &&
-        typeof response.result === "object" &&
-        "threadName" in response.result &&
-        typeof response.result.threadName === "string"
-          ? response.result.threadName
-          : threadName;
-      const registrationTarget = deps.registrationState?.getTarget();
-      if (deps.registrationState && registrationTarget) {
-        deps.registrationState.setRegistered(true, registrationTarget, {
-          slot: deps.registrationState.getSlot(),
-          threadName: renamedThreadName,
-          generation: expectedRegistrationGeneration,
-          leaderProtocol: deps.registrationState.getLeaderProtocol(),
-        });
-      }
-      return renamedThreadName;
-    },
-    async resetThreadName(target) {
-      if (!activeLeaderSocketPath || !activeRegistrationGeneration) {
-        throw new Error("Telegram follower is not registered with the leader.");
-      }
-      if (
-        deps.registrationState &&
-        !hasTelegramBusCapability(
-          deps.registrationState.getLeaderProtocol(),
-          TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
-        )
-      ) {
-        throw new Error(
-          "The active Telegram leader does not support Workspace Thread reset. Update or restart that Pi instance.",
-        );
-      }
-      const expectedLeaderSocketPath = activeLeaderSocketPath;
-      const expectedRegistrationGeneration = activeRegistrationGeneration;
-      const response = await sendTelegramBusOperation(
-        expectedLeaderSocketPath,
-        registrationTimeoutMs,
-        {
-          kind: "follower.resetThreadName",
-          requestId: deps.createRequestId(),
-          auth: activeAuthSecret,
-          instanceId: deps.instanceId,
-          registrationGeneration: expectedRegistrationGeneration,
-          target,
-          sentAtMs: getNowMs(),
-        },
-      );
-      const resetName =
-        response?.kind === "bus.ack" &&
-        response.ok &&
-        response.result &&
-        typeof response.result === "object" &&
-        "threadName" in response.result &&
-        typeof response.result.threadName === "string"
-          ? response.result.threadName
-          : undefined;
-      if (!resetName) {
-        throw new Error(
-          response?.kind === "bus.ack"
-            ? (response.message ??
-                "Telegram Workspace Thread reset was rejected.")
-            : "Telegram Workspace Thread reset was not acknowledged.",
-        );
-      }
-      if (
-        !isLeaderSessionCurrent(
-          expectedLeaderSocketPath,
-          expectedRegistrationGeneration,
-        )
-      ) {
-        throw new Error(
-          "Telegram Workspace Thread reset completed for a stale follower registration.",
-        );
-      }
-      const registrationTarget = deps.registrationState?.getTarget();
-      if (deps.registrationState && registrationTarget) {
-        deps.registrationState.setRegistered(true, registrationTarget, {
-          slot: deps.registrationState.getSlot(),
-          threadName: resetName,
-          generation: expectedRegistrationGeneration,
-          leaderProtocol: deps.registrationState.getLeaderProtocol(),
-        });
-      }
-      return resetName;
-    },
+    renameThread: changeThreadName,
+    resetThreadName: (target) => changeThreadName(target),
     async requestSessionReplacement(operation, intent) {
       if (!activeLeaderSocketPath || !activeRegistrationGeneration) {
         throw new Error("Telegram follower is not registered with the leader.");

@@ -8,7 +8,7 @@ import * as Commands from "./commands.ts";
 import { type TelegramConfigStore } from "./config.ts";
 import * as Delivery from "./delivery.ts";
 import type { TelegramInboundHandlerRuntime } from "./inbound.ts";
-import type { TelegramUpdateJournalAbandonedPendingEvidence, TelegramUpdateJournalQueuedCompletion, TelegramUpdateJournalQueuedReceiptEvidence, TelegramOrdinaryV4InputCandidate, TelegramOrdinaryV4SelectionGuard } from "./journal.ts";
+import type { TelegramForwardedTabJournalScope, TelegramUpdateJournalAbandonedPendingEvidence, TelegramUpdateJournalQueuedCompletion, TelegramUpdateJournalQueuedReceiptEvidence, TelegramOrdinaryV4InputCandidate, TelegramOrdinaryV4SelectionGuard } from "./journal.ts";
 import * as Media from "./media.ts";
 import * as Menu from "./menu.ts";
 import * as Model from "./model.ts";
@@ -170,6 +170,14 @@ export declare function createTelegramInboundBusProjectionRuntime(deps: {
     getFollowerTarget(): Queue.TelegramQueueTarget | undefined;
     getCurrentIdentity(target?: Queue.TelegramQueueTarget): TelegramInstanceThreadIdentityCandidate;
 }): TelegramInboundBusProjectionRuntime;
+interface TelegramTemporaryThreadSourceScope {
+    target: Queue.TelegramQueueTarget & {
+        threadId: number;
+    };
+    required: readonly string[];
+    ownInputs: readonly Threads.TelegramTemporaryThreadInput[];
+    forwardedTab?: TelegramForwardedTabJournalScope;
+}
 /** Known SDK sources only; unknown-reply/history and foreign custody remain publication gates. */
 export interface TelegramPrivateDeliveryReplyPorts {
     getBotId: () => number | undefined;
@@ -230,7 +238,9 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     hasWorkspaceLiveRebindAuthority?: () => boolean;
     canUsePreDispatchRebind?: (recipient?: Threads.TelegramWorkspaceRestoreRecipient) => boolean;
     /** Strict complete namespace plus exact current/historical references; only an empty result clears journal protection. */
-    inspectTemporaryThreadSources?: (target: Queue.TelegramQueueTarget, requiredJournalBindingKeys: readonly string[], ownInputs?: readonly Threads.TelegramTemporaryThreadInput[]) => readonly number[] | undefined;
+    inspectTemporaryThreadSources?: (target: Queue.TelegramQueueTarget, requiredJournalBindingKeys: readonly string[], ownInputs?: readonly Threads.TelegramTemporaryThreadInput[], forwardedTab?: TelegramForwardedTabJournalScope) => readonly number[] | undefined;
+    /** Consumes a fresh census under source serialization through synchronous request issuance only. */
+    withTemporaryThreadSourceClearance?: (scope: TelegramTemporaryThreadSourceScope, issue: () => Promise<Response>) => Promise<Response>;
     /** Explicit cleanup-only recovery; never called by a read-only protection observer. */
     recoverTemporaryThreadDeadQueueOwners?: (target: Queue.TelegramQueueTarget, requiredJournalBindingKeys: readonly string[], ownInputs: readonly Threads.TelegramTemporaryThreadInput[], isCurrent: () => boolean) => number;
     /** Quiet period after the last cancelled input before one cleanup attempt; defaults to 0 ms. */

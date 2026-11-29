@@ -773,6 +773,12 @@ export interface TelegramUpdateJournalRetentionInspection {
         updateId: number;
         state: "committed" | "uncommitted";
         originalTarget?: TelegramUpdateJournalAbandonedPendingEvidence["originalTarget"];
+        /** Archive-time address only: never a commit, execution, or deletion acknowledgement. */
+        waitingTextAddress?: {
+            chatId: number;
+            threadId: number;
+            authorizedAtMs: number;
+        };
     }[];
 }
 /** Classifies private originals against exact discard tombstones; never replay or deletion authority. */
@@ -840,6 +846,12 @@ export declare function doesTelegramJournalUpdateNameThread(update: unknown, tar
 }): boolean;
 /** A button tap alone carries no input, so it never keeps a tab whose inputs are resolved (the in-flight Cancel itself). */
 export declare function isTelegramJournalLoneCallbackUpdate(update: unknown): boolean;
+/** Exact creation and first-source evidence from a resolved one-shot Forward frame only. */
+export interface TelegramForwardedTabJournalScope {
+    journalBindingKey: string;
+    updateId: number;
+    createdAtMs: number;
+}
 /** Complete-empty protection only; caller holds source serialization through consumption. Never deletion authority. */
 export declare function isTelegramThreadCleanupJournalNamespaceClear(input: TelegramJournalNamespaceInspectionInput & {
     requiredJournalBindingKeys: readonly string[];
@@ -858,6 +870,7 @@ export declare function isTelegramThreadCleanupJournalNamespaceClear(input: Tele
             journalBindingKey: string;
             updateIds: readonly number[];
         }[];
+        forwardedTab?: TelegramForwardedTabJournalScope;
     };
 }): boolean;
 /** Demand-driven recovery only; caller holds temporary-cleanup admission. Never a deletion grant. */

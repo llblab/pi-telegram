@@ -115,6 +115,7 @@ export interface RouteHarnessOptions {
   hasWorkspaceLiveRebindAuthority?: () => boolean;
   canUsePreDispatchRebind?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["canUsePreDispatchRebind"];
   inspectTemporaryThreadSources?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["inspectTemporaryThreadSources"];
+  withTemporaryThreadSourceClearance?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["withTemporaryThreadSourceClearance"];
   recoverTemporaryThreadDeadQueueOwners?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["recoverTemporaryThreadDeadQueueOwners"];
   onItemsDiscarded?: Queue.TelegramQueueMutationControllerDeps<TestContext>["onItemsDiscarded"];
   queueAdmission?: Parameters<typeof Bindings.createTelegramQueueBindingRuntime<TestContext>>[0]["admission"];
@@ -266,6 +267,7 @@ export function createRouteHarness(options: RouteHarnessOptions = {}) {
     hasWorkspaceLiveRebindAuthority: options.hasWorkspaceLiveRebindAuthority,
     canUsePreDispatchRebind: options.canUsePreDispatchRebind,
     inspectTemporaryThreadSources: options.inspectTemporaryThreadSources,
+    withTemporaryThreadSourceClearance: options.withTemporaryThreadSourceClearance,
     recoverTemporaryThreadDeadQueueOwners: options.recoverTemporaryThreadDeadQueueOwners,
     temporaryThreadCleanupDelayMs: options.temporaryThreadCleanupDelayMs,
     liveRebindCleanupSchedule: options.liveRebindCleanupSchedule,

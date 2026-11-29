@@ -394,6 +394,144 @@ export function createTelegramBotCommandRegistrar(deps) {
         return request;
     };
 }
+export const TELEGRAM_CONNECT_NAME_FLAG = "--name";
+export const TELEGRAM_CONNECT_NAME_USAGE = "Usage: /telegram-connect [profile] --name <Thread name>";
+/**
+ * `--name` consumes the remainder of the line so multi-word names need no quoting;
+ * one matching pair of surrounding quotes is stripped. The profile word must precede it.
+ */
+export function parseTelegramConnectArguments(args) {
+    const match = /(?:^|\s)--name(?=\s|=|$)/i.exec(args);
+    if (!match)
+        return { profileArgs: args };
+    let rest = args.slice(match.index + match[0].length);
+    if (rest.startsWith("="))
+        rest = rest.slice(1);
+    let threadName = rest.trim();
+    const quoted = /^(["'])([\s\S]*)\1$/.exec(threadName);
+    if (quoted)
+        threadName = (quoted[2] ?? "").trim();
+    return { profileArgs: args.slice(0, match.index), threadName };
+}
+export const TELEGRAM_CONNECT_THREAD_NAME_TIMEOUT_MS = 30_000;
+/**
+ * Pending `/telegram-connect --name` intent. It reuses the ordinary manual-rename port
+ * (the same path as Telegram `/name`), so leader/follower authority, admission and
+ * persistence stay with their existing owners. It is session-fenced and bounded.
+ */
+export function createTelegramConnectThreadNameRuntime(deps) {
+    let active;
+    const clear = () => {
+        if (active?.timer)
+            clearTimeout(active.timer);
+        active = undefined;
+    };
+    const isCurrent = (entry) => {
+        if (active !== entry || entry.lost)
+            return false;
+        try {
+            const target = entry.target && deps.getLocalTarget();
+            if (entry.isConnectionCurrent() &&
+                active === entry &&
+                (!entry.target || (target?.chatId === entry.target.chatId && target.threadId === entry.target.threadId)))
+                return true;
+        }
+        catch {
+            // A replaced Pi session can make its old context unreadable.
+        }
+        entry.lost = true;
+        return false;
+    };
+    const report = (entry, message, level) => {
+        if (!isCurrent(entry))
+            return;
+        try {
+            deps.notify(entry.ctx, message, level);
+        }
+        catch {
+            // A replaced Pi context may throw from UI getters; the rename outcome stays in diagnostics.
+        }
+    };
+    const finish = (entry) => { if (active === entry)
+        clear(); };
+    const tryApply = async () => {
+        const entry = active;
+        if (!entry || entry.target)
+            return;
+        if (!isCurrent(entry)) {
+            finish(entry);
+            return;
+        }
+        let target;
+        try {
+            target = deps.getLocalTarget();
+        }
+        catch (error) {
+            if (isCurrent(entry))
+                deps.recordRuntimeEvent?.("connect-thread-name", error);
+            finish(entry);
+            return;
+        }
+        if (typeof target?.threadId !== "number")
+            return;
+        entry.target = { chatId: target.chatId, threadId: target.threadId };
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+        const assertAuthority = () => {
+            if (!isCurrent(entry))
+                throw new Error("Telegram Thread name attempt was cancelled or superseded.");
+        };
+        try {
+            assertAuthority();
+            const result = await deps.rename(entry.target, entry.threadName, { source: "connect", assertAuthority });
+            if (result.ok)
+                report(entry, `Telegram Thread named "${result.threadName ?? entry.threadName}".`, "info");
+            else
+                report(entry, `Telegram Thread name was not applied: ${result.message ?? "rename failed."}`, "warning");
+        }
+        catch (error) {
+            if (!isCurrent(entry))
+                return;
+            deps.recordRuntimeEvent?.("connect-thread-name", error);
+            report(entry, `Telegram Thread name was not applied: ${error instanceof Error ? error.message : String(error)}`, "warning");
+        }
+        finally {
+            finish(entry);
+        }
+    };
+    const schedule = () => {
+        // Target signals fire inside leader/follower state mutation; defer starting the effect.
+        const entry = active;
+        if (entry?.target) {
+            isCurrent(entry);
+            return;
+        }
+        if (entry)
+            void Promise.resolve().then(tryApply);
+    };
+    return {
+        validate: deps.validate,
+        request(ctx, threadName) {
+            clear();
+            const entry = { ctx, threadName, isConnectionCurrent: deps.captureConnection(ctx) };
+            active = entry;
+            entry.timer = setTimeout(() => {
+                report(entry, "Telegram Thread name was not applied: no Workspace Thread became available. Use /name in the Telegram Thread instead.", "warning");
+                finish(entry);
+            }, deps.timeoutMs ?? TELEGRAM_CONNECT_THREAD_NAME_TIMEOUT_MS);
+            entry.timer.unref?.();
+            if (deps.isThreadModeDisabled?.() &&
+                typeof deps.getLocalTarget()?.threadId !== "number") {
+                report(entry, "Telegram Thread name was not applied: Threaded Mode is off, so this connection has no Thread to name.", "warning");
+                finish(entry);
+                return;
+            }
+            schedule();
+        },
+        cancel: clear,
+        onTargetChanged: schedule,
+    };
+}
 export function createTelegramThreadDisplayNameResetBinding() {
     let current, generation = 0;
     return {
@@ -434,7 +572,7 @@ export function createTelegramThreadDisplayNameRenameBinding() {
             generation++;
         },
         async rename(target, threadName, options) {
-            const rename = current, assertAuthority = options?.assertAuthority, capturedGeneration = generation;
+            const rename = current, assertAuthority = options?.assertAuthority, source = options?.source, capturedGeneration = generation;
             const capturedTarget = {
                 chatId: target.chatId,
                 ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
@@ -454,6 +592,7 @@ export function createTelegramThreadDisplayNameRenameBinding() {
             const result = assertAuthority
                 ? await rename(capturedTarget, threadName, {
                     assertAuthority: assertCurrent,
+                    ...(source ? { source } : {}),
                 })
                 : await rename(capturedTarget, threadName);
             assertCurrent();
@@ -519,7 +658,7 @@ export function registerTelegramBridgeCommands(pi, deps) {
         },
     });
     pi.registerCommand(TELEGRAM_CONNECT_COMMAND_NAME, {
-        description: "<profile> — Start Telegram bridge",
+        description: "<profile> [--name <Thread name>] — Start Telegram bridge",
         getArgumentCompletions: (argumentPrefix) => getTelegramProfileCompletions(deps, argumentPrefix),
         handler: async (args, ctx) => {
             const words = args.trim().split(/\s+/);
@@ -553,16 +692,34 @@ export function registerTelegramBridgeCommands(pi, deps) {
                 getExtensionContextSessionId(ctx) === sessionId;
             if (!isCurrent())
                 return;
-            if (args
+            const connectArgs = parseTelegramConnectArguments(args);
+            if (connectArgs.profileArgs
                 .trim()
                 .split(/\s+/)
                 .some((word) => /^as=/i.test(word))) {
-                ctx.ui.notify("Thread names are configured from Telegram, not from Pi commands.", "warning");
+                ctx.ui.notify(`Use ${TELEGRAM_CONNECT_NAME_FLAG} <Thread name> to name the Telegram Thread.`, "warning");
                 deps.updateStatus(ctx);
                 return;
             }
+            const connectThreadName = connectArgs.threadName;
+            if (connectThreadName !== undefined) {
+                if (!deps.connectThreadName) {
+                    ctx.ui.notify("Thread naming from /telegram-connect is unavailable. Use /name in the Telegram Thread.", "warning");
+                    deps.updateStatus(ctx);
+                    return;
+                }
+                const validationError = connectThreadName
+                    ? deps.connectThreadName.validate(connectThreadName)
+                    : TELEGRAM_CONNECT_NAME_USAGE;
+                if (validationError) {
+                    ctx.ui.notify(validationError, "error");
+                    deps.updateStatus(ctx);
+                    return;
+                }
+            }
             attempt = ++connectAttempt;
-            let profileName = parseTelegramProfileArg(args);
+            deps.connectThreadName?.cancel();
+            let profileName = parseTelegramProfileArg(connectArgs.profileArgs);
             intentId = deps.connectionIntent?.begin(ctx.cwd, profileName);
             try {
                 if (!profileName) {
@@ -689,8 +846,11 @@ export function registerTelegramBridgeCommands(pi, deps) {
                 else if (result?.message) {
                     ctx.ui.notify(result.message, "info");
                 }
-                if (!result || result.ok)
+                if (!result || result.ok) {
                     deps.queueAgentConnectionContext?.(true);
+                    if (connectThreadName)
+                        deps.connectThreadName?.request(ctx, connectThreadName);
+                }
                 deps.updateStatus(ctx);
             }
             catch (error) {
@@ -717,6 +877,7 @@ export function registerTelegramBridgeCommands(pi, deps) {
                 return;
             ++connectAttempt;
             deps.connectionIntent?.cancel();
+            deps.connectThreadName?.cancel();
             try {
                 const threadName = deps.getDisconnectThreadName?.();
                 if (threadName) {

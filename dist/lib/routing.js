@@ -1544,12 +1544,26 @@ export function createTelegramInboundRouteRuntime(deps) {
     const isOwnTemporaryChooser = (entry) => (pending) => pending.temporaryThread?.token === entry.token &&
         isDeepStrictEqual(pending.temporaryThread.source, entry.source);
     const hasOtherTemporaryThreadReroute = (target, own) => hasPendingRerouteForTarget(target, isOwnTemporaryChooser(own));
+    const getTemporaryThreadSourceScope = (frame) => {
+        if (!frame.target)
+            return undefined;
+        const ownInputs = Threads.getTelegramTemporaryThreadInputs(frame);
+        const required = [...new Set([
+                deps.getAdmissionJournalBinding?.(), frame.source.journalBindingKey, ...ownInputs.map(input => input.journalBindingKey),
+            ].filter((key) => !!key))];
+        const forwardedTab = frame.phase === "created" && frame.forwardProtocol === "one-shot-v1" &&
+            frame.completedInputs?.some(completed => frame.forwardedInputs?.some(issued => isDeepStrictEqual(issued, completed))) &&
+            Threads.isTelegramTemporaryThreadFullyResolved(frame)
+            ? { ...frame.source, createdAtMs: frame.createdAtMs } : undefined;
+        return { target: frame.target, required, ownInputs, forwardedTab };
+    };
     const applyThreadCleanupPlan = async (plan, assertExecutionCurrent, restoreCleanup, temporaryCleanup) => {
         assertExecutionCurrent?.();
         if ((restoreCleanup && restoreCleanup.routing?.cleanup !== "issued") ||
             (temporaryCleanup && !temporaryCleanup.cleanupIssued))
             return false;
         let protectedTarget = false, temporaryDeleteConfirmed = false, temporaryTransportUncertain = false;
+        const consumeSourceClearance = deps.withTemporaryThreadSourceClearance;
         deps.recordThreadReconciliationPlan?.(plan);
         const result = await ThreadReconciler.applyThreadReconciliationPlan(plan, {
             skipCloseBeforeDelete: (temporaryCleanup?.target?.chatId ?? 0) > 0,
@@ -1578,6 +1592,15 @@ export function createTelegramInboundRouteRuntime(deps) {
                             maxAttempts: 1,
                             retrySafety: "non-idempotent",
                             assertAuthority: assertExecutionCurrent,
+                            ...(method === "deleteForumTopic" && temporaryCleanup.phase === "created" ? {
+                                withRequestIssuance(issue) {
+                                    const scope = getTemporaryThreadSourceScope(temporaryCleanup);
+                                    if (!scope || !consumeSourceClearance || deps.withTemporaryThreadSourceClearance !== consumeSourceClearance ||
+                                        body.chat_id !== scope.target.chatId || body.message_thread_id !== scope.target.threadId)
+                                        throw new TelegramApi.TelegramApiAuthorityError(false);
+                                    return consumeSourceClearance(scope, issue);
+                                },
+                            } : {}),
                         });
                         assertExecutionCurrent?.();
                         if (result !== true)
@@ -1747,14 +1770,8 @@ export function createTelegramInboundRouteRuntime(deps) {
             temporary.some((entry) => ownTab(entry) &&
                 !!(entry.cancelledInputs?.length || entry.completedInputs?.length))) {
             try {
-                const required = [
-                    ...new Set([
-                        deps.getAdmissionJournalBinding?.(),
-                        ownTemporary.source.journalBindingKey,
-                        ...Threads.getTelegramTemporaryThreadInputs(ownTemporary).map((input) => input.journalBindingKey),
-                    ].filter((key) => !!key)),
-                ];
-                if (deps.inspectTemporaryThreadSources?.({ chatId: target.chatId, threadId: target.threadId }, required, Threads.getTelegramTemporaryThreadInputs(ownTemporary))?.length !== 0)
+                const scope = getTemporaryThreadSourceScope(ownTemporary);
+                if (!scope || deps.inspectTemporaryThreadSources?.(scope.target, scope.required, scope.ownInputs, scope.forwardedTab)?.length !== 0)
                     return true;
             }
             catch {

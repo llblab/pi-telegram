@@ -22,6 +22,23 @@ import { createTelegramTypingLoop, createTelegramTypingLoopStarter } from "../li
 import { createTelegramSessionContextStore } from "../lib/lifecycle.ts";
 import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
 
+test("Native issuance guards never delegate JSON or multipart requests to the follower bus", async () => {
+  let followerCalls = 0, guardCalls = 0;
+  const directRuntime = createDirectRuntime([]);
+  const api = createTelegramBusAwareApiRuntime({
+    directRuntime, ownsDirect: () => false,
+    async callFollowerApi() { followerCalls++; },
+  });
+  const options: TelegramApiCallOptions = {
+    withRequestIssuance(issue) { guardCalls++; return issue(); },
+  };
+  await assert.rejects(api.call("deleteForumTopic", { chat_id: 7, message_thread_id: 42 }, options),
+    { name: "TelegramApiAuthorityError", requestIssued: false });
+  await assert.rejects(api.callMultipart("sendDocument", { chat_id: "7" }, "document", "/unused", "fixture", options),
+    { name: "TelegramApiAuthorityError", requestIssued: false });
+  assert.deepEqual([followerCalls, guardCalls], [0, 0]);
+});
+
 test("Direct polling cannot retry a native request after its transport authority is lost", async () => {
   let owns = true, calls = 0, sleeps = 0;
   const previousFetch = globalThis.fetch;

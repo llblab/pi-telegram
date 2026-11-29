@@ -747,11 +747,38 @@ function withTelegramTransportDiagnostics(error, details) {
 }
 async function callTelegramWithRetry(method, request, options) {
     const assertAuthority = options?.assertAuthority;
+    const withRequestIssuance = options?.withRequestIssuance;
     let requestIssued = false;
-    const beforeRequest = () => {
+    const issueRequest = (issue) => {
         assertTelegramApiCallAuthority(assertAuthority, requestIssued);
-        requestIssued = true;
-        options?.onRequestIssued?.();
+        const issueNow = () => {
+            requestIssued = true;
+            options?.onRequestIssued?.();
+            return issue();
+        };
+        if (!withRequestIssuance)
+            return issueNow();
+        let open = true, entered = false, issued;
+        try {
+            const returned = withRequestIssuance(() => {
+                if (!open || entered)
+                    throw new TelegramApiAuthorityError(requestIssued);
+                entered = true;
+                return issued = issueNow();
+            });
+            if (!issued || returned !== issued) {
+                void Promise.resolve(returned).catch(() => { });
+                throw new TelegramApiAuthorityError(requestIssued);
+            }
+            return issued;
+        }
+        catch (error) {
+            void issued?.catch(() => { });
+            throw new TelegramApiAuthorityError(requestIssued, { cause: error });
+        }
+        finally {
+            open = false;
+        }
     };
     const retrySafe = options?.retrySafety === "safe" ||
         (options?.retrySafety !== "non-idempotent" &&
@@ -782,7 +809,7 @@ async function callTelegramWithRetry(method, request, options) {
         throwIfTelegramApiCallAborted(options?.signal);
         assertTelegramApiCallAuthority(assertAuthority, requestIssued);
         try {
-            const result = unwrapTelegramApiResult(method, await parseTelegramApiResponse(await callTelegramTransportRequest((family) => request(family, beforeRequest), retrySafe), method));
+            const result = unwrapTelegramApiResult(method, await parseTelegramApiResponse(await callTelegramTransportRequest((family) => request(family, issueRequest), retrySafe), method));
             const messageId = result && typeof result === "object" ? result.message_id : undefined;
             if (method === "sendDocument" && typeof messageId === "number" && Number.isSafeInteger(messageId) && messageId > 0)
                 options?.onArtifactMessageId?.(messageId);
@@ -859,15 +886,14 @@ function assertTelegramBotTokenConfigured(botToken) {
 export async function callTelegram(botToken, method, body, options) {
     const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
     try {
-        return await callTelegramWithRetry(method, async (family, beforeRequest) => {
+        return await callTelegramWithRetry(method, async (family, issueRequest) => {
             const encodedBody = JSON.stringify(body);
-            beforeRequest();
-            return telegramFetch(`${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`, {
+            return issueRequest(() => telegramFetch(`${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: encodedBody,
                 signal: options?.signal,
-            }, family);
+            }, family));
         }, options);
     }
     catch (error) {
@@ -895,28 +921,26 @@ export async function callTelegramMultipart(botToken, method, fields, fileField,
 }
 async function callTelegramBlobMultipart(configuredBotToken, method, fields, fileField, fileBlob, fileName, options) {
     try {
-        return await callTelegramWithRetry(method, async (family, beforeRequest) => {
+        return await callTelegramWithRetry(method, async (family, issueRequest) => {
             if (family) {
                 const multipart = await buildTelegramMultipartBody(fields, fileField, fileBlob, fileName);
-                beforeRequest();
-                return telegramFetch(`${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`, {
+                return issueRequest(() => telegramFetch(`${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`, {
                     method: "POST",
                     headers: { "content-type": multipart.contentType },
                     body: multipart.body,
                     signal: options?.signal,
-                }, family);
+                }, family));
             }
             const form = new FormData();
             for (const [key, value] of Object.entries(fields)) {
                 form.set(key, value);
             }
             form.set(fileField, fileBlob, fileName);
-            beforeRequest();
-            return telegramFetch(`${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`, {
+            return issueRequest(() => telegramFetch(`${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`, {
                 method: "POST",
                 body: form,
                 signal: options?.signal,
-            });
+            }));
         }, options);
     }
     catch (error) {
