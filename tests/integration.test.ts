@@ -11087,9 +11087,15 @@ for (const boundary of ["current", "context", "canonical", "local", "follower", 
           edits++; if (boundary.endsWith("owner-loss")) captured.session.set({ ...ctx }); return response(true);
         }
         if (testingInput && method === "editMessageText") {
-          callbackEdits++;
           const body = JSON.parse(String(init.body));
-          assert.equal(body.chat_id, 77); assert.equal(body.message_id, 99);
+          assert.equal(body.chat_id, 77);
+          // Connection notices are independent of the rename dialog's recipient effects.
+          if (body.message_id === 98) {
+            assert.ok(String(body.text).includes(" connected."));
+            return response({ message_id: 98 });
+          }
+          assert.equal(body.message_id, 99);
+          callbackEdits++;
           if (boundary.endsWith("edit-loss")) captured.session.set({ ...ctx });
           return response({ message_id: 99 });
         }
@@ -11101,6 +11107,7 @@ for (const boundary of ["current", "context", "canonical", "local", "follower", 
         }
         if (method === "sendMessage") {
           const body = JSON.parse(String(init.body));
+          if (String(body.text).includes(" connected.")) return response({ message_id: 98 });
           if (testingInput) {
             resultSends++; if (boundary.endsWith("result-loss")) captured.session.set({ ...ctx });
           }
