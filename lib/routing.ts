@@ -1421,6 +1421,14 @@ export type TelegramRoutedMessage = {
   Commands.TelegramCommandRuntimeMessage &
   Turns.TelegramTurnMessage;
 
+// Forwarded text belongs to the prompt, not to the operator's command surface.
+function operatorCommandText(messages: readonly TelegramRoutedMessage[]): string {
+  return messages.some(Media.isTelegramForwardedMessage) ? "" : Media.extractFirstTelegramMessageText(messages);
+}
+function parseInputCommand(messages: readonly TelegramRoutedMessage[]) {
+  return Commands.parseTelegramCommand(operatorCommandText(messages));
+}
+
 export type TelegramRoutedCallbackQuery = Updates.TelegramCallbackQuery &
   Menu.MenuCallbackQuery;
 
@@ -2231,9 +2239,7 @@ export function createTelegramInboundRouteRuntime<
     pending: PendingUnboundReroute,
   ): string | undefined =>
     pending.dispatchKind === "command"
-      ? Commands.parseTelegramCommand(
-          Media.extractFirstTelegramMessageText(pending.messages).trim(),
-        )?.name
+      ? parseInputCommand(pending.messages)?.name
       : undefined;
   /** Untouched by selection or dispatch, so the owner may still cancel and Restore may retain it. */
   const isPendingRerouteUntouched = (pending: PendingUnboundReroute): boolean =>
@@ -4793,9 +4799,7 @@ export function createTelegramInboundRouteRuntime<
   const getLiveRebindMenu = (messages: readonly TMessage[]) => {
     const command =
       messages.length === 1
-        ? Commands.parseTelegramCommand(
-            Media.extractFirstTelegramMessageText([...messages]),
-          )
+        ? parseInputCommand(messages)
         : undefined;
     const action = command && Commands.buildTelegramCommandAction(command.name);
     if (
@@ -4811,40 +4815,30 @@ export function createTelegramInboundRouteRuntime<
   };
   const getLiveRebindAbort = (messages: readonly TMessage[]) => {
     if (messages.length !== 1) return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     return command?.name === "abort" ? command : undefined;
   };
   const getLiveRebindNext = (messages: readonly TMessage[]) => {
     if (messages.length !== 1) return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     return command?.name === "next" ? command : undefined;
   };
   const getLiveRebindStop = (messages: readonly TMessage[]) => {
     if (messages.length !== 1 || !deps.cancelNextDispatchAnnouncement)
       return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     return command?.name === "stop" ? command : undefined;
   };
   const getLiveRebindHelp = (messages: readonly TMessage[]) => {
     if (messages.length !== 1) return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     return command?.name === "start" || command?.name === "help"
       ? command
       : undefined;
   };
   const getLiveRebindName = (messages: readonly TMessage[]) => {
     if (messages.length !== 1) return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     if (
       command?.name !== "name" ||
       (command.args.trim()
@@ -4864,25 +4858,19 @@ export function createTelegramInboundRouteRuntime<
       !deps.captureThreadNameRecipientAuthority
     )
       return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     return command?.name === "compact" || command?.name === "new"
       ? command
       : undefined;
   };
   const getLiveRebindContinue = (messages: readonly TMessage[]) => {
     if (messages.length !== 1) return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     return command?.name === "continue" ? command : undefined;
   };
   const getLiveRebindTemplate = (messages: readonly TMessage[]) => {
     if (messages.length !== 1) return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     if (
       !command ||
       reservedCommandNames().has(command.name) ||
@@ -4903,9 +4891,7 @@ export function createTelegramInboundRouteRuntime<
   };
   const getLiveRebindExtension = (messages: readonly TMessage[]) => {
     if (messages.length !== 1) return undefined;
-    const command = Commands.parseTelegramCommand(
-      Media.extractFirstTelegramMessageText([...messages]),
-    );
+    const command = parseInputCommand(messages);
     return command &&
       Commands.findTelegramExtensionCommand(command.name)?.selected
       ? command
@@ -4966,9 +4952,7 @@ export function createTelegramInboundRouteRuntime<
       followerJournal = liveFollower?.getJournalBindingKey;
     const commandName =
       !isLeader && selection.messages.length === 1
-        ? Commands.parseTelegramCommand(
-            Media.extractFirstTelegramMessageText([...selection.messages]),
-          )?.name
+        ? parseInputCommand(selection.messages)?.name
         : undefined;
     const selectedCommand = commandName
       ? { name: commandName, target: { ...target } }
@@ -9478,23 +9462,17 @@ export function createTelegramInboundRouteRuntime<
     const groupedExtension =
       pending.messages.length > 1 &&
       Commands.findTelegramExtensionCommand(
-        Commands.parseTelegramCommand(
-          Media.extractFirstTelegramMessageText(pending.messages),
-        )?.name,
+        parseInputCommand(pending.messages)?.name,
       );
     const groupedFollowerCommand =
       record.owner?.kind === "manual-follower" &&
       pending.messages.length > 1 &&
-      Commands.parseTelegramCommand(
-        Media.extractFirstTelegramMessageText(pending.messages),
-      );
+      parseInputCommand(pending.messages);
     // Follower syntax is shared; prepareLiveSelection asks the recipient's registry before freezing or saving.
     const selectedFollowerCommand =
       record.owner?.kind === "manual-follower" &&
       pending.messages.length === 1 &&
-      Commands.parseTelegramCommand(
-        Media.extractFirstTelegramMessageText(pending.messages),
-      );
+      parseInputCommand(pending.messages);
     if (
       parsed.useNewSlot &&
       useLiveRebind &&
@@ -11242,9 +11220,7 @@ export function createTelegramInboundRouteRuntime<
     }
     const command =
       messages.length === 1
-        ? getKnownTelegramAllTabCommand(
-            Media.extractFirstTelegramMessageText(messages).trim(),
-          )
+        ? getKnownTelegramAllTabCommand(messages)
         : undefined;
     const rerouteId = storePendingUnboundReroute(
       messages,
@@ -11363,10 +11339,8 @@ export function createTelegramInboundRouteRuntime<
     pendingUnboundRerouteMediaGroups.set(groupKey, { messages, timer });
     Updates.reportTelegramUpdateDeferred(message);
   };
-  const getKnownTelegramAllTabCommand = (
-    text: string,
-  ): Commands.ParsedTelegramCommand | undefined => {
-    const command = Commands.parseTelegramCommand(text);
+  const getKnownTelegramAllTabCommand = (messages: readonly TelegramRoutedMessage[]): Commands.ParsedTelegramCommand | undefined => {
+    const command = parseInputCommand(messages);
     if (!command) return undefined;
     if (reservedCommandNames().has(command.name)) return command;
     if (Commands.findTelegramExtensionCommand(command.name)) return command;
@@ -11436,6 +11410,8 @@ export function createTelegramInboundRouteRuntime<
   ): Promise<boolean> => {
     const message = messages[0];
     if (!message) return false;
+    if (messages.some(input => input.message_thread_id !== undefined))
+      throw new Error("An addressed Telegram input cannot open an All routing tab.");
     const updateIds = Updates.collectTelegramAdmissionSourceUpdateIds([
       ...messages,
     ]).sort((a, b) => a - b);
@@ -11592,6 +11568,10 @@ export function createTelegramInboundRouteRuntime<
       return true;
     }
     const target = entry.target;
+    if (openedNow) deps.recordRuntimeEvent?.("routing", "Routing tab prepared for input without a Thread address.", {
+      phase: "temporary-thread-addressless-input", updateId, forwarded: messages.some(Media.isTelegramForwardedMessage),
+      hasReply: !!message.reply_to_message, inputCount: messages.length,
+    });
     const records = getTelegramRoutableThreadRecords(
       deps.threadStore?.list() ?? [],
       deps.getLiveThreadTargets?.(),
@@ -11670,7 +11650,7 @@ export function createTelegramInboundRouteRuntime<
   };
   const dispatchCommandOrPrompt =
     Commands.createTelegramCommandOrPromptDispatcher<TMessage, TContext>({
-      extractRawText: Media.extractFirstTelegramMessageText,
+      extractRawText: operatorCommandText,
       assertExecutionCurrent(message) {
         Updates.assertTelegramUpdateExecutionCurrent(message);
       },
@@ -11678,7 +11658,7 @@ export function createTelegramInboundRouteRuntime<
         !Media.hasTelegramMessagesPromptContent(messages),
       consumeThreadNameInput: async (messages) => {
         const message = messages[0];
-        if (!message || messages.length !== 1) return false;
+        if (!message || messages.length !== 1 || Media.isTelegramForwardedMessage(message)) return false;
         const address = Updates.getTelegramMessageTarget(message);
         if (!address) return false;
         const target = { ...address },
@@ -12262,7 +12242,7 @@ export function createTelegramInboundRouteRuntime<
           records,
           deps.getLiveThreadTargets?.(),
         );
-        const command = getKnownTelegramAllTabCommand(text);
+        const command = getKnownTelegramAllTabCommand([message]);
         const [sourceUpdateId] =
           Updates.collectTelegramAdmissionSourceUpdateIds([message]);
         const presented =
@@ -12396,9 +12376,6 @@ export function createTelegramInboundRouteRuntime<
           await textDispatch.handleMessage(message as TMessage, ctx);
           return;
         }
-        const text = Media.extractFirstTelegramMessageText([
-          message as TMessage,
-        ]).trim();
         const instanceId = deps.getCurrentInstanceId?.();
         const leaderProfileKey = getLeaderTopicProfileKey(ctx, instanceId);
         const unboundTarget = {
@@ -12631,7 +12608,7 @@ export function createTelegramInboundRouteRuntime<
           );
           return;
         }
-        const command = getKnownTelegramAllTabCommand(text);
+        const command = getKnownTelegramAllTabCommand([message]);
         if (command && hasAnyRoutableThread) {
           await sendUnboundRerouteChooser(message as TMessage, ctx);
           return;

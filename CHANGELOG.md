@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## 0.61.1: Session Restore And Thread Routing Hotfix
+
+- `Inbound routing`: A passing update handler can no longer turn a private Thread message into All by changing its view. Forwarded slash text is a prompt with source attribution, not a bridge command. Grouped prompts reject mixed chat/Thread addresses; newly prepared routing tabs record a body-free missing-address diagnostic.
+- `Session restore`: Reopening a remembered session can restore its Thread even when the selected profile has no transport owner or its previous leader exited in a different directory. The same tab survives a change from leader to follower or vice versa when the former owner is proven gone. Automatic registration no longer borrows a neighbouring session’s tab. A retained binding cannot overwrite another session’s binding during transfer.
+
 ## 0.61.0: Forward Cleanup And Thread Naming
 
 - `Routing cleanup`: A successfully forwarded temporary Thread can clean itself up when older retained inputs are proven unrelated to that tab. Unknown or same-tab inputs still block removal. Recovery of an invalid final v1 journal segment now preserves previously confirmed cancellations. Archives stay intact and no queued work is replayed.

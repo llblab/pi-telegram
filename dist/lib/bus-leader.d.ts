@@ -8,6 +8,7 @@ import { type TelegramBusEnvelope, type TelegramBusLeaderQueueHandoffOffer, type
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import type { TelegramAttachmentSource } from "./media.ts";
 import * as Sync from "./sync.ts";
+import type { TelegramAutomaticStartup } from "./polling.ts";
 import { type TelegramTarget } from "./target.ts";
 import { type TelegramApiCallOptions, type TelegramBridgeApiRuntime } from "./telegram-api.ts";
 import * as ThreadReconciler from "./thread-reconciler.ts";
@@ -24,7 +25,7 @@ export interface TelegramBusLeaderRuntime<TContext> {
     }>;
     setThreadDisplayMode?: (mode: TelegramThreadDisplayMode) => Promise<void>;
     renameLeaderThread?: (threadName: string, expectedTarget?: Threads.TelegramTopicTargetRecord["target"], assertRecipientAuthority?: () => void) => Promise<Threads.TelegramTopicTargetRecord>;
-    startPolling: (ctx: TContext) => Promise<void>;
+    startPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
     stopPolling: () => Promise<void>;
     routeQueueHandoff: (input: TelegramBusLeaderQueueHandoffOffer) => Promise<TelegramBusEnvelope>;
 }
@@ -35,7 +36,7 @@ export interface TelegramBusFollowerLifecycleAnnouncement {
     text: string;
     parseMode: "HTML";
 }
-export interface TelegramBusLeaderTargetProvisionerDeps<TContext> {
+export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<TelegramBusFollowerTargetProvisionerDeps, "getLiveFollowers" | "isFollowerProcessAlive"> {
     getAllowedUserId: () => number | undefined;
     instanceId: string;
     getCwd?: (ctx: TContext) => string | undefined;
@@ -160,7 +161,7 @@ export interface TelegramBusLeaderRuntimeDeps<TContext> extends Omit<TelegramBus
     commitEndpointPublication?: (commit: () => void) => boolean;
     startPolling: (ctx: TContext) => void | Promise<void>;
     stopPolling: () => void | Promise<void>;
-    provisionLeaderTarget?: (ctx: TContext) => Promise<void> | void;
+    provisionLeaderTarget?: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void> | void;
     followerPruneIntervalMs?: number;
     /** Leader housekeeping after each current prune pass; throttling is the callee's concern. */
     afterFollowerPrune?: () => void;
@@ -188,7 +189,7 @@ export declare function createTelegramBusFollowerTargetProvisioner(deps: Telegra
 }) | undefined>;
 export declare function createTelegramBusFollowerDisconnectHandler(deps: TelegramBusFollowerDisconnectHandlerDeps): (follower: TelegramBusFollowerView) => Promise<void>;
 export declare function createTelegramBusFollowerConfirmedDeadHandler(deps: TelegramBusFollowerDisconnectHandlerDeps): (follower: TelegramBusFollowerView) => Promise<void>;
-export declare function createTelegramBusLeaderTargetProvisioner<TContext>(deps: TelegramBusLeaderTargetProvisionerDeps<TContext>): (ctx: TContext) => Promise<void>;
+export declare function createTelegramBusLeaderTargetProvisioner<TContext>(deps: TelegramBusLeaderTargetProvisionerDeps<TContext>): (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
 export declare function createTelegramBusLeaderApiProxy(deps: TelegramBusLeaderApiProxyDeps): (method: string, args: unknown[]) => Promise<unknown>;
 type TelegramBusFollowerMutationRunner = <T>(follower: {
     instanceId: string;

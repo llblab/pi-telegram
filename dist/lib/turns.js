@@ -436,6 +436,9 @@ function buildPreparedTelegramPromptTurn(options, images) {
     if (!firstMessage) {
         throw new Error("Missing Telegram message for turn creation");
     }
+    const target = getTelegramTurnTarget(firstMessage);
+    if (options.messages.some(message => message.chat.id !== target.chatId || message.message_thread_id !== target.threadId))
+        throw new Error("Cannot queue one Telegram prompt from different message targets.");
     const hasVoiceFile = options.files.some((f) => f.kind === "voice" || f.kind === "audio");
     const voiceReplyMode = options.voiceReplyMode ?? getTelegramVoiceReplyMode();
     const content = [
@@ -466,7 +469,7 @@ function buildPreparedTelegramPromptTurn(options, images) {
     return {
         kind: "prompt",
         chatId: firstMessage.chat.id,
-        target: getTelegramTurnTarget(firstMessage),
+        target,
         replyToMessageId: Reflect.get(firstMessage, REPLY_ANCHOR_SUPPRESSED) === true ? 0 : firstMessage.message_id,
         sourceMessageIds: collectTelegramMessageIds(options.messages),
         queueOrder: options.queueOrder,

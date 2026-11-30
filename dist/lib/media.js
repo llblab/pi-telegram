@@ -237,6 +237,9 @@ export function extractTelegramMessagesPromptText(messages) {
         return text;
     return appendTelegramReplyContext(text, buildTelegramReplyContextBlock(firstMessage));
 }
+export function isTelegramForwardedMessage(message) {
+    return message.forward_origin !== undefined || message.forward_from !== undefined || typeof message.forward_sender_name === "string";
+}
 export function extractFirstTelegramMessageText(messages) {
     return messages.map(extractTelegramMessageText).find(Boolean) ?? "";
 }

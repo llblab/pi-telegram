@@ -9,6 +9,7 @@ import { setTimeout as waitForTimeout } from "node:timers/promises";
 import {
   createTelegramPendingGroups,
   extractTelegramMessageText,
+  isTelegramForwardedMessage,
   type TelegramPendingGroup,
   type TelegramMessageForwardOrigin,
   type TelegramMessageUser,
@@ -87,16 +88,6 @@ function extractTelegramTextGroupText(
   return extractTelegramMessageText(message);
 }
 
-function isTelegramForwardedMessage(
-  message: TelegramTextGroupMessage,
-): boolean {
-  return (
-    message.forward_origin !== undefined ||
-    message.forward_from !== undefined ||
-    typeof message.forward_sender_name === "string"
-  );
-}
-
 function isTelegramTextGroupCommand(text: string): boolean {
   return text.trimStart().startsWith("/");
 }
@@ -156,7 +147,7 @@ function canAppendTelegramTextGroupMessage<
     message.message_id <=
       previous.message_id + TELEGRAM_TEXT_GROUP_MAX_MESSAGE_ID_GAP &&
     (text.length > 0 || isTelegramForwardedMessage(message)) &&
-    !isTelegramTextGroupCommand(text)
+    (isTelegramForwardedMessage(message) || !isTelegramTextGroupCommand(text))
   );
 }
 
@@ -298,7 +289,7 @@ export function createTelegramTextGroupController<
       const forwarded = isTelegramForwardedMessage(message);
       const existing = key ? groups.get(key) : undefined;
       const text = extractTelegramTextGroupText(message);
-      if (existing && isTelegramTextGroupClearingCommand(text))
+      if (existing && !forwarded && isTelegramTextGroupClearingCommand(text))
         groups.clearKey(key!);
       const candidatePosition: TelegramForwardCommentBatchPosition = forwarded
         ? "forward"
@@ -309,7 +300,7 @@ export function createTelegramTextGroupController<
         existingCandidate !== candidatePosition;
       const separateFromCandidate =
         existingCandidate === candidatePosition &&
-        !isTelegramTextGroupCommand(text);
+        (forwarded || !isTelegramTextGroupCommand(text));
       if (separateFromCandidate && existing) groups.closeBatch(key!);
       const forceStart =
         plannedStart ||

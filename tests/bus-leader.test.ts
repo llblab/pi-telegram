@@ -802,7 +802,7 @@ test("Follower recovery shortcuts preserve pending evidence under exact cleanup 
   }
 });
 
-for (const state of ["dead", "alive", "unknown", "registered", "other-session", "ambiguous", "unknown-runtime", "missing-liveness", "missing-registry"] as const) {
+for (const state of ["dead", "former-leader", "live-former-leader", "alive", "unknown", "registered", "other-session", "ambiguous", "unknown-runtime", "missing-liveness", "missing-registry"] as const) {
   test(`Cold restore-only follower reclaims the retained Thread after predecessor death (${state})`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-telegram-cold-follower-"));
     const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"), getNowMs: () => 1000 });
@@ -811,7 +811,9 @@ for (const state of ["dead", "alive", "unknown", "registered", "other-session", 
     const target = { chatId: 7, threadId: 42 }, oldRuntime = state === "unknown-runtime" ? "opaque-runtime" : "424242:1000";
     store.upsertWorkspaceBinding({ ...identity, target, slot: "S", threadName: "Signal", displayTitle: "Home", updatedAtMs: 1,
       journalBindingKeys: ["retained-journal"], journalSources: [{ sessionId: "session", recipientBindingKey: "manual:stable" }], journalBindingsComplete: true });
-    store.upsert({ profileKey: "manual:stable", owner: { kind: "manual-follower", instanceId: "stable" }, instanceId: oldRuntime,
+    const wasLeader = state === "former-leader" || state === "live-former-leader";
+    store.upsert({ profileKey: wasLeader ? "cwd:/repo" : "manual:stable",
+      owner: wasLeader ? { kind: "leader", cwd: "/repo", instanceId: oldRuntime } : { kind: "manual-follower", instanceId: "stable" }, instanceId: oldRuntime,
       target, slot: "S", threadName: "Signal", status: "active", createdAtMs: 1, updatedAtMs: 1 });
     if (state === "ambiguous") {
       store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/repo", 2, "session")!, target: { chatId: 7, threadId: 43 },
@@ -825,28 +827,57 @@ for (const state of ["dead", "alive", "unknown", "registered", "other-session", 
     const calls: Array<{ method: string; body: Record<string, unknown> }> = [];
     const provision = createTelegramBusFollowerTargetProvisioner({ topicTargetStore: store, getAllowedUserId: () => 7,
       getLiveFollowers: state === "missing-registry" ? undefined : registry.list,
-      isFollowerProcessAlive: state === "missing-liveness" ? undefined : (pid) => { assert.ok(pid === 424242 || pid === 424243); if (state === "unknown") throw new Error("PID metadata unavailable"); return state === "alive"; },
+      isFollowerProcessAlive: state === "missing-liveness" ? undefined : (pid) => { assert.ok(pid === 424242 || pid === 424243); if (state === "unknown") throw new Error("PID metadata unavailable"); return state === "alive" || state === "live-former-leader"; },
       async callApi<TResponse>(method: string, body: Record<string, unknown>) { calls.push({ method, body }); return true as TResponse; },
       getSyncState: () => ({}), setSyncState() {}, recordRuntimeEvent() {}, getNowMs: () => 1000 });
     try {
       const result = await provision({ instanceId: "successor", profileKey: "manual:successor", cwd: "/repo", sessionId: state === "other-session" ? "foreign" : "session",
         connectedAtMs: 1000 }, { existingWorkspaceBindingOnly: true });
-      if (state !== "dead" && state !== "other-session") {
+      if (state !== "dead" && state !== "former-leader") {
         assert.equal(result, undefined); assert.deepEqual(calls, []); assert.equal(readFileSync(join(dir, "state.json"), "utf8"), before);
       } else {
         assert.deepEqual(result, { ...target, slot: "S", threadName: "Signal" });
         assert.deepEqual(calls.map(call => call.method), ["sendMessage"]);
         assert.match(String(calls[0]!.body.text), /Instance <i>Home<\/i> connected/);
-        // A folder whose previous session is gone hands its Thread to the successor instead of leaving an orphan.
-        const successorSession = state === "other-session" ? "foreign" : "session";
-        assert.deepEqual(store.getWorkspaceBindingByTarget(target, successorSession)?.journalBindingKeys, ["retained-journal"]);
-        assert.equal(store.getWorkspaceBindingByTarget(target, successorSession)?.instanceSlot, "b");
+        assert.equal(store.list().find(record => record.target.threadId === 42)?.instanceId, "successor");
+        assert.deepEqual(store.getWorkspaceBindingByTarget(target, "session")?.journalBindingKeys, ["retained-journal"]);
+        assert.equal(store.getWorkspaceBindingByTarget(target, "session")?.instanceSlot, "b");
         assert.equal(store.listWorkspaceBindings().length, 1);
-        if (state === "other-session") assert.equal(store.getWorkspaceBindingByTarget(target, "session"), undefined);
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+test("Returning session keeps its detached tab beside a dead different-session follower", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-returning-session-")), path = join(dir, "state.json");
+  const store = createTelegramTopicTargetStore({ path });
+  const a = { chatId: 7, threadId: 41 }, b = { chatId: 7, threadId: 42 };
+  try {
+    for (const [session, target] of [["A", a], ["B", b]] as const) {
+      store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/repo", 0, session)!,
+        target, slot: session, threadName: session === "A" ? "Atlas" : "Briar", updatedAtMs: 1 });
+    }
+    store.upsert({ profileKey: "manual:B", owner: { kind: "manual-follower", instanceId: "B" },
+      instanceId: "424242:1000", target: b, status: "active", slot: "B", createdAtMs: 1, updatedAtMs: 1 });
+    await store.persist();
+    assert.equal(store.adoptWorkspaceThreadBindingForSession("/repo", "B", "A", b), false);
+    const observed: unknown[] = [];
+    const provision = createTelegramBusFollowerTargetProvisioner({ topicTargetStore: store, getAllowedUserId: () => 7,
+      getLiveFollowers: () => [], isFollowerProcessAlive: () => false, getSyncState: () => ({}), setSyncState() {},
+      async callApi<T>(method: string, body: Record<string, unknown>) {
+        assert.equal(method, "sendMessage"); observed.push(body.message_thread_id); return true as T;
+      }, recordRuntimeEvent() {} });
+    const returning = { instanceId: "777:2000", profileKey: "manual:new", cwd: "/repo", sessionId: "A", connectedAtMs: 2 };
+    const restore = { existingWorkspaceBindingOnly: true };
+    assert.equal(await provision({ ...returning, target: b }, restore), undefined);
+    assert.deepEqual(await provision(returning, restore), { ...a, slot: "A", threadName: "Atlas" });
+    assert.deepEqual(observed, [41]);
+    const disk = createTelegramTopicTargetStore({ path });
+    await disk.load();
+    assert.deepEqual(disk.getWorkspaceBinding("/repo", "a", "A")?.target, a);
+    assert.deepEqual(disk.getWorkspaceBinding("/repo", "a", "B")?.target, b);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 test("A new session in a folder with no live predecessor adopts the retained Thread", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-session-adoption-"));

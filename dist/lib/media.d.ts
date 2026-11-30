@@ -190,7 +190,8 @@ export declare function extractTelegramForwardContextText(message: TelegramMedia
 export declare function buildTelegramReplyContextBlock(message: TelegramMediaMessage, replyFiles?: Pick<DownloadedTelegramFile, "path">[], replyOutputs?: readonly string[]): string;
 export declare function extractTelegramMessagesText(messages: TelegramMediaMessage[]): string;
 export declare function extractTelegramMessagesPromptText(messages: TelegramMediaMessage[]): string;
-export declare function extractFirstTelegramMessageText(messages: TelegramMediaMessage[]): string;
+export declare function isTelegramForwardedMessage(message: Pick<TelegramMediaMessage, "forward_origin" | "forward_from" | "forward_sender_name">): boolean;
+export declare function extractFirstTelegramMessageText(messages: readonly TelegramMediaMessage[]): string;
 export declare function hasTelegramMessagesPromptContent(messages: TelegramMediaMessage[]): boolean;
 export declare function collectTelegramMessageIds(messages: TelegramMediaMessage[]): number[];
 export declare function getTelegramMediaGroupKey(message: TelegramMediaGroupMessage): string | undefined;

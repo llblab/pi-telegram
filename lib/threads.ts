@@ -5148,25 +5148,19 @@ export function createTelegramTopicTargetStore(
     );
     if (!sourceEntry) return false;
     const [sourceKey, sourceBinding] = sourceEntry;
-    const replacementIdentity = Array.from({
-      length: TELEGRAM_WORKSPACE_SLOTS.length,
-    })
-      .map((_, ordinal) =>
-        createTelegramWorkspaceBindingIdentityWithKey(
-          sourceBinding.cwd,
-          sourceBinding.workspaceKey,
-          ordinal,
-          sessionId,
-        ),
-      )
-      .find((identity) => identity?.instanceSlot === sourceBinding.instanceSlot);
-    if (
-      !replacementIdentity ||
-      replacementIdentity.instanceSlot !== sourceBinding.instanceSlot
-    )
-      return false;
+    const slotOrdinal = TELEGRAM_WORKSPACE_SLOTS.indexOf(sourceBinding.instanceSlot);
+    if (sourceBinding.instanceSlot.length !== 1 || slotOrdinal < 0) return false;
+    const replacementIdentity = createTelegramWorkspaceBindingIdentityWithKey(
+      cwd, sourceBinding.workspaceKey, slotOrdinal, sessionId,
+    );
+    if (!replacementIdentity) return false;
+    const destinationKey = getWorkspaceBindingMapKey(replacementIdentity);
+    // A successor which already has its own tab is not an adoption destination.
+    for (const binding of workspaceBindings.values()) {
+      if (binding.cwd === cwd && binding.sessionId === sessionId) return false;
+    }
     workspaceBindings.delete(sourceKey);
-    workspaceBindings.set(getWorkspaceBindingMapKey(replacementIdentity), {
+    workspaceBindings.set(destinationKey, {
       ...sourceBinding,
       ...replacementIdentity,
       updatedAtMs: getNowMs(),
@@ -8273,7 +8267,8 @@ export function createTelegramTopicTargetStore(
         });
         return { ...claimedIdentity };
       };
-      if (options?.existingBindingOnly) {
+      // A free earlier ordinal is not a reason to give a returning session a second tab.
+      if (normalizedSessionId || options?.existingBindingOnly) {
         const candidates = Array.from(workspaceBindings.values())
           .filter(
             (binding) =>
@@ -8297,7 +8292,7 @@ export function createTelegramTopicTargetStore(
           });
           if (claimed) return claimed;
         }
-        if (!legacyRecord) return undefined;
+        if (options?.existingBindingOnly && !legacyRecord) return undefined;
       }
       if (targetBinding) {
         const claimed = claimIdentity({

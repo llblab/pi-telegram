@@ -1289,18 +1289,23 @@ test(`Automatic leader eligibility requires remembered Thread continuity (${mode
     hasRememberedWorkspaceBinding: () => binding, stopFollowerRegistration() {}, recordEvent() {},
   });
   assert.equal(await ports.canAutoStartSession(TEST_CONTEXT), remembered || mode === "disabled");
+  assert.equal(await ports.canAutoStartSession(TEST_CONTEXT, "exact-thread"), remembered);
+  if (mode !== "enabled") {
+    await assert.rejects(ports.startPolling(TEST_CONTEXT, { automaticStartup: "exact-thread" }), /confirmed Threaded Mode/);
+    assert.equal(starts + classic, 0);
+  }
   if (!remembered && mode !== "disabled") {
-    await assert.rejects(ports.startPolling(TEST_CONTEXT, { restoreWorkspaceOnly: true }), /remembered session binding/u);
+    await assert.rejects(ports.startPolling(TEST_CONTEXT, { automaticStartup: "same-cwd" }), /remembered session binding/u);
     assert.equal(starts, 0); assert.equal(classic, 0);
   } else {
-    await ports.startPolling(TEST_CONTEXT, { restoreWorkspaceOnly: true });
+    await ports.startPolling(TEST_CONTEXT, { automaticStartup: "same-cwd" });
     assert.equal(starts + classic, 1);
     await ports.stopPolling();
   }
   if (remembered && mode === "enabled") {
     assert.equal(await ports.canAutoStartSession(TEST_CONTEXT), true);
     loseDuringProbe = true;
-    await assert.rejects(ports.startPolling(TEST_CONTEXT, { restoreWorkspaceOnly: true }), /remembered session binding/u);
+    await assert.rejects(ports.startPolling(TEST_CONTEXT, { automaticStartup: "same-cwd" }), /remembered session binding/u);
     assert.equal(starts, 1, "Preflight cannot lend a later missing binding to provisioning");
   }
   await ports.stopPolling();

@@ -3892,6 +3892,18 @@ test("Workspace capacity protects all 26 live claims instead of extending or evi
   assert.equal(store.claimWorkspaceIdentity("/overflow", "overflow")?.slot, "M");
 });
 
+test("A returning session reuses its binding before taking a vacant earlier ordinal", () => {
+  const store = createTelegramTopicTargetStore({ path: "/unused/state.json" });
+  const saved = createTelegramWorkspaceBindingIdentity("/repo", 1, "returning")!;
+  store.upsertWorkspaceBinding({ ...saved, target: { chatId: 7, threadId: 42 }, slot: "S", updatedAtMs: 1 });
+  for (const existingBindingOnly of [false, true]) {
+    assert.equal(store.claimWorkspaceIdentity("/repo", "new-instance", undefined, {
+      sessionId: "returning", existingBindingOnly,
+    })?.bindingKey, saved.bindingKey);
+    store.releaseWorkspaceClaim("new-instance");
+  }
+});
+
 test("Workspace restore-only claims reuse bindings without allocating new identities", () => {
   const store = createTelegramTopicTargetStore({ path: "/unused/state.json" });
 

@@ -68,7 +68,7 @@ test("Text group helper delays likely split messages and appends quick continuat
   assert.deepEqual(dispatched, ["ctx:long-enough|tail-rebound"]);
 });
 
-test("Text group controller coalesces same-batch forward comments and bounds ordinary text delay", async () => {
+for (const forwardedText of ["Пересланный текст", "/stop"]) test(`Text group controller keeps a comment with its forwarded content (${forwardedText})`, async () => {
   const timers: Array<{
     active: boolean;
     callback: () => void;
@@ -90,7 +90,7 @@ test("Text group controller coalesces same-batch forward comments and bounds ord
     },
   });
   const comment = createMessage(10, "Посмотри на это");
-  const forwarded = createMessage(11, "Пересланный текст", {
+  const forwarded = createMessage(11, forwardedText, {
     forward_origin: { type: "user" },
   });
   controller.prepareUpdateBatch([
@@ -121,7 +121,7 @@ test("Text group controller coalesces same-batch forward comments and bounds ord
   assert.equal(timers[1]?.delay, 0);
   timers[1]?.callback();
   await Promise.resolve();
-  assert.deepEqual(dispatched, ["Посмотри на это|Пересланный текст"]);
+  assert.deepEqual(dispatched, [`Посмотри на это|${forwardedText}`]);
 
   assert.equal(
     controller.queueMessage({

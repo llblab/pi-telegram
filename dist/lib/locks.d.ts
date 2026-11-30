@@ -4,7 +4,7 @@
  * Owns filesystem authority, private kernel admission, atomic runtime-section publication and Telegram bridge ownership semantics
  */
 import { renameSync } from "node:fs";
-import { type TelegramFollowerRegistrationOptions, type TelegramFollowerRegistrationResult } from "./polling.ts";
+import { type TelegramAutomaticStartup, type TelegramFollowerRegistrationOptions, type TelegramFollowerRegistrationResult } from "./polling.ts";
 export declare const TELEGRAM_LOCK_KEY = "default";
 export declare const TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS = 8000;
 export declare const TELEGRAM_OWNERSHIP_CHECK_MS = 1000;
@@ -63,6 +63,8 @@ interface TelegramLockAcquireOptions {
     force?: boolean;
     expectedOwner?: TelegramLockEntry;
     election?: boolean;
+    /** Automatic resume may replace only this absent/dead observation, never a quiet live PID. */
+    automaticResume?: boolean;
     /** Bus-proven unresponsive owner: treated as stale only while it is still exactly the current owner. */
     unresponsiveOwner?: TelegramLockEntry;
 }
@@ -312,7 +314,7 @@ interface TelegramLockedPollingStartOptions {
     force?: boolean;
     forceFreshLeaderThread?: boolean;
     /** Automatic stale-owner recovery cannot provision an unremembered Thread. */
-    restoreWorkspaceOnly?: true;
+    automaticStartup?: TelegramAutomaticStartup;
     requestedThreadName?: string;
     election?: {
         expectedOwner?: TelegramLockEntry;
@@ -367,7 +369,7 @@ interface TelegramLockedPollingRuntimeDeps<TContext extends TelegramLockContext>
     getBotTokenDiagnostic?: () => string | undefined;
     canStartPolling?: (ctx: TContext) => boolean;
     /** Read-only session eligibility before replacing stale transport continuity. */
-    canAutoStartSession?: (ctx: TContext) => Promise<boolean>;
+    canAutoStartSession?: (ctx: TContext, mode: TelegramAutomaticStartup) => Promise<boolean>;
     isContextCurrent?: (ctx: TContext) => boolean;
     /** Actual session identity from the host owner; captured at polling startup, never synthesized by Delivery. */
     getSessionId?: (ctx: TContext) => string | undefined;
