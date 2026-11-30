@@ -36,6 +36,7 @@ export interface TelegramBusFollowerLifecycleAnnouncement {
     text: string;
     parseMode: "HTML";
 }
+type TelegramConnectedNoticePublisher = (instanceId: string, notice: TelegramBusFollowerLifecycleAnnouncement, options?: TelegramApiCallOptions) => Promise<void>;
 export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<TelegramBusFollowerTargetProvisionerDeps, "getLiveFollowers" | "isFollowerProcessAlive"> {
     getAllowedUserId: () => number | undefined;
     instanceId: string;
@@ -44,6 +45,7 @@ export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<T
     getTelegramProfile?: () => string | undefined;
     shouldForceFreshUnnamed?: () => boolean;
     getRequestedThreadName?: () => string | undefined;
+    publishConnectedNotice?: TelegramConnectedNoticePublisher;
     resolveInitialWorkspaceDisplayTitle?: (binding: Threads.TelegramWorkspaceDisplayBinding) => string | undefined;
     topicTargetStore: Threads.TelegramTopicTargetStore;
     callApi: <TResponse>(method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions) => Promise<TResponse>;
@@ -66,6 +68,7 @@ export interface TelegramBusFollowerTargetProvisionerDeps {
     getAllowedUserId: () => number | undefined;
     getLiveFollowers?: () => readonly TelegramBusFollowerView[];
     isFollowerProcessAlive?: (pid: number) => boolean;
+    publishConnectedNotice?: TelegramConnectedNoticePublisher;
     topicTargetStore: Threads.TelegramTopicTargetStore;
     callApi: <TResponse>(method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions) => Promise<TResponse>;
     getCurrentLeaderEpoch?: () => number | string | undefined;

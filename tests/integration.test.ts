@@ -6627,6 +6627,84 @@ test(`Production connect --name keeps rename scoped to the current attempt (${ar
   }
 }, 25000);
 
+for (const artifact of ["source", "compiled"] as const)
+for (const role of ["leader", "follower"] as const)
+test(`Production connect --name updates the exact connected notice (${artifact}/${role})`, async t => {
+  await isolateRetainedRuntimeAgentFixture(t);
+  const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
+  const leader = createRuntimePiHarness(), follower = createRuntimePiHarness();
+  const leaderCtx = createRuntimeExtensionContext({ cwd: join(dir, "Project Alpha"), sessionManager: { getSessionId: () => "notice-leader" } });
+  const followerCtx = createRuntimeExtensionContext({ cwd: join(dir, "Project Beta"), sessionManager: { getSessionId: () => "notice-follower" } });
+  const root = role === "leader" ? leader : follower, ctx = role === "leader" ? leaderCtx : followerCtx;
+  const target = role === "leader" ? 41 : 42;
+  const named = Promise.withResolvers<void>(), refused = Promise.withResolvers<void>();
+  const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const announcements: Record<string, unknown>[] = [], edits: Record<string, unknown>[] = [];
+  const requested = "Manual & exact";
+  let creations = 0, polls = 0;
+  Object.assign(ctx.ui, { notify(text: string) {
+    if (text === `Telegram Thread named "${requested}".`) named.resolve();
+    if (text.startsWith("Telegram Thread name was not applied:")) refused.resolve();
+  } });
+  const respond: typeof fetch = async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {};
+    const ok = createRuntimeTelegramApiResponse;
+    if (method === "getMe") return ok({ id: 123, has_topics_enabled: true });
+    if (method === "createForumTopic") return ok({ message_thread_id: 40 + ++creations });
+    if (method === "getUpdates") {
+      if (++polls === 1) return ok([]);
+      return new Promise<Response>((_, reject) => {
+        const stop = () => reject(new DOMException("fixture stop", "AbortError"));
+        if (init?.signal?.aborted) stop(); else init?.signal?.addEventListener("abort", stop, { once: true });
+      });
+    }
+    if (method === "sendMessage" && String(body.text).includes("connected.")) {
+      announcements.push(body);
+      if (body.message_thread_id === target) {
+        sent.resolve();
+        // The follower can finish the rename before Telegram acknowledges its original notice.
+        if (role === "follower") await release.promise;
+      }
+      return ok({ message_id: 100 + Number(body.message_thread_id) });
+    }
+    if (method === "editMessageText") edits.push(body);
+    if (method === "editForumTopic" && body.name === "Refused")
+      return createRuntimeTelegramApiErrorResponse(400, "fixture rejected rename");
+    return ok(true);
+  };
+  const restoreFetch = setTestFetch(respond), restoreHttps = setTelegramApiHttpsFetchForTesting(respond);
+  try {
+    await config.write({ botToken: "123:fixture-connect-notice", botId: 123, allowedUserId: 77,
+      threads: { automaticCleanup: false, displayMode: "directory-title" } });
+    await writeRuntimeTelegramLocks({});
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(leader.pi);
+    await leader.handlers.get("session_start")?.({}, leaderCtx);
+    if (role === "follower") {
+      await leader.commands.get("telegram-connect")!.handler("", leaderCtx);
+      await waitForCondition(() => polls >= 2, 5000);
+      extension(follower.pi);
+      await follower.handlers.get("session_start")?.({}, followerCtx);
+    }
+    await root.commands.get("telegram-connect")!.handler(`--name ${requested}`, ctx);
+    await Promise.race([Promise.all([sent.promise, named.promise]), waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("No connected notice or manual rename"))]);
+    release.resolve();
+    await waitForCondition(() => edits.length > 0, 5000);
+    assert.equal(announcements.filter(row => row.message_thread_id === target).length, 1);
+    assert.equal(announcements.some(row => String(row.text).includes(role === "leader" ? "Project Alpha" : "Project Beta")), true);
+    assert.deepEqual(edits.map(row => [row.chat_id, row.message_id, row.text]), [[77, 100 + target, "<b>📡 Instance <i>Manual &amp; exact</i> connected.</b>"]]);
+    await root.commands.get("telegram-connect")!.handler("--name Refused", ctx);
+    await Promise.race([refused.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("No rename refusal"))]);
+    assert.equal(edits.some(row => String(row.text).includes("Refused")), false);
+  } finally {
+    release.resolve();
+    try {
+      await follower.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, followerCtx);
+      await leader.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, leaderCtx);
+    } finally { restoreHttps(); restoreFetch(); }
+  }
+}, 25000);
+
 test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-connect ownership", async (t) => {
   await isolateRetainedRuntimeAgentFixture(t);
   const telegramConfig = await createRuntimeTelegramConfigFixture();
@@ -11009,9 +11087,15 @@ for (const boundary of ["current", "context", "canonical", "local", "follower", 
           edits++; if (boundary.endsWith("owner-loss")) captured.session.set({ ...ctx }); return response(true);
         }
         if (testingInput && method === "editMessageText") {
-          callbackEdits++;
           const body = JSON.parse(String(init.body));
-          assert.equal(body.chat_id, 77); assert.equal(body.message_id, 99);
+          assert.equal(body.chat_id, 77);
+          // Connection notices are independent of the rename dialog's recipient effects.
+          if (body.message_id === 98) {
+            assert.ok(String(body.text).includes(" connected."));
+            return response({ message_id: 98 });
+          }
+          assert.equal(body.message_id, 99);
+          callbackEdits++;
           if (boundary.endsWith("edit-loss")) captured.session.set({ ...ctx });
           return response({ message_id: 99 });
         }
@@ -11023,6 +11107,7 @@ for (const boundary of ["current", "context", "canonical", "local", "follower", 
         }
         if (method === "sendMessage") {
           const body = JSON.parse(String(init.body));
+          if (String(body.text).includes(" connected.")) return response({ message_id: 98 });
           if (testingInput) {
             resultSends++; if (boundary.endsWith("result-loss")) captured.session.set({ ...ctx });
           }

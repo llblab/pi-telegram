@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.61.2: Connected Thread Name Hotfix
+
+- `Thread naming`: A confirmed manual name from `/telegram-connect --name` now reaches the `Instance … connected` notice as well as the tab. The bridge edits the current notice in place, including when rename finishes before the notice is acknowledged. Failed renames and notices from earlier runtimes are not rewritten.
+
 ## 0.61.1: Session Restore And Thread Routing Hotfix
 
 - `Inbound routing`: A passing update handler can no longer turn a private Thread message into All by changing its view. Forwarded slash text is a prompt with source attribution, not a bridge command. Grouped prompts reject mixed chat/Thread addresses; newly prepared routing tabs record a body-free missing-address diagnostic.

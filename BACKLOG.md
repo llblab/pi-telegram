@@ -183,7 +183,7 @@ A target-scoped reply refusal cannot prove that a command made no prior effects.
 
 ## Name the connected Thread from Pi
 
-- [ ] Qualify `/telegram-connect [profile] --name <Thread name>` on the corrected release head. The initial Windows integration run refused both leader variants before HTTP: Pi supplied a host-spelled CWD but the name recipient compared it directly with the normalized Workspace directory. The equivalent-spelling regression reproduces that refusal locally; the correction must also keep a different Workspace refused. Preserve the original CI result and require fresh supported-platform CI. Separately check a real leader and follower on disposable Threads during operator-controlled acceptance.
+- [ ] Qualify `/telegram-connect [profile] --name <Thread name>` on the corrected release head. The initial Windows integration run refused both leader variants before HTTP: Pi supplied a host-spelled CWD but the name recipient compared it directly with the normalized Workspace directory. The equivalent-spelling regression reproduces that refusal locally; the correction must also keep a different Workspace refused. Preserve the original CI result and require fresh supported-platform CI. Separately check a real leader and follower on disposable Threads during operator-controlled acceptance: the manual title and current `Instance … connected` notice converge in Directory Title mode without a duplicate notice.
 
 ## Follower liveness under leader load
 
