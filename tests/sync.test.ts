@@ -713,6 +713,26 @@ test("Leader Workspace recovery publishes the canonical retained slot for the ex
   }
 });
 
+test("Exact-thread leader resume recovers a non-first binding and never provisions on refusal", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-exact-thread-")), path = join(dir, "state.json");
+  const store = createTelegramTopicTargetStore({ path });
+  const target = { chatId: 7, threadId: 42 };
+  try {
+    store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/repo", 1, "A")!,
+      target, slot: "B", threadName: "Briar", updatedAtMs: 1 });
+    await store.persist();
+    const deps = { automaticStartup: "exact-thread" as const, getAllowedUserId: () => 7, cwd: "/repo", instanceId: "42:2",
+      topicTargetStore: store, async callApi<T>(): Promise<T> { return assert.fail("No fresh provisioning"); }, recordEvent() {} };
+    await assert.rejects(ensureTelegramLeaderThreadBinding({ ...deps, sessionId: "other" }), /binding is unavailable/);
+    await assert.rejects(ensureTelegramLeaderThreadBinding({ ...deps, sessionId: "A" }), /could not be restored/);
+    let probes = 0;
+    const result = await ensureTelegramLeaderThreadBinding({ ...deps, sessionId: "A",
+      async probeWorkspaceBinding(binding) { assert.deepEqual(binding.target, target); probes++; } });
+    assert.equal(probes, 1); assert.deepEqual(result?.target, target); assert.equal(result?.slot, "B");
+    assert.equal(store.listWorkspaceBindings().length, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("Leader Workspace recovery commits claim-assigned legacy slots before activation", async () => {
   for (const duplicate of [false, true]) {
     const dir = await mkdtemp(join(tmpdir(), "pi-telegram-leader-slot-migration-"));

@@ -5169,6 +5169,31 @@ for (const ownsReadable of [true, false]) test(`Locked polling runtime records r
   assert.match(runtimeEvents[0]?.message ?? "", /EPERM/);
 });
 
+test("Automatic resume never takes a quiet live owner or one replaced during eligibility", async () => {
+  const temp = createTempLockPath();
+  const stale = { pid: 99, cwd: "/other", heartbeatMs: 1 };
+  const writeOwner = (owner: typeof stale | undefined) =>
+    writeFileSync(temp.path, JSON.stringify(owner ? { [TELEGRAM_LOCK_KEY]: owner } : {}));
+  try {
+    const alive = new Set([99]);
+    const lock = createTelegramLockRuntime({ locksPath: temp.path, pid: 10,
+      isProcessAlive: pid => alive.has(pid), staleHeartbeatMs: 1, getNowMs: () => 100 });
+    writeOwner(stale);
+    const seen = lock.getState();
+    assert.equal(seen.kind, "stale");
+    const attempt = () => lock.acquire({ cwd: "/repo" }, { automaticResume: true, expectedOwner: stale });
+    assert.equal(attempt().ok, false);
+    alive.clear();
+    writeOwner({ ...stale, pid: 88 });
+    assert.equal(attempt().ok, false);
+    assert.equal(lock.acquire({ cwd: "/repo" }, { automaticResume: true }).ok, false);
+    writeOwner(undefined);
+    assert.equal(attempt().ok, false);
+    writeOwner(stale);
+    assert.equal(attempt().ok, true);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
 test("Automatic startup cannot carry a reused context across awaited session eligibility", async () => {
   const temp = createTempLockPath(), entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const ctx = { cwd: "/repo", sessionId: "A" };

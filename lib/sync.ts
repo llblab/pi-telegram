@@ -29,6 +29,7 @@ import {
   runWithTelegramWorkspaceAdmissionsAsync,
   type TelegramWorkspaceAdmissionLedger,
 } from "./workspace-admission.ts";
+import type { TelegramAutomaticStartup } from "./polling.ts";
 import { normalizeTelegramWorkspacePath } from "./workspace-identity.ts";
 import { TelegramWorkspaceSlotUnavailableError } from "./workspace-slots.ts";
 
@@ -48,6 +49,8 @@ export type TelegramSyncWorkspaceOperationRunner = <T>(
 ) => Promise<T>;
 
 export interface TelegramLeaderThreadSyncDeps {
+  automaticStartup?: TelegramAutomaticStartup;
+  deadWorkspacePredecessor?: (cwd: string, sessionId: string) => string | undefined;
   getAllowedUserId: () => number | undefined;
   instanceId: string;
   cwd?: string;
@@ -820,6 +823,9 @@ export async function ensureTelegramLeaderThreadBinding(
   const normalizedLeaderCwd = deps.cwd
     ? normalizeTelegramWorkspacePath(deps.cwd)
     : undefined;
+  if (deps.automaticStartup === "exact-thread" && (!normalizedLeaderCwd || !deps.sessionId)) {
+    throw new Error("Telegram remembered session binding is unavailable.");
+  }
   const leaderOwner = {
     kind: "leader" as const,
     cwd: normalizedLeaderCwd,
@@ -838,14 +844,20 @@ export async function ensureTelegramLeaderThreadBinding(
   }
   const legacyLeaderRecord =
     deps.topicTargetStore.getByProfileKey(leaderProfileKey);
+  const deadPredecessor = normalizedLeaderCwd && deps.sessionId
+    ? deps.deadWorkspacePredecessor?.(normalizedLeaderCwd, deps.sessionId) : undefined;
+  // A retained row alone cannot authorize automatic takeover from a different process.
+  const previousInstanceId = deadPredecessor ?? (!deps.automaticStartup ||
+    isSameTelegramProcessInstance(legacyLeaderRecord?.instanceId, deps.instanceId) ? legacyLeaderRecord?.instanceId : undefined);
   let capacityUnavailable = false;
   const workspaceIdentity = normalizedLeaderCwd
     ? deps.topicTargetStore.claimWorkspaceIdentity(
         normalizedLeaderCwd,
         deps.instanceId,
-        legacyLeaderRecord?.instanceId,
+        previousInstanceId,
         {
           sessionId: deps.sessionId,
+          existingBindingOnly: !!deps.automaticStartup,
           provisionProfileKey: leaderProfileKey,
           onCapacityUnavailable() {
             capacityUnavailable = true;
@@ -854,6 +866,7 @@ export async function ensureTelegramLeaderThreadBinding(
       )
     : undefined;
   if (deps.cwd && !workspaceIdentity) {
+    if (deps.automaticStartup) throw new Error("Telegram remembered session binding is unavailable.");
     if (capacityUnavailable) throw new TelegramWorkspaceSlotUnavailableError();
     throw new Error("Telegram Workspace identity is already claimed.");
   }
@@ -970,6 +983,7 @@ export async function ensureTelegramLeaderThreadBinding(
         ));
     if (
       recoverableWorkspaceBinding &&
+      (!deps.automaticStartup || recoverableWorkspaceBinding.target.chatId === deps.getAllowedUserId()) &&
       !unavailableTargetKeys.has(recoverableTargetKey ?? "") &&
       (!deps.forceFreshUnnamed || recoverableWorkspaceBinding.threadName) &&
       (sameProcessWorkspaceBinding || deps.probeWorkspaceBinding)
@@ -1042,6 +1056,7 @@ export async function ensureTelegramLeaderThreadBinding(
         return recovered;
       }
     }
+    if (deps.automaticStartup === "exact-thread") throw new Error("Telegram remembered session Thread could not be restored.");
     const priorTargets = deps.topicTargetStore.list().filter((record) => {
       return (
         record.instanceId === deps.instanceId &&

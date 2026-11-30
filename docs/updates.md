@@ -37,7 +37,7 @@ Participating workers with a complete native journal binding additionally retain
 Each handler returns one of:
 
 - `"consume"` — `pi-telegram` skips its default routing for this update.
-- `"pass"` or `void` / `undefined` — `pi-telegram` routes the update normally. Other handlers registered after this one still run for the same update.
+- `"pass"` or `void` / `undefined` — `pi-telegram` routes the update normally. Other handlers registered after this one still run for the same update. For ordinary private messages and edits, interceptors share a detached view; changing it cannot strip or replace the original address or forwarded content used by built-in routing.
 
 The first handler that returns `"consume"` wins; later handlers are not called for that update. An [opt-in group reply](./delivery.md#replies-to-a-group-message) that claims its original update suppresses default routing even if the companion returns `"pass"`.
 

@@ -473,8 +473,12 @@ export function extractTelegramMessagesPromptText(
   );
 }
 
+export function isTelegramForwardedMessage(message: Pick<TelegramMediaMessage, "forward_origin" | "forward_from" | "forward_sender_name">): boolean {
+  return message.forward_origin !== undefined || message.forward_from !== undefined || typeof message.forward_sender_name === "string";
+}
+
 export function extractFirstTelegramMessageText(
-  messages: TelegramMediaMessage[],
+  messages: readonly TelegramMediaMessage[],
 ): string {
   return messages.map(extractTelegramMessageText).find(Boolean) ?? "";
 }

@@ -45,7 +45,7 @@ import {
   recordTelegramSyncBlock,
 } from "./loop-lag.ts";
 import { isProcessAlive } from "./process-identity.ts";
-import { TelegramFollowerRegistrationCancelledError, type TelegramFollowerRegistrationOptions, type TelegramFollowerRegistrationResult } from "./polling.ts";
+import { TelegramFollowerRegistrationCancelledError, type TelegramAutomaticStartup, type TelegramFollowerRegistrationOptions, type TelegramFollowerRegistrationResult } from "./polling.ts";
 import { isWireRecord as runtimeStateRecord } from "./wire.ts";
 import { delayTelegramBusTransportRetry, TELEGRAM_BUS_REGISTRATION_RETRY } from "./bus-transport.ts";
 
@@ -158,6 +158,8 @@ interface TelegramLockAcquireOptions {
   force?: boolean;
   expectedOwner?: TelegramLockEntry;
   election?: boolean;
+  /** Automatic resume may replace only this absent/dead observation, never a quiet live PID. */
+  automaticResume?: boolean;
   /** Bus-proven unresponsive owner: treated as stale only while it is still exactly the current owner. */
   unresponsiveOwner?: TelegramLockEntry;
 }
@@ -2196,6 +2198,13 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
             changed: false,
           };
         const current = parseTelegramLockEntry(locks[effectiveKey]);
+        if (acquireOptions.automaticResume) {
+          const expected = acquireOptions.expectedOwner;
+          if (current && (!hasSameLockOwner(current, expected) || isAlive(current.pid)))
+            return { result: { ok: false, lock: current } as const, changed: false };
+          if (!current && expected)
+            return { result: { ok: false, lock: expected } as const, changed: false };
+        }
         const observedState = getLockState(
           current,
           pid,
@@ -2536,7 +2545,7 @@ interface TelegramLockedPollingStartOptions {
   force?: boolean;
   forceFreshLeaderThread?: boolean;
   /** Automatic stale-owner recovery cannot provision an unremembered Thread. */
-  restoreWorkspaceOnly?: true;
+  automaticStartup?: TelegramAutomaticStartup;
   requestedThreadName?: string;
   election?: { expectedOwner?: TelegramLockEntry; unresponsive?: boolean };
   onAcquired?: () => Promise<void> | void;
@@ -2592,7 +2601,7 @@ interface TelegramLockedPollingRuntimeDeps<
   getBotTokenDiagnostic?: () => string | undefined;
   canStartPolling?: (ctx: TContext) => boolean;
   /** Read-only session eligibility before replacing stale transport continuity. */
-  canAutoStartSession?: (ctx: TContext) => Promise<boolean>;
+  canAutoStartSession?: (ctx: TContext, mode: TelegramAutomaticStartup) => Promise<boolean>;
   isContextCurrent?: (ctx: TContext) => boolean;
   /** Actual session identity from the host owner; captured at polling startup, never synthesized by Delivery. */
   getSessionId?: (ctx: TContext) => string | undefined;
@@ -3202,8 +3211,11 @@ export function createTelegramLockedPollingRuntime<
       if (!canStartPolling(ctx)) return;
       const ownsCurrentLock = deps.lock.owns(ctx);
       const state = ownsCurrentLock ? undefined : deps.lock.getState();
-      const canResumeStaleSameCwd =
-        state?.kind === "stale" && state.lock.cwd === ctx.cwd;
+      const sessionId = deps.getSessionId?.(ctx);
+      let automaticStartup: TelegramAutomaticStartup | undefined;
+      if (state?.kind === "stale" && state.lock.cwd === ctx.cwd) automaticStartup = "same-cwd";
+      else if (sessionId && deps.canAutoStartSession && (state?.kind === "inactive" || state?.kind === "stale"))
+        automaticStartup = "exact-thread";
       const canHandoffSameProcess =
         state?.kind === "active-here" &&
         (!state.lock.cwd || state.lock.cwd === ctx.cwd);
@@ -3212,7 +3224,7 @@ export function createTelegramLockedPollingRuntime<
         deps.restoreFollowerWithOwner !== undefined;
       if (
         !ownsCurrentLock &&
-        !canResumeStaleSameCwd &&
+        !automaticStartup &&
         !canHandoffSameProcess &&
         !canRestoreRememberedFollower
       ) {
@@ -3220,7 +3232,9 @@ export function createTelegramLockedPollingRuntime<
       }
       if (deps.isContextCurrent?.(ctx) === false) return;
       const generation = ++pollingGeneration;
-      const sessionId = deps.getSessionId?.(ctx);
+      const scope = automaticStartup && deps.lock.getStorageScope();
+      const configCurrent = automaticStartup && deps.captureConfigScope?.(scope?.profile);
+      const storageCurrent = automaticStartup && deps.captureStorageScope?.(scope);
       let sessionLost = false;
       const isCurrent = () => {
         if (sessionLost) return false;
@@ -3232,7 +3246,7 @@ export function createTelegramLockedPollingRuntime<
       deps.recordRuntimeEvent?.("lock", "Telegram auto-start scheduled", {
         phase: "auto-start-scheduled",
         mode: canRestoreRememberedFollower ? "follower-restore" : "leader", sessionId,
-        origin: canResumeStaleSameCwd ? "stale-same-cwd" : canHandoffSameProcess ? "same-process" : "owned",
+        origin: canHandoffSameProcess ? "same-process" : automaticStartup === "same-cwd" ? "stale-same-cwd" : state?.kind ?? "owned",
       });
       const run = (async () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -3264,9 +3278,10 @@ export function createTelegramLockedPollingRuntime<
           );
           return;
         }
-        if (canResumeStaleSameCwd && deps.canAutoStartSession) {
-          const allowed = await deps.canAutoStartSession(ctx);
-          if (!isCurrent()) return;
+        if (automaticStartup && deps.canAutoStartSession) {
+          if (configCurrent?.() === false || storageCurrent?.() === false) return;
+          const allowed = await deps.canAutoStartSession(ctx, automaticStartup);
+          if (!isCurrent() || configCurrent?.() === false || storageCurrent?.() === false) return;
           if (allowed !== true) {
             deps.recordRuntimeEvent?.("lock", "Telegram automatic startup skipped: no binding for this session.", {
               phase: "auto-start-skip", reason: "session-binding-unavailable", sessionId,
@@ -3274,17 +3289,22 @@ export function createTelegramLockedPollingRuntime<
             return;
           }
         }
-        if (canResumeStaleSameCwd || canHandoffSameProcess) {
+        if (automaticStartup || canHandoffSameProcess) {
           const acquired = deps.lock.acquire(
             ctx,
             canHandoffSameProcess
               ? { force: true, expectedOwner: state?.lock }
-              : undefined,
+              : { automaticResume: true, expectedOwner: state?.kind === "stale" ? state.lock : undefined },
           );
-          if (!acquired.ok) return;
+          if (!acquired.ok) {
+            deps.recordRuntimeEvent?.("lock", "Telegram automatic startup did not acquire transport.", {
+              phase: "auto-start-skip", reason: "owner-not-replaceable", sessionId,
+            });
+            return;
+          }
         }
         if (!isCurrent()) return;
-        if (!(await runOwnedPollingStart(ctx, canResumeStaleSameCwd ? { restoreWorkspaceOnly: true } : {}, isCurrent))) return;
+        if (!(await runOwnedPollingStart(ctx, { automaticStartup }, isCurrent))) return;
         if (!isCurrent()) return;
         deps.onTransportAvailabilityChanged?.();
         deps.updateStatus(ctx);

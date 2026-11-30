@@ -5163,6 +5163,45 @@ test("Routing runtime assigns internal baked name when restoring unnamed stale p
   });
 });
 
+for (const role of ["local", "follower"] as const)
+for (const [kind, text] of [["forward", "a forwarded prompt"], ["forward", "/status"], ["text", "ordinary prompt"]] as const)
+test(`Native private ${kind} stays in its addressed Thread after interception (${role}): ${text}`, async () => {
+  await withTopicStore(async threadStore => {
+    const target = { chatId: 100, threadId: 42 };
+    threadStore.upsert({ profileKey: "cwd:/repo", target, status: "active", instanceId: "leader-a", slot: "A",
+      threadName: "Axial", createdAtMs: 1, updatedAtMs: 1 });
+    await threadStore.persist();
+    const { routeRuntime, telegramQueueStore } = createRouteHarness({ threadStore,
+      callApi: async () => assert.fail("An addressed prompt needs no routing tab") });
+    const recipient = role === "local" ? routeRuntime : createRouteHarness({
+      threadStore, getTargetOwnership: address => {
+        assert.deepEqual(address, target); return rerouteFollowerOwnership("follower-b");
+      },
+      foreignOwnedUpdateForwarder: { async forwardMessage({ message, ctx }) {
+        assert.equal((message as TestMessage).message_thread_id, target.threadId);
+        await routeRuntime.handleUpdate({ message: message as TestMessage }, ctx);
+        return acceptedForeignUpdateSettlement();
+      } },
+    }).routeRuntime;
+    const source = { ...unboundTopicUpdate(text), update_id: 501 };
+    if (kind === "forward") source.message!.forward_origin = { type: "user", sender_user: { id: 88, username: "alice" } };
+    const handle = Updates.createTelegramUpdateAdmissionHandle<typeof source, TestContext>({
+      registry: { version: 1, add: () => () => {}, async dispatch(value) {
+        const observed = (value as typeof source).message!;
+        if (text !== "/status") delete observed.message_thread_id;
+        return "pass";
+      } }, defaultHandle: recipient.handleUpdate,
+    });
+    await handle(source, { cwd: "/repo" }, new AbortController().signal);
+    const [turn] = telegramQueueStore.getQueuedItems();
+    assert.equal(turn?.kind, "prompt");
+    assert.deepEqual(turn.target, target);
+    assert.deepEqual(turn.sourceMessageIds, [source.message!.message_id]);
+    assert.equal(turn.content[0]?.type === "text" && turn.content[0].text,
+      kind === "forward" ? `[telegram|thread:Axial]\n\n[forward|from:alice] ${text}` : `[telegram|thread:Axial] ${text}`);
+  });
+});
+
 test("Routing runtime serves an active leader topic locally", async () => {
   await withTopicStore(async (threadStore) => {
     const apiCalls: unknown[] = [];

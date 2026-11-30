@@ -2981,16 +2981,20 @@ export function createTelegramTopicTargetStore(options) {
         if (!sourceEntry)
             return false;
         const [sourceKey, sourceBinding] = sourceEntry;
-        const replacementIdentity = Array.from({
-            length: TELEGRAM_WORKSPACE_SLOTS.length,
-        })
-            .map((_, ordinal) => createTelegramWorkspaceBindingIdentityWithKey(sourceBinding.cwd, sourceBinding.workspaceKey, ordinal, sessionId))
-            .find((identity) => identity?.instanceSlot === sourceBinding.instanceSlot);
-        if (!replacementIdentity ||
-            replacementIdentity.instanceSlot !== sourceBinding.instanceSlot)
+        const slotOrdinal = TELEGRAM_WORKSPACE_SLOTS.indexOf(sourceBinding.instanceSlot);
+        if (sourceBinding.instanceSlot.length !== 1 || slotOrdinal < 0)
             return false;
+        const replacementIdentity = createTelegramWorkspaceBindingIdentityWithKey(cwd, sourceBinding.workspaceKey, slotOrdinal, sessionId);
+        if (!replacementIdentity)
+            return false;
+        const destinationKey = getWorkspaceBindingMapKey(replacementIdentity);
+        // A successor which already has its own tab is not an adoption destination.
+        for (const binding of workspaceBindings.values()) {
+            if (binding.cwd === cwd && binding.sessionId === sessionId)
+                return false;
+        }
         workspaceBindings.delete(sourceKey);
-        workspaceBindings.set(getWorkspaceBindingMapKey(replacementIdentity), {
+        workspaceBindings.set(destinationKey, {
             ...sourceBinding,
             ...replacementIdentity,
             updatedAtMs: getNowMs(),
@@ -5422,7 +5426,8 @@ export function createTelegramTopicTargetStore(options) {
                 });
                 return { ...claimedIdentity };
             };
-            if (options?.existingBindingOnly) {
+            // A free earlier ordinal is not a reason to give a returning session a second tab.
+            if (normalizedSessionId || options?.existingBindingOnly) {
                 const candidates = Array.from(workspaceBindings.values())
                     .filter((binding) => binding.cwd === normalizedCwd &&
                     binding.sessionId === normalizedSessionId)
@@ -5441,7 +5446,7 @@ export function createTelegramTopicTargetStore(options) {
                     if (claimed)
                         return claimed;
                 }
-                if (!legacyRecord)
+                if (options?.existingBindingOnly && !legacyRecord)
                     return undefined;
             }
             if (targetBinding) {

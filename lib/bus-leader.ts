@@ -56,7 +56,9 @@ import type { TelegramAttachmentSource } from "./media.ts";
 import { TELEGRAM_ARTIFACT_MAX_BYTES } from "./wire.ts";
 import { escapeHtml } from "./rendering.ts";
 import * as Sync from "./sync.ts";
+import type { TelegramAutomaticStartup } from "./polling.ts";
 import {
+  areTelegramTargetsEqual,
   parseTelegramIntegerId as asInteger,
   type TelegramTarget,
 } from "./target.ts";
@@ -112,7 +114,7 @@ export interface TelegramBusLeaderRuntime<TContext> {
     expectedTarget?: Threads.TelegramTopicTargetRecord["target"],
     assertRecipientAuthority?: () => void,
   ) => Promise<Threads.TelegramTopicTargetRecord>;
-  startPolling: (ctx: TContext) => Promise<void>;
+  startPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
   stopPolling: () => Promise<void>;
   routeQueueHandoff: (
     input: TelegramBusLeaderQueueHandoffOffer,
@@ -134,7 +136,7 @@ function formatTelegramBusInstanceLabel(input: {
   return input.slot && /^[A-Z]$/.test(input.slot) ? input.slot : "?";
 }
 
-export interface TelegramBusLeaderTargetProvisionerDeps<TContext> {
+export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<TelegramBusFollowerTargetProvisionerDeps, "getLiveFollowers" | "isFollowerProcessAlive"> {
   getAllowedUserId: () => number | undefined;
   instanceId: string;
   getCwd?: (ctx: TContext) => string | undefined;
@@ -508,6 +510,8 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
       deps.runtime.followerRegistry.list(),
     );
   const provisionerPorts = {
+    getLiveFollowers: deps.runtime.followerRegistry.list,
+    isFollowerProcessAlive: deps.runtime.isFollowerProcessAlive,
     getAllowedUserId: deps.getAllowedUserId,
     topicTargetStore: deps.topicTargetStore,
     callApi: deps.callApi,
@@ -715,11 +719,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
     createTelegramBusFollowerConfirmedDeadHandler({
       ...provisionerPorts,
     });
-  const provisionFollowerTarget = createTelegramBusFollowerTargetProvisioner({
-    ...provisionerPorts,
-    getLiveFollowers: deps.runtime.followerRegistry.list,
-    isFollowerProcessAlive: deps.runtime.isFollowerProcessAlive,
-  });
+  const provisionFollowerTarget = createTelegramBusFollowerTargetProvisioner(provisionerPorts);
   const renameLeaderThreadAdmitted = async (
     threadName: string,
     expectedTarget?: Threads.TelegramTopicTargetRecord["target"],
@@ -1124,7 +1124,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
     applyThreadDisplayMode,
     getThreadDisplayMode: deps.getThreadDisplayMode,
     onFollowerRegistered: scheduleDisplay,
-    provisionLeaderTarget: (ctx) => {
+    provisionLeaderTarget: (ctx, automaticStartup) => {
       const chatId = deps.getAllowedUserId();
       const provision = () =>
         runWorkspaceOperation(
@@ -1137,9 +1137,9 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
                 : { kind: "profile" },
             ],
           },
-          () => provisionLeaderTarget(ctx),
+          () => provisionLeaderTarget(ctx, automaticStartup),
         );
-      return runWithWorkspaceCapacity
+      return !automaticStartup && runWithWorkspaceCapacity
         ? runWithWorkspaceCapacity(provision)
         : provision();
     },
@@ -1429,12 +1429,12 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
     resetLeaderThreadName,
     resetThreadNameAdmitted,
     captureWorkspaceExternalProtection: deps.captureWorkspaceExternalProtection,
-    async startPolling(ctx: TContext) {
+    async startPolling(ctx: TContext, automaticStartup?: TelegramAutomaticStartup) {
       const stabilization = display
         ? beginStartupDisplayStabilization()
         : undefined;
       try {
-        await runtime.startPolling(ctx);
+        await runtime.startPolling(ctx, automaticStartup);
       } catch (error) {
         if (stabilization === startupDisplayGeneration)
           cancelStartupDisplayStabilization();
@@ -1484,7 +1484,7 @@ export interface TelegramBusLeaderRuntimeDeps<TContext> extends Omit<
   commitEndpointPublication?: (commit: () => void) => boolean;
   startPolling: (ctx: TContext) => void | Promise<void>;
   stopPolling: () => void | Promise<void>;
-  provisionLeaderTarget?: (ctx: TContext) => Promise<void> | void;
+  provisionLeaderTarget?: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void> | void;
   followerPruneIntervalMs?: number;
   /** Leader housekeeping after each current prune pass; throttling is the callee's concern. */
   afterFollowerPrune?: () => void;
@@ -1558,6 +1558,49 @@ function recordSlowTelegramBusFollowerRegistrationStep(
   );
 }
 
+/** Exact-session recovery is role-independent. Only explicit follower provisioning may adopt a neighbour. */
+function findDeadWorkspacePredecessor(
+  deps: Pick<TelegramBusFollowerTargetProvisionerDeps, "topicTargetStore" | "getLiveFollowers" | "isFollowerProcessAlive">,
+  registration: Pick<TelegramBusInstanceRegistration, "cwd" | "sessionId" | "previousInstanceId" | "target">,
+  requireSameSession: boolean,
+): Threads.TelegramTopicTargetRecord | undefined {
+  const { cwd, sessionId, previousInstanceId, target } = registration;
+  const { topicTargetStore: store, getLiveFollowers, isFollowerProcessAlive } = deps;
+  if (!cwd || !sessionId || previousInstanceId || !getLiveFollowers || !isFollowerProcessAlive) return;
+  const identity = Threads.createTelegramWorkspaceBindingIdentity(cwd, 0, sessionId);
+  if (!identity?.sessionId) return;
+
+  const bindings = store.listWorkspaceBindings().filter(b => b.cwd === identity.cwd && b.sessionId);
+  const exact = bindings.filter(b => b.sessionId === identity.sessionId);
+  // Even a detached binding with no owner record rules out borrowing from a neighbour.
+  const candidates = exact.length || requireSameSession ? exact : bindings;
+  if (!candidates.length) return;
+  const records = store.list(), peers = getLiveFollowers();
+  const reclaimable = candidates.flatMap(binding => {
+    if (target && !areTelegramTargetsEqual(target, binding.target)) return [];
+    const owners = records.filter(record => ThreadReconciler.isCurrentThreadRecord(record) && areTelegramTargetsEqual(record.target, binding.target));
+    if (owners.length !== 1) return [];
+    const record = owners[0]!;
+    if (record.status !== "active" || !(record.owner?.kind === "manual-follower" ||
+        (record.owner?.kind === "leader" && binding.sessionId === identity.sessionId))) return [];
+    if (peers.some(peer => peer.instanceId === record.instanceId ||
+      (peer.target && areTelegramTargetsEqual(peer.target, binding.target)))) return [];
+    const pid = Number(/^([1-9][0-9]*):[0-9]+$/.exec(record.instanceId ?? "")?.[1]);
+    if (!Number.isSafeInteger(pid)) return [];
+    try {
+      return isFollowerProcessAlive(pid) === false ? [{ binding, record }] : [];
+    } catch {
+      return [];
+    }
+  });
+  if (reclaimable.length !== 1) return;
+  const { binding, record } = reclaimable[0]!;
+  if (binding.sessionId === identity.sessionId) return record;
+  if (binding.sessionId && store.adoptWorkspaceThreadBindingForSession(
+    binding.cwd, binding.sessionId, identity.sessionId, binding.target,
+  )) return record;
+}
+
 export function createTelegramBusFollowerTargetProvisioner(
   deps: TelegramBusFollowerTargetProvisionerDeps,
 ): (
@@ -1579,7 +1622,7 @@ export function createTelegramBusFollowerTargetProvisioner(
     }
     const registrationStartedAtMs = Date.now();
     const chatId = deps.getAllowedUserId();
-    if (typeof chatId !== "number") return registration.target;
+    if (typeof chatId !== "number") return options?.existingWorkspaceBindingOnly ? undefined : registration.target;
     await deps.topicTargetStore.load();
     if (options?.recoverConnection && !options.existingWorkspaceBindingOnly) {
       const epoch = deps.getCurrentLeaderEpoch?.();
@@ -1591,103 +1634,7 @@ export function createTelegramBusFollowerTargetProvisioner(
         recordEvent: deps.recordRuntimeEvent,
       });
     }
-    let restoredPredecessor: Threads.TelegramTopicTargetRecord | undefined;
-    if (options?.existingWorkspaceBindingOnly && registration.cwd && registration.sessionId &&
-        !registration.previousInstanceId && deps.getLiveFollowers && deps.isFollowerProcessAlive) {
-      const identity = Threads.createTelegramWorkspaceBindingIdentity(registration.cwd, 0, registration.sessionId);
-      const records = deps.topicTargetStore.list(), liveFollowers = deps.getLiveFollowers();
-      const candidates = deps.topicTargetStore.listWorkspaceBindings()
-        .filter(binding => identity && binding.cwd === identity.cwd && binding.sessionId === identity.sessionId &&
-          (!registration.target || (binding.target.chatId === registration.target.chatId && binding.target.threadId === registration.target.threadId)))
-        .flatMap(binding => {
-          const matches = records.filter(record => record.status === "active" && record.owner?.kind === "manual-follower" &&
-            record.target.chatId === binding.target.chatId && record.target.threadId === binding.target.threadId);
-          return matches.length === 1 ? matches : [];
-        })
-        .filter(record => {
-          if (liveFollowers.some(peer => peer.instanceId === record.instanceId ||
-            (peer.target?.chatId === record.target.chatId && peer.target.threadId === record.target.threadId))) return false;
-          // A retained status is not current execution proof. Only an absent actual runtime PID grants this claim handoff.
-          const match = /^([1-9][0-9]*):[0-9]+$/.exec(record.instanceId ?? ""), pid = match ? Number(match[1]) : undefined;
-          if (pid === undefined || !Number.isSafeInteger(pid)) return false;
-          try { return deps.isFollowerProcessAlive!(pid) === false; } catch { return false; }
-        });
-      if (candidates.length === 1) restoredPredecessor = candidates[0];
-    }
-    // A new session in a folder whose previous session is gone takes over that Thread: the tab keeps a single
-    // owner and the retired binding is re-keyed instead of being left behind as an orphan.
-    if (
-      !restoredPredecessor &&
-      registration.cwd &&
-      registration.sessionId &&
-      !registration.previousInstanceId &&
-      deps.getLiveFollowers &&
-      deps.isFollowerProcessAlive
-    ) {
-      const identity = Threads.createTelegramWorkspaceBindingIdentity(
-        registration.cwd,
-        0,
-        registration.sessionId,
-      );
-      const liveFollowers = deps.getLiveFollowers();
-      const candidates = deps.topicTargetStore
-        .listWorkspaceBindings()
-        .filter(
-          (binding) =>
-            !!(
-              identity &&
-              binding.cwd === identity.cwd &&
-              binding.sessionId !== identity.sessionId
-            ),
-        )
-        .flatMap((binding) => {
-          const matches = deps.topicTargetStore
-            .list()
-            .filter(
-              (record) =>
-                record.status === "active" &&
-                record.owner?.kind === "manual-follower" &&
-                record.target.chatId === binding.target.chatId &&
-                record.target.threadId === binding.target.threadId,
-            );
-          return matches.length === 1
-            ? [{ binding, record: matches[0]! }]
-            : [];
-        })
-        .filter(({ record }) => {
-          if (
-            liveFollowers.some(
-              (peer) =>
-                peer.instanceId === record.instanceId ||
-                (peer.target?.chatId === record.target.chatId &&
-                  peer.target.threadId === record.target.threadId),
-            )
-          )
-            return false;
-          const match = /^([1-9][0-9]*):[0-9]+$/.exec(record.instanceId ?? ""),
-            pid = match ? Number(match[1]) : undefined;
-          if (pid === undefined || !Number.isSafeInteger(pid)) return false;
-          try {
-            return deps.isFollowerProcessAlive!(pid) === false;
-          } catch {
-            return false;
-          }
-        });
-      // Ambiguity keeps ordinary provisioning: never guess which retained tab a new session inherits.
-      if (candidates.length === 1 && identity?.sessionId) {
-        const candidate = candidates[0]!;
-        if (
-          candidate.binding.sessionId &&
-          deps.topicTargetStore.adoptWorkspaceThreadBindingForSession(
-            candidate.binding.cwd,
-            candidate.binding.sessionId,
-            identity.sessionId,
-            candidate.binding.target,
-          )
-        )
-          restoredPredecessor = candidate.record;
-      }
-    }
+    const restoredPredecessor = findDeadWorkspacePredecessor(deps, registration, !!options?.existingWorkspaceBindingOnly);
     let capacityUnavailable = false;
     const workspaceIdentity = registration.cwd
       ? deps.topicTargetStore.claimWorkspaceIdentity(
@@ -1754,13 +1701,10 @@ export function createTelegramBusFollowerTargetProvisioner(
         !!workspaceBinding &&
         record.status === "probe-required" &&
         matchesRequestedTarget;
-      return (
-        record.owner?.kind === "manual-follower" &&
-        ((matchesCurrentIdentity && matchesRequestedTarget) ||
-          matchesSessionHandoff ||
-          (record.instanceId === restoredPredecessor?.instanceId && matchesRequestedTarget) ||
-          matchesWorkspaceRecovery)
-      );
+      if (restoredPredecessor && record.instanceId === restoredPredecessor.instanceId &&
+          areTelegramTargetsEqual(record.target, restoredPredecessor.target) && matchesRequestedTarget) return true;
+      return record.owner?.kind === "manual-follower" &&
+        ((matchesCurrentIdentity && matchesRequestedTarget) || matchesSessionHandoff || matchesWorkspaceRecovery);
     });
     const followerOwner =
       Threads.getTelegramThreadOwnerFromProfileKey(followerProfileKey);
@@ -1877,6 +1821,9 @@ export function createTelegramBusFollowerTargetProvisioner(
     const runRegistration = async (): Promise<
       (TelegramTarget & { slot?: string; threadName?: string }) | undefined
     > => {
+      if (options?.existingWorkspaceBindingOnly && registration.sessionId &&
+          (!workspaceBinding || workspaceBinding.target.chatId !== chatId ||
+           !requestedTarget || !areTelegramTargetsEqual(requestedTarget, workspaceBinding.target))) return;
       if (requestedTarget)
         deps.topicTargetStore.assertWorkspaceRestoreRegistration({
           target: requestedTarget,
@@ -2408,9 +2355,9 @@ export function createTelegramBusFollowerConfirmedDeadHandler(
 
 export function createTelegramBusLeaderTargetProvisioner<TContext>(
   deps: TelegramBusLeaderTargetProvisionerDeps<TContext>,
-): (ctx: TContext) => Promise<void> {
+): (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void> {
   const getNowMs = deps.getNowMs ?? Date.now;
-  return async (ctx) => {
+  return async (ctx, automaticStartup) => {
     const leaderEpoch = deps.getCurrentLeaderEpoch?.();
     if (deps.getCurrentLeaderEpoch && leaderEpoch === undefined) {
       throw new Error(
@@ -2476,7 +2423,9 @@ export function createTelegramBusLeaderTargetProvisioner<TContext>(
         cwd: normalizedCwd,
         sessionId: deps.getSessionId?.(ctx),
         telegramProfile: deps.getTelegramProfile?.(),
-        forceFreshUnnamed: deps.shouldForceFreshUnnamed?.(),
+        deadWorkspacePredecessor: (cwd, sessionId) => findDeadWorkspacePredecessor(deps, { cwd, sessionId }, true)?.instanceId,
+        forceFreshUnnamed: !automaticStartup && deps.shouldForceFreshUnnamed?.(),
+        automaticStartup,
         requestedThreadName: deps.getRequestedThreadName?.(),
         resolveInitialWorkspaceDisplayTitle:
           deps.resolveInitialWorkspaceDisplayTitle,
@@ -5012,12 +4961,12 @@ export function createTelegramBusLeaderRuntime<TContext>(
   };
   return {
     routeQueueHandoff: (envelope) => routeQueueHandoffEnvelope(envelope),
-    startPolling: async (ctx) => {
+    startPolling: async (ctx, automaticStartup) => {
       const start = {};
       activeStart = start;
       // Replay durable cleanup before publishing the follower endpoint so a
       // replacement registration cannot reclaim a target while it is deleted.
-      await deps.provisionLeaderTarget?.(ctx);
+      await deps.provisionLeaderTarget?.(ctx, automaticStartup);
       if (activeStart !== start) return;
       await localServer.start();
       if (activeStart !== start) return releaseSupersededStart();

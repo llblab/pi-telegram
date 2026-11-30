@@ -4530,7 +4530,8 @@ test("Agent lifetime SDK snapshot precedes original agent-authority reentry", as
   } finally { store.clear!(); sdk.shutdown(); }
 });
 
-test("Automatic same-cwd startup holds an unbound session before acquiring, then resumes the original Thread", async () => {
+for (const previousCwd of [undefined, "/other", "/fixture"]) test(
+  `Automatic startup holds an unbound session then restores the original Thread (owner: ${previousCwd ?? "absent"})`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-startup-binding-")), path = join(dir, "owners.json");
   type Context = { cwd: string; sessionId: string };
   let current = "B", bus = false, topicUnavailable = false, creates = 0, reuses = 0;
@@ -4544,11 +4545,13 @@ test("Automatic same-cwd startup holds an unbound session before acquiring, then
     getPollingStartedWithTelegramBus: () => bus, setPollingStartedWithTelegramBus: value => { bus = value; },
     setForceFreshLeaderThreadOnNextStart() {}, setTopicModeUnavailable: value => { topicUnavailable = value; },
     startClassicPolling: () => assert.fail("No classic fallback for an unbound Thread session"), async stopClassicPolling() {},
-    async startBusLeaderPolling(context) { if (context.sessionId === "A") reuses++; else creates++; },
+    async startBusLeaderPolling(context, automaticStartup) {
+      if (context.sessionId === "A") { assert.equal(automaticStartup, previousCwd === "/fixture" ? "same-cwd" : "exact-thread"); reuses++; } else creates++;
+    },
     async stopBusLeaderPolling() {}, startLeaderHealth() {}, stopLeaderHealth() {},
     registerFollowerWithLeader: async () => true, stopFollowerRegistration() {}, recordEvent() {},
   });
-  await writeFile(path, JSON.stringify({ default: { pid: 99, cwd: "/fixture" } }));
+  await writeFile(path, JSON.stringify(previousCwd ? { default: { pid: 99, cwd: previousCwd } } : {}));
   const before = await readFile(path, "utf8");
   const lock = Locks.createTelegramLockRuntime<Context>({ locksPath: path, pid: 10, isProcessAlive: () => false });
   const runtime = Locks.createTelegramLockedPollingRuntime<Context>({ lock, hasBotToken: () => true,
@@ -17525,6 +17528,47 @@ strictFileTest("Channel media tool publishes one local upload and edits its capt
     restoreFetch();
     await telegramConfig.restore();
     await rm(mediaPath, { force: true });
+  }
+});
+
+for (const previousCwd of [undefined, "/former-leader"]) test(`Cold extension restores the remembered tab without Connect (owner: ${previousCwd ?? "absent"})`, async t => {
+  await isolateRetainedRuntimeAgentFixture(t);
+  const config = await createRuntimeTelegramConfigFixture(), root = createRuntimePiHarness();
+  const ctx = createRuntimeExtensionContext({ cwd: "/repo/returning" });
+  const target = { chatId: 77, threadId: 42 }, sent: unknown[] = [];
+  let polls = 0, creates = 0;
+  const restoreFetch = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input);
+    if (method === "getMe") return createRuntimeTelegramApiResponse({ id: 123, username: "test_bot", has_topics_enabled: true });
+    if (method === "createForumTopic") { creates++; throw new Error("Cold restore must not allocate"); }
+    if (method === "sendMessage") sent.push(parseJsonRequestBody(init)?.message_thread_id);
+    if (method === "getUpdates") {
+      polls++;
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError")), { once: true }));
+    }
+    return createRuntimeTelegramApiResponse(true);
+  });
+  try {
+    await config.write({ botToken: "123:abc", botId: 123, allowedUserId: 77, lastUpdateId: 0, threads: { automaticCleanup: false } });
+    await writeRuntimeTelegramLocks({});
+    const seed = await createRuntimeSeedWorkspaceStore();
+    try {
+      seed.threads.upsertWorkspaceBinding({ ...Threads.createTelegramWorkspaceBindingIdentity(ctx.cwd, 1, ctx.sessionManager.getSessionId())!,
+        target, threadName: "Briar", slot: "B", updatedAtMs: 1 });
+      if (previousCwd) seed.threads.upsert({ target, profileKey: "manual:former-follower", slot: "B",
+        owner: { kind: "manual-follower", instanceId: "former-follower" }, instanceId: `${process.pid + 1_000_000}:1000`,
+        status: "active", createdAtMs: 1, updatedAtMs: 1 });
+      await seed.threads.persist();
+    } finally { await seed.release(); }
+    if (previousCwd) await writeRuntimeTelegramLocks({ default: { pid: process.pid + 1_000_000, cwd: previousCwd } });
+    (await getRuntimeTelegramExtension())(root.pi);
+    await root.handlers.get("session_start")?.({}, ctx);
+    await waitForEventLoopCondition(() => polls > 0, 5000);
+    assert.deepEqual(sent, [42]); assert.equal(creates, 0);
+    assert.equal((await readRuntimeTelegramLocks()).default?.pid, process.pid);
+  } finally {
+    try { await root.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx); }
+    finally { restoreFetch(); await config.restore(); }
   }
 });
 

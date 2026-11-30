@@ -1197,6 +1197,16 @@ test("Turn edit preserves voice reply tags", () => {
   assert.equal(updated.voiceReplyRequired, false);
 });
 
+test("A forward and comment cannot enter the same prompt from different targets", async () => {
+  const build = createTelegramPromptTurnRuntimeBuilder({ allocateQueueOrder: () => 1, downloadFile: async () => "" });
+  const comment = { chat: { id: 7 }, message_id: 1, message_thread_id: 42, text: "comment" };
+  for (const [chatId, threadId] of [[7, undefined], [7, 43], [8, 42]] as const) {
+    const forward = { chat: { id: chatId }, message_id: 2, message_thread_id: threadId, text: "quotation",
+      forward_origin: { type: "hidden_user", sender_user_name: "Source" } };
+    await assert.rejects(build([comment, forward]), /different message targets/);
+  }
+});
+
 test("Video and animated stickers never enter image payloads", async () => {
   const messages = [{ message_id: 1, chat: { id: 7 }, message_thread_id: 42, sticker: { file_id: "static" } },
     { message_id: 2, chat: { id: 7 }, message_thread_id: 42, sticker: { file_id: "video", is_video: true } },

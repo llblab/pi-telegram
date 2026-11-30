@@ -7,6 +7,7 @@ import { type TelegramTarget } from "./target.ts";
 import * as ThreadReconciler from "./thread-reconciler.ts";
 import { type TelegramOwnTopicProvisionResult, type TelegramTopicTargetStore, type TelegramWorkspaceDisplayBinding, type TelegramWorkspaceThreadBinding } from "./threads.ts";
 import { type TelegramWorkspaceAdmissionLedger } from "./workspace-admission.ts";
+import type { TelegramAutomaticStartup } from "./polling.ts";
 export interface TelegramTopicLifecycleSyncUpdate<TMessage = unknown> {
     kind: "created" | "closed" | "reopened";
     target: TelegramTarget & {
@@ -22,6 +23,8 @@ export type TelegramSyncWorkspaceOperationRunner = <T>(input: {
     }];
 }, operation: () => Promise<T>) => Promise<T>;
 export interface TelegramLeaderThreadSyncDeps {
+    automaticStartup?: TelegramAutomaticStartup;
+    deadWorkspacePredecessor?: (cwd: string, sessionId: string) => string | undefined;
     getAllowedUserId: () => number | undefined;
     instanceId: string;
     cwd?: string;

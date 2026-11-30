@@ -250,13 +250,15 @@ export declare class TelegramFollowerRegistrationCancelledError extends Error {
 export declare class TelegramFollowerReadinessExpiredError extends Error {
     constructor();
 }
+export type TelegramAutomaticStartup = "same-cwd" | "exact-thread";
+interface TelegramPollingStartOptions {
+    forceFreshLeaderThread?: boolean;
+    automaticStartup?: TelegramAutomaticStartup;
+}
 export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
-    startPolling: (ctx: TContext, options?: {
-        forceFreshLeaderThread?: boolean;
-        restoreWorkspaceOnly?: true;
-    }) => Promise<void>;
+    startPolling: (ctx: TContext, options?: TelegramPollingStartOptions) => Promise<void>;
     stopPolling: () => Promise<void>;
-    canAutoStartSession: (ctx: TContext) => Promise<boolean>;
+    canAutoStartSession: (ctx: TContext, mode?: TelegramAutomaticStartup) => Promise<boolean>;
     registerFollowerWithOwner: (ctx: TContext, owner: TOwner, options?: TelegramFollowerRegistrationOptions) => Promise<TelegramFollowerRegistrationResult>;
     restoreFollowerWithOwner: (ctx: TContext, owner: TOwner) => Promise<boolean | undefined>;
     stopFollowerRegistration: () => void;
@@ -265,7 +267,7 @@ export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
 export interface TelegramThreadAwarePollingControls<TContext, TOwner> {
     startClassicPolling: (ctx: TContext) => MaybePromise<void>;
     stopClassicPolling: () => Promise<void>;
-    startBusLeaderPolling: (ctx: TContext) => Promise<void>;
+    startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
     stopBusLeaderPolling: () => Promise<void>;
     startLeaderHealth: () => void;
     stopLeaderHealth: () => void;

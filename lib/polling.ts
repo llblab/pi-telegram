@@ -808,13 +808,20 @@ export class TelegramFollowerReadinessExpiredError extends Error {
   constructor() { super("Telegram original connection readiness expired."); this.name = "TelegramFollowerReadinessExpiredError"; }
 }
 
+export type TelegramAutomaticStartup = "same-cwd" | "exact-thread";
+
+interface TelegramPollingStartOptions {
+  forceFreshLeaderThread?: boolean;
+  automaticStartup?: TelegramAutomaticStartup;
+}
+
 export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
   startPolling: (
     ctx: TContext,
-    options?: { forceFreshLeaderThread?: boolean; restoreWorkspaceOnly?: true },
+    options?: TelegramPollingStartOptions,
   ) => Promise<void>;
   stopPolling: () => Promise<void>;
-  canAutoStartSession: (ctx: TContext) => Promise<boolean>;
+  canAutoStartSession: (ctx: TContext, mode?: TelegramAutomaticStartup) => Promise<boolean>;
   registerFollowerWithOwner: (
     ctx: TContext,
     owner: TOwner,
@@ -831,7 +838,7 @@ export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
 export interface TelegramThreadAwarePollingControls<TContext, TOwner> {
   startClassicPolling: (ctx: TContext) => MaybePromise<void>;
   stopClassicPolling: () => Promise<void>;
-  startBusLeaderPolling: (ctx: TContext) => Promise<void>;
+  startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
   stopBusLeaderPolling: () => Promise<void>;
   startLeaderHealth: () => void;
   stopLeaderHealth: () => void;
@@ -1170,7 +1177,7 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
   let generation = 0, followerGeneration = 0;
   const startPolling = async (
     ctx: TContext,
-    options?: { forceFreshLeaderThread?: boolean; restoreWorkspaceOnly?: true },
+    options?: TelegramPollingStartOptions,
   ): Promise<void> => {
     const expectedGeneration = ++generation;
     deps.lifecycle?.invalidate();
@@ -1192,7 +1199,10 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
     if (!isCurrent()) return;
     const knownClassic = startupThreadCapability === false ||
       startupThreadCapability === undefined && deps.topicTargetStore.getBotState().threadMode === "disabled";
-    if (options?.restoreWorkspaceOnly && !knownClassic && !deps.hasRememberedWorkspaceBinding?.(ctx)) {
+    const exactThreadOnly = options?.automaticStartup === "exact-thread";
+    if (exactThreadOnly && startupThreadCapability !== true)
+      throw new Error("Telegram remembered Thread restore requires confirmed Threaded Mode.");
+    if (options?.automaticStartup && !knownClassic && !deps.hasRememberedWorkspaceBinding?.(ctx)) {
       deps.recordEvent("bus", "Telegram automatic Thread startup refused: session binding is unavailable.", {
         phase: "leader-auto-connect-skip", reason: "session-binding-unavailable",
       });
@@ -1206,14 +1216,14 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
         deps.setForceFreshLeaderThreadOnNextStart(
           !!options?.forceFreshLeaderThread,
         );
-        await deps.startBusLeaderPolling(ctx);
+        await deps.startBusLeaderPolling(ctx, options?.automaticStartup);
         if (!isCurrent()) return;
         deps.startLeaderHealth();
         return;
       } catch (error) {
         if (!isCurrent()) return;
         deps.setPollingStartedWithTelegramBus(false);
-        if (!deps.isTopicModeUnavailableError(error)) throw error;
+        if (exactThreadOnly || !deps.isTopicModeUnavailableError(error)) throw error;
         deps.setTopicModeUnavailable(true);
         await deps.topicTargetStore.load();
         if (!isCurrent()) return;
@@ -1230,6 +1240,7 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
       }
     }
     deps.setPollingStartedWithTelegramBus(false);
+    if (exactThreadOnly) throw new Error("Telegram remembered Thread restore cannot start classic polling.");
     await deps.startClassicPolling(ctx);
   };
   const stopPolling = async (): Promise<void> => {
@@ -1355,11 +1366,11 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
   return {
     startPolling,
     stopPolling,
-    canAutoStartSession: async ctx => {
+    canAutoStartSession: async (ctx, mode) => {
       if (deps.topicTargetStore.refresh) await deps.topicTargetStore.refresh();
       else await deps.topicTargetStore.load();
       // Known classic continuity has no Workspace binding; unknown mode cannot authorize a new Thread.
-      return deps.hasRememberedWorkspaceBinding?.(ctx) === true || deps.topicTargetStore.getBotState().threadMode === "disabled";
+      return deps.hasRememberedWorkspaceBinding?.(ctx) === true || (mode !== "exact-thread" && deps.topicTargetStore.getBotState().threadMode === "disabled");
     },
     registerFollowerWithOwner,
     restoreFollowerWithOwner,

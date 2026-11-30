@@ -7616,7 +7616,10 @@ function createTelegramUpdateSourceAdmissionHandle<
       }
       let verdict: TelegramUpdateHandlerVerdict;
       try {
-        verdict = await registry.dispatch(update, execution);
+        // Interceptors may consume a DM, but changing their view cannot turn its Thread into All.
+        const message = update.message ?? update.edited_message;
+        const view = !reply && message?.chat?.type === "private" ? structuredClone(update) : update;
+        verdict = await registry.dispatch(view, execution);
       } finally {
         dispatching = false;
         if (reply) groupReplySources.delete(update);

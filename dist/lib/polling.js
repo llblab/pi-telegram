@@ -719,7 +719,10 @@ export function createTelegramThreadAwarePollingPorts(deps) {
             return;
         const knownClassic = startupThreadCapability === false ||
             startupThreadCapability === undefined && deps.topicTargetStore.getBotState().threadMode === "disabled";
-        if (options?.restoreWorkspaceOnly && !knownClassic && !deps.hasRememberedWorkspaceBinding?.(ctx)) {
+        const exactThreadOnly = options?.automaticStartup === "exact-thread";
+        if (exactThreadOnly && startupThreadCapability !== true)
+            throw new Error("Telegram remembered Thread restore requires confirmed Threaded Mode.");
+        if (options?.automaticStartup && !knownClassic && !deps.hasRememberedWorkspaceBinding?.(ctx)) {
             deps.recordEvent("bus", "Telegram automatic Thread startup refused: session binding is unavailable.", {
                 phase: "leader-auto-connect-skip", reason: "session-binding-unavailable",
             });
@@ -731,7 +734,7 @@ export function createTelegramThreadAwarePollingPorts(deps) {
             try {
                 deps.setPollingStartedWithTelegramBus(true);
                 deps.setForceFreshLeaderThreadOnNextStart(!!options?.forceFreshLeaderThread);
-                await deps.startBusLeaderPolling(ctx);
+                await deps.startBusLeaderPolling(ctx, options?.automaticStartup);
                 if (!isCurrent())
                     return;
                 deps.startLeaderHealth();
@@ -741,7 +744,7 @@ export function createTelegramThreadAwarePollingPorts(deps) {
                 if (!isCurrent())
                     return;
                 deps.setPollingStartedWithTelegramBus(false);
-                if (!deps.isTopicModeUnavailableError(error))
+                if (exactThreadOnly || !deps.isTopicModeUnavailableError(error))
                     throw error;
                 deps.setTopicModeUnavailable(true);
                 await deps.topicTargetStore.load();
@@ -763,6 +766,8 @@ export function createTelegramThreadAwarePollingPorts(deps) {
             }
         }
         deps.setPollingStartedWithTelegramBus(false);
+        if (exactThreadOnly)
+            throw new Error("Telegram remembered Thread restore cannot start classic polling.");
         await deps.startClassicPolling(ctx);
     };
     const stopPolling = async () => {
@@ -895,13 +900,13 @@ export function createTelegramThreadAwarePollingPorts(deps) {
     return {
         startPolling,
         stopPolling,
-        canAutoStartSession: async (ctx) => {
+        canAutoStartSession: async (ctx, mode) => {
             if (deps.topicTargetStore.refresh)
                 await deps.topicTargetStore.refresh();
             else
                 await deps.topicTargetStore.load();
             // Known classic continuity has no Workspace binding; unknown mode cannot authorize a new Thread.
-            return deps.hasRememberedWorkspaceBinding?.(ctx) === true || deps.topicTargetStore.getBotState().threadMode === "disabled";
+            return deps.hasRememberedWorkspaceBinding?.(ctx) === true || (mode !== "exact-thread" && deps.topicTargetStore.getBotState().threadMode === "disabled");
         },
         registerFollowerWithOwner,
         restoreFollowerWithOwner,
