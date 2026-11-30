@@ -9949,7 +9949,7 @@ export function createTelegramCurrentThreadAssembly(
       .listWorkspaceBindings?.()
       .find((value) => targetMatches(value.target, target));
     return (
-      binding?.displayTitle ??
+      binding?.manualThreadName ?? binding?.displayTitle ??
       (binding ? deps.resolveAutomaticDisplayTitle?.(binding) : undefined)
     );
   };

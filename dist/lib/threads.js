@@ -6669,7 +6669,7 @@ export function createTelegramCurrentThreadAssembly(deps) {
         const binding = deps
             .listWorkspaceBindings?.()
             .find((value) => targetMatches(value.target, target));
-        return (binding?.displayTitle ??
+        return (binding?.manualThreadName ?? binding?.displayTitle ??
             (binding ? deps.resolveAutomaticDisplayTitle?.(binding) : undefined));
     };
     const displayIdentity = (identity) => {

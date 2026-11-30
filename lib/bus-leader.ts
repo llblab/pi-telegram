@@ -136,6 +136,8 @@ function formatTelegramBusInstanceLabel(input: {
   return input.slot && /^[A-Z]$/.test(input.slot) ? input.slot : "?";
 }
 
+type TelegramConnectedNoticePublisher = (instanceId: string, notice: TelegramBusFollowerLifecycleAnnouncement, options?: TelegramApiCallOptions) => Promise<void>;
+
 export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<TelegramBusFollowerTargetProvisionerDeps, "getLiveFollowers" | "isFollowerProcessAlive"> {
   getAllowedUserId: () => number | undefined;
   instanceId: string;
@@ -144,6 +146,7 @@ export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<T
   getTelegramProfile?: () => string | undefined;
   shouldForceFreshUnnamed?: () => boolean;
   getRequestedThreadName?: () => string | undefined;
+  publishConnectedNotice?: TelegramConnectedNoticePublisher;
   resolveInitialWorkspaceDisplayTitle?: (
     binding: Threads.TelegramWorkspaceDisplayBinding,
   ) => string | undefined;
@@ -180,6 +183,7 @@ export interface TelegramBusFollowerTargetProvisionerDeps {
   getAllowedUserId: () => number | undefined;
   getLiveFollowers?: () => readonly TelegramBusFollowerView[];
   isFollowerProcessAlive?: (pid: number) => boolean;
+  publishConnectedNotice?: TelegramConnectedNoticePublisher;
   topicTargetStore: Threads.TelegramTopicTargetStore;
   callApi: <TResponse>(
     method: string,
@@ -509,7 +513,10 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
       deps.topicTargetStore.getActiveByInstanceId(deps.instanceId)?.target,
       deps.runtime.followerRegistry.list(),
     );
+  // Keep only this leader lifetime's latest acknowledged notice per instance.
+  const connectedNotices = createTelegramConnectedNoticeRuntime(deps);
   const provisionerPorts = {
+    publishConnectedNotice: connectedNotices.publish,
     getLiveFollowers: deps.runtime.followerRegistry.list,
     isFollowerProcessAlive: deps.runtime.isFollowerProcessAlive,
     getAllowedUserId: deps.getAllowedUserId,
@@ -857,6 +864,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
     }
     if (!recipientAuthority) await persist(current);
     assertAuthority();
+    connectedNotices.refresh(instanceId);
     return renamed;
   };
   const prepareThreadNameReset = (
@@ -1029,6 +1037,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
         throw new Error(
           "Telegram Workspace Thread reset result metadata changed.",
         );
+      if (record?.instanceId) connectedNotices.refresh(record.instanceId);
       return { threadName: automaticTitle };
     };
   };
@@ -1155,7 +1164,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
             binding.target.chatId === follower.target?.chatId &&
             binding.target.threadId === follower.target?.threadId,
         );
-      return binding?.displayTitle ?? binding?.threadName;
+      return binding?.manualThreadName ?? binding?.displayTitle ?? binding?.threadName;
     },
     onFollowerDisconnected: async (follower) => {
       await runWorkspaceOperation(
@@ -1237,6 +1246,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
             );
           }
           await deps.topicTargetStore.persist();
+          connectedNotices.refresh(follower.instanceId);
           return { threadName: renamed.manualThreadName ?? threadName };
         },
       );
@@ -1444,6 +1454,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
         armStartupDisplayReconciliation(stabilization);
     },
     async stopPolling() {
+      connectedNotices.clear();
       cancelStartupDisplayStabilization();
       await runtime.stopPolling();
     },
@@ -1512,6 +1523,98 @@ export function createTelegramBusInstanceLifecycleAnnouncement(input: {
     target: { ...input.target },
     text: `<b>📡 Instance <i>${formatTelegramBusInstanceLabel(input)}</i> ${input.state}.</b>`,
     parseMode: "HTML",
+  };
+}
+
+const sendConnectedNotice = (
+  callApi: TelegramBusFollowerTargetProvisionerDeps["callApi"],
+  notice: TelegramBusFollowerLifecycleAnnouncement,
+  options?: TelegramApiCallOptions,
+) => callApi<{ message_id?: number }>("sendMessage", {
+  chat_id: notice.target.chatId, message_thread_id: notice.target.threadId,
+  text: notice.text, parse_mode: notice.parseMode,
+}, options);
+
+function createTelegramConnectedNoticeRuntime(deps: Pick<TelegramBusLeaderRuntimeAssemblyDeps<unknown>,
+  "topicTargetStore" | "callApi" | "recordRuntimeEvent" | "getCurrentLeaderEpoch" | "getTelegramProfile" | "getAllowedUserId">) {
+  const store = deps.topicTargetStore;
+  const entries = new Map<string, {
+    notice: TelegramBusFollowerLifecycleAnnouncement;
+    bindingKey: string;
+    isCurrent: () => boolean;
+    messageId?: number;
+    tail?: Promise<void>;
+  }>();
+  const currentNotice = (instanceId: string) => {
+    const entry = entries.get(instanceId);
+    if (!entry?.isCurrent()) return;
+    const { target } = entry.notice;
+    const owner = store.getActiveByInstanceId(instanceId);
+    const binding = store.getWorkspaceBindingByTarget(target);
+    if (!owner || !areTelegramTargetsEqual(owner.target, target) || binding?.bindingKey !== entry.bindingKey)
+      return;
+    return { entry, binding };
+  };
+  const title = (binding: Threads.TelegramWorkspaceThreadBinding) =>
+    binding.manualThreadName ?? binding.displayTitle;
+  const refresh = (instanceId: string): void => {
+    const entry = entries.get(instanceId);
+    const messageId = entry?.messageId;
+    if (!entry || messageId === undefined) return;
+    // Serialize updates to one notice and resolve the title only at issuance.
+    entry.tail = (entry.tail ?? Promise.resolve()).then(async () => {
+      const current = currentNotice(instanceId);
+      if (current?.entry !== entry) return;
+      const threadName = title(current.binding);
+      if (!threadName) return;
+      const { target } = entry.notice;
+      const notice = createTelegramBusInstanceLifecycleAnnouncement({ target, threadName, state: "connected" });
+      if (entry.notice.text === notice.text) return;
+      const assertAuthority = () => {
+        const latest = currentNotice(instanceId);
+        if (latest?.entry !== entry || title(latest.binding) !== threadName)
+          throw new Error("Telegram connected notice lost its Thread name authority.");
+      };
+      await deps.callApi("editMessageText", {
+        chat_id: target.chatId, message_id: messageId, text: notice.text, parse_mode: notice.parseMode,
+      }, { assertAuthority });
+      entry.notice = notice;
+    }).catch(error => {
+      try { deps.recordRuntimeEvent("telegram", error, { phase: "connected-notice-rename" }); }
+      catch { /* The notice cannot affect the rename outcome. */ }
+    });
+  };
+  return {
+    async publish(instanceId: string, notice: TelegramBusFollowerLifecycleAnnouncement, options?: TelegramApiCallOptions): Promise<void> {
+      const { target } = notice, binding = store.getWorkspaceBindingByTarget(target);
+      const epoch = deps.getCurrentLeaderEpoch?.(), profile = deps.getTelegramProfile?.(), user = deps.getAllowedUserId();
+      const entry = binding && user === target.chatId ? {
+        notice,
+        bindingKey: binding.bindingKey,
+        isCurrent: () => deps.getCurrentLeaderEpoch?.() === epoch &&
+          deps.getTelegramProfile?.() === profile && deps.getAllowedUserId() === user,
+        messageId: undefined as number | undefined,
+      } : undefined;
+      if (entry) {
+        if (binding?.manualThreadName) entry.notice = createTelegramBusInstanceLifecycleAnnouncement({
+          target, threadName: binding.manualThreadName, state: "connected",
+        });
+        entries.delete(instanceId);
+        entries.set(instanceId, entry);
+        if (entries.size > 64) entries.delete(entries.keys().next().value!);
+      }
+      try {
+        const result = await sendConnectedNotice(deps.callApi, entry?.notice ?? notice, options);
+        if (entry && Number.isSafeInteger(result?.message_id) && result.message_id! > 0) {
+          entry.messageId = result.message_id;
+          if (entries.get(instanceId) === entry) refresh(instanceId);
+        }
+      } finally {
+        if (entry && !entry.messageId && entries.get(instanceId) === entry) entries.delete(instanceId);
+      }
+    },
+    refresh,
+    clear: () => entries.clear(),
   };
 }
 
@@ -1610,6 +1713,8 @@ export function createTelegramBusFollowerTargetProvisioner(
   (TelegramTarget & { slot?: string; threadName?: string }) | undefined
 > {
   const getNowMs = deps.getNowMs ?? Date.now;
+  const announce: TelegramConnectedNoticePublisher = deps.publishConnectedNotice ??
+    ((_instance, notice, options) => sendConnectedNotice(deps.callApi, notice, options).then(() => undefined));
   const pendingRegistrations = new Map<
     string,
     Promise<
@@ -1969,18 +2074,8 @@ export function createTelegramBusFollowerTargetProvisioner(
       if (requiresVisibilityProbe && connectedAnnouncement) {
         try {
           assertRestoreRegistration();
-          await deps.callApi(
-            // Typing is presence, not evidence that a retained Thread still accepts messages.
-            "sendMessage",
-            {
-              chat_id: connectedAnnouncement.target.chatId,
-              message_thread_id: connectedAnnouncement.target.threadId,
-              text: connectedAnnouncement.text,
-              parse_mode: connectedAnnouncement.parseMode,
-            },
-            // A deleted Thread is this probe's expected answer; the recovery below records it.
-            { isExpectedError: Threads.isTelegramTopicTargetStaleError },
-          );
+          // Typing is presence, not evidence that a retained Thread still accepts messages.
+          await announce(registration.instanceId, connectedAnnouncement, { isExpectedError: Threads.isTelegramTopicTargetStaleError });
           assertRestoreRegistration();
           if (recoverableTarget || probeRequiredRecord) {
             const activatedRecord = deps.topicTargetStore.upsert({
@@ -2141,12 +2236,7 @@ export function createTelegramBusFollowerTargetProvisioner(
           const backgroundStartedAtMs = Date.now();
           if (connectedAnnouncement) {
             try {
-              await deps.callApi("sendMessage", {
-                chat_id: connectedAnnouncement.target.chatId,
-                message_thread_id: connectedAnnouncement.target.threadId,
-                text: connectedAnnouncement.text,
-                parse_mode: connectedAnnouncement.parseMode,
-              });
+              await announce(registration.instanceId, connectedAnnouncement);
             } catch (error) {
               deps.recordRuntimeEvent("telegram", error, {
                 phase: "follower-topic-announce",
@@ -2357,6 +2447,10 @@ export function createTelegramBusLeaderTargetProvisioner<TContext>(
   deps: TelegramBusLeaderTargetProvisionerDeps<TContext>,
 ): (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void> {
   const getNowMs = deps.getNowMs ?? Date.now;
+  const announce = async (notice: TelegramBusFollowerLifecycleAnnouncement) => {
+    if (deps.publishConnectedNotice) await deps.publishConnectedNotice(deps.instanceId, notice);
+    else await sendConnectedNotice(deps.callApi, notice);
+  };
   return async (ctx, automaticStartup) => {
     const leaderEpoch = deps.getCurrentLeaderEpoch?.();
     if (deps.getCurrentLeaderEpoch && leaderEpoch === undefined) {
@@ -2439,16 +2533,11 @@ export function createTelegramBusLeaderTargetProvisioner<TContext>(
         probeWorkspaceBinding: async (binding) => {
           const announcement = createTelegramBusInstanceLifecycleAnnouncement({
             target: binding.target,
-            threadName: binding.displayTitle ?? binding.threadName,
+            threadName: binding.manualThreadName ?? binding.displayTitle ?? binding.threadName,
             slot: binding.slot,
             state: "connected",
           });
-          await deps.callApi("sendMessage", {
-            chat_id: announcement.target.chatId,
-            message_thread_id: announcement.target.threadId,
-            text: announcement.text,
-            parse_mode: announcement.parseMode,
-          });
+          await announce(announcement);
         },
         recordEvent: deps.recordRuntimeEvent,
       });
@@ -2505,12 +2594,7 @@ export function createTelegramBusLeaderTargetProvisioner<TContext>(
         state: "connected",
       });
     try {
-      await deps.callApi("sendMessage", {
-        chat_id: connectedAnnouncement.target.chatId,
-        message_thread_id: connectedAnnouncement.target.threadId,
-        text: connectedAnnouncement.text,
-        parse_mode: connectedAnnouncement.parseMode,
-      });
+      await announce(connectedAnnouncement);
     } catch (error) {
       deps.recordRuntimeEvent("telegram", error, {
         phase: "leader-topic-announce",
