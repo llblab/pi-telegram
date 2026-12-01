@@ -6436,19 +6436,40 @@ for (const supersedingCommand of ["abort", "stop"] as const) {
 }
 
 for (const family of ["auto", "ipv4"] as const)
-test(`Production Forward holds journal serialization only through native delete issuance (${family})`, async (t) => {
+for (const scenario of ["serialization", "queued-before-reconcile", "queued-before-issue", "lost-delete-ack"] as const)
+test(`Production Forward ${scenario === "serialization" ? "holds ownership and journal serialization only through native delete issuance" : scenario === "lost-delete-ack" ? "never repeats an issued delete after losing its reply" : `defers native delete (${scenario})`} (${family})`, async (t) => {
   await isolateRetainedRuntimeAgentFixture(t);
   const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const sessionId = "native-forward-serialization", botToken = "123:fixture-forward-serialization";
   const ctx = createRuntimeExtensionContext({ cwd: dir, sessionManager: { getSessionId: () => sessionId } });
   const dispatched = Promise.withResolvers<void>();
-  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage() { dispatched.resolve(); } });
+  let dispatches = 0;
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage() { dispatches++; dispatched.resolve(); } });
+  const pollingPath = Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir);
+  const guard = join(Paths.resolveTelegramRuntimeDir(dir), "journals.transaction");
+  const statePath = Paths.resolveTelegramStatePath(dir), logPath = Paths.resolveTelegramRuntimeLogPath(dir);
+  const ownersGuard = join(Paths.resolveTelegramRuntimeDir(dir), "state.json.transaction");
+  const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
+  const pollingJournal = Journal.createTelegramUpdateJournalStore({ path: pollingPath, botIdentity });
+  const serialize = Journal.createTelegramJournalSourceSerialization(() => guard);
+  const recipient = scenario.startsWith("queued-") ? Journal.createTelegramUpdateJournalStore({
+    path: Paths.resolveTelegramSessionJournalPath("native-forward-recipient", "manual:recipient", dir), botIdentity,
+  }) : undefined;
+  const from = { id: 77, is_bot: false, first_name: "Owner" }, chat = { id: 77, type: "private" };
+  const frame = () => Threads.parseTelegramWorkspaceStateSection(
+    Locks.readTelegramRuntimeState(statePath).profiles.default?.workspace, "default",
+  )?.workspaceRestore?.temporaryThreads?.find(entry => entry.target?.threadId === 42);
+  const refusedDelete = () => fs.readFileSync(logPath, "utf8").trim().split("\n").map(line => JSON.parse(line) as {
+    details?: { phase?: string; threadId?: number; requestIssued?: boolean };
+  }).find(event => event.details?.phase === "thread-reconciler-unbound-user-message-deleteForumTopic" && event.details.threadId === 42);
+  let recipientReceipt: Journal.TelegramUpdateJournalQueuedCompletion | undefined;
   const writer = `
     import assert from "node:assert/strict";
     import { withTelegramFileTransaction } from "./lib/locks.ts";
     import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalStore } from "./lib/journal.ts";
-    const path = ${JSON.stringify(Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir))};
-    const guard = ${JSON.stringify(join(Paths.resolveTelegramRuntimeDir(dir), "journals.transaction"))};
+    const path = ${JSON.stringify(pollingPath)};
+    const guard = ${JSON.stringify(guard)}, ownersGuard = ${JSON.stringify(ownersGuard)};
     const journal = createTelegramUpdateJournalStore({ path, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: ${JSON.stringify(botToken)}, botId: 123 }) });
     const serialize = createTelegramJournalSourceSerialization(() => guard);
     const append = () => {
@@ -6467,7 +6488,6 @@ test(`Production Forward holds journal serialization only through native delete 
   let chooser: { data: string; threadId: number } | undefined;
   const evidence: unknown[] = [];
   const submit = (value: unknown) => { pending.push(value); poll?.(); };
-  const from = { id: 77, is_bot: false, first_name: "Owner" }, chat = { id: 77, type: "private" };
   const respond: typeof fetch = async (input, init) => {
     const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {};
     evidence.push({ method, body });
@@ -6491,15 +6511,25 @@ test(`Production Forward holds journal serialization only through native delete 
       return response({ message_id: 500, chat, message_thread_id: body.message_thread_id });
     }
     if (method === "forwardMessage" || method === "copyMessage") {
-      if (body.message_thread_id === 41) forwards++;
+      if (body.message_thread_id === 41) {
+        forwards++;
+        // Model the recipient's pending admission with real journal evidence, independently of the Pi harness.
+        if (recipient) assert.deepEqual(serialize(() => recipient.appendBatch([{ update_id: 100, message: {
+          message_id: 502, message_thread_id: 41, chat, from, text: "route this",
+        } }])).addedUpdateIds, [100]);
+      }
       return response({ message_id: body.message_thread_id === 41 ? 502 : 501, chat, message_thread_id: body.message_thread_id });
     }
     if (method === "deleteForumTopic") {
       deletes++;
-      assert.equal(body.message_thread_id, 42);
-      // An independent process attempts the real transaction while native issuance is still on the stack.
+      assert.deepEqual(body, { chat_id: chat.id, message_thread_id: 42 });
+      if (scenario === "lost-delete-ack") {
+        throw new TypeError("Fixture lost delete acknowledgement", { cause: Object.assign(new Error("Socket reset"), { code: "ECONNRESET" }) });
+      }
+      if (recipient) return response(true);
+      // Neither a competing takeover nor a source writer may enter while the native call is on the stack.
       issued.resolve(spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module"], {
-        input: writer + `assert.throws(() => withTelegramFileTransaction(guard, append, { attempts: 1, recoverAbandoned: false }), /Timed out acquiring Telegram lock transaction/u); console.log("blocked");`,
+        input: writer + `for (const path of [ownersGuard, guard]) assert.throws(() => withTelegramFileTransaction(path, append, { attempts: 1, recoverAbandoned: false }), /Timed out acquiring Telegram lock transaction/u); console.log("blocked");`,
         encoding: "utf8", timeout: 12000,
       }));
       await reply.promise;
@@ -6509,6 +6539,28 @@ test(`Production Forward holds journal serialization only through native delete 
   };
   const restoreFetch = setTestFetch(family === "auto" ? respond : async () => assert.fail("Forced family used global fetch"));
   const restoreHttps = setTelegramApiHttpsFetchForTesting(family === "ipv4" ? respond : async () => assert.fail("Auto used forced-family HTTPS"));
+  const rename = fs.renameSync;
+  let queuedAtBoundary = false;
+  if (recipient) {
+    fs.renameSync = (source, target) => {
+      rename(source, target);
+      if (queuedAtBoundary) return;
+      const boundary = scenario === "queued-before-reconcile" ? target === statePath
+        : source === guard && String(target).startsWith(`${guard}.released.`);
+      if (!boundary || !frame()?.cleanupIssued) return;
+      // Insert just after grant publication or just after the reconciler's post-grant source check.
+      queuedAtBoundary = true;
+      const receipt = { queueKind: "prompt" as const, receiptId: "foreign-receipt", sourceUpdateIds: [100] };
+      const queued = serialize(() => recipient.markQueued({ ...receipt, owner: {
+        instanceId: "fixture-recipient", processId: process.pid, sessionGeneration: 1,
+        processBirthId: ProcessIdentity.getTelegramProcessBirthIdentity(process.pid, "forward-recipient"),
+      } }));
+      assert.deepEqual(queued.queuedUpdateIds, [100]);
+      assert.ok(queued.queueOwner);
+      recipientReceipt = { ...receipt, queueOwner: queued.queueOwner };
+    };
+    syncBuiltinESMExports();
+  }
   try {
     await config.write({ botToken, botId: 123, botUsername: "test_bot", allowedUserId: 77, threads: { automaticCleanup: true } });
     await writeRuntimeTelegramLocks({});
@@ -6528,16 +6580,57 @@ test(`Production Forward holds journal serialization only through native delete 
     await Promise.race([dispatched.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("Forward did not dispatch"))]);
     assert.equal(forwards, 1);
     await handlers.get("agent_start")?.({}, ctx);
+    if (scenario !== "serialization") {
+      await waitForCondition(() => recipient ? queuedAtBoundary && frame()?.cleanupIssued !== true : refusedDelete() !== undefined, 5000);
+      const retained = frame();
+      assert.ok(retained && Threads.isTelegramTemporaryThreadFullyResolved(retained), "Donor settlement must precede native cleanup");
+      assert.deepEqual(pollingJournal.read().entries, []);
+      if (recipient) {
+        assert.ok(recipientReceipt, "The recipient must acquire exact queue custody at the selected boundary");
+        assert.deepEqual(recipient.read().entries.map(entry => [entry.updateId, entry.state]), [[100, "queued"]]);
+        if (scenario === "queued-before-issue") assert.equal(refusedDelete()?.details?.requestIssued, false);
+        else assert.equal(refusedDelete(), undefined, "The earlier source veto never enters the API adapter");
+        assert.equal(deletes, 0, "No request reaches Telegram while the recipient receipt is queued");
+        const receipt = recipientReceipt;
+        assert.deepEqual(serialize(() => recipient.completeQueued([receipt])).removedUpdateIds, [100]);
+        assert.deepEqual(recipient.read().entries, []);
+        await handlers.get("agent_settled")?.({}, ctx);
+        await waitForCondition(() => deletes > 0 && !frame(), 5000).catch(cause => {
+          throw new Error("A proved unsent request must allow the first delete after fresh clearance", { cause });
+        });
+        assert.equal(deletes, 1, "Cleared protection permits exactly one native delete and retires the frame");
+      } else {
+        assert.equal(deletes, 1, "A lost reply follows one physical request");
+        assert.equal(frame()?.cleanupIssued, true, "An unacknowledged issued grant stays spent");
+        await handlers.get("agent_settled")?.({}, ctx);
+        click(103);
+        await waitForCondition(() => {
+          const state = pollingJournal.read();
+          return state.acceptedThroughUpdateId === 103 && state.entries.length === 0;
+        }, 5000);
+        // Cross one deferred-cleanup interval after both real wake triggers have been observed.
+        await waitForTimeout(1100);
+        assert.equal(deletes, 1, "Receipt drain and a repeated Forward cannot reissue an unknown delete");
+        assert.equal(frame()?.cleanupIssued, true);
+      }
+      assert.equal(forwards, 1, "Cleanup never replays Forward");
+      assert.equal(dispatches, 1, "Cleanup never replays the prompt");
+      return;
+    }
     const contended = await Promise.race([issued.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("No delete issuance"))]);
     assert.ifError(contended.error);
     assert.equal(contended.status, 0, contended.stderr?.toString());
     assert.match(String(contended.stdout), /blocked/u);
-    const appended = await runNodeEval(writer + `serialize(append); console.log("published");`);
+    const appended = await runNodeEval(writer + `withTelegramFileTransaction(ownersGuard, () => serialize(append)); console.log("published");`);
     assert.equal(appended.code, 0, appended.stderr);
     assert.match(appended.stdout, /published/u);
     assert.equal(acked, false);
     assert.equal(deletes, 1);
   } finally {
+    if (recipient) {
+      fs.renameSync = rename;
+      syncBuiltinESMExports();
+    }
     reply.resolve();
     try { await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx); }
     finally {

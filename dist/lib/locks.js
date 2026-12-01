@@ -1724,6 +1724,26 @@ export function createTelegramLockRuntime(options = {}) {
         ownedLock = lock;
         return ownedLock;
     };
+    const withOwnedTransport = (operation) => {
+        if (deliveryRevoked)
+            return undefined;
+        return transactOwners((locks) => {
+            const effectiveKey = resolveEffectiveKey();
+            const lock = parseTelegramLockEntry(locks[effectiveKey]);
+            if (ownedLockKey !== effectiveKey || !hasSameLockOwner(lock, ownedLock)) {
+                if (ownedLockKey === effectiveKey) {
+                    ownedLockKey = undefined;
+                    ownedLock = undefined;
+                }
+                return { result: undefined, changed: false };
+            }
+            const result = operation();
+            // External effects cannot be recalled; never acknowledge them under a changed unified owner.
+            const current = !statePath || (!deliveryRevoked &&
+                hasSameLockOwner(parseTelegramLockEntry(readOwners()[effectiveKey]), ownedLock));
+            return { result: current ? result : undefined, changed: false };
+        });
+    };
     return {
         acquire: (ctx, acquireOptions = {}) => transactOwners((locks) => {
             const effectiveKey = resolveEffectiveKey();
@@ -1877,25 +1897,8 @@ export function createTelegramLockRuntime(options = {}) {
             const lock = parseTelegramLockEntry(readOwners()[effectiveKey]);
             return hasSameLockOwner(lock, adoptCompatibleOwnedLock(effectiveKey, lock, ctx));
         },
-        commitIfOwned: (commit) => !deliveryRevoked &&
-            transactOwners((locks) => {
-                const effectiveKey = resolveEffectiveKey();
-                const lock = parseTelegramLockEntry(locks[effectiveKey]);
-                const exactOwner = ownedLockKey === effectiveKey && hasSameLockOwner(lock, ownedLock);
-                if (!exactOwner) {
-                    if (ownedLockKey === effectiveKey) {
-                        ownedLockKey = undefined;
-                        ownedLock = undefined;
-                    }
-                    return { result: false, changed: false };
-                }
-                commit();
-                // External-file commits may retain an independent effect; never acknowledge under a changed unified owner.
-                const current = !statePath ||
-                    (!deliveryRevoked &&
-                        hasSameLockOwner(parseTelegramLockEntry(readOwners()[effectiveKey]), ownedLock));
-                return { result: current, changed: false };
-            }),
+        withOwnedTransport,
+        commitIfOwned: (commit) => withOwnedTransport(() => { commit(); return true; }) === true,
         publishStateSectionIfOwned(section, mutate, publication) {
             if (section !== "workspace" && section !== "runtime")
                 throw new TelegramRuntimeStateError("invalid", "Telegram owner section publication is restricted to Workspace and runtime observations.");

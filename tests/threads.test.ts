@@ -9266,6 +9266,45 @@ for (const fault of ["none", "unresolved", "stale-frame", "ended-authority", "un
   });
 }
 
+for (const scenario of ["current", "ended-authority", "adopted-revision"] as const) {
+  test(`Forward cleanup withdraws only the live issuer's exact unsent grant (${scenario})`, async () => {
+    await fixture(async ({ store, open, auth }) => {
+      const target = { chatId: 7, threadId: 55 };
+      const created = store.acknowledgeTemporaryThread(
+        store.reserveTemporaryThread(temporarySource, temporaryToken, auth)!.entry, target, auth,
+      )!;
+      const group = getTelegramTemporaryThreadInputs(created)[0]!;
+      const forwarded = store.recordTemporaryThreadForwardIssued(created, group, auth)!;
+      const resolved = store.recordTemporaryThreadInputCompletion(forwarded, group, auth)!;
+      let live = true;
+      const authority = { ...auth, isCurrent: () => live };
+      const issued = store.issueTemporaryThreadCleanup(resolved, authority)!;
+      assert.ok(issued.withdrawUnsent);
+      const cold = open(), retained = cold.listTemporaryThreads()[0]!;
+      assert.equal(cold.issueTemporaryThreadCleanup(retained, authority), undefined, "Disk evidence alone cannot withdraw or reissue a grant");
+      if (scenario === "ended-authority") live = false;
+      if (scenario === "adopted-revision") {
+        const adopted = cold.adoptTemporaryThread(retained, { ...auth, executor: { instanceId: "successor", leaderEpoch: "next" } });
+        assert.ok(adopted?.cleanupIssued);
+      }
+      const before = cold.listTemporaryThreads()[0]!;
+      issued.withdrawUnsent();
+      const after = cold.listTemporaryThreads()[0]!;
+      if (scenario !== "current") {
+        assert.deepEqual(after, before, "Obsolete execution cannot change a retained grant");
+        return;
+      }
+      assert.equal(after.cleanupIssued, undefined);
+      assert.equal(after.revision, retained.revision + 1);
+      assert.deepEqual(after.completedInputs, [group]);
+      assert.deepEqual(after.forwardedInputs, [group]);
+      const next = cold.issueTemporaryThreadCleanup(after, authority)!;
+      issued.withdrawUnsent();
+      assert.deepEqual(cold.listTemporaryThreads(), [next.entry], "The old closure cannot clear a newer grant");
+    });
+  });
+}
+
 test("Temporary cleanup marker rejects malformed and nonterminal cold evidence", async () => {
   await fixture(async ({ store, auth, path }) => {
     store.acknowledgeTemporaryThread(store.reserveTemporaryThread(temporarySource, temporaryToken, auth)!.entry,

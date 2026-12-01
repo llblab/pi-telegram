@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.61.3: Routing Cleanup Hotfix
+
+- `Routing cleanup`: After Forward, a temporary tab can finish cleaning up if the recipient briefly queued the message during the final deletion check. The bridge checks again only when it can prove the delete request never left. A lost Telegram reply never causes a second deletion or a replay of the forwarded message.
+
 ## 0.61.2: Connected Thread Name Hotfix
 
 - `Thread naming`: A confirmed manual name from `/telegram-connect --name` now reaches the `Instance … connected` notice as well as the tab. The bridge edits the current notice in place, including when rename finishes before the notice is acknowledged. Failed renames and notices from earlier runtimes are not rewritten.

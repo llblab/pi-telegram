@@ -451,10 +451,11 @@ export interface TelegramWorkspaceRestore {
     }, authority: TelegramWorkspaceRestoreAuthority & {
         sessionGeneration: number;
     }): TelegramTemporaryThreadEntry | undefined;
-    /** Caller holds profile admission and proves fresh source/protection clearance; publication grants one attempt, never retry. */
+    /** Caller holds profile admission and proves fresh clearance. Only the live caller may withdraw an exact, proven unsent Forward delete. */
     issueTemporaryThreadCleanup(expected: TelegramTemporaryThreadEntry, authority: TelegramWorkspaceRestoreAuthority): {
         issued: true;
         entry: TelegramTemporaryThreadEntry;
+        withdrawUnsent?: () => void;
     } | undefined;
     /** Caller proves source settlement or cancellation and target disposition; this releases protection only. */
     /** `completed` names one newly completed group; every other known group must already be cancelled or completed. */
@@ -767,6 +768,8 @@ export declare function getTelegramWorkspaceRestoreSourceCompletionSha256(operat
 export declare function getTelegramTemporaryThreadInputs(entry: TelegramTemporaryThreadEntry): TelegramTemporaryThreadInput[];
 /** Every known group is durably cancelled or Forward-completed; still not deletion authority by itself. */
 export declare function isTelegramTemporaryThreadFullyResolved(entry: TelegramTemporaryThreadEntry): boolean;
+/** Eligibility for the scoped Forward census, not clearance or native issuance authority. */
+export declare function isTelegramTemporaryThreadForwardResolved(entry: TelegramTemporaryThreadEntry): boolean;
 /** Canonical issuance is distinct from cleanup completion, source disposition and peer dispatch readiness. */
 export declare function isTelegramLiveRebindInputAuthorized(value: TelegramWorkspaceLiveRebindIntent): boolean;
 /** The unified section accepts only lossless current-format Workspace evidence, never tolerant legacy repair. */

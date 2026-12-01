@@ -97,6 +97,8 @@ export interface TelegramLockRuntime<TContext extends TelegramLockContext> {
     getOwnedLeaderEpoch: () => number | string | undefined;
     owns: (ctx?: TelegramLockContext) => boolean;
     commitIfOwned: (commit: () => void) => boolean;
+    /** Holds the exact owner transaction for the operation's synchronous prefix, not a returned promise's lifetime. */
+    withOwnedTransport: <T>(operation: () => T) => T | undefined;
     /** Consolidated-store publication; domain reducers retain their own exact payload/CAS rules. */
     publishStateSectionIfOwned?: <T>(section: "workspace" | "runtime", mutate: TelegramRuntimeStateSectionReducer<T>, options: TelegramOwnedStatePublicationOptions) => TelegramOwnedStatePublicationResult<T>;
     refresh: (ctx?: TelegramLockContext) => boolean;
