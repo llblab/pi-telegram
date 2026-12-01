@@ -1338,15 +1338,22 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             });
         },
         withTemporaryThreadSourceClearance(scope, issue) {
+            const epoch = getCurrentLeaderEpoch();
             const input = prepareTemporaryThreadJournalInspection(scope.target, scope.required, scope.ownInputs, scope.forwardedTab);
-            if (!input)
+            if (epoch === undefined || !input)
                 throw new TelegramApi.TelegramApiAuthorityError(false);
-            // The source guard covers the synchronous native call, not its eventual response.
-            return withTelegramJournalSourceSerialization(function () {
-                if (!Journal.isTelegramThreadCleanupJournalNamespaceClear(input))
-                    throw new TelegramApi.TelegramApiAuthorityError(false);
-                return issue();
+            const outcome = lockRuntime.withOwnedTransport(function () {
+                return withTelegramJournalSourceSerialization(function () {
+                    if (!Journal.isTelegramThreadCleanupJournalNamespaceClear(input))
+                        return "blocked";
+                    if (getCurrentLeaderEpoch() !== epoch)
+                        throw new TelegramApi.TelegramApiAuthorityError(false);
+                    return issue();
+                });
             });
+            if (outcome === undefined)
+                throw new TelegramApi.TelegramApiAuthorityError(false);
+            return outcome;
         },
         recoverTemporaryThreadDeadQueueOwners(target, requiredJournalBindingKeys, ownInputs, isCurrent) {
             const input = prepareTemporaryThreadJournalInspection(target, requiredJournalBindingKeys, ownInputs);

@@ -1147,6 +1147,12 @@ export function isTelegramTemporaryThreadFullyResolved(entry) {
     return (resolved.length > 0 &&
         inputs.every((input) => resolved.some((other) => isDeepStrictEqual(other, input))));
 }
+/** Eligibility for the scoped Forward census, not clearance or native issuance authority. */
+export function isTelegramTemporaryThreadForwardResolved(entry) {
+    return entry.phase === "created" && entry.forwardProtocol === "one-shot-v1" &&
+        entry.completedInputs?.some(completed => entry.forwardedInputs?.some(issued => isDeepStrictEqual(issued, completed))) === true &&
+        isTelegramTemporaryThreadFullyResolved(entry);
+}
 /** One unresolved group may release protection after completion when every other group has a durable terminal fact. */
 function isTemporaryThreadReleasedByCompletion(entry, completed) {
     if (!completed || !isTemporaryThreadInput(completed))
@@ -3452,8 +3458,12 @@ export function createTelegramTopicTargetStore(options) {
                             if (!prior && entry.phase === "orphan-cancelled" &&
                                 classifyTemporaryTarget(before, entry).kind !== "unbound")
                                 return false;
-                            if (!entry.cleanupIssued)
+                            if (!entry.cleanupIssued) {
+                                if (prior?.cleanupIssued && (!isTelegramTemporaryThreadForwardResolved(prior) ||
+                                    inspectTemporaryOwnership(before, prior).kind !== "temporary"))
+                                    return false;
                                 continue;
+                            }
                             if (!prior?.cleanupIssued &&
                                 (!prior ||
                                     classifyTemporaryTarget(before, prior).kind !== (prior.phase === "orphan-cancelled" ? "unbound" : "temporary")))
@@ -4329,7 +4339,23 @@ export function createTelegramTopicTargetStore(options) {
                         value.cleanupIssued = true;
                         return true;
                     });
-                    return entry ? { issued: true, entry } : undefined;
+                    if (!entry)
+                        return undefined;
+                    if (!isTelegramTemporaryThreadForwardResolved(entry))
+                        return { issued: true, entry };
+                    const issued = structuredClone(entry);
+                    const originalAuthority = { ...authority, executor: structuredClone(authority.executor) };
+                    let spent = false;
+                    return { issued: true, entry, withdrawUnsent() {
+                            if (spent)
+                                return;
+                            spent = true;
+                            // This closure only exists for the acknowledged issuance, never for a cold or adopted frame.
+                            advanceTemporary(issued, originalAuthority, value => {
+                                delete value.cleanupIssued;
+                                return true;
+                            });
+                        } };
                 },
                 retireCancelledOrphanThread(expectedValue, completionValue, authority) {
                     const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration, originalCurrent = authority.isCurrent;

@@ -1558,18 +1558,16 @@ export function createTelegramInboundRouteRuntime(deps) {
         const required = [...new Set([
                 deps.getAdmissionJournalBinding?.(), frame.source.journalBindingKey, ...ownInputs.map(input => input.journalBindingKey),
             ].filter((key) => !!key))];
-        const forwardedTab = frame.phase === "created" && frame.forwardProtocol === "one-shot-v1" &&
-            frame.completedInputs?.some(completed => frame.forwardedInputs?.some(issued => isDeepStrictEqual(issued, completed))) &&
-            Threads.isTelegramTemporaryThreadFullyResolved(frame)
+        const forwardedTab = Threads.isTelegramTemporaryThreadForwardResolved(frame)
             ? { ...frame.source, createdAtMs: frame.createdAtMs } : undefined;
         return { target: frame.target, required, ownInputs, forwardedTab };
     };
-    const applyThreadCleanupPlan = async (plan, assertExecutionCurrent, restoreCleanup, temporaryCleanup) => {
+    const applyThreadCleanupPlan = async (plan, assertExecutionCurrent, restoreCleanup, temporaryCleanup, noteUnsentSourceVeto) => {
         assertExecutionCurrent?.();
         if ((restoreCleanup && restoreCleanup.routing?.cleanup !== "issued") ||
             (temporaryCleanup && !temporaryCleanup.cleanupIssued))
             return false;
-        let protectedTarget = false, temporaryDeleteConfirmed = false, temporaryTransportUncertain = false;
+        let protectedTarget = false, temporaryDeleteConfirmed = false, temporaryTransportUncertain = false, temporaryApiEntered = false;
         const consumeSourceClearance = deps.withTemporaryThreadSourceClearance;
         deps.recordThreadReconciliationPlan?.(plan);
         const result = await ThreadReconciler.applyThreadReconciliationPlan(plan, {
@@ -1587,12 +1585,14 @@ export function createTelegramInboundRouteRuntime(deps) {
                 const protectedNow = temporaryTransportUncertain ||
                     lostTemporaryGrant ||
                     siblingProtected ||
-                    isRerouteTargetProtected(target, restoreCleanup, temporaryCleanup);
+                    isRerouteTargetProtected(target, restoreCleanup, temporaryCleanup, undefined, !temporaryApiEntered ? noteUnsentSourceVeto : undefined);
                 protectedTarget ||= protectedNow;
                 return protectedNow;
             },
             callApi: temporaryCleanup && deps.callApi
                 ? async (method, body) => {
+                    temporaryApiEntered = true;
+                    let sourceVeto;
                     try {
                         assertExecutionCurrent?.();
                         const result = await deps.callApi(method, body, {
@@ -1605,7 +1605,11 @@ export function createTelegramInboundRouteRuntime(deps) {
                                     if (!scope || !consumeSourceClearance || deps.withTemporaryThreadSourceClearance !== consumeSourceClearance ||
                                         body.chat_id !== scope.target.chatId || body.message_thread_id !== scope.target.threadId)
                                         throw new TelegramApi.TelegramApiAuthorityError(false);
-                                    return consumeSourceClearance(scope, issue);
+                                    const outcome = consumeSourceClearance(scope, issue);
+                                    if (outcome !== "blocked")
+                                        return outcome;
+                                    sourceVeto = new Error("Temporary Thread journal source clearance was refused.");
+                                    throw sourceVeto;
                                 },
                             } : {}),
                         });
@@ -1617,6 +1621,10 @@ export function createTelegramInboundRouteRuntime(deps) {
                         return result;
                     }
                     catch (error) {
+                        // Only our exact serialized veto, wrapped by the native client before issuance, can reopen this attempt.
+                        if (sourceVeto && error instanceof TelegramApi.TelegramApiAuthorityError &&
+                            error.cause === sourceVeto && !error.requestIssued)
+                            noteUnsentSourceVeto?.();
                         const missingTarget = TelegramApi.getTelegramApiErrorRequestTarget(error);
                         if (method === "deleteForumTopic" && missingTarget && error instanceof Error &&
                             TelegramApi.isTelegramApiRequestRejected(error, method) &&
@@ -1736,7 +1744,7 @@ export function createTelegramInboundRouteRuntime(deps) {
             resolved.some((other) => isDeepStrictEqual(other, input)) ||
             others.some((pending) => isDeepStrictEqual(groupOf(pending), input)));
     };
-    const isRerouteTargetProtected = (target, ownRestore, ownTemporary, restoreFrom) => {
+    const isRerouteTargetProtected = (target, ownRestore, ownTemporary, restoreFrom, noteSourceVeto) => {
         const matches = (candidate) => candidate.chatId === target.chatId &&
             candidate.threadId === target.threadId;
         const activeTarget = deps.activeTurnRuntime.getTarget();
@@ -1778,8 +1786,12 @@ export function createTelegramInboundRouteRuntime(deps) {
                 !!(entry.cancelledInputs?.length || entry.completedInputs?.length))) {
             try {
                 const scope = getTemporaryThreadSourceScope(ownTemporary);
-                if (!scope || deps.inspectTemporaryThreadSources?.(scope.target, scope.required, scope.ownInputs, scope.forwardedTab)?.length !== 0)
+                if (!scope)
                     return true;
+                if (deps.inspectTemporaryThreadSources?.(scope.target, scope.required, scope.ownInputs, scope.forwardedTab)?.length !== 0) {
+                    noteSourceVeto?.();
+                    return true;
+                }
             }
             catch {
                 return true;
@@ -2029,7 +2041,7 @@ export function createTelegramInboundRouteRuntime(deps) {
             inline_keyboard: [],
         });
     };
-    const closeReroutedUnboundTopic = async (target, messageId, assertExecutionCurrent, ownTemporary) => {
+    const closeReroutedUnboundTopic = async (target, messageId, assertExecutionCurrent, ownTemporary, noteUnsentSourceVeto) => {
         if (!target || !deps.threadStore)
             return true;
         const nowMs = Date.now();
@@ -2060,7 +2072,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                     isDeepStrictEqual(action.target, target)),
             }
             : plan;
-        return applyThreadCleanupPlan(scoped, assertExecutionCurrent, undefined, ownTemporary);
+        return applyThreadCleanupPlan(scoped, assertExecutionCurrent, undefined, ownTemporary, noteUnsentSourceVeto);
     };
     const closePreviousLeaderThread = async (target, assertExecutionCurrent, restoreCleanup) => {
         if (!target || !deps.threadStore)
@@ -5270,22 +5282,25 @@ export function createTelegramInboundRouteRuntime(deps) {
             const issued = store.issueTemporaryThreadCleanup(entry, cap.authority);
             if (!issued || !cap.isCurrent())
                 return;
-            entry = issued.entry;
-            const issuedEntry = entry;
+            const issuedEntry = issued.entry;
             const assertCurrent = () => {
                 if (!cap.isCurrent() ||
                     !cancelledCurrent() ||
                     !store.isTemporaryThreadCleanupCurrent(issuedEntry, cap.authority))
                     throw new Error("Temporary Thread cleanup authority or exact grant evidence changed.");
             };
-            if (!(await closeReroutedUnboundTopic(target, undefined, assertCurrent, entry)) ||
-                !cap.isCurrent())
+            let unsentSourceVeto = false;
+            const deleted = await closeReroutedUnboundTopic(target, undefined, assertCurrent, issuedEntry, issued.withdrawUnsent ? () => { unsentSourceVeto = true; } : undefined);
+            if (!cap.isCurrent())
                 return;
-            store.retireTemporaryThread(entry, cap.authority);
+            if (deleted)
+                store.retireTemporaryThread(issuedEntry, cap.authority);
+            else if (unsentSourceVeto)
+                issued.withdrawUnsent?.();
         });
     };
     // Reuse the one timer per tab for body-free metadata retries. Future retry timers do not join settlement waits;
-    // only their running attempt does. No retry is licensed once a destructive grant may have been issued.
+    // only their running attempt does. A retained grant is never eligible for a recheck.
     const queueTemporaryThreadCleanup = (token, cap, delay, reconcileExpiry, retry = false, reportCancellationOutcome = false) => {
         cancelTemporaryThreadCleanup(token);
         const reportRetained = (retained) => {

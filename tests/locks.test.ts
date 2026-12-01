@@ -1339,6 +1339,9 @@ test("Consolidated transport same-PID replacement fences old refresh, commit and
     assert.equal(next.acquire({ cwd: "/repo" }, { force: true, expectedOwner: acquired.ok ? acquired.lock : undefined }).ok, true);
     const before = readFileSync(path, "utf8");
     let callbacks = 0;
+    assert.equal(first.withOwnedTransport(() => { callbacks++; return "stale"; }), undefined);
+    const transportReply = Promise.resolve(true);
+    assert.equal(next.withOwnedTransport(() => transportReply), transportReply, "The exact native result passes through without awaiting it");
     assert.equal(first.commitIfOwned(() => { callbacks++; }), false);
     assert.deepEqual(first.publishStateSectionIfOwned!("workspace", () => { callbacks++; return { value: {}, result: true }; }, { isCurrent: () => true }), { committed: false });
     assert.equal(first.refresh(), false);
@@ -5053,6 +5056,7 @@ test("Locked polling runtime tolerates a transient unverified ownership check", 
       commit();
       return true;
     },
+    withOwnedTransport: () => assert.fail("Polling must not grant synchronous transport effects"),
     // The serialized confirmation is also unavailable for exactly one tick.
     refresh: () => {
       if (!unverifiedNextCheck) return true;
@@ -5124,6 +5128,7 @@ for (const ownsReadable of [true, false]) test(`Locked polling runtime records r
       commit();
       return true;
     },
+    withOwnedTransport: () => assert.fail("Polling must not grant synchronous transport effects"),
     refresh: () => {
       refreshCalls += 1;
       if (refreshCalls === 1) return true;

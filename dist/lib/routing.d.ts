@@ -239,8 +239,8 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     canUsePreDispatchRebind?: (recipient?: Threads.TelegramWorkspaceRestoreRecipient) => boolean;
     /** Strict complete namespace plus exact current/historical references; only an empty result clears journal protection. */
     inspectTemporaryThreadSources?: (target: Queue.TelegramQueueTarget, requiredJournalBindingKeys: readonly string[], ownInputs?: readonly Threads.TelegramTemporaryThreadInput[], forwardedTab?: TelegramForwardedTabJournalScope) => readonly number[] | undefined;
-    /** Consumes a fresh census under source serialization through synchronous request issuance only. */
-    withTemporaryThreadSourceClearance?: (scope: TelegramTemporaryThreadSourceScope, issue: () => Promise<Response>) => Promise<Response>;
+    /** Consumes a fresh census under source serialization. `blocked` proves this census did not enter issuance. */
+    withTemporaryThreadSourceClearance?: (scope: TelegramTemporaryThreadSourceScope, issue: () => Promise<Response>) => Promise<Response> | "blocked";
     /** Explicit cleanup-only recovery; never called by a read-only protection observer. */
     recoverTemporaryThreadDeadQueueOwners?: (target: Queue.TelegramQueueTarget, requiredJournalBindingKeys: readonly string[], ownInputs: readonly Threads.TelegramTemporaryThreadInput[], isCurrent: () => boolean) => number;
     /** Quiet period after the last cancelled input before one cleanup attempt; defaults to 0 ms. */

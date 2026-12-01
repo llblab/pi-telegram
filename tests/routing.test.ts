@@ -10952,7 +10952,7 @@ for (const role of ["local", "follower"] as const) for (const kind of ["text", "
   });
 }
 
-for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", "later-other-tab", "same-tab", "unknown-address", "active-counterpart", "foreign-binding", "selected", "another-own-group", "missing-forward-issuance", "late-admission-before-http", "native-http-clear"] as const) {
+for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", "later-other-tab", "same-tab", "unknown-address", "active-counterpart", "foreign-binding", "selected", "another-own-group", "missing-forward-issuance", "late-admission-before-http", "late-admission-veto", "native-http-clear"] as const) {
   test(`Voice Forward cleanup after journal reset (${archive})`, async () => {
     await fixture(async frame => {
       const agentDir = join(await realpath(dirname(frame.path)), "reset-agent");
@@ -11013,7 +11013,8 @@ for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", 
       const references = Journal.createTelegramUpdateJournalReferenceRegistry();
       const serialize = Journal.createTelegramJournalSourceSerialization(() => join(dirname(frame.path), "journals.transaction"));
       let censusInvoked = false, enteredDelete = false, httpRequests = 0;
-      const nativeHttp = archive === "late-admission-before-http" || archive === "native-http-clear";
+      const lateAdmission = archive === "late-admission-before-http" || archive === "late-admission-veto";
+      const nativeHttp = lateAdmission || archive === "native-http-clear";
       const originalApi = f.harness.routingDeps.callApi!;
       const originalFetch = globalThis.fetch;
       const networkFamily = process.env.PI_TELEGRAM_NETWORK_FAMILY;
@@ -11045,7 +11046,7 @@ for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", 
           assert.equal(enteredDelete, false);
           enteredDelete = true;
           await Promise.resolve();
-          if (archive === "late-admission-before-http") appendLate(55);
+          if (lateAdmission) appendLate(55);
           return TelegramApi.callTelegram<T>("123:synthetic", method, body, options);
         },
         inspectTemporaryThreadSources(target, requiredJournalBindingKeys, ownInputs, forwardedTab) {
@@ -11059,8 +11060,9 @@ for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", 
         },
         withTemporaryThreadSourceClearance(scope, issue) {
           return serialize(() => {
-            if (!clear(scope.required, scope)) throw new TelegramApi.TelegramApiAuthorityError(false);
-            return issue();
+            if (clear(scope.required, scope)) return issue();
+            if (archive === "late-admission-veto") return "blocked";
+            throw new TelegramApi.TelegramApiAuthorityError(false);
           });
         },
       });
@@ -11111,7 +11113,13 @@ for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", 
         assert.equal(deletionCount(), clears ? 1 : 0, f.diagnose());
         if (clears && !nativeHttp) assert.equal(f.deletions()[0]!.body.message_thread_id, target.threadId);
         assert.equal(f.store.listTemporaryThreads().length, clears ? 0 : 1);
-        if (archive === "late-admission-before-http") assert.equal(f.store.listTemporaryThreads()[0]?.cleanupIssued, true, "A veto does not silently reopen a durably prepared attempt");
+        if (archive === "late-admission-before-http") assert.equal(f.store.listTemporaryThreads()[0]?.cleanupIssued, true, "A generic pre-issue error cannot withdraw a grant");
+        if (archive === "late-admission-veto") {
+          assert.equal(f.store.listTemporaryThreads()[0]?.cleanupIssued, undefined, "The exact native census veto withdraws the unsent grant");
+          f.harness.routeRuntime.onDeliverySettled({ cwd: "/repo" });
+          await f.harness.routeRuntime.waitForRestoreSettlement();
+          assert.equal(deletionCount(), 0, "The new same-tab input still prevents deletion on a fresh check");
+        }
         await f.click(route);
         assert.equal(deletionCount(), clears ? 1 : 0, "The old chooser cannot issue a second delete");
         assert.deepEqual(await readFile(old.retainedPath), copy, "Cleanup does not erase the archive");
