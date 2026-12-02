@@ -214,6 +214,8 @@ interface TelegramLockRuntimeOptions {
   statePath?: string;
   stateTransaction?: TelegramRuntimeStateTransaction;
   assertStateAuthority?: (path: string) => void;
+  /** A retired Workspace format may block transport even when the shared envelope is valid. */
+  assertWorkspaceCanActivate?: (workspace: unknown) => void;
   statePublication?: Pick<
     TelegramRuntimeStatePublicationOptions,
     "onPublicationBoundary" | "publishRename"
@@ -1538,6 +1540,7 @@ function readTelegramRuntimeSource(path: string): string | undefined {
 /** Strict, observational envelope read; section owners validate their own payloads. Legacy state is never adopted here. */
 export function readTelegramRuntimeState(
   path: string,
+  observeDecoded?: (value: unknown) => void,
 ): TelegramRuntimeStateFile {
   const observed = readTelegramRuntimeSource(path);
   if (observed === undefined) return { version: 2, profiles: {} };
@@ -1551,6 +1554,7 @@ export function readTelegramRuntimeState(
       { cause: error },
     );
   }
+  observeDecoded?.(value);
   if (
     !runtimeStateRecord(value) ||
     value.version !== 2 ||
@@ -1579,6 +1583,34 @@ export function readTelegramRuntimeState(
   }
   return value as unknown as TelegramRuntimeStateFile;
 }
+
+function assertRuntimeWorkspaceActivation(
+  value: unknown,
+  assertWorkspace: ((workspace: unknown) => void) | undefined,
+): void {
+  if (!assertWorkspace || !runtimeStateRecord(value) || !runtimeStateRecord(value.profiles)) return;
+  for (const sections of Object.values(value.profiles))
+    if (runtimeStateRecord(sections)) assertWorkspace(sections.workspace);
+}
+
+/** Caller must have stopped every writer; the guarded read also refuses a still-live recorded transport PID. */
+export function inspectStoppedTelegramRuntimeState(
+  agentDir: string,
+  inspectProfile: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void,
+): void {
+  const access = createTelegramRuntimeStateAccess(agentDir);
+  const path = resolveTelegramStatePath(agentDir);
+  access.transact(path, () => {
+    const profiles = Object.entries(readTelegramRuntimeState(path).profiles);
+    for (const [, sections] of profiles) {
+      assertTelegramStateTransport(sections.transport);
+      if (runtimeStateRecord(sections.transport) && isLockTransactionPid(sections.transport.pid) && isProcessAlive(sections.transport.pid))
+        throw new Error("A live process is still recorded as a Telegram transport owner.");
+    }
+    for (const [profile, sections] of profiles) inspectProfile(profile, sections);
+  }, { recoverAbandoned: false });
+}
+
 /**
  * Operator-approved optimistic recovery before leader acquisition: when the shared envelope, any transport section or a
  * caller-validated section is damaged, publish a fresh empty envelope instead of refusing. All profiles lose runtime
@@ -1592,6 +1624,7 @@ export function resetDamagedTelegramRuntimeState(
   ) => void,
   assertCurrent?: () => void,
   transact: TelegramRuntimeStateTransaction = withTelegramRuntimeStateTransaction,
+  assertWorkspaceCanActivate?: (workspace: unknown) => void,
 ): boolean {
   requireRuntimeStatePath(path);
   assertCurrent?.();
@@ -1601,9 +1634,10 @@ export function resetDamagedTelegramRuntimeState(
     () => {
       assertCurrent?.();
       let damaged = false;
+      let decoded: unknown;
       try {
         for (const [profile, sections] of Object.entries(
-          readTelegramRuntimeState(path).profiles,
+          readTelegramRuntimeState(path, (value) => { decoded = value; }).profiles,
         )) {
           assertTelegramStateTransport(sections.transport);
           try {
@@ -1616,6 +1650,8 @@ export function resetDamagedTelegramRuntimeState(
         if (!(error instanceof TelegramRuntimeStateError)) throw error;
         damaged = true;
       }
+      // A valid but retired Workspace also refuses. Sibling damage cannot hide it or authorize its removal.
+      assertRuntimeWorkspaceActivation(decoded, assertWorkspaceCanActivate);
       assertCurrent?.();
       if (!damaged) return false;
       const tempPath = join(
@@ -1661,6 +1697,7 @@ export interface TelegramRuntimeStateMutation<T> {
 }
 interface TelegramRuntimeStatePublicationOptions {
   stateTransaction?: TelegramRuntimeStateTransaction;
+  assertWorkspaceCanActivate?: (workspace: unknown) => void;
   /** Exact domain authority, recaptured by the caller before invoking this synchronous transaction. */
   isCurrent: () => boolean;
   onPublicationBoundary?: (
@@ -1714,6 +1751,7 @@ export function mutateTelegramRuntimeStateSection<T>(
       () => {
         assertCurrent();
         const file = readTelegramRuntimeState(path);
+        assertRuntimeWorkspaceActivation(file, options.assertWorkspaceCanActivate);
         const previous = Object.hasOwn(file.profiles, profile)
           ? file.profiles[profile]!
           : {};
@@ -2060,7 +2098,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
       "invalid",
       "Telegram transport must select one storage identity.",
     );
-  const { statePath, stateTransaction, assertStateAuthority } = options;
+  const { statePath, stateTransaction, assertStateAuthority, assertWorkspaceCanActivate } = options;
   const locksPath = options.locksPath ?? getOwnersPath();
   const pid = options.pid ?? process.pid;
   const isAlive = options.isProcessAlive ?? isProcessAlive;
@@ -2089,8 +2127,10 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
     // A strict read racing a concurrent atomic replace fails transiently, so retry before failing closed.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
+        const file = readTelegramRuntimeState(statePath);
+        assertRuntimeWorkspaceActivation(file, assertWorkspaceCanActivate);
         const transports = Object.fromEntries(
-          Object.entries(readTelegramRuntimeState(statePath).profiles)
+          Object.entries(file.profiles)
             .filter(([, value]) => Object.hasOwn(value, "transport"))
             .map(([profile, value]) => [profile, value.transport]),
         );
@@ -2122,6 +2162,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
       {
         ...options.statePublication,
         stateTransaction,
+        assertWorkspaceCanActivate,
         isCurrent: () => resolveEffectiveKey() === profile,
       },
     );

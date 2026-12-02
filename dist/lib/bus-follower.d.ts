@@ -6,9 +6,9 @@
  * It must not spawn Pi processes or create hidden Telegram-originated instances.
  */
 import type { TelegramPreparedHeldCommand } from "./commands.ts";
-import type { TelegramWorkspaceRestoreExecutor, TelegramWorkspaceRestoreIntent } from "./threads.ts";
+import type { TelegramWorkspaceRestoreExecutor } from "./threads.ts";
 import type { TelegramLiveSourceCompletionReadiness, TelegramUpdateAdmissionLifecycleRuntime } from "./updates.ts";
-import { TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusEnvelope, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusInstanceRegistration, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource, type TelegramBusWorkspaceRestoreObservation } from "./bus.ts";
+import { TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusEnvelope, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusInstanceRegistration, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import { type TelegramLockEntry, type TelegramLockState } from "./locks.ts";
 import * as Machine from "./machine.ts";
@@ -343,12 +343,6 @@ export interface TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext> {
     handleLiveRebindSave?: (envelope: Extract<TelegramBusEnvelope, {
         kind: "leader.prepareLiveRebind";
     }>, ctx: TContext, isCurrent: () => boolean) => TelegramBusLiveRebindSaveObservation | Promise<TelegramBusLiveRebindSaveObservation>;
-    isWorkspaceRestoreEnabled?: () => boolean;
-    handleWorkspaceRestore?: (input: {
-        operationId: string;
-        registrationGeneration: string;
-        mode: "apply" | "inspect";
-    }, ctx: TContext) => Promise<TelegramBusWorkspaceRestoreObservation>;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
 export interface TelegramBusFollowerRuntimeAssembly<TContext> {
@@ -373,17 +367,17 @@ export interface TelegramBusFollowerRuntimeAssemblyPorts<TContext extends {
 export declare function createTelegramBusFollowerRuntimeAssembly<TContext extends {
     cwd?: string;
 }>(ports: TelegramBusFollowerRuntimeAssemblyPorts<TContext>): TelegramBusFollowerRuntimeAssembly<TContext>;
-export interface TelegramBusFollowerRestoreContext {
+export interface TelegramBusFollowerTargetContext {
     executor: TelegramWorkspaceRestoreExecutor;
     profileBindingKey: string;
     operatorUserId: number;
     cwd: string;
     sessionId: string;
-    generation: string | number;
+    generation: number;
     leaderProtocol?: TelegramBusProtocolIdentity;
 }
-/** Binds Restore to real Pi lifetime and the current authenticated transport owner, not request fields. */
-export declare function createTelegramBusFollowerRestoreContextGetter<TContext>(deps: {
+/** Binds target effects to real Pi lifetime and the authenticated transport owner, not request fields. */
+export declare function createTelegramBusFollowerTargetContextGetter<TContext>(deps: {
     isContextCurrent: (ctx: TContext) => boolean;
     getSessionId: (ctx: TContext) => string | undefined;
     getCwd: (ctx: TContext) => string | undefined;
@@ -393,16 +387,29 @@ export declare function createTelegramBusFollowerRestoreContextGetter<TContext>(
     getLeaderState: () => TelegramLockState;
     getAuthenticatedSecret: () => string | undefined;
     getLeaderProtocol: () => TelegramBusProtocolIdentity | undefined;
-    capability?: typeof TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE | typeof TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY | typeof TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY;
-}): (ctx: TContext) => TelegramBusFollowerRestoreContext | undefined;
-/** Shared canonical/local target owner and scoped live-carrier hooks; caller authenticates transport, no canonical writes or cleanup. */
-export declare function createTelegramBusFollowerWorkspaceRestoreHandler<TContext>(deps: {
+    capability: typeof TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY | typeof TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY;
+}): (ctx: TContext) => TelegramBusFollowerTargetContext | undefined;
+interface TelegramFollowerLiveRebindTargetObservation {
+    operationId: string;
+    recipient: {
+        kind: "follower";
+        instanceId: string;
+        sessionId: string;
+        generation: string;
+    };
+    target: TelegramTarget & {
+        threadId: number;
+    };
+    slot: string;
+    ready: boolean;
+}
+/** Applies only a current Live Rebind carrier. The caller authenticates transport; no canonical writes or cleanup. */
+export declare function createTelegramBusFollowerLiveRebindTarget<TContext>(deps: {
     instanceId: string;
     /** Captures actual Pi lifetime and authenticated leader/profile authority, never request-derived values. */
-    getContextAuthority: (ctx: TContext) => TelegramBusFollowerRestoreContext | undefined;
-    readRestoreIntent: (operationId: string, profileBindingKey: string) => TelegramWorkspaceRestoreIntent | undefined;
-    readLiveRebindIntent?: (operationId: string, profileBindingKey: string) => Threads.TelegramWorkspaceLiveRebindIntent | undefined;
-    topicTargetStore: Pick<Threads.TelegramTopicTargetStore, "load" | "withWorkspaceRestoreSnapshot"> & Partial<Pick<Threads.TelegramTopicTargetStore, "withWorkspaceLiveRebindSnapshot" | "observeWorkspaceSnapshot">>;
+    getContextAuthority: (ctx: TContext) => TelegramBusFollowerTargetContext | undefined;
+    readLiveRebindIntent: (operationId: string, profileBindingKey: string) => Threads.TelegramWorkspaceLiveRebindIntent | undefined;
+    topicTargetStore: Pick<Threads.TelegramTopicTargetStore, "load" | "withWorkspaceLiveRebindSnapshot"> & Partial<Pick<Threads.TelegramTopicTargetStore, "observeWorkspaceSnapshot">>;
     registrationState: Pick<TelegramBusFollowerRegistrationState, "getTarget" | "getSlot" | "getGeneration" | "setRegistered" | "getLeaderProtocol">;
     getWorkspaceAdmission: NonNullable<TelegramBusFollowerWorkspaceAdmissionDeps["getWorkspaceAdmission"]>;
     recordRuntimeEvent?: TelegramBusFollowerWorkspaceAdmissionDeps["recordRuntimeEvent"];
@@ -410,7 +417,7 @@ export declare function createTelegramBusFollowerWorkspaceRestoreHandler<TContex
     operationId: string;
     registrationGeneration: string;
     mode: "apply" | "inspect";
-    liveRebind?: {
+    liveRebind: {
         sourceUpdateIds: readonly number[];
         isCurrent(): boolean;
         /** Captured prepared-branch target; equality must precede local apply or release grants. */
@@ -424,7 +431,7 @@ export declare function createTelegramBusFollowerWorkspaceRestoreHandler<TContex
             threadId: number;
         }) => void;
     };
-}, ctx: TContext) => Promise<TelegramBusWorkspaceRestoreObservation>) & {
+}, ctx: TContext) => Promise<TelegramFollowerLiveRebindTargetObservation>) & {
     /** Capture availability only; asserting current recipient requires canonical released/local-applied ownership. */
     prepareLiveCommandRecipient(input: {
         operationId: string;
@@ -477,7 +484,7 @@ export declare function createTelegramBusFollowerSelectedMenuCaller<TContext>(de
     client: TelegramBusFollowerApiCallerDeps;
     protocolIdentity: TelegramBusProtocolIdentity;
     recipient: {
-        getContextAuthority(ctx: TContext): TelegramBusFollowerRestoreContext | undefined;
+        getContextAuthority(ctx: TContext): TelegramBusFollowerTargetContext | undefined;
         getJournalBindingKey(ctx: TContext): string | undefined;
         getProcessIdentity(): {
             processId: number;
@@ -573,7 +580,7 @@ export interface TelegramBusFollowerCommandOwner<TContext> {
 /** One current warm preparation, not a prompt queue or restart recovery record. */
 export declare function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
     getAdmission(ctx: TContext): Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "prepareLiveInput" | "appendBatch" | "getJournalBindingKey"> | undefined;
-    applyTarget?: (...args: Parameters<ReturnType<typeof createTelegramBusFollowerWorkspaceRestoreHandler<TContext>>>) => ReturnType<ReturnType<typeof createTelegramBusFollowerWorkspaceRestoreHandler<TContext>>>;
+    applyTarget?: (...args: Parameters<ReturnType<typeof createTelegramBusFollowerLiveRebindTarget<TContext>>>) => ReturnType<ReturnType<typeof createTelegramBusFollowerLiveRebindTarget<TContext>>>;
     observeWork?: (oldTarget: TelegramTarget & {
         threadId: number;
     }, ctx: TContext) => TelegramBusLiveRebindWorkState;

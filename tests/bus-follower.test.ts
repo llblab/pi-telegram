@@ -10,7 +10,6 @@ import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
-import { advanceTelegramWorkspaceRestore } from "../lib/routing.ts";
 import { withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
 import test, { mock } from "node:test";
 
@@ -66,7 +65,7 @@ for (const fault of ["current", "one-frame", "target-copy", "scope-copy", "no-ow
       }, withWorkspaceLiveRebindSnapshot(...args: Parameters<typeof f.threads.withWorkspaceLiveRebindSnapshot>) {
         snapshots++; const result = f.threads.withWorkspaceLiveRebindSnapshot(...args); if (fault === "post-snapshot") current = false; return result;
       } };
-      const deps = { instanceId: "old", getContextAuthority: authority, readRestoreIntent() { assert.fail("Cannot inspect historical Restore"); },
+      const deps = { instanceId: "old", getContextAuthority: authority,
         readLiveRebindIntent: read, topicTargetStore: store, registrationState: registration,
         getWorkspaceAdmission() { assert.fail("Read-only capture must not acquire mutation admission"); } };
       if (fault === "no-owner") current = false;
@@ -74,7 +73,7 @@ for (const fault of ["current", "one-frame", "target-copy", "scope-copy", "no-ow
       const target = { ...f.request.target }, input = { operationId: f.request.operationId, sessionId: fault === "wrong-session" ? "foreign" : "session",
         registrationGeneration: "registration", target, sourceUpdateIds: fault === "group" ? [100, 101] : [100] };
       if (fault === "invalid-target") target.threadId = 0;
-      const handler = createTelegramBusFollowerWorkspaceRestoreHandler(deps), before = readFileSync(f.path, "utf8");
+      const handler = createTelegramBusFollowerLiveRebindTarget(deps), before = readFileSync(f.path, "utf8");
       const captured = handler.prepareLiveCommandRecipient(input, ctx);
       const refused = ["no-owner", "no-snapshot", "capability", "invalid-target", "wrong-session", "group"].includes(fault);
       if (refused) { assert.equal(captured, undefined); assert.equal(readFileSync(f.path, "utf8"), before); assert.equal(snapshots, 0); return; }
@@ -115,8 +114,7 @@ for (const fault of ["current", "one-frame", "target-copy", "scope-copy", "no-ow
       if (success) captured.assertRecipientCurrent(); else assert.throws(captured.assertRecipientCurrent);
       if (fault === "one-frame") { assert.equal(observationFrames, priorFrames + 1); assert.equal(observationDepth, 0); }
       if (!fault.startsWith("canonical-") && fault !== "wrong-source" && fault !== "wrong-recipient") assert.equal(readFileSync(f.path, "utf8"), released);
-      if (fault === "wrong-source" || fault === "wrong-recipient") assert.throws(() => f.store.list(), /changed without revision/);
-      else assert.deepEqual(f.store.list(), []);
+      if (fault === "wrong-source" || fault === "wrong-recipient") assert.throws(() => f.store.listLiveRebindings(), /changed without revision/);
       assert.deepEqual(f.threads.listPendingCleanups(), []);
     }, "follower");
   });
@@ -137,8 +135,8 @@ import {
   createTelegramBusFollowerPromotionHandler,
   createTelegramBusFollowerQueueHandoffClient,
   createTelegramBusFollowerRegistrationState,
-  createTelegramBusFollowerRestoreContextGetter,
-  createTelegramBusFollowerWorkspaceRestoreHandler,
+  createTelegramBusFollowerTargetContextGetter,
+  createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusFollowerRuntimeAssembly,
   createTelegramBusFollowerSessionRefreshHook,
   createTelegramBusFollowerSessionReplacementSuspender,
@@ -161,14 +159,12 @@ import {
   TelegramBusLocalAuthorityError,
   createTelegramBusFollowerRegistry,
   createTelegramBusProtocolIdentity,
-  createTelegramBusWorkspaceRestoreController,
   createTelegramBusLiveRebindController,
   parseTelegramBusEnvelope,
   TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE,
   TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
   TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE,
   getTelegramBusFollowerSocketPath,
-  TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
   type TelegramBusFollowerView,
   createTelegramBusLocalServer as createRawTelegramBusLocalServer,
   resolveTelegramBusSocketPath,
@@ -313,7 +309,7 @@ for (const fault of ["current", "immutable", "entry", "callback-replacement", "r
         }
         return response;
       } });
-      const getAuthority = createTelegramBusFollowerRestoreContextGetter<typeof ctx>({ isContextCurrent: value => active && value === ctx,
+      const getAuthority = createTelegramBusFollowerTargetContextGetter<typeof ctx>({ isContextCurrent: value => active && value === ctx,
         getSessionId: () => session, getCwd: value => value.cwd, getGeneration: () => generation, getProfileBindingKey: () => profile,
         getOperatorUserId: () => operator, getLeaderState: () => ({ kind: "active-elsewhere", lock }), getAuthenticatedSecret: () => secret,
         getLeaderProtocol: state.getLeaderProtocol, capability: TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY });
@@ -413,7 +409,7 @@ test("Local IPC retains its original guard when caller replaces options before c
   } finally { await server.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("Live-rebind save wire rejects malformed groups without changing legacy Restore", () => {
+test("Live-rebind save wire rejects malformed groups", () => {
   const envelope = { kind: "leader.prepareLiveRebind", requestId: "save", auth: "secret", recipientInstanceId: "recipient",
     recipientRegistrationGeneration: "generation", recipientSessionId: "session", recipientBindingKey: "binding",
     operationId: "operation", updates: [{ update_id: 2 }, { update_id: 3 }], sentAtMs: 1 };
@@ -1176,7 +1172,7 @@ test("Bus follower receiver handles leader-forwarded updates", async () => {
   }
 });
 
-test("Bus follower rejects retired target replacement over IPC without recipient effects", async () => {
+test("Bus follower rejects retired target replacement and Workspace Restore over IPC", async () => {
   await fixture(async ({ path, request }) => {
     const state = createTelegramBusFollowerRegistrationState();
     state.setRegistered(true, request.binding.target, { generation: "registration", slot: "A" });
@@ -1186,18 +1182,18 @@ test("Bus follower rejects retired target replacement over IPC without recipient
       socketPath, instanceId: "old", getAuthSecret: () => "secret",
       getRegistrationGeneration: state.getGeneration, getRecipientBindingKey: () => "manual:old",
       getContext: () => assert.fail("retired request reached recipient context"),
-      isWorkspaceRestoreEnabled: () => true,
-      handleWorkspaceRestore: async () => assert.fail("retired request reached Restore"),
       durableAdmission: { async admit() { assert.fail("retired request reached admission"); } },
     });
     try {
       await receiver.start();
+      for (const kind of ["leader.replaceFollowerTarget", "leader.workspaceRestore"])
       for (const generation of [undefined, "registration"]) {
-        // Send the retired wire shape deliberately; it is no longer a typed producer contract.
-        const envelope = { kind: "leader.replaceFollowerTarget", requestId: "retired",
+        // Deliberately bypass the typed producer to probe the retired wire shapes.
+        const envelope = { kind, requestId: "retired",
           recipientInstanceId: "old", recipientRegistrationGeneration: generation,
-          target: request.target, oldTarget: request.binding.target,
-          reason: "thread-restore", auth: "secret", sentAtMs: 1000 } as unknown as TelegramBusEnvelope;
+          ...(kind === "leader.workspaceRestore" ? { operationId: "old", mode: "apply" }
+            : { target: request.target, oldTarget: request.binding.target, reason: "thread-restore" }),
+          auth: "secret", sentAtMs: 1000 } as unknown as TelegramBusEnvelope;
         assert.deepEqual(await sendTelegramBusLocalEnvelope({ socketPath, envelope,
           retry: { attempts: 1, delayMs: 0 } }), {
           kind: "bus.ack", requestId: "invalid", ok: false,
@@ -5682,7 +5678,7 @@ test("follower client defaults the forwarding timeout to the 30s bus window", as
 });
 
 
-test("Production Restore context uses actual Pi lifetime and authenticated owner observations", () => {
+test("Production Live Rebind context uses actual Pi lifetime and authenticated owner observations", () => {
   const ctx = { cwd: "/repo" };
   let active = true;
   let session = "session";
@@ -5691,8 +5687,8 @@ test("Production Restore context uses actual Pi lifetime and authenticated owner
   let profile: string | undefined = "profile:fixture";
   let kind: "active-elsewhere" | "active-here" | "stale" = "active-elsewhere";
   const lock = { pid: 123, instanceId: "leader", leaderEpoch: "epoch", busSecret: "fixture-secret" };
-  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE] });
-  const get = createTelegramBusFollowerRestoreContextGetter({ isContextCurrent: value => active && value === ctx,
+  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY] });
+  const get = createTelegramBusFollowerTargetContextGetter({ capability: TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, isContextCurrent: value => active && value === ctx,
     getSessionId: () => session, getCwd: value => (value as typeof ctx).cwd, getGeneration: () => generation,
     getProfileBindingKey: () => profile, getOperatorUserId: () => 7,
     getLeaderState: () => ({ kind, lock }), getAuthenticatedSecret: () => secret, getLeaderProtocol: () => protocol });
@@ -5717,8 +5713,8 @@ test("Production Restore context uses actual Pi lifetime and authenticated owner
   assert.equal(observed.sessionId, "session", "earlier captured authority never changes with the live context");
   protocol.capabilities.length = 0;
   assert.equal(get(ctx), undefined);
-  assert.equal(observed.leaderProtocol?.capabilities.includes(TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE), true);
-  protocol.capabilities.push(TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE);
+  assert.equal(observed.leaderProtocol?.capabilities.includes(TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY), true);
+  protocol.capabilities.push(TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY);
   active = false;
   assert.equal(get(ctx), undefined);
 });
@@ -5789,9 +5785,8 @@ for (const fault of ["normal", "not-saved", "not-committed", "save-only", "disab
       });
       const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dirname(f.path), "admission.json"), profileKey: "scope",
         owner: { processId: process.pid, processBirthId: `${process.pid}:live-control` }, getProcessLiveness: () => "alive" });
-      const targetOwner = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => ({
+      const targetOwner = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => ({
         executor: f.auth.executor, profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol }),
-        readRestoreIntent: () => { assert.fail("Live control must not inspect legacy Restore"); },
         readLiveRebindIntent: () => f.store.listLiveRebindings()[0], getWorkspaceAdmission: () => ({ ...ledger, releaseAdmission(lease) {
           const result = ledger.releaseAdmission(lease);
           if (collecting && fault === "observe-after-admission") workQueue.setQueuedItems([oldTurn]);
@@ -6020,7 +6015,7 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
           } }); },
       });
       let restoreStore = f.store, observedStore = f.threads, restoreAuthority = f.auth;
-      let publicationCaptures = 0, legacySnapshots = 0;
+      let publicationCaptures = 0;
       const rootPath = join(dir, "assembled-state.json");
       const workspaceOwner = createTelegramLockRuntime({ statePath: rootPath, key: () => "default",
         instanceId: "leader", runtimeGeneration: 1, isProcessAlive: () => true });
@@ -6053,14 +6048,19 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
           await observedStore.load();
           if (boundary === "consolidated-reader-replaced") snapshotStore.withWorkspaceLiveRebindSnapshot = (...args) => observedStore.withWorkspaceLiveRebindSnapshot(...args);
         },
-        withWorkspaceRestoreSnapshot(...args: Parameters<typeof observedStore.withWorkspaceRestoreSnapshot>) {
-          legacySnapshots++; return observedStore.withWorkspaceRestoreSnapshot(...args);
+        withWorkspaceLiveRebindSnapshot(...args: Parameters<typeof observedStore.withWorkspaceLiveRebindSnapshot>) {
+          if (consolidated) assert.throws(() => withTelegramFileTransaction(
+            join(dir, "runtime", "assembled-state.json.transaction"),
+            () => assert.fail("Missing canonical observer guard"),
+            { attempts: 1, retryDelayMs: 0 },
+          ), /Timed out acquiring Telegram lock transaction/u);
+          return observedStore.withWorkspaceLiveRebindSnapshot(...args);
         },
       };
       const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "assembled-admission.json"), profileKey: "scope",
         owner: { processId: process.pid, processBirthId: `${process.pid}:assembled` }, getProcessLiveness: () => "alive" });
-      const targetOwner = createTelegramBusFollowerWorkspaceRestoreHandler<typeof ctx>({ instanceId: "old",
-        getContextAuthority: createTelegramBusFollowerRestoreContextGetter<typeof ctx>({
+      const targetOwner = createTelegramBusFollowerLiveRebindTarget<typeof ctx>({ instanceId: "old",
+        getContextAuthority: createTelegramBusFollowerTargetContextGetter<typeof ctx>({
           isContextCurrent: value => value === ctx, getSessionId: () => "session", getCwd: value => value.cwd,
           getGeneration: () => generation, getProfileBindingKey: () => ledger.getProfileKey(), getOperatorUserId: () => 7,
           getAuthenticatedSecret: () => authenticatedSecret, getLeaderProtocol: registration.getLeaderProtocol,
@@ -6068,7 +6068,6 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
             ...restoreAuthority.executor, busSecret: "secret" } }),
           capability: TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
         }),
-        readRestoreIntent() { assert.fail("Live composition must not consume legacy Restore"); },
         readLiveRebindIntent: (id, profile) => profile === ledger.getProfileKey()
           ? reader.listLiveRebindings().find(intent => intent.request.operationId === id) : undefined,
         topicTargetStore: snapshotStore, getWorkspaceAdmission: () => ledger,
@@ -6180,7 +6179,7 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
         if (["session-refresh", "journal-missing", "command-context-session-refresh", "command-context-registration-refresh", "command-context-canonical-change", "consolidated-generation", "consolidated-registration", "consolidated-source", "consolidated-no-reader", "consolidated-reader-replaced"].includes(boundary)) {
           assert.equal(applied, undefined); assert.equal(applications, 0); assert.deepEqual(registration.getTarget(), f.request.binding.target);
           assert.deepEqual(journal.read().entries.map(entry => entry.updateId), f.request.source.updateIds);
-          assert.equal(publicationCaptures, 0); assert.equal(legacySnapshots, 0); assert.deepEqual(executed, []); return;
+          assert.equal(publicationCaptures, 0); assert.deepEqual(executed, []); return;
         }
         assert.equal(applied?.status, "applied", errors.join("\n")); assert.equal(applications, 1);
         assert.equal((await control(command))?.status, "applied"); assert.equal(applications, 1);
@@ -6191,7 +6190,7 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
             assert.equal(await control({ ...command, mode: "observe-held" }), undefined);
             assert.deepEqual(executed, []); assert.deepEqual(journal.read().entries.map(entry => entry.updateId), f.request.source.updateIds);
             assert.deepEqual(registration.getTarget(), f.request.target, "Refusal cannot roll back an already applied canonical target");
-            assert.equal(publicationCaptures, 0); assert.equal(legacySnapshots, 0); return;
+            assert.equal(publicationCaptures, 0); return;
           }
           const heldWork = await control({ ...command, mode: "observe-held" }); assert.equal(heldWork?.status, "observed");
           assert.deepEqual(executed, [], "A confirmed binding and read-only work observation cannot execute held input");
@@ -6204,7 +6203,7 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
           else command.sourceUpdateIds = [999];
           assert.equal(await control({ ...command, mode: "release" }), undefined);
           assert.deepEqual(executed, []); assert.deepEqual(journal.read().entries.map(entry => entry.updateId), f.request.source.updateIds);
-          assert.equal(appends, 1); assert.equal(applications, 1); assert.equal(publicationCaptures, 0); assert.equal(legacySnapshots, 0); return;
+          assert.equal(appends, 1); assert.equal(applications, 1); assert.equal(publicationCaptures, 0); return;
         }
         assert.equal((await control({ ...command, mode: "release" }))?.status, "released");
         if (preDispatch) assert.ok(restoreStore.advanceLiveRebind(released, "accept-input", restoreAuthority));
@@ -6219,7 +6218,7 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
         assert.deepEqual(executed, boundary === "busy" ? [99, 100, 101] : [100, 101]);
         assert.equal((await control({ ...command, mode: "release" }))?.status, "released");
         assert.equal(appends, 1); assert.equal(applications, 1); assert.deepEqual(journal.read().entries, []);
-        assert.equal(publicationCaptures, 0); assert.equal(legacySnapshots, 0, "Live observation must never fall back to the publication-backed Restore snapshot");
+        assert.equal(publicationCaptures, 0);
       } finally {
         finish.resolve(); assembly.registration.stop(); await assembly.receiver.stop(); await leader.stop();
         await admission.onSessionShutdown(); await activity.onSessionShutdown?.();
@@ -6236,15 +6235,14 @@ test("Live-rebind context capability does not borrow legacy Restore negotiation"
     getGeneration: () => 1, getProfileBindingKey: () => "scope", getOperatorUserId: () => 7,
     getLeaderState: () => ({ kind: "active-elsewhere" as const, lock: { pid: 1, instanceId: "leader", leaderEpoch: "epoch", busSecret: "secret" } }),
     getAuthenticatedSecret: () => "secret", getLeaderProtocol: () => protocol };
-  assert.equal(createTelegramBusFollowerRestoreContextGetter(ports)(ctx), undefined);
-  const get = createTelegramBusFollowerRestoreContextGetter({ ...ports, capability: TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY });
+  const get = createTelegramBusFollowerTargetContextGetter({ ...ports, capability: TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY });
   assert.ok(get(ctx));
-  protocol.capabilities = [TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE];
+  protocol.capabilities = ["workspace-restore-v1"];
   assert.equal(get(ctx), undefined);
 });
 
 for (const mode of ["apply", "inspect"] as const) {
-  for (const fault of ["normal", "missing-intent", "legacy-intent", "source-group", "source-lost", "source-after-load", "recipient", "executor", "binding", "local-target", "future-current", "future-wrong", "future-copy", "future-all", "future-fraction", "future-foreign", "scope-swap"] as const) {
+  for (const fault of ["normal", "missing-carrier", "missing-intent", "legacy-intent", "source-group", "source-lost", "source-after-load", "recipient", "executor", "binding", "local-target", "future-current", "future-wrong", "future-copy", "future-all", "future-fraction", "future-foreign", "scope-swap"] as const) {
     test(`Live-rebind canonical target owner preserves the input barrier (${mode}, ${fault})`, async () => {
       await fixture(async f => {
         const ctx = { cwd: "/repo" }, key = "recipient-journal";
@@ -6267,9 +6265,9 @@ for (const mode of ["apply", "inspect"] as const) {
         let applications = 0;
         const authority = { executor: f.auth.executor, profileBindingKey: "scope", operatorUserId: 7,
           cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol };
-        const handle = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => authority,
-          readRestoreIntent: () => { assert.fail("Live apply cannot borrow legacy Restore intent"); },
+        const handle = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => authority,
           readLiveRebindIntent() {
+            if (fault === "missing-carrier") assert.fail("No canonical reader without a saved carrier");
             if (fault === "missing-intent") return undefined;
             if (fault === "legacy-intent") return { ...live, kind: undefined } as unknown as typeof live;
             if (fault === "recipient") return { ...live, recipient: { ...live.recipient, instanceId: "foreign" } };
@@ -6291,6 +6289,7 @@ for (const mode of ["apply", "inspect"] as const) {
               threadId: fault === "future-wrong" ? 99 : fault === "future-fraction" ? 42.5 : fault === "future-all" ? 0 : f.request.target.threadId } : undefined,
             isCurrent: () => sourceCurrent && held.confirmSaved() } };
         try {
+          if (fault === "missing-carrier") Reflect.deleteProperty(request, "liveRebind");
           if (["normal", "future-current", "future-copy"].includes(fault)) {
             const result = await handle(request, ctx);
             assert.equal(result.ready, mode === "apply");
@@ -6301,7 +6300,9 @@ for (const mode of ["apply", "inspect"] as const) {
             assert.equal(observed.ready, mode === "apply");
             assert.equal(applications, mode === "apply" ? 1 : 0, "Inspection cannot reissue local apply");
           } else {
-            await assert.rejects(() => handle(request, ctx));
+            if (fault === "missing-carrier")
+              await assert.rejects(() => handle(request, ctx), /carrier authority is unavailable/u);
+            else await assert.rejects(() => handle(request, ctx));
             assert.equal(applications, 0);
           }
           assert.equal(held.confirmSaved(), true);
@@ -6325,9 +6326,9 @@ for (const fault of ["current", "release-swap", "observer-swap"] as const) {
       let releases = 0, replacements = 0, observations = 0;
       const scope = { sourceUpdateIds: f.request.source.updateIds, expectedTarget: { ...f.request.target }, isCurrent: () => true,
         release(canRelease: () => boolean) { assert.equal(canRelease(), true); releases++; }, observeWork() { observations++; } };
-      const handler = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => ({ executor: f.auth.executor,
+      const handler = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => ({ executor: f.auth.executor,
         profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol }),
-        readRestoreIntent: () => undefined, readLiveRebindIntent: () => f.store.listLiveRebindings()[0],
+        readLiveRebindIntent: () => f.store.listLiveRebindings()[0],
         topicTargetStore: { ...f.threads, async load() { await f.threads.load(); if (fault === "release-swap") scope.release = () => { replacements++; };
           if (fault === "observer-swap") scope.observeWork = () => { replacements++; }; } }, registrationState: registration,
         getWorkspaceAdmission: () => createTelegramWorkspaceAdmissionLedger({ path: `${f.path}.scope-admission`, profileKey: "scope",
@@ -6348,9 +6349,9 @@ test("Live-rebind local target lost reply is inspected against canonical state w
     const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "test", capabilities: [TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY] });
     registration.setRegistered(true, f.request.binding.target, { slot: "A", generation: "registration", leaderProtocol: protocol });
     let applications = 0;
-    const handle = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => ({
+    const handle = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => ({
       executor: f.auth.executor, profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol }),
-      readRestoreIntent: () => undefined, readLiveRebindIntent: () => f.store.listLiveRebindings()[0], topicTargetStore: f.threads,
+      readLiveRebindIntent: () => f.store.listLiveRebindings()[0], topicTargetStore: f.threads,
       registrationState: { ...registration, setRegistered(...args) { applications++; registration.setRegistered(...args); throw new Error("Local apply reply lost"); } },
       getWorkspaceAdmission: () => createTelegramWorkspaceAdmissionLedger({ path: join(dirname(f.path), "admission.json"),
         profileKey: "scope", owner: { processId: process.pid, processBirthId: `${process.pid}:live-apply` }, getProcessLiveness: () => "alive" }),
@@ -6365,20 +6366,21 @@ test("Live-rebind local target lost reply is inspected against canonical state w
 });
 
 for (const mode of ["apply", "inspect"] as const) for (const fault of ["context", "target", "slot"] as const) {
-  test(`Follower Restore acknowledgement recaptures authority after admission release (${mode}, ${fault})`, async () => {
+  test(`Follower Live Rebind acknowledgement recaptures authority after admission release (${mode}, ${fault})`, async () => {
     await fixture(async ({ store, threads, request, auth, path }) => {
-      const relocated = (await store.commit(request, auth))!;
-      const issued = store.issueRecipient(relocated, recipient("follower"), auth)!.intent;
+      const rebound = await store.commitLiveRebind(request, recipient("follower"), auth);
+      assert.ok(rebound);
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY] });
       const registration = createTelegramBusFollowerRegistrationState();
       const initial = mode === "apply" ? request.binding.target : request.target;
-      registration.setRegistered(true, initial, { generation: "registration", slot: "A" });
+      registration.setRegistered(true, initial, { generation: "registration", slot: "A", leaderProtocol: protocol });
       const scope = { executor: auth.executor, profileBindingKey: "profile:restore", operatorUserId: 7,
-        sessionId: "session", cwd: "/repo", generation: 1 };
+        sessionId: "session", cwd: "/repo", generation: 1, leaderProtocol: protocol };
       const ledger = createTelegramWorkspaceAdmissionLedger({ path: `${path}.release-admission`, profileKey: scope.profileBindingKey,
         owner: { processId: process.pid, processBirthId: `${process.pid}:released-recipient` }, getProcessLiveness: () => "alive" });
       let applications = 0;
-      const handle = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => ({ ...scope }),
-        readRestoreIntent: id => store.list().find(intent => intent.request.operationId === id), topicTargetStore: threads,
+      const handle = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => ({ ...scope }),
+        readLiveRebindIntent: id => store.listLiveRebindings().find(intent => intent.request.operationId === id), topicTargetStore: threads,
         getWorkspaceAdmission: () => ({ ...ledger, releaseAdmission(input) {
           const result = ledger.releaseAdmission(input);
           if (fault === "context") scope.generation++;
@@ -6387,27 +6389,34 @@ for (const mode of ["apply", "inspect"] as const) for (const fault of ["context"
           return result;
         } }), registrationState: { ...registration, setRegistered(...args) { applications++; registration.setRegistered(...args); } } });
       const before = await readFile(path, "utf8");
-      await assert.rejects(handle({ operationId: request.operationId, registrationGeneration: "registration", mode }, {}), /Stale Telegram follower Restore authority|changed after admission release/);
+      await assert.rejects(handle({ operationId: request.operationId, registrationGeneration: "registration", mode,
+        liveRebind: { sourceUpdateIds: request.source.updateIds, isCurrent: () => true } }, {}),
+      /Stale Telegram follower Live Rebind authority|changed after admission release/u);
       assert.equal(applications, mode === "apply" ? 1 : 0, "a refused ACK does not roll back a separately applied local target");
-      assert.equal(await readFile(path, "utf8"), before); assert.deepEqual(store.list(), [issued]);
+      assert.equal(await readFile(path, "utf8"), before); assert.deepEqual(store.listLiveRebindings(), [rebound]);
       assert.deepEqual(ledger.read().leases, []);
     }, "follower");
   });
 }
 
-for (const mode of ["apply", "inspect-old", "inspect-new", "session", "cwd", "operator", "context", "generation", "executor", "recipient", "relocated", "ready-old", "slot", "cached-binding", "intent", "fence"] as const) {
-  test(`Proof-aware follower Restore consumes canonical relocation without writing it (${mode})`, async () => {
+for (const mode of ["apply", "inspect-old", "inspect-new", "session", "cwd", "operator", "context", "generation", "executor", "recipient", "released", "finished", "slot", "canonical-binding", "intent", "fence"] as const) {
+  test(`Proof-aware follower Live Rebind consumes canonical target authority without writing it (${mode})`, async () => {
     await fixture(async ({ store, threads, request, auth, path }) => {
-      const relocated = await store.commit(request, auth);
-      const issued = mode === "relocated" ? relocated! : store.issueRecipient(relocated!,
-        { ...recipient("follower"), generation: mode === "recipient" ? "previous" : "registration" }, auth)!.intent;
-      if (mode === "ready-old") store.confirmReady(issued, recipient("follower"), auth);
+      const rebound = await store.commitLiveRebind(request,
+        { ...recipient("follower"), generation: mode === "recipient" ? "previous" : "registration" }, auth);
+      assert.ok(rebound);
+      if (mode === "released" || mode === "finished") {
+        const released = store.advanceLiveRebind(rebound, "release", auth);
+        assert.ok(released);
+        if (mode === "finished") assert.ok(store.advanceLiveRebind(released, "not-issued", auth));
+      }
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY] });
       const registration = createTelegramBusFollowerRegistrationState();
       registration.setRegistered(true, mode === "inspect-new" ? request.target : request.binding.target,
-        { generation: mode === "generation" ? "other" : "registration", slot: mode === "slot" ? "B" : "A" });
+        { generation: mode === "generation" ? "other" : "registration", slot: mode === "slot" ? "B" : "A", leaderProtocol: protocol });
       const scope = { executor: mode === "executor" ? { instanceId: "other", leaderEpoch: "other" } : auth.executor,
         profileBindingKey: "profile:restore", operatorUserId: mode === "operator" ? 8 : 7, cwd: mode === "cwd" ? "/other" : "/repo",
-        sessionId: mode === "session" ? "other" : "session", generation: 1 };
+        sessionId: mode === "session" ? "other" : "session", generation: 1, leaderProtocol: protocol };
       const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dirname(path), "admission.json"),
         profileKey: scope.profileBindingKey, owner: { processId: process.pid, processBirthId: `${process.pid}:restore-test` },
         getProcessLiveness: () => "alive" });
@@ -6416,41 +6425,48 @@ for (const mode of ["apply", "inspect-old", "inspect-new", "session", "cwd", "op
         target: request.binding.target, leaderEpoch: 1, retirementRequestedAtMs: 1 }).kind, "acquired");
       let applications = 0;
       let reads = 0;
-      const handle = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old",
+      const handle = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old",
         getContextAuthority: () => ({ ...scope }), getWorkspaceAdmission: () => ledger,
-        readRestoreIntent(id, profile) {
+        readLiveRebindIntent(id, profile) {
           reads += 1;
           assert.equal(profile, scope.profileBindingKey);
-          return store.list().find(value => value.request.operationId === id);
+          return store.listLiveRebindings().find(value => value.request.operationId === id);
         },
         topicTargetStore: { ...threads, async load() {
           await threads.load();
           if (mode === "context") scope.generation += 1;
-          if (mode === "cached-binding") threads.upsertWorkspaceBinding({ ...threads.listWorkspaceBindings()[0]!, target: { chatId: 7, threadId: 99 } });
+          if (mode === "canonical-binding") {
+            const raw = JSON.parse(await readFile(path, "utf8"));
+            raw.workspaceBindings[0].target = { chatId: 7, threadId: 99 };
+            writeFileSync(path, JSON.stringify(raw));
+            before = await readFile(path, "utf8");
+          }
           if (mode === "intent") {
-            store.adopt(issued, { ...auth, executor: { instanceId: "next", leaderEpoch: "next" } });
+            assert.ok(store.advanceLiveRebind(rebound, "release", auth));
             before = await readFile(path, "utf8");
           }
         } },
         registrationState: { ...registration, setRegistered(...args) { applications += 1; registration.setRegistered(...args); } },
       });
       const input = { operationId: request.operationId, registrationGeneration: "registration",
-        mode: mode.startsWith("inspect") ? "inspect" as const : "apply" as const };
+        mode: mode.startsWith("inspect") ? "inspect" as const : "apply" as const,
+        liveRebind: { sourceUpdateIds: request.source.updateIds, isCurrent: () => true } };
       let before = await readFile(path, "utf8");
-      if (["apply", "inspect-old", "inspect-new", "cached-binding"].includes(mode)) {
+      if (["apply", "inspect-old", "inspect-new"].includes(mode)) {
         const result = await handle(input, {});
         assert.equal(await readFile(path, "utf8"), before, "the follower handler publishes nothing");
         assert.equal(result.ready, mode !== "inspect-old");
         assert.equal(result.target.threadId, mode === "inspect-old" ? 10 : 42);
         assert.equal(result.slot, "A");
-        assert.equal(applications, mode === "apply" || mode === "cached-binding" ? 1 : 0);
+        assert.equal(applications, mode === "apply" ? 1 : 0);
         if (mode === "apply") {
           assert.equal((await handle({ ...input, mode: "inspect" }, {})).ready, true, "lost ACK is resolved without another switch");
           assert.equal((await handle(input, {})).ready, true);
           assert.equal(applications, 1);
-          assert.equal(store.confirmReady(issued, result.recipient, auth)?.phase, "ready");
+          assert.ok(store.advanceLiveRebind(rebound, "release", auth));
           before = await readFile(path, "utf8");
-          assert.equal((await handle(input, {})).ready, true);
+          await assert.rejects(() => handle(input, {}), /intent does not match this recipient/u);
+          assert.equal((await handle({ ...input, mode: "inspect" }, {})).ready, true);
           assert.equal(applications, 1);
         }
       } else {
@@ -6458,275 +6474,7 @@ for (const mode of ["apply", "inspect-old", "inspect-new", "session", "cwd", "op
         assert.equal(applications, 0);
       }
       if (mode === "fence") assert.equal(reads, 0);
-      assert.equal(await readFile(join(dirname(path), "state.json"), "utf8"), before);
-    }, "follower");
-  });
-}
-
-for (const fault of ["normal", "late-recovery", "disk-binding", "owner-detached", "intent-changed", "context-changed"] as const) {
-  for (const mode of ["apply", "inspect"] as const) test(`Read-only recipient observation fences local effects (${fault}, ${mode})`, async () => {
-    await fixture(async ({ store, threads, request, auth, path }) => {
-      const relocated = (await store.commit(request, auth))!;
-      const issued = store.issueRecipient(relocated, recipient("follower"), auth)!.intent;
-      const pending = { id: "late", owner: "manual-follower" as const, instanceId: "creator", profileKey: "manual:creator",
-        workspaceBindingKey: "other-binding", slot: "B", startedAtMs: 1000 };
-      threads.upsertPendingProvision(pending); await threads.persist();
-      const reader = createTelegramTopicTargetStore({ path, getNowMs: () => 1000, canPersist: () => false });
-      await reader.load();
-      assert.throws(() => reader.commitWorkspaceRestoreRegistration({ target: request.target,
-        bindingKey: request.binding.bindingKey, slot: "A" }, () => assert.fail("follower cannot publish canonical authority")), /registration authority changed/);
-      const registration = createTelegramBusFollowerRegistrationState();
-      const originalTarget = mode === "apply" ? request.binding.target : request.target;
-      registration.setRegistered(true, originalTarget, { generation: "registration", slot: "A" });
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: `${path}.admission`, profileKey: "profile:restore",
-        owner: { processId: process.pid, processBirthId: `${process.pid}:recipient-observation` }, getProcessLiveness: () => "alive" });
-      const scope = { executor: auth.executor, profileBindingKey: "profile:restore", operatorUserId: 7,
-        cwd: "/repo", sessionId: "session", generation: 1 };
-      let applications = 0;
-      let canonical = "";
-      let recovery: string | undefined;
-      const handle = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old",
-        getContextAuthority: () => ({ ...scope }), getWorkspaceAdmission: () => ledger,
-        readRestoreIntent: id => store.list().find(value => value.request.operationId === id),
-        topicTargetStore: { ...reader, async load() {
-          await reader.load();
-          if (fault === "late-recovery") {
-            await threads.recordPendingProvisionTargetRecovery(pending, request.target);
-            recovery = await readFile(`${path}.provision-recovery.json`, "utf8");
-          }
-          if (fault === "disk-binding") {
-            const snapshot = JSON.parse(await readFile(path, "utf8"));
-            snapshot.workspaceBindings[0].target = { chatId: 7, threadId: 99 };
-            writeFileSync(path, JSON.stringify(snapshot));
-          }
-          if (fault === "owner-detached") assert.equal(await threads.detachTargetOwner(threads.list()[0]!, () => true), true);
-          if (fault === "intent-changed") assert.ok(store.adopt(issued, { ...auth, executor: { instanceId: "next", leaderEpoch: "next" } }));
-          canonical = await readFile(path, "utf8");
-        }, withWorkspaceRestoreSnapshot(expected, observe) {
-          reader.withWorkspaceRestoreSnapshot(expected, snapshot => {
-            assert.ok(ledger.read().leases.length > 0);
-            assert.throws(() => withTelegramFileTransaction(`${path}.transaction`, () => assert.fail("unlocked observation"),
-              { attempts: 1, retryDelayMs: 0 }), /Timed out acquiring Telegram lock transaction/);
-            if (fault === "context-changed") scope.generation += 1;
-            return observe(snapshot);
-          });
-        } },
-        registrationState: { ...registration, setRegistered(...args) {
-          assert.throws(() => withTelegramFileTransaction(`${path}.transaction`, () => assert.fail("unlocked effect"),
-            { attempts: 1, retryDelayMs: 0 }), /Timed out acquiring Telegram lock transaction/);
-          applications += 1; registration.setRegistered(...args);
-        } },
-      });
-      const input = { operationId: request.operationId, registrationGeneration: "registration", mode };
-      if (fault === "normal") {
-        assert.equal((await handle(input, {})).ready, true);
-        assert.equal((await handle(input, {})).ready, true);
-        assert.equal(applications, mode === "apply" ? 1 : 0, "reobservation grants no repeated apply");
-      } else {
-        await assert.rejects(handle(input, {}), /Protected Workspace Restore|observation changed|canonical binding is not committed|Stale Telegram follower Restore authority/);
-        assert.equal(applications, 0);
-        assert.deepEqual(registration.getTarget(), originalTarget);
-      }
-      assert.equal(await readFile(path, "utf8"), canonical);
-      if (recovery) assert.equal(await readFile(`${path}.provision-recovery.json`, "utf8"), recovery);
-      assert.equal(store.list()[0]?.phase, "recipient-issued");
-      assert.equal(store.list()[0]?.routing, undefined);
-      assert.deepEqual(ledger.read().leases, []);
-      assert.equal(withTelegramFileTransaction(`${path}.transaction`, () => true, { attempts: 1, retryDelayMs: 0 }), true);
-    }, "follower");
-  });
-}
-
-for (const mode of ["ready", "issued-recipient", "issued-old-target", "issued-cleanup", "unadopted", "foreign-session", "old-target", "ended-epoch"] as const) {
-  test(`Cold Restore successor inspection preserves original grants (${mode})`, async () => {
-    await fixture(async ({ store, threads, request, auth, path, open }) => {
-      let retained = store.issueRecipient((await store.commit(request, auth))!, recipient("follower"), auth)!.intent;
-      if (mode !== "issued-recipient" && mode !== "issued-old-target") {
-        retained = store.confirmReady(retained, recipient("follower"), auth)!;
-        retained = store.issueRouting(retained, auth)!.intent;
-        retained = store.recordSourceSettlement(retained, { ...request.source, kind: "completed" }, auth)!;
-        if (mode === "issued-cleanup") retained = store.issueCleanup(retained, auth)!.intent;
-      }
-      // Registration publication is an explicit precondition, not startup proof supplied by this fixture.
-      threads.upsert({ ...threads.list()[0]!, instanceId: "successor" });
-      await threads.persist();
-      const leader = createTelegramTopicTargetStore({ path }); await leader.load();
-      const recovered = open({ threadStore: leader });
-      const successorAuthority = { ...auth, executor: { instanceId: "next-leader", leaderEpoch: "next-epoch" } };
-      if (mode !== "unadopted") retained = recovered.adopt(recovered.list()[0]!, successorAuthority)!;
-      const before = await readFile(path, "utf8");
-      const reader = createTelegramTopicTargetStore({ path, canPersist: () => false });
-      const readonlyRestore = open({ threadStore: reader });
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE] });
-      const state = createTelegramBusFollowerRegistrationState();
-      state.setRegistered(true, mode === "old-target" || mode === "issued-old-target" ? request.binding.target : request.target,
-        { generation: "next-registration", slot: "A", leaderProtocol: protocol });
-      const scope = { executor: successorAuthority.executor, profileBindingKey: "profile:restore", operatorUserId: 7,
-        sessionId: mode === "foreign-session" ? "foreign" : "session", cwd: "/repo", generation: 2 };
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dirname(path), "successor-admission.json"),
-        profileKey: scope.profileBindingKey, owner: { processId: process.pid, processBirthId: `${process.pid}:successor` },
-        getProcessLiveness: () => "alive" });
-      const ctx = {};
-      let applications = 0, observations = 0;
-      const handle = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "successor",
-        getContextAuthority: createTelegramBusFollowerRestoreContextGetter({
-          isContextCurrent: value => value === ctx, getSessionId: () => scope.sessionId, getCwd: () => scope.cwd,
-          getGeneration: () => scope.generation, getProfileBindingKey: () => scope.profileBindingKey,
-          getOperatorUserId: () => scope.operatorUserId, getAuthenticatedSecret: () => "secret",
-          getLeaderProtocol: state.getLeaderProtocol,
-          getLeaderState: () => ({ kind: "active-elsewhere", lock: { pid: 123, instanceId: scope.executor.instanceId,
-            leaderEpoch: scope.executor.leaderEpoch, busSecret: "secret" } }),
-        }),
-        getWorkspaceAdmission: () => ledger, readRestoreIntent: id => readonlyRestore.list().find(value => value.request.operationId === id),
-        topicTargetStore: { async load() {
-          await reader.load();
-          if (mode === "ended-epoch") scope.executor = { ...scope.executor, leaderEpoch: "ended" };
-        }, withWorkspaceRestoreSnapshot(expected, observe) {
-          reader.withWorkspaceRestoreSnapshot(expected, snapshot => {
-            observations += 1;
-            assert.equal(ledger.read().leases.length, 1);
-            assert.equal(existsSync(`${path}.transaction`), true);
-            return observe(snapshot);
-          });
-        } },
-        registrationState: { ...state, setRegistered(...args) { applications += 1; state.setRegistered(...args); } } });
-      const socketPath = getTelegramBusFollowerSocketPath("successor", dirname(path));
-      const follower: TelegramBusFollowerView = { instanceId: "successor", registrationGeneration: "next-registration",
-        cwd: scope.cwd, sessionId: scope.sessionId, target: state.getTarget(), slot: "A", protocol,
-        busSocketPath: socketPath, connectedAtMs: 1, lastHeartbeatMs: 1 };
-      const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId: "successor",
-        getAuthSecret: () => "secret", getRegistrationGeneration: state.getGeneration, getRecipientBindingKey: () => "unused",
-        getContext: () => ctx, isWorkspaceRestoreEnabled: () => true,
-        durableAdmission: { async admit() { assert.fail("Inspection cannot dispatch accepted input"); } }, handleWorkspaceRestore: handle });
-      const control = createTelegramBusWorkspaceRestoreController({ getFollower: () => follower, localProtocolIdentity: protocol,
-        createRequestId: () => "cold-inspection", getAuthSecret: () => "secret", timeoutMs: 1000 });
-      await receiver.start();
-      try {
-        const observed = await control({ operationId: request.operationId, instanceId: "successor", sessionId: scope.sessionId,
-          target: request.target, oldTarget: request.binding.target, slot: "A", mode: "inspect", isCurrent: () => true });
-        const ready = mode === "ready" || mode === "issued-recipient" || mode === "issued-cleanup";
-        assert.equal(observed?.ready === true, ready);
-        assert.equal(await readFile(path, "utf8"), before, "follower inspection cannot rewrite canonical evidence");
-        assert.equal(applications, 0, "a successor never consumes the original apply grant");
-        assert.equal(observations, ready || mode === "old-target" || mode === "issued-old-target" ? 1 : 0);
-        assert.deepEqual(state.getTarget(), mode === "old-target" || mode === "issued-old-target" ? request.binding.target : request.target);
-        assert.deepEqual(ledger.read().leases, []);
-        assert.equal(existsSync(`${path}.transaction`), false);
-        if (ready) {
-          const confirmed = recovered.confirmInspectedReady(retained, observed!.recipient, successorAuthority)!;
-          assert.deepEqual(confirmed.recipient, recipient("follower"));
-          assert.deepEqual(confirmed.readyRecipient, { kind: "follower", instanceId: "successor", sessionId: "session", generation: "next-registration" });
-          assert.deepEqual(confirmed.routing, retained.routing, "inspection cannot settle sources or reset issued grants");
-          assert.deepEqual(confirmed.request, request);
-          assert.equal(recovered.issueRecipient(confirmed, observed!.recipient, successorAuthority), undefined);
-          if (mode === "issued-cleanup") {
-            assert.equal(recovered.issueCleanup(confirmed, successorAuthority), undefined);
-            assert.equal(recovered.retire(confirmed, successorAuthority), undefined);
-          }
-        } else assert.deepEqual(recovered.list(), [retained]);
-      } finally { await receiver.stop(); }
-    }, "follower");
-  });
-}
-
-for (const mode of ["normal", "capability", "version", "disabled", "auth", "generation", "reply-mismatch", "lost-ack", "transport-loss", "registry-change", "owner-replaced", "pi-replaced", "protocol-downgrade", "protocol-replacement"] as const) {
-  test(`Workspace Restore crosses authenticated native IPC without replay (${mode})`, async () => {
-    await fixture(async ({ store, threads, request, auth, path }) => {
-      const relocated = await store.commit(request, auth);
-      const issued = mode === "normal" ? undefined : store.issueRecipient(relocated!, recipient("follower"), auth)!.intent;
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE] });
-      const state = createTelegramBusFollowerRegistrationState();
-      state.setRegistered(true, request.binding.target, { generation: "registration", slot: "A", leaderProtocol: protocol });
-      const scope = { executor: auth.executor, profileBindingKey: "profile:restore", operatorUserId: 7,
-        cwd: "/repo", sessionId: "session", generation: 1 };
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dirname(path), "admission.json"),
-        profileKey: scope.profileBindingKey, owner: { processId: process.pid, processBirthId: `${process.pid}:restore-ipc` },
-        getProcessLiveness: () => "alive" });
-      const socketPath = getTelegramBusFollowerSocketPath("old", dirname(path));
-      let follower: TelegramBusFollowerView = { instanceId: "old", registrationGeneration: mode === "generation" ? "old" : "registration",
-        cwd: "/repo", sessionId: "session", slot: "A", target: request.binding.target, busSocketPath: socketPath,
-        protocol: mode === "capability" ? { ...protocol, capabilities: [] } : mode === "version" ? { ...protocol, protocolVersion: 999 } : protocol,
-        connectedAtMs: 1, lastHeartbeatMs: 1 };
-      let applications = 0;
-      let requests = 0;
-      const ctx = {};
-      const handle = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old",
-        getContextAuthority: createTelegramBusFollowerRestoreContextGetter({
-          isContextCurrent: value => value === ctx, getSessionId: () => scope.sessionId, getCwd: () => scope.cwd,
-          getGeneration: () => scope.generation, getProfileBindingKey: () => scope.profileBindingKey,
-          getOperatorUserId: () => scope.operatorUserId, getAuthenticatedSecret: () => "secret",
-          getLeaderProtocol: state.getLeaderProtocol,
-          getLeaderState: () => ({ kind: "active-elsewhere", lock: { pid: 123, instanceId: scope.executor.instanceId,
-            leaderEpoch: scope.executor.leaderEpoch, busSecret: "secret" } }),
-        }),
-        getWorkspaceAdmission: () => ledger, readRestoreIntent: id => store.list().find(value => value.request.operationId === id),
-        topicTargetStore: { ...threads, async load() {
-          await threads.load();
-          if (mode === "owner-replaced") scope.executor = { ...scope.executor, leaderEpoch: "replacement" };
-          if (mode === "pi-replaced") scope.generation += 1;
-          if (mode === "protocol-downgrade" || mode === "protocol-replacement") state.setRegistered(true, state.getTarget(), {
-            generation: state.getGeneration(), slot: state.getSlot(), leaderProtocol: mode === "protocol-downgrade"
-              ? { ...protocol, capabilities: [] } : { ...protocol, runtimeBuild: "replacement" } });
-        } }, registrationState: { ...state, setRegistered(...args) { applications += 1; state.setRegistered(...args); } } });
-      const handleWorkspaceRestore = async (input: { operationId: string; registrationGeneration: string; mode: "apply" | "inspect" }, context: object) => {
-        requests += 1;
-        const result = await handle(input, context);
-        if (mode === "lost-ack" && input.mode === "apply") throw new Error("Response lost after local switch");
-        if (mode === "registry-change") follower = { ...follower, registrationGeneration: "replacement" };
-        return mode === "reply-mismatch" ? { ...result, slot: "B" } : result;
-      };
-      let droppedReplies = 0;
-      const receiver = mode === "transport-loss" ? createRawTelegramBusLocalServer({ socketPath,
-        async handleEnvelope(envelope) {
-          assert.equal(envelope.auth, "secret");
-          assert.equal(envelope.kind, "leader.workspaceRestore");
-          if (envelope.kind !== "leader.workspaceRestore") assert.fail("Unexpected envelope");
-          const result = await handleWorkspaceRestore({ operationId: envelope.operationId, mode: envelope.mode,
-            registrationGeneration: envelope.recipientRegistrationGeneration }, ctx);
-          return { kind: "bus.ack", requestId: envelope.requestId, ok: true, result };
-        }, shouldDropResponse(envelope) {
-          if (envelope.kind !== "leader.workspaceRestore" || envelope.mode !== "apply") return false;
-          droppedReplies += 1;
-          return true;
-        } }) : createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId: "old",
-        getAuthSecret: () => "secret", getRegistrationGeneration: state.getGeneration, getRecipientBindingKey: () => "unused",
-        getContext: () => ctx, isWorkspaceRestoreEnabled: () => mode !== "disabled" &&
-          state.getLeaderProtocol()?.capabilities.includes(TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE) === true,
-        durableAdmission: { async admit() { assert.fail("Restore must never enter input admission"); } },
-        handleWorkspaceRestore });
-      let requestId = 0;
-      const control = createTelegramBusWorkspaceRestoreController({ getFollower: () => follower, localProtocolIdentity: protocol,
-        createRequestId: () => `restore-${++requestId}`, getAuthSecret: () => mode === "auth" ? "wrong" : "secret", timeoutMs: 1000 });
-      const input = { operationId: request.operationId, instanceId: "old", sessionId: "session", slot: "A",
-        target: request.target, oldTarget: request.binding.target, mode: "apply" as const, isCurrent: () => true };
-      await receiver.start();
-      try {
-        if (mode === "normal") {
-          const attempt = () => advanceTelegramWorkspaceRestore({ request, authority: auth, restoreStore: store,
-            getRecipient: () => recipient("follower"), runRecipient: action => control({ ...input, mode: action.mode, isCurrent: action.isCurrent }) });
-          assert.equal((await attempt())?.phase, "ready");
-          assert.equal((await attempt())?.phase, "ready", "ready replay inspects without another apply");
-        } else {
-          const result = mode === "transport-loss"
-            ? (await assert.rejects(() => control(input), /Timed out waiting for Telegram bus response/), undefined)
-            : await control(input);
-          assert.equal(result, undefined);
-          assert.equal(store.list()[0]?.phase, "recipient-issued");
-          assert.equal(store.issueRecipient(store.list()[0]!, recipient("follower"), auth), undefined);
-          if (mode === "lost-ack" || mode === "transport-loss") {
-            const observed = await control({ ...input, mode: "inspect" });
-            assert.equal(observed?.ready, true);
-            assert.equal(store.confirmReady(issued!, observed!.recipient, auth)?.phase, "ready");
-          }
-        }
-        const admitted = ["normal", "lost-ack", "transport-loss", "reply-mismatch", "registry-change"].includes(mode);
-        assert.equal(applications, admitted ? 1 : 0);
-        if (admitted) assert.deepEqual(state.getLeaderProtocol(), protocol, "Restore retains negotiated transport capability");
-        else assert.deepEqual(state.getTarget(), request.binding.target, "rejected authority cannot change local target");
-        assert.equal(requests, mode === "normal" || mode === "lost-ack" || mode === "transport-loss" ? 2 :
-          admitted || mode === "owner-replaced" || mode === "pi-replaced" || mode.startsWith("protocol-") ? 1 : 0);
-        assert.equal(droppedReplies, mode === "transport-loss" ? 1 : 0);
-      } finally { await receiver.stop(); }
+      assert.equal(await readFile(path, "utf8"), before);
     }, "follower");
   });
 }

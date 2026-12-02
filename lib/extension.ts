@@ -74,14 +74,11 @@ const telegramBusProtocolIdentity =
     Bus.TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE,
     Bus.TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT,
     Bus.TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT,
-    Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
     Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND,
     Bus.TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER,
     Bus.TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER,
     Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION,
-    Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE,
-    Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
-    Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE,
+    ...Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES,
     Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET,
     Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
     Bus.TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT,
@@ -282,6 +279,7 @@ export default function (
     statePath: Paths.resolveTelegramStatePath(),
     stateTransaction,
     assertStateAuthority: stateAccess.assertAuthority,
+    assertWorkspaceCanActivate: Threads.assertNoLegacyWorkspaceRestoreOperations,
     instanceId: telegramInstanceId,
     busSecret: telegramBusAuthSecret,
     staleHeartbeatMs: Locks.TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS,
@@ -589,23 +587,9 @@ export default function (
             : "unknown";
       },
       getDeliveryAuthorityProtection(binding) {
-        const retainedRestore = resolveWorkspaceRestoreStore()
-          ?.list()
-          .some(function (intent) {
-            return (
-              intent.request.binding.bindingKey === binding.bindingKey ||
-              Targets.areTelegramTargetsEqual(
-                intent.request.binding.target,
-                binding.target,
-              ) ||
-              Targets.areTelegramTargetsEqual(
-                intent.request.target,
-                binding.target,
-              )
-            );
-          });
-        return retainedRestore ||
-          telegramApiTargetActivityRuntime.hasPendingTarget(binding.target)
+        // Keep the scoped read: unreadable Workspace evidence cannot clear a target for deletion.
+        resolveWorkspaceRestoreStore()?.listLiveRebindings();
+        return telegramApiTargetActivityRuntime.hasPendingTarget(binding.target)
           ? "protected"
           : "clear";
       },
@@ -1063,7 +1047,6 @@ export default function (
       }),
       api: telegramApiRuntime,
       recordOwnership: messageOwnershipRuntime.recordLocal,
-      captureInputPublication: messageOwnershipRuntime.captureLocalPublication,
       recordFailure(operation, error, target) {
         recordRuntimeEvent("delivery", error, {
           operation,
@@ -1345,15 +1328,6 @@ export default function (
 
   const foreignOwnedUpdateForwarder =
     telegramBusFollowerClients.foreignOwnedUpdateForwarder;
-  const workspaceRestoreFollowerController =
-    Bus.createTelegramBusWorkspaceRestoreController({
-      getFollower: telegramBusFollowerRegistry.get,
-      localProtocolIdentity: telegramBusProtocolIdentity,
-      createRequestId: telegramBusFollowerClients.createRequestId,
-      getAuthSecret() {
-        return telegramBusAuthSecret;
-      },
-    });
   const liveRebindFollowerController =
     Bus.createTelegramBusLiveRebindController({
       getFollower: telegramBusFollowerRegistry.get,
@@ -1550,7 +1524,6 @@ export default function (
       getLeaderIdentity: telegramBusLeaderState.getIdentity,
       observeLeaderWork: observeLiveTargetWork,
       followerRegistry: telegramBusFollowerRegistry,
-      runFollower: workspaceRestoreFollowerController,
       liveFollower: liveFollowerPorts,
     },
     getWorkspaceRestoreStore: resolveWorkspaceRestoreStore,
@@ -1559,51 +1532,6 @@ export default function (
     },
     captureOrphanCleanupReaderCompatibility() {
       return telegramBusFollowerRegistry.captureOrphanIntentReaderCompatibility?.(telegramBusProtocolIdentity, "cleanup");
-    },
-    captureWorkspaceExternalProtection,
-    inspectRestoreSourceCompletion(expected) {
-      return telegramJournalReferenceRegistry.withReference(
-        {
-          referenceClass: "operator-disposition",
-          recoveryKey: expected.journalBindingKey,
-        },
-        function () {
-          const observed =
-            telegramJournalBindingRuntime.inspectSourceCompletion(
-              expected.journalBindingKey,
-              {
-                updateId: expected.updateId,
-                sourceSha256: expected.sourceSha256,
-                completionSha256: expected.completionSha256,
-              },
-            );
-          return (
-            observed && {
-              journalBindingKey: expected.journalBindingKey,
-              ...observed,
-            }
-          );
-        },
-      );
-    },
-    inspectRestoreQueuedReceipt(expected) {
-      return telegramJournalReferenceRegistry.withReference(
-        {
-          referenceClass: "operator-disposition",
-          recoveryKey: expected.journalBindingKey,
-        },
-        function () {
-          return telegramJournalBindingRuntime.inspectQueuedReceipt(
-            expected.journalBindingKey,
-            {
-              queueKind: expected.queueKind,
-              receiptId: expected.receiptId,
-              sourceUpdateIds: [...expected.sourceUpdateIds],
-              queueOwner: { ...expected.queueOwner },
-            },
-          );
-        },
-      );
     },
     inspectRestoreSourceAbandonment(updateId, journalBindingKey) {
       return telegramJournalReferenceRegistry.withReference(
@@ -1666,15 +1594,8 @@ export default function (
           },
         });
     },
-    hasWorkspaceRestoreAuthority() {
-      return (
-        lockRuntime.owns() &&
-        Bus.hasTelegramBusCapability(
-          telegramBusProtocolIdentity,
-          Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-        )
-      );
-    },
+    // Local retained evidence and temporary-tab protection do not depend on a wire capability.
+    hasWorkspaceRestoreAuthority: lockRuntime.owns,
     canUsePreDispatchRebind(recipient) {
       return lockRuntime.owns() && telegramBusFollowerRegistry.list().every(function (follower) {
         return Bus.hasTelegramBusCapability(follower.protocol, Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND);
@@ -1683,23 +1604,8 @@ export default function (
         Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION,
       ));
     },
-    hasWorkspaceLiveRebindAuthority() {
-      return (
-        lockRuntime.owns() &&
-        Bus.hasTelegramBusCapability(
-          telegramBusProtocolIdentity,
-          Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE,
-        ) &&
-        Bus.hasTelegramBusCapability(
-          telegramBusProtocolIdentity,
-          Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
-        ) &&
-        Bus.hasTelegramBusCapability(
-          telegramBusProtocolIdentity,
-          Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE,
-        )
-      );
-    },
+    // This Root advertises Live Rebind unconditionally; ownership can deny it, never select the retired protocol.
+    hasWorkspaceLiveRebindAuthority: lockRuntime.owns,
     getSessionGeneration: telegramSessionContextStore.getGeneration,
     bridgeRuntime,
     confirmations: deliveryLifecycleRuntime,
@@ -1841,17 +1747,17 @@ export default function (
       dispatchNext: dispatchNextQueuedTelegramTurn,
       requestQueueHandoffReconciliation:
         queueHandoffReconciliationBinding.request,
-      afterQueueReceiptCommitted: inboundRouteRuntime.onQueueReceiptCommitted,
       afterUpdateCompleted(updateId, ctx, journalBindingKey) {
         sessionActionsRuntime.onUpdateCompleted(updateId, journalBindingKey);
-        inboundRouteRuntime.onUpdateCompleted(updateId, ctx, journalBindingKey);
+        inboundRouteRuntime.onTemporaryInputCompleted([updateId], ctx, journalBindingKey);
       },
     },
     worker: {
       expireRoutingInput: inboundRouteRuntime.expireRoutingInput,
-      beforeQueueReceiptPublished:
-        inboundRouteRuntime.beforeQueueReceiptPublished,
-      onQueueReceiptCompleted: inboundRouteRuntime.onQueueReceiptCompleted,
+      beforeQueueReceiptPublished: inboundRouteRuntime.prepareHeldQueueReceipt,
+      onQueueReceiptCompleted(receipt, ctx) {
+        inboundRouteRuntime.onTemporaryInputCompleted(receipt.sourceUpdateIds, ctx, receipt.journalBindingKey);
+      },
       defaultHandle: inboundRouteRuntime.handleUpdate,
       async shouldReviewHistoricalInput(entry, ctx, signal) {
         if (signal.aborted || !telegramSessionContextStore.isCurrent(ctx)) {
@@ -1865,20 +1771,6 @@ export default function (
         if (signal.aborted || !telegramSessionContextStore.isCurrent(ctx)) {
           throw new Error("Workspace Restore source generation ended.");
         }
-        if (verdict === "retain") return verdict;
-        const journalBindingKey = getTelegramQueueJournalBinding();
-        if (
-          journalBindingKey &&
-          resolveWorkspaceRestoreStore()
-            ?.list()
-            .some(function (intent) {
-              return (
-                intent.request.source.journalBindingKey === journalBindingKey &&
-                intent.request.source.updateIds.includes(entry.updateId)
-              );
-            })
-        )
-          return true;
         return verdict;
       },
       spendHistoricalInput: true,
@@ -2013,20 +1905,6 @@ export default function (
   };
   const followerWorkspaceTargetOwnerPorts = {
     instanceId: telegramInstanceId,
-    readRestoreIntent(operationId: string, profileBindingKey: string) {
-      if (
-        profileBindingKey !==
-        workspaceAdmissionRuntime.resolve()?.getProfileKey()
-      )
-        return undefined;
-      return threadStore.observeWorkspaceSnapshot(function () {
-        return resolveWorkspaceRestoreStore()
-          ?.list()
-          .find(function (intent) {
-            return intent.request.operationId === operationId;
-          });
-      });
-    },
     readLiveRebindIntent(operationId: string, profileBindingKey: string) {
       if (
         profileBindingKey !==
@@ -2046,19 +1924,11 @@ export default function (
     getWorkspaceAdmission: workspaceAdmissionRuntime.resolve,
     recordRuntimeEvent,
   };
-  const followerWorkspaceRestore =
-    BusFollower.createTelegramBusFollowerWorkspaceRestoreHandler({
-      ...followerWorkspaceTargetOwnerPorts,
-      getContextAuthority:
-        BusFollower.createTelegramBusFollowerRestoreContextGetter(
-          followerWorkspaceTargetContextPorts,
-        ),
-    });
   const followerLiveRebindTarget =
-    BusFollower.createTelegramBusFollowerWorkspaceRestoreHandler({
+    BusFollower.createTelegramBusFollowerLiveRebindTarget({
       ...followerWorkspaceTargetOwnerPorts,
       getContextAuthority:
-        BusFollower.createTelegramBusFollowerRestoreContextGetter({
+        BusFollower.createTelegramBusFollowerTargetContextGetter({
           ...followerWorkspaceTargetContextPorts,
           capability: Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
         }),
@@ -2076,7 +1946,7 @@ export default function (
       protocolIdentity: telegramBusProtocolIdentity,
       recipient: {
         getContextAuthority:
-          BusFollower.createTelegramBusFollowerRestoreContextGetter({
+          BusFollower.createTelegramBusFollowerTargetContextGetter({
             ...followerWorkspaceTargetContextPorts,
             // Wire recipient identity is the registered profile key, not the admission namespace.
             getProfileBindingKey: getTelegramManualFollowerProfileKey,
@@ -2216,19 +2086,6 @@ export default function (
         handleLiveRebindSettle: followerLiveRebindRuntime.settle,
         durableAdmission: followerDurableAdmissionRuntime,
         handleQueueHandoff: acceptStagedQueueHandoff,
-        handleWorkspaceRestore: followerWorkspaceRestore,
-        isWorkspaceRestoreEnabled() {
-          return (
-            Bus.hasTelegramBusCapability(
-              telegramBusProtocolIdentity,
-              Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-            ) &&
-            Bus.hasTelegramBusCapability(
-              telegramBusFollowerRegistrationState.getLeaderProtocol(),
-              Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-            )
-          );
-        },
       },
       recovery: {
         getLeaderState: lockRuntime.getState,
@@ -2287,7 +2144,6 @@ export default function (
       hasBotToken: configStore.hasBotToken,
       deleteWebhook,
       getUpdates,
-      persistConfig: persistTelegramConfigWithSync,
       prepareUpdateBatch: textGroupRuntime.prepareUpdateBatch,
       journal: {
         appendBatch(updates, acceptedThroughUpdateId) {
@@ -2461,14 +2317,6 @@ export default function (
           configControls.resolveAutomaticThreadCleanupEnabled,
         recordFollowerMessageOwnership(record) {
           messageOwnershipRuntime.recordFollower(record);
-        },
-        captureInputPublication: messageOwnershipRuntime.captureFollowerPublication,
-        onWorkspaceRestoreRecipientObserved(follower, isCurrent) {
-          return inboundRouteRuntime.onWorkspaceRestoreRecipientObserved(
-            follower,
-            isCurrent,
-            telegramSessionContextStore.get(),
-          );
         },
       },
       getAllowedUserId: configStore.getAllowedUserId,
@@ -2648,6 +2496,7 @@ export default function (
         },
         assertCurrent,
         stateTransaction,
+        Threads.assertNoLegacyWorkspaceRestoreOperations,
       );
     },
     transportMonitor: telegramThreadCapabilityMonitor,

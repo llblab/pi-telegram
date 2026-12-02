@@ -202,55 +202,14 @@ export type TelegramWorkspaceRestoreRecipient = {
     sessionId: string;
     generation: string;
 };
-/** Retained queue admission is nonterminal; queue-completed requires positive journal-owner disposition. */
-export type TelegramWorkspaceRestoreSourceSettlement = {
-    journalBindingKey: string;
-    updateIds: number[];
-} & ({
-    kind: "completed";
-} | {
-    kind: "queued" | "queue-completed";
-    receiptId: string;
-    queueKind: "prompt" | "control";
-});
-/** Positive execution/recipient acceptance, retained before source disposition; never a source-removal ACK. */
-export type TelegramWorkspaceRestoreSourceAcceptance = {
-    journalBindingKey: string;
-    updateId: number;
-    /** SHA-256 of the exact journal entry captured by its worker owner, not a routed message projection. */
-    sourceSha256: string;
-    recipient: TelegramWorkspaceRestoreRecipient;
-} & ({
-    kind: "completed";
-} | {
-    kind: "forwarded";
-    deliveryId: string;
-    recipientBindingKey: string;
-} | {
-    kind: "queued";
-    receiptId: string;
-    queueKind: "prompt" | "control";
-    queueOwnerSha256: string;
-});
-export interface TelegramWorkspaceRestoreIntent {
+/** Live same-session metadata; storage alone is not permission to dispatch or delete. */
+export type TelegramWorkspaceLiveRebindIntent = {
     request: TelegramWorkspaceRestoreRequest;
     operatorUserId: number;
     executor: TelegramWorkspaceRestoreExecutor;
     revision: number;
     createdAtMs: number;
     updatedAtMs: number;
-    phase: "relocated" | "recipient-issued" | "ready";
-    committedAtMs: number;
-    recipient?: TelegramWorkspaceRestoreRecipient;
-    readyRecipient?: TelegramWorkspaceRestoreRecipient;
-    routing?: {
-        acceptances?: TelegramWorkspaceRestoreSourceAcceptance[];
-        settlements: TelegramWorkspaceRestoreSourceSettlement[];
-        cleanup?: "issued" | "completed" | "not-issued";
-    };
-}
-/** Live same-session metadata, never a legacy scoped ACK or permission to dispatch/delete. */
-export type TelegramWorkspaceLiveRebindIntent = Pick<TelegramWorkspaceRestoreIntent, "request" | "operatorUserId" | "executor" | "revision" | "createdAtMs" | "updatedAtMs"> & {
     kind: "live-rebind";
     /** Versioned native input gate: terminal cleanup does not itself authorize or settle input. */
     inputRelease?: "held" | "issued" | "accepted";
@@ -345,13 +304,13 @@ interface TelegramWorkspaceRestoreSnapshot {
     profileName: string;
     tokenSha256: string;
     revision: number;
-    operations: TelegramWorkspaceRestoreIntent[];
+    /** Wire slot only. A nonempty or malformed value is refusal evidence, never projected. */
+    operations: [];
     liveRebindings?: TelegramWorkspaceLiveRebindIntent[];
     temporaryThreads?: TelegramTemporaryThreadEntry[];
 }
 /** Scope-bound Workspace operations; raw snapshot mutation is private to the store. */
 export interface TelegramWorkspaceRestore {
-    list(): TelegramWorkspaceRestoreIntent[];
     listLiveRebindings(): TelegramWorkspaceLiveRebindIntent[];
     /** Caller has saved and held the selected input; this publishes the binding, not dispatch readiness. */
     commitLiveRebind(request: TelegramWorkspaceRestoreRequest, recipient: TelegramWorkspaceRestoreRecipient, authority: TelegramWorkspaceRestoreAuthority, options?: {
@@ -361,31 +320,6 @@ export interface TelegramWorkspaceRestore {
     advanceLiveRebind(expected: TelegramWorkspaceLiveRebindIntent, step: "release" | "issue-cleanup" | "issue-input" | "accept-input" | "protect-old-target" | Extract<TelegramWorkspaceLiveRebindIntent, {
         phase: "finished";
     }>["cleanup"], authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceLiveRebindIntent | undefined;
-    commit(request: TelegramWorkspaceRestoreRequest, authority: TelegramWorkspaceRestoreAuthority): Promise<TelegramWorkspaceRestoreIntent | undefined>;
-    adopt(expected: TelegramWorkspaceRestoreIntent, authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
-    issueRecipient(expected: TelegramWorkspaceRestoreIntent, recipient: TelegramWorkspaceRestoreRecipient, authority: TelegramWorkspaceRestoreAuthority): {
-        issued: true;
-        intent: TelegramWorkspaceRestoreIntent;
-    } | undefined;
-    confirmReady(expected: TelegramWorkspaceRestoreIntent, acknowledged: TelegramWorkspaceRestoreRecipient, authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
-    confirmInspectedReady(expected: TelegramWorkspaceRestoreIntent, observed: TelegramWorkspaceRestoreRecipient, authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
-    issueRouting(expected: TelegramWorkspaceRestoreIntent, authority: TelegramWorkspaceRestoreAuthority): {
-        issued: true;
-        intent: TelegramWorkspaceRestoreIntent;
-    } | undefined;
-    recordSourceAcceptance(expected: TelegramWorkspaceRestoreIntent, evidence: TelegramWorkspaceRestoreSourceAcceptance, authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
-    recordSourceSettlement(expected: TelegramWorkspaceRestoreIntent, evidence: TelegramWorkspaceRestoreSourceSettlement, authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
-    issueCleanup(expected: TelegramWorkspaceRestoreIntent, authority: TelegramWorkspaceRestoreAuthority): {
-        issued: true;
-        intent: TelegramWorkspaceRestoreIntent;
-    } | undefined;
-    recordCleanup(expected: TelegramWorkspaceRestoreIntent, result: {
-        target: TelegramWorkspaceRestoreRequest["target"];
-        kind: "completed" | "not-issued";
-    }, authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
-    retire(expected: TelegramWorkspaceRestoreIntent, authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
-    /** Caller proves exact operator abandonment of every original; no dispatch grant may exist. */
-    retireAbandoned(expected: TelegramWorkspaceRestoreIntent, abandonedUpdateIds: readonly number[], authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceRestoreIntent | undefined;
     listTemporaryThreads(): TelegramTemporaryThreadEntry[];
     /** Caller holds admission for effectful use. Fresh exact read grants no adoption, routing, disposition or deletion. */
     inspectTemporaryThreadTarget(expected: TelegramTemporaryThreadEntry, authority: TelegramWorkspaceRestoreAuthority): TelegramTemporaryThreadTargetObservation | undefined;
@@ -460,10 +394,9 @@ export interface TelegramWorkspaceRestore {
     /** Caller proves source settlement or cancellation and target disposition; this releases protection only. */
     /** `completed` names one newly completed group; every other known group must already be cancelled or completed. */
     retireTemporaryThread(expected: TelegramTemporaryThreadEntry, authority: TelegramWorkspaceRestoreAuthority, completed?: TelegramTemporaryThreadInput): TelegramTemporaryThreadEntry | undefined;
-    /** New-world restart: atomically forgets this operator's Restore intents and temporary entries from previous runtime instances, except issued orphan hazards.
-     * Caller may preserve exact unbound temporary tokens for clock-bearing sources. Committed bindings stay; nothing is rolled back, replayed or deleted here. */
+    /** New-world restart: atomically forgets this operator's previous-runtime Live Rebind and temporary metadata, except issued orphan hazards.
+     * Retained legacy transfers refuse the mutation. Clock-bearing temporary tokens may be preserved. Bindings are unchanged. */
     forgetPreviousWorld(authority: TelegramWorkspaceRestoreAuthority, preserveTemporaryTokens?: readonly string[]): {
-        operations: TelegramWorkspaceRestoreIntent[];
         temporaryThreads: TelegramTemporaryThreadEntry[];
         liveRebindings?: TelegramWorkspaceLiveRebindIntent[];
     } | undefined;
@@ -539,7 +472,7 @@ export interface TelegramTopicTargetStore {
     /** Runs synchronous live publication under the same evidence transaction; caller retains authentication/admission. */
     commitWorkspaceRestoreRegistration: (candidate: Parameters<TelegramTopicTargetStore["assertWorkspaceRestoreRegistration"]>[0], publish: () => void) => void;
     /** Read-only canonical observation; the callback must finish synchronously under the snapshot transaction. */
-    withWorkspaceRestoreSnapshot: (expected: TelegramWorkspaceRestoreIntent | TelegramWorkspaceLiveRebindIntent, observe: (snapshot: Readonly<Pick<TelegramTopicTargetFile, "threads" | "workspaceBindings">>) => undefined) => void;
+    withWorkspaceRestoreSnapshot: (expected: TelegramWorkspaceLiveRebindIntent, observe: (snapshot: Readonly<Pick<TelegramTopicTargetFile, "threads" | "workspaceBindings">>) => undefined) => void;
     /** Exact synchronous live-operation snapshot, including a current publication frame; no mutation, lock or authority grant. */
     withWorkspaceLiveRebindSnapshot: (expected: TelegramWorkspaceLiveRebindIntent, observe: (snapshot: Readonly<Pick<TelegramTopicTargetFile, "threads" | "workspaceBindings">>) => undefined) => void;
     /** Current live-origin ownership veto; effect callers still require Workspace admission. False is not work/recipient/deletion authority. */
@@ -763,8 +696,6 @@ export declare function getTelegramThreadOwnerFromProfileKey(profileKey: string)
 export declare function normalizeTelegramSessionReplacementIntent(value: unknown): TelegramSessionReplacementIntent | undefined;
 export declare const isTelegramWorkspaceRestoreRecipient: (value: unknown) => value is TelegramWorkspaceRestoreRecipient;
 export declare function isTelegramWorkspaceRestoreRequest(value: unknown): value is TelegramWorkspaceRestoreRequest;
-/** Stable acceptance scope, not a removal ACK; adoption and mutable progress cannot change it. */
-export declare function getTelegramWorkspaceRestoreSourceCompletionSha256(operation: TelegramWorkspaceRestoreIntent, acceptance: TelegramWorkspaceRestoreSourceAcceptance): string;
 export declare function getTelegramTemporaryThreadInputs(entry: TelegramTemporaryThreadEntry): TelegramTemporaryThreadInput[];
 /** Every known group is durably cancelled or Forward-completed; still not deletion authority by itself. */
 export declare function isTelegramTemporaryThreadFullyResolved(entry: TelegramTemporaryThreadEntry): boolean;
@@ -772,6 +703,8 @@ export declare function isTelegramTemporaryThreadFullyResolved(entry: TelegramTe
 export declare function isTelegramTemporaryThreadForwardResolved(entry: TelegramTemporaryThreadEntry): boolean;
 /** Canonical issuance is distinct from cleanup completion, source disposition and peer dispatch readiness. */
 export declare function isTelegramLiveRebindInputAuthorized(value: TelegramWorkspaceLiveRebindIntent): boolean;
+/** Detect retained legacy authority before canonical decoding or deciding whether damage permits a reset. */
+export declare function assertNoLegacyWorkspaceRestoreOperations(value: unknown): void;
 /** The unified section accepts only lossless current-format Workspace evidence, never tolerant legacy repair. */
 export declare function parseTelegramWorkspaceStateSection(value: unknown, profile: string): TelegramTopicTargetFile | undefined;
 export declare function resolveTelegramWorkspaceProvisionRecoveryPath(statePath: string, profileName?: string, layout?: "consolidated"): string;

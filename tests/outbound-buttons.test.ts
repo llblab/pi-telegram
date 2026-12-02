@@ -1025,6 +1025,61 @@ test("Selection budget preflight uses the same comment removal as final fence re
   assert.equal(selections, 0, "Comment extraction cannot bypass whole-answer selection capacity");
 });
 
+test("Mixed selection markup preserves comment-first registration and fenced HTML keyboard order", () => {
+  const source = [
+    "Before.", "```telegram_choice", '{"question":"Fenced?","choices":["Fenced"]}',
+    '```<!-- !telegram_confirm {"question":"Comment?","confirmLabel":"Yes","cancelLabel":"No"} -->',
+    "```telegram_button", "{Body|body prompt}", "```",
+    '<!-- telegram_button {Footer|footer prompt} -->', "After.",
+  ].join("\n");
+  const registered: string[] = [];
+  const plan = planTelegramButtonReply(source, { rendering: "html", registerAction(action) {
+    registered.push(action.text);
+    return `tgbtn:${registered.length}`;
+  } });
+  assert.deepEqual(registered, ["Yes", "No", "Footer", "Fenced", "Body"]);
+  assert.deepEqual(plan.replyMarkup?.inline_keyboard.flat().map(button => button.text), ["Body", "Yes", "No", "Footer", "Fenced"]);
+  assert.equal(plan.markdown, "Before.\n\n**Fenced?**\n\n**Comment?**\n\nAfter.");
+});
+
+test("Comments inside a selection fence still contribute to budgeting and render before fences", () => {
+  const inner = '<!-- telegram_choice {"question":"Inner?","choices":["Inner"]} -->';
+  const fenced = ['```telegram_choice', '{"question":"Outer?","choices":["Outer"]}', inner, '```'].join("\n");
+  const registered: string[] = [];
+  const plan = planTelegramButtonReply(fenced, { registerAction(action) {
+    registered.push(action.text);
+    return `tgbtn:${registered.length}`;
+  } });
+  assert.deepEqual(registered, ["Inner"]);
+  assert.match(plan.markdown, /Invalid Telegram selection declaration/u);
+  const others = '<!-- telegram_confirm "Counted" -->\n'.repeat(15);
+  const refused = planTelegramButtonReply(others + fenced, { registerAction: () => assert.fail("Outer fence counts in the blank-comment budget view") });
+  assert.equal(refused.replyMarkup, undefined);
+});
+
+test("Selection projection and publication share decoding, including a rendered comment inside a fence", t => {
+  const wizard = '[{"question":"Inner?","choices":["Inner"]}]';
+  const outer = '{"question":"Outer?","choices":["Outer"]}';
+  const plain = '{"question":"Plain?","choices":["Plain"]}';
+  const source = [
+    '```telegram_choice', outer, `<!-- telegram_choice ${wizard} -->`, '```',
+    '```telegram_choice', plain, '```',
+  ].join("\n");
+  const parse = JSON.parse, decoded: string[] = [];
+  t.mock.method(JSON, "parse", (payload: string) => {
+    if (payload === wizard || payload === plain || payload.startsWith(outer)) decoded.push(payload);
+    return parse(payload);
+  });
+  let registrations = 0;
+  const plan = planTelegramButtonReply(source, { registerAction: () => `tgbtn:${++registrations}` });
+  assert.ok(plan.replyMarkup);
+  assert.match(plan.markdown, /Invalid Telegram selection declaration/u);
+  // The outer declaration has two different inputs: budgeting blanks the comment,
+  // rendering substitutes the wizard marker inside the fence and finds invalid JSON.
+  assert.deepEqual(decoded.map(payload => payload === outer || !payload.startsWith(outer) ? payload : "outer with rendered comment"),
+    [wizard, outer, plain, "outer with rendered comment"]);
+});
+
 test("Declaration deadlines use existing button storage without renewal or an extra timer", t => {
   t.mock.timers.enable({ apis: ["Date"] }); t.mock.timers.setTime(1000);
   const store = createTelegramButtonActionStore();

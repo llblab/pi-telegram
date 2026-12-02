@@ -165,8 +165,6 @@ export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT =
   "workspace-follower-auto-connect-v1" as const;
 export const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT =
   "session-replacement-intent-v1" as const;
-export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE =
-  "workspace-restore-v1" as const;
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
 export const TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND = "live-rebind-pre-dispatch-reader-v2" as const;
 /** Shared Workspace decoder understands non-creating, unissued cancelled-orphan intents; no execution/deletion grant. */
@@ -410,19 +408,6 @@ export interface TelegramBusLiveRebindApplyObservation extends Omit<
   status: "saved" | "applied";
   target: TelegramTarget & { threadId: number };
   slot: string;
-}
-
-export interface TelegramBusWorkspaceRestoreObservation {
-  operationId: string;
-  recipient: {
-    kind: "follower";
-    instanceId: string;
-    sessionId: string;
-    generation: string;
-  };
-  target: TelegramTarget & { threadId: number };
-  slot: string;
-  ready: boolean;
 }
 
 export interface TelegramBusProtocolIdentity {
@@ -1168,15 +1153,6 @@ export type TelegramBusEnvelope = (
       sentAtMs: number;
     }
   | {
-      kind: "leader.workspaceRestore";
-      requestId: string;
-      recipientInstanceId: string;
-      recipientRegistrationGeneration: string;
-      operationId: string;
-      mode: "apply" | "inspect";
-      sentAtMs: number;
-    }
-  | {
       kind: "leader.offerQueueHandoff";
       requestId: string;
       recipientInstanceId: string;
@@ -1552,31 +1528,6 @@ export function parseTelegramBusEnvelope(
       }
       break;
     }
-    case "leader.workspaceRestore":
-      if (
-        typeof value.recipientInstanceId === "string" &&
-        value.recipientInstanceId &&
-        typeof value.recipientRegistrationGeneration === "string" &&
-        value.recipientRegistrationGeneration &&
-        typeof value.operationId === "string" &&
-        value.operationId.length > 0 &&
-        value.operationId.length <= 128 &&
-        (value.mode === "apply" || value.mode === "inspect") &&
-        typeof value.sentAtMs === "number" &&
-        Number.isFinite(value.sentAtMs)
-      ) {
-        envelope = {
-          kind: "leader.workspaceRestore",
-          requestId,
-          recipientInstanceId: value.recipientInstanceId,
-          recipientRegistrationGeneration:
-            value.recipientRegistrationGeneration,
-          operationId: value.operationId,
-          mode: value.mode,
-          sentAtMs: value.sentAtMs,
-        };
-      }
-      break;
     case "leader.offerQueueHandoff":
       envelope = parseQueueHandoffEnvelope(
         value,
@@ -2225,13 +2176,10 @@ export function createTelegramBusForeignOwnedUpdateForwarder<
       recipientRegistrationGeneration: prepared.recipientRegistrationGeneration,
       delivery: prepared.delivery,
     };
-    return send(
-      prepared.sourceReference
-        ? { kind: "leader.wakeInputCustody", ...base, sentAtMs: getNowMs() }
-        : build(base, getNowMs()),
-      ownership,
-      assertAuthority,
-    );
+    const envelope: TelegramBusDurableForwardEnvelope = prepared.sourceReference
+      ? { kind: "leader.wakeInputCustody", ...base, sentAtMs: getNowMs() }
+      : build(base, getNowMs());
+    return send(envelope, ownership, assertAuthority);
   };
   return {
     forwardCallback: ({ query, ownership }) =>
@@ -2294,138 +2242,6 @@ export function listTelegramBusLiveThreadTargets(input: {
     if (follower.target?.threadId !== undefined) targets.push(follower.target);
   }
   return targets;
-}
-
-/** Caller owns the durable one-shot apply grant. Inspections never grant another apply. */
-export function createTelegramBusWorkspaceRestoreController(deps: {
-  getFollower: (instanceId: string) => TelegramBusFollowerView | undefined;
-  localProtocolIdentity: TelegramBusProtocolIdentity;
-  createRequestId: () => string;
-  getAuthSecret: () => string | undefined;
-  timeoutMs?: number;
-}) {
-  return async (input: {
-    operationId: string;
-    instanceId: string;
-    sessionId: string;
-    slot: string;
-    target: TelegramTarget & { threadId: number };
-    oldTarget: TelegramTarget & { threadId: number };
-    mode: "apply" | "inspect";
-    isCurrent: () => boolean;
-  }): Promise<TelegramBusWorkspaceRestoreObservation | undefined> => {
-    const isCurrent = input.isCurrent.bind(input);
-    if (!isCurrent()) return undefined;
-    const follower = deps.getFollower(input.instanceId);
-    const secret = deps.getAuthSecret();
-    if (
-      !secret ||
-      !follower?.registrationGeneration ||
-      !follower.busSocketPath ||
-      follower.sessionId !== input.sessionId ||
-      follower.slot !== input.slot ||
-      !hasTelegramBusSharedCapabilities(
-        deps.localProtocolIdentity,
-        follower.protocol,
-        [TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE],
-      )
-    )
-      return undefined;
-    const captured = structuredClone(follower);
-    const expected = {
-      operationId: input.operationId,
-      sessionId: input.sessionId,
-      slot: input.slot,
-      target: { ...input.target },
-      oldTarget: { ...input.oldTarget },
-      mode: input.mode,
-    };
-    const current = (): boolean => {
-      if (
-        !isCurrent() ||
-        deps.getAuthSecret() !== secret ||
-        !hasTelegramBusCapability(
-          deps.localProtocolIdentity,
-          TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-        )
-      )
-        return false;
-      const live = deps.getFollower(captured.instanceId);
-      return (
-        !!live &&
-        live.registrationGeneration === captured.registrationGeneration &&
-        live.sessionId === captured.sessionId &&
-        live.cwd === captured.cwd &&
-        live.slot === captured.slot &&
-        live.busSocketPath === captured.busSocketPath &&
-        live.target?.chatId === captured.target?.chatId &&
-        live.target?.threadId === captured.target?.threadId &&
-        hasTelegramBusCapability(
-          live.protocol,
-          TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-        ) &&
-        getTelegramBusProtocolCompatibility({
-          local: deps.localProtocolIdentity,
-          remote: live.protocol,
-        }).compatible
-      );
-    };
-    if (!current()) return undefined;
-    const requestId = deps.createRequestId();
-    const response = await sendTelegramBusLocalEnvelope({
-      socketPath: captured.busSocketPath!,
-      timeoutMs: deps.timeoutMs ?? TELEGRAM_BUS_FOLLOWER_CONTROL_TIMEOUT_MS,
-      retry: { attempts: 1, delayMs: 0 },
-      envelope: {
-        kind: "leader.workspaceRestore",
-        requestId,
-        recipientInstanceId: captured.instanceId,
-        recipientRegistrationGeneration: captured.registrationGeneration!,
-        operationId: expected.operationId,
-        mode: expected.mode,
-        auth: secret,
-        sentAtMs: Date.now(),
-      },
-    });
-    if (
-      !current() ||
-      response?.kind !== "bus.ack" ||
-      response.requestId !== requestId ||
-      response.ok !== true ||
-      !response.result ||
-      typeof response.result !== "object"
-    )
-      return undefined;
-    const result = response.result as Record<string, unknown>;
-    const recipient = result.recipient as Record<string, unknown> | undefined;
-    const target = parseThreadTarget(result.target);
-    const wanted = result.ready === true ? expected.target : expected.oldTarget;
-    if (
-      result.operationId !== expected.operationId ||
-      typeof result.ready !== "boolean" ||
-      result.slot !== expected.slot ||
-      !target ||
-      target.chatId !== wanted.chatId ||
-      target.threadId !== wanted.threadId ||
-      recipient?.kind !== "follower" ||
-      recipient.instanceId !== captured.instanceId ||
-      recipient.sessionId !== expected.sessionId ||
-      recipient.generation !== captured.registrationGeneration
-    )
-      return undefined;
-    return {
-      operationId: expected.operationId,
-      recipient: {
-        kind: "follower",
-        instanceId: captured.instanceId,
-        sessionId: expected.sessionId,
-        generation: captured.registrationGeneration!,
-      },
-      target,
-      slot: expected.slot,
-      ready: result.ready,
-    };
-  };
 }
 
 /** Each capability has its own effect boundary; transport retries never replay save/dispatch/disposal. */

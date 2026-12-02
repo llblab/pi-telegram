@@ -4276,6 +4276,61 @@ test("Update journal reconstructs ordered segments, rejects foreign identity, an
   });
 });
 
+for (const scenario of ["ordered-tail", "gap", "cursor-regression", "malformed-redundant", "work-budget"] as const) {
+  test(`Strict inspection and ordinary replay preserve their segment obligations (${scenario})`, async () => {
+    await withJournalTempDir(async ({ dir, path }) => {
+      const entry = (updateId: number) => ({ updateId, update: { update_id: updateId }, admittedAtMs: 10, state: "pending" });
+      const header = { version: 1, profile: "work", botIdentity: identity };
+      await writeFile(path, JSON.stringify({ ...header, revision: 1, acceptedThroughUpdateId: 2, entries: [entry(1), entry(2)] }));
+      const segmentDir = `${path}.segments`;
+      await mkdir(segmentDir);
+      const writeSegment = (revision: number, data: unknown) =>
+        writeFile(join(segmentDir, `${String(revision).padStart(16, "0")}.json`), JSON.stringify(data));
+      if (scenario === "malformed-redundant") await writeSegment(1, { ...header, revision: 1 });
+      const revision = scenario === "gap" ? 3 : 2;
+      await writeSegment(revision, { ...header, revision, previousRevision: revision - 1,
+        acceptedThroughUpdateId: scenario === "cursor-regression" ? 1 : 3,
+        upsertedEntries: scenario === "cursor-regression" ? [] : [entry(3)], removedUpdateIds: [1] });
+      if (revision === 2 && scenario !== "cursor-regression") {
+        // A later segment can update an existing entry without supplying a new v1 cursor.
+        await writeSegment(3, { ...header, revision: 3, previousRevision: 2,
+          upsertedEntries: [{ ...entry(2), admittedAtMs: 20 }], removedUpdateIds: [] });
+      }
+      const before = await readJournalFixtureTree(dir);
+      const inspect = () => inspectTelegramUpdateJournalFamily({ directory: dir, path, profile: "work", botIdentity: identity,
+        limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: scenario === "work-budget" ? 5 : 100 } });
+      const recoveryKinds: string[] = [];
+      const store = createStore(path, { onRecovery: event => recoveryKinds.push(event.kind) });
+      let strictFile;
+      if (scenario === "ordered-tail") {
+        const observed = inspect();
+        assert.equal(observed.kind, "present");
+        if (observed.kind === "present") strictFile = observed.file;
+      } else {
+        const reason = scenario === "gap" ? /newer revision gap/u : scenario === "cursor-regression" ? /regresses the admission cursor/u :
+          scenario === "malformed-redundant" ? /malformed segment schema/u : /inspection resource limits/u;
+        assert.throws(inspect, error => isJournalError(error, scenario === "work-budget" ? "capacity" : "invalid") && reason.test((error as Error).message));
+      }
+      assert.deepEqual(await readJournalFixtureTree(dir), before, "Strict inspection never repairs evidence");
+      const { exists, serializedBytes, ...replayed } = store.read();
+      assert.equal(exists, true);
+      assert.ok(serializedBytes > 0);
+      if (scenario === "gap" || scenario === "cursor-regression") {
+        assert.deepEqual(replayed, { ...header, entries: [] });
+        assert.deepEqual(recoveryKinds, ["reset"], "Only ordinary replay owns the approved v1 reset");
+        assert.equal(existsSync(segmentDir), false);
+      } else {
+        const expected = { ...header, revision: 3, acceptedThroughUpdateId: 3,
+          entries: [{ ...entry(2), admittedAtMs: 20 }, entry(3)] };
+        assert.deepEqual(replayed, expected);
+        if (scenario === "ordered-tail") assert.deepEqual(strictFile, expected);
+        assert.deepEqual(recoveryKinds, []);
+        assert.deepEqual(await readJournalFixtureTree(dir), before);
+      }
+    });
+  });
+}
+
 test("Damaged journal reset preserves confirmed abandonment before deleting its history", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
     const events: string[] = [];

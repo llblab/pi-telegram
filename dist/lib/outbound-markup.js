@@ -707,6 +707,75 @@ export function parseTelegramUiDeclaration(element, source, questionHeadTail) {
         return { ok: false, reason: "invalid-declaration", message: error.message };
     }
 }
+const TELEGRAM_BUTTON_REPLY_ELEMENTS = ["telegram_button", "telegram_confirm", "telegram_choice"];
+/** Pure, reply-local recognition and normalization shared by capacity projection and publication. */
+export function readTelegramButtonReplyMarkup(markdown, questionHeadTail) {
+    const selectionsBySource = new Map();
+    const readSelection = (element, payload) => {
+        const source = payload.trim();
+        const key = `${element}\n${source}`;
+        if (!selectionsBySource.has(key)) {
+            const parsed = parseTelegramUiDeclaration(element, source, questionHeadTail);
+            const selection = parsed.ok && (parsed.declaration.kind === "choice" || parsed.declaration.kind === "confirm")
+                ? parsed.declaration : undefined;
+            selectionsBySource.set(key, selection);
+        }
+        return selectionsBySource.get(key);
+    };
+    let declarationCount = 0, cellCount = 0;
+    const countSelection = (selection) => {
+        declarationCount++;
+        if (selection?.kind === "confirm")
+            cellCount += 2;
+        if (selection?.kind === "choice") {
+            for (const question of selection.questions)
+                for (const row of question.rows)
+                    cellCount += row.length;
+        }
+    };
+    const comments = [];
+    for (const comment of collectTelegramHtmlComments(markdown).comments) {
+        const content = comment.content.trimStart().replace(/^!/, "");
+        const match = content.match(/^(telegram_confirm|telegram_choice)(?=\s|\{|\[|$)([\s\S]*)$/);
+        const { start, end } = comment;
+        if (match) {
+            const selection = declarationCount < 16 ? readSelection(match[1], match[2]) : undefined;
+            countSelection(selection);
+            comments.push({ start, end, declaration: { kind: "selection", selection } });
+        }
+        else if (content.startsWith("telegram_button")) {
+            comments.push({ start, end, declaration: { kind: "button", rows: parseTelegramActionPayloadRows(comment, "telegram_button") } });
+        }
+    }
+    const replaceComments = (replace) => {
+        let result = "", offset = 0;
+        for (const { start, end, declaration } of comments) {
+            result += markdown.slice(offset, start) + replace(declaration);
+            offset = end;
+        }
+        return result + markdown.slice(offset);
+    };
+    // Budgeting sees blank selection comments and counts incomplete fences too. Publication
+    // instead scans the rendered comment replacements, and emits only complete fences.
+    const budgetView = replaceComments(declaration => declaration.kind === "selection" ? "\n\n" : "");
+    replaceTelegramButtonFences(budgetView, (payload, _closed, element) => {
+        if (element !== "telegram_button")
+            countSelection(declarationCount < 16 ? readSelection(element, payload) : undefined);
+        return "";
+    }, TELEGRAM_BUTTON_REPLY_ELEMENTS);
+    const withinSelectionBudget = declarationCount <= 16 && cellCount <= 64;
+    return {
+        replaceComments: (replace) => replaceComments(declaration => replace(!withinSelectionBudget && declaration.kind === "selection"
+            ? { kind: "selection", selection: undefined } : declaration)),
+        replaceFences: (withCommentsRendered, replace) => replaceTelegramButtonFences(withCommentsRendered, (payload, closed, element) => {
+            if (!closed)
+                return "";
+            return replace(element === "telegram_button"
+                ? { kind: "button", rows: parseTelegramButtonPayloadRows(payload) }
+                : { kind: "selection", selection: withinSelectionBudget ? readSelection(element, payload) : undefined });
+        }, TELEGRAM_BUTTON_REPLY_ELEMENTS),
+    };
+}
 /** Emit canonical matrix syntax; conversion preserves semantics, not original spelling. */
 export function formatTelegramUiChoiceRows(rows, format) {
     const normalized = normalizeTelegramUiChoiceRows(rows);

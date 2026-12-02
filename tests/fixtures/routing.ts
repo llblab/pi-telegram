@@ -106,11 +106,8 @@ export interface RouteHarnessOptions {
   getWorkspaceRestoreStore?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["getWorkspaceRestoreStore"];
   captureOrphanIntentReaderCompatibility?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["captureOrphanIntentReaderCompatibility"];
   captureOrphanCleanupReaderCompatibility?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["captureOrphanCleanupReaderCompatibility"];
-  captureWorkspaceExternalProtection?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["captureWorkspaceExternalProtection"];
   inspectRestoreSourceAbandonment?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["inspectRestoreSourceAbandonment"];
   inspectRoutingInputGroupExpiry?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["inspectRoutingInputGroupExpiry"];
-  inspectRestoreSourceCompletion?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["inspectRestoreSourceCompletion"];
-  inspectRestoreQueuedReceipt?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["inspectRestoreQueuedReceipt"];
   hasWorkspaceRestoreAuthority?: () => boolean;
   hasWorkspaceLiveRebindAuthority?: () => boolean;
   canUsePreDispatchRebind?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["canUsePreDispatchRebind"];
@@ -258,11 +255,8 @@ export function createRouteHarness(options: RouteHarnessOptions = {}) {
     getWorkspaceRestoreStore: options.getWorkspaceRestoreStore,
     captureOrphanIntentReaderCompatibility: options.captureOrphanIntentReaderCompatibility,
     captureOrphanCleanupReaderCompatibility: options.captureOrphanCleanupReaderCompatibility,
-    captureWorkspaceExternalProtection: options.captureWorkspaceExternalProtection,
     inspectRestoreSourceAbandonment: options.inspectRestoreSourceAbandonment,
     inspectRoutingInputGroupExpiry: options.inspectRoutingInputGroupExpiry,
-    inspectRestoreSourceCompletion: options.inspectRestoreSourceCompletion,
-    inspectRestoreQueuedReceipt: options.inspectRestoreQueuedReceipt,
     hasWorkspaceRestoreAuthority: options.hasWorkspaceRestoreAuthority,
     hasWorkspaceLiveRebindAuthority: options.hasWorkspaceLiveRebindAuthority,
     canUsePreDispatchRebind: options.canUsePreDispatchRebind,

@@ -39,6 +39,20 @@ export async function withWorkspaceRelocationFixture(
 
 export { fixture as withWorkspaceRestoreFixture, recipient as restoreFixtureRecipient };
 
+/** Refusal depends on the nonempty wire slot, not on decoding an archived operation. */
+export function legacyWorkspaceRestoreFixture(
+  phase = "recipient-issued",
+  profileName = "default",
+) {
+  const workspaceRestore: {
+    version: 1;
+    profileName: string;
+    tokenSha256: string;
+    revision: number;
+    operations: [{ phase: string }];
+  } = { version: 1, profileName, tokenSha256: "a".repeat(64), revision: 2, operations: [{ phase }] };
+  return { version: 1, source: "snapshot", writtenAtMs: 1000, workspaceRestore };
+}
 
 const authority = (): TelegramWorkspaceRestoreAuthority => ({ executor: { instanceId: "leader", leaderEpoch: "epoch" },
   operatorUserId: 7, isCurrent: () => true });

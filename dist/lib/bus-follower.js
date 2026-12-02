@@ -10,7 +10,7 @@ import { getTelegramAttachmentControlId, getTelegramTextInputControlId } from ".
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { getTelegramBusTransportRetryPolicy, TELEGRAM_BUS_REGISTRATION_RETRY, TelegramBusConnectionReadinessExpiredError, } from "./bus-transport.js";
-import { createTelegramBusFollowerDeliveryIdentity, createTelegramBusForeignOwnedUpdateForwarder, createTelegramBusLocalServer, createTelegramBusRequestIdFactory, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusProtocolCompatibility, getTelegramBusSocketPath, hasTelegramBusCapability, hasTelegramBusSteerQueueHandoffCapability, isTelegramBusEnvelopeAuthorized, isSameTelegramBusFollowerRegistration, parseTelegramBusEnvelope, resolveTelegramBusSocketPath, sendTelegramBusLocalEnvelope, TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT, parseTelegramBusAttachmentPublicationReceipt, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_HELD_COMMAND_CAPABILITIES, getTelegramBusHeldCommandCapabilities, TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, TelegramBusLocalAuthorityError, TelegramBusArtifactIpcError, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
+import { createTelegramBusFollowerDeliveryIdentity, createTelegramBusForeignOwnedUpdateForwarder, createTelegramBusLocalServer, createTelegramBusRequestIdFactory, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusProtocolCompatibility, getTelegramBusSocketPath, hasTelegramBusCapability, hasTelegramBusSteerQueueHandoffCapability, isTelegramBusEnvelopeAuthorized, isSameTelegramBusFollowerRegistration, parseTelegramBusEnvelope, resolveTelegramBusSocketPath, sendTelegramBusLocalEnvelope, TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT, parseTelegramBusAttachmentPublicationReceipt, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_HELD_COMMAND_CAPABILITIES, getTelegramBusHeldCommandCapabilities, TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, TelegramBusLocalAuthorityError, TelegramBusArtifactIpcError, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
 import { parseTelegramUpdateJournalQueueOwner, } from "./journal.js";
 import { TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS, } from "./locks.js";
 import * as Machine from "./machine.js";
@@ -263,8 +263,8 @@ export function createTelegramBusFollowerRuntimeAssembly(ports) {
         getReadySessionId: () => isReadyContext() ? readyContext?.sessionId : undefined,
     };
 }
-/** Binds Restore to real Pi lifetime and the current authenticated transport owner, not request fields. */
-export function createTelegramBusFollowerRestoreContextGetter(deps) {
+/** Binds target effects to real Pi lifetime and the authenticated transport owner, not request fields. */
+export function createTelegramBusFollowerTargetContextGetter(deps) {
     return (ctx) => {
         if (!deps.isContextCurrent(ctx))
             return undefined;
@@ -272,7 +272,7 @@ export function createTelegramBusFollowerRestoreContextGetter(deps) {
         const secret = deps.getAuthenticatedSecret();
         const leaderProtocol = deps.getLeaderProtocol();
         if (!leaderProtocol ||
-            !hasTelegramBusCapability(leaderProtocol, deps.capability ?? TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE))
+            !hasTelegramBusCapability(leaderProtocol, deps.capability))
             return undefined;
         if (leader.kind !== "active-elsewhere" ||
             !secret ||
@@ -309,30 +309,33 @@ export function createTelegramBusFollowerRestoreContextGetter(deps) {
         };
     };
 }
-/** Shared canonical/local target owner and scoped live-carrier hooks; caller authenticates transport, no canonical writes or cleanup. */
-export function createTelegramBusFollowerWorkspaceRestoreHandler(deps) {
+/** Applies only a current Live Rebind carrier. The caller authenticates transport; no canonical writes or cleanup. */
+export function createTelegramBusFollowerLiveRebindTarget(deps) {
     const handler = async (input, ctx) => {
-        const scope = input.liveRebind, ports = scope && {
+        const scope = input.liveRebind;
+        if (!scope || typeof scope.isCurrent !== "function")
+            throw new Error("Live-rebind carrier authority is unavailable.");
+        const ports = {
             isCurrent: scope.isCurrent,
             release: scope.release,
             observeWork: scope.observeWork,
         };
-        const suppliedTarget = scope?.expectedTarget, expectedTarget = suppliedTarget && { ...suppliedTarget };
-        const sourceUpdateIds = scope && [...scope.sourceUpdateIds].sort((a, b) => a - b);
-        const liveCurrent = scope && ports.isCurrent.bind(scope), release = scope && ports.release?.bind(scope), workObserver = scope && ports.observeWork?.bind(scope);
+        const suppliedTarget = scope.expectedTarget, expectedTarget = suppliedTarget && { ...suppliedTarget };
+        const sourceUpdateIds = [...scope.sourceUpdateIds].sort((a, b) => a - b);
+        const liveCurrent = ports.isCurrent.bind(scope), release = ports.release?.bind(scope), workObserver = ports.observeWork?.bind(scope);
         const captured = deps.getContextAuthority(ctx);
         if (!captured)
-            throw new Error("Stale Telegram follower Restore context.");
-        const snapshotStore = deps.topicTargetStore, liveSnapshot = snapshotStore.withWorkspaceLiveRebindSnapshot, observeSnapshot = snapshotStore.observeWorkspaceSnapshot, restoreSnapshot = snapshotStore.withWorkspaceRestoreSnapshot;
+            throw new Error("Stale Telegram follower Live Rebind context.");
+        const snapshotStore = deps.topicTargetStore, liveSnapshot = snapshotStore.withWorkspaceLiveRebindSnapshot, observeSnapshot = snapshotStore.observeWorkspaceSnapshot;
+        if (typeof liveSnapshot !== "function")
+            throw new Error("Live-rebind read-only Workspace snapshot is unavailable.");
         const authority = structuredClone(captured);
         const request = structuredClone({
             operationId: input.operationId,
             registrationGeneration: input.registrationGeneration,
             mode: input.mode,
         });
-        const readIntent = () => liveCurrent
-            ? deps.readLiveRebindIntent?.(request.operationId, authority.profileBindingKey)
-            : deps.readRestoreIntent(request.operationId, authority.profileBindingKey);
+        const readIntent = () => deps.readLiveRebindIntent(request.operationId, authority.profileBindingKey);
         let sampleWork;
         if (suppliedTarget !== undefined && !expectedTarget)
             throw new Error("Invalid prepared live-rebind target.");
@@ -345,80 +348,67 @@ export function createTelegramBusFollowerWorkspaceRestoreHandler(deps) {
         if ((release || workObserver) &&
             !hasTelegramBusCapability(authority.leaderProtocol, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE))
             throw new Error("Live-rebind settlement capability is unavailable.");
-        if (liveCurrent &&
-            !hasTelegramBusCapability(authority.leaderProtocol, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY))
+        if (!hasTelegramBusCapability(authority.leaderProtocol, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY))
             throw new Error("Live-rebind apply capability is unavailable.");
         if (!authority.profileBindingKey ||
             !authority.sessionId ||
             !authority.cwd ||
             !authority.executor?.instanceId ||
             !authority.executor.leaderEpoch ||
-            !(typeof authority.generation === "string"
-                ? authority.generation.length > 0
-                : Number.isSafeInteger(authority.generation) &&
-                    authority.generation >= 0) ||
+            !Number.isSafeInteger(authority.generation) ||
+            authority.generation < 0 ||
             !Number.isSafeInteger(authority.operatorUserId) ||
             authority.operatorUserId <= 0 ||
             !request.operationId ||
             !request.registrationGeneration ||
             !["apply", "inspect"].includes(request.mode))
-            throw new Error("Invalid Telegram follower Restore authority.");
+            throw new Error("Invalid Telegram follower Live Rebind authority.");
         const assertCurrent = () => {
             if (!isDeepStrictEqual(deps.getContextAuthority(ctx), authority) ||
                 deps.topicTargetStore !== snapshotStore ||
                 snapshotStore.observeWorkspaceSnapshot !== observeSnapshot ||
-                (liveCurrent
-                    ? snapshotStore.withWorkspaceLiveRebindSnapshot !== liveSnapshot
-                    : snapshotStore.withWorkspaceRestoreSnapshot !== restoreSnapshot) ||
-                liveCurrent?.() === false ||
-                (scope &&
-                    (input.liveRebind !== scope ||
-                        Object.entries(ports).some(([key, value]) => Reflect.get(scope, key) !== value))) ||
+                snapshotStore.withWorkspaceLiveRebindSnapshot !== liveSnapshot ||
+                liveCurrent() !== true ||
+                input.liveRebind !== scope ||
+                Object.entries(ports).some(([key, value]) => Reflect.get(scope, key) !== value) ||
                 deps.registrationState.getGeneration() !==
                     request.registrationGeneration)
-                throw new Error("Stale Telegram follower Restore authority.");
+                throw new Error("Stale Telegram follower Live Rebind authority.");
         };
         assertCurrent();
         if (!deps.getWorkspaceAdmission)
             throw new Error("Telegram Workspace admission authority is unavailable.");
-        const result = await runTelegramBusFollowerWorkspaceMutation(deps, "workspace.restore-follower-target", async () => {
+        const result = await runTelegramBusFollowerWorkspaceMutation(deps, "workspace.live-rebind-follower-target", async () => {
             assertCurrent();
             const intent = readIntent();
             assertCurrent();
             if (!intent ||
                 intent.request.operationId !== request.operationId ||
-                (liveCurrent
-                    ? !("kind" in intent) ||
-                        intent.kind !== "live-rebind" ||
-                        (intent.inputRelease !== undefined && !hasTelegramBusCapability(authority.leaderProtocol, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION)) ||
-                        !isDeepStrictEqual([...intent.request.source.updateIds].sort((a, b) => a - b), sourceUpdateIds) ||
-                        (request.mode === "apply"
-                            ? intent.phase !== "rebound"
-                            : !["rebound", "released", "finished"].includes(intent.phase))
-                    : "kind" in intent ||
-                        (intent.phase !== "recipient-issued" &&
-                            intent.phase !== "ready")) ||
+                intent.kind !== "live-rebind" ||
+                (intent.inputRelease !== undefined && !hasTelegramBusCapability(authority.leaderProtocol, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION)) ||
+                !isDeepStrictEqual([...intent.request.source.updateIds].sort((a, b) => a - b), sourceUpdateIds) ||
+                (request.mode === "apply"
+                    ? intent.phase !== "rebound"
+                    : !["rebound", "released", "finished"].includes(intent.phase)) ||
                 (expectedTarget &&
                     !isDeepStrictEqual(intent.request.target, expectedTarget)) ||
                 !isDeepStrictEqual(intent.executor, authority.executor) ||
                 intent.operatorUserId !== authority.operatorUserId ||
                 !intent.recipient ||
-                ((request.mode === "apply" || liveCurrent) &&
-                    (intent.recipient.kind !== "follower" ||
-                        intent.recipient.instanceId !== deps.instanceId ||
-                        intent.recipient.generation !==
-                            request.registrationGeneration)) ||
+                intent.recipient.kind !== "follower" ||
+                intent.recipient.instanceId !== deps.instanceId ||
+                intent.recipient.generation !== request.registrationGeneration ||
                 intent.recipient.sessionId !== authority.sessionId ||
                 intent.request.binding.sessionId !== authority.sessionId ||
                 intent.request.binding.cwd !==
                     WorkspaceIdentity.normalizeTelegramWorkspacePath(authority.cwd))
-                throw new Error("Telegram follower Restore intent does not match this recipient.");
+                throw new Error("Telegram follower Live Rebind intent does not match this recipient.");
             const expected = structuredClone(intent);
             await snapshotStore.load();
             assertCurrent();
             const observe = (canonical) => {
                 if (!isDeepStrictEqual(readIntent(), expected))
-                    throw new Error("Telegram follower Restore intent changed.");
+                    throw new Error("Telegram follower Live Rebind intent changed.");
                 assertCurrent();
                 const { binding, target } = expected.request;
                 const bindings = (canonical.workspaceBindings ?? []).filter((value) => value.bindingKey === binding.bindingKey);
@@ -440,15 +430,15 @@ export function createTelegramBusFollowerWorkspaceRestoreHandler(deps) {
                     records[0]?.slot !== binding.slot ||
                     !isDeepStrictEqual(records[0]?.target, target) ||
                     deps.registrationState.getSlot() !== binding.slot)
-                    throw new Error("Telegram follower Restore canonical binding is not committed.");
+                    throw new Error("Telegram follower Live Rebind canonical binding is not committed.");
                 const localTarget = deps.registrationState.getTarget();
                 const alreadyReady = isDeepStrictEqual(localTarget, target);
                 if (!alreadyReady && !isDeepStrictEqual(localTarget, binding.target))
-                    throw new Error("Telegram follower Restore local target changed.");
+                    throw new Error("Telegram follower Live Rebind local target changed.");
                 assertCurrent();
                 if (!alreadyReady && request.mode === "apply") {
-                    if (expected.phase !== (liveCurrent ? "rebound" : "recipient-issued"))
-                        throw new Error("Telegram follower Restore readiness regressed.");
+                    if (expected.phase !== "rebound")
+                        throw new Error("Telegram follower Live Rebind readiness regressed.");
                     deps.registrationState.setRegistered(true, target, {
                         slot: binding.slot,
                         threadName: records[0]?.threadName,
@@ -461,7 +451,7 @@ export function createTelegramBusFollowerWorkspaceRestoreHandler(deps) {
                 if (!observedTarget ||
                     (!isDeepStrictEqual(observedTarget, target) &&
                         !isDeepStrictEqual(observedTarget, binding.target)))
-                    throw new Error("Telegram follower Restore local target changed.");
+                    throw new Error("Telegram follower Live Rebind local target changed.");
                 const ready = isDeepStrictEqual(observedTarget, target);
                 assertCurrent();
                 return {
@@ -482,17 +472,11 @@ export function createTelegramBusFollowerWorkspaceRestoreHandler(deps) {
             };
             const withSnapshot = (observer) => {
                 assertCurrent();
-                if ("kind" in expected) {
-                    if (!liveSnapshot)
-                        throw new Error("Live-rebind read-only Workspace snapshot is unavailable.");
-                    const sample = () => liveSnapshot.call(snapshotStore, expected, observer);
-                    if (observeSnapshot)
-                        observeSnapshot.call(snapshotStore, sample);
-                    else
-                        sample();
-                }
+                const sample = () => liveSnapshot.call(snapshotStore, expected, observer);
+                if (observeSnapshot)
+                    observeSnapshot.call(snapshotStore, sample);
                 else
-                    restoreSnapshot.call(snapshotStore, expected, observer);
+                    sample();
                 assertCurrent();
             };
             let result;
@@ -500,10 +484,9 @@ export function createTelegramBusFollowerWorkspaceRestoreHandler(deps) {
                 result = observe(snapshot);
             });
             if (!result)
-                throw new Error("Telegram follower Restore observation was not completed.");
+                throw new Error("Telegram follower Live Rebind observation was not completed.");
             if (release || workObserver) {
-                if (!("kind" in expected) ||
-                    expected.kind !== "live-rebind" ||
+                if (expected.kind !== "live-rebind" ||
                     (release ? !Threads.isTelegramLiveRebindInputAuthorized(expected)
                         : !(Threads.isTelegramLiveRebindInputAuthorized(expected) || expected.phase === "released" && expected.inputRelease === "held" && !expected.cleanup)) ||
                     !result.ready ||
@@ -534,7 +517,7 @@ export function createTelegramBusFollowerWorkspaceRestoreHandler(deps) {
         assertCurrent();
         if (!isDeepStrictEqual(deps.registrationState.getTarget(), result.target) ||
             deps.registrationState.getSlot() !== result.slot)
-            throw new Error("Telegram follower Restore local registration changed after admission release.");
+            throw new Error("Telegram follower Live Rebind local registration changed after admission release.");
         // Work can change while admission releases; sample only after that await under a fresh canonical snapshot.
         sampleWork?.();
         assertCurrent();
@@ -3291,7 +3274,6 @@ export function createTelegramBusForwardedUpdateReceiverRuntime(deps) {
                 envelope.kind !== "leader.forwardEditedMessage" &&
                 envelope.kind !== "leader.wakeInputCustody" &&
                 envelope.kind !== "leader.offerInputCustodyHandoff" &&
-                envelope.kind !== "leader.workspaceRestore" &&
                 envelope.kind !== "leader.prepareLiveRebind" &&
                 envelope.kind !== "leader.applyLiveRebind" &&
                 envelope.kind !== "leader.settleLiveRebind" &&
@@ -3385,45 +3367,6 @@ export function createTelegramBusForwardedUpdateReceiverRuntime(deps) {
                         message: error instanceof Error
                             ? error.message
                             : "Live-rebind request failed.",
-                    };
-                }
-            }
-            if (envelope.kind === "leader.workspaceRestore") {
-                const ctx = deps.getContext();
-                if (!authSecret ||
-                    !ctx ||
-                    !deps.isWorkspaceRestoreEnabled?.() ||
-                    !deps.handleWorkspaceRestore)
-                    return rejectTelegramBusRequest(envelope.requestId, "Workspace Restore capability is unavailable.");
-                try {
-                    const result = await deps.handleWorkspaceRestore({
-                        operationId: envelope.operationId,
-                        registrationGeneration,
-                        mode: envelope.mode,
-                    }, ctx);
-                    if (deps.getAuthSecret?.() !== authSecret ||
-                        deps.getRegistrationGeneration() !== registrationGeneration ||
-                        deps.getContext() !== ctx ||
-                        !deps.isWorkspaceRestoreEnabled())
-                        throw new Error("Workspace Restore receiver authority changed.");
-                    return {
-                        kind: "bus.ack",
-                        requestId: envelope.requestId,
-                        ok: true,
-                        result,
-                    };
-                }
-                catch (error) {
-                    deps.recordRuntimeEvent?.("bus", error, {
-                        phase: "follower-workspace-restore",
-                    });
-                    return {
-                        kind: "bus.ack",
-                        requestId: envelope.requestId,
-                        ok: false,
-                        message: error instanceof Error
-                            ? error.message
-                            : "Workspace Restore failed.",
                     };
                 }
             }

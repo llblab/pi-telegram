@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { getGenerativeAppRefreshPublicationSource } from "./generative-apps.js";
 import { TELEGRAM_QUESTION_TAIL_MS } from "./delivery.js";
 import { renderTelegramMessage, splitTelegramNativeMarkdown, parseTelegramMarkdownFenceOpening, isTelegramMarkdownFenceClosing } from "./replies.js";
-import { getTelegramActionString as getTelegramButtonString, parseTelegramActionPayloadRows, parseTelegramButtonPayloadRows, parseTelegramUiDeclaration, replaceTelegramButtonFences, replaceTelegramHtmlComments, stripTelegramCommentMarkupForDelivery, } from "./outbound-markup.js";
+import { getTelegramActionString as getTelegramButtonString, readTelegramButtonReplyMarkup, stripTelegramCommentMarkupForDelivery, } from "./outbound-markup.js";
 import { truncateTelegramQueueSummary, } from "./queue.js";
 const TELEGRAM_BUTTON_CALLBACK_PREFIX = "tgbtn";
 const PUBLICATION_SOURCE_KEY = Symbol("native original publication source");
@@ -2424,9 +2424,16 @@ export function planTelegramButtonReply(markdown, deps) {
     const questionHeadTail = deps.questionHeadTail;
     if (questionHeadTail !== undefined && questionHeadTail !== true)
         throw new TypeError("Question head/tail policy must be true or omitted.");
-    return compileTelegramButtonReply(markdown, deps, false, questionHeadTail).plan;
+    const markup = readTelegramButtonReplyMarkup(markdown, questionHeadTail);
+    const markers = [];
+    // Both scans must see identical text even if a wizard comment occurs inside a fence.
+    const wizardMarker = (index) => markers[index] ??= `\uE000telegram-choice-${randomUUID()}\uE001`;
+    // Project all callback kinds and future question widths before any real registration.
+    const projected = compileTelegramButtonReply(markup, { binding: deps.binding, rendering: deps.rendering,
+        registerAction: () => "x".repeat(64) }, true, wizardMarker);
+    return projected.publishable ? compileTelegramButtonReply(markup, deps, false, wizardMarker).plan : projected.plan;
 }
-function compileTelegramButtonReply(markdown, deps, projection, questionHeadTail) {
+function compileTelegramButtonReply(markup, deps, projection, wizardMarker) {
     let callbackCount = 0, futureCallbacks = 0;
     const registerAction = projection ? (action) => { callbackCount++; return deps.registerAction(action); } : deps.registerAction;
     const keyboard = [];
@@ -2453,49 +2460,13 @@ function compileTelegramButtonReply(markdown, deps, projection, questionHeadTail
                 }),
             }));
     };
-    const elements = ["telegram_button", "telegram_confirm", "telegram_choice"];
     const footerKeyboard = [];
     const selectionFooter = { owner: Object.freeze({}), rendering: deps.rendering ?? "rich", revision: 0, busy: false, lost: false,
         markup: { inline_keyboard: keyboard }, refresh: [], completedCallbacks: new Map() };
     const fragments = new Map();
-    let declarationCount = 0, selectionCellCount = 0;
-    const readDeclarationComment = (content) => content.trimStart().replace(/^!/, "").match(/^(telegram_confirm|telegram_choice)(?=\s|\{|\[|$)([\s\S]*)$/);
-    const inspectDeclaration = (element, payload) => {
-        if (++declarationCount > 16)
-            return;
-        const parsed = parseTelegramUiDeclaration(element, payload.trim(), questionHeadTail);
-        if (parsed.ok && parsed.declaration.kind === "confirm")
-            selectionCellCount += 2;
-        else if (parsed.ok && parsed.declaration.kind === "choice") {
-            selectionCellCount += parsed.declaration.questions.reduce((count, question) => count + question.rows.reduce((size, row) => size + row.length, 0), 0);
-        }
-    };
-    const fencePreflight = replaceTelegramHtmlComments(markdown, comment => {
-        const declaration = readDeclarationComment(comment.content);
-        if (declaration) {
-            inspectDeclaration(declaration[1], declaration[2]);
-            return "\n\n";
-        }
-        // Match the comment extraction before fence rendering, including a comment after a closing marker.
-        return comment.content.replace(/^\s+/, "").replace(/^!/, "").startsWith("telegram_button") ? "" : comment.raw;
-    });
-    replaceTelegramButtonFences(fencePreflight, (payload, _closed, element) => {
-        if (element !== "telegram_button")
-            inspectDeclaration(element, payload);
-        return "";
-    }, elements);
-    if (!projection) {
-        // Project all callback kinds and future question widths before any real registration.
-        const projected = compileTelegramButtonReply(markdown, { binding: deps.binding, rendering: deps.rendering,
-            registerAction: () => "x".repeat(64) }, true, questionHeadTail);
-        if (!projected.publishable)
-            return projected;
-    }
-    const renderDeclaration = (element, payload) => {
-        const parsed = parseTelegramUiDeclaration(element, payload.trim(), questionHeadTail);
-        if (declarationCount > 16 || selectionCellCount > 64 || !parsed.ok || (parsed.declaration.kind !== "confirm" && parsed.declaration.kind !== "choice"))
+    const renderDeclaration = (declaration) => {
+        if (!declaration)
             return "\n\n**⚠️ Invalid Telegram selection declaration.**\n\n";
-        const declaration = parsed.declaration;
         const questions = declaration.kind === "choice" ? declaration.questions : [declaration];
         if (declaration.kind === "choice" && (declaration.batched || (declaration.questions[0].select ?? 1) > 1)) {
             const widths = declaration.questions.map(question => question.rows.flat().filter(cell => !cell.disabled).length + 1);
@@ -2504,7 +2475,7 @@ function compileTelegramButtonReply(markdown, deps, projection, questionHeadTail
             footerKeyboard.push(...selection.rows);
             if (!declaration.batched)
                 return `\n\n${selection.heading()}\n\n`;
-            const marker = `\uE000telegram-choice-${randomUUID()}\uE001`;
+            const marker = wizardMarker(fragments.size);
             const headings = declaration.questions.map((question, index) => formatTelegramChoiceHeading(question.question, index, declaration.questions.length));
             const score = (heading) => selectionFooter.rendering === "rich" ? heading.length :
                 renderTelegramMessage(heading, { mode: "markdown" }).reduce((sum, chunk) => sum + chunk.text.length, 0);
@@ -2549,34 +2520,19 @@ function compileTelegramButtonReply(markdown, deps, projection, questionHeadTail
         }
         return `\n\n${headings.join("\n\n")}\n\n`;
     };
-    const stripped = replaceTelegramHtmlComments(markdown, (comment) => {
-        const declaration = readDeclarationComment(comment.content);
-        if (declaration)
-            return renderDeclaration(declaration[1], declaration[2]);
-        const command = "telegram_button";
-        const normalizedContent = comment.content
-            .replace(/^\s+/, "")
-            .replace(/^!/, "");
-        if (!normalizedContent.startsWith(command))
-            return comment.raw;
-        const payloadRows = parseTelegramActionPayloadRows(comment, command);
-        if (!payloadRows)
-            return "";
-        const rows = buildRows(payloadRows, false);
+    const stripped = markup.replaceComments(declaration => {
+        if (declaration.kind === "selection")
+            return renderDeclaration(declaration.selection);
+        const rows = declaration.rows && buildRows(declaration.rows, false);
         if (rows)
             footerKeyboard.push(...rows);
         return "";
     });
-    const withRichButtons = replaceTelegramButtonFences(stripped, (payload, closed, element) => {
-        if (!closed)
-            return "";
-        if (element !== "telegram_button")
-            return renderDeclaration(element, payload);
-        const payloadRows = parseTelegramButtonPayloadRows(payload);
-        if (!payloadRows)
-            return "";
+    const withRichButtons = markup.replaceFences(stripped, declaration => {
+        if (declaration.kind === "selection")
+            return renderDeclaration(declaration.selection);
         const rich = deps.rendering !== "html";
-        const rows = buildRows(payloadRows, rich);
+        const rows = declaration.rows && buildRows(declaration.rows, rich);
         if (!rows)
             return "";
         if (!rich) {
@@ -2584,7 +2540,7 @@ function compileTelegramButtonReply(markdown, deps, projection, questionHeadTail
             return "";
         }
         return `\n${rows.map(renderTelegramRichButtonRow).join("\n\n")}\n`;
-    }, elements);
+    });
     keyboard.push(...footerKeyboard);
     const materialize = (worst = false) => {
         const rendered = withRichButtons.replace(/\uE000telegram-choice-[0-9a-f-]{36}\uE001/g, marker => {

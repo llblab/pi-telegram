@@ -118,6 +118,8 @@ interface TelegramLockRuntimeOptions {
     statePath?: string;
     stateTransaction?: TelegramRuntimeStateTransaction;
     assertStateAuthority?: (path: string) => void;
+    /** A retired Workspace format may block transport even when the shared envelope is valid. */
+    assertWorkspaceCanActivate?: (workspace: unknown) => void;
     statePublication?: Pick<TelegramRuntimeStatePublicationOptions, "onPublicationBoundary" | "publishRename">;
     /** Read-only ownership file of releases that used another directory; a live fresh owner there blocks acquisition. */
     legacyLocksPath?: string;
@@ -269,13 +271,15 @@ export declare class TelegramRuntimeStateError extends Error {
     });
 }
 /** Strict, observational envelope read; section owners validate their own payloads. Legacy state is never adopted here. */
-export declare function readTelegramRuntimeState(path: string): TelegramRuntimeStateFile;
+export declare function readTelegramRuntimeState(path: string, observeDecoded?: (value: unknown) => void): TelegramRuntimeStateFile;
+/** Caller must have stopped every writer; the guarded read also refuses a still-live recorded transport PID. */
+export declare function inspectStoppedTelegramRuntimeState(agentDir: string, inspectProfile: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void): void;
 /**
  * Operator-approved optimistic recovery before leader acquisition: when the shared envelope, any transport section or a
  * caller-validated section is damaged, publish a fresh empty envelope instead of refusing. All profiles lose runtime
  * continuity. Filesystem access errors are not damage and still throw. Returns whether a reset was published.
  */
-export declare function resetDamagedTelegramRuntimeState(path: string, validateProfile?: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void, assertCurrent?: () => void, transact?: TelegramRuntimeStateTransaction): boolean;
+export declare function resetDamagedTelegramRuntimeState(path: string, validateProfile?: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void, assertCurrent?: () => void, transact?: TelegramRuntimeStateTransaction, assertWorkspaceCanActivate?: (workspace: unknown) => void): boolean;
 /** Pure section reducer: receives the stored section and its profile, returns the next section and result. */
 export type TelegramRuntimeStateSectionReducer<T> = (current: unknown, observed: Readonly<TelegramRuntimeStateProfile>) => TelegramRuntimeStateMutation<T>;
 export interface TelegramRuntimeStateMutation<T> {
@@ -284,6 +288,7 @@ export interface TelegramRuntimeStateMutation<T> {
 }
 interface TelegramRuntimeStatePublicationOptions {
     stateTransaction?: TelegramRuntimeStateTransaction;
+    assertWorkspaceCanActivate?: (workspace: unknown) => void;
     /** Exact domain authority, recaptured by the caller before invoking this synchronous transaction. */
     isCurrent: () => boolean;
     onPublicationBoundary?: (boundary: "before-write" | "after-write-before-rename" | "after-rename") => void;

@@ -449,7 +449,6 @@ export function createTelegramPollingControllerRuntime<
       getUpdates: deps.getUpdates,
       getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs,
       onFirstUpdateBatch: deps.onFirstUpdateBatch,
-      persistConfig: deps.persistConfig,
       appendUpdateBatch: deps.appendUpdateBatch,
       getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
       getJournalEntryCount: deps.getJournalEntryCount,
@@ -1598,13 +1597,11 @@ export interface TelegramPollingBatchAdmissionDeps<
   TUpdate extends TelegramUpdate,
 > extends TelegramRuntimeEventRecorderPort {
   updates: readonly TUpdate[];
-  config: TelegramPollingConfig;
   appendBatch: (
     updates: readonly TUpdate[],
     acceptedThroughUpdateId?: number,
   ) => MaybePromise<unknown>;
   getAcceptedThroughUpdateId?: () => number | undefined;
-  persistConfig: (config: TelegramPollingConfig) => Promise<void>;
   signalWorker: () => void;
   onPhaseChange?: (
     phase: TelegramPollingWorkPhase,
@@ -1727,7 +1724,6 @@ export interface TelegramPollLoopTransportPorts<
   getUpdatesRequestBudgetMs?: (body: Record<string, unknown>) => number;
   /** @internal Opt-in, synchronous and fail-closed; runs before response/cursor/phase/append callbacks. No scope may escape. */
   onFirstUpdateBatch?: (scope: Readonly<TelegramPollingFirstObservation<TUpdate>>) => void;
-  persistConfig: (config: TelegramPollingConfig) => Promise<void>;
   appendUpdateBatch: (
     updates: readonly TUpdate[],
     acceptedThroughUpdateId?: number,
@@ -1804,7 +1800,6 @@ export function createTelegramPollLoopRunner<
       getUpdates: deps.getUpdates,
       getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs,
       onFirstUpdateBatch: deps.onFirstUpdateBatch,
-      persistConfig: deps.persistConfig,
       appendUpdateBatch: deps.appendUpdateBatch,
       getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
       getJournalEntryCount: deps.getJournalEntryCount,
@@ -2031,10 +2026,8 @@ export async function runTelegramPollLoop<
       currentUpdateId = updates[0]?.update_id;
       await admitTelegramPollingUpdateBatch({
         updates,
-        config: deps.config,
         appendBatch: deps.appendUpdateBatch,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
-        persistConfig: deps.persistConfig,
         signalWorker: deps.signalUpdateWorker,
         onPhaseChange: deps.onPhaseChange,
         recordRuntimeEvent: deps.recordRuntimeEvent,

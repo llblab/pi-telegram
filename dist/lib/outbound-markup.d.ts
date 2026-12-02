@@ -63,8 +63,23 @@ export type TelegramUiDeclarationParseResult = {
     readonly reason: "unsupported-element" | "invalid-declaration";
     readonly message: string;
 };
+export type TelegramUiSelectionDeclaration = Extract<TelegramUiDeclaration, {
+    kind: "confirm" | "choice";
+}>;
+type TelegramButtonReplyDeclaration = {
+    kind: "button";
+    rows: Record<string, unknown>[][] | undefined;
+} | {
+    kind: "selection";
+    selection: TelegramUiSelectionDeclaration | undefined;
+};
 /** Representation only. Private opt-in changes omitted Confirm/Choice defaults, not explicit bounds or runtime authority. */
 export declare function parseTelegramUiDeclaration(element: string, source: string, questionHeadTail?: true): TelegramUiDeclarationParseResult;
+/** Pure, reply-local recognition and normalization shared by capacity projection and publication. */
+export declare function readTelegramButtonReplyMarkup(markdown: string, questionHeadTail?: true): {
+    replaceComments: (replace: (declaration: TelegramButtonReplyDeclaration) => string) => string;
+    replaceFences: (withCommentsRendered: string, replace: (declaration: TelegramButtonReplyDeclaration) => string) => string;
+};
 /** Emit canonical matrix syntax; conversion preserves semantics, not original spelling. */
 export declare function formatTelegramUiChoiceRows(rows: TelegramUiChoiceRows, format: "json" | "cml"): string;
 export declare function stripTelegramCommentMarkupForPreview(markdown: string): string;
@@ -83,3 +98,4 @@ export interface TelegramVoiceReplyPlan {
 }
 export declare function getTelegramActionString(payload: Record<string, unknown>, key: string): string | undefined;
 export declare function planTelegramVoiceReply(markdown: string): TelegramVoiceReplyPlan;
+export {};

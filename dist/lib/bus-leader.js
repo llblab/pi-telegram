@@ -7,7 +7,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { getTelegramBusTransportRetryPolicy } from "./bus-transport.js";
 import { getTelegramTextInputControlId, getTelegramAttachmentControlId, readTelegramTextInputReceiverBotId } from "./delivery.js";
-import { createTelegramBusLocalServer, parseTelegramBusArtifactDocument, TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT, parseTelegramBusAttachmentPublicationReceipt, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusEnvelopeTrafficClass, getTelegramBusFollowerSocketPath, getTelegramBusProtocolCompatibility, hasTelegramBusCapability, isTelegramBusEnvelopeAuthorized, isSameTelegramBusFollowerRegistration, parseTelegramBusEnvelope, sendTelegramBusLocalEnvelope, stripTelegramBusApiMetadata, TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT, TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, hasTelegramBusSteerQueueHandoffCapability, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE, TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
+import { createTelegramBusLocalServer, parseTelegramBusArtifactDocument, TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT, parseTelegramBusAttachmentPublicationReceipt, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusEnvelopeTrafficClass, getTelegramBusFollowerSocketPath, getTelegramBusProtocolCompatibility, hasTelegramBusCapability, isTelegramBusEnvelopeAuthorized, isSameTelegramBusFollowerRegistration, parseTelegramBusEnvelope, sendTelegramBusLocalEnvelope, stripTelegramBusApiMetadata, TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT, TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, hasTelegramBusSteerQueueHandoffCapability, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE, TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
 import { TELEGRAM_ARTIFACT_MAX_BYTES } from "./wire.js";
 import { escapeHtml } from "./rendering.js";
 import * as Sync from "./sync.js";
@@ -2196,7 +2196,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
         }
     };
     const runFollowerMutation = deps.runFollowerMutation ?? createTelegramBusFollowerMutationRunner();
-    const recipientObservations = new Map();
     /** Rename and reset share one generation- and target-fenced Workspace Thread name change. */
     const changeFollowerThreadName = (envelope, action, apply) => runFollowerMutation(deps.followerRegistry.get(envelope.instanceId) ?? {
         instanceId: envelope.instanceId,
@@ -2229,85 +2228,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
                 : `Telegram Workspace Thread ${action} failed.`);
         }
     });
-    const observeRestoreRecipient = (follower) => {
-        if (!deps.authSecret ||
-            !deps.onWorkspaceRestoreRecipientObserved ||
-            !deps.getTelegramProfile ||
-            !hasTelegramBusCapability(deps.protocolIdentity, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE) ||
-            !hasTelegramBusCapability(follower.protocol, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE))
-            return;
-        const instanceId = follower.instanceId;
-        const report = (error) => {
-            try {
-                deps.recordRuntimeEvent?.("bus", error, {
-                    phase: "workspace-restore-recipient-observation",
-                    instanceId,
-                });
-            }
-            catch {
-                /* Optional observation diagnostics must not break transport liveness. */
-            }
-        };
-        try {
-            const epoch = deps.getCurrentLeaderEpoch?.(), operator = deps.getAllowedUserId?.();
-            const runtimeGeneration = deps.getWorkspaceRestoreObservationGeneration?.();
-            if (epoch === undefined ||
-                operator === undefined ||
-                (deps.getWorkspaceRestoreObservationGeneration &&
-                    runtimeGeneration === undefined))
-                return;
-            const snapshot = structuredClone(follower);
-            const observed = {
-                epoch,
-                operator,
-                profile: deps.getTelegramProfile(),
-                runtimeGeneration,
-                follower: {
-                    ...snapshot,
-                    registrationIncarnation: undefined,
-                    lastHeartbeatMs: undefined,
-                    connectedAtMs: undefined,
-                    threadName: undefined,
-                },
-            };
-            if (isDeepStrictEqual(recipientObservations.get(instanceId), observed))
-                return;
-            recipientObservations.set(instanceId, observed);
-            const isCurrent = () => {
-                const live = deps.followerRegistry.get(instanceId);
-                return (recipientObservations.get(instanceId) === observed &&
-                    deps.getWorkspaceRestoreObservationGeneration?.() ===
-                        observed.runtimeGeneration &&
-                    hasTelegramBusCapability(deps.protocolIdentity, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE) &&
-                    deps.getCurrentLeaderEpoch?.() === observed.epoch &&
-                    deps.getAllowedUserId?.() === observed.operator &&
-                    deps.getTelegramProfile?.() === observed.profile &&
-                    !!live &&
-                    hasTelegramBusCapability(live.protocol, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE) &&
-                    isDeepStrictEqual({
-                        ...live,
-                        registrationIncarnation: undefined,
-                        lastHeartbeatMs: undefined,
-                        connectedAtMs: undefined,
-                        threadName: undefined,
-                    }, observed.follower));
-            };
-            // A heartbeat is a hint, not completion proof. Never await the listener before acknowledging it.
-            void Promise.resolve()
-                .then(() => {
-                if (isCurrent())
-                    return deps.onWorkspaceRestoreRecipientObserved?.(structuredClone(snapshot), isCurrent);
-            })
-                .catch(report)
-                .finally(() => {
-                if (recipientObservations.get(instanceId) === observed)
-                    recipientObservations.delete(instanceId);
-            });
-        }
-        catch (error) {
-            report(error);
-        }
-    };
     const handleAgentRequest = async (envelope) => {
         const followerResolution = resolveRegisteredTelegramBusFollower(deps.followerRegistry, envelope.requestId, envelope.instanceId, envelope.registrationGeneration);
         if ("rejection" in followerResolution)
@@ -2532,9 +2452,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
                         if (deps.getCurrentLeaderEpoch && leaderEpoch === undefined) {
                             throw new Error("Telegram follower registration requires leader ownership.");
                         }
-                        if (hasTelegramBusCapability(deps.protocolIdentity, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE) &&
-                            !deps.commitFollowerRegistration)
-                            throw new Error("Workspace Restore registration publication protection is unavailable.");
                         // Admission may have waited behind a first schema write after the bootstrap's optimistic check.
                         if (!registrationCurrent())
                             throw new Error("Telegram follower registration lost leader ownership.");
@@ -2816,8 +2733,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
                 if ("rejection" in current)
                     return current.rejection;
                 const follower = deps.followerRegistry.heartbeat(envelope.instanceId, getNowMs());
-                if (follower)
-                    observeRestoreRecipient(follower);
                 const displayTitle = follower
                     ? deps.getFollowerDisplayTitle?.(follower)
                     : undefined;
@@ -3550,8 +3465,6 @@ export function createTelegramBusLeaderRuntime(deps) {
         getFollowerDisplayTitle: deps.getFollowerDisplayTitle,
         getThreadCapability: deps.getThreadCapability,
         onFollowerRegistered: deps.onFollowerRegistered,
-        onWorkspaceRestoreRecipientObserved: deps.onWorkspaceRestoreRecipientObserved,
-        getWorkspaceRestoreObservationGeneration: () => pruneInterval ? pruneGeneration : undefined,
         recordRuntimeEvent: deps.recordRuntimeEvent,
         applyThreadDisplayMode: deps.applyThreadDisplayMode,
         getThreadDisplayMode: deps.getThreadDisplayMode,

@@ -2813,6 +2813,56 @@ function assertJournalSourceCompletionContinuity(
   }
 }
 
+function segmentRegressesAdmissionCursor(file: TelegramUpdateJournalFile, segment: TelegramUpdateJournalSegment): boolean {
+  return segment.acceptedThroughUpdateId !== undefined && file.acceptedThroughUpdateId !== undefined &&
+    segment.acceptedThroughUpdateId < file.acceptedThroughUpdateId;
+}
+
+/** Project a validated newer segment; readers own revision, identity, budgets and recovery policy. */
+function projectJournalSegment(
+  file: TelegramUpdateJournalFile,
+  segment: TelegramUpdateJournalSegment,
+  path: string,
+  preserveExclusion: boolean,
+  checkNewEntry?: (entryCount: number) => void,
+): { next: TelegramUpdateJournalFile; removedMissingEntry: boolean } {
+  assertJournalSourceCompletionContinuity(file, segment, path);
+  const entries = new Map(file.entries.map((entry) => [entry.updateId, entry]));
+  let removedMissingEntry = false;
+  for (const id of segment.removedUpdateIds) {
+    if (!entries.delete(id)) removedMissingEntry = true;
+  }
+  for (const entry of segment.upsertedEntries) {
+    const previous = entries.get(entry.updateId);
+    assertPrivateTextReplyContinuity(previous, entry, path);
+    if (
+      preserveExclusion &&
+      (previous
+        ? previous.preApprovalExcluded !== entry.preApprovalExcluded
+        : entry.updateId <= (file.acceptedThroughUpdateId ?? -1))
+    ) {
+      throw createJournalError(
+        "pairing-evidence",
+        path,
+        "changes exclusion evidence or resurrects a settled source",
+      );
+    }
+    if (!previous) checkNewEntry?.(entries.size);
+    entries.set(entry.updateId, entry);
+  }
+  return {
+    removedMissingEntry,
+    next: {
+      ...file,
+      revision: segment.revision,
+      acceptedThroughUpdateId: segment.acceptedThroughUpdateId ?? file.acceptedThroughUpdateId,
+      entries: [...entries.values()].sort((a, b) => a.updateId - b.updateId),
+      operatorDispositions: segment.operatorDispositions ?? file.operatorDispositions,
+      sourceCompletions: segment.sourceCompletions ?? file.sourceCompletions,
+    },
+  };
+}
+
 function parseJournalSegment(
   value: unknown,
   path: string,
@@ -3272,51 +3322,10 @@ function acquireTelegramUpdateJournalFamily(
           segment.previousRevision !== revision
         )
           fail("has a newer revision gap");
-        if (
-          segment.acceptedThroughUpdateId !== undefined &&
-          file.acceptedThroughUpdateId !== undefined &&
-          segment.acceptedThroughUpdateId < file.acceptedThroughUpdateId
-        )
-          fail("regresses the admission cursor");
-        assertJournalSourceCompletionContinuity(file, segment, target);
-        const entries = new Map(
-          file.entries.map((entry) => [entry.updateId, entry]),
-        );
-        for (const id of segment.removedUpdateIds) entries.delete(id);
-        for (const entry of segment.upsertedEntries) {
-          const previous = entries.get(entry.updateId);
-          assertPrivateTextReplyContinuity(previous, entry, target);
-          if (
-            journalRequiresExclusion(file.version) &&
-            ((previous &&
-              previous.preApprovalExcluded !== entry.preApprovalExcluded) ||
-              (!previous &&
-                entry.updateId <= (file.acceptedThroughUpdateId ?? -1)))
-          ) {
-            throw createJournalError(
-              "pairing-evidence",
-              target,
-              "changes exclusion evidence or resurrects a settled source",
-            );
-          }
-          if (!entries.has(entry.updateId) && entries.size >= limits.maxEntries)
-            capacity();
-          entries.set(entry.updateId, entry);
-        }
-        const next = {
-          ...file,
-          revision: segment.revision,
-          ...(segment.acceptedThroughUpdateId !== undefined
-            ? { acceptedThroughUpdateId: segment.acceptedThroughUpdateId }
-            : {}),
-          entries: [...entries.values()].sort(
-            (a, b) => a.updateId - b.updateId,
-          ),
-          operatorDispositions:
-            segment.operatorDispositions ?? file.operatorDispositions,
-          sourceCompletions:
-            segment.sourceCompletions ?? file.sourceCompletions,
-        };
+        if (segmentRegressesAdmissionCursor(file, segment)) fail("regresses the admission cursor");
+        const { next } = projectJournalSegment(file, segment, target, journalRequiresExclusion(file.version), (entryCount) => {
+          if (entryCount >= limits.maxEntries) capacity();
+        });
         charge(next);
         file = parseJournalFile(next, target, file.version);
       }
@@ -5798,11 +5807,7 @@ function createJournalStoreCore(
           `has a revision gap after ${revision}`,
         );
       }
-      if (
-        segment.acceptedThroughUpdateId !== undefined &&
-        file.acceptedThroughUpdateId !== undefined &&
-        segment.acceptedThroughUpdateId < file.acceptedThroughUpdateId
-      ) {
+      if (segmentRegressesAdmissionCursor(file, segment)) {
         throw createJournalError(
           "invalid",
           segmentPath,
@@ -5821,61 +5826,14 @@ function createJournalStoreCore(
           "belongs to another journal identity",
         );
       }
-      assertJournalSourceCompletionContinuity(file, segment, segmentPath);
-      const entriesById = new Map(
-        file.entries.map((entry) => [entry.updateId, entry]),
-      );
-      for (const updateId of segment.removedUpdateIds) {
-        if (recoveringMissingSnapshot && !entriesById.has(updateId)) {
-          orphanRecoverySawBaseRemoval = true;
-          if (orphanRecoverySawUpsert) orphanRecoveryUnsafe = true;
-        }
-        entriesById.delete(updateId);
-      }
-      for (const entry of segment.upsertedEntries) {
-        const previous = entriesById.get(entry.updateId);
-        assertPrivateTextReplyContinuity(previous, entry, segmentPath);
-        if (
-          withPairingAdmission &&
-          ((previous &&
-            previous.preApprovalExcluded !== entry.preApprovalExcluded) ||
-            (!previous &&
-              entry.updateId <= (file.acceptedThroughUpdateId ?? -1)))
-        ) {
-          throw createJournalError(
-            "pairing-evidence",
-            segmentPath,
-            "changes exclusion evidence or resurrects a settled source",
-          );
-        }
-        entriesById.set(entry.updateId, entry);
+      const { next, removedMissingEntry } = projectJournalSegment(file, segment, segmentPath, !!withPairingAdmission);
+      if (recoveringMissingSnapshot && removedMissingEntry) {
+        orphanRecoverySawBaseRemoval = true;
+        if (orphanRecoverySawUpsert) orphanRecoveryUnsafe = true;
       }
       if (segment.upsertedEntries.length > 0) orphanRecoverySawUpsert = true;
       file = parseJournalFile(
-        {
-          version,
-          revision: segment.revision,
-          ...(segment.acceptedThroughUpdateId !== undefined
-            ? { acceptedThroughUpdateId: segment.acceptedThroughUpdateId }
-            : file.acceptedThroughUpdateId !== undefined
-              ? { acceptedThroughUpdateId: file.acceptedThroughUpdateId }
-              : {}),
-          profile: storedProfile,
-          botIdentity: mergeBotIdentity(file.botIdentity, segment.botIdentity),
-          entries: [...entriesById.values()].sort(
-            (left, right) => left.updateId - right.updateId,
-          ),
-          ...(segment.operatorDispositions !== undefined
-            ? { operatorDispositions: segment.operatorDispositions }
-            : file.operatorDispositions?.length
-              ? { operatorDispositions: file.operatorDispositions }
-              : {}),
-          ...(segment.sourceCompletions !== undefined
-            ? { sourceCompletions: segment.sourceCompletions }
-            : file.sourceCompletions?.length
-              ? { sourceCompletions: file.sourceCompletions }
-              : {}),
-        },
+        { ...next, botIdentity: mergeBotIdentity(file.botIdentity, segment.botIdentity) },
         segmentPath,
         version,
       );

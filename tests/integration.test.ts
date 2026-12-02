@@ -36,7 +36,7 @@ import { runNodeEval } from "./fixtures/node-eval.ts";
 import { createNativeTestPhaseObserver } from "./fixtures/native-test-phase.ts";
 import { createIntegrationShardSelector } from "./fixtures/shared.ts";
 import * as RoutingFixture from "./fixtures/routing.ts";
-import { withWorkspaceRestoreFixture } from "./fixtures/workspace.ts";
+import { legacyWorkspaceRestoreFixture, withWorkspaceRelocationFixture, withWorkspaceRestoreFixture } from "./fixtures/workspace.ts";
 import { createTelegramActivityVerbosityRuntime } from "../lib/activity-verbosity.ts";
 import * as AgentMessages from "../lib/agent-messages.ts";
 import * as Bindings from "../lib/bindings.ts";
@@ -6951,162 +6951,74 @@ test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-c
   }
 }, 60_000);
 
-for (const siblingTiming of ["none", "startup", "live", "retry"] as const) test(`Production startup spends previous-process Restore originals without delivery even after their Thread becomes bound (sibling=${siblingTiming})`, async t => {
-  const withSibling = siblingTiming !== "none", siblingUpdateId = siblingTiming === "live" ? 103 : 99;
-  const previousAgentDir = runtimeAgentDir, previousAgentEnv = process.env.PI_CODING_AGENT_DIR;
-  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pt-previous-restore-")));
-  runtimeAgentDir = agentDir; process.env.PI_CODING_AGENT_DIR = agentDir;
-  const config = await createRuntimeTelegramConfigFixture(agentDir);
-  const dir = join(agentDir, "tmp", "pi-telegram");
-  const dispatched: RuntimeHarnessMessage[] = [];
-  const { handlers, commands, pi } = createRuntimePiHarness({ sendUserMessage: content => dispatched.push(content) });
-  const ctx = createRuntimeExtensionContext({ cwd: "/repo/restore-held",
-    sessionManager: { getSessionId: () => "restore-held-session", getEntries: () => [] },
-    modelRegistry: { refresh() {}, getAvailable: () => [], isUsingOAuth: () => false },
-    getContextUsage: () => undefined });
+for (const artifact of ["source", "compiled"] as const)
+for (const phase of ["relocated", "recipient-issued"] as const)
+test(`Production refuses a valid envelope with legacy Workspace Restore before automatic or explicit activation (${artifact}/${phase})`, async () => {
+  const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pt-valid-restore-retirement-")));
+  const path = Paths.resolveTelegramStatePath(agentDir);
+  const bot = { botToken: "123:valid-retirement", botId: 123, allowedUserId: 7 };
+  const journalOptions = { path: Paths.resolveTelegramSessionPollingJournalPath("session", agentDir, "work"),
+    profileName: "work", botIdentity: Journal.createTelegramUpdateJournalBotIdentity(bot) };
+  const journal = Journal.createTelegramUpdateJournalStore(journalOptions);
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage() { assert.fail("Retired source cannot execute"); } });
+  const ctx = createRuntimeExtensionContext({ cwd: "/repo", sessionManager: { getSessionId: () => "session" } });
   const methods: string[] = [];
-  const messages: unknown[] = [];
-  let polls = 0, releaseLiveSibling: (() => void) | undefined;
-  const liveSiblingGate = new Promise<void>(resolve => { releaseLiveSibling = resolve; });
-  const restoreFetch = setTestFetch(async (input, init) => {
-    const method = getRuntimeTelegramApiMethod(input);
-    methods.push(method);
-    if (method === "getMe") return createRuntimeTelegramApiResponse({ id: 123, has_topics_enabled: true });
-    if (method === "sendMessage") {
-      messages.push(JSON.parse(String(init?.body)));
-      return createRuntimeTelegramApiResponse({ message_id: 500 + messages.length });
-    }
-    if (method === "getUpdates") {
-      if (++polls === 1) return createRuntimeTelegramApiResponse([{ update_id: 102, message: { message_id: 102, date: 1,
-        chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false, first_name: "Owner" },
-        message_thread_id: 42, text: "/start" } }]);
-      if (polls === 2 && siblingTiming === "live") {
-        // Wait for a normal command to finish: this source cannot belong to the worker's startup census.
-        await liveSiblingGate;
-        return createRuntimeTelegramApiResponse([{ update_id: siblingUpdateId, message: { message_id: siblingUpdateId, date: 1,
-          chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false, first_name: "Owner" },
-          message_thread_id: 42, text: "/start" } },
-          { update_id: 104, message: { message_id: 104, date: 1, chat: { id: 77, type: "private" },
-            from: { id: 77, is_bot: false, first_name: "Owner" }, message_thread_id: 42, text: "/start" } }]);
-      }
-      return await new Promise<Response>((_resolve, reject) => {
-        if (init?.signal?.aborted) reject(new DOMException("stop", "AbortError"));
-        else init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError")), { once: true });
-      });
-    }
-    if (["deleteWebhook", "setMyCommands", "sendMessage", "editForumTopic", "sendChatAction"].includes(method)) {
-      return createRuntimeTelegramApiResponse(true);
-    }
-    throw new Error(`Unexpected Telegram API method: ${method}`);
+  const restoreFetch = setTestFetch(async input => {
+    methods.push(getRuntimeTelegramApiMethod(input));
+    return createRuntimeTelegramApiResponse({ id: 123, has_topics_enabled: true });
   });
-  let phase = "created", assertionsPassed = false, completed = false;
-  let work: Promise<void> | undefined, shutdown: Promise<void> | undefined;
-  let seed: Awaited<ReturnType<typeof createRuntimeSeedWorkspaceStore>> | undefined;
-  const checkpoint = (next: string) => { phase = next; t.signal.throwIfAborted(); };
-  const stop = () => shutdown ??= Promise.resolve().then(async () => {
-    await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx);
-  });
-  const onAbort = () => { releaseLiveSibling?.(); void stop().catch(() => {}); };
-  t.signal.addEventListener("abort", onAbort, { once: true });
-  t.after(async () => {
-    t.signal.removeEventListener("abort", onAbort);
-    if (!completed) console.error("previous-restore-phase:" + JSON.stringify({ siblingTiming, phase, polls, methods: methods.slice(-32),
-      resources: process.getActiveResourcesInfo().slice(0, 16) }));
-    await work?.catch(() => {});
-    await stop();
-    await seed?.release();
-    restoreFetch(); await config.restore();
-    runtimeAgentDir = previousAgentDir;
-    if (previousAgentEnv === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgentEnv;
-    await rm(agentDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-  }, { timeout: 20_000 }); // Cleanup is bounded separately; it cannot turn the original test timeout into success.
-  work = (async () => { try {
-    checkpoint("config");
-    await config.write({ botToken: "123:abc", botId: 123, allowedUserId: 77, threads: { automaticCleanup: false } });
-    checkpoint("empty-transport"); await writeRuntimeTelegramLocks({});
-    checkpoint("stage-history"); await stageRuntimeV02712Artifacts();
-    checkpoint("seed-owner"); seed = await createRuntimeSeedWorkspaceStore();
-    const threads = seed.threads;
-    const binding = { ...Threads.createTelegramWorkspaceBindingIdentity(ctx.cwd, 0, ctx.sessionManager.getSessionId())!,
-      slot: "A", threadName: "Atlas", target: { chatId: 77, threadId: 10 }, updatedAtMs: 1 };
-    const owner = { profileKey: `cwd:${ctx.cwd}`, slot: "A", threadName: "Atlas", instanceId: "former",
-      owner: { kind: "leader" as const, cwd: ctx.cwd, instanceId: "former" }, target: binding.target,
-      status: "active" as const, createdAtMs: 1, updatedAtMs: 1 };
-    threads.upsert(owner);
-    threads.upsertWorkspaceBinding(binding);
-    await threads.persist();
-    const journalOptions = { path: join(dir, "inbox.json"), botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:abc", botId: 123 }) };
-    const journal = Journal.createTelegramUpdateJournalStore(journalOptions);
-    journal.appendBatch([...(siblingTiming === "startup" || siblingTiming === "retry" ? [{ update_id: siblingUpdateId, message: { message_id: siblingUpdateId, date: 1,
-      chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false, first_name: "Owner" },
-      message_thread_id: 42, text: siblingTiming === "retry" ? "/start" : "held temporary-tab sibling" } }] : []), { update_id: 100, message: { message_id: 100, date: 1,
-      chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false, first_name: "Owner" },
-      message_thread_id: 42, text: "held Restore original" } }], 100);
-    if (siblingTiming === "retry") journal.markExecutionFailure({ updateId: siblingUpdateId, expectedAttemptCount: 0,
-      failedAtMs: 1, nextRetryAtMs: 2, failureClass: "fixture", summary: "interrupted sibling execution", disposition: "retry-wait" });
-    const resolve = Threads.createTelegramWorkspaceRestoreResolver({ agentDir, getProfileName: () => undefined,
-      getBotToken: () => "123:abc", threadStore: threads });
-    const store = resolve()!;
-    await threads.load();
-    const request = { operationId: "interrupted-restore", binding: threads.listWorkspaceBindings()[0]!,
-      owner: threads.list()[0]!, target: { chatId: 77, threadId: 42 },
-      source: { journalBindingKey: Journal.createTelegramUpdateJournalBindingKey(journalOptions), updateIds: [100] } };
-    if (withSibling) {
-      const temporaryAuthority = { executor: { instanceId: "former", leaderEpoch: "previous" }, operatorUserId: 77, isCurrent: () => true };
-      const entry = store.acknowledgeTemporaryThread(store.reserveTemporaryThread({ journalBindingKey: request.source.journalBindingKey, updateId: 100 }, "a".repeat(32), temporaryAuthority)!.entry,
-        { chatId: 77, threadId: 42 }, temporaryAuthority)!;
-      assert.ok(store.recordTemporaryThreadInput(entry, { journalBindingKey: request.source.journalBindingKey, updateIds: [siblingUpdateId] }, temporaryAuthority));
-    }
-    const relocated = await store.commit(request, { executor: { instanceId: "former", leaderEpoch: "previous" },
-      operatorUserId: 77, isCurrent: () => true });
-    assert.equal(relocated?.phase, "relocated", JSON.stringify({ request, intents: store.list(),
-      bindings: threads.listWorkspaceBindings(), records: threads.list() }));
-    await seed.release();
-    checkpoint("root-import"); const extension = await getRuntimeTelegramExtension();
-    checkpoint("root-construction"); extension(pi);
-    checkpoint("session-start"); await handlers.get("session_start")?.({}, ctx);
-    checkpoint("connect"); await commands.get("telegram-connect")?.handler("", ctx);
-    checkpoint("current-menu");
-    try {
-      await waitForCondition(() => messages.some(message => JSON.stringify(message).includes("menu:model")), 10_000, t.signal);
-    } catch (error) {
-      throw new Error(`${String(error)}\n${JSON.stringify({ methods, messages, dispatched })}\n${await readFile(join(dir, "logs.jsonl"), "utf8")}`);
-    }
-    if (siblingTiming === "live") {
-      releaseLiveSibling!();
-      await waitForCondition(() => messages.filter(message => JSON.stringify(message).includes("menu:model")).length >= 2, 10_000, t.signal);
-    }
-    checkpoint("original-source-assertions");
-    assert.deepEqual(dispatched, []);
-    assert.doesNotMatch(JSON.stringify(messages), /Historical inputs|reroutecancel:history:/);
-    assert.equal(journal.read().entries.some(entry => entry.updateId === 100), false, "the new-world restart spends the previous Restore original");
-    assert.equal(journal.inspectAbandonedPending(100), undefined, "spending writes no private copy or tombstone");
-    if (withSibling) {
-      // A startup pending sibling is spent and retry-wait keeps its hold. A live arrival races forgetting: held while the
-      // previous temporary entry exists, then an ordinary command of the now-bound tab. Never a private cancellation.
-      const siblingState = journal.read().entries.find(entry => entry.updateId === siblingUpdateId)?.state;
-      if (siblingTiming === "live") assert.ok(siblingState === undefined || siblingState === "pending", String(siblingState));
-      else assert.equal(siblingState, siblingTiming === "startup" ? undefined : "retry-wait");
-      assert.equal(journal.inspectAbandonedPending(siblingUpdateId), undefined, "neither spending nor a hold is private cancellation");
-    }
-    // The new world forgets the previous Restore and temporary entry; the restored tab stays bound and is never deleted.
-    checkpoint("history-retired");
-    await waitForCondition(() => store.list().length === 0 && store.listTemporaryThreads().length === 0, 10_000, t.signal);
-    if (siblingTiming === "live") assert.ok(messages.filter(message => JSON.stringify(message).includes("menu:model")).length >= 2);
-    await threads.load();
-    assert.equal(threads.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target.threadId, 42);
-    assert.equal(threads.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.slot, "A");
-    assert.equal(methods.includes("createForumTopic"), false);
-    assert.equal(methods.includes("deleteForumTopic"), false);
-    assertionsPassed = true;
+  try {
+    const before = await withWorkspaceRestoreFixtureSnapshot();
+    const originalJournal = journal.read();
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, before, { mode: 0o600 });
+    await writeFile(join(agentDir, "telegram.json"), JSON.stringify({ ...bot, profiles: { work: bot } }), { mode: 0o600 });
+    const checked = await runRuntimeFixtureColdCutover(["--check-restore-retirement", "--agent-dir", agentDir, "--confirm-all-writers-stopped"]);
+    assert.equal(checked.code, 1);
+    assert.match(checked.stderr, /Unresolved legacy Workspace Restore evidence/u);
+    assert.equal(await readFile(path, "utf8"), before, "Offline refusal never rewrites a valid envelope");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    extension(pi);
+    await handlers.get("session_start")?.({}, ctx);
+    const logPath = Paths.resolveTelegramRuntimeLogPath(agentDir);
+    const events = () => readFile(logPath, "utf8").catch(() => "");
+    await waitForAsyncCondition(async () => (await events()).split("\n").some(line =>
+      line.includes('"phase":"auto-start"') && line.includes("Unresolved legacy Workspace Restore evidence")));
+    assert.equal(await readFile(path, "utf8"), before, "Automatic acquisition cannot mutate any profile");
+    await commands.get("telegram-connect")!.handler("work", ctx);
+    assert.match(await events(), /Unresolved legacy Workspace Restore evidence/u);
+    assert.doesNotMatch(await events(), /Damaged Telegram runtime state was reset/u);
+    assert.equal(await readFile(path, "utf8"), before, "Explicit selection must preserve a healthy sibling binding and the old intent");
+    assert.deepEqual(journal.read(), originalJournal);
+    assert.equal(methods.some(method => ["getUpdates", "createForumTopic", "deleteForumTopic", "sendMessage", "sendRichMessage"].includes(method)), false);
   } finally {
-    releaseLiveSibling?.();
-    phase = assertionsPassed ? "shutdown" : phase;
-    await stop();
-    completed = assertionsPassed;
-  } })();
-  await work;
-}, 20_000);
+    await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx);
+    restoreFetch();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(agentDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+  async function withWorkspaceRestoreFixtureSnapshot(): Promise<string> {
+    const legacy = legacyWorkspaceRestoreFixture(phase, "work");
+    const source = { journalBindingKey: Journal.createTelegramUpdateJournalBindingKey(journalOptions), updateIds: [100, 101] };
+    const target = { chatId: 7, threadId: 42 };
+    Object.assign(legacy.workspaceRestore.operations[0], { request: { source, target }, operatorUserId: 7 });
+    journal.appendBatch(source.updateIds.map(id => ({ update_id: id, message: {
+      message_id: id, date: 1, chat: { id: target.chatId, type: "private" }, message_thread_id: target.threadId,
+      from: { id: 7, is_bot: false }, text: "Retained original",
+    } })));
+    assert.throws(() => Threads.parseTelegramWorkspaceStateSection(legacy, "work"), /Unresolved legacy Workspace Restore evidence/u);
+    let snapshot: string | undefined;
+    await withWorkspaceRelocationFixture("leader", async (_store, fixturePath) => {
+      const normal: unknown = JSON.parse(await readFile(fixturePath, "utf8"));
+      assert.ok(Threads.parseTelegramWorkspaceStateSection(normal, "default")?.workspaceBindings?.length);
+      snapshot = JSON.stringify({ version: 2, profiles: { default: { workspace: normal }, work: { workspace: legacy } } });
+    });
+    assert.ok(snapshot);
+    return snapshot;
+  }
+}, 15000);
 
 test("Graceful preserved leader quit publishes inactivity and restores its intact Workspace", async () => {
   const config = await createRuntimeTelegramConfigFixture();
@@ -7887,45 +7799,161 @@ test(`Production question root uses original SDK binding at birth, not ACK (${so
   assert.equal(phases.some(row => row[1] === "callback-sdk-context-ready"), callbackKind !== "app-coheads", "Callbacks retain the same original SDK renewal without the unrelated app control");
 }, callbackKind.startsWith("timed-direct") ? 35000 : 25000);
 
-for (const source of [true, false]) for (const [foreign, foreignBootstrap, replaceReceiver, noArtifact, carrier, rich] of [
-  [false, false, false, false, "complete", false],
-  [true, false, false, false, "complete", false],
-  [false, true, false, false, "complete", false],
-  [false, false, true, false, "complete", false],
-  [false, false, false, true, "complete", false],
-  [false, false, false, false, "complete", true],
-  [false, false, false, false, "legacy", false],
-  [false, false, false, false, "legacy", true],
-  [false, false, false, false, "wrong-bot", false],
-  [false, false, false, false, "wrong-bot", true],
-  [false, false, false, false, "sdk-rebind", false],
-  [false, false, false, false, "sdk-rebind", true],
-  [false, false, false, false, "edit", false],
-  [false, false, false, false, "edit", true],
-  ...(["edit-complete", "edit-legacy", "edit-boolean", "edit-wrong-id", "edit-wrong-thread", "edit-wrong-bot", "edit-sdk-rebind", "edit-parent-consumed", "edit-unchanged", "edit-app-parent",
-    "markup-complete", "markup-legacy", "markup-boolean", "markup-wrong-id", "markup-wrong-thread", "markup-wrong-bot", "markup-sdk-rebind", "markup-parent-consumed", "markup-unchanged", "markup-app-parent", "markup-embedded"] as const).flatMap(carrier => [
-    [false, false, false, false, carrier, false], [false, false, false, false, carrier, true],
-  ] as const),
-  [false, false, false, false, "app", false],
-  [false, false, false, false, "app", true],
-  [false, false, false, true, "app", false],
-  [false, false, false, false, "app-legacy", false],
-  [false, false, false, false, "app-legacy", true],
-  [false, false, false, false, "app-wrong-bot", false],
-  [false, false, false, false, "app-wrong-bot", true],
-  [false, false, false, false, "app-sdk-rebind", false],
-  [false, false, false, false, "app-sdk-rebind", true],
-  [false, false, false, false, "app-loss", false],
-  [false, false, false, false, "app-loss", true],
-  [false, false, false, false, "app-mixed", false],
-  [false, false, false, false, "app-mixed", true],
-  ...(["app-mixed-legacy", "app-mixed-wrong-bot", "app-mixed-sdk-rebind", "app-mixed-loss", "app-mixed-other-origin", "app-mixed-question-origin", "app-mixed-unbound", "app-mixed-feedback", "app-mixed-feedback-foreign", "app-mixed-feedback-legacy", "app-mixed-feedback-thread", "app-mixed-feedback-rebound", "app-mixed-feedback-child-legacy", "app-mixed-feedback-child-foreign", "app-mixed-feedback-child-thread", "app-mixed-feedback-child-rebound", "app-mixed-feedback-child-owner-loss", "app-mixed-feedback-child-parent-consumed", "app-mixed-feedback-child-other-origin", "app-mixed-feedback-child-second", "app-mixed-feedback-child-pure", "app-mixed-feedback-child-pure-legacy", "app-mixed-feedback-child-pure-foreign", "app-mixed-feedback-child-pure-thread", "app-mixed-feedback-child-pure-rebound", "app-mixed-feedback-child-pure-owner-loss", "app-mixed-feedback-child-pure-parent-consumed", "app-mixed-feedback-child-pure-other-origin", "app-mixed-feedback-child-pure-unlabeled", "app-mixed-feedback-child-pure-partial", "app-mixed-feedback-child-pure-mixed-origin", "app-mixed-feedback-child-queued", "app-mixed-feedback-child-pure-queued", "app-mixed-feedback-child-queued-bad-feedback", "app-mixed-feedback-child-queued-sdk-loss", "app-mixed-feedback-child-queued-app-loss", "app-mixed-feedback-child-queued-parent-loss", "app-mixed-feedback-child-queued-other-origin", "app-mixed-feedback-child-queued-child-foreign", "app-mixed-feedback-child-queued-editor", "app-mixed-feedback-child-queued-admission", "app-mixed-feedback-child-pure-queued-editor", "app-mixed-feedback-child-queued-editor-admission", "app-mixed-feedback-child-pure-queued-editor-admission", "app-mixed-feedback-child-queued-editor-second", "app-mixed-feedback-child-queued-editor-sdk-loss", "app-mixed-feedback-child-queued-editor-app-loss", "app-mixed-feedback-child-queued-editor-foreign", "app-mixed-feedback-child-queued-editor-cancelled", "app-mixed-feedback-child-queued-editor-earlier", "app-mixed-feedback-child-queued-editor-child-consumed"] as const).flatMap(carrier => [
-    [false, false, false, false, carrier, false], [false, false, false, false, carrier, true],
-  ] as const),
-  ...(["app-mixed-refresh", "app-mixed-refresh-legacy", "app-mixed-refresh-sdk-loss", "app-mixed-refresh-app-loss", "app-mixed-refresh-worker", "app-mixed-refresh-parent-loss", "app-mixed-refresh-no-source", "app-mixed-refresh-forged-source", "app-mixed-refresh-bot", "app-mixed-refresh-thread", "app-mixed-refresh-parent-io", "app-mixed-refresh-question-origin", "app-mixed-refresh-pure", "app-mixed-refresh-ordinary", "app-mixed-refresh-ordinary-legacy", "app-mixed-refresh-ordinary-field", "app-mixed-refresh-ordinary-sdk-loss", "app-mixed-refresh-ordinary-pure", "app-mixed-refresh-ordinary-worker", "app-mixed-refresh-ordinary-app-loss", "app-mixed-refresh-ordinary-bot", "app-mixed-refresh-ordinary-thread", "app-mixed-refresh-ordinary-parent-io", "app-mixed-refresh-ordinary-child-missing", "app-mixed-refresh-ordinary-no-source", "app-mixed-refresh-ordinary-later"] as const).flatMap(carrier => [[false, false, false, false, carrier, false], [false, false, false, false, carrier, true]] as const),
-  ...(["app-mixed-feedback-child-pure-queued-retained", "app-mixed-feedback-child-queued-retained", "app-mixed-feedback-child-pure-queued-editor-retained-admission", "app-mixed-feedback-child-pure-queued-retained-partial", "app-mixed-feedback-child-pure-queued-retained-two", "app-mixed-feedback-child-pure-queued-retained-sdk-loss", "app-mixed-feedback-child-pure-queued-retained-app-loss", "app-mixed-feedback-child-pure-queued-retained-parent-consumed", "app-mixed-feedback-child-pure-queued-retained-other-origin", "app-mixed-feedback-child-pure-queued-retained-foreign", "app-mixed-feedback-child-pure-queued-retained-thread", "app-mixed-feedback-child-pure-queued-editor-retained-sdk-loss"] as const).flatMap(carrier => (carrier === "app-mixed-feedback-child-pure-queued-retained" || carrier === "app-mixed-feedback-child-queued-retained" ? [false, true] : [true]).map(rich => [false, false, false, false, carrier, rich] as const)),
-] as const)
-test(`Production follower SDK first-send refuses foreign native carrier before ownership (${source ? "source" : "compiled"}/${foreign}/bootstrap=${foreignBootstrap}/receiver=${replaceReceiver}/noArtifact=${noArtifact}/carrier=${carrier}/rich=${rich})`, async () => {
+type FollowerSdkFirstSendScenario = {
+  /** Stable registration/shard identity only; the child never receives it. */
+  label: string;
+  mode?: "compat-edit" | "text-edit" | "markup-edit" | "feedback" | "callback-child" | "queued-child" | "deferred-child"
+    | "retained-child" | "retained-deferred-child" | "question-refresh" | "ordinary-refresh";
+  producer?: "app" | "mixed";
+  pure?: true;
+  intervention?: "app-loss" | "boolean-ack" | "cancelled-admission" | "child-consumed" | "earlier-deadline"
+    | "embedded" | "foreign-bot" | "foreign-feedback" | "forged-source" | "hold-worker-drain"
+    | "later-admission" | "later-child" | "legacy-ack" | "missing-child-ack" | "mixed-question-origin"
+    | "multiple-groups" | "other-app-origin" | "other-question-origin" | "owner-loss" | "parent-consumed"
+    | "parent-io" | "parent-loss" | "partial-group" | "sdk-loss" | "sdk-rebind"
+    | "sdk-rebound" | "sdk-scope-only" | "second" | "spent-source" | "unbound"
+    | "unchanged" | "unlabeled" | "wrong-bot" | "wrong-id" | "wrong-thread";
+  foreign?: true;
+  foreignBootstrap?: true;
+  replaceReceiver?: true;
+  noArtifact?: true;
+  richModes?: readonly boolean[];
+};
+
+const followerSdkFirstSendScenarios: readonly FollowerSdkFirstSendScenario[] = [
+  { label: "complete", richModes: [false] },
+  { label: "complete", foreign: true, richModes: [false] },
+  { label: "complete", foreignBootstrap: true, richModes: [false] },
+  { label: "complete", replaceReceiver: true, richModes: [false] },
+  { label: "complete", noArtifact: true, richModes: [false] },
+  { label: "complete", richModes: [true] },
+  { label: "legacy", intervention: "legacy-ack" },
+  { label: "wrong-bot", intervention: "wrong-bot" },
+  { label: "sdk-rebind", intervention: "sdk-rebind" },
+  { label: "edit", mode: "compat-edit" },
+  { label: "edit-complete", mode: "text-edit" },
+  { label: "edit-legacy", mode: "text-edit", intervention: "legacy-ack" },
+  { label: "edit-boolean", mode: "text-edit", intervention: "boolean-ack" },
+  { label: "edit-wrong-id", mode: "text-edit", intervention: "wrong-id" },
+  { label: "edit-wrong-thread", mode: "text-edit", intervention: "wrong-thread" },
+  { label: "edit-wrong-bot", mode: "text-edit", intervention: "wrong-bot" },
+  { label: "edit-sdk-rebind", mode: "text-edit", intervention: "sdk-rebind" },
+  { label: "edit-parent-consumed", mode: "text-edit", intervention: "parent-consumed" },
+  { label: "edit-unchanged", mode: "text-edit", intervention: "unchanged" },
+  { label: "edit-app-parent", mode: "text-edit", producer: "app" },
+  { label: "markup-complete", mode: "markup-edit" },
+  { label: "markup-legacy", mode: "markup-edit", intervention: "legacy-ack" },
+  { label: "markup-boolean", mode: "markup-edit", intervention: "boolean-ack" },
+  { label: "markup-wrong-id", mode: "markup-edit", intervention: "wrong-id" },
+  { label: "markup-wrong-thread", mode: "markup-edit", intervention: "wrong-thread" },
+  { label: "markup-wrong-bot", mode: "markup-edit", intervention: "wrong-bot" },
+  { label: "markup-sdk-rebind", mode: "markup-edit", intervention: "sdk-rebind" },
+  { label: "markup-parent-consumed", mode: "markup-edit", intervention: "parent-consumed" },
+  { label: "markup-unchanged", mode: "markup-edit", intervention: "unchanged" },
+  { label: "markup-app-parent", mode: "markup-edit", producer: "app" },
+  { label: "markup-embedded", mode: "markup-edit", intervention: "embedded" },
+  { label: "app", producer: "app" },
+  { label: "app", noArtifact: true, producer: "app", richModes: [false] },
+  { label: "app-legacy", producer: "app", intervention: "legacy-ack" },
+  { label: "app-wrong-bot", producer: "app", intervention: "wrong-bot" },
+  { label: "app-sdk-rebind", producer: "app", intervention: "sdk-rebind" },
+  { label: "app-loss", producer: "app", intervention: "app-loss" },
+  { label: "app-mixed", producer: "mixed" },
+  { label: "app-mixed-legacy", producer: "mixed", intervention: "legacy-ack" },
+  { label: "app-mixed-wrong-bot", producer: "mixed", intervention: "wrong-bot" },
+  { label: "app-mixed-sdk-rebind", producer: "mixed", intervention: "sdk-rebind" },
+  { label: "app-mixed-loss", producer: "mixed", intervention: "app-loss" },
+  { label: "app-mixed-other-origin", producer: "mixed", intervention: "other-app-origin" },
+  { label: "app-mixed-question-origin", producer: "mixed", intervention: "other-question-origin" },
+  { label: "app-mixed-unbound", producer: "mixed", intervention: "unbound" },
+  { label: "app-mixed-feedback", mode: "feedback" },
+  { label: "app-mixed-feedback-foreign", mode: "feedback", intervention: "foreign-bot" },
+  { label: "app-mixed-feedback-legacy", mode: "feedback", intervention: "legacy-ack" },
+  { label: "app-mixed-feedback-thread", mode: "feedback", intervention: "wrong-thread" },
+  { label: "app-mixed-feedback-rebound", mode: "feedback", intervention: "sdk-rebound" },
+  { label: "app-mixed-feedback-child-legacy", mode: "callback-child", intervention: "legacy-ack" },
+  { label: "app-mixed-feedback-child-foreign", mode: "callback-child", intervention: "foreign-bot" },
+  { label: "app-mixed-feedback-child-thread", mode: "callback-child", intervention: "wrong-thread" },
+  { label: "app-mixed-feedback-child-rebound", mode: "callback-child", intervention: "sdk-rebound" },
+  { label: "app-mixed-feedback-child-owner-loss", mode: "callback-child", intervention: "owner-loss" },
+  { label: "app-mixed-feedback-child-parent-consumed", mode: "callback-child", intervention: "parent-consumed" },
+  { label: "app-mixed-feedback-child-other-origin", mode: "callback-child", intervention: "other-app-origin" },
+  { label: "app-mixed-feedback-child-second", mode: "callback-child", intervention: "second" },
+  { label: "app-mixed-feedback-child-pure", mode: "callback-child", pure: true },
+  { label: "app-mixed-feedback-child-pure-legacy", mode: "callback-child", pure: true, intervention: "legacy-ack" },
+  { label: "app-mixed-feedback-child-pure-foreign", mode: "callback-child", pure: true, intervention: "foreign-bot" },
+  { label: "app-mixed-feedback-child-pure-thread", mode: "callback-child", pure: true, intervention: "wrong-thread" },
+  { label: "app-mixed-feedback-child-pure-rebound", mode: "callback-child", pure: true, intervention: "sdk-rebound" },
+  { label: "app-mixed-feedback-child-pure-owner-loss", mode: "callback-child", pure: true, intervention: "owner-loss" },
+  { label: "app-mixed-feedback-child-pure-parent-consumed", mode: "callback-child", pure: true, intervention: "parent-consumed" },
+  { label: "app-mixed-feedback-child-pure-other-origin", mode: "callback-child", pure: true, intervention: "other-app-origin" },
+  { label: "app-mixed-feedback-child-pure-unlabeled", mode: "callback-child", pure: true, intervention: "unlabeled" },
+  { label: "app-mixed-feedback-child-pure-partial", mode: "callback-child", pure: true, intervention: "partial-group" },
+  { label: "app-mixed-feedback-child-pure-mixed-origin", mode: "callback-child", pure: true, intervention: "mixed-question-origin" },
+  { label: "app-mixed-feedback-child-queued", mode: "queued-child" },
+  { label: "app-mixed-feedback-child-pure-queued", mode: "queued-child", pure: true },
+  { label: "app-mixed-feedback-child-queued-bad-feedback", mode: "queued-child", intervention: "foreign-feedback" },
+  { label: "app-mixed-feedback-child-queued-sdk-loss", mode: "queued-child", intervention: "sdk-loss" },
+  { label: "app-mixed-feedback-child-queued-app-loss", mode: "queued-child", intervention: "app-loss" },
+  { label: "app-mixed-feedback-child-queued-parent-loss", mode: "queued-child", intervention: "parent-loss" },
+  { label: "app-mixed-feedback-child-queued-other-origin", mode: "queued-child", intervention: "other-app-origin" },
+  { label: "app-mixed-feedback-child-queued-child-foreign", mode: "queued-child", intervention: "foreign-bot" },
+  { label: "app-mixed-feedback-child-queued-editor", mode: "deferred-child" },
+  { label: "app-mixed-feedback-child-queued-admission", mode: "queued-child", intervention: "later-admission" },
+  { label: "app-mixed-feedback-child-pure-queued-editor", mode: "deferred-child", pure: true },
+  { label: "app-mixed-feedback-child-queued-editor-admission", mode: "deferred-child", intervention: "later-admission" },
+  { label: "app-mixed-feedback-child-pure-queued-editor-admission", mode: "deferred-child", pure: true, intervention: "later-admission" },
+  { label: "app-mixed-feedback-child-queued-editor-second", mode: "deferred-child", intervention: "second" },
+  { label: "app-mixed-feedback-child-queued-editor-sdk-loss", mode: "deferred-child", intervention: "sdk-loss" },
+  { label: "app-mixed-feedback-child-queued-editor-app-loss", mode: "deferred-child", intervention: "app-loss" },
+  { label: "app-mixed-feedback-child-queued-editor-foreign", mode: "deferred-child", intervention: "foreign-bot" },
+  { label: "app-mixed-feedback-child-queued-editor-cancelled", mode: "deferred-child", intervention: "cancelled-admission" },
+  { label: "app-mixed-feedback-child-queued-editor-earlier", mode: "deferred-child", intervention: "earlier-deadline" },
+  { label: "app-mixed-feedback-child-queued-editor-child-consumed", mode: "deferred-child", intervention: "child-consumed" },
+  { label: "app-mixed-refresh", mode: "question-refresh" },
+  { label: "app-mixed-refresh-legacy", mode: "question-refresh", intervention: "legacy-ack" },
+  { label: "app-mixed-refresh-sdk-loss", mode: "question-refresh", intervention: "sdk-loss" },
+  { label: "app-mixed-refresh-app-loss", mode: "question-refresh", intervention: "app-loss" },
+  { label: "app-mixed-refresh-worker", mode: "question-refresh", intervention: "hold-worker-drain" },
+  { label: "app-mixed-refresh-parent-loss", mode: "question-refresh", intervention: "parent-loss" },
+  { label: "app-mixed-refresh-no-source", mode: "question-refresh", intervention: "spent-source" },
+  { label: "app-mixed-refresh-forged-source", mode: "question-refresh", intervention: "forged-source" },
+  { label: "app-mixed-refresh-bot", mode: "question-refresh", intervention: "wrong-bot" },
+  { label: "app-mixed-refresh-thread", mode: "question-refresh", intervention: "wrong-thread" },
+  { label: "app-mixed-refresh-parent-io", mode: "question-refresh", intervention: "parent-io" },
+  { label: "app-mixed-refresh-question-origin", mode: "question-refresh", intervention: "other-question-origin" },
+  { label: "app-mixed-refresh-pure", mode: "question-refresh", pure: true },
+  { label: "app-mixed-refresh-ordinary", mode: "ordinary-refresh" },
+  { label: "app-mixed-refresh-ordinary-legacy", mode: "ordinary-refresh", intervention: "legacy-ack" },
+  { label: "app-mixed-refresh-ordinary-field", mode: "ordinary-refresh", intervention: "sdk-scope-only" },
+  { label: "app-mixed-refresh-ordinary-sdk-loss", mode: "ordinary-refresh", intervention: "sdk-loss" },
+  { label: "app-mixed-refresh-ordinary-pure", mode: "ordinary-refresh", pure: true },
+  { label: "app-mixed-refresh-ordinary-worker", mode: "ordinary-refresh", intervention: "hold-worker-drain" },
+  { label: "app-mixed-refresh-ordinary-app-loss", mode: "ordinary-refresh", intervention: "app-loss" },
+  { label: "app-mixed-refresh-ordinary-bot", mode: "ordinary-refresh", intervention: "wrong-bot" },
+  { label: "app-mixed-refresh-ordinary-thread", mode: "ordinary-refresh", intervention: "wrong-thread" },
+  { label: "app-mixed-refresh-ordinary-parent-io", mode: "ordinary-refresh", intervention: "parent-io" },
+  { label: "app-mixed-refresh-ordinary-child-missing", mode: "ordinary-refresh", intervention: "missing-child-ack" },
+  { label: "app-mixed-refresh-ordinary-no-source", mode: "ordinary-refresh", intervention: "spent-source" },
+  { label: "app-mixed-refresh-ordinary-later", mode: "ordinary-refresh", intervention: "later-child" },
+  { label: "app-mixed-feedback-child-pure-queued-retained", mode: "retained-child", pure: true },
+  { label: "app-mixed-feedback-child-queued-retained", mode: "retained-child" },
+  { label: "app-mixed-feedback-child-pure-queued-editor-retained-admission", mode: "retained-deferred-child", pure: true, intervention: "later-admission", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-partial", mode: "retained-child", pure: true, intervention: "partial-group", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-two", mode: "retained-child", pure: true, intervention: "multiple-groups", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-sdk-loss", mode: "retained-child", pure: true, intervention: "sdk-loss", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-app-loss", mode: "retained-child", pure: true, intervention: "app-loss", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-parent-consumed", mode: "retained-child", pure: true, intervention: "parent-consumed", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-other-origin", mode: "retained-child", pure: true, intervention: "other-app-origin", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-foreign", mode: "retained-child", pure: true, intervention: "foreign-bot", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-retained-thread", mode: "retained-child", pure: true, intervention: "wrong-thread", richModes: [true] },
+  { label: "app-mixed-feedback-child-pure-queued-editor-retained-sdk-loss", mode: "retained-deferred-child", pure: true, intervention: "sdk-loss", richModes: [true] },
+];
+
+for (const source of [true, false]) for (const {
+  label, richModes = [false, true], foreign = false, foreignBootstrap = false, replaceReceiver = false, noArtifact = false, ...scenario
+} of followerSdkFirstSendScenarios) for (const rich of richModes)
+test(`Production follower SDK first-send refuses foreign native carrier before ownership (${source ? "source" : "compiled"}/${foreign}/bootstrap=${foreignBootstrap}/receiver=${replaceReceiver}/noArtifact=${noArtifact}/carrier=${label}/rich=${rich})`, async () => {
   const result = await runNodeEval(`
     import assert from "node:assert/strict";
     import { mkdtemp, realpath, readFile, writeFile, rm } from "node:fs/promises";
@@ -7935,7 +7963,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
     let runtimeExtensionContextSequence = 0;
     const createRuntimeExtensionContext = ${createRuntimeExtensionContext.toString()};
     const createRuntimePiHarness = ${createRuntimePiHarness.toString()};
-    const base = ${JSON.stringify(source ? "./lib/" : "./dist/lib/")}, suffix = ${JSON.stringify(source ? ".ts" : ".js")}, foreign = ${foreign}, foreignBootstrap = ${foreignBootstrap}, replaceReceiver = ${replaceReceiver}, noArtifact = ${noArtifact}, carrier = ${JSON.stringify(carrier)}, rich = ${rich};
+    const base = ${JSON.stringify(source ? "./lib/" : "./dist/lib/")}, suffix = ${JSON.stringify(source ? ".ts" : ".js")}, foreign = ${foreign}, foreignBootstrap = ${foreignBootstrap}, replaceReceiver = ${replaceReceiver}, noArtifact = ${noArtifact}, scenario = ${JSON.stringify(scenario)}, rich = ${rich};
     const now = performance.now.bind(performance), started = now(), resources = process.getActiveResourcesInfo.bind(process);
     const phase = name => console.log("follower-carrier-phase:" + name + ":elapsedMs=" + Math.round(now() - started) + ":pid=" + process.pid);
     phase("import-start");
@@ -7945,8 +7973,26 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
     phase("fixture-ready");
     let physicalId, agentMessageId, agentNativeBody, agentSends = 0, sends = 0, records = 0, refusedSends = 0, messageId = 100, threadId = 42;
     const failures = [], events = [], clients = [], states = [], registries = [], stores = [], lifecycles = [], apis = [];
-    const refreshFlow = carrier.startsWith("app-mixed-refresh"), ordinaryRefresh = carrier.startsWith("app-mixed-refresh-ordinary"), refreshUsable = refreshFlow && !carrier.endsWith("sdk-loss") && !carrier.endsWith("app-loss"), refreshQualified = carrier === "app-mixed-refresh" || carrier === "app-mixed-refresh-worker" || carrier === "app-mixed-refresh-pure" || carrier === "app-mixed-refresh-ordinary" || carrier === "app-mixed-refresh-ordinary-pure" || carrier === "app-mixed-refresh-ordinary-worker" || carrier === "app-mixed-refresh-ordinary-later", retainedFlow = carrier.includes("-retained"), queueFlow = carrier.includes("-queued"), deferredFlow = queueFlow && carrier.includes("-editor"), pureChild = carrier.includes("-child-pure"), childFlow = carrier.startsWith("app-mixed-feedback-child-"), feedbackFlow = carrier.startsWith("app-mixed-feedback"), mixedApp = carrier.startsWith("app-mixed"), isMarkup = carrier.startsWith("markup-"), isPlainEdit = carrier.startsWith("edit-") || isMarkup,
-      isApp = carrier.startsWith("app") || carrier.endsWith("app-parent"), ingress = Promise.withResolvers(), dispatched = Promise.withResolvers();
+    const { mode = "first-send", producer, pure = false, intervention } = scenario;
+    const ordinaryRefresh = mode === "ordinary-refresh", refreshFlow = ordinaryRefresh || mode === "question-refresh";
+    const refreshUsable = refreshFlow && intervention !== "sdk-loss" && intervention !== "app-loss";
+    const refreshQualified = refreshFlow && (!intervention || intervention === "hold-worker-drain" || ordinaryRefresh && intervention === "later-child");
+    const retainedFlow = mode === "retained-child" || mode === "retained-deferred-child";
+    const deferredFlow = mode === "deferred-child" || mode === "retained-deferred-child";
+    const queueFlow = mode === "queued-child" || retainedFlow || deferredFlow;
+    const childFlow = mode === "callback-child" || queueFlow, pureChild = childFlow && pure;
+    const feedbackFlow = mode === "feedback" || childFlow, mixedApp = producer === "mixed" || feedbackFlow || refreshFlow;
+    const isMarkup = mode === "markup-edit", isPlainEdit = isMarkup || mode === "text-edit";
+    const isApp = producer === "app" || mixedApp;
+    const completeFirstSend = mode === "first-send" && !intervention;
+    const completeKnownParent = isPlainEdit && !isApp && !intervention;
+    const appLostDuringFirstSend = mode === "first-send" && intervention === "app-loss";
+    const cleanQueuedChild = mode === "queued-child" && !intervention;
+    const cleanRetainedChild = mode === "retained-child" && !intervention;
+    const cleanPureChild = mode === "callback-child" && pure && !intervention;
+    const plainDeferredChild = mode === "deferred-child" && !intervention;
+    const secondCallback = mode === "callback-child" && intervention === "second";
+    const ingress = Promise.withResolvers(), dispatched = Promise.withResolvers();
     const agentEntered = Promise.withResolvers(), agentRelease = Promise.withResolvers(), editEntered = Promise.withResolvers(), editRelease = Promise.withResolvers();
     let birthAuthority, registrationAuthority, bootstrapReplies = 0, receiverReplacements = 0, ingressUsed = false, callbackUsed = false, secondCallbackUsed = false, replacementKeys = [], otherBinding;
     const callbackIngress = Promise.withResolvers(), callbackDone = Promise.withResolvers(), secondCallbackIngress = Promise.withResolvers(), secondCallbackDone = Promise.withResolvers(), feedbackEntered = Promise.withResolvers(), feedbackRelease = Promise.withResolvers();
@@ -8028,13 +8074,13 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
             }
             refreshSource = Reflect.apply(capturePublication, store, values);
             if (ordinaryRefresh) {
-              if (carrier.endsWith("legacy") || carrier.endsWith("no-source")) assert.equal(refreshSource, undefined, "An incomplete first-wire ACK or spent original control cannot certify ordinary ancestry");
+              if ((intervention === "legacy-ack") || (intervention === "spent-source")) assert.equal(refreshSource, undefined, "An incomplete first-wire ACK or spent original control cannot certify ordinary ancestry");
               else assert.ok(refreshSource, "The original native first-wire certificate supplies the question-free source");
               assert.equal(stores[1].sdkBirths.length, births, "Certification and source capture never look up a replacement SDK owner");
-              if (carrier.endsWith("field")) refreshSource = Object.freeze({ assertCurrent: () => stores[1].sdkBirths[0].assertCurrent() });
+              if ((intervention === "sdk-scope-only")) refreshSource = Object.freeze({ assertCurrent: () => stores[1].sdkBirths[0].assertCurrent() });
             }
-            if (carrier.endsWith("forged-source")) { assert.ok(refreshSource); refreshSource = Object.freeze({ assertCurrent: refreshSource.assertCurrent }); }
-            if (carrier.endsWith("no-source") || ordinaryRefresh && carrier.endsWith("legacy")) assert.equal(refreshSource, undefined);
+            if ((intervention === "forged-source")) { assert.ok(refreshSource); refreshSource = Object.freeze({ assertCurrent: refreshSource.assertCurrent }); }
+            if ((intervention === "spent-source") || ordinaryRefresh && (intervention === "legacy-ack")) assert.equal(refreshSource, undefined);
             else { assert.ok(refreshSource); refreshSource.assertCurrent(); }
             return refreshSource;
           }
@@ -8045,7 +8091,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
       if (deferredFlow) store.onQuestionAdmission = event => {
         if (wantAdmissionClock && row === stores[1]) {
           const at = originalSdkOwner.matchAdmissionEvent(event); assert.equal(typeof at, "number"); admissionCutoff = at + 3600000;
-          if (carrier.endsWith("cancelled")) admissionController.abort();
+          if ((intervention === "cancelled-admission")) admissionController.abort();
         }
         return admission(event);
       };
@@ -8067,24 +8113,24 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
         return Object.assign((...args) => { refreshNativeAck = args[3]; return finish(...args); }, finish);
       };
       store.register = (...values) => {
-        if (carrier === "app-mixed-refresh-question-origin" && values[1] && values[0].prompt.includes('"question":"Refreshed question two"')) {
+        if ((mode === "question-refresh" && intervention === "other-question-origin") && values[1] && values[0].prompt.includes('"question":"Refreshed question two"')) {
           assert.ok(otherBinding); assert.notEqual(otherBinding, values[1]);
           for (const field of ["app", "generation", "revision"]) assert.equal(otherBinding[field], values[1][field]);
           values[1] = otherBinding;
         }
-        if (pureChild && carrier.endsWith("mixed-origin") && values[1] && values[0].prompt.includes('"question":"Remote child two"')) {
+        if (pureChild && (intervention === "mixed-question-origin") && values[1] && values[0].prompt.includes('"question":"Remote child two"')) {
           assert.ok(alternativeChildBinding); assert.notEqual(alternativeChildBinding, values[1]);
           for (const field of ["app", "generation", "revision"]) assert.equal(alternativeChildBinding[field], values[1][field]);
           alternativeChildBinding.assertCurrent(); values[1].assertCurrent(); values[1] = alternativeChildBinding;
         }
-        if (carrier === "app-mixed-question-origin" && values[1] && values[0].prompt.includes('"question":"Remote coordinated question peer"')) {
+        if ((mode === "first-send" && intervention === "other-question-origin") && values[1] && values[0].prompt.includes('"question":"Remote coordinated question peer"')) {
           assert.ok(otherBinding); assert.notEqual(otherBinding, values[1]);
           for (const field of ["app", "generation", "revision"]) assert.equal(otherBinding[field], values[1][field]);
           otherBinding.assertCurrent(); values[1].assertCurrent(); values[1] = otherBinding;
         }
         if (mixedApp && values[0].binding && !values[0].completionGroup) {
-          if (carrier === "app-mixed-unbound") values[0] = { ...values[0], binding: undefined };
-          if (carrier === "app-mixed-other-origin") {
+          if ((mode === "first-send" && intervention === "unbound")) values[0] = { ...values[0], binding: undefined };
+          if ((mode === "first-send" && intervention === "other-app-origin")) {
             assert.ok(otherBinding); assert.notEqual(otherBinding, values[0].binding);
             for (const field of ["app", "generation", "revision"]) assert.equal(otherBinding[field], values[0].binding[field]);
             otherBinding.assertCurrent(); values[0].binding.assertCurrent();
@@ -8108,7 +8154,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
       if (refreshFlow) {
         const setRuntime = deps.setLiveSurfaceRuntime, plan = deps.planOutput, edit = deps.editView, send = deps.sendView, isCurrent = deps.isDeliveryHandleCurrent;
         deps.isDeliveryHandleCurrent = (...args) => {
-          if (carrier.endsWith("parent-loss") && refreshSource && !refreshParentSpent) {
+          if ((intervention === "parent-loss") && refreshSource && !refreshParentSpent) {
             spendRefreshParent(); assert.throws(refreshSource.assertCurrent);
           }
           return Reflect.apply(isCurrent, deps, args);
@@ -8124,7 +8170,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
             refreshHasOriginalAppSource = !!successor; assert.equal(refreshSourceCaptures, 1);
             assert.equal(successor.originalPublicationSource, refreshSource, "The exact native result retains the original pre-worker source, never a later SDK lookup");
             assert.equal(Object.keys(successor).includes("originalPublicationSource"), false);
-            if (carrier.endsWith("parent-loss")) assert.throws(successor.originalPublicationSource.assertCurrent);
+            if ((intervention === "parent-loss")) assert.throws(successor.originalPublicationSource.assertCurrent);
             assert.equal(nativeApps.getGenerativeAppCallbackInvocationKind(refreshBinding, undefined), undefined);
           }
           return Reflect.apply(plan, deps, args);
@@ -8139,7 +8185,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
         else assert.equal(options.callbackInvocation, undefined, "Unqualified refresh controls cannot borrow a qualified callback invocation");
       }
       if (feedbackFlow && options.callbackInvocation) {
-        if (carrier.endsWith("child-second") && invocation) assert.notEqual(invocation, options.callbackInvocation); else assert.equal(invocation, undefined);
+        if (secondCallback && invocation) assert.notEqual(invocation, options.callbackInvocation); else assert.equal(invocation, undefined);
         invocation = options.callbackInvocation;
       }
       return nativeApps.invokeGenerativeApp(options);
@@ -8152,17 +8198,17 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
         options.getExecutionFence = function (...args) { executionCaptures++; return Reflect.apply(capture, options, args); };
         options.planOutput = (...args) => {
           assert.ok(invocation); assert.equal(nativeApps.getGenerativeAppCallbackInvocationKind(args[1]?.binding, invocation), "read-only");
-          if (alternativeChildBinding && !carrier.endsWith("mixed-origin")) {
+          if (alternativeChildBinding && intervention !== "mixed-question-origin") {
             assert.notEqual(alternativeChildBinding, args[1].binding);
             for (const field of ["app", "generation", "revision"]) assert.equal(alternativeChildBinding[field], args[1].binding[field]);
             alternativeChildBinding.assertCurrent(); args[1].binding.assertCurrent();
             assert.equal(nativeApps.getGenerativeAppCallbackInvocationKind(alternativeChildBinding, invocation), undefined);
             args[1] = { ...args[1], binding: alternativeChildBinding };
           }
-          if (pureChild && carrier.endsWith("unlabeled")) args[1] = { ...args[1], binding: undefined };
+          if (pureChild && (intervention === "unlabeled")) args[1] = { ...args[1], binding: undefined };
           if (retainedFlow) retainedWorkerOutput = args[0];
           callbackPlans++; const reply = plan(...args);
-          if (!retainedFlow && pureChild && carrier.endsWith("partial")) {
+          if (!retainedFlow && pureChild && (intervention === "partial-group")) {
             const first = reply.replyMarkup.inline_keyboard[0][0].callback_data;
             return { ...reply, replyMarkup: { inline_keyboard: reply.replyMarkup.inline_keyboard.map(row => row.map(button => button.callback_data === first ? { ...button, callback_data: "tgbtn:unowned" } : button)) } };
           }
@@ -8182,7 +8228,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
       if (method === "getUpdates") return new Promise((resolve, reject) => {
         const abort = () => reject(new DOMException("stop", "AbortError"));
         if (init?.signal?.aborted) abort(); else init?.signal?.addEventListener("abort", abort, { once: true });
-        const updates = isApp && !ingressUsed ? (ingressUsed = true, ingress) : (feedbackFlow || refreshFlow) && !callbackUsed ? (callbackUsed = true, callbackIngress) : carrier.endsWith("child-second") && !secondCallbackUsed ? (secondCallbackUsed = true, secondCallbackIngress) : undefined;
+        const updates = isApp && !ingressUsed ? (ingressUsed = true, ingress) : (feedbackFlow || refreshFlow) && !callbackUsed ? (callbackUsed = true, callbackIngress) : secondCallback && !secondCallbackUsed ? (secondCallbackUsed = true, secondCallbackIngress) : undefined;
         updates?.promise.then(value => { init?.signal?.removeEventListener("abort", abort); resolve(response(value)); });
       });
       if (method === "sendMessage" || method === "sendRichMessage") {
@@ -8192,17 +8238,17 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
         if (requested) { sends++; physicalId = id; }
         const agent = JSON.stringify(body).includes("Remote coordinated question");
         if (agent) { agentMessageId = id; agentNativeBody = body; agentSends++; }
-        if (agent && (!isPlainEdit && carrier.endsWith("sdk-rebind") || (carrier === "app-loss" || carrier === "app-mixed-loss"))) { agentEntered.resolve(); await agentRelease.promise; }
-        if (agent && !isPlainEdit && !feedbackFlow && !refreshFlow && carrier.endsWith("legacy")) return response({ message_id: id });
-        const sent = { message_id: id, from: { id: agent && !isPlainEdit && carrier.endsWith("wrong-bot") ? 456 : 123, is_bot: true }, chat: { id: requested && foreign ? 78 : body.chat_id }, ...(body.message_thread_id !== undefined ? { message_thread_id: body.message_thread_id } : {}) };
-        if (ordinaryRefresh && agent) { ordinaryParentAck = carrier.endsWith("legacy") ? { message_id: id } : sent; return response(ordinaryParentAck); }
+        if (agent && (!isPlainEdit && (intervention === "sdk-rebind") || (appLostDuringFirstSend))) { agentEntered.resolve(); await agentRelease.promise; }
+        if (agent && !isPlainEdit && !feedbackFlow && !refreshFlow && (intervention === "legacy-ack")) return response({ message_id: id });
+        const sent = { message_id: id, from: { id: agent && !isPlainEdit && (!refreshFlow && intervention === "wrong-bot") ? 456 : 123, is_bot: true }, chat: { id: requested && foreign ? 78 : body.chat_id }, ...(body.message_thread_id !== undefined ? { message_thread_id: body.message_thread_id } : {}) };
+        if (ordinaryRefresh && agent) { ordinaryParentAck = (intervention === "legacy-ack") ? { message_id: id } : sent; return response(ordinaryParentAck); }
         return response(sent);
       }
       if (method === "editMessageText" || method === "editMessageReplyMarkup") {
         if (refreshFlow && JSON.stringify(body).includes("Remote refreshed questions")) {
           refreshEdits++; refreshBody = body; refreshEntered.resolve(); await refreshRelease.promise;
-          if (carrier.endsWith("legacy") && !ordinaryRefresh || carrier.endsWith("ordinary-child-missing")) return response({ message_id: body.message_id });
-          return response({ message_id: body.message_id, chat: { id: body.chat_id }, message_thread_id: carrier.endsWith("thread") ? 45 : 44, from: { id: carrier.endsWith("bot") ? 456 : 123, is_bot: true } });
+          if ((intervention === "legacy-ack") && !ordinaryRefresh || (intervention === "missing-child-ack")) return response({ message_id: body.message_id });
+          return response({ message_id: body.message_id, chat: { id: body.chat_id }, message_thread_id: (intervention === "wrong-thread") ? 45 : 44, from: { id: (intervention === "wrong-bot") ? 456 : 123, is_bot: true } });
         }
         if (refreshFlow && JSON.stringify(body).includes("Remote callback child")) {
           callbackResults++;
@@ -8215,20 +8261,20 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
           if (child) {
             if (retainedFlow) retainedNativeBody = body;
             callbackResults++;
-            if (childFlow && (carrier.endsWith("rebound") || carrier.endsWith("owner-loss") || carrier.endsWith("parent-consumed"))) { childEntered.resolve(); await childRelease.promise; }
+            if (childFlow && ((intervention === "sdk-rebound") || (intervention === "owner-loss") || (intervention === "parent-consumed"))) { childEntered.resolve(); await childRelease.promise; }
           } else { feedbackEntered.resolve(); await feedbackRelease.promise; }
           const faulty = childFlow ? child : !child;
-          if (faulty && carrier.endsWith("legacy")) return response({ message_id: body.message_id });
-          return response({ message_id: body.message_id, chat: { id: body.chat_id }, message_thread_id: faulty && carrier.endsWith("thread") ? 45 : 44,
-            from: { id: (faulty && carrier.endsWith("foreign") || queueFlow && !child && carrier.endsWith("bad-feedback")) ? 456 : 123, is_bot: true } });
+          if (faulty && (intervention === "legacy-ack")) return response({ message_id: body.message_id });
+          return response({ message_id: body.message_id, chat: { id: body.chat_id }, message_thread_id: faulty && (intervention === "wrong-thread") ? 45 : 44,
+            from: { id: (faulty && (intervention === "foreign-bot") || queueFlow && !child && (intervention === "foreign-feedback")) ? 456 : 123, is_bot: true } });
         }
         if (isPlainEdit && (JSON.stringify(body).includes("Edited remote question") || isMarkup && method === "editMessageReplyMarkup" && replacementKeys.length && replacementKeys.every(key => JSON.stringify(body).includes(key)))) {
-          if (carrier.endsWith("sdk-rebind") || carrier.endsWith("parent-consumed")) { editEntered.resolve(); await editRelease.promise; }
-          if (carrier.endsWith("unchanged")) return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message is not modified" }), { status: 400, headers: { "content-type": "application/json" } });
-          if (carrier.endsWith("boolean")) return response(true);
-          if (carrier.endsWith("legacy")) return response({ message_id: body.message_id });
-          return response({ message_id: body.message_id + (carrier.endsWith("wrong-id") ? 1 : 0), chat: { id: body.chat_id },
-            message_thread_id: carrier.endsWith("wrong-thread") ? 45 : 44, from: { id: carrier.endsWith("wrong-bot") ? 456 : 123, is_bot: true } });
+          if ((intervention === "sdk-rebind") || (intervention === "parent-consumed")) { editEntered.resolve(); await editRelease.promise; }
+          if ((intervention === "unchanged")) return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: message is not modified" }), { status: 400, headers: { "content-type": "application/json" } });
+          if ((intervention === "boolean-ack")) return response(true);
+          if ((intervention === "legacy-ack")) return response({ message_id: body.message_id });
+          return response({ message_id: body.message_id + ((intervention === "wrong-id") ? 1 : 0), chat: { id: body.chat_id },
+            message_thread_id: (isPlainEdit && intervention === "wrong-thread") ? 45 : 44, from: { id: (!refreshFlow && intervention === "wrong-bot") ? 456 : 123, is_bot: true } });
         }
         return response({ message_id: body.message_id, chat: { id: body.chat_id }, ...(body.message_thread_id !== undefined ? { message_thread_id: body.message_thread_id } : {}) });
       }
@@ -8289,8 +8335,8 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
             const output = (ordinaryRefresh ? 'Remote coordinated question-free dashboard' : '<!-- telegram_confirm "Remote coordinated question app" --><!-- telegram_confirm "Remote coordinated question peer" -->') +
               (mixedApp ? feedbackFlow ? '<!-- telegram_button {Inspect|remote::inspect} -->' : '<!-- telegram_button {➕ Increment|remote::increment} -->' : '');
             const callbackOutput = 'Remote callback child <!-- telegram_confirm "Remote child one" --><!-- telegram_confirm "Remote child two" -->' + (pureChild ? '' : '<!-- telegram_button {Inspect|remote::inspect(2)} -->');
-            await writeFile(join(dir, "remote.mjs"), (retainedFlow ? 'import {readFile} from "node:fs/promises"; ' : refreshFlow ? 'import {readFile,writeFile} from "node:fs/promises"; ' : '') + 'export function init(){return {state:{count:0},output:' + JSON.stringify(output) + (refreshFlow ? ',refreshAfterMs:60000' : '') + '}} export function view(){return {output:' + JSON.stringify(output) + '}} export function increment({state}){return {state:{count:state.count+1},output:"changed"}} export ' + (retainedFlow ? 'async ' : '') + 'function inspect({state,argument}){return {output:' + (feedbackFlow || carrier.endsWith("ordinary-later") ? '(' + JSON.stringify(callbackOutput) + ').replace("Remote callback child",argument===2?"Remote callback second child":"Remote callback child")' + (retainedFlow ? '+ String.fromCharCode(10) + await readFile(' + JSON.stringify(retainedInput) + ',"utf8")' : '') + ',viewMode:"edit"' : '"Count="+state.count') + '}}' + (refreshFlow ? ' export async function refresh(){let n=0;try{n=Number(await readFile(' + JSON.stringify(refreshCountFile) + ',"utf8"))}catch(error){if(error.code!=="ENOENT")throw error}await writeFile(' + JSON.stringify(refreshCountFile) + ',String(n+1));return {output:' + JSON.stringify('Remote refreshed questions <!-- telegram_confirm "Refreshed question one" --><!-- telegram_confirm "Refreshed question two" -->' + (carrier.endsWith("pure") ? '' : '<!-- telegram_button {🔍 Inspect|remote::inspect} -->')) + '}}' : ''));
-            if (carrier === "app-mixed-other-origin" || carrier === "app-mixed-question-origin") {
+            await writeFile(join(dir, "remote.mjs"), (retainedFlow ? 'import {readFile} from "node:fs/promises"; ' : refreshFlow ? 'import {readFile,writeFile} from "node:fs/promises"; ' : '') + 'export function init(){return {state:{count:0},output:' + JSON.stringify(output) + (refreshFlow ? ',refreshAfterMs:60000' : '') + '}} export function view(){return {output:' + JSON.stringify(output) + '}} export function increment({state}){return {state:{count:state.count+1},output:"changed"}} export ' + (retainedFlow ? 'async ' : '') + 'function inspect({state,argument}){return {output:' + (feedbackFlow || (intervention === "later-child") ? '(' + JSON.stringify(callbackOutput) + ').replace("Remote callback child",argument===2?"Remote callback second child":"Remote callback child")' + (retainedFlow ? '+ String.fromCharCode(10) + await readFile(' + JSON.stringify(retainedInput) + ',"utf8")' : '') + ',viewMode:"edit"' : '"Count="+state.count') + '}}' + (refreshFlow ? ' export async function refresh(){let n=0;try{n=Number(await readFile(' + JSON.stringify(refreshCountFile) + ',"utf8"))}catch(error){if(error.code!=="ENOENT")throw error}await writeFile(' + JSON.stringify(refreshCountFile) + ',String(n+1));return {output:' + JSON.stringify('Remote refreshed questions <!-- telegram_confirm "Refreshed question one" --><!-- telegram_confirm "Refreshed question two" -->' + (((refreshFlow || mode === "callback-child") && pure && !intervention) ? '' : '<!-- telegram_button {🔍 Inspect|remote::inspect} -->')) + '}}' : ''));
+            if ((mode === "first-send" && intervention === "other-app-origin") || (mode === "first-send" && intervention === "other-question-origin")) {
               const nativeApps = await import(base + "generative-apps" + suffix);
               const original = await nativeApps.bindGenerativeApp({ agentDir: dir, app: "remote", script: join(dir, "remote.mjs"), onOwnerObserved: stores[1].store.observeAppOwner });
               otherBinding = nativeApps.getGenerativeAppCallbackBinding(original); assert.ok(otherBinding); otherBinding.assertCurrent();
@@ -8304,7 +8350,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
             const original = outbound.createTelegramOutboundReplyPlanner(stores[1].store, () => "rich", true, true)(produced.output, { binding: nativeApps.getGenerativeAppCallbackBinding(produced) });
             const result = await apis[1].sendRichMessage({ chat_id: 77, message_thread_id: 44, reply_markup: original.replyMarkup, rich_message: { markdown: original.markdown } });
             return { details: { messageId: result.message_id } };
-          })() : carrier === "markup-embedded" ? (async () => {
+          })() : (isMarkup && intervention === "embedded") ? (async () => {
             const original = outbound.planTelegramButtonReply('<!-- telegram_confirm "Remote coordinated question" --><!-- telegram_confirm "Remote coordinated question peer" -->',
               { registerAction: stores[1].store.register, questionHeadTail: true, rendering: "html" });
             const rows = original.replyMarkup.inline_keyboard.map(row => '<tg-button-row>' + row.map(button => '<tg-button type="callback_data" data="' + button.callback_data + '">' + button.text + '</tg-button>').join('') + '</tg-button-row>');
@@ -8312,10 +8358,10 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
             return { details: { messageId: result.message_id } };
           })() : isApp ? follower.tools.get("telegram_bind").execute("remote-app", { app: "remote", ...(otherBinding ? { method: "view" } : { script: join(dir, "remote.mjs") }) }) :
             follower.tools.get("telegram_message").execute("remote-question", { text: '<!-- telegram_confirm "Remote coordinated question" -->' + (isPlainEdit ? '<!-- telegram_confirm "Remote coordinated question peer" -->' : '') });
-          if (!isPlainEdit && carrier.endsWith("sdk-rebind")) {
+          if (!isPlainEdit && (intervention === "sdk-rebind")) {
             await agentEntered.promise; Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart();
             assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); agentRelease.resolve();
-          } else if (carrier === "app-loss" || carrier === "app-mixed-loss") {
+          } else if (appLostDuringFirstSend) {
             await agentEntered.promise;
             await follower.tools.get("telegram_bind").execute("native-app-change", { app: "remote", method: "increment", display: false }); agentRelease.resolve();
           }
@@ -8323,19 +8369,19 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
           phase("first-carrier-returned");
           let row = stores[1].rows.slice(before).find(value => value.action.completionGroup);
           if (!ordinaryRefresh) assert.ok(row?.action.completionGroup?.deadline);
-          const appSdkRebind = isApp && !isPlainEdit && carrier.endsWith("sdk-rebind");
+          const appSdkRebind = isApp && !isPlainEdit && (intervention === "sdk-rebind");
           if (appSdkRebind) assert.equal(published.details?.displayFailed, true, "The ended original Delivery binding cannot report publication through its successor");
           else assert.ok(published.details?.messageId, JSON.stringify({ published, failures, events }));
           const originalMessageId = appSdkRebind ? agentMessageId : published.details.messageId;
           assert.ok(originalMessageId); assert.equal(agentSends, 1, "Physical publication is never replayed after owner uncertainty");
           let editRows = [];
-          if (carrier === "edit" || isPlainEdit) {
+          if (mode === "compat-edit" || isPlainEdit) {
             const parents = stores[1].rows.slice(before).filter(value => value.action.completionGroup);
             if (isPlainEdit) {
               assert.equal(new Set(parents.map(value => value.action.completionGroup)).size, 2);
               if (isMarkup) {
                 const embedded = String(agentNativeBody.rich_message?.markdown ?? "").includes('<tg-button type="callback_data"');
-                assert.equal(embedded, carrier === "markup-embedded", "Actual first physical carrier, not the rendering flag, decides embedded ancestry");
+                assert.equal(embedded, (isMarkup && intervention === "embedded"), "Actual first physical carrier, not the rendering flag, decides embedded ancestry");
                 if (!embedded) assert.ok(parents.every(value => JSON.stringify(agentNativeBody.reply_markup).includes(value.key)), "Original controls are all in the physical footer keyboard");
               }
               if (isApp) assert.ok(parents.every(value => value.binding && Object.isFrozen(value.binding) && value.action.binding === undefined), "The held parent is an actual native app frame");
@@ -8350,14 +8396,14 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
               apis[1].editMessageText({ chat_id: 77, ...(isPlainEdit ? {} : { message_thread_id: 44 }), message_id: published.details.messageId,
                 reply_markup: plan.replyMarkup, ...(rich ? { rich_message: { markdown: plan.markdown } } : { text: plan.markdown }) });
             if (isMarkup) void editing.catch(() => {});
-            if (isPlainEdit && carrier.endsWith("sdk-rebind")) {
+            if (isPlainEdit && (intervention === "sdk-rebind")) {
               await editEntered.promise; Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart();
               assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); editRelease.resolve();
-            } else if (isPlainEdit && carrier.endsWith("parent-consumed")) {
+            } else if (isPlainEdit && (intervention === "parent-consumed")) {
               await editEntered.promise; assert.ok(stores[1].store.resolve(parents[0].key)); editRelease.resolve();
             }
-            if (carrier === "markup-unchanged") await assert.rejects(editing, /not modified/u, "Reply-markup keeps its original error contract");
-            else assert.equal(await editing, isMarkup ? undefined : carrier === "edit-unchanged" ? "unchanged" : "edited");
+            if ((isMarkup && intervention === "unchanged")) await assert.rejects(editing, /not modified/u, "Reply-markup keeps its original error contract");
+            else assert.equal(await editing, isMarkup ? undefined : (mode === "text-edit" && intervention === "unchanged") ? "unchanged" : "edited");
             editRows = stores[1].rows.slice(at).filter(value => value.action.completionGroup); row = editRows[0]; assert.ok(row);
           }
           const physicallyIncluded = value => !refreshFlow || JSON.stringify(agentNativeBody).includes(value.key);
@@ -8366,8 +8412,8 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
           const methodRows = mixedApp ? stores[1].rows.slice(before).filter(value => !value.action.completionGroup && physicallyIncluded(value)) : [];
           if (mixedApp) {
             assert.equal(methodRows.length, 1, "One actual bound control shares the fresh native app frame");
-            if (carrier === "app-mixed-other-origin") assert.notEqual(methodRows[0].action.binding, appRows[0].binding);
-            else if (carrier === "app-mixed-unbound") assert.equal(methodRows[0].action.binding, undefined);
+            if ((mode === "first-send" && intervention === "other-app-origin")) assert.notEqual(methodRows[0].action.binding, appRows[0].binding);
+            else if ((mode === "first-send" && intervention === "unbound")) assert.equal(methodRows[0].action.binding, undefined);
             else if (!ordinaryRefresh) assert.equal(methodRows[0].action.binding, appRows[0].binding, "Every row retains the same original native result binding");
             if (ordinaryRefresh) { assert.ok(methodRows[0].action.binding); assert.equal(appRows.length, 0, "The original native parent has no dummy question"); }
           }
@@ -8379,25 +8425,25 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
           const successor = await Delivery.openTelegramConfirm({ owner: "@test/carrier", scope: { kind: "instance" }, question: "SDK successor",
             confirmLabel: "Yes", cancelLabel: "No", signal: new AbortController().signal }); assert.ok(successor.ok, JSON.stringify(successor));
           phase("sdk-successor-returned");
-          if (!ordinaryRefresh && (carrier === "complete" || carrier === "app" || carrier === "app-mixed" || feedbackFlow || refreshFlow || carrier === "edit-complete" || carrier === "markup-complete")) assert.ok(row.action.completionGroup.deadline.expiresAt <= Date.now() + 3600000, "Complete original native publication joins the SDK tail: " + JSON.stringify({ failures, events, deadline, actual: row.action.completionGroup.deadline.expiresAt }));
+          if (!ordinaryRefresh && (completeFirstSend || feedbackFlow || refreshFlow || completeKnownParent)) assert.ok(row.action.completionGroup.deadline.expiresAt <= Date.now() + 3600000, "Complete original native publication joins the SDK tail: " + JSON.stringify({ failures, events, deadline, actual: row.action.completionGroup.deadline.expiresAt }));
           else if (!ordinaryRefresh) assert.equal(row.action.completionGroup.deadline.expiresAt, deadline, "Legacy/foreign/ACK-time successor cannot mint membership or a new birth");
-          if (!ordinaryRefresh && (carrier === "app" || carrier === "app-mixed" || feedbackFlow || refreshFlow)) {
+          if (!ordinaryRefresh && ((completeFirstSend && isApp) || feedbackFlow || refreshFlow)) {
             assert.ok(appDeadlines.every(value => value.expiresAt <= Date.now() + 3600000), "Whole native app cohort joins one SDK cutoff");
             assert.equal(new Set(appDeadlines.map(value => value.expiresAt)).size, 1, "No last-question-wins or partial app cohort");
           }
           else if (isApp && !isPlainEdit) assert.deepEqual(appDeadlines.map(value => value.expiresAt), originalAppDeadlines, "No partial/new app cohort or ACK-time SDK owner");
           if (isPlainEdit) {
             assert.equal(editDeadlines.length, 2);
-            if (carrier === "edit-complete" || carrier === "markup-complete") {
+            if (completeKnownParent) {
               assert.equal(new Set(editDeadlines.map(value => value.expiresAt)).size, 1, "Both fresh groups share one SDK cutoff");
               assert.ok(editDeadlines.every(value => value.expiresAt <= Date.now() + 3600000));
             } else assert.deepEqual(editDeadlines.map(value => value.expiresAt), originalEditDeadlines, "Native parent/carrier/SDK loss cannot manufacture a partial or fresh cohort");
           }
           const selected = feedbackFlow || refreshFlow ? true : stores[1].store.resolve(row.key, { id: "original-answer", from: { id: 77, is_bot: false }, data: row.key,
             message: { message_id: originalMessageId, message_thread_id: 44, chat: { id: 77, type: "private" } } });
-          if (carrier === "app-loss" || carrier === "app-mixed-loss" || carrier === "markup-unchanged") assert.equal(selected, undefined, "Lost app ownership or an unpublished rejected edit cannot supply a selection");
+          if (appLostDuringFirstSend || (isMarkup && intervention === "unchanged")) assert.equal(selected, undefined, "Lost app ownership or an unpublished rejected edit cannot supply a selection");
           else assert.ok(selected, "Independent selections remain useful under their original deadline: " + JSON.stringify({ failures, events }));
-          if (carrier === "app" || carrier === "app-mixed") {
+          if ((completeFirstSend && isApp)) {
             const state = await follower.tools.get("telegram_bind").execute("native-read-only", { app: "remote", method: "inspect", display: false });
             assert.equal(state.details.output, "Count=0", "An app question answers as selection data, not a method execution");
             await follower.tools.get("telegram_bind").execute("native-owner-change", { app: "remote", method: "increment", display: false });
@@ -8412,20 +8458,20 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
             if (ordinaryRefresh) {
               assert.equal(JSON.stringify(agentNativeBody).includes("telegram_confirm"), false);
               assert.equal(agentNativeBody.reply_markup.inline_keyboard.flat().filter(value => value.callback_data).length, 1);
-              if (!carrier.endsWith("legacy")) { assert.equal(ordinaryParentAck.chat.id, 77); assert.equal(ordinaryParentAck.message_thread_id, 44); assert.equal(ordinaryParentAck.from.id, 123); assert.equal(ordinaryParentAck.from.is_bot, true); }
+              if (intervention !== "legacy-ack") { assert.equal(ordinaryParentAck.chat.id, 77); assert.equal(ordinaryParentAck.message_thread_id, 44); assert.equal(ordinaryParentAck.from.id, 123); assert.equal(ordinaryParentAck.from.is_bot, true); }
               else assert.deepEqual(ordinaryParentAck, { message_id: originalMessageId });
             }
             const start = stores[1].rows.length, scheduled = [...liveTimers.values()][0]; assert.equal(scheduled.delayMs, 60000);
             assert.ok(refreshHandle); assert.equal(refreshPlans, 0); assert.equal(refreshEdits, 0); assert.equal(refreshSourceCaptures, 0);
             await assert.rejects(readFile(refreshCountFile, "utf8"), { code: "ENOENT" });
-            if (carrier.endsWith("question-origin")) otherBinding = nativeApps.getGenerativeAppCallbackBinding(await nativeApps.invokeGenerativeApp({ agentDir: dir, app: "remote", method: "inspect" }));
-            if (carrier.endsWith("no-source")) { spendRefreshParent(); await stores[1].store.waitForPublicationIdle(); }
-            if (carrier.endsWith("worker")) holdWorker = true;
+            if ((intervention === "other-question-origin")) otherBinding = nativeApps.getGenerativeAppCallbackBinding(await nativeApps.invokeGenerativeApp({ agentDir: dir, app: "remote", method: "inspect" }));
+            if ((intervention === "spent-source")) { spendRefreshParent(); await stores[1].store.waitForPublicationIdle(); }
+            if ((intervention === "hold-worker-drain")) holdWorker = true;
             scheduled.callback();
             assert.equal(refreshCaptureError, undefined, "Provider failures are compatible, but native fixture assertions must not be swallowed by that fallback");
-            if (ordinaryRefresh && !carrier.endsWith("legacy") && !carrier.endsWith("no-source")) assert.ok(refreshSource, "The genuine pre-worker first-wire source must be observed outside the fallible provider");
+            if (ordinaryRefresh && intervention !== "legacy-ack" && intervention !== "spent-source") assert.ok(refreshSource, "The genuine pre-worker first-wire source must be observed outside the fallible provider");
             assert.equal(refreshSourceCaptures, 1, "Production captures before the scheduled refresh's first await, provider/clock callback or worker");
-            if (carrier.endsWith("worker")) {
+            if ((intervention === "hold-worker-drain")) {
               await nativeExit.promise; await workerExit.promise;
               assert.equal(refreshPlans, 0); assert.equal(refreshEdits, 0, "Actual worker exit cannot substitute for the original termination-call ACK");
               workerRelease.resolve();
@@ -8435,27 +8481,27 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
             assert.equal(refreshPlans, 1); assert.equal(refreshEdits, 1); assert.equal(refreshBody.message_id, originalMessageId);
             assert.equal(refreshResultOwner.originalPublicationSource, refreshSource, "The exact original source stays main-side while native edit I/O is pending");
             assert.equal(await readFile(refreshCountFile, "utf8"), "1", "The genuine trusted refresh worker ran exactly once");
-            if (carrier.endsWith("sdk-loss")) {
+            if ((intervention === "sdk-loss")) {
               Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner());
               if (ordinaryRefresh) assert.throws(stores[1].sdkBirths[0].assertCurrent, "A replacement native namespace cannot revive the original ordinary birth");
             }
-            if (carrier.endsWith("app-loss")) await follower.tools.get("telegram_bind").execute("pending-refresh-owner-change", { app: "remote", method: "increment", display: false });
-            if (carrier.endsWith("parent-io")) spendRefreshParent();
+            if (((mode !== "first-send" || producer === "app") && intervention === "app-loss")) await follower.tools.get("telegram_bind").execute("pending-refresh-owner-change", { app: "remote", method: "increment", display: false });
+            if ((intervention === "parent-io")) spendRefreshParent();
             refreshRelease.resolve(); await refreshFinished.promise; await stores[1].store.waitForPublicationIdle(); await new Promise(resolve => setImmediate(resolve));
             assert.ok(refreshOutcome); if (refreshUsable) assert.equal(refreshOutcome.ok, true, JSON.stringify({ refreshOutcome, failures, events }));
             assert.equal(typeof refreshBody.text, "string"); assert.equal(refreshBody.rich_message, undefined, "The actual managed-view carrier is measured, not inferred from the assistant rendering preference");
-            if (carrier === "app-mixed-refresh" || ordinaryRefresh && !carrier.endsWith("sdk-loss") && !carrier.endsWith("ordinary-child-missing")) {
+            if ((mode === "question-refresh" && !intervention && !pure) || ordinaryRefresh && intervention !== "sdk-loss" && intervention !== "missing-child-ack") {
               assert.equal(refreshNativeAck.message_id, originalMessageId); assert.equal(refreshNativeAck.chat.id, 77);
-              assert.equal(refreshNativeAck.message_thread_id, carrier.endsWith("thread") ? 45 : 44); assert.equal(refreshNativeAck.from.id, carrier.endsWith("bot") ? 456 : 123); assert.equal(refreshNativeAck.from.is_bot, true);
+              assert.equal(refreshNativeAck.message_thread_id, (intervention === "wrong-thread") ? 45 : 44); assert.equal(refreshNativeAck.from.id, (intervention === "wrong-bot") ? 456 : 123); assert.equal(refreshNativeAck.from.is_bot, true);
             }
             assert.equal(liveTimers.size, 0, "An omitted refresh hint closes the genuine live surface, without another worker");
-            if (ordinaryRefresh && carrier.endsWith("field")) assert.doesNotThrow(refreshSource.assertCurrent, "Current SDK birth scope alone still cannot certify ordinary physical ancestry");
+            if (ordinaryRefresh && (intervention === "sdk-scope-only")) assert.doesNotThrow(refreshSource.assertCurrent, "Current SDK birth scope alone still cannot certify ordinary physical ancestry");
             else if (refreshSource) assert.throws(refreshSource.assertCurrent, "The original snapshot cannot certify its own edited successor, restored namespace or lost parent");
             assert.equal(refreshSourceCaptures, 1, "Planning, native I/O and settlement cannot recapture a missing or lost source");
             assert.equal(refreshResultOwner.originalPublicationSource, refreshSource, "Settlement cannot swap the original native result association");
             const refreshed = stores[1].rows.slice(start).filter(value => value.action.completionGroup), deadlines = [...new Set(refreshed.map(value => value.action.completionGroup.deadline))];
             assert.equal(deadlines.length, 2);
-            assert.ok(refreshed.every(value => value.binding === (carrier.endsWith("question-origin") && value.action.prompt.includes('"question":"Refreshed question two"') ? otherBinding : refreshBinding)));
+            assert.ok(refreshed.every(value => value.binding === ((intervention === "other-question-origin") && value.action.prompt.includes('"question":"Refreshed question two"') ? otherBinding : refreshBinding)));
             const saved = deadlines.map(value => value.expiresAt); assert.ok(saved.every(value => value > Date.now() + 23 * 60 * 60 * 1000));
             const next = await Delivery.openTelegramConfirm({ owner: "@test/carrier", scope: { kind: "instance" }, question: "After native timed refresh", confirmLabel: "Yes", cancelLabel: "No", signal: new AbortController().signal }); assert.ok(next.ok);
             if (refreshQualified) {
@@ -8464,19 +8510,19 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
               assert.ok(deadlines.every((value, index) => value.expiresAt < saved[index]), "Only the authenticated original store source and one native ACK join the whole fresh cohort");
             } else assert.deepEqual(deadlines.map(value => value.expiresAt), saved, "Missing/forged/lost source or an incomplete/foreign carrier cannot qualify even a prefix");
             // Keep the complete original question roster for the later-descendant refusal witness.
-            const answer = carrier.endsWith("ordinary-later") ? undefined : stores[1].store.resolve(refreshed[0].key, { id: "refreshed-independent-answer", from: { id: 77, is_bot: false }, data: refreshed[0].key,
+            const answer = (intervention === "later-child") ? undefined : stores[1].store.resolve(refreshed[0].key, { id: "refreshed-independent-answer", from: { id: 77, is_bot: false }, data: refreshed[0].key,
               message: { message_id: originalMessageId, message_thread_id: 44, chat: { id: 77, type: "private" } } });
-            if (refreshUsable && !carrier.endsWith("ordinary-later")) { assert.ok(answer, JSON.stringify({ failures, events, refreshOutcome })); assert.equal(answer.binding, undefined); assert.equal(JSON.parse(answer.prompt).question, "Refreshed question one"); }
-            else if (carrier.endsWith("app-loss")) assert.equal(answer, undefined);
+            if (refreshUsable && intervention !== "later-child") { assert.ok(answer, JSON.stringify({ failures, events, refreshOutcome })); assert.equal(answer.binding, undefined); assert.equal(JSON.parse(answer.prompt).question, "Refreshed question one"); }
+            else if (((mode !== "first-send" || producer === "app") && intervention === "app-loss")) assert.equal(answer, undefined);
             await stores[1].store.waitForPublicationIdle();
-            if (refreshUsable && !carrier.endsWith("pure")) {
+            if (refreshUsable && !((refreshFlow || mode === "callback-child") && pure && !intervention)) {
               const method = stores[1].rows.slice(start).find(value => !value.action.completionGroup); assert.ok(method);
               const callbackStart = stores[1].rows.length;
               callbackIngress.resolve([{ update_id: 101, callback_query: { id: "remote-feedback", from: { id: 77, is_bot: false }, data: method.key,
                 message: { message_id: originalMessageId, message_thread_id: 44, chat: { id: 77, type: "private" } } } }]);
               assert.equal(await callbackDone.promise, "Done", JSON.stringify({ failures, events }));
               assert.deepEqual(refreshedCallbackBindings, [refreshBinding]); assert.equal(executionCaptures, 1, "The independent bound control still captures one original execution");
-              if (carrier.endsWith("ordinary-later")) {
+              if ((intervention === "later-child")) {
                 assert.equal(callbackResults, 1, "The actual later read-only callback really edits the original physical message through a complete native ACK");
                 const later = [...new Set(stores[1].rows.slice(callbackStart).filter(value => value.action.completionGroup).map(value => value.action.completionGroup.deadline))];
                 assert.equal(later.length, 2); const independent = later.map(deadline => deadline.expiresAt);
@@ -8493,12 +8539,12 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
               retainedDeadline = retainedGroup.deadline.expiresAt;
               const originalKeys = new Set(appRows.filter(value => value.action.completionGroup === retainedGroup).map(value => value.key));
               retainedCells = agentNativeBody.reply_markup.inline_keyboard.flat().filter(button => originalKeys.has(button.callback_data)); assert.equal(retainedCells.length, 2);
-              const proposed = carrier.endsWith("partial") ? retainedCells.slice(0, 1) : carrier.endsWith("two") ? agentNativeBody.reply_markup.inline_keyboard.flat().filter(button => appRows.some(value => value.key === button.callback_data)) : retainedCells;
+              const proposed = (intervention === "partial-group") ? retainedCells.slice(0, 1) : (intervention === "multiple-groups") ? agentNativeBody.reply_markup.inline_keyboard.flat().filter(button => appRows.some(value => value.key === button.callback_data)) : retainedCells;
               // Labeled main-side producer input: the trusted worker explicitly re-emits this existing native Rich group.
               // This is not a standalone retention/discovery API or permission to copy foreign callback keys.
               await writeFile(retainedInput, '<tg-button-row>' + proposed.map(button => '<tg-button type="callback_data" data="' + button.callback_data + '">' + button.text + '</tg-button>').join('') + '</tg-button-row>');
             }
-            if (childFlow && (carrier.endsWith("other-origin") || carrier.endsWith("mixed-origin"))) {
+            if (childFlow && ((intervention === "other-app-origin") || (intervention === "mixed-question-origin"))) {
               const unrelated = await nativeApps.bindGenerativeApp({ agentDir: dir, app: "remote", method: "view", onOwnerObserved: stores[1].store.observeAppOwner });
               alternativeChildBinding = nativeApps.getGenerativeAppCallbackBinding(unrelated); assert.ok(alternativeChildBinding); alternativeChildBinding.assertCurrent();
             }
@@ -8514,76 +8560,76 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
               workerRelease.resolve();
               await Promise.race([childPrepared.promise, callbackDone.promise.then(status => { assert.fail("Callback ended before its child attempted the original native feedback queue: " + status); })]);
               assert.equal(callbackPlans, 1); assert.equal(callbackResults, 0, "Original-parent child I/O cannot overtake pending native feedback");
-              if (!deferredFlow && carrier.endsWith("sdk-loss")) { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
-              if (!deferredFlow && carrier.endsWith("app-loss")) await follower.tools.get("telegram_bind").execute("pending-queue-app-change", { app: "remote", method: "increment", display: false });
-              if (carrier.endsWith("parent-loss")) assert.ok(stores[1].store.resolve(appRows[0].key));
-              if (!deferredFlow && carrier.endsWith("admission")) {
+              if (!deferredFlow && (intervention === "sdk-loss")) { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
+              if (!deferredFlow && ((mode !== "first-send" || producer === "app") && intervention === "app-loss")) await follower.tools.get("telegram_bind").execute("pending-queue-app-change", { app: "remote", method: "increment", display: false });
+              if ((intervention === "parent-loss")) assert.ok(stores[1].store.resolve(appRows[0].key));
+              if (!deferredFlow && (intervention === "later-admission")) {
                 const pending = stores[1].rows.slice(start).filter(value => value.action.completionGroup).map(value => value.action.completionGroup.deadline.expiresAt);
                 const intervening = await Delivery.openTelegramConfirm({ owner: "@test/carrier", scope: { kind: "instance" }, question: "While feedback is pending", confirmLabel: "Yes", cancelLabel: "No", signal: new AbortController().signal }); assert.ok(intervening.ok);
                 assert.deepEqual(stores[1].rows.slice(start).filter(value => value.action.completionGroup).map(value => value.action.completionGroup.deadline.expiresAt), pending, "Queued, unacknowledged children are not pending heads or tails");
               }
             }
-            if (carrier === "app-mixed-feedback-rebound") { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
+            if ((mode === "feedback" && intervention === "sdk-rebound")) { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
             feedbackRelease.resolve(); phase("feedback-release-issued");
             if (deferredFlow) { await editorEntered.promise; phase("editor-entered"); }
-            else if (queueFlow && carrier.endsWith("parent-consumed")) await childEntered.promise;
+            else if (queueFlow && (intervention === "parent-consumed")) await childEntered.promise;
             else await stores[1].store.waitForPublicationIdle();
-            const observed = callbackObservations.find(value => !value.child); assert.ok(observed); assert.equal(observed.succeeded, carrier !== "app-mixed-feedback-rebound" && !(queueFlow && !deferredFlow && (carrier.endsWith("sdk-loss") || carrier.endsWith("app-loss") || carrier.endsWith("parent-loss") || carrier.endsWith("other-origin") || retainedFlow && (carrier.endsWith("partial") || carrier.endsWith("two")))));
+            const observed = callbackObservations.find(value => !value.child); assert.ok(observed); assert.equal(observed.succeeded, !(mode === "feedback" && intervention === "sdk-rebound") && !(queueFlow && !deferredFlow && ((intervention === "sdk-loss") || ((mode !== "first-send" || producer === "app") && intervention === "app-loss") || (intervention === "parent-loss") || (intervention === "other-app-origin") || retainedFlow && ((intervention === "partial-group") || (intervention === "multiple-groups")))));
             assert.equal(observed.method, agentNativeBody.rich_message ? "editMessageText" : "editMessageReplyMarkup", "Feedback follows the actual first carrier, never just the rendering setting");
             assert.equal(observed.result, observed.succeeded && observed.method === "editMessageText" ? "edited" : undefined);
             if (observed.succeeded) assert.equal(observed.raw.message_id, originalMessageId); else assert.equal(observed.raw, undefined);
             assert.equal(callbackPlans, queueFlow ? 1 : 0, "Only the original termination-call ACK authorizes planning; feedback ACK alone cannot substitute");
             workerRelease.resolve();
-            if (childFlow && (carrier.endsWith("rebound") || carrier.endsWith("owner-loss") || carrier.endsWith("parent-consumed"))) {
+            if (childFlow && ((intervention === "sdk-rebound") || (intervention === "owner-loss") || (intervention === "parent-consumed"))) {
               await Promise.race([childEntered.promise, callbackDone.promise.then(status => { assert.fail("Child ended before native I/O: " + status); })]);
               assert.equal(callbackPlans, 1); assert.equal(callbackResults, 1);
-              if (carrier.endsWith("rebound")) { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
-              if (carrier.endsWith("owner-loss")) await follower.tools.get("telegram_bind").execute("pending-child-owner-change", { app: "remote", method: "increment", display: false });
-              if (carrier.endsWith("parent-consumed")) assert.ok(stores[1].store.resolve(appRows[0].key), "A captured original parent is consumed while the child edit is pending");
+              if ((intervention === "sdk-rebound")) { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
+              if ((intervention === "owner-loss")) await follower.tools.get("telegram_bind").execute("pending-child-owner-change", { app: "remote", method: "increment", display: false });
+              if ((intervention === "parent-consumed")) assert.ok(stores[1].store.resolve(appRows[0].key), "A captured original parent is consumed while the child edit is pending");
               childRelease.resolve();
             }
             const status = await callbackDone.promise; phase("callback-toast-observed");
-            const valid = carrier === "app-mixed-feedback" || childFlow;
+            const valid = (mode === "feedback" && !intervention) || childFlow;
             if (queueFlow) assert.ok(["Done", "Generative App action failed"].includes(status), JSON.stringify({ failures, events, callbackObservations }));
             else assert.equal(status, valid ? "Done" : "Generative App action failed", JSON.stringify({ failures, events, callbackObservations }));
             assert.equal(modelDispatches, 1, "The authenticated native callback bypasses model prompt admission");
             assert.equal(executionCaptures, 1, "Feedback refusal or rendering fallback cannot recapture or replay the original invocation");
             assert.equal(callbackPlans, valid ? 1 : 0);
             if (!queueFlow) assert.equal(callbackResults, valid ? 1 : 0);
-            else if (deferredFlow || carrier.endsWith("retained") || ["app-mixed-feedback-child-queued", "app-mixed-feedback-child-pure-queued"].includes(carrier)) { assert.equal(status, "Done"); assert.equal(callbackResults, 1); assert.equal(callbackNewSends, 0, "A valid queued child edits the original parent without fallback, even while an editor ACK is held"); }
+            else if (deferredFlow || cleanRetainedChild || cleanQueuedChild) { assert.equal(status, "Done"); assert.equal(callbackResults, 1); assert.equal(callbackNewSends, 0, "A valid queued child edits the original parent without fallback, even while an editor ACK is held"); }
             if (deferredFlow) {
               const pending = [...new Set(stores[1].rows.slice(start).filter(value => value.action.completionGroup).map(value => value.action.completionGroup.deadline))];
               assert.equal(pending.length, 2);
-              if (carrier.endsWith("earlier")) pending[0].shorten(Date.now() + 600000);
+              if ((intervention === "earlier-deadline")) pending[0].shorten(Date.now() + 600000);
               deferredOriginal = pending.map(value => value.expiresAt);
-              if (!carrier.endsWith("editor")) {
+              if (!plainDeferredChild) {
                 wantAdmissionClock = true; admissionController = new AbortController();
                 const later = await Delivery.openTelegramConfirm({ owner: "@test/carrier", scope: { kind: "instance" }, question: "After child ACK before original editor ACK", confirmLabel: "Yes", cancelLabel: "No", signal: admissionController.signal });
-                wantAdmissionClock = false; assert.equal(later.ok, !carrier.endsWith("cancelled")); assert.equal(typeof admissionCutoff, "number");
+                wantAdmissionClock = false; assert.equal(later.ok, intervention !== "cancelled-admission"); assert.equal(typeof admissionCutoff, "number");
                 phase("conditional-admission-returned");
                 assert.deepEqual(pending.map(value => value.expiresAt), deferredOriginal, "An authentic admission records only a conditional ceiling, never a pending head or tail");
-                if (carrier.endsWith("second")) assert.ok((await Delivery.openTelegramConfirm({ owner: "@test/carrier", scope: { kind: "instance" }, question: "Second pending admission", confirmLabel: "Yes", cancelLabel: "No", signal: new AbortController().signal })).ok);
-                if (carrier.endsWith("sdk-loss")) { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
-                if (carrier.endsWith("app-loss")) await follower.tools.get("telegram_bind").execute("deferred-child-app-change", { app: "remote", method: "increment", display: false });
-                if (carrier.endsWith("child-consumed")) assert.ok(stores[1].store.resolve(stores[1].rows.slice(start).find(value => value.action.completionGroup).key), "An original child selection can end while editor acknowledgement remains pending");
+                if ((intervention === "second")) assert.ok((await Delivery.openTelegramConfirm({ owner: "@test/carrier", scope: { kind: "instance" }, question: "Second pending admission", confirmLabel: "Yes", cancelLabel: "No", signal: new AbortController().signal })).ok);
+                if ((intervention === "sdk-loss")) { Delivery.clearTelegramDeliveryRuntime(); await lifecycles[1].onSessionStart(); assert.ok(Delivery.captureTelegramQuestionLifetimeOwner()); }
+                if (((mode !== "first-send" || producer === "app") && intervention === "app-loss")) await follower.tools.get("telegram_bind").execute("deferred-child-app-change", { app: "remote", method: "increment", display: false });
+                if ((intervention === "child-consumed")) assert.ok(stores[1].store.resolve(stores[1].rows.slice(start).find(value => value.action.completionGroup).key), "An original child selection can end while editor acknowledgement remains pending");
                 await new Promise(resolve => setTimeout(resolve, 40));
                 assert.deepEqual(pending.map(value => value.expiresAt), deferredOriginal, "Neither a second event nor source changes can expose provisional child facts");
               }
               editorRelease.resolve(); await stores[1].store.waitForPublicationIdle(); phase("editor-queue-returned");
-              if (carrier.endsWith("admission") || carrier.endsWith("cancelled") || carrier.endsWith("earlier")) assert.deepEqual(pending.map(value => value.expiresAt), deferredOriginal.map(value => Math.min(value, admissionCutoff)), "The original authenticated admission time, not editor settlement, fixes both ceilings");
+              if ((intervention === "later-admission") || (intervention === "cancelled-admission") || (intervention === "earlier-deadline")) assert.deepEqual(pending.map(value => value.expiresAt), deferredOriginal.map(value => Math.min(value, admissionCutoff)), "The original authenticated admission time, not editor settlement, fixes both ceilings");
             }
             if (valid) {
               const children = stores[1].rows.slice(start).filter(value => value.action.completionGroup), deadlines = [...new Set(children.map(value => value.action.completionGroup.deadline))];
               assert.equal(deadlines.length, 2);
               if (pureChild) assert.equal(stores[1].rows.slice(start).filter(value => !value.action.completionGroup).length, 0, "Pure question output never registers a dummy ordinary control");
               const original = deferredOriginal ?? deadlines.map(value => value.expiresAt);
-              assert.ok(original.every(value => value > Date.now() + (carrier.endsWith("earlier") ? 0 : 23 * 60 * 60 * 1000)));
+              assert.ok(original.every(value => value > Date.now() + ((intervention === "earlier-deadline") ? 0 : 23 * 60 * 60 * 1000)));
               phase("post-feedback-sdk-entered");
               const next = await Delivery.openTelegramConfirm({ owner: "@test/carrier", scope: { kind: "instance" }, question: "After remote callback", confirmLabel: "Yes", cancelLabel: "No", signal: new AbortController().signal });
               phase("post-feedback-sdk-returned");
               assert.ok(next.ok);
-              if (deferredFlow && (carrier.endsWith("admission") || carrier.endsWith("cancelled") || carrier.endsWith("earlier"))) assert.deepEqual(deadlines.map(value => value.expiresAt), deferredOriginal.map(value => Math.min(value, admissionCutoff)), "A later SDK input cannot renew the captured conditional ceiling");
-              else if (childFlow && !carrier.endsWith("child-second") && !(deferredFlow && carrier.endsWith("editor")) && carrier !== "app-mixed-feedback-child-pure" && carrier !== "app-mixed-feedback-child-queued" && carrier !== "app-mixed-feedback-child-pure-queued" && !carrier.endsWith("retained")) assert.deepEqual(deadlines.map(value => value.expiresAt), original, "An incomplete carrier, changed source/parent/SDK or unrelated native result cannot qualify a child prefix");
+              if (deferredFlow && ((intervention === "later-admission") || (intervention === "cancelled-admission") || (intervention === "earlier-deadline"))) assert.deepEqual(deadlines.map(value => value.expiresAt), deferredOriginal.map(value => Math.min(value, admissionCutoff)), "A later SDK input cannot renew the captured conditional ceiling");
+              else if (childFlow && !secondCallback && !(deferredFlow && plainDeferredChild) && !cleanPureChild && !cleanQueuedChild && !cleanRetainedChild) assert.deepEqual(deadlines.map(value => value.expiresAt), original, "An incomplete carrier, changed source/parent/SDK or unrelated native result cannot qualify a child prefix");
               else {
                 assert.ok(deadlines.every(value => value.expiresAt <= Date.now() + 3600000), "Complete original read-only callback child joins its SDK tail: " + JSON.stringify({ failures, events, callbackObservations }));
                 assert.equal(new Set(deadlines.map(value => value.expiresAt)).size, 1, "Both edited child groups join one cohort, never a qualifying prefix");
@@ -8603,7 +8649,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
                   await stores[1].store.waitForPublicationIdle();
                   phase("retained-text-publication-drain-returned");
                 }
-                if (rich && (carrier.endsWith("retained") || carrier.endsWith("admission"))) {
+                if (rich && (cleanRetainedChild || (intervention === "later-admission"))) {
                   const original = appRows.find(value => value.key === retainedCells[0].callback_data); assert.ok(original);
                   const selection = stores[1].store.resolve(original.key, { id: "retained-native-answer", from: { id: 77, is_bot: false }, data: original.key,
                     message: { message_id: originalMessageId, message_thread_id: 44, chat: { id: 77, type: "private" } } });
@@ -8618,7 +8664,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
                   assert.equal(executionCaptures, 1); assert.equal(modelDispatches, 1, "Selecting the retained question is not another native method invocation");
                 }
               }
-              if (carrier.endsWith("child-second")) {
+              if (secondCallback) {
                 const beforeSecond = stores[1].rows.length, method = stores[1].rows.slice(start).find(value => !value.action.completionGroup); assert.ok(method);
                 secondCallbackIngress.resolve([{ update_id: 102, callback_query: { id: "remote-feedback-2", from: { id: 77, is_bot: false }, data: method.key,
                   message: { message_id: originalMessageId, message_thread_id: 44, chat: { id: 77, type: "private" } } } }]);
@@ -9399,7 +9445,7 @@ test("Leader transport coalesces matching direct and follower chat actions", asy
 });
 
 for (const drift of ["none", "context", "generation", "epoch", "owner", "profile", "path", "canonical"] as const) {
-  test(`Native section owners compose Restore, nonleader admission and queued projection (${drift})`, async () => {
+  test(`Native section owners compose Live Rebind, nonleader admission and queued projection (${drift})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "pt-section-owners-")), path = Paths.resolveTelegramStatePath(dir);
     const scope = { path, profile: "default" }, ctx = { cwd: "/section-owner" };
     const sessions = Lifecycle.createTelegramSessionContextStore<typeof ctx>();
@@ -9451,14 +9497,15 @@ for (const drift of ["none", "context", "generation", "epoch", "owner", "profile
       const request = { operationId: "section-restore", binding: store.listWorkspaceBindings()[0]!,
         owner: store.list()[0]!, target: { chatId: 7, threadId: 42 }, source: { journalBindingKey: "source", updateIds: [500] } };
       assert.equal(Threads.isTelegramWorkspaceRestoreRequest(request), true, JSON.stringify(request));
-      const relocated = await view.commit(request, auth);
-      assert.ok(relocated);
       const recipient = { kind: "leader" as const, instanceId: "old", sessionId: "session", generation: "registration" };
-      const issued = view.issueRecipient(relocated, recipient, auth)!;
-      assert.equal(issued.issued, true);
+      const rebound = await view.commitLiveRebind(request, recipient, auth, { holdInput: true });
+      assert.ok(rebound);
+      const heldInput = view.advanceLiveRebind(rebound, "release", auth);
+      assert.equal(heldInput?.phase, "released");
+      assert.equal(heldInput?.inputRelease, "held");
       let registrations = 0;
       store.commitWorkspaceRestoreRegistration({ target: { chatId: 7, threadId: 42 },
-        bindingKey: relocated.request.binding.bindingKey, slot: "A" }, () => { registrations++; });
+        bindingKey: rebound.request.binding.bindingKey, slot: "A" }, () => { registrations++; });
       assert.equal(registrations, 1, "Registration observes the existing Workspace frame without nesting a shared transaction");
       const stable = Locks.readTelegramRuntimeState(path);
       const canonicalRestore = Threads.parseTelegramWorkspaceStateSection(stable.profiles.default!.workspace, "default")!.workspaceRestore;
@@ -9496,7 +9543,7 @@ for (const drift of ["none", "context", "generation", "epoch", "owner", "profile
       assert.deepEqual(after.profiles.work, stable.profiles.work, "Actual named-profile owners remain untouched");
       for (const section of ["transport", "admission"] as const) assert.deepEqual(after.profiles.default?.[section], beforeFlush.profiles.default?.[section]);
       const workspace = Threads.parseTelegramWorkspaceStateSection(after.profiles.default!.workspace, "default")!;
-      assert.deepEqual(workspace.workspaceRestore, canonicalRestore, "Issued Restore facts are not rolled back by sibling publication");
+      assert.deepEqual(workspace.workspaceRestore, canonicalRestore, "Held Live Rebind facts are not rolled back by sibling publication");
       assert.equal(workspace.workspaceBindings?.[0]?.target.threadId, 42);
       assert.deepEqual(workspace.workspaceBindings?.[0]?.journalBindingKeys, []);
       assert.deepEqual(workspace.workspaceBindings?.[0]?.journalSources, []);
@@ -11988,14 +12035,92 @@ for (const boundary of ["current", "ordinary", "entry-session", "caller", "conte
 
 }
 
-async function prepareRuntimeFixtureColdCutover(agentDir: string): Promise<void> {
-  const prepare = await runNodeEval(`
-    process.argv = [process.execPath, "prepare-cold-cutover.mjs", "--agent-dir", ${JSON.stringify(agentDir)}, "--confirm-all-writers-stopped"];
+function runRuntimeFixtureColdCutover(args: string[]) {
+  return runNodeEval(`
+    process.argv = [process.execPath, "prepare-cold-cutover.mjs", ...${JSON.stringify(args)}];
     await import(${JSON.stringify(new URL("../scripts/prepare-cold-cutover.mjs", import.meta.url).href)});
   `);
+}
+
+async function prepareRuntimeFixtureColdCutover(agentDir: string): Promise<void> {
+  const prepare = await runRuntimeFixtureColdCutover(["--agent-dir", agentDir, "--confirm-all-writers-stopped"]);
   assert.equal(prepare.code, 0, prepare.stdout + prepare.stderr);
   assert.match(prepare.stdout, /No connection was started/u);
 }
+
+for (const artifact of ["source", "compiled"] as const)
+test(`Production Connect cannot reset retained legacy Workspace Restore evidence (${artifact})`, async () => {
+  const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pt-legacy-restore-no-reset-")));
+  const path = Paths.resolveTelegramStatePath(agentDir);
+  const before = JSON.stringify({ version: 2, profiles: {
+    default: { transport: { pid: "damaged-sibling" } },
+    work: { workspace: { workspaceRestore: { operations: [{ phase: "recipient-issued" }] } } },
+  } });
+  const bot = { botToken: "123:retirement-fixture", botId: 123, allowedUserId: 77 };
+  const { pi, handlers, commands } = createRuntimePiHarness();
+  const ctx = createRuntimeExtensionContext({ cwd: "/retirement-fixture" });
+  const methods: string[] = [], notices: string[] = [];
+  ctx.ui.notify = (notice?: string) => { notices.push(notice ?? ""); };
+  const restoreFetch = setTestFetch(async input => {
+    const method = getRuntimeTelegramApiMethod(input);
+    methods.push(method);
+    return createRuntimeTelegramApiResponse(method === "getMe" ? { id: 123, username: "fixture_bot" } : true);
+  });
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, before, { mode: 0o600 });
+    await writeFile(join(agentDir, "telegram.json"), JSON.stringify({ ...bot, profiles: { work: bot } }), { mode: 0o600 });
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    extension(pi); await handlers.get("session_start")?.({}, ctx);
+    await commands.get("telegram-connect")!.handler("work", ctx);
+    assert.ok(notices.some(notice => /Telegram connection failed/u.test(notice)), notices.join("\n"));
+    const events = await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8");
+    assert.match(events, /Unresolved legacy Workspace Restore evidence/u);
+    assert.doesNotMatch(events, /Damaged Telegram runtime state was reset/u);
+    assert.equal(methods.includes("getUpdates"), false);
+    assert.equal(await readFile(path, "utf8"), before);
+  } finally {
+    await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx);
+    restoreFetch();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(agentDir, { force: true, recursive: true, maxRetries: 3, retryDelay: 50 });
+  }
+}, 15000);
+
+for (const mode of ["clear", "retained", "recorded-live-owner", "unsafe-guard", "missing-attestation", "misplaced-mode"] as const)
+test(`Offline Workspace Restore retirement preflight is observational (${mode})`, async () => {
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pt-restore-retirement-preflight-")));
+  const path = Paths.resolveTelegramStatePath(agentDir);
+  const before = JSON.stringify({ version: 2, profiles: {
+    default: { runtime: { fixture: "unchanged" } },
+    work: mode === "recorded-live-owner" ? { transport: { pid: process.pid } }
+      : mode === "retained" ? { workspace: legacyWorkspaceRestoreFixture("relocated", "work") } : {},
+  } });
+  const runtimeDir = Paths.resolveTelegramRuntimeDir(agentDir);
+  const guard = join(runtimeDir, "state.json.transaction");
+  try {
+    await mkdir(runtimeDir, { recursive: true });
+    await writeFile(path, before, { mode: 0o600 });
+    if (mode === "unsafe-guard") await mkdir(guard, { mode: 0o700 });
+    const entries = (await readdir(runtimeDir)).sort();
+    const agentEntries = (await readdir(agentDir)).sort();
+    const invalid = mode === "missing-attestation" || mode === "misplaced-mode";
+    const selector = "--check-restore-retirement";
+    const args = ["--agent-dir", agentDir, ...(mode === "missing-attestation" ? [] : ["--confirm-all-writers-stopped"])];
+    const checked = await runRuntimeFixtureColdCutover(mode === "misplaced-mode" ? [...args, selector] : [selector, ...args]);
+    assert.equal(checked.code, mode === "clear" ? 0 : invalid ? 2 : 1, checked.stdout + checked.stderr);
+    assert.match(checked.stdout + checked.stderr, mode === "clear" ? /No unresolved legacy Workspace Restore operations/u
+      : mode === "retained" ? /Unresolved legacy Workspace Restore evidence/u
+        : mode === "recorded-live-owner" ? /live process is still recorded/u
+          : mode === "unsafe-guard" ? /preflight refused/u : /Usage:/u);
+    assert.equal(await readFile(path, "utf8"), before);
+    assert.deepEqual((await readdir(runtimeDir)).sort(), entries, "The check never installs a cutover barrier");
+    assert.deepEqual((await readdir(agentDir)).sort(), agentEntries, "The check never creates a native cutover directory");
+    if (mode === "unsafe-guard") assert.deepEqual(await readdir(guard), []);
+  } finally { await rm(agentDir, { recursive: true, force: true }); }
+}, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
 for (const profile of [undefined, "work"] as const)
@@ -12254,14 +12379,10 @@ test(`Production warm Restore refusal attributes its original reader (${artifact
   // Retired domain history is still an ABA witness, not evidence that current work is absent. Settlement here is fixture-owned.
   await withWorkspaceRestoreFixture(async fixture => {
     const view = fixture.open({ tokenSha256 });
-    const relocated = await view.commit(fixture.request, fixture.auth); assert.ok(relocated);
     const recipient = { kind: "leader" as const, instanceId: "old", sessionId: "session", generation: "fixture" };
-    const issued = view.issueRecipient(relocated, recipient, fixture.auth); assert.ok(issued);
-    const ready = view.confirmReady(issued.intent, recipient, fixture.auth); assert.ok(ready);
-    const routing = view.issueRouting(ready, fixture.auth); assert.ok(routing);
-    const settled = view.recordSourceSettlement(routing.intent, { ...fixture.request.source, kind: "completed" }, fixture.auth); assert.ok(settled);
-    const cleaned = view.recordCleanup(settled, { target: fixture.request.binding.target, kind: "not-issued" }, fixture.auth); assert.ok(cleaned);
-    assert.ok(view.retire(cleaned, fixture.auth));
+    const rebound = await view.commitLiveRebind(fixture.request, recipient, fixture.auth); assert.ok(rebound);
+    const released = view.advanceLiveRebind(rebound, "release", fixture.auth); assert.ok(released);
+    assert.ok(view.advanceLiveRebind(released, "not-issued", fixture.auth));
     historical = Threads.parseTelegramWorkspaceStateSection(JSON.parse(await readFile(fixture.path, "utf8")), "default");
   });
   assert.ok(historical?.workspaceRestore);
@@ -12427,14 +12548,14 @@ test(`Production warm namespace loss preserves independent original lifetimes ($
     const auth = { executor: { instanceId: transport.instanceId!, leaderEpoch: String(transport.leaderEpoch) }, operatorUserId: 77, isCurrent: () => true };
     const request = { operationId: "held-original", binding, owner, target: { chatId: 77, threadId: 901 },
       source: { journalBindingKey: Journal.createTelegramUpdateJournalBindingKey(journalOptions), updateIds: [900] } };
-    const relocated = await view.commit(request, auth); assert.ok(relocated);
     const recipient = { kind: "leader" as const, instanceId: "original", sessionId: "original-session", generation: "fixture-recipient" };
-    const original = issued ? view.issueRecipient(relocated, recipient, auth)?.intent : relocated; assert.ok(original);
+    const rebound = await view.commitLiveRebind(request, recipient, auth, { holdInput: true }); assert.ok(rebound);
+    const original = issued ? view.advanceLiveRebind(rebound, "release", auth) : rebound; assert.ok(original);
     extension(follower.pi);
     await follower.handlers.get("session_start")?.({}, followerCtx);
     await follower.commands.get("telegram-connect")!.handler("", followerCtx);
     assert.equal(creations, 2, "The original nonempty Restore does not prevent unrelated native registration");
-    assert.deepEqual(view.list(), [original], "Startup/registration has not spent or rebased the independent original");
+    assert.deepEqual(view.listLiveRebindings(), [original], "Startup/registration has not spent or rebased the independent original");
     const workspace = ThreadModel.parseTelegramWorkspaceStateSection(Locks.readTelegramRuntimeState(statePath).profiles.default!.workspace, "default")!;
     const target = workspace.workspaceBindings!.find(row => row.cwd === followerCtx.cwd)!.target;
     pending = follower.tools.get("telegram_message")!.execute("held-original", { text: "held-original-publication", chat_id: 77, thread_id: target.threadId })
@@ -12480,7 +12601,7 @@ test(`Production warm namespace loss preserves independent original lifetimes ($
     assert.equal(nativeCompletions, 0, "The original native HTTP response itself is held, not merely a delayed IPC acknowledgement");
     assert.equal(settled, false, "A refused connect or unchanged snapshot is not original publication drain");
     const canonical = structuredClone(Locks.readTelegramRuntimeState(statePath).profiles.default!.workspace);
-    const completeOriginal = () => issued ? view.confirmReady(original, recipient, auth) : view.issueRecipient(original, recipient, auth);
+    const completeOriginal = () => view.advanceLiveRebind(original, issued ? "issue-input" : "release", auth);
     if (loss) assert.throws(completeOriginal, error => error instanceof ThreadModel.TelegramWorkspaceRestoreEvidenceError && error.reason === "missing-snapshot");
     else assert.ok(completeOriginal(), "The intact control admits the original native transition, without a new birth");
     release();
@@ -12539,6 +12660,17 @@ test(`Production warm namespace loss preserves independent original lifetimes ($
   assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /warm-original-pass/u);
 }, 20000);
+
+// Each generated child owns its Pi context sequence. Fetch installation and lifecycle stay with the scenario.
+function renderProductionRootChildPrelude(): string {
+  return `let runtimeExtensionContextSequence = 0;
+    const createRuntimeExtensionContext = ${createRuntimeExtensionContext.toString()};
+    const createRuntimePiHarness = ${createRuntimePiHarness.toString()};
+    const parseJsonRequestBody = ${parseJsonRequestBody.toString()};
+    const getRuntimeTelegramApiMethod = ${getRuntimeTelegramApiMethod.toString()};
+    const createRuntimeTelegramApiResponse = ${createRuntimeTelegramApiResponse.toString()};
+    const setTestFetch = ${setTestFetch.toString()};`;
+}
 
 let productionRootFixtureSequence = 0;
 
@@ -12678,7 +12810,10 @@ test("OS-root diagnostic snapshot does not invent a first failure after healthy 
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-test(`Production separate OS Restore follower separates original ACK from menu publication (${artifact})`, async t => {
+for (const witness of ["original-ack", "ownership-read-gap"] as const)
+test(witness === "original-ack"
+  ? `Production separate OS Restore follower separates original ACK from menu publication (${artifact})`
+  : `Production separate OS Restore preserves the chooser across an ownership read gap (${artifact})`, async t => {
   const childRun = async (role: "leader" | "follower", agentDir: string) => {
     const { readFile } = await import("node:fs/promises");
     const { join } = await import("node:path");
@@ -12692,11 +12827,27 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     const ActivityModel: typeof import("../lib/activity.ts") = await import(moduleUrl("activity"));
     const PiModel: typeof import("../lib/pi.ts") = await import(moduleUrl("pi"));
     let lockState: { kind: string; pid?: number } | undefined;
+    let missLiveOwnership = false, suppressOwnershipObservation = false, missedLiveSamples = 0;
     mock.module(moduleUrl("locks"), { namedExports: { ...LockModel, createTelegramLockRuntime(options: Parameters<typeof LockModel.createTelegramLockRuntime>[0]) {
-      const actual = LockModel.createTelegramLockRuntime(options), getState = actual.getState;
+      const actual = LockModel.createTelegramLockRuntime(options), { getState, owns } = actual;
       actual.getState = () => { const state = getState(); lockState = { kind: state.kind, ...("lock" in state ? { pid: state.lock.pid } : {}) }; return state; };
+      actual.owns = ctx => suppressOwnershipObservation ? false : owns(ctx);
       return actual;
     } } });
+    if (witness === "ownership-read-gap" && role === "leader") {
+      const RoutingModel: typeof import("../lib/routing.ts") = await import(moduleUrl("routing"));
+      mock.module(moduleUrl("routing"), { namedExports: { ...RoutingModel, createTelegramInboundRouteRuntime(deps: Parameters<typeof RoutingModel.createTelegramInboundRouteRuntime>[0]) {
+        const readLive = deps.hasWorkspaceLiveRebindAuthority;
+        assert.ok(readLive);
+        return RoutingModel.createTelegramInboundRouteRuntime({ ...deps, hasWorkspaceLiveRebindAuthority() {
+          if (!missLiveOwnership) return readLive.call(deps);
+          missLiveOwnership = false; missedLiveSamples++;
+          assert.equal(readLive.call(deps), true, "Only one ownership observation is lost, not the actual transport");
+          suppressOwnershipObservation = true;
+          try { return readLive.call(deps); } finally { suppressOwnershipObservation = false; }
+        } });
+      } } });
+    }
     let originalView: Threads.TelegramWorkspaceRestore | undefined;
     let workspaceObservations = 0, observationDepth = 0, protectedSnapshots = 0;
     mock.module(moduleUrl("threads"), { namedExports: { ...ThreadModel, createTelegramTopicTargetStore(options: Parameters<typeof ThreadModel.createTelegramTopicTargetStore>[0]) {
@@ -12813,6 +12964,8 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     const payloads: Array<{ method: string; payload: Record<string, unknown>; messageId: number }> = [];
     const messageThreads = new Map<number, number>(), incoming: unknown[] = [], deletions: unknown[] = [];
     let polls = 0, creations = 0, menus = 0, menuReturned = 0, nextMessage = 500, stopped = false;
+    let nextCallbackUpdateId = 101;
+    const restoreAnswers: string[] = [];
     let deliver: (() => void) | undefined, releaseMenu!: () => void;
     const menuHold = new Promise<void>(resolve => { releaseMenu = resolve; });
     const submit = (update: unknown) => { incoming.push(update); deliver?.(); };
@@ -12841,6 +12994,9 @@ test(`Production separate OS Restore follower separates original ACK from menu p
         return createRuntimeTelegramApiResponse({ message_id: messageId, chat: { id: 77, type: "private" }, message_thread_id: messageThreads.get(messageId) });
       }
       if (method === "deleteForumTopic") { deletions.push(payload.message_thread_id); return createRuntimeTelegramApiResponse(true); }
+      if (method === "answerCallbackQuery" && ["missed-restore-ownership", "retry-restore-ownership"].includes(String(payload.callback_query_id))) {
+        restoreAnswers.push(String(payload.text ?? ""));
+      }
       if (["deleteWebhook", "setMyCommands", "sendChatAction", "deleteMessage", "editForumTopic", "answerCallbackQuery"].includes(method ?? "")) return createRuntimeTelegramApiResponse(true);
       throw new Error(`Unexpected native Restore method ${method}`);
     });
@@ -12864,7 +13020,7 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     const progress = () => {
       if (originalPlan && sourceRemovals === 0) prematureAckProgressReads++;
       return { pid: process.pid, menus, menuReturned, sourceRemovals, sourceAck: completion(),
-        publicationPending: publication?.hasPending(), restoreButton: !!button("rerouterestore:"), followerButton: !!button("reroutenew:", 102) };
+        publicationPending: publication?.hasPending(), restoreButton: !!button("rerouterestore:"), followerButton: !!button("reroutenew:", 102), restoreAnswers };
     };
     const stats = () => {
       statsCalls++;
@@ -12873,7 +13029,12 @@ test(`Production separate OS Restore follower separates original ACK from menu p
         durableCompletion, sourceAck: acknowledgement, preparedSource: originalPlan?.source, journalBindingKey: binding?.recoveryKey,
         originalPending: binding?.journal.read().entries.some(row => row.updateId === 100),
         publicationPending: publication?.hasPending(), publicationUnconfirmed: publication?.hasUnconfirmed(),
-        viewRows: originalView && LockModel.withTelegramFileTransaction(join(Paths.resolveTelegramRuntimeDir(agentDir), "state.json.transaction"), () => originalView!.listLiveRebindings()),
+        ...(originalView && LockModel.withTelegramFileTransaction(join(Paths.resolveTelegramRuntimeDir(agentDir), "state.json.transaction"), () => ({
+          viewRows: originalView!.listLiveRebindings(),
+          legacyRows: ThreadModel.parseTelegramWorkspaceStateSection(LockModel.readTelegramRuntimeState(
+            Paths.resolveTelegramStatePath(agentDir)).profiles.default?.workspace, "default")?.workspaceRestore?.operations ?? [],
+        }))),
+        missedLiveSamples, restoreAnswers,
         registrationPids, menuRequests, menuTrace, deletions, dispatches: dispatches.length, settingsCalls, workspaceObservations, protectedSnapshots,
         registered: registry?.list().map(value => ({ instanceId: value.instanceId, sessionId: value.sessionId, pid: value.pid, target: value.target, capabilities: value.protocol?.capabilities })),
         restoreButton: !!button("rerouterestore:"), followerButton: !!button("reroutenew:", 102), notices };
@@ -12881,11 +13042,22 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     const perform = async (command: string) => {
       if (command === "connect") await harness.commands.get("telegram-connect")!.handler("", ctx);
       else if (command === "admit") submit({ update_id: 100, message: { message_id: 100, date: Math.floor(Date.now() / 1000), chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: "/start" } });
-      else if (command === "restore" || command === "choose-follower") {
+      else if (["restore", "choose-follower", "missed-restore-ownership", "retry-restore-ownership"].includes(command)) {
         assert.equal(role, "leader");
         const row = button(command === "restore" ? "rerouterestore:" : "reroutenew:", command === "restore" ? undefined : 102); assert.ok(row);
-        submit({ update_id: command === "restore" ? 101 : 102, callback_query: { id: command, from: { id: 77, is_bot: false }, data: row.data,
+        if (command === "missed-restore-ownership") missLiveOwnership = true;
+        submit({ update_id: nextCallbackUpdateId++, callback_query: { id: command, from: { id: 77, is_bot: false }, data: row.data,
           message: { message_id: row.messageId, date: 1, chat: { id: 77, type: "private" }, message_thread_id: row.threadId } } });
+      } else if (command === "probe-retired-restore") {
+        assert.equal(role, "leader");
+        const follower = registry?.list()[0];
+        const owner = LockModel.readTelegramRuntimeState(Paths.resolveTelegramStatePath(agentDir)).profiles.default?.transport as { busSecret?: string } | undefined;
+        assert.ok(follower?.busSocketPath && follower.registrationGeneration && owner?.busSecret);
+        const reply = await BusModel.sendTelegramBusLocalEnvelope({ socketPath: follower.busSocketPath, timeoutMs: 5000,
+          envelope: { kind: "leader.workspaceRestore", requestId: command, auth: owner.busSecret,
+            recipientInstanceId: follower.instanceId, recipientRegistrationGeneration: follower.registrationGeneration,
+            operationId: command, mode: "apply", sentAtMs: Date.now() } as unknown as Bus.TelegramBusEnvelope });
+        assert.deepEqual(reply, { kind: "bus.ack", requestId: "invalid", ok: false, message: "Invalid Telegram bus envelope." });
       } else if (command === "release") releaseMenu();
       else if (command === "progress") return progress();
       else if (command === "diagnostics") return { ...stats(), logs: await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8").catch(() => "missing") };
@@ -12914,7 +13086,8 @@ test(`Production separate OS Restore follower separates original ACK from menu p
   type Stats = { pid: number; lockState?: { kind: string; pid?: number }; polls?: number; creations?: number; menus?: number; menuReturned?: number;
     sourceRemovals?: number; sourceBinding?: string; sourceDigest?: Journal.TelegramUpdateJournalEntryDigest; durableCompletion?: unknown;
     sourceAck?: Updates.TelegramDeferredSourceEvidence; preparedSource?: Updates.TelegramDeferredSourceEvidence; journalBindingKey?: string; originalPending?: boolean; publicationPending?: boolean; publicationUnconfirmed?: boolean;
-    viewRows?: Threads.TelegramWorkspaceLiveRebindIntent[]; registrationPids?: number[]; menuRequests?: Array<{ instanceId: string; operationId: string }>;
+    viewRows?: Threads.TelegramWorkspaceLiveRebindIntent[]; legacyRows?: []; missedLiveSamples?: number; restoreAnswers?: string[];
+    registrationPids?: number[]; menuRequests?: Array<{ instanceId: string; operationId: string }>;
     menuTrace?: Array<{ phase: string; requestId: string; replyRequestId?: string; elapsedMs: number; ok?: boolean; errorCode?: string }>;
     deletions?: unknown[]; dispatches?: number; settingsCalls?: number; statsCalls?: number; prematureAckProgressReads?: number; workspaceObservations?: number; protectedSnapshots?: number; registered?: Array<{ instanceId: string; sessionId: string; pid?: number; target: { chatId: number; threadId?: number }; capabilities?: readonly string[] }>;
     restoreButton?: boolean; followerButton?: boolean; notices?: string[]; stopped?: boolean };
@@ -12922,15 +13095,9 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     import assert from "node:assert/strict";
     import { mock } from "node:test";
     import * as Paths from "./lib/paths.ts";
-    const artifact = ${JSON.stringify(artifact)}, agentDir = ${JSON.stringify(agentDir)};
+    const artifact = ${JSON.stringify(artifact)}, witness = ${JSON.stringify(witness)}, agentDir = ${JSON.stringify(agentDir)};
     process.env.PI_CODING_AGENT_DIR = agentDir;
-    let runtimeExtensionContextSequence = 0;
-    const createRuntimeExtensionContext = ${createRuntimeExtensionContext.toString()};
-    const createRuntimePiHarness = ${createRuntimePiHarness.toString()};
-    const parseJsonRequestBody = ${parseJsonRequestBody.toString()};
-    const getRuntimeTelegramApiMethod = ${getRuntimeTelegramApiMethod.toString()};
-    const createRuntimeTelegramApiResponse = ${createRuntimeTelegramApiResponse.toString()};
-    const setTestFetch = ${setTestFetch.toString()};
+    ${renderProductionRootChildPrelude()}
     await (${childRun.toString()})(${JSON.stringify(role)}, agentDir);
   `);
   const roots: Array<ReturnType<typeof launch>> = [];
@@ -12943,11 +13110,29 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     const registered = (await leader.request("stats")).registered!;
     assert.equal(registered.length, 1); assert.equal(registered[0]!.pid, follower.pid); assert.equal(registered[0]!.sessionId, "native-restore-follower");
     for (const capability of [...Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES]) assert.ok(registered[0]!.capabilities?.includes(capability));
+    assert.equal(registered[0]!.capabilities?.includes("workspace-restore-v1"), false);
+    if (witness === "ownership-read-gap") await leader.request("probe-retired-restore");
     await leader.request("admit");
     await waitForAsyncCondition(async () => (await leader.request("progress")).restoreButton === true, 5000);
     await leader.request("restore");
     await waitForAsyncCondition(async () => (await leader.request("progress")).followerButton === true, 5000);
-    const selected = await leader.request("choose-follower");
+    if (witness === "ownership-read-gap") {
+      await leader.request("missed-restore-ownership");
+      await waitForAsyncCondition(async () => (await leader.request("progress")).restoreAnswers?.length === 1, 5000);
+      const first = await leader.request("stats");
+      assert.equal(first.missedLiveSamples, 1);
+      assert.deepEqual(first.restoreAnswers, ["Live rebind is unavailable for this input or recipient. The message stays pending"]);
+      assert.equal(first.originalPending, true);
+      assert.equal(first.sourceRemovals, 0);
+      assert.equal(first.followerButton, true);
+      assert.deepEqual(first.registered, registered);
+      assert.deepEqual(first.viewRows, []);
+      assert.deepEqual(first.legacyRows, []);
+      assert.deepEqual(first.deletions, []);
+      assert.deepEqual(first.menuRequests, []);
+      assert.equal(first.dispatches, 0);
+    }
+    const selected = await leader.request(witness === "ownership-read-gap" ? "retry-restore-ownership" : "choose-follower");
     // The unchanged native execution/drain and outer test caps own semantic progress, not a separate latency SLA.
     for (;;) {
       t.signal.throwIfAborted();
@@ -12962,6 +13147,7 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     const before = leaderObserved, recipient = followerObserved;
     assert.equal(before.statsCalls, selected.statsCalls! + 1, "Progress polling must not repeatedly acquire the donor journal and Workspace guards");
     assert.equal(recipient.statsCalls, connectedFollower.statsCalls! + 1, "Original ACK progress is separate from the full canonical evidence capture");
+    assert.equal(before.missedLiveSamples, witness === "ownership-read-gap" ? 1 : 0);
     assert.equal(recipient.prematureAckProgressReads, 0, "The observer must not contend with native execution by inspecting its plan before removal ACK");
     assert.deepEqual(recipient.lockState, { kind: "active-elsewhere", pid: leader.pid });
     assert.deepEqual(before.registrationPids, [follower.pid]); assert.equal(recipient.polls, 0);
@@ -12973,6 +13159,7 @@ test(`Production separate OS Restore follower separates original ACK from menu p
     assert.deepEqual(recipient.sourceAck, recipient.preparedSource);
     assert.deepEqual(recipient.sourceAck, { ...recipient.sourceDigest, journalBindingKey: recipient.journalBindingKey });
     assert.notEqual(recipient.sourceDigest?.sourceSha256, before.sourceDigest?.sourceSha256, "The projected recipient source is not the donor original");
+    assert.deepEqual(before.legacyRows, []);
     assert.equal(before.viewRows?.length, 1); assert.equal(before.viewRows![0]!.phase, "finished");
     assert.equal(recipient.viewRows?.length, 1);
     assert.deepEqual(recipient.viewRows![0]!.request, before.viewRows![0]!.request, "Both original Restore views retain the exact operation, source, binding and target");
@@ -13007,7 +13194,7 @@ test(`Production separate OS Restore follower separates original ACK from menu p
   } catch (error) {
     const observations = await Promise.allSettled(roots.map(root => root.request("diagnostics")));
     try {
-      const failure = { version: 1, artifact, stage: "before-cleanup", pid: process.pid,
+      const failure = { version: 1, artifact, ...(witness === "original-ack" ? {} : { witness }), stage: "before-cleanup", pid: process.pid,
         error: error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error),
         leaderObserved, followerObserved, observations: observations.map(row => row.status === "fulfilled" ? row :
           { status: row.status, reason: row.reason instanceof Error ? { name: row.reason.name, message: row.reason.message, stack: row.reason.stack } : String(row.reason) }) };
@@ -13015,7 +13202,8 @@ test(`Production separate OS Restore follower separates original ACK from menu p
       const evidenceDir = process.env.PI_TELEGRAM_RECOVERY_DIAGNOSTICS_DIR;
       if (evidenceDir) {
         fs.mkdirSync(evidenceDir, { recursive: true });
-        fs.writeFileSync(join(evidenceDir, `restore-${artifact}.json`), JSON.stringify(failure, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+        const evidenceName = witness === "original-ack" ? `restore-${artifact}.json` : `restore-${witness}-${artifact}.json`;
+        fs.writeFileSync(join(evidenceDir, evidenceName), JSON.stringify(failure, null, 2) + "\n", { mode: 0o600, flag: "wx" });
       }
     } catch (captureError) {
       try { console.error("native-restore-capture-refused", String(captureError)); } catch { /* Preserve the original fixture Error. */ }
@@ -13109,13 +13297,7 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
     import * as Paths from "./lib/paths.ts";
     const artifact = ${JSON.stringify(artifact)}, profile = ${JSON.stringify(profile)}, agentDir = ${JSON.stringify(agentDir)};
     process.env.PI_CODING_AGENT_DIR = agentDir;
-    let runtimeExtensionContextSequence = 0;
-    const createRuntimeExtensionContext = ${createRuntimeExtensionContext.toString()};
-    const createRuntimePiHarness = ${createRuntimePiHarness.toString()};
-    const parseJsonRequestBody = ${parseJsonRequestBody.toString()};
-    const getRuntimeTelegramApiMethod = ${getRuntimeTelegramApiMethod.toString()};
-    const createRuntimeTelegramApiResponse = ${createRuntimeTelegramApiResponse.toString()};
-    const setTestFetch = ${setTestFetch.toString()};
+    ${renderProductionRootChildPrelude()}
     await (${childRun.toString()})(${JSON.stringify(role)});
   `);
   const roots: ReturnType<typeof launch>[] = [];
@@ -13303,14 +13485,15 @@ test(`Production separate OS startup converges through original admission (${art
       const routeUrl = new URL(artifact === "source" ? "./lib/routing.ts" : "./dist/lib/routing.js", import.meta.url);
       const RouteModel: typeof import("../lib/routing.ts") = await import(routeUrl.href);
       mock.module(routeUrl.href, { namedExports: { ...RouteModel, createTelegramInboundRouteRuntime(...args: Parameters<typeof RouteModel.createTelegramInboundRouteRuntime>) {
-        const runtime = RouteModel.createTelegramInboundRouteRuntime(...args), observe = runtime.onUpdateCompleted;
+        const runtime = RouteModel.createTelegramInboundRouteRuntime(...args), observe = runtime.onTemporaryInputCompleted;
         assert.equal(drainCancelCleanup, undefined);
         drainCancelCleanup = runtime.waitForRestoreSettlement;
-        runtime.onUpdateCompleted = (updateId, ctx, key) => {
-          observe(updateId, ctx, key);
-          if (pendingCancel?.updateId !== updateId) return;
-          completedCancel = updateId;
-          pendingCancel.complete();
+        runtime.onTemporaryInputCompleted = (updateIds, ctx, key) => {
+          observe(updateIds, ctx, key);
+          const pending = pendingCancel;
+          if (!pending || !updateIds.includes(pending.updateId)) return;
+          completedCancel = pending.updateId;
+          pending.complete();
         };
         return runtime;
       } } });
@@ -14082,13 +14265,13 @@ test(`Production separate OS roots retain original lifetimes across namespace lo
         assert.ok(capturedBinding && capturedOwner);
         const request = { operationId: "os-original", binding: capturedBinding, owner: capturedOwner, target: { chatId: 77, threadId: 901 }, source: { journalBindingKey: Journal.createTelegramUpdateJournalBindingKey(options), updateIds: [900] } };
         assert.ok(ThreadModel.isTelegramWorkspaceRestoreRequest(request), JSON.stringify({ stage: "request shape", owner: capturedOwner, binding: capturedBinding }));
-        const initial = await view.commit(request, auth);
-        assert.ok(initial, "The actual scoped leader must commit its original Restore before unrelated follower registration");
         const recipient = { kind: "leader" as const, instanceId: "original", sessionId: "original-session", generation: "fixture-recipient" };
-        const original = view.issueRecipient(initial, recipient, auth)?.intent; assert.ok(original);
-        const confirmReady = view.confirmReady.bind(view);
-        view.confirmReady = (...args: Parameters<typeof confirmReady>) => { continuations++; return confirmReady(...args); };
-        finishOriginal = () => { try { assert.ok(view.confirmReady(original, recipient, auth)); return "ready"; } catch (error) { if (error instanceof ThreadModel.TelegramWorkspaceRestoreEvidenceError) return error.reason; throw error; } };
+        const initial = await view.commitLiveRebind(request, recipient, auth, { holdInput: true });
+        assert.ok(initial, "The actual scoped leader must commit its original Live Rebind before unrelated follower registration");
+        const original = view.advanceLiveRebind(initial, "release", auth); assert.ok(original);
+        const advance = view.advanceLiveRebind.bind(view);
+        view.advanceLiveRebind = (...args: Parameters<typeof advance>) => { continuations++; return advance(...args); };
+        finishOriginal = () => { try { assert.ok(view.advanceLiveRebind(original, "issue-input", auth)); return "ready"; } catch (error) { if (error instanceof ThreadModel.TelegramWorkspaceRestoreEvidenceError) return error.reason; throw error; } };
         return stats();
       }
       if (command === "publish") {

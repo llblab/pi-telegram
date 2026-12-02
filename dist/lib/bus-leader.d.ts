@@ -159,7 +159,7 @@ export type TelegramBusFollowerRegistrationCommitter = (input: {
     target?: TelegramTarget;
     slot?: string;
 }, publish: () => void) => Promise<void> | void;
-export interface TelegramBusLeaderRuntimeDeps<TContext> extends Omit<TelegramBusLeaderEnvelopeHandlerDeps, "runFollowerMutation" | "getWorkspaceRestoreObservationGeneration"> {
+export interface TelegramBusLeaderRuntimeDeps<TContext> extends Omit<TelegramBusLeaderEnvelopeHandlerDeps, "runFollowerMutation"> {
     socketPath: TelegramBusSocketPathSource;
     commitEndpointPublication?: (commit: () => void) => boolean;
     startPolling: (ctx: TContext) => void | Promise<void>;
@@ -282,10 +282,6 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
     /** The leader's own Thread capability, relayed on heartbeats so followers need not probe Telegram themselves. */
     getThreadCapability?: () => boolean | undefined;
     onFollowerRegistered?: () => void;
-    /** Observation only: reacquire admission and inspect work, never infer completion.
-     * Listener settlement ends its currentness fence; return asynchronous work to retain that fence. */
-    onWorkspaceRestoreRecipientObserved?: (follower: TelegramBusFollowerView, isCurrent: () => boolean) => Promise<void> | void;
-    getWorkspaceRestoreObservationGeneration?: () => number | undefined;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
     applyThreadDisplayMode?: (mode: TelegramThreadDisplayMode, isCurrent: () => boolean) => Promise<void>;
     getThreadDisplayMode?: () => TelegramThreadDisplayMode;

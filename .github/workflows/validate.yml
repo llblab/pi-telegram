@@ -144,8 +144,14 @@ jobs:
       - name: Install dependencies
         timeout-minutes: 5
         run: npm ci --timing
-      - name: Build distributive
-        run: npm run build
+      - name: Verify package build hook
+        run: >-
+          node -e "const { scripts } = require('./package.json');
+          if (scripts?.prepack !== 'npm run build' || scripts?.['pack:check'] !== 'npm pack --dry-run')
+          throw new Error('Validation pack must build this checkout through prepack.');"
+      # The local dry run invokes prepack before selecting the files. Tests use that same built tree.
+      - name: Build and check package contents
+        run: npm run pack:check -- --foreground-scripts --ignore-scripts=false
       - name: Run typecheck
         run: npm run typecheck
       - name: Run Windows bus lifecycle probes
@@ -187,8 +193,6 @@ jobs:
           path: ${{ runner.temp }}/recovery-integration
           if-no-files-found: ignore
           retention-days: 14
-      - name: Check package contents
-        run: npm run pack:check
       - name: Audit dependencies
         if: matrix.os == 'ubuntu-latest' && matrix.suite == 'domains'
         run: npm run audit

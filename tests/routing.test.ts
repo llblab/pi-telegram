@@ -7,7 +7,6 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import fs, { readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
@@ -22,7 +21,7 @@ after(() => { clearInterval(eventLoopKeepAlive); });
 import * as Commands from "../lib/commands.ts";
 import * as Bus from "../lib/bus.ts";
 import * as BusLeader from "../lib/bus-leader.ts";
-import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerRestoreContextGetter } from "../lib/bus-follower.ts";
+import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerTargetContextGetter } from "../lib/bus-follower.ts";
 import * as Bindings from "../lib/bindings.ts";
 import * as Activity from "../lib/activity.ts";
 import * as Delivery from "../lib/delivery.ts";
@@ -45,12 +44,9 @@ import * as ThreadDisplay from "../lib/thread-display.ts";
 import * as Turns from "../lib/turns.ts";
 import * as Queue from "../lib/queue.ts";
 import * as Routing from "../lib/routing.ts";
-import { advanceTelegramWorkspaceRestore } from "../lib/routing.ts";
-import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDurableAdmissionRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerWorkspaceRestoreHandler,
+import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDurableAdmissionRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
-import { createTelegramBusProtocolIdentity, createTelegramBusWorkspaceRestoreController, getTelegramBusFollowerSocketPath,
-  TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE } from "../lib/bus.ts";
-import { withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
+import { legacyWorkspaceRestoreFixture, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
 import { acceptedForeignUpdateSettlement } from "./fixtures/shared.ts";
 
 /** Wraps a journal so completing update 100 injects the named removal fault and reports each attempt. */
@@ -134,8 +130,8 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         prepare(readiness: Parameters<typeof status.prepareHeldCommand>[1], context: typeof ctx, input: Parameters<typeof status.prepareHeldCommand>[3]) {
           prepares++; return status.prepareHeldCommand(selectedName, readiness, context, input);
         } };
-      const targetOwner = createTelegramBusFollowerWorkspaceRestoreHandler<typeof ctx>({ instanceId: "old", getContextAuthority: () => ({ executor: f.auth.executor,
-        profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: recipientGeneration, leaderProtocol: protocol }), readRestoreIntent: () => undefined,
+      const targetOwner = createTelegramBusFollowerLiveRebindTarget<typeof ctx>({ instanceId: "old", getContextAuthority: () => ({ executor: f.auth.executor,
+        profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: recipientGeneration, leaderProtocol: protocol }),
         readLiveRebindIntent: () => f.store.listLiveRebindings()[0], topicTargetStore: f.threads,
         registrationState: { ...registration, setRegistered(...args) { applications++; registration.setRegistered(...args); } },
         getWorkspaceAdmission: () => createTelegramWorkspaceAdmissionLedger({ path: `${f.path}.admission`, profileKey: "scope",
@@ -258,7 +254,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         getAuthSecret: () => "secret", getRegistrationGeneration: registration.getGeneration, createRequestId: () => `selected-menu-${++nonce}` }, protocolIdentity: protocol,
         recipient: { registrationState: registration, getJournalBindingKey: admission.getJournalBindingKey,
           getProcessIdentity: () => ({ processId: process.pid, processBirthId: `${process.pid}:status` }),
-          getContextAuthority: createTelegramBusFollowerRestoreContextGetter({ capability: Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
+          getContextAuthority: createTelegramBusFollowerTargetContextGetter({ capability: Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
             isContextCurrent: value => value === ctx && current, getSessionId: () => "session", getCwd: () => "/repo", getGeneration: () => recipientGeneration,
             getProfileBindingKey: () => f.request.owner.profileKey, getOperatorUserId: () => 7, getAuthenticatedSecret: () => "secret", getLeaderProtocol: () => protocol,
             getLeaderState: () => ({ kind: "active-elsewhere", lock: { pid: process.pid, instanceId: "leader", leaderEpoch: epoch, busSecret: "secret" } }) }) } });
@@ -280,7 +276,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         getAdmissionJournalBinding: () => f.request.source.journalBindingKey, getSessionGeneration: () => 1, getCurrentLeaderEpoch: () => "epoch", isContextActive: value => value === ctx,
         runWorkspaceOperation: operations.run, hasWorkspaceLiveRebindAuthority: () => true, hasWorkspaceRestoreAuthority: () => false, getLiveThreadTargets: () => [f.request.binding.target],
         workspaceRestoreRecipient: { getSessionId: () => "caller-session", getCwd: () => "/caller", getLeaderIdentity: () => ({ target: { chatId: 7, threadId: 80 }, slot: "B" }), followerRegistry: registry,
-          runFollower: async () => { assert.fail("Selected status cannot borrow legacy Restore"); }, liveFollower },
+          liveFollower },
         async sendInteractiveMessage(_chat, _text, _mode, markup) { markups.push(JSON.stringify(markup)); return 500; } });
       if (chooser) harness = createChooserHarness();
       if (prelaunch) {
@@ -437,7 +433,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
               "A replacement runtime has no chooser reference; no generic request or journal absence reconstructs it");
             assert.deepEqual(workRequests.slice(before), [{ selectedCommand: undefined, preparedSource: undefined }], JSON.stringify({ calls, workErrors, statusEvents, events: harness?.events }));
           }
-          assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); return;
+          assert.deepEqual(f.threads.listPendingCleanups(), []); return;
         }
         const coordinator = Routing.createTelegramLiveRebindCoordinator({ request: f.request, messages: f.request.source.updateIds.map(id => originals.get(id)),
           authority: { ...f.auth, isCurrent: () => current }, restoreStore: f.store, threadStore: f.threads,
@@ -452,7 +448,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         assert.equal(getters, refused ? 0 : 1); assert.equal(prepares, refused ? 0 : 1); assert.equal(appends, refused ? 0 : 1);
         assert.equal(applications, refused || saveFailed ? 0 : 1); assert.equal(menus, refused || saveFailed ? 0 : 1); assert.equal(defaults, 0);
         assert.equal(calls.filter(value => value === "release").length, refused || saveFailed ? 0 : 1, "Confirmed release is never repeated for a command observation");
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); assert.equal(caller.read().sourceCompletions, undefined);
+        assert.deepEqual(f.threads.listPendingCleanups(), []); assert.equal(caller.read().sourceCompletions, undefined);
       } finally { render.resolve(); finishApi.resolve(); await leaderRuntime?.stopPolling(); if (integrated) globalThis.fetch = originalFetch;
         if (workCase) { peerActivity.onSessionShutdown(); await peerDelivery.onSessionShutdown(); }
         await receiver.stop(); await admission.onSessionShutdown(); await sourceWorker.stop(); }
@@ -614,9 +610,8 @@ for (const role of ["leader", "follower"] as const) {
         });
         const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dirname(f.path), "admission.json"), profileKey: "scope",
           owner: { processId: process.pid, processBirthId: `${process.pid}:coordinator` }, getProcessLiveness: () => "alive" });
-        const owner = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => ({
+        const owner = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => ({
           executor: f.auth.executor, operatorUserId: 7, profileBindingKey: "scope", cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol }),
-          readRestoreIntent() { assert.fail("Live coordinator cannot consume legacy Restore proofs"); },
           readLiveRebindIntent: () => f.store.listLiveRebindings()[0], topicTargetStore: f.threads,
           registrationState: { ...registration, setRegistered(...args) { registration.setRegistered(...args);
             if (fault === "apply-after") throw new Error("Local registration reply lost"); } }, getWorkspaceAdmission: () => ledger,
@@ -710,7 +705,6 @@ for (const role of ["leader", "follower"] as const) {
             assert.equal(sourceJournal.read().sourceCompletions, undefined, "Live donor settlement never mints a legacy Restore ACK");
           }
           assert.deepEqual(sourceExecuted, f.request.source.updateIds, "No original handler replay");
-          assert.deepEqual(f.store.list(), [], "No legacy Restore operation or scoped ACK is minted");
           assert.deepEqual(f.threads.listPendingCleanups(), [], "This coordinator issues no deletion");
         } finally { proceed.resolve(); await receiver.stop(); await admission.onSessionShutdown(); await sourceWorker.stop(); }
       }, role);
@@ -827,7 +821,7 @@ for (const fault of ["single", "group", "held-report", "generic", "partial", "no
         if (fault === "partial") assert.deepEqual(retained.entries.map(value => value.updateId), [101]);
         assert.equal(retained.sourceCompletions, undefined, "No persistent or legacy Restore proof");
         assert.ok(retained.entries.every(value => value.state !== "queued"), "Command completion creates no queue receipt");
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []);
+        assert.deepEqual(f.threads.listPendingCleanups(), []);
         heldDelivery.resolve();
       } finally { await worker.stop(); }
     }, "leader");
@@ -933,7 +927,6 @@ for (const fault of ["group", "single", "all-source", "reply-lost", "prelaunch-r
           assert.deepEqual(turn.sourceMessageIds, fault === "all-source" ? [0] : f.request.source.updateIds);
           assert.equal(turn.replyToMessageId, fault === "all-source" ? 0 : f.request.source.updateIds[0]);
         } else assert.ok(journal.read().entries.every(entry => entry.state === "pending"));
-        assert.deepEqual(f.store.list(), []);
         assert.equal(journal.read().sourceCompletions, undefined);
         assert.deepEqual(f.threads.listPendingCleanups(), []);
       } finally { await worker.stop(); }
@@ -1043,7 +1036,7 @@ async function withLiveChooserProfileFixture(
 for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "pre-dispatch-continue", "pre-dispatch-continue-busy", "normal", "busy", "clock", "clock-busy", "apply-before", "apply-after", "receipt-lost", "caller", "source", "session", "canonical", "no-local", "follower", "command", "inactive",
   "profile-neighbor", "profile-journal",
   "isolation-binding", "isolation-binding-late", "isolation-claim", "isolation-neighbor",
-  "template", "template-busy", "template-changed", "template-source", "template-caller", "template-session", "template-receipt-lost", "template-follower", "template-shadow",
+  "template", "template-busy", "template-changed", "template-source", "template-caller", "template-session", "template-receipt-lost", "template-follower", "template-shadow", "forwarded-template-syntax",
   "continue", "continue-busy", "continue-source", "continue-caller", "continue-session", "continue-order", "continue-receipt-lost", "continue-follower",
   "group", "group-busy", "group-source", "group-receipt-lost", "extension-command", "extension-prompt", "extension-group", "extension-legacy-group",
   "guard-model", "guard-pending", "guard-compaction", "guard-dispatch"] as const) {
@@ -1107,7 +1100,7 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
         getLiveThreadTargets: () => [f.request.binding.target],
         workspaceRestoreRecipient: { getSessionId: () => sessionId, getCwd: () => "/repo",
           getLeaderIdentity: () => fault === "no-local" ? undefined : local.getIdentity(), followerRegistry: Bus.createTelegramBusFollowerRegistry(),
-          async runFollower() { assert.fail("Staged leader selection must not borrow legacy Restore IPC"); } },
+        },
         setCurrentLeaderIdentity(identity) {
           assert.ok(ledger.read().leases.length > 0, "Actual Workspace admission spans local application");
           applications++;
@@ -1164,7 +1157,7 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
         async defaultHandle(update, current, execution) {
           if (update.message) originals.set(update.update_id!, update.message);
           await harness.routeRuntime.handleUpdate(update, current, execution);
-        }, beforeQueueReceiptPublished: queueCommand ? harness.routeRuntime.beforeQueueReceiptPublished : undefined,
+        }, beforeQueueReceiptPublished: queueCommand ? harness.routeRuntime.prepareHeldQueueReceipt : undefined,
         onQueueReceiptCommitted() { admissions++; if (fault === "receipt-lost" || fault === "template-receipt-lost" || fault === "continue-receipt-lost" || fault === "group-receipt-lost") throw new Error("Receipt hint lost after publication"); },
         expireRoutingInput: fault === "clock" || fault === "clock-busy" ? harness.routeRuntime.expireRoutingInput : undefined,
       });
@@ -1182,8 +1175,9 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
         worker.start(ctx); await worker.waitForDrain();
         const selected = selectedIds.map(update_id => ({ update_id, message: { message_id: update_id, message_thread_id: 42,
           chat: { id: 7, type: "private" as const }, from: { id: 7, is_bot: false },
+          ...(fault === "forwarded-template-syntax" ? { forward_origin: { type: "user", sender_user: { id: 88, username: "alice" } } } : {}),
           ...(grouped ? { caption: isExtension ? '/selected_template "quoted argument" tail' : `selected live input ${update_id}`, media_group_id: "live-leader-group" }
-            : { text: isTemplate || isExtension ? '/selected_template "quoted argument" tail' : isContinue ? "/continue" : fault === "command" ? "/stop" : "selected live input" }) } }));
+            : { text: isTemplate || isExtension || fault === "forwarded-template-syntax" ? '/selected_template "quoted argument" tail' : isContinue ? "/continue" : fault === "command" ? "/stop" : "selected live input" }) } }));
         journal.appendBatch(selected);
         worker.signal(); await worker.waitForDrain();
         if (grouped) {
@@ -1202,14 +1196,13 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
         const afterFirst = journal.read();
         await click(`reroutenew:${rerouteId}:10`);
         if (!fault.startsWith("isolation-") && !isExtension && !["inactive", "command", "follower", "template-follower", "template-shadow", "continue-follower"].includes(fault)) await click(`reroute:${rerouteId}:10`);
-        const succeeded = !!guard || ["normal", "busy", "clock", "clock-busy", "apply-after", "receipt-lost", "template", "template-busy", "template-receipt-lost", "continue", "continue-busy", "continue-receipt-lost", "group", "group-busy", "group-receipt-lost", "isolation-neighbor", "profile-neighbor"].includes(fault);
+        const succeeded = !!guard || ["normal", "busy", "clock", "clock-busy", "apply-after", "receipt-lost", "template", "template-busy", "template-receipt-lost", "forwarded-template-syntax", "continue", "continue-busy", "continue-receipt-lost", "group", "group-busy", "group-receipt-lost", "isolation-neighbor", "profile-neighbor"].includes(fault);
         assert.equal(applications, isExtension || ["inactive", "command", "follower", "template-follower", "template-shadow", "continue-follower", "no-local", "canonical", "isolation-binding", "isolation-binding-late", "isolation-claim"].includes(fault) ? 0 : 1, JSON.stringify(harness.events));
         assert.equal(admissions, succeeded ? 1 : 0, JSON.stringify(harness.events));
         assert.equal(harness.telegramQueueStore.getQueuedItems().length, (busy ? 1 : 0) + (succeeded ? 1 : 0));
         assert.equal(originals.size, selectedIds.length + (grouped ? 1 : 0), "Original update handler is never replayed");
         if (grouped) assert.deepEqual(journal.read().entries.find(entry => entry.updateId === 150), unrelated,
           "Group continuation cannot consume or rewrite an unrelated deferred source");
-        assert.equal(f.store.list().length, 0, "Live chooser creates no legacy Restore operation");
         assert.equal(f.threads.listPendingCleanups().length, 0);
         assert.equal(effects.filter(method => method === "deleteForumTopic").length, prelaunch && !busy ? 1 : 0);
         assert.equal(effects.includes("closeForumTopic"), false);
@@ -1241,6 +1234,11 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
             assert.equal(turn.historyText, "continue"); assert.ok(!turn.historyText.includes("/continue"));
             assert.equal((journal.read().entries.find(entry => entry.updateId === 100)!.update.message as TestMessage).text, "/continue");
             assert.equal(harness.events.some(event => event.startsWith("abort") || event.startsWith("clear")), false);
+          }
+          if (fault === "forwarded-template-syntax") {
+            assert.match(turn.historyText, /\[forward\|from:alice\]/u);
+            assert.ok(turn.historyText.includes('/selected_template "quoted argument" tail'));
+            assert.doesNotMatch(turn.historyText, /Execute quoted argument/u);
           }
           if (isTemplate) {
             assert.ok(turn.historyText.includes("Execute quoted argument then quoted argument tail"), "Command owner expands args/frontmatter exactly once into admitted content");
@@ -1341,7 +1339,7 @@ for (const fault of ["idle", "local", "telegram", "all-source", "context-loss", 
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => fault !== "inactive",
         getLiveThreadTargets: () => [f.request.binding.target], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         },
         setCurrentLeaderIdentity(identity) {
           assert.ok(ledger.read().leases.length > 0); applications++; local.set(identity);
@@ -1435,7 +1433,7 @@ for (const fault of ["idle", "local", "telegram", "all-source", "context-loss", 
         assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), !issued || fault === "idle" || fault === "telegram");
         if (fault === "telegram") { assert.equal(harness.activeTurnRuntime.get()?.announceNextAbortOnEnd, undefined); assert.deepEqual(harness.activeTurnRuntime.get()?.target, old.target); }
         assert.equal(aborts, issued && fault !== "idle" ? 1 : 0); assert.equal(removals, reported ? 1 : 0);
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         delivery.resolve(); await flush(); await worker.stop(); globalThis.fetch = originalFetch;
         if (networkFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = networkFamily;
@@ -1484,7 +1482,7 @@ for (const mode of ["idle", "empty", "empty-all-source", "busy-no-abort", "teleg
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => mode !== "inactive",
         getLiveThreadTargets: () => [f.request.binding.target], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         },
         setCurrentLeaderIdentity(identity) {
           assert.ok(ledger.read().leases.length > 0); applications++; local.set(identity);
@@ -1630,7 +1628,7 @@ for (const mode of ["idle", "empty", "empty-all-source", "busy-no-abort", "teleg
           assert.equal(harness.bridgeRuntime.lifecycle.hasDispatchPending(), true); assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), true);
           assert.equal(harness.bridgeRuntime.lifecycle.getActiveToolExecutions(), 1);
         }
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         reply.resolve(); notice.resolve(); await settlement; await flush(); await worker.stop(); globalThis.fetch = originalFetch;
         if (networkFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = networkFamily;
@@ -1673,7 +1671,7 @@ for (const mode of ["idle", "busy-telegram", "busy-local", "empty", "all-source"
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => mode !== "inactive",
         getLiveThreadTargets: () => [f.request.binding.target], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         }, setCurrentLeaderIdentity(identity) {
           assert.ok(ledger.read().leases.length > 0); applications++; local.set(identity);
           if (mode === "source") originals.get(100)!.text = "/next";
@@ -1814,7 +1812,7 @@ for (const mode of ["idle", "busy-telegram", "busy-local", "empty", "all-source"
         }
         if (effects.includes("abort")) assert.ok(effects.indexOf("discard") < effects.indexOf("abort"));
         if (effects.includes("source-remove") && !empty) assert.ok(effects.indexOf("discard") < effects.indexOf("source-remove"));
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         reply.resolve(); await flush(); await worker.stop(); globalThis.fetch = originalFetch;
         if (networkFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = networkFamily;
@@ -1862,7 +1860,7 @@ for (const fault of ["current", "all-source", "source-before", "source-held", "n
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => fault !== "inactive",
         getLiveThreadTargets: () => [local.getTarget()!], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         }, setCurrentLeaderIdentity(identity) {
           applications++; local.set(identity);
           if (fault === "source-before") originals.get(100)!.text = "/name Azure";
@@ -1962,7 +1960,7 @@ for (const fault of ["current", "all-source", "source-before", "source-held", "n
         assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.hasDispatchPending(), true); assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.getActiveToolExecutions(), 1);
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         responseGate.resolve(); await flush(); await worker.stop(); globalThis.fetch = originalFetch; Date.now = originalNow;
         if (family === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = family;
@@ -2037,7 +2035,7 @@ for (const fault of ["current", "selected-clock", "clock-source", "clock-native"
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => fault !== "inactive",
         getLiveThreadTargets: () => [local.getTarget()!], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No borrowed legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         }, setCurrentLeaderIdentity(identity) { applications++; local.set(identity); },
         sendTextReply: rendered.sendTextReply,
         async sendInteractiveMessage(...args) { choosers.push(JSON.stringify(args[3])); return 500; },
@@ -2164,7 +2162,7 @@ for (const fault of ["current", "selected-clock", "clock-source", "clock-native"
         assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.hasDispatchPending(), true); assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.getActiveToolExecutions(), 1);
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         workGate.resolve(); responseGate.resolve(); await flush(); await worker.stop(); unregister(); globalThis.fetch = originalFetch;
         if (family === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = family;
@@ -2221,7 +2219,7 @@ for (const fault of ["current", "idle", "all-source", "media-source", "slash-pay
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => fault !== "inactive",
         getLiveThreadTargets: () => [local.getTarget()!], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No borrowed follower/Restore semantics"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         }, setCurrentLeaderIdentity(value) { applications++; local.set(value); },
         async processInbound() { assert.fail("Prepared text cannot borrow raw command media/inbound transformation semantics"); },
         async sendInteractiveMessage(...args) { choosers.push(JSON.stringify(args[3])); return 500; },
@@ -2347,7 +2345,7 @@ for (const fault of ["current", "idle", "all-source", "media-source", "slash-pay
         if (fault !== "idle") { assert.ok(harness.telegramQueueStore.getQueuedItems().includes(old)); assert.deepEqual(harness.activeTurnRuntime.get(), old); }
         assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.hasDispatchPending(), fault !== "idle"); assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), fault !== "idle");
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally { publication.resolve(); await flush(); await worker.stop(); unregister(); }
     }, fault === "follower" ? "follower" : "leader", true);
   });
@@ -2427,7 +2425,7 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
         getAdmissionJournalBinding: () => foreignProfile ? f.otherJournalKey : key, getSessionGeneration: () => generation, getCurrentLeaderEpoch: () => epoch,
         isContextActive: value => value === ctx && current, hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => true,
         getLiveThreadTargets: () => [local.getTarget()!], workspaceRestoreRecipient: { getSessionId: () => sessionId, getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy/follower borrowing"); } },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry() },
         async runWorkspaceOperation(input, action) { return operations.run(input, async () => {
           if (stage !== "none") { readAdmissions++; if (stage === "before") { entered.resolve(); await resume.promise; } }
           const result = await action();
@@ -2740,7 +2738,7 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
           "Read refusals may record diagnostics, never dispatch or publish UI/cleanup effects");
         assert.equal(ledger.read().leases.length, 0);
         assert.equal(readAdmissions, ["missing-collector", "context-before", "profile-before", "follower", "missing-veto"].includes(fault) ? 0 : 1);
-        assert.deepEqual(f.threads.listPendingCleanups(), []); assert.deepEqual(f.store.list(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
         if (mode === "issue") {
           const cleanup = fault === "delete-rejected" ? "failed" : fault === "delete-lost" ? "unknown" : "confirmed";
           if (observation?.status === "finished") {
@@ -2827,7 +2825,7 @@ for (const scenario of ["pre-dispatch", "pre-dispatch-protected", "current", "al
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => fault !== "inactive",
         getLiveThreadTargets: () => [local.getTarget()!], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         }, setCurrentLeaderIdentity(identity) {
           applications++;
           if (fault === "apply-lost") return;
@@ -2965,7 +2963,7 @@ for (const scenario of ["pre-dispatch", "pre-dispatch-protected", "current", "al
         assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.hasDispatchPending(), !clearBeforeDispatch); assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), !clearBeforeDispatch);
         assert.equal(harness.bridgeRuntime.lifecycle.getActiveToolExecutions(), clearBeforeDispatch ? 0 : 1);
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         responseGate.resolve(); await flush(); await worker.stop(); globalThis.fetch = originalFetch;
         if (family === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = family;
@@ -3020,7 +3018,7 @@ for (const fault of ["current", "source", "journal-source", "owner-source", "own
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => true,
         getLiveThreadTargets: () => [f.request.binding.target], workspaceRestoreRecipient: {
           getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         }, setCurrentLeaderIdentity(identity) {
           applications++; local.set(identity);
           if (fault === "source") originals.get(100)!.text = "/name changed";
@@ -3113,7 +3111,7 @@ for (const fault of ["current", "source", "journal-source", "owner-source", "own
         assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.hasDispatchPending(), true); assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.getActiveToolExecutions(), 1);
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         owner.resolve(); reply.resolve(); await flush(); await worker.stop(); globalThis.fetch = originalFetch;
         if (family === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = family;
@@ -3186,7 +3184,7 @@ for (const fault of ["normal", "busy", "all-source", "source", "journal-source",
         hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => fault !== "inactive",
         getLiveThreadTargets: () => [f.request.binding.target], workspaceRestoreRecipient: {
           getSessionId: () => sessionId, getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
         }, setCurrentLeaderIdentity(identity) {
           assert.ok(ledger.read().leases.length > 0); applications++; local.set(identity);
           if (fault === "source") originals.get(100)!.text = command === "start" ? "/help" : "/start";
@@ -3285,7 +3283,7 @@ for (const fault of ["normal", "busy", "all-source", "source", "journal-source",
         assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.hasDispatchPending(), true); assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), true);
         assert.equal(harness.bridgeRuntime.lifecycle.getActiveToolExecutions(), 1);
-        assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
+        assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
       } finally {
         preparation.resolve(); menuReply.resolve(); syncReply.resolve(); await flush(); await worker.stop(); globalThis.fetch = originalFetch;
         if (family === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = family;
@@ -3373,7 +3371,7 @@ for (const command of ["status", "model", "thinking", "queue", "settings"] as co
           hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => fault !== "inactive",
           getLiveThreadTargets: () => [f.request.binding.target], workspaceRestoreRecipient: {
             getSessionId: () => sessionId, getCwd: () => "/repo", getLeaderIdentity: local.getIdentity,
-            followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("No legacy IPC"); },
+            followerRegistry: Bus.createTelegramBusFollowerRegistry(),
           },
           setCurrentLeaderIdentity(identity) {
             assert.ok(ledger.read().leases.length > 0); applications++; local.set(identity);
@@ -3473,7 +3471,7 @@ for (const command of ["status", "model", "thinking", "queue", "settings"] as co
             assert.equal(harness.bridgeRuntime.lifecycle.isCompactionInProgress(), true);
             assert.equal(harness.bridgeRuntime.lifecycle.shouldFoldQueuedPromptsIntoHistory(), true);
           }
-          assert.deepEqual(f.store.list(), []); assert.deepEqual(f.threads.listPendingCleanups(), []);
+          assert.deepEqual(f.threads.listPendingCleanups(), []);
           f.assertOtherProfile();
         } finally {
           preparation.resolve(); delivery.resolve(); await flush(); await worker.stop();
@@ -3487,7 +3485,7 @@ for (const command of ["status", "model", "thinking", "queue", "settings"] as co
 }
 
 for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost", "donor-before", "donor-after", "donor-ack",
-  "missing-key", "profile-alias", "missing-cap", "registration", "journal-replaced", "payload-projection", "wrong-ack", "canonical-after-apply",
+  "missing-key", "profile-alias", "missing-cap", "legacy-restore-only", "registration", "journal-replaced", "payload-projection", "wrong-ack", "canonical-after-apply",
   "isolation-binding", "isolation-binding-late", "isolation-claim", "isolation-neighbor", "profile-neighbor", "profile-registration",
   "group", "group-busy", "group-release-lost", "group-donor-before", "group-donor-after",
   "cleanup-clear", "cleanup-old-work", "cleanup-tools", "cleanup-publication", "cleanup-unknown", "cleanup-after-work", "cleanup-after-claim",
@@ -3538,9 +3536,12 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
       const donorAfter = fault === "donor-after" || fault === "group-donor-after" || fault === "all-peer-donor-after";
       const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "admitted-follower", capabilities: [Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE,
         Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE,
+        ...(fault === "legacy-restore-only" ? ["workspace-restore-v1"] : []),
         ...(prelaunch ? [Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND, Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION] : []),
         ...(displayCase ? [Bus.TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE, Bus.TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT] : [])] });
-      const remoteProtocol = fault === "missing-cap" ? Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "admitted-follower", capabilities: [] }) :
+      const liveUnavailable = fault === "missing-cap" || fault === "legacy-restore-only";
+      const remoteProtocol = liveUnavailable ? Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "admitted-follower",
+        capabilities: fault === "legacy-restore-only" ? ["workspace-restore-v1"] : [] }) :
         fault === "prelaunch-peer-legacy" ? Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "reader-only", capabilities: protocol.capabilities.filter(cap => cap !== Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION) }) : protocol;
       const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "admitted-live-follower" });
       const sourceOptions = { path: join(root, "chooser-source.json"), profileName: "default", botIdentity };
@@ -3625,10 +3626,9 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
           async defaultHandle(update, context, execution) { if (update.update_id !== 50) recipientExecutions++; await recipientRoute.routeRuntime.handleUpdate(update, context, execution); },
         }); },
       });
-      const localOwner = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => ({
+      const localOwner = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => ({
         executor: { instanceId: "leader", leaderEpoch: "epoch" }, operatorUserId: 7, profileBindingKey: "profile-a:bot-a",
         cwd: recipientCwd, sessionId: "session", generation: 1, leaderProtocol: protocol }),
-        readRestoreIntent() { assert.fail("Live input cannot borrow legacy Restore proofs"); },
         readLiveRebindIntent: () => f.store.listLiveRebindings()[0], topicTargetStore: f.threads, getWorkspaceAdmission: () => ledger,
         registrationState: { ...registration, setRegistered(...args) { setters++; registration.setRegistered(...args);
           if (fault === "apply-lost" && !dropped) { dropped = true; throw new Error("Local apply reply lost"); } } },
@@ -3700,10 +3700,10 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         ...(displayCase ? { getDisplayTitle: target => f.threads.getWorkspaceBindingByTarget(target, "session")?.displayTitle ?? projectedTitle() } : {}),
         getAdmissionJournalBinding: () => sourceKey, getSessionGeneration: () => 1, getCurrentLeaderEpoch: () => callerEpoch,
         isContextActive: value => value === ctx && callerCurrent, runWorkspaceOperation,
-        hasWorkspaceRestoreAuthority: () => false, hasWorkspaceLiveRebindAuthority: () => true,
+        hasWorkspaceRestoreAuthority: () => fault === "legacy-restore-only", hasWorkspaceLiveRebindAuthority: () => true,
         getLiveThreadTargets: () => [f.request.binding.target],
         workspaceRestoreRecipient: { getSessionId: () => "leader-session", getCwd: () => "/leader", getLeaderIdentity: () => undefined,
-          followerRegistry: registry, async runFollower() { assert.fail("Live selection cannot call legacy Restore IPC"); },
+          followerRegistry: registry,
           liveFollower: {
             getJournalBindingKey(follower) {
               if (fault === "missing-key" || observing && fault === "cleanup-missing-journal") return undefined;
@@ -3919,7 +3919,14 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         assert.equal(setters, released || fault === "canonical-after-apply" ? 1 : 0, JSON.stringify(harness.events));
         assert.equal(recipientExecutions, released ? selectedIds.length : 0, JSON.stringify(harness.events));
         assert.equal(donorRemovals, released ? 1 : 0, "No donor CAS before exact peer release, no uncertain CAS replay");
-        assert.equal(appends, ["missing-key", "profile-alias", "missing-cap", "isolation-binding"].includes(fault) ? 0 : 1);
+        assert.equal(appends, liveUnavailable || ["missing-key", "profile-alias", "isolation-binding"].includes(fault) ? 0 : 1);
+        if (fault === "legacy-restore-only") {
+          assert.deepEqual(f.store.listLiveRebindings(), [], "A current live-rebind leader does not start a transfer for the old peer");
+          assert.deepEqual(source.read().entries.filter(entry => selectedIds.includes(entry.updateId)), beforeIsolation,
+            "Refusal preserves the exact donor source without selecting or rewriting it");
+          assert.deepEqual(registration.getTarget(), f.request.binding.target);
+          assert.equal(effects.some(method => method === "editForumTopic" || method === "deleteForumTopic" || method === "forwardMessage"), false);
+        }
         assert.equal(originals.size, selectedIds.length + (grouped ? 1 : 0), "Original route handler never replays");
         if (grouped) {
           assert.deepEqual(source.read().entries.find(entry => entry.updateId === 150), unrelated,
@@ -3945,7 +3952,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         } else assert.equal(f.store.listLiveRebindings().length, 0, "No canonical relocation from unknown/stale save authority");
         assert.deepEqual(source.read().entries.filter(entry => selectedIds.includes(entry.updateId)).map(entry => entry.updateId),
           !released || donorBefore ? selectedIds : [], "Donor CAS disposes the whole group or retains it whole without replay");
-        if (["missing-key", "profile-alias", "missing-cap"].includes(fault))
+        if (liveUnavailable || ["missing-key", "profile-alias"].includes(fault))
           assert.ok(harness.events.some(event => event.includes("recipient authority is unavailable. The message stays pending")), "Unavailable recipient refuses before selecting input");
         assert.equal(harness.events.some(event => event.startsWith("answer:Input queued")),
           released && !fault.startsWith("donor-") && !donorBefore && !donorAfter, "Unknown donor disposition is not reported as confirmed routing");
@@ -3987,7 +3994,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
           assert.equal(recipientJournal.read().entries.length, appends);
           assert.equal(recipientWorker.getState().preparedInputCount ?? 0, appends, "Saved recipient copies remain held, never dispatched to resolve conflict");
         }
-        assert.equal(f.store.list().length, 0); assert.deepEqual(f.threads.listPendingCleanups(), []);
+        assert.deepEqual(f.threads.listPendingCleanups(), []);
         assert.ok(!effects.includes("deleteForumTopic"), "This leaf grants no cleanup");
         if (cleanupCase) {
           observing = true;
@@ -4110,8 +4117,7 @@ import {
   createTelegramWorkspaceAdmissionLedger,
   TelegramWorkspaceAdmissionError,
 } from "../lib/workspace-admission.ts";
-import { createTelegramWorkspaceOperationRuntime, createTelegramWorkspaceExternalProtectionCapture } from "../lib/workspace-retirement.ts";
-import { createTelegramBusLeaderRuntime } from "../lib/bus-leader.ts";
+import { createTelegramWorkspaceOperationRuntime } from "../lib/workspace-retirement.ts";
 
 import { createRouteHarness, type RouteHarnessOptions, type TestContext, type TestModel,
   type TestMessage, type TestCallbackQuery, type TestUpdate, type TestUser } from "./fixtures/routing.ts";
@@ -8287,82 +8293,6 @@ for (const restart of [false, true]) {
   });
 }
 
-for (const scenario of ["ready", "adopted", "routed", "issued", "multi-partial", "multi-all", "gated", "publication-before", "tampered", "no-port", "foreign"] as const) {
-  test(`Cold retained abandonment ends only an unsent ready Restore without historical UI (${scenario})`, async () => {
-    await fixture(async ({ store, threads, auth, path }) => {
-      const options = { path: `${path}.restore-history`, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:restore-history" }) };
-      const binding = Journal.createTelegramUpdateJournalBindingKey(options);
-      const journal = Journal.createTelegramUpdateJournalStore(options);
-      const sourceIds = scenario.startsWith("multi") ? [123, 124] : [123];
-      journal.appendBatch(sourceIds.map(id => ({ update_id: id, message: { message_id: id, message_thread_id: 42,
-        chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: `restore original ${id}` } })));
-      const request = { operationId: "history-restore", binding: threads.listWorkspaceBindings()[0]!, owner: threads.list()[0]!,
-        target: { chatId: 7, threadId: 42 }, source: { journalBindingKey: binding, updateIds: sourceIds } };
-      let retained = store.issueRecipient((await store.commit(request, auth))!, recipient("leader"), auth)!.intent;
-      if (scenario !== "issued") retained = store.confirmReady(retained, recipient("leader"), auth)!;
-      if (scenario === "routed") retained = store.issueRouting(retained, auth)!.intent;
-      const records = structuredClone(threads.list()), bindings = structuredClone(threads.listWorkspaceBindings());
-      // Supplied precondition: exact abandonment was committed before startup. This is not a live UI grant or actual interrupted startup.
-      for (const entry of journal.read().entries) {
-        if (scenario === "multi-partial" && entry.updateId === 124) continue;
-        journal.abandonPending({ journalBindingKey: binding, entry, operatorAuthorityId: "telegram-owner:7", isCurrent: () => true });
-      }
-      if (scenario === "tampered") {
-        const retention = journal.inspectAbandonedPending(123)!.retainedPath;
-        const copy = JSON.parse(await readFile(retention, "utf8"));
-        copy.entry.update.message.text = "changed"; await writeFile(retention, JSON.stringify(copy));
-      }
-      let failRetire = scenario === "publication-before";
-      const restoreStore: Threads.TelegramWorkspaceRestore = { ...store, retireAbandoned(expected, ids, authority) {
-        if (failRetire) { failRetire = false; throw new Error("fixture Restore publication interrupted"); }
-        return store.retireAbandoned(expected, ids, authority);
-      } };
-      const harness = createRouteHarness({ threadStore: threads, instanceId: "leader", getSessionGeneration: () => 1,
-        ...(scenario === "no-port" ? {} : { inspectRestoreSourceAbandonment(id: number) {
-          const proof = journal.inspectAbandonedPending(id);
-          return scenario === "foreign" && proof ? { ...proof, operatorAuthorityId: "telegram-owner:8" } : proof;
-        } }),
-        configStore: { get: () => ({} as never), getAllowedUserId: () => 7, persistAllowedUserId: async () => true, persist: async () => undefined },
-        getAdmissionJournalBinding: () => binding, getCurrentLeaderEpoch: () => scenario === "adopted" ? "next-epoch" : "epoch",
-        isContextActive: () => true, getWorkspaceRestoreStore: () => restoreStore, hasWorkspaceRestoreAuthority: () => scenario !== "gated",
-        async sendInteractiveMessage() { assert.fail("A held Restore original cannot publish a chooser"); },
-        async editInteractiveMessage() { assert.fail("Cold abandonment cannot reopen historical UI"); },
-        async runWorkspaceOperation(_input, operation) { return operation(); },
-        async callApi() { assert.fail("Cold abandonment cannot mutate Threads"); },
-        async deleteMessage() { assert.fail("Cold abandonment cannot delete messages"); } });
-      const executed: number[] = [];
-      const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
-        journal, getJournalBindingKey: () => binding, hasAuthority: () => true,
-        onUpdateCompleted: (id, ctx, key) => harness.routeRuntime.onUpdateCompleted(id, ctx, key),
-        async shouldReviewHistoricalInput(entry, ctx, signal) {
-          if (store.list().some(intent => intent.request.source.updateIds.includes(entry.updateId))) return true;
-          return harness.routeRuntime.shouldReviewHistoricalInput(entry, ctx, signal);
-        },
-        async defaultHandle(update, ctx, execution) { executed.push(update.update_id); await harness.routeRuntime.handleUpdate(update, ctx, execution); },
-      });
-      const wake = async (id: number) => {
-        journal.appendBatch([{ update_id: id, callback_query: { id: `restore-history-${id}`, from: { id: 7, is_bot: false },
-          data: "reroutecancel:history:open", message: { message_id: 500, message_thread_id: 10, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain(); await harness.routeRuntime.waitForRestoreSettlement();
-      };
-      try {
-        worker.start({ cwd: "/repo" }); await worker.waitForDrain();
-        assert.deepEqual(store.list(), [retained], "Startup and source absence alone never retire Restore");
-        assert.equal(worker.getState().historicalClaimCount ?? 0, scenario === "multi-partial" ? 1 : 0);
-        await wake(200);
-        if (scenario === "publication-before") { assert.deepEqual(store.list(), [retained]); await wake(201); }
-        const recovered = ["ready", "adopted", "multi-all", "publication-before"].includes(scenario);
-        assert.deepEqual(store.list(), recovered ? [] : [retained]);
-        assert.deepEqual(threads.list(), records);
-        assert.deepEqual(threads.listWorkspaceBindings(), bindings);
-        assert.equal(journal.read().operatorDispositions?.filter(item => item.updateId === 123).length, 1);
-        assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
-        assert.ok(executed.every(id => id >= 200));
-      } finally { await worker.stop(); }
-    });
-  });
-}
-
 /** All-command temporary-Thread scenarios with shared native setup and behavior-specific assertions. */
 const ALL_COMMAND_SCENARIOS = {
   // Creation, presentation and authority
@@ -8393,20 +8323,6 @@ const ALL_COMMAND_SCENARIOS = {
     "cleanup-proof-lost", "cleanup-delete-fails", "membership-cold", "membership-before", "membership-after",
     "membership-media-group", "membership-text-real-gate",
   ],
-  // Restore, siblings, local/queue proofs and full slots
-  restore: [
-    "restore-sibling-follower", "restore-sibling-follower-ipc", "restore-sibling-follower-ipc-down",
-    "restore-sibling-follower-ipc-worker", "restore-sibling-follower-ipc-lost-reply",
-    "restore-sibling-follower-ipc-worker-lost-reply", "restore-sibling-follower-ipc-apply-before-reply",
-    "restore-sibling-follower-ipc-apply-after-reply", "restore-sibling-follower-ipc-inspect-after-reply",
-    "restore", "restore-sibling", "restore-sibling-authority-lost",
-    "restore-sibling-sticker", "restore-sibling-before", "restore-sibling-restart", "restore-sibling-cold-successor", "restore-sibling-from-prompt",
-    "restore-sibling-from-prompt-completed", "restore-sibling-from-prompt-forward-first",
-    "restore-sibling-from-prompt-restore-first", "restore-sibling-from-prompt-forward-first-authority-lost",
-    "restore-full-slots", "restore-sibling-after-forward", "restore-local-before", "restore-local-after",
-    "restore-local-no-proof", "restore-queue-continue", "restore-local-compact", "restore-queue-before",
-    "restore-queue-after", "restore-queue-no-proof", "restore-queue-cold",
-  ],
 } as const;
 type AllCommandScenario = (typeof ALL_COMMAND_SCENARIOS)[keyof typeof ALL_COMMAND_SCENARIOS][number] |
   "visibility-local" | "visibility-follower-ipc-worker" | "visibility-follower-ipc-worker-lost-reply";
@@ -8414,18 +8330,6 @@ type AllCommandScenario = (typeof ALL_COMMAND_SCENARIOS)[keyof typeof ALL_COMMAN
 function createAllCommandFixture(scenario: AllCommandScenario,
   { threads, open, path }: Parameters<Parameters<typeof fixture>[0]>[0], journalPath = `${path}.all`, expiryClock?: () => number, commandText?: string) {
   const asFollower = scenario.includes("-follower"), realIpc = scenario.includes("-ipc"), drainRecipient = scenario.includes("-worker"), loseDeliveryReply = scenario.includes("-lost-reply");
-  const restoreReplyBoundary = scenario === "restore-sibling-follower-ipc-apply-before-reply" ? "before" :
-    scenario === "restore-sibling-follower-ipc-apply-after-reply" || scenario === "restore-sibling-follower-ipc-inspect-after-reply" ? "after" : undefined;
-  const restoreModes: Array<{ mode: "apply" | "inspect"; generation: string }> = [];
-  const restoreReplyGates = new Map<"apply" | "inspect", { wait: Promise<void>; release: () => void; finished: Promise<void>; finish: () => void }>();
-  const heldRestoreModes: Array<"apply" | "inspect"> = restoreReplyBoundary ? ["apply"] : [];
-  if (scenario.endsWith("-inspect-after-reply")) heldRestoreModes.push("inspect");
-  for (const mode of heldRestoreModes) {
-    let release!: () => void, finish!: () => void;
-    const wait = new Promise<void>(resolve => { release = resolve; });
-    const finished = new Promise<void>(resolve => { finish = resolve; });
-    restoreReplyGates.set(mode, { wait, release, finished, finish });
-  }
   const options = { path: journalPath, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:all" }),
     ...(expiryClock ? { getNowMs: expiryClock } : {}) };
   const bindingKey = Journal.createTelegramUpdateJournalBindingKey(options);
@@ -8434,20 +8338,16 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dirname(path), "journals.transaction")) });
   const journal = resolve()!.journal;
   if (expiryClock) journal.routingInputs = Journal.createTelegramUpdateJournalStore(options).routingInputs;
-  const queuedCommand = scenario === "visibility-local" || scenario.startsWith("restore-queue-") || scenario.startsWith("restore-sibling-from-prompt") ||
-    scenario === "membership-media-group" || scenario === "membership-text-real-gate";
-  const queueOwnedRestore = queuedCommand || scenario === "restore-sibling-after-forward";
-  const selectedRestoreUpdateId = scenario.startsWith("restore-sibling-from-prompt") || scenario === "restore-sibling-after-forward" ? 150 : 123;
+  const queuedCommand = scenario === "visibility-local" || scenario === "membership-media-group" || scenario === "membership-text-real-gate";
   const expired = scenario.startsWith("expired");
   // Cancel needs fresh-cancellation evidence: the command must arrive after the worker's first snapshot.
-  const arrivesLive = !!expiryClock || scenario.startsWith("visibility") || scenario.startsWith("cancel") || scenario.startsWith("cleanup-") || scenario.endsWith("-retry") || scenario.endsWith("-restart") || scenario.startsWith("restore-sibling-from-prompt") ||
+  const arrivesLive = !!expiryClock || scenario.startsWith("visibility") || scenario.startsWith("cancel") || scenario.startsWith("cleanup-") || scenario.endsWith("-retry") || scenario.endsWith("-restart") ||
     scenario === "membership-media-group" || scenario === "membership-text-real-gate" || scenario === "forward-prompt-then-cancel";
   const appendOriginal = () => journal.appendBatch([{ update_id: 123, message: { message_id: 12,
     date: Math.floor(Date.now() / 1000) - (expired ? 7200 : 0), chat: { id: 7, type: "private" },
-    from: { id: scenario === "foreign-sender" ? 8 : 7, is_bot: false }, text: commandText ?? (queuedCommand ? "/continue" : scenario === "restore-local-compact" ? "/compact" : "/start") } }]);
+    from: { id: scenario === "foreign-sender" ? 8 : 7, is_bot: false }, text: commandText ?? (queuedCommand ? "/continue" : "/start") } }]);
   if (!arrivesLive) appendOriginal();
   const store = open();
-  let acceptancePublications = 0, queuePublicationFault = scenario === "restore-queue-cold";
   let membershipFault = scenario === "membership-before" || scenario === "membership-after";
   let cancellationFault = scenario === "cancel-marker-before" || scenario === "cancel-marker-after" || scenario === "cancel-marker-no-proof";
   let issueFault = scenario.endsWith("-issue-before") || scenario.endsWith("-issue-after");
@@ -8458,26 +8358,6 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     return open({ onPublicationBoundary(point) {
       if (point === (scenario.endsWith("-issue-after") ? "after-rename" : "after-write-before-rename")) throw new Error("Fixture Forward issuance publication interrupted");
     } }).recordTemporaryThreadForwardIssued(expected, input, authority);
-  }, recordSourceAcceptance(expected: Threads.TelegramWorkspaceRestoreIntent,
-    evidence: Threads.TelegramWorkspaceRestoreSourceAcceptance, authority: Threads.TelegramWorkspaceRestoreAuthority) {
-    acceptancePublications++;
-    assert.equal(evidence.updateId, selectedRestoreUpdateId);
-    assert.equal(evidence.kind, asFollower ? "forwarded" : queueOwnedRestore ? "queued" : "completed");
-    assert.equal(journal.read().entries.find(value => value.updateId === selectedRestoreUpdateId)?.state, queueOwnedRestore ? "queued" : "pending",
-      "local execution reports acceptance before source disposal");
-    assert.equal(evidence.sourceSha256, Journal.createTelegramUpdateJournalEntryDigest(journal.read().entries.find(value => value.updateId === selectedRestoreUpdateId)!).sourceSha256);
-    if (scenario === "restore-local-no-proof" || scenario === "restore-queue-no-proof") return expected;
-    if (scenario === "restore-queue-before" || scenario === "restore-queue-after" || queuePublicationFault) return open({ onPublicationBoundary(point) {
-      if (point === (scenario === "restore-queue-after" ? "after-rename" : "after-write-before-rename")) {
-        throw new Error("Fixture command queued acceptance interrupted");
-      }
-    } }).recordSourceAcceptance(expected, evidence, authority);
-    if (scenario === "restore-local-before" || scenario === "restore-local-after" || scenario === "restore-sibling-before") return open({ onPublicationBoundary(point) {
-      if (point === (scenario === "restore-local-after" ? "after-rename" : "after-write-before-rename")) {
-        throw new Error("Fixture local acceptance publication interrupted");
-      }
-    } }).recordSourceAcceptance(expected, evidence, authority);
-    return store.recordSourceAcceptance(expected, evidence, authority);
   }, recordTemporaryThreadInput(expected: Threads.TelegramTemporaryThreadEntry, input: Threads.TelegramTemporaryThreadInput,
     authority: Threads.TelegramWorkspaceRestoreAuthority) {
     if (membershipFault) return open({ onPublicationBoundary(point) {
@@ -8507,29 +8387,24 @@ function createAllCommandFixture(scenario: AllCommandScenario,
   const apiCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
   let temporaryAuthority = scenario !== "authority-off";
   const edits: string[] = [];
-  let leaderIdentity: { target: Queue.TelegramQueueTarget; slot?: string; threadName?: string } =
-    { slot: "A", target: { chatId: 7, threadId: 10 }, threadName: "Atlas" };
   const followerProtocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "fixture",
-    capabilities: [Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE, Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION] });
+    capabilities: [Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION] });
   const followerRegistry = Bus.createTelegramBusFollowerRegistry();
   const chooserOwnership = Ownership.createTelegramBusMessageOwnershipRuntime({ instanceId: asFollower ? "leader-a" : "old",
     getProfileKey: () => "profile-a:bot-a", listFollowers: followerRegistry.list });
   const forwardedSources: number[] = [];
-  // Real IPC: a leader-side controller/forwarder over a Unix socket to a real follower receiver and durable recipient journal.
   const followerSocket = Bus.getTelegramBusFollowerSocketPath("old", dirname(path));
   const recipientJournal = Journal.createTelegramUpdateJournalStore({ ...options, path: `${path}.recipient` });
   const followerRegistration = createTelegramBusFollowerRegistrationState();
-  let followerAuthorityCurrent = true, followerContextGeneration = 1;
   const ipcCtx: TestContext = { cwd: "/repo" };
   const ipcStore = Threads.createTelegramTopicTargetStore({ path, canPersist: () => false });
-  const ipcRestore = ipcStore.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64) });
   const followerExecutions: number[] = [], admittedIds: number[] = [];
   let onFollowerAdmitted: (() => void) | undefined;
   let releaseDeliveryReply: (() => void) | undefined;
   const deliveryReplyGate = new Promise<void>(resolve => { releaseDeliveryReply = resolve; });
   const followerHarness = drainRecipient ? createRouteHarness({ threadStore: ipcStore, instanceId: "old",
     getAdmissionJournalBinding: () => Journal.createTelegramUpdateJournalBindingKey({ ...options, path: `${path}.recipient` }),
-    isContextActive: () => followerAuthorityCurrent,
+    isContextActive: () => true,
     ...(scenario.startsWith("visibility") ? { async downloadFile(_fileId: string, fileName: string) {
       const target = `${path}.${fileName}${fileName.endsWith(".jpg") ? ".png" : ""}`;
       await writeFile(target, fileName.endsWith(".jpg") ?
@@ -8538,8 +8413,8 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     } } : {}),
     configStore: { get: () => ({} as never), getAllowedUserId: () => 7, persistAllowedUserId: async () => true, persist: async () => undefined } }) : undefined;
   const followerWorker = followerHarness ? Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
-    journal: recipientJournal, hasAuthority: () => followerAuthorityCurrent,
-    isContextCurrent: ctx => ctx === ipcCtx && followerAuthorityCurrent,
+    journal: recipientJournal, hasAuthority: () => true,
+    isContextCurrent: ctx => ctx === ipcCtx,
     getJournalBindingKey: () => Journal.createTelegramUpdateJournalBindingKey({ ...options, path: `${path}.recipient` }),
     getQueueOwnerIdentity: () => ({ instanceId: "old", processId: process.pid,
       processBirthId: `${process.pid}:visibility-follower`, sessionGeneration: 1 }),
@@ -8547,27 +8422,11 @@ function createAllCommandFixture(scenario: AllCommandScenario,
       if (update.message) followerExecutions.push(update.update_id);
       await followerHarness.routeRuntime.handleUpdate(update, ctx, execution);
     } }) : undefined;
-  const ipcHandler = realIpc ? createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", registrationState: followerRegistration,
-    topicTargetStore: ipcStore, getWorkspaceAdmission: () => queueAdmission,
-    readRestoreIntent: id => ipcRestore.list().find(value => value.request.operationId === id),
-    getContextAuthority: () => followerAuthorityCurrent ? { profileBindingKey: "profile-a:bot-a", operatorUserId: 7,
-      executor: { instanceId: "leader-a", leaderEpoch: "epoch" }, sessionId: "session", cwd: "/repo", generation: followerContextGeneration,
-      leaderProtocol: followerProtocol } : undefined }) : undefined;
   const forwardedIds = (): number[] => drainRecipient ? admittedIds : realIpc ? recipientJournal.read().entries.map(entry => entry.updateId).sort((left, right) => left - right) : forwardedSources;
   const ipcAdmission = createTelegramBusFollowerDurableAdmissionRuntime({ journal: recipientJournal, signalWorker() { followerWorker?.signal(); } });
   const ipcReceiver = realIpc ? createTelegramBusForwardedUpdateReceiverRuntime({ socketPath: followerSocket, instanceId: "old",
     getAuthSecret: () => "ipc-secret", getRegistrationGeneration: followerRegistration.getGeneration,
-    getRecipientBindingKey: () => "manual:old", getContext: () => ipcCtx, isWorkspaceRestoreEnabled: () => true,
-    async handleWorkspaceRestore(input) {
-      restoreModes.push({ mode: input.mode, generation: input.registrationGeneration });
-      const gate = restoreReplyGates.get(input.mode);
-      try {
-        if (gate && restoreReplyBoundary === "before") await gate.wait;
-        const result = await ipcHandler!(input, ipcCtx);
-        if (gate && restoreReplyBoundary === "after") await gate.wait;
-        return result;
-      } finally { gate?.finish(); }
-    },
+    getRecipientBindingKey: () => "manual:old", getContext: () => ipcCtx,
     durableAdmission: { async admit(envelope, context) {
       const accepted = await ipcAdmission.admit(envelope, context);
       if (envelope.kind === "leader.forwardMessage") {
@@ -8577,21 +8436,11 @@ function createAllCommandFixture(scenario: AllCommandScenario,
       }
       return accepted;
     } } }) : undefined;
-  const ipcRunFollower = realIpc ? Bus.createTelegramBusWorkspaceRestoreController({ getFollower: followerRegistry.get,
-    localProtocolIdentity: followerProtocol, getAuthSecret: () => "ipc-secret", timeoutMs: restoreReplyBoundary ? 500 : undefined,
-    createRequestId: (() => { let n = 0; return () => `ipc-${++n}`; })() }) : undefined;
   const ipcForwarder = realIpc ? Bus.createTelegramBusForeignOwnedUpdateForwarder<TestContext, Updates.TelegramMessageReactionUpdated,
     TestCallbackQuery, TestMessage>({ socketPath: followerSocket, createRequestId: (() => { let n = 0; return () => `ipc-forward-${++n}`; })(),
     getAuthSecret: () => "ipc-secret", timeoutMs: loseDeliveryReply ? 500 : undefined }) : undefined;
   const followerDeps = asFollower ? {
     hasWorkspaceRestoreAuthority: () => true,
-    workspaceRestoreRecipient: { getSessionId: () => "leader-session", getCwd: () => "/leader", getLeaderIdentity: () => undefined,
-      followerRegistry, async runFollower(input: Parameters<NonNullable<typeof ipcRunFollower>>[0]) {
-        if (ipcRunFollower) return ipcRunFollower(input);
-        const live = followerRegistry.get(input.instanceId)!;
-        return { operationId: input.operationId, recipient: { kind: "follower" as const, instanceId: live.instanceId, sessionId: input.sessionId,
-          generation: live.registrationGeneration! }, target: input.target, slot: input.slot, ready: true };
-      } },
     getTargetOwnership: (candidate: Queue.TelegramQueueTarget) => Bus.getTelegramFollowerTargetOwnership({ target: candidate,
       currentInstanceId: "leader-a", followers: followerRegistry.list(), activeThreadRecords: threads.list() }),
     foreignOwnedUpdateForwarder: ipcForwarder ?? { async forwardMessage(input: { message: TestMessage; ownership: { recipientBindingKey?: string } }) {
@@ -8607,12 +8456,6 @@ function createAllCommandFixture(scenario: AllCommandScenario,
   if (asFollower) followerRegistry.register({ instanceId: "old", sessionId: "session", cwd: "/repo", slot: "A", target: { chatId: 7, threadId: 10 },
     registrationGeneration: "fresh", protocol: followerProtocol, busSocketPath: followerSocket, profileKey: "manual:old", connectedAtMs: 1 });
   followerRegistration.setRegistered(true, { chatId: 7, threadId: 10 }, { slot: "A", generation: "fresh", leaderProtocol: followerProtocol });
-  const restoreDeps = asFollower ? followerDeps : scenario.startsWith("restore") ? {
-    hasWorkspaceRestoreAuthority: () => true,
-    setCurrentLeaderIdentity(identity: typeof leaderIdentity) { leaderIdentity = structuredClone(identity); },
-    workspaceRestoreRecipient: { getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: () => leaderIdentity,
-      followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("A leader Restore uses no follower IPC"); } },
-  } : {};
   const queueAdmission = createTelegramWorkspaceAdmissionLedger({ path: `${path}.queue-admission`, profileKey: "profile-a:bot-a",
     owner: { processId: process.pid, processBirthId: `${process.pid}:temp-queue` }, getProcessLiveness: () => "alive" });
   const queueOperations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => queueAdmission });
@@ -8627,7 +8470,7 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     getAdmissionJournalBinding: () => bindingKey, getCurrentLeaderEpoch: () => temporaryAuthority ? "epoch" : undefined, isContextActive: () => true,
     getLiveThreadTargets: () => liveTargets, getWorkspaceRestoreStore: () => restoreStore,
     getMessageOwnership: chooserOwnership.getForwardOwnership,
-    ...restoreDeps,
+    ...followerDeps,
     temporaryThreadCleanupDelayMs: scenario === "cleanup-new-input" ? 400 :
       ["cleanup-census-blocks", "cleanup-authority-loss", "cleanup-proof-lost"].includes(scenario) ? 150 : 50,
     inspectTemporaryThreadSources(target) {
@@ -8644,18 +8487,6 @@ function createAllCommandFixture(scenario: AllCommandScenario,
       return observed;
     },
     inspectRoutingInputGroupExpiry(input) { return journal.routingInputs?.inspectGroupExpiry(input.updateIds); },
-    inspectRestoreSourceCompletion(expected) {
-      assert.equal(expected.journalBindingKey, bindingKey);
-      const proof = resolve()!.journal.inspectSourceCompletion({ updateId: expected.updateId,
-        sourceSha256: expected.sourceSha256, completionSha256: expected.completionSha256 });
-      return proof ? { ...proof, journalBindingKey: bindingKey } : undefined;
-    },
-    inspectRestoreQueuedReceipt(expected) {
-      assert.ok(queueAdmission.read().leases.length > 0);
-      assert.equal(expected.journalBindingKey, bindingKey);
-      return resolve()!.journal.inspectQueuedReceipt({ queueKind: expected.queueKind, receiptId: expected.receiptId,
-        sourceUpdateIds: [...expected.sourceUpdateIds], queueOwner: { ...expected.queueOwner } });
-    },
     async callApi(method, body, options) {
       if (["closeForumTopic", "deleteForumTopic"].includes(method) && body.message_thread_id === 55) {
         assert.equal(restoreStore.listTemporaryThreads()[0]?.cleanupIssued, true, "durable issuance precedes every temporary cleanup API call");
@@ -8695,12 +8526,15 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     ...(expiryClock ? { getNowMs: expiryClock, spendHistoricalInput: true,
       expireRoutingInput: (source, ctx, signal) => harness.routeRuntime.expireRoutingInput(source, ctx, signal) } : {}),
     ...(reviewHistorical ? { shouldReviewHistoricalInput: (entry, ctx, signal) => harness.routeRuntime.shouldReviewHistoricalInput(entry, ctx, signal) } : {}), getJournalBindingKey: () => bindingKey, hasAuthority: () => true,
-    getQueueOwnerIdentity: queueOwnedRestore || commandText !== undefined ? () => ({ instanceId: "old", processId: process.pid,
+    getQueueOwnerIdentity: queuedCommand || commandText !== undefined ? () => ({ instanceId: "old", processId: process.pid,
       processBirthId: `${process.pid}:temp-queue`, sessionGeneration: 1 }) : undefined,
-    beforeQueueReceiptPublished: queueOwnedRestore ? harness.routeRuntime.beforeQueueReceiptPublished : undefined,
-    onQueueReceiptCommitted: queueOwnedRestore ? (receipt, ctx) => harness.routeRuntime.onQueueReceiptCommitted(receipt, ctx) : undefined,
-    onQueueReceiptCompleted: harness.routeRuntime.onQueueReceiptCompleted,
-    onUpdateCompleted: (id, ctx, key) => { completedHints.push(id); harness.routeRuntime.onUpdateCompleted(id, ctx, key); },
+    beforeQueueReceiptPublished: harness.routeRuntime.prepareHeldQueueReceipt,
+    onQueueReceiptCompleted: (receipt, ctx) =>
+      harness.routeRuntime.onTemporaryInputCompleted(receipt.sourceUpdateIds, ctx, receipt.journalBindingKey),
+    onUpdateCompleted: (id, ctx, key) => {
+      completedHints.push(id);
+      harness.routeRuntime.onTemporaryInputCompleted([id], ctx, key);
+    },
     recordRuntimeEvent: (category, error, details) => harness.events.push(`worker:${category}:${String(error)}:${JSON.stringify(details)}`),
     async defaultHandle(update, ctx, execution) { workerContext = ctx; await harness.routeRuntime.handleUpdate(update, ctx, execution); } });
   let worker = createWorker();
@@ -8727,7 +8561,7 @@ function createAllCommandFixture(scenario: AllCommandScenario,
       chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, ...(typeof content === "string" ? { text: content } : content) } }]);
     worker.signal(); await worker.waitForDrain();
   };
-  const handOffQueuedInput = async (updateId = selectedRestoreUpdateId) => {
+  const handOffQueuedInput = async (updateId: number) => {
     assert.ok(workerContext);
     const items = harness.telegramQueueStore.getQueuedItems();
     const item = items.find(value => value.admissionReceipts?.some(receipt => receipt.sourceUpdateIds.includes(updateId)));
@@ -8755,16 +8589,15 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     assert.deepEqual(admittedIds, [123], "the real receiver accepted exactly the selected message before the IPC reply was lost");
     if (drainRecipient) assertFollowerExecution();
     else assert.deepEqual(recipientJournal.read().entries.map(entry => entry.updateId), [123], "accepted recipient custody survives the lost reply");
-    assert.equal(acceptancePublications, 0, "missing ACK is not leader acceptance proof");
     assert.deepEqual([123, 150].map(id => journal.read().entries.find(entry => entry.updateId === id)?.state), ["pending", "pending"]);
-    assert.equal(journal.inspectAbandonedPending(150), undefined, "unknown Restore never cancels a sibling");
+    assert.equal(journal.inspectAbandonedPending(150), undefined, "unknown Forward never cancels a sibling");
     assert.equal(harness.events.includes("status-menu"), false, "the leader never executes the follower's command");
     assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
     assert.equal(store.listTemporaryThreads().length, 1);
     assert.deepEqual(deletions(), []);
     await click(cancelOf(1), 502);
     await sleep(150); await harness.routeRuntime.waitForRestoreSettlement();
-    assert.ok(journal.inspectAbandonedPending(150), "an independent sibling stays cancellable at its chooser's leader publisher even after the target becomes follower-owned");
+    assert.ok(journal.inspectAbandonedPending(150), "an independent sibling stays cancellable at its original chooser");
     assert.equal(journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending", "the issued but unacknowledged source stays protected");
     assert.equal(journal.inspectAbandonedPending(123), undefined);
     assert.equal(store.listTemporaryThreads().length, 1);
@@ -8776,17 +8609,13 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     assert.equal(journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending", "a reply released after client timeout cannot settle the leader source");
     assert.deepEqual(deletions(), []);
   };
-  const fullSlots = scenario === "restore-full-slots" || scenario === "restore-sibling-cold-successor" || restoreReplyBoundary !== undefined;
-  if (fullSlots) for (let index = 1; index < 26; index++) threads.upsertWorkspaceBinding({
-    ...Threads.createTelegramWorkspaceBindingIdentity(`/repo/${index}`, index, `session-${index}`)!, target: { chatId: 7, threadId: 100 + index },
-    slot: String.fromCharCode(65 + index), threadName: `Thread ${index}`, journalBindingKeys: [`manual:${index}`], journalBindingsComplete: true, updatedAtMs: 1 });
 
   // Accessors keep restart and fault witnesses on the live closure, never a copied worker or harness.
   return {
     admittedIds, apiCalls, assertFollowerExecution, assertLostDeliveryProtection, bindingKey, cancelOf, choosers,
     click, completedHints, createHarness, createWorker, creations, deletions, drainRecipient, edits,
-    followerHarness, followerWorker, followerRegistration, followerRegistry, forwardedIds, fullSlots, handOffQueuedInput, handOffFollowerQueuedInput, journal, liveTargets, loseDeliveryReply, open,
-    options, path, queueAdmission, queuedCommand, recipientJournal, resolve, restoreModes, restoreReplyBoundary,
+    followerHarness, followerWorker, followerRegistry, forwardedIds, handOffQueuedInput, handOffFollowerQueuedInput, journal, liveTargets, loseDeliveryReply, open,
+    options, path, recipientJournal, resolve,
     routeOf, sleep, store, threads, typeInTab,
     set forwardFails(value: boolean) { forwardFails = value; },
     /** Diagnostic snapshot for cross-process assertions. */
@@ -8799,59 +8628,50 @@ function createAllCommandFixture(scenario: AllCommandScenario,
       for (const started = Date.now(); !done() && Date.now() - started < timeoutMs;) await sleep(20);
       await harness.routeRuntime.waitForRestoreSettlement();
     },
-    renewFollowerRegistration() {
-      const live = followerRegistry.get("old")!;
-      followerContextGeneration++;
-      // Supplied same-session startup publication, not proof of actual Pi host ordering.
-      followerRegistry.register({ ...live, target: { chatId: 7, threadId: 55 }, registrationGeneration: "successor" });
-      followerRegistration.setRegistered(true, { chatId: 7, threadId: 55 }, { slot: "A", generation: "successor", leaderProtocol: followerProtocol });
-    },
-    async releaseRestoreReply(mode: "apply" | "inspect") {
-      const gate = restoreReplyGates.get(mode);
-      assert.ok(gate, "the exact Restore RPC boundary was held");
-      gate.release(); await gate.finished; restoreReplyGates.delete(mode);
-    },
     set onFollowerAdmitted(value: typeof onFollowerAdmitted) { onFollowerAdmitted = value; },
-    get acceptancePublications() { return acceptancePublications; },
     get callbackId() { return callbackId; },
     set callbackId(value: typeof callbackId) { callbackId = value; },
     get cancellationFault() { return cancellationFault; },
     set cancellationFault(value: typeof cancellationFault) { cancellationFault = value; },
     get harness() { return harness; },
     set harness(value: typeof harness) { harness = value; },
-    get leaderIdentity() { return leaderIdentity; },
     get membershipFault() { return membershipFault; },
     set membershipFault(value: typeof membershipFault) { membershipFault = value; },
     get proofLost() { return proofLost; },
     set proofLost(value: typeof proofLost) { proofLost = value; },
-    get queuePublicationFault() { return queuePublicationFault; },
-    set queuePublicationFault(value: typeof queuePublicationFault) { queuePublicationFault = value; },
     get temporaryAuthority() { return temporaryAuthority; },
     set temporaryAuthority(value: typeof temporaryAuthority) { temporaryAuthority = value; },
     get worker() { return worker; },
     set worker(value: typeof worker) { worker = value; },
     async start(source?: readonly Journal.TelegramUpdateJournalInput[]) {
       followerWorker?.start(ipcCtx); await followerWorker?.waitForDrain();
-      if (!scenario.endsWith("-down")) await ipcReceiver?.start();
+      await ipcReceiver?.start();
       worker.start({ cwd: "/repo" }); await worker.waitForDrain();
       if (source) { journal.appendBatch(source); worker.signal(); await worker.waitForDrain(); }
       else if (arrivesLive) { appendOriginal(); worker.signal(); await worker.waitForDrain(); }
     },
     async stop() {
       temporaryAuthority = false;
-      releaseDeliveryReply?.(); for (const gate of restoreReplyGates.values()) gate.release();
+      releaseDeliveryReply?.();
       await worker.stop(); await ipcReceiver?.stop(); await followerWorker?.stop();
     },
   };
 }
 type AllCommandFixture = ReturnType<typeof createAllCommandFixture>;
 
-for (const scenario of ["clear", "unrelated-ambiguous", "busy-ambiguous", "delete-unknown"] as const) {
+for (const scenario of ["clear", "full-capacity", "unrelated-ambiguous", "busy-ambiguous", "delete-unknown"] as const) {
   test(`All /start Restore keeps its new tab and disposes only the old binding before menu release (${scenario})`, async () => {
     await fixture(async frame => {
       const pending: Threads.TelegramThreadPendingProvision = { id: "other-create", owner: "manual-follower",
         instanceId: "other", workspaceBindingKey: "other-binding", slot: "X", status: "ambiguous", startedAtMs: 1 };
-      if (scenario !== "clear") { frame.threads.upsertPendingProvision(pending); await frame.threads.persist(); }
+      if (scenario === "full-capacity") {
+        for (let index = 1; index < 26; index++) frame.threads.upsertWorkspaceBinding({
+          ...Threads.createTelegramWorkspaceBindingIdentity(`/repo/${index}`, index, `session-${index}`)!,
+          target: { chatId: 7, threadId: 100 + index }, slot: String.fromCharCode(65 + index), updatedAtMs: 1,
+        });
+        await frame.threads.persist();
+      } else if (scenario !== "clear") { frame.threads.upsertPendingProvision(pending); await frame.threads.persist(); }
+      const unaffectedBindings = frame.threads.listWorkspaceBindings().filter(binding => binding.slot !== "A");
       const f = createAllCommandFixture("cancel", frame, undefined, undefined, "/start");
       let identity: Parameters<NonNullable<RouteHarnessOptions["setCurrentLeaderIdentity"]>>[0] = { target: { chatId: 7, threadId: 10 }, slot: "A", threadName: "Amber" };
       const calls: string[] = [];
@@ -8866,7 +8686,7 @@ for (const scenario of ["clear", "unrelated-ambiguous", "busy-ambiguous", "delet
         beginCommandEffectWork: publication.beginWork,
         setCurrentLeaderIdentity(value) { identity = structuredClone(value); calls.push("binding"); },
         workspaceRestoreRecipient: { getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: () => identity,
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(), async runFollower() { assert.fail("Local Restore cannot use follower delivery"); },
+          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
           observeLeaderWork: (target, ctx) => observe(target, ctx) },
         async sendStatusMessage() { calls.push("menu"); assert.equal(identity.target.threadId, 55); },
         async callApi<T>(method: string, body: Record<string, unknown>, options?: Parameters<typeof originalApi>[2]) {
@@ -8897,7 +8717,12 @@ for (const scenario of ["clear", "unrelated-ambiguous", "busy-ambiguous", "delet
         assert.deepEqual(calls, scenario === "busy-ambiguous" ? ["binding", "menu"] : ["binding", "delete", "menu"], f.diagnose());
         assert.deepEqual(frame.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
         assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false);
-        if (scenario !== "clear") assert.deepEqual(frame.threads.listPendingProvisions(), [pending]);
+        if (scenario === "full-capacity") {
+          const bindings = frame.threads.listWorkspaceBindings();
+          assert.equal(bindings.length, 26);
+          assert.equal(bindings.find(binding => binding.slot === "A")?.sessionId, "session");
+          assert.deepEqual(bindings.filter(binding => binding.slot !== "A"), unaffectedBindings);
+        } else if (scenario !== "clear") assert.deepEqual(frame.threads.listPendingProvisions(), [pending]);
         const retained = frame.store.listLiveRebindings()[0];
         if (scenario === "delete-unknown") assert.equal(retained?.cleanup, "unknown");
         else if (scenario !== "busy-ambiguous") assert.equal(retained?.cleanup, "confirmed");
@@ -9089,13 +8914,13 @@ for (const mode of ["message-gone", "tab-gone", "unparsed-absence", "forged-abse
   });
 }
 
-for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers", "partial-cohort", "metadata-before", "metadata-after", "metadata-permanent", "expiry-delete-unknown", "lost-forward", "lost-restore", "restore-queued", "independent-work"] as const) {
+for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers", "partial-cohort", "metadata-before", "metadata-after", "metadata-permanent", "expiry-delete-unknown", "lost-forward", "independent-work"] as const) {
   test(`Chooser expiry ends donor custody without archiving or cancelling recipient work (${mode})`,
     async testContext => {
     await fixture(async frame => {
       let now = Date.now();
       const scenario = mode === "lost-forward" ? "forward-sibling-follower-ipc-lost-reply" :
-        mode === "lost-restore" ? "restore-sibling-follower-ipc-lost-reply" : mode === "restore-queued" ? "restore-queue-continue" : mode === "expiry-delete-unknown" ? "cleanup-delete-fails" : "cancel";
+        mode === "expiry-delete-unknown" ? "cleanup-delete-fails" : "cancel";
       const f = createAllCommandFixture(scenario, frame, `${frame.path}.expiry`, () => Math.max(now, Date.now()));
       let metadataBlocked = mode === "metadata-permanent", metadataAttempts = 0, generation = 1;
       let expiryStore: Threads.TelegramWorkspaceRestore | undefined;
@@ -9137,17 +8962,8 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
         const deadline = Math.max(...f.journal.read().entries.filter(entry => entry.routingInput).map(entry => entry.routingInput!.expiresAtMs));
         const route = f.routeOf(0), cancel = f.cancelOf(0);
         if (mode === "lost-forward") await f.click(route);
-        if (mode === "lost-restore" || mode === "restore-queued") {
-          const restore = f.choosers[0]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1];
-          await f.click(`reroutenew:${restore}:10`);
-        }
         const recipientBefore = structuredClone(f.recipientJournal.read().entries);
-        if (mode === "lost-forward" || mode === "lost-restore") assert.equal(recipientBefore.length, 1, JSON.stringify({ events: f.harness.events, entries: f.journal.read().entries }));
-        const queueBefore = f.harness.telegramQueueStore.getQueuedItems();
-        if (mode === "restore-queued") {
-          assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "queued", JSON.stringify({ events: f.harness.events, entries: f.journal.read().entries }));
-          assert.equal(queueBefore.length, 1);
-        }
+        if (mode === "lost-forward") assert.equal(recipientBefore.length, 1, JSON.stringify({ events: f.harness.events, entries: f.journal.read().entries }));
         if (mode === "independent-work") {
           f.journal.appendBatch([{ update_id: 150, message: { message_id: 30, message_thread_id: 55,
             chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "independent accepted work" } }]);
@@ -9205,36 +9021,26 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
           assert.equal(f.deletions().length, attempts, "An unknown issued delete is never retried by metadata recovery");
           assert.equal(f.worker.getState().deferredClaimCount, 0);
         }
-        if (mode === "restore-queued") {
-          assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "queued");
-          assert.deepEqual(f.harness.telegramQueueStore.getQueuedItems(), queueBefore);
-          assert.deepEqual(f.deletions(), []);
-        } else {
-          assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false,
-            JSON.stringify({ mode, events: f.harness.events, state: f.worker.getState() }));
-          assert.ok(f.journal.routingInputs!.inspectExpiry(123));
-          assert.equal(f.journal.inspectAbandonedPending(123), undefined, "Expiry writes no private retention copy");
-          assert.equal(f.completedHints.includes(123), false, "Expiry is not successful execution");
-          if (mode === "multiple-choosers") {
-            assert.ok(f.journal.routingInputs!.inspectExpiry(150));
-            assert.equal(f.completedHints.includes(150), false);
-          }
-          if (mode === "partial-cohort") {
-            assert.ok(f.journal.routingInputs!.inspectExpiry(151));
-            assert.equal(f.journal.read().entries.length, 0, "Partial prior ACK cannot leave the group's final donor pending forever");
-          }
-          assert.equal(f.deletions().length, mode === "lost-restore" || mode === "independent-work" ? 0 : 1);
-          if (mode === "lost-restore") {
-            assert.equal(f.threads.listWorkspaceBindings()[0]?.target.threadId, 55, "The restored binding is never rolled back");
-            assert.equal(f.store.list().length, 0, JSON.stringify({ events: f.harness.events, temporary: f.store.listTemporaryThreads(), operations: f.store.list() }));
-          }
-          if (mode === "independent-work") assert.equal(f.journal.read().entries.find(entry => entry.updateId === 150)?.state, "queued");
-          await f.click(route); await f.click(cancel);
-          assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false, "Old buttons never revive the expired input");
-          assert.deepEqual(f.recipientJournal.read().entries, recipientBefore, "Recipient acceptance survives donor expiry");
+        assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false,
+          JSON.stringify({ mode, events: f.harness.events, state: f.worker.getState() }));
+        assert.ok(f.journal.routingInputs!.inspectExpiry(123));
+        assert.equal(f.journal.inspectAbandonedPending(123), undefined, "Expiry writes no private retention copy");
+        assert.equal(f.completedHints.includes(123), false, "Expiry is not successful execution");
+        if (mode === "multiple-choosers") {
+          assert.ok(f.journal.routingInputs!.inspectExpiry(150));
+          assert.equal(f.completedHints.includes(150), false);
         }
+        if (mode === "partial-cohort") {
+          assert.ok(f.journal.routingInputs!.inspectExpiry(151));
+          assert.equal(f.journal.read().entries.length, 0, "Partial prior ACK cannot leave the group's final donor pending forever");
+        }
+        assert.equal(f.deletions().length, mode === "independent-work" ? 0 : 1);
+        if (mode === "independent-work") assert.equal(f.journal.read().entries.find(entry => entry.updateId === 150)?.state, "queued");
+        await f.click(route); await f.click(cancel);
+        assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false, "Old buttons never revive the expired input");
+        assert.deepEqual(f.recipientJournal.read().entries, recipientBefore, "Recipient acceptance survives donor expiry");
       } finally { await f.stop(); }
-    }, mode === "lost-forward" || mode === "lost-restore" ? "follower" : "leader");
+    }, mode === "lost-forward" ? "follower" : "leader");
   });
 }
 
@@ -9530,8 +9336,8 @@ test("Previous-process routing controls all answer one expired choice without ef
   assert.deepEqual(calls, []); assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
 });
 
-for (const fault of ["none", "transport-lost", "delete-false", "delete-throws", "retained-source", "census-unavailable", "census-throws", "census-authority-loss"] as const) {
-  test(`New-world restart forgets previous Restore/temporary state and deletes only disposable tabs once (${fault})`, async () => {
+for (const fault of ["none", "legacy-evidence", "transport-lost", "delete-false", "delete-throws", "retained-source", "census-unavailable", "census-throws", "census-authority-loss"] as const) {
+  test(`New-world restart forgets previous live/temporary state and deletes only disposable tabs once (${fault})`, async () => {
     await fixture(async ({ store, open, threads, path, request, auth }) => {
       const successor = { executor: { instanceId: "successor", leaderEpoch: "new" }, operatorUserId: 7, isCurrent: () => true };
       const temporary = (updateId: number, threadId: number | undefined, owner = auth) => {
@@ -9539,8 +9345,12 @@ for (const fault of ["none", "transport-lost", "delete-false", "delete-throws", 
         return threadId === undefined ? reserved : store.acknowledgeTemporaryThread(reserved, { chatId: 7, threadId }, owner)!;
       };
       temporary(300, 55);
-      temporary(301, request.target.threadId);
-      await store.commit({ ...request, source: { journalBindingKey: "cold", updateIds: [301] } }, auth);
+      const legacy = fault === "legacy-evidence";
+      if (!legacy) {
+        temporary(301, request.target.threadId);
+        const relocation = { ...request, source: { journalBindingKey: "cold", updateIds: [301] } };
+        assert.ok(await store.commitLiveRebind(relocation, recipient("leader"), auth));
+      }
       temporary(302, undefined);
       const current = temporary(303, 57, successor);
       const coldThreads = Threads.createTelegramTopicTargetStore({ path }); await coldThreads.load();
@@ -9561,19 +9371,29 @@ for (const fault of ["none", "transport-lost", "delete-false", "delete-throws", 
           if (fault === "delete-throws") throw new Error("lost delete reply");
           return (fault !== "delete-false") as TResponse;
         } });
-      const bindingsBefore = (await (async () => { await threads.load(); return threads.listWorkspaceBindings(); })());
+      const bindingsBefore = coldThreads.listWorkspaceBindings();
+      if (legacy) {
+        const wire = JSON.parse(await readFile(path, "utf8"));
+        wire.workspaceRestore.operations = legacyWorkspaceRestoreFixture("relocated").workspaceRestore.operations;
+        await writeFile(path, JSON.stringify(wire));
+      }
       const input = { ctx, journalBindingKey: "cold", signal: new AbortController().signal, isCurrent: () => true };
+      const before = await readFile(path, "utf8");
       const result = await harness.routeRuntime.forgetPreviousWorld(input, () => fault === "transport-lost" ? undefined : () => true);
-      if (fault === "transport-lost") {
+      if (fault === "transport-lost" || legacy) {
         assert.deepEqual(result, { forgotten: 0, deleted: 0 }); assert.deepEqual(calls, []);
-        assert.equal(cold.list().length, 1); assert.equal(cold.listTemporaryThreads().length, 4);
+        if (!legacy) {
+          assert.equal(cold.listLiveRebindings().length, 1);
+          assert.equal(cold.listTemporaryThreads().length, 3);
+        }
+        assert.equal(await readFile(path, "utf8"), before);
         return;
       }
-      assert.deepEqual(result, { forgotten: 4, deleted: fault === "none" ? 1 : 0 }, JSON.stringify(harness.events));
+      assert.deepEqual(result, { forgotten: 2, deleted: fault === "none" ? 1 : 0 }, JSON.stringify(harness.events));
       const protectedSource = fault === "retained-source" || fault.startsWith("census-");
       assert.deepEqual(calls, protectedSource ? [] : [["deleteForumTopic", { chat_id: 7, message_thread_id: 55 },
         { maxAttempts: 1, retrySafety: "non-idempotent" }]], "retained or uncertain sources block the one disposable-tab attempt");
-      assert.deepEqual(cold.list(), [], "unfinished Restore is forgotten");
+      assert.deepEqual(cold.listLiveRebindings(), [], "prior-runtime Live Rebind metadata is forgotten");
       assert.deepEqual(cold.listTemporaryThreads(), [current], "current-instance temporary state is untouched");
       await threads.load();
       assert.deepEqual(threads.listWorkspaceBindings(), bindingsBefore, "committed bindings are never rolled back");
@@ -9584,9 +9404,9 @@ for (const fault of ["none", "transport-lost", "delete-false", "delete-throws", 
   });
 }
 
-for (const membership of ["restore", "temporary"] as const) {
+for (const membership of ["live-rebind", "temporary"] as const) {
   for (const sourceKind of ["command", "voice", "unknown"] as const) {
-    test(`Historical membership forgetting retains bound originals (${membership}/${sourceKind})`, async () => {
+    test(`Historical startup retains bound originals after Live Rebind metadata is forgotten (${membership}/${sourceKind})`, async () => {
       await fixture(async ({ store, open, path, request, auth }) => {
         const options = { path: `${path}.membership-history`,
           botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:membership-history" }) };
@@ -9602,10 +9422,11 @@ for (const membership of ["restore", "temporary"] as const) {
           const temporary = store.acknowledgeTemporaryThread(reserved, request.target, auth)!;
           assert.ok(store.recordTemporaryThreadInput(temporary, { journalBindingKey: bindingKey, updateIds: [100] }, auth));
         }
-        // Relocation makes the formerly unbound source target routable. Temporary membership belongs to a sibling of the selected Restore source.
-        const relocated = await store.commit({ ...request, source: { journalBindingKey: bindingKey,
-          updateIds: membership === "restore" ? [100] : [101] } }, auth);
-        assert.equal(relocated?.phase, "relocated");
+        // Live Rebind makes the old input's target routable, but its saved carrier does not survive this restart.
+        const relocated = await store.commitLiveRebind({ ...request, source: { journalBindingKey: bindingKey,
+          updateIds: membership === "live-rebind" ? [100] : [101] } }, recipient(membership === "live-rebind" ? "leader" : "follower"), auth);
+        assert.equal(relocated?.phase, "rebound");
+        assert.deepEqual(store.listTemporaryThreads(), [], "The live commit consumes the temporary frame, not the original journal input");
         const coldThreads = Threads.createTelegramTopicTargetStore({ path }); await coldThreads.load();
         const cold = open({ threadStore: coldThreads }), ctx: TestContext = { cwd: "/repo" };
         const bindings = structuredClone(coldThreads.listWorkspaceBindings());
@@ -9637,11 +9458,11 @@ for (const membership of ["restore", "temporary"] as const) {
             assert.deepEqual(handled, []);
             if (generation === 0) await worker.stop();
           }
-          assert.deepEqual(classifications, ["retain", "retain"], "Both owner-membership paths protect a now-bound target");
+          assert.deepEqual(classifications, ["retain", "retain"], "A bound target does not license replay of the original");
           const forgotten = await harness.routeRuntime.forgetPreviousWorld({ ctx, journalBindingKey: bindingKey,
             signal: new AbortController().signal, isCurrent: () => true }, () => () => true);
-          assert.deepEqual(forgotten, { forgotten: membership === "restore" ? 1 : 2, deleted: 0 });
-          assert.deepEqual(cold.list(), []); assert.deepEqual(cold.listTemporaryThreads(), []);
+          assert.deepEqual(forgotten, { forgotten: 0, deleted: 0 });
+          assert.deepEqual(cold.listLiveRebindings(), []); assert.deepEqual(cold.listTemporaryThreads(), []);
           assert.deepEqual(journal.read().entries, [original], "Forgetting itself does not dispose of an original");
           await coldThreads.load(); assert.deepEqual(coldThreads.listWorkspaceBindings(), bindings);
           assert.deepEqual(calls, [], "Committed relocation is not rolled back or deleted");
@@ -9655,7 +9476,7 @@ for (const membership of ["restore", "temporary"] as const) {
           assert.equal(worker.getState().historicalClaimCount, 1);
           assert.equal(journal.inspectAbandonedPending(100), undefined);
         } finally { await worker.stop(); }
-      }, membership === "restore" ? "leader" : "follower");
+      }, membership === "live-rebind" ? "leader" : "follower");
     });
   }
 }
@@ -9920,7 +9741,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
         const siblingId = f.choosers[1]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1];
         await f.click(`rerouterestore:${siblingId}`, 502);
         await f.click(`reroutenew:${siblingId}:10`, 502);
-        assert.deepEqual(f.store.list(), [], "Restore cannot select another group while its sibling Forward is issued and unknown");
+        assert.deepEqual(f.store.listLiveRebindings(), [], "Restore cannot select another group while its sibling Forward is issued and unknown");
         assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 10 });
         assert.deepEqual(f.admittedIds, [123]);
         f.assertFollowerExecution();
@@ -9936,7 +9757,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
         await f.click(f.cancelOf(0), 501);
         await f.click(`rerouterestore:${f.choosers[0]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1]}`, 501);
         assert.equal(f.journal.inspectAbandonedPending(123), undefined, "uncertain issued work cannot be cancelled or rerouted as an unassigned source");
-        assert.deepEqual(f.store.list(), [], "another Restore cannot borrow the uncertain Forward source");
+        assert.deepEqual(f.store.listLiveRebindings(), [], "another Restore cannot borrow the uncertain Forward source");
         assert.deepEqual(f.admittedIds, [123]);
         assert.equal(f.deletions().length, 0);
         assert.equal(f.store.listTemporaryThreads().length, 1);
@@ -9953,7 +9774,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
         assert.ok(f.harness.events.includes("answer:Delivery unconfirmed; not resending"), f.harness.events.join("\n"));
         await f.click(`rerouterestore:${f.choosers[republished - 1]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1]}`, 503);
         await f.click(`reroutenew:${f.choosers[republished - 1]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1]}:10`, 503);
-        assert.deepEqual(f.store.list(), [], "Restore cannot borrow the issued Forward source after restart");
+        assert.deepEqual(f.store.listLiveRebindings(), [], "Restore cannot borrow the issued Forward source after restart");
         assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending");
         assert.equal(f.journal.inspectAbandonedPending(123), undefined);
         assert.deepEqual(f.admittedIds, [123]);
@@ -10167,6 +9988,47 @@ for (const input of [
   });
 }
 
+test("Private /start uses the top-level Thread address, not a nested Reply", async () => {
+  for (const [label, addressed, hasReply] of [
+    ["addressed plain", true, false],
+    ["addressed reply", true, true],
+    ["addressless plain", false, false],
+    ["nested reply only", false, true],
+  ] as const) {
+    await fixture(async frame => {
+      const f = createAllCommandFixture("cancel", frame);
+      const menus: Queue.TelegramQueueTarget[] = [];
+      f.harness = f.createHarness({
+        async sendStatusMessage(chatId, _replyToMessageId, _ctx, threadId) {
+          menus.push({ chatId, threadId });
+        },
+      });
+      f.worker = f.createWorker();
+      const chat = { id: 7, type: "private" as const };
+      const reply: TestMessage = { chat, message_id: 11, message_thread_id: 10, from: { id: 8, is_bot: true } };
+      try {
+        f.worker.start({ cwd: "/repo" });
+        await f.worker.waitForDrain();
+        f.journal.appendBatch([{ update_id: 123, message: {
+          chat, message_id: 12, from: { id: 7, is_bot: false }, text: "/start",
+          entities: [{ type: "bot_command", offset: 0, length: 6 }],
+          ...(addressed ? { message_thread_id: 10, is_topic_message: true } : {}),
+          ...(hasReply ? { reply_to_message: reply } : {}),
+        } }]);
+        f.worker.signal();
+        await f.worker.waitForDrain();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.deepEqual(menus, addressed ? [{ chatId: 7, threadId: 10 }] : [], label);
+        assert.deepEqual(f.creations, addressed ? [] : [{ chat_id: 7, name: "🚦 Routing" }], label);
+        assert.equal(f.choosers.length, addressed ? 0 : 1, label);
+        const source = f.journal.read().entries.find(entry => entry.updateId === 123);
+        assert.equal(source?.state, addressed ? undefined : "pending", label);
+        assert.equal(source === undefined, addressed, label);
+      } finally { await f.stop(); }
+    });
+  }
+});
+
 for (const text of ["/status", "a plain All prompt"]) {
   test(`Uniform All chooser dispatches only its selected input (${text})`, async () => {
     await fixture(async frame => {
@@ -10283,12 +10145,21 @@ for (const variant of [
   { name: "a bot-created tab", native: false, forwardFails: false },
   { name: "a native tab whose forward failed", native: true, forwardFails: true },
 ] as const) {
-  test(`Restore keeps the All input visible in ${variant.name}`, async () => {
+  test(`Live Rebind keeps the All input visible in ${variant.name}`, async () => {
     const { native } = variant;
     await fixture(async frame => {
-      // A live-arriving Restore fixture: its acceptance witness expects the selected source to be update 123.
-      const f = createAllCommandFixture("restore-sibling-restart", frame);
+      const f = createAllCommandFixture("cancel", frame);
       f.forwardFails = variant.forwardFails;
+      let identity: Parameters<NonNullable<RouteHarnessOptions["setCurrentLeaderIdentity"]>>[0] =
+        { target: { chatId: 7, threadId: 10 }, slot: "A", threadName: "Atlas" };
+      f.harness = f.createHarness({
+        hasWorkspaceLiveRebindAuthority: () => true,
+        liveRebindCommandCompletionTimeoutMs: 100,
+        setCurrentLeaderIdentity(value) { identity = structuredClone(value); },
+        workspaceRestoreRecipient: { getSessionId: () => "session", getCwd: () => "/repo",
+          getLeaderIdentity: () => identity, followerRegistry: Bus.createTelegramBusFollowerRegistry() },
+      });
+      f.worker = f.createWorker();
       f.worker.start({ cwd: "/repo" }); await f.worker.waitForDrain();
       const now = Math.floor(Date.now() / 1000);
       try {
@@ -10685,8 +10556,8 @@ test("By default Cancel deletes its temporary tab right after the chooser, with 
 });
 
 // A menu-picked command arrives threadless in All; it moves into its routing tab at once, whatever happens next.
-for (const consumed of ["forward", "restore", "expiry"] as const) {
-  test(`A menu-picked All command moves into its tab, then ${consumed === "expiry" ? "its choice expires" : consumed === "restore" ? "it is restored" : "it is sent"}`,
+for (const consumed of ["forward", "expiry"] as const) {
+  test(`A menu-picked All command moves into its tab, then ${consumed === "expiry" ? "its choice expires" : "it is sent"}`,
     async () => {
     await fixture(async frame => {
       let now = Date.now();
@@ -10699,18 +10570,14 @@ for (const consumed of ["forward", "restore", "expiry"] as const) {
         await f.start();
         assert.deepEqual(removedFromAll, [[7, 12]], "a waiting command already moved into its tab");
         if (consumed === "forward") await f.click(f.routeOf(0), 501);
-        else if (consumed === "restore") {
-          await f.click(`reroutenew:${f.choosers[0]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1]}:10`);
-          await f.harness.routeRuntime.waitForRestoreSettlement();
-        } else {
+        else {
           now = f.journal.read().entries.find(entry => entry.updateId === 123)!.routingInput!.expiresAtMs;
           f.worker.signal(); await f.worker.waitForDrain();
           await f.harness.routeRuntime.waitForRestoreSettlement();
         }
         assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false, JSON.stringify(f.harness.events));
-        // The original left All when the tab opened; Forward and Restore then delete only their chooser. Each goes once.
+        // The original left All when the tab opened; Forward deletes only its chooser. Each goes once.
         assert.deepEqual(removedFromAll, consumed === "expiry" ? [[7, 12]] : [[7, 12], [7, 501]], JSON.stringify(f.harness.events));
-        if (consumed === "restore") assert.ok(f.harness.events.includes("answer:Restored"), "a delivered Restore is not reported as unconfirmed");
       } finally { await f.stop(); }
     });
   });
@@ -11679,390 +11546,11 @@ async function assertCleanupAndMembershipScenario(scenario: AllCommandScenario, 
     assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false);
     await f.worker.stop(); f.harness = f.createHarness();
     const before = readFileSync(f.path, "utf8");
-    f.harness.routeRuntime.onUpdateCompleted(123, { cwd: "/repo" }, f.bindingKey);
+    f.harness.routeRuntime.onTemporaryInputCompleted([123], { cwd: "/repo" }, f.bindingKey);
     await f.harness.routeRuntime.waitForRestoreSettlement();
     assert.equal(readFileSync(f.path, "utf8"), before, "no local chooser memory is not permission to retire durable siblings");
     assert.deepEqual(f.store.listTemporaryThreads()[0]?.inputs, membership);
     assert.deepEqual(f.deletions(), []);
-  }
-  return;
-}
-
-async function assertTemporaryRestoreRpcInterruption(scenario: AllCommandScenario, f: AllCommandFixture, rerouteId: string): Promise<void> {
-  f.recipientJournal.appendBatch([{ update_id: 900, message: { message_id: 90, message_thread_id: 55,
-    chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "Independent accepted recipient work" } }]);
-  f.recipientJournal.markQueued({ queueKind: "prompt", receiptId: "independent", sourceUpdateIds: [900],
-    owner: { instanceId: "old", processId: process.pid, processBirthId: `${process.pid}:independent`, sessionGeneration: 1 } });
-  const independent = structuredClone(f.recipientJournal.read().entries[0]);
-  const otherBindings = structuredClone(f.threads.listWorkspaceBindings().filter(value => value.slot !== "A"));
-  const assertHeld = () => {
-    assert.deepEqual([123, 150].map(id => f.journal.read().entries.find(entry => entry.updateId === id)?.state), ["pending", "pending"]);
-    assert.equal(f.journal.inspectAbandonedPending(150), undefined, "uncertain readiness is not sibling cancellation");
-    assert.deepEqual(f.admittedIds, [], "no command dispatch before a current positive Restore observation");
-    assert.equal(f.acceptancePublications, 0);
-    assert.deepEqual(f.deletions(), [], "a lost apply/inspect response grants no cleanup");
-    assert.equal(f.store.listTemporaryThreads().length, 1);
-    assert.deepEqual(f.recipientJournal.read().entries.find(entry => entry.updateId === 900), independent);
-    assert.deepEqual(f.threads.listWorkspaceBindings().filter(value => value.slot !== "A"), otherBindings);
-    assert.equal(f.threads.listWorkspaceBindings().length, 26);
-    assert.equal(f.threads.listWorkspaceBindings().find(value => value.slot === "A")?.target.threadId, 55);
-    assert.equal(f.creations.length, 1, "full slots never allocate another tab or binding");
-  };
-  await f.click(`reroutenew:${rerouteId}:10`);
-  assert.deepEqual(f.restoreModes, [{ mode: "apply", generation: "fresh" }]);
-  assert.deepEqual(f.followerRegistration.getTarget(), { chatId: 7, threadId: f.restoreReplyBoundary === "before" ? 10 : 55 },
-    "the timed-out original apply either has not run or has changed the real receiver's registration before reply");
-  assert.equal(f.store.list()[0]?.phase, "recipient-issued");
-  assertHeld();
-  if (f.restoreReplyBoundary === "before") f.renewFollowerRegistration();
-  await f.releaseRestoreReply("apply");
-  assertHeld();
-  if (scenario.endsWith("-inspect-after-reply")) {
-    const before = readFileSync(f.path, "utf8");
-    await f.click(`reroutenew:${rerouteId}:10`);
-    assert.deepEqual(f.restoreModes, [{ mode: "apply", generation: "fresh" }, { mode: "inspect", generation: "fresh" }]);
-    assert.equal(readFileSync(f.path, "utf8"), before, "timed-out inspect cannot publish readiness or mutate the canonical frame");
-    assertHeld();
-    f.renewFollowerRegistration();
-    await f.releaseRestoreReply("inspect");
-    assertHeld();
-  } else if (f.restoreReplyBoundary === "after") f.renewFollowerRegistration();
-  const selectedEntry = structuredClone(f.journal.read().entries.find(entry => entry.updateId === 123)!);
-  await f.click(`reroutenew:${rerouteId}:10`);
-  assert.deepEqual(f.restoreModes.at(-1), { mode: "inspect", generation: "successor" });
-  assert.equal(f.restoreModes.filter(value => value.mode === "apply").length, 1, "successor inspection never borrows another apply grant");
-  assert.deepEqual(f.admittedIds, [123], "only the selected command is durably accepted once");
-  assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123), undefined);
-  const sourceDigest = Journal.createTelegramUpdateJournalEntryDigest(selectedEntry).sourceSha256;
-  const terminal = f.journal.read().sourceCompletions?.find(value => value.updateId === 123);
-  assert.ok(terminal, "successful continuation retains scoped disposition proof, never source absence alone");
-  assert.equal(terminal.sourceSha256, sourceDigest);
-  assert.deepEqual(f.journal.inspectSourceCompletion({ updateId: 123, sourceSha256: sourceDigest,
-    completionSha256: terminal.completionSha256 }), terminal);
-  assert.ok(f.journal.inspectAbandonedPending(150), "a positive current Restore allows exact private sibling disposition");
-  assert.deepEqual(f.recipientJournal.read().entries.find(entry => entry.updateId === 900), independent, "independent accepted work is never rolled back");
-  assert.deepEqual(f.recipientJournal.read().entries.map(entry => entry.updateId).sort((a, b) => a - b), [123, 900]);
-  assert.deepEqual(f.threads.listWorkspaceBindings().filter(value => value.slot !== "A"), otherBindings);
-  assert.equal(f.deletions().some(call => call.body.message_thread_id === 55), false, "the restored bound tab stays intact");
-  await f.click(`reroutenew:${rerouteId}:10`);
-  assert.deepEqual(f.admittedIds, [123], "stale selection cannot re-admit the completed source");
-  assert.equal(f.restoreModes.filter(value => value.mode === "apply").length, 1);
-}
-
-async function assertColdTemporaryRestoreHold(f: AllCommandFixture, rerouteId: string): Promise<void> {
-  assert.equal(f.harness.events.filter(value => value === "status-menu").length, 1, "the predecessor issued the selected command once");
-  assert.equal(f.acceptancePublications, 0, "lost epoch prevents acceptance proof after semantic execution");
-  assert.deepEqual([123, 150].map(id => f.journal.read().entries.find(value => value.updateId === id)?.state), ["pending", "pending"]);
-  const sourceBodies = structuredClone(f.journal.read().entries.filter(value => [123, 150].includes(value.updateId)).map(value => value.update));
-  const intent = structuredClone(f.store.list()[0]);
-  assert.ok(intent?.routing, "unknown dispatch remains a durable spent grant");
-  assert.deepEqual(intent.routing.acceptances ?? [], []);
-  await f.worker.stop(); await f.harness.routeRuntime.waitForRestoreSettlement();
-  const coldThreads = Threads.createTelegramTopicTargetStore({ path: f.path }); await coldThreads.load();
-  const owner = coldThreads.list().find(value => value.slot === "A")!;
-  assert.ok(owner);
-  // Supplied current same-session startup owner; this is not actual Pi process/host startup evidence.
-  coldThreads.upsert({ ...owner, instanceId: "successor", owner: { kind: "leader", instanceId: "successor", cwd: "/repo" } });
-  await coldThreads.persist();
-  const coldStore = f.open({ threadStore: coldThreads });
-  const freshContext: TestContext = { cwd: "/repo" };
-  f.harness = f.createHarness({ threadStore: coldThreads, instanceId: "successor", getSessionGeneration: () => 2,
-    getCurrentLeaderEpoch: () => "successor-epoch", isContextActive: ctx => ctx === freshContext,
-    getWorkspaceRestoreStore: () => coldStore, getLiveThreadTargets: () => [{ chatId: 7, threadId: 55 }],
-    getMessageOwnership: () => undefined });
-  f.worker = f.createWorker(true, f.resolve()!.journal);
-  const canonical = readFileSync(f.path, "utf8"), publishedChoosers = f.choosers.length;
-  f.worker.start(freshContext); await f.worker.waitForDrain(); await f.harness.routeRuntime.waitForRestoreSettlement();
-  const assertProtected = () => {
-    assert.deepEqual(f.journal.read().entries.filter(value => [123, 150].includes(value.updateId)).map(value => value.update), sourceBodies);
-    assert.deepEqual([123, 150].map(id => f.journal.read().entries.find(value => value.updateId === id)?.state), ["pending", "pending"]);
-    assert.deepEqual(coldStore.list()[0], intent, "startup and stale controls never adopt or reset an uncertain dispatch");
-    assert.equal(readFileSync(f.path, "utf8"), canonical);
-    assert.equal(f.harness.events.includes("status-menu"), false, "a fresh worker never repeats predecessor execution");
-    assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0, "the sibling cannot fall through into bound-tab execution");
-    assert.equal(f.choosers.length, publishedChoosers, "protected cold originals currently get no reconstructed chooser");
-    assert.equal(f.acceptancePublications, 0);
-    assert.deepEqual(f.journal.read().sourceCompletions ?? [], []);
-    assert.equal(f.journal.inspectAbandonedPending(123), undefined);
-    assert.equal(f.journal.inspectAbandonedPending(150), undefined);
-    assert.equal(coldStore.listTemporaryThreads().length, 1);
-    assert.equal(coldThreads.listWorkspaceBindings().length, 26);
-    assert.deepEqual(coldThreads.listWorkspaceBindings(), f.threads.listWorkspaceBindings());
-    assert.equal(f.creations.length, 1);
-    assert.deepEqual(f.deletions(), []);
-  };
-  assertProtected();
-  await f.click(`reroutenew:${rerouteId}:10`); assertProtected();
-  await f.click(f.routeOf(1), 502); assertProtected();
-  await f.click(f.cancelOf(1), 502); assertProtected();
-  await f.click(`reroutecancel:${rerouteId}`); assertProtected();
-}
-
-async function assertRestoreScenario(scenario: AllCommandScenario, f: AllCommandFixture): Promise<void> {
-  if (scenario.startsWith("restore-sibling")) {
-    f.journal.appendBatch([{ update_id: 150, message: { message_id: 30, message_thread_id: 55,
-      date: Math.floor(Date.now() / 1000), chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false },
-      // Every input kind is cancellable, so a sticker sibling is retained exactly like text.
-      ...(scenario === "restore-sibling-sticker" ? { sticker: { file_id: "s", file_unique_id: "s", width: 1, height: 1 } } : { text: "sibling in the restored tab" }) } }]);
-    f.worker.signal(); await f.worker.waitForDrain();
-    assert.equal(f.choosers.length, 2);
-    if (scenario === "restore-sibling-after-forward") {
-      await f.click(f.routeOf(0), 501);
-      assert.equal(f.harness.events.filter(event => event === "status-menu").length, 1);
-      assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false);
-      assert.deepEqual(f.store.listTemporaryThreads()[0]?.completedInputs?.flatMap(input => input.updateIds), [123]);
-      const promptId = f.choosers[1]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1];
-      await f.click(`rerouterestore:${promptId}`, 502);
-      await f.click(`reroutenew:${promptId}:10`, 502);
-      assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 1, "a proven completed Forward does not block Restore of the unassigned sibling");
-      assert.equal(f.harness.events.filter(event => event === "status-menu").length, 1, "the earlier Forward is never repeated");
-      assert.equal(f.journal.read().entries.find(entry => entry.updateId === 150)?.state, "queued");
-      assert.equal(f.journal.inspectAbandonedPending(123), undefined, "completed input is not reclassified as cancelled");
-      assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
-      assert.equal(f.store.listTemporaryThreads().length, 1, "queue admission cannot retire the mixed lifecycle");
-      await f.handOffQueuedInput();
-      assert.equal(f.journal.read().entries.some(entry => entry.updateId === 150), false);
-      assert.deepEqual(f.store.listTemporaryThreads(), [], "positive Restore disposition plus the earlier Forward releases membership without deletion");
-      assert.deepEqual(f.deletions(), [], "Restore keeps the rebound tab");
-      return;
-    }
-    if (scenario.startsWith("restore-sibling-from-prompt")) {
-      // The text input, not the All command, selects Restore; the command is the unassigned sibling.
-      const promptId = f.choosers[1]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1];
-      await f.click(`rerouterestore:${promptId}`, 502);
-      await f.click(`reroutenew:${promptId}:10`, 502);
-      assert.equal(f.harness.events.includes("status-menu"), false, "the command sibling is never delivered by the prompt's Restore");
-      assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 1, "only the selected prompt is queued for the restored Pi");
-      assert.equal(f.harness.telegramQueueStore.getQueuedItems()[0]!.admissionReceipts?.[0]?.sourceUpdateIds.join(), "150");
-      assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
-      assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending", "queue admission alone settles nothing, so the sibling stays retained");
-      assert.equal(f.journal.inspectAbandonedPending(123), undefined);
-      assert.equal(f.store.listTemporaryThreads().length, 1);
-      assert.equal(f.apiCalls.some(call => call.method === "deleteForumTopic"), false);
-      if (scenario.endsWith("-forward-first") || scenario.endsWith("-restore-first") || scenario.endsWith("-authority-lost")) {
-        const commandId = f.choosers[0]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1];
-        // Refresh the fixture's live view from the acknowledged leader identity; keep old-target protection intact.
-        f.liveTargets.push(f.leaderIdentity.target);
-        await f.click(`reroute:${commandId}:55`, 501);
-        assert.deepEqual(f.harness.telegramQueueStore.getQueuedItems().flatMap(item => item.admissionReceipts!.flatMap(receipt => receipt.sourceUpdateIds)).sort(), [123, 150]);
-        assert.deepEqual([123, 150].map(id => f.journal.read().entries.find(entry => entry.updateId === id)?.state), ["queued", "queued"]);
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined, "explicitly Forwarded work is not an unassigned sibling");
-        const order = scenario.endsWith("-restore-first") ? [150, 123] : [123, 150];
-        if (scenario.endsWith("-authority-lost")) {
-          f.temporaryAuthority = false;
-          await f.handOffQueuedInput(123);
-          await f.handOffQueuedInput(150);
-          assert.equal(f.store.listTemporaryThreads().length, 1, "a lost leader epoch cannot publish completion or release membership");
-          assert.deepEqual(f.deletions(), []);
-          assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
-          return;
-        }
-        await f.handOffQueuedInput(order[0]);
-        assert.equal(f.journal.read().entries.find(entry => entry.updateId === order[1])?.state, "queued", "the independent receipt stays owned and ready");
-        assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 1);
-        assert.equal(f.store.listTemporaryThreads().length, 1, "one unsettled input keeps membership protected");
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined, "Restore cannot cancel queued/running Forward work");
-        assert.deepEqual(f.deletions(), []);
-        await f.handOffQueuedInput(order[1]);
-        assert.ok(f.completedHints.includes(123), "ordinary queued Forward publishes a source-disposition hint");
-        assert.deepEqual([123, 150].filter(id => f.journal.read().entries.some(entry => entry.updateId === id)), []);
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined);
-        assert.equal(f.journal.inspectAbandonedPending(150), undefined);
-        assert.deepEqual(f.store.listTemporaryThreads(), [], "both positive dispositions release temporary membership in either order");
-        assert.deepEqual(f.deletions(), [], "completion cannot delete the bound Restore tab");
-        assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
-        assert.equal(f.threads.listWorkspaceBindings()[0]?.slot, "A");
-        return;
-      }
-      if (scenario === "restore-sibling-from-prompt-completed") {
-        await f.handOffQueuedInput();
-        assert.ok(f.journal.inspectAbandonedPending(123), "only positive selected-source disposition permits private sibling cancellation");
-        assert.equal(f.journal.read().entries.some(entry => entry.updateId === 150), false);
-        assert.equal(f.harness.events.includes("status-menu"), false);
-        assert.deepEqual(f.store.listTemporaryThreads(), []);
-        assert.deepEqual(f.deletions(), []);
-        assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
-        assert.equal(f.threads.listWorkspaceBindings()[0]?.slot, "A");
-      }
-      return;
-    }
-    const rerouteId = f.choosers[0]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1];
-    await f.click(`rerouterestore:${rerouteId}`);
-    if (scenario.startsWith("restore-sibling-follower")) {
-      if (f.restoreReplyBoundary) {
-        await assertTemporaryRestoreRpcInterruption(scenario, f, rerouteId);
-        return;
-      }
-      await f.click(`reroutenew:${rerouteId}:10`);
-      if (f.loseDeliveryReply) {
-        await f.click(`reroutenew:${rerouteId}:10`);
-        await f.assertLostDeliveryProtection();
-        assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 }, "the acknowledged relocation remains, but is not source completion");
-        assert.equal(f.threads.listWorkspaceBindings()[0]?.slot, "A");
-        return;
-      }
-      if (scenario.endsWith("-down")) {
-        // The recipient never answered: nothing was forwarded, so nothing may be cancelled, settled or deleted.
-        assert.deepEqual(f.forwardedIds(), []);
-        assert.deepEqual([123, 150].map(id => f.journal.read().entries.find(entry => entry.updateId === id)?.state), ["pending", "pending"]);
-        assert.equal(f.journal.inspectAbandonedPending(150), undefined);
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined);
-        assert.equal(f.store.listTemporaryThreads().length, 1);
-        assert.equal(f.apiCalls.some(call => call.method === "deleteForumTopic"), false);
-        assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0, "retained inputs never fall through to bound execution");
-        assert.equal(f.harness.events.includes("status-menu"), false);
-        return;
-      }
-      assert.deepEqual(f.forwardedIds(), [123], "only the selected input reaches the restored follower");
-      f.assertFollowerExecution();
-      if (f.drainRecipient) {
-        await f.click(`reroutenew:${rerouteId}:10`);
-        f.assertFollowerExecution();
-        assert.deepEqual(f.forwardedIds(), [123], "the local chooser publisher refuses stale Restore without admitting another message");
-      }
-      assert.equal(f.harness.events.includes("status-menu"), false);
-      assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 }, "the follower's Workspace is rebound to the tab");
-      assert.equal(f.threads.listWorkspaceBindings()[0]?.slot, "A");
-      assert.deepEqual(f.followerRegistry.get("old")?.target, { chatId: 7, threadId: 55 });
-      await f.settleUntil(() => !f.journal.read().entries.some(entry => entry.updateId === 150));
-      assert.equal(f.journal.read().entries.find(entry => entry.updateId === 150)?.state, undefined, `the sibling is privately abandoned ${f.diagnose()}`);
-      assert.ok(f.journal.inspectAbandonedPending(150));
-      assert.ok(f.harness.events.includes("delete-message:7:502"), "the sibling chooser is deleted");
-      assert.equal(f.apiCalls.some(call => call.method === "deleteForumTopic" && call.body.message_thread_id === 55), false, "Restore keeps the tab");
-      assert.deepEqual(f.store.listTemporaryThreads(), [], "the single completed group releases the entry");
-      assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0, "a sibling is never delivered by Restore");
-      return;
-    }
-    if (scenario === "restore-sibling-authority-lost") f.temporaryAuthority = false;
-    if (scenario === "restore-sibling-restart" || scenario === "restore-sibling-cold-successor") {
-      // The leader epoch ends right after the selected command ran: the tab is bound, nothing is settled.
-      const push = f.harness.events.push.bind(f.harness.events);
-      f.harness.events.push = (...items: string[]) => { if (items.includes("status-menu")) f.temporaryAuthority = false; return push(...items); };
-    }
-    await f.click(`reroutenew:${rerouteId}:10`);
-    const states = (id: number) => f.journal.read().entries.find(entry => entry.updateId === id)?.state;
-    if (scenario === "restore-sibling-cold-successor") {
-      await assertColdTemporaryRestoreHold(f, rerouteId);
-      return;
-    }
-    if (scenario === "restore-sibling-restart") {
-      assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 }, "the tab is bound");
-      assert.equal(states(150), "pending");
-      f.temporaryAuthority = true;
-      await f.worker.stop(); f.harness = f.createHarness(); f.worker = f.createWorker(true);
-      f.worker.start({ cwd: "/repo" }); await f.worker.waitForDrain(); await f.harness.routeRuntime.waitForRestoreSettlement();
-      assert.equal(states(150), "pending", "the recorded sibling stays retained after restart");
-      assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0, "it never falls through to bound-tab execution");
-      assert.equal(f.harness.events.includes("status-menu"), false, "the restarted runtime does not re-execute the command");
-      assert.equal(f.journal.inspectAbandonedPending(150), undefined, "holding never cancels or discards it");
-      assert.equal(f.store.listTemporaryThreads().length, 1);
-      return;
-    }
-    if (scenario === "restore-sibling-authority-lost") {
-      assert.equal(f.harness.events.includes("status-menu"), false, "a lost leader epoch performs no Restore delivery");
-      assert.deepEqual([states(123), states(150)], ["pending", "pending"]);
-      assert.equal(f.journal.inspectAbandonedPending(150), undefined);
-      assert.equal(f.store.listTemporaryThreads().length, 1);
-      assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
-      return;
-    }
-    assert.equal(f.harness.events.filter(event => event === "status-menu").length, 1, "only the selected input reaches Pi");
-    if (scenario !== "restore-sibling-before") assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false);
-    assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0, "a sibling is never delivered by Restore");
-    assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
-    assert.equal(f.threads.listWorkspaceBindings()[0]?.slot, "A");
-    assert.equal(f.apiCalls.some(call => call.method === "deleteForumTopic" && call.body.message_thread_id === 55), false, "Restore keeps the tab");
-    if (scenario === "restore-sibling-before") {
-      assert.equal(states(150), "pending", "an unproven Restore never cancels a sibling");
-      assert.equal(f.journal.inspectAbandonedPending(150), undefined);
-      assert.equal(f.store.listTemporaryThreads().length, 1);
-      assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0, "the retained sibling cannot fall through to bound execution");
-      return;
-    }
-    assert.equal(states(150), undefined, "the sibling's journal source is retired by private abandonment");
-    assert.ok(f.journal.inspectAbandonedPending(150), "the sibling original is retained privately");
-    assert.ok(f.harness.events.includes("delete-message:7:502"), "the sibling control is deleted");
-    assert.deepEqual(f.store.listTemporaryThreads(), [], "the single uncancelled completed group releases the entry");
-    await f.click(f.routeOf(1), 502);
-    assert.equal(f.harness.events.filter(event => event === "status-menu").length, 1, "a stale sibling control cannot route it");
-    assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
-    return;
-  }
-  const rerouteId = f.choosers[0]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1];
-  await f.click(`rerouterestore:${rerouteId}`);
-  await f.click(`reroutenew:${rerouteId}:10`);
-  if (f.queuedCommand) {
-    assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 1);
-    const source = f.journal.read().entries.find(value => value.updateId === 123)!;
-    assert.equal(source.state, "queued", "accepted command retains its exact source until queue-owned settlement");
-    const item = f.harness.telegramQueueStore.getQueuedItems()[0]!;
-    const receipt = item.admissionReceipts![0]!;
-    assert.equal(receipt.queueKind, "prompt", "a continuation stays a control-lane prompt, not a control receipt");
-    const ready = scenario === "restore-queue-continue" || scenario === "restore-queue-after";
-    assert.equal(f.worker.isQueueReceiptCommitted(receipt), ready);
-    assert.equal(f.acceptancePublications, 1);
-    assert.equal(f.store.list()[0]?.routing?.acceptances?.[0]?.kind, ready ? "queued" : undefined);
-    assert.deepEqual(f.store.list()[0]?.routing?.settlements.flatMap(value => value.updateIds), ready ? [123] : []);
-    assert.equal(f.harness.events.some(event => event.includes("Workspace Restore acceptance source or delivery changed")), false,
-      "redundant command completion must not attempt a completed acceptance for already queued work");
-    assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 });
-    assert.equal(f.threads.listWorkspaceBindings()[0]?.slot, "A");
-    assert.equal(f.store.listTemporaryThreads().length, 1, "queue readiness alone cannot retire temporary source custody");
-    assert.equal(f.apiCalls.some(call => call.method === "deleteForumTopic"), false);
-    const queued = JSON.stringify(f.harness.telegramQueueStore.getQueuedItems());
-    if (scenario === "restore-queue-cold") {
-      const bytes = readFileSync(f.options.path, "utf8");
-      await f.worker.stop(); f.queuePublicationFault = false;
-      f.worker.start({ cwd: "/repo" }); await f.worker.waitForDrain(); await f.harness.routeRuntime.waitForRestoreSettlement();
-      assert.equal(f.worker.isQueueReceiptCommitted(receipt), true);
-      assert.equal(f.store.list()[0]?.routing?.acceptances?.[0]?.kind, "queued");
-      assert.deepEqual(f.store.list()[0]?.routing?.settlements.flatMap(value => value.updateIds), [123]);
-      assert.equal(readFileSync(f.options.path, "utf8"), bytes, "same-process reconstruction publishes proof without disposition");
-    }
-    await f.click(`reroutenew:${rerouteId}:10`);
-    assert.equal(JSON.stringify(f.harness.telegramQueueStore.getQueuedItems()), queued);
-    if (ready) assert.equal(f.acceptancePublications, 1);
-    assert.equal(f.harness.events.some(event => event.includes("Workspace Restore acceptance source or delivery changed")), false);
-    assert.equal(f.creations.length, 1);
-    assert.deepEqual(f.queueAdmission.read().leases, []);
-    return;
-  }
-  assert.equal(f.harness.events.filter(event => event === "status-menu").length, scenario === "restore-local-compact" ? 0 : 1,
-    `the command retains its semantics in the restored Pi: ${f.harness.events.join(" | ")}`);
-  if (scenario === "restore-local-compact") assert.equal(f.choosers.length, 2, "compact opens its existing confirmation; it does not enqueue or execute immediately");
-  assert.deepEqual(f.leaderIdentity.target, { chatId: 7, threadId: 55 }, "the leader now answers in the tab");
-  await f.threads.load();
-  assert.deepEqual(f.threads.listWorkspaceBindings()[0]?.target, { chatId: 7, threadId: 55 }, "the existing Workspace is rebound to the tab");
-  assert.equal(f.threads.listWorkspaceBindings()[0]?.slot, "A", "its slot is preserved");
-  if (f.fullSlots) {
-    assert.equal(f.threads.listWorkspaceBindings().length, 26, "full slots: no allocation or eviction");
-    assert.deepEqual(f.threads.listWorkspaceBindings().filter(value => value.slot !== "A").map(value => value.target.threadId), Array.from({ length: 25 }, (_, i) => 101 + i));
-    assert.equal(f.creations.length, 1);
-  }
-  const removed = scenario === "restore" || f.fullSlots || scenario === "restore-local-after" || scenario === "restore-local-compact";
-  assert.equal(f.acceptancePublications, 1, "duplicate completion reports do not publish another acceptance");
-  assert.equal(f.journal.read().entries.some(value => value.updateId === 123), !removed);
-  assert.equal(f.store.list()[0]?.routing?.acceptances?.[0]?.kind, removed ? "completed" : undefined);
-  if (removed) {
-    const intent = f.store.list()[0]!, acceptance = intent.routing!.acceptances![0]!;
-    const completion = { updateId: acceptance.updateId, sourceSha256: acceptance.sourceSha256,
-      completionSha256: Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(intent, acceptance) };
-    assert.deepEqual(f.resolve()!.journal.inspectSourceCompletion(completion), completion);
-  }
-  assert.equal(f.store.listTemporaryThreads().length, removed ? 0 : 1, "failed proof publication retains temporary source protection");
-  assert.equal(f.apiCalls.some(call => call.method === "deleteForumTopic" && call.body.message_thread_id === 55), false,
-    "Restore keeps the tab");
-  assert.equal(f.creations.length, 1);
-  assert.equal(f.store.list()[0]?.phase, "ready");
-  assert.deepEqual(f.store.list()[0]?.routing?.settlements.flatMap(value => value.updateIds), removed ? [123] : []);
-  await f.click(`reroutenew:${rerouteId}:10`);
-  assert.equal(f.harness.events.filter(event => event === "status-menu").length, scenario === "restore-local-compact" ? 0 : 1, "issued local work never re-executes after publication failure");
-  if (scenario === "restore-local-compact") assert.equal(f.choosers.length, 2, "reclick cannot publish another confirmation");
-  assert.equal(f.acceptancePublications, 1);
-  if (!removed) {
-    await f.click(`reroutecancel:${rerouteId}`);
-    assert.equal(f.journal.inspectAbandonedPending(123), undefined, "a selection that already ran can never be cancelled afterwards");
-    assert.ok(f.journal.read().entries.some(value => value.updateId === 123));
   }
   return;
 }
@@ -12099,8 +11587,7 @@ async function runAllCommandScenario(scenario: AllCommandScenario): Promise<void
     const f = createAllCommandFixture(scenario, input);
     try {
       await f.start();
-      if (scenario.startsWith("restore")) await assertRestoreScenario(scenario, f);
-      else if (scenario.startsWith("cleanup-") || scenario.startsWith("membership-")) await assertCleanupAndMembershipScenario(scenario, f);
+      if (scenario.startsWith("cleanup-") || scenario.startsWith("membership-")) await assertCleanupAndMembershipScenario(scenario, f);
       else if (scenario.startsWith("forward") || scenario === "cancel-then-forward") await assertForwardScenario(scenario, f);
       else if (scenario.startsWith("cancel")) await assertCancelScenario(scenario, f);
       else await assertCreationScenario(scenario, f);
@@ -12115,170 +11602,6 @@ for (const scenarios of Object.values(ALL_COMMAND_SCENARIOS)) {
       () => runAllCommandScenario(scenario));
   }
 }
-
-for (const scenario of ["successor", "original", "not-ready", "lost-reply", "old-target", "foreign-session", "relocated",
-  "relocated-old-target", "stale-hint", "leader-owner", "foreign-journal", "artifact-metadata",
-  "hint-registration", "hint-session", "hint-target"] as const) {
-  test(`Recipient heartbeat lets a same-session successor inspect an issued Restore after leader succession (${scenario})`, async () => {
-    await fixture(async ({ store, threads, auth, path }) => {
-      const request = { operationId: "issued-restore", binding: threads.listWorkspaceBindings()[0]!, owner: threads.list()[0]!,
-        target: { chatId: 7, threadId: 42 }, source: { journalBindingKey: "source-journal", updateIds: [123] } };
-      const relocated = (await store.commit(request, auth))!;
-      const unissued = scenario.startsWith("relocated");
-      const retained = unissued ? relocated : store.issueRecipient(relocated, recipient("follower"), auth)!.intent;
-      const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE] });
-      const successor: Bus.TelegramBusFollowerView = { instanceId: scenario === "original" ? "old" : "successor",
-        registrationGeneration: scenario === "original" ? "registration" : "next", cwd: "/repo/",
-        sessionId: scenario === "foreign-session" ? "foreign" : "session", slot: "A",
-        target: scenario === "old-target" || scenario === "relocated-old-target" ? request.binding.target : request.target,
-        protocol, connectedAtMs: 1, lastHeartbeatMs: 1 };
-      const registry = Bus.createTelegramBusFollowerRegistry();
-      registry.register(successor);
-      // Legacy hints omit Artifact metadata; even a different incarnation is irrelevant to Restore.
-      if (scenario === "artifact-metadata") successor.registrationIncarnation = "a".repeat(48);
-      if (scenario === "hint-registration") successor.registrationGeneration = "obsolete";
-      if (scenario === "hint-session") successor.sessionId = "obsolete";
-      if (scenario === "hint-target") successor.target = request.binding.target;
-      const modes: string[] = [];
-      let loseReply = scenario === "lost-reply";
-      let hintCurrent = scenario !== "stale-hint";
-      const observed = { kind: "follower" as const, instanceId: successor.instanceId, sessionId: "session", generation: successor.registrationGeneration! };
-      const harness = createRouteHarness({ threadStore: threads, instanceId: "leader", getSessionGeneration: () => 1,
-        configStore: { get: () => ({} as never), getAllowedUserId: () => 7, persistAllowedUserId: async () => true, persist: async () => undefined },
-        getAdmissionJournalBinding: () => scenario === "foreign-journal" ? "other-journal" : "source-journal",
-        getCurrentLeaderEpoch: () => "successor-epoch", isContextActive: () => true,
-        getWorkspaceRestoreStore: () => store, hasWorkspaceRestoreAuthority: () => true,
-        async runWorkspaceOperation(_input, operation) { return operation(); },
-        async callApi() { assert.fail("Readiness inspection must not call Telegram APIs"); },
-        workspaceRestoreRecipient: { getSessionId: () => "session", getCwd: () => "/repo", getLeaderIdentity: () => undefined,
-          followerRegistry: registry, async runFollower(input) {
-            modes.push(input.mode);
-            assert.equal(input.isCurrent(), true);
-            assert.deepEqual(store.list()[0]?.executor, { instanceId: "leader", leaderEpoch: "successor-epoch" }, "inspection follows durable adoption");
-            if (loseReply) { loseReply = false; throw new Error("fixture readiness reply lost"); }
-            return { operationId: input.operationId, recipient: observed, target: request.target, slot: "A", ready: scenario !== "not-ready" };
-          } } });
-      const heartbeat = async () => {
-        await harness.routeRuntime.onWorkspaceRestoreRecipientObserved(structuredClone(successor), () => hintCurrent, {} as TestContext)?.catch(() => undefined);
-        await harness.routeRuntime.waitForRestoreSettlement();
-      };
-      const before = await readFile(path, "utf8");
-      await heartbeat();
-      const inspects = ["successor", "original", "not-ready", "lost-reply", "relocated", "artifact-metadata"].includes(scenario);
-      if (!inspects) {
-        assert.deepEqual(modes, [], "ineligible hints never reach the recipient");
-        assert.equal(await readFile(path, "utf8"), before, "ineligible hints never adopt or rewrite evidence");
-        assert.deepEqual(store.list(), [retained]);
-        return;
-      }
-      if (scenario === "lost-reply") {
-        assert.equal(store.list()[0]?.phase, "recipient-issued", "a lost inspection reply keeps the issued grant");
-        await heartbeat();
-      }
-      const intent = store.list()[0]!;
-      assert.equal(modes.every(mode => mode === "inspect"), true, "a hint never consumes the original apply grant");
-      assert.equal(modes.length, scenario === "lost-reply" ? 2 : 1);
-      assert.deepEqual(intent.executor, { instanceId: "leader", leaderEpoch: "successor-epoch" });
-      // An unissued Restore gives its first grant to the successor already on the tab; an issued one keeps its original.
-      assert.deepEqual(intent.recipient, unissued ? observed : recipient("follower"), "issuance identity never changes once recorded");
-      assert.deepEqual(intent.request, request);
-      assert.equal(intent.routing, undefined, "readiness never issues dispatch or cleanup");
-      assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
-      if (scenario === "not-ready") assert.equal(intent.phase, "recipient-issued");
-      else {
-        assert.equal(intent.phase, "ready");
-        assert.deepEqual(intent.readyRecipient, observed);
-        const settled = await readFile(path, "utf8");
-        await heartbeat();
-        assert.equal(modes.length, scenario === "lost-reply" ? 2 : 1, "ready operations leave the inspection path");
-        assert.equal(await readFile(path, "utf8"), settled);
-      }
-      hintCurrent = false;
-    }, scenario === "leader-owner" ? "leader" : "follower");
-  });
-}
-
-for (const scenario of ["successor", "lost-reply", "record-not-adopted", "same-instance", "old-local-target", "foreign-session", "other-cwd",
-  "relocated", "relocated-same-instance", "follower-owner", "foreign-journal", "inactive-context"] as const) {
-  test(`Source completion lets the same-session successor leader inspect its issued Restore (${scenario})`, async () => {
-    await fixture(async ({ store, threads, auth, path }) => {
-      const request = { operationId: "leader-restore", binding: threads.listWorkspaceBindings()[0]!, owner: threads.list()[0]!,
-        target: { chatId: 7, threadId: 42 }, source: { journalBindingKey: "source-journal", updateIds: [123] } };
-      const relocated = (await store.commit(request, auth))!;
-      const unissued = scenario.startsWith("relocated");
-      const sameInstance = scenario === "same-instance" || scenario === "relocated-same-instance";
-      const retained = unissued ? relocated
-        : store.issueRecipient(relocated, recipient(scenario === "follower-owner" ? "follower" : "leader"), auth)!.intent;
-      // Precondition: startup provisioning of the successor process owns the relocated leader record.
-      if (scenario !== "record-not-adopted" && scenario !== "follower-owner" && !sameInstance) {
-        threads.upsert({ ...threads.list()[0]!, instanceId: "next-leader", owner: { kind: "leader", cwd: "/repo", instanceId: "next-leader" } });
-        await threads.persist();
-      }
-      let loseReply = scenario === "lost-reply";
-      const failingStore: Threads.TelegramWorkspaceRestore = { ...store, confirmInspectedReady(expected, observed, authority) {
-        const result = store.confirmInspectedReady(expected, observed, authority);
-        if (loseReply) { loseReply = false; throw new Error("fixture readiness publication reply lost"); }
-        return result;
-      } };
-      const harness = createRouteHarness({ threadStore: threads, instanceId: sameInstance ? "old" : "next-leader", getSessionGeneration: () => 3,
-        configStore: { get: () => ({} as never), getAllowedUserId: () => 7, persistAllowedUserId: async () => true, persist: async () => undefined },
-        getAdmissionJournalBinding: () => "source-journal", getCurrentLeaderEpoch: () => "next-epoch",
-        isContextActive: () => scenario !== "inactive-context",
-        getWorkspaceRestoreStore: () => failingStore, hasWorkspaceRestoreAuthority: () => true,
-        async runWorkspaceOperation(_input, operation) { return operation(); },
-        async callApi() { assert.fail("Readiness inspection must not call Telegram APIs"); },
-        setCurrentLeaderIdentity() { assert.fail("Inspection must not apply a leader target"); },
-        workspaceRestoreRecipient: { getSessionId: () => scenario === "foreign-session" ? "other" : "session",
-          getCwd: () => scenario === "other-cwd" ? "/other" : "/repo/",
-          getLeaderIdentity: () => ({ slot: "A", target: scenario === "old-local-target" ? request.binding.target : request.target }),
-          followerRegistry: Bus.createTelegramBusFollowerRegistry(),
-          async runFollower() { assert.fail("A leader recipient never uses follower IPC"); } } });
-      const complete = async () => {
-        harness.routeRuntime.onUpdateCompleted(999, {} as TestContext, scenario === "foreign-journal" ? "other-journal" : "source-journal");
-        await harness.routeRuntime.waitForRestoreSettlement();
-      };
-      const before = await readFile(path, "utf8");
-      await complete();
-      const inspects = ["successor", "lost-reply", "record-not-adopted", "relocated"].includes(scenario);
-      if (!inspects) {
-        assert.equal(await readFile(path, "utf8"), before, "ineligible completions never adopt or rewrite evidence");
-        assert.deepEqual(store.list(), [retained]);
-        return;
-      }
-      if (scenario === "lost-reply") await complete();
-      const intent = store.list()[0]!;
-      assert.deepEqual(intent.executor, { instanceId: "next-leader", leaderEpoch: "next-epoch" });
-      assert.deepEqual(intent.recipient, unissued ? { kind: "leader", instanceId: "next-leader", sessionId: "session", generation: "3" }
-        : recipient("leader"), "issuance identity never changes once recorded");
-      assert.deepEqual(intent.request, request);
-      assert.equal(intent.routing, undefined, "readiness never issues dispatch or cleanup");
-      if (scenario === "record-not-adopted") {
-        assert.equal(intent.phase, "recipient-issued", "an unowned canonical record is not readiness");
-        assert.equal(intent.readyRecipient, undefined);
-        return;
-      }
-      assert.equal(intent.phase, "ready");
-      assert.deepEqual(intent.readyRecipient, { kind: "leader", instanceId: "next-leader", sessionId: "session", generation: "3" });
-      const settled = await readFile(path, "utf8");
-      await complete();
-      assert.equal(await readFile(path, "utf8"), settled, "ready operations leave the inspection path");
-    }, scenario === "follower-owner" ? "follower" : "leader");
-  });
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 test("Thread choosers use acknowledged labels without granting liveness or changing captured numeric targets", async () => {
   await withTopicStore(async (threadStore) => {
@@ -12409,16 +11732,16 @@ test("Unnegotiated Restore refuses before selection and keeps the chooser's othe
     // Protection may still read retained operations; every transition is forbidden.
     const readOnlyStore = new Proxy({}, { get: (_target, name) =>
       name === "list" || name === "listTemporaryThreads" ? () => [] : untouched }) as Threads.TelegramWorkspaceRestore;
-    const { routeRuntime, telegramQueueStore, events } = createRouteHarness({ threadStore, hasWorkspaceRestoreAuthority: () => false,
+    const { routeRuntime, telegramQueueStore, events } = createRouteHarness({ threadStore, hasWorkspaceRestoreAuthority: () => true,
       getWorkspaceRestoreStore: () => readOnlyStore,
       workspaceRestoreRecipient: { getSessionId: untouched, getCwd: untouched, getLeaderIdentity: untouched,
-        followerRegistry: Bus.createTelegramBusFollowerRegistry(), runFollower: untouched as never },
+        followerRegistry: Bus.createTelegramBusFollowerRegistry() },
       callApi: async (method) => { calls.push(method); return true as never; } });
     await routeRuntime.handleUpdate(unboundTopicUpdate(), { cwd: "/repo" });
     const callback = (id: string, data: string): TestCallbackQuery => ({ id, from: { id: 7, is_bot: false },
       message: { message_id: 99, date: 0, chat: { id: 100, type: "private" } }, data });
     await routeRuntime.handleUpdate({ callback_query: callback("restore", "reroutenew:1:7") }, { cwd: "/repo" });
-    assert.ok(events.includes("answer:Restore unavailable; the message is kept"), events.join("\n"));
+    assert.ok(events.includes("answer:Live rebind is unavailable for this input or recipient. The message stays pending"), events.join("\n"));
     assert.equal(telegramQueueStore.getQueuedItems().length, 0, "a refused Restore dispatches nothing");
     assert.deepEqual(calls.filter(method => method.includes("ForumTopic")), [], "a refused Restore performs no Thread API effect");
     await routeRuntime.handleUpdate({ callback_query: callback("route", "reroute:1:7") }, { cwd: "/repo" });
@@ -12895,1646 +12218,6 @@ test("Routing runtime routes reroute source to confirmed current leader thread",
     ]);
   });
 });
-
-for (const sourceKind of ["forwarded", "completed", "queued"] as const) {
-const role = sourceKind === "forwarded" ? "follower" : "leader";
-for (const scenario of ["completion", "partial", "missing", "foreign", "unreadable", "no-reader", "wrong-binding",
-  "authority-ended", "late-read-missing", "recipient-changed", "cleanup-unknown", "cleanup-recipient-changed", "already-issued",
-  "publication-before", "publication-after", ...(role === "leader" ? ["same-instance", "foreign-session", "other-cwd", "old-target", "owner-missing", "owner-scope", "canonical-changed"] as const : ["heartbeat"] as const),
-  ...(sourceKind === "queued" ? ["admission-only", "no-admission", "multi-receipt"] as const : [])] as const) {
-  test(`Cold Restore scoped ACK continuation never replays source or recipient effects (${role}, ${scenario}, ${sourceKind})`, async () => {
-    await fixture(async ({ store, threads, request, path, auth }) => {
-      const journalSerialization = Journal.createTelegramJournalSourceSerialization(() => join(dirname(path), "journals.transaction"));
-      const queueIdentity = { instanceId: "old", processId: process.pid, processBirthId: `${process.pid}:queued-recovery`, sessionGeneration: 1 };
-      const resolve = Journal.createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => undefined, getBotToken: () => "fixture",
-        getBotId: () => undefined, getJournalPath: () => `${path}.source`, getQueueRuntimeIdentity: () => queueIdentity,
-        withSourceSerialization: journalSerialization });
-      const source = resolve()!, journal = source.journal;
-      const scopedRequest = { ...request, source: { ...request.source, journalBindingKey: source.recoveryKey } };
-      journal.appendBatch([100, 101].map(update_id => ({ update_id, message: { message_id: update_id,
-        message_thread_id: request.target.threadId, chat: { id: 7, type: "private" },
-        text: sourceKind === "completed" ? update_id === 100 ? "/start" : "/compact" : "Accepted source fixture" } })));
-      const queueProofs: Journal.TelegramUpdateJournalQueuedReceiptEvidence[] = [];
-      if (sourceKind === "queued") for (const sourceUpdateIds of scenario === "multi-receipt" ? [[100], [101]] : [[100, 101]]) {
-        const receiptId = `cold-receipt-${sourceUpdateIds[0]}`;
-        journal.markQueued({ receiptId, queueKind: "prompt", sourceUpdateIds, owner: queueIdentity });
-        const proof = journal.inspectQueuedReceipt({ receiptId, queueKind: "prompt", sourceUpdateIds,
-          queueOwner: journal.read().entries.find(value => value.updateId === sourceUpdateIds[0])!.queueOwner! });
-        assert.ok(proof); queueProofs.push(proof);
-      }
-      const queueProofFor = (id: number) => queueProofs.find(value => value.receipt.sourceUpdateIds.includes(id))!;
-      const digests = journal.read().entries.map(Journal.createTelegramUpdateJournalEntryDigest);
-      // Seed post-disposal authority; producer execution, startup and work clearance remain separate preconditions.
-      const originalRecipient = { ...recipient(role), ...(role === "leader" ? { generation: "1" } : {}) };
-      const originalAuth = role === "leader" ? { ...auth, executor: { instanceId: "old", leaderEpoch: "epoch" } } : auth;
-      let intent = store.issueRouting(store.confirmReady(store.issueRecipient((await store.commit(scopedRequest, originalAuth))!,
-        originalRecipient, originalAuth)!.intent, originalRecipient, originalAuth)!, originalAuth)!.intent;
-      for (const digest of digests) intent = store.recordSourceAcceptance(intent, { ...digest, journalBindingKey: source.recoveryKey,
-        recipient: originalRecipient, ...(sourceKind === "queued" ? { kind: "queued" as const, receiptId: queueProofFor(digest.updateId).receipt.receiptId,
-          queueKind: queueProofFor(digest.updateId).receipt.queueKind, queueOwnerSha256: queueProofFor(digest.updateId).queueOwnerSha256 } : role === "leader" ? { kind: "completed" as const } : { kind: "forwarded" as const, recipientBindingKey: "manual:old",
-        deliveryId: Bus.createTelegramBusFollowerDeliveryIdentity({ kind: "leader.forwardMessage", recipientBindingKey: "manual:old",
-          sourceUpdateId: digest.updateId }).deliveryId }) }, originalAuth)!;
-      const markers = intent.routing!.acceptances!.map(acceptance => ({ updateId: acceptance.updateId, sourceSha256: acceptance.sourceSha256,
-        completionSha256: Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(intent, acceptance) }));
-      if (sourceKind === "queued" && scenario !== "no-admission") {
-        for (const proof of queueProofs) intent = store.recordSourceSettlement(intent, { journalBindingKey: source.recoveryKey,
-          updateIds: [...proof.receipt.sourceUpdateIds], kind: "queued", receiptId: proof.receipt.receiptId, queueKind: proof.receipt.queueKind }, originalAuth)!;
-        assert.equal(store.issueCleanup(intent, originalAuth), undefined, "queue admission never grants cleanup");
-      }
-      if (scenario !== "missing" && scenario !== "admission-only") {
-        const selected = (scenario === "partial" ? markers.slice(0, 1) : markers).map(value => scenario === "foreign"
-          ? { ...value, completionSha256: createHash("sha256").update(`foreign:${value.updateId}`).digest("hex") } : value);
-        if (sourceKind === "queued") journal.completeQueuedExact(queueProofs.map(value => value.receipt), selected);
-        else journal.removeCompletedExact(selected.map(value => value.updateId), selected.map(({ updateId, sourceSha256 }) => ({ updateId, sourceSha256 })), selected);
-      }
-      if (scenario === "already-issued") {
-        intent = store.recordSourceSettlement(intent, { ...scopedRequest.source, ...(sourceKind === "queued"
-          ? { kind: "queue-completed" as const, receiptId: queueProofs[0]!.receipt.receiptId, queueKind: queueProofs[0]!.receipt.queueKind }
-          : { kind: "completed" as const }) }, originalAuth)!;
-        intent = store.issueCleanup(intent, originalAuth)!.intent;
-      }
-      if (scenario === "unreadable") writeFileSync(`${path}.source`, "{broken", { mode: 0o600 });
-      const sourceBytes = readFileSync(`${path}.source`, "utf8");
-      const currentInstance = scenario === "same-instance" ? "old" : "leader-next";
-      if (role === "leader" && scenario !== "owner-missing") {
-        // Actual leader startup remains a precondition: the same-session successor already owns the relocated record.
-        threads.upsert({ ...threads.list()[0]!, instanceId: currentInstance,
-          owner: { kind: "leader", cwd: "/repo", instanceId: scenario === "owner-scope" ? "foreign" : currentInstance } });
-        await threads.persist();
-      }
-      const canonicalBefore = await readFile(path, "utf8");
-      // A fresh leader and cold store; actual successor registration/startup publication remains a fixture precondition.
-      const coldThreads = Threads.createTelegramTopicTargetStore({ path }); await coldThreads.load();
-      const cold = coldThreads.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64) });
-      let current = true, queryCount = 0, requestCount = 0;
-      let localTarget = scenario === "old-target" ? request.binding.target : request.target;
-      let publicationFault = scenario === "publication-before" || scenario === "publication-after";
-      const terminalPublications: Threads.TelegramWorkspaceRestoreSourceSettlement[] = [];
-      const ctx: TestContext = { cwd: "/repo" };
-      const calls: string[] = [];
-      const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "fixture",
-        capabilities: [Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE, Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION] });
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: `${path}.admission`, profileKey: "profile:restore",
-        owner: { processId: process.pid, processBirthId: `${process.pid}:ack-recovery` }, getProcessLiveness: () => "alive" });
-      const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => ledger });
-      const socketPath = Bus.getTelegramBusFollowerSocketPath("old", dirname(path));
-      const registry = Bus.createTelegramBusFollowerRegistry();
-      registry.register({ instanceId: "old", sessionId: "session", cwd: "/repo", slot: "A", target: request.target,
-        registrationGeneration: "fresh", protocol, busSocketPath: socketPath, profileKey: "manual:old", connectedAtMs: 1 });
-      const registration = createTelegramBusFollowerRegistrationState();
-      registration.setRegistered(true, request.target, { slot: "A", generation: "fresh", leaderProtocol: protocol });
-      const readonlyThreads = Threads.createTelegramTopicTargetStore({ path, canPersist: () => false });
-      const readonlyRestore = readonlyThreads.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64) });
-      const handler = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", registrationState: registration,
-        topicTargetStore: readonlyThreads, getWorkspaceAdmission: () => ledger,
-        readRestoreIntent: id => readonlyRestore.list().find(value => value.request.operationId === id),
-        getContextAuthority: () => current ? { profileBindingKey: "profile:restore", operatorUserId: 7,
-          executor: { instanceId: "leader-next", leaderEpoch: "next" }, sessionId: "session", cwd: "/repo", generation: 1,
-          leaderProtocol: protocol } : undefined });
-      const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId: "old", getAuthSecret: () => "ack-secret",
-        getRegistrationGeneration: registration.getGeneration, getRecipientBindingKey: () => "manual:old", getContext: () => ctx,
-        isWorkspaceRestoreEnabled: () => true, async handleWorkspaceRestore(input) {
-          assert.equal(input.mode, "inspect"); calls.push(input.mode);
-          const result = await handler(input, ctx);
-          if (scenario === "recipient-changed") registry.register({ ...registry.get("old")!, registrationGeneration: "changed" });
-          return result;
-        }, durableAdmission: { async admit() { assert.fail("ACK recovery cannot forward or execute input"); } } });
-      const runFollower = Bus.createTelegramBusWorkspaceRestoreController({ getFollower: registry.get, localProtocolIdentity: protocol,
-        getAuthSecret: () => "ack-secret", createRequestId: () => `ack-${++requestCount}` });
-      const references = Journal.createTelegramUpdateJournalReferenceRegistry();
-      const { routeRuntime, events } = createRouteHarness({ threadStore: coldThreads, instanceId: currentInstance,
-        getCurrentLeaderEpoch: () => "next", getSessionGeneration: () => 1, getAdmissionJournalBinding: () => source.recoveryKey,
-        hasWorkspaceRestoreAuthority: () => current, runWorkspaceOperation: operations.run,
-        getWorkspaceRestoreStore: () => ({ ...cold, confirmInspectedReady(expected, observed, authority) {
-          if (role === "leader") calls.push("inspect");
-          const result = cold.confirmInspectedReady(expected, observed, authority);
-          if (role === "leader" && scenario === "recipient-changed") localTarget = request.binding.target;
-          return result;
-        }, recordSourceSettlement(expected, evidence, authority) {
-          if (evidence.kind === "queue-completed") terminalPublications.push(structuredClone(evidence));
-          return publicationFault ? coldThreads.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64),
-            onPublicationBoundary(point) {
-              if (point === (scenario === "publication-before" ? "after-write-before-rename" : "after-rename")) {
-                throw new Error("Fixture recovered settlement publication interrupted");
-              }
-            } }).recordSourceSettlement(expected, evidence, authority) : cold.recordSourceSettlement(expected, evidence, authority);
-        } }),
-        // Clearance is a separate fixture precondition; this suite proves ACK recovery, not recipient work clearance.
-        captureWorkspaceExternalProtection: () => ({ liveOwner: "clear", acceptedWork: "clear", deliveryAuthority: "clear" }),
-        inspectRestoreSourceCompletion: scenario === "no-reader" ? undefined : expected => {
-          assert.ok(ledger.read().leases.length > 0, "every ACK query is inside fresh Workspace admission");
-          queryCount++;
-          return references.withReference({ referenceClass: "operator-disposition", recoveryKey: source.recoveryKey }, () => {
-            const observed = resolve()!.journal.inspectSourceCompletion({ updateId: expected.updateId, sourceSha256: expected.sourceSha256,
-              completionSha256: expected.completionSha256 });
-            if (scenario === "authority-ended") current = false;
-            if (scenario === "late-read-missing" && queryCount > markers.length) return undefined;
-            return observed && { ...observed, journalBindingKey: scenario === "wrong-binding" ? "foreign" : source.recoveryKey };
-          });
-        },
-        setCurrentLeaderIdentity() { assert.fail("Scoped ACK continuation cannot apply a local target"); },
-        workspaceRestoreRecipient: { getSessionId: () => role === "leader" ? scenario === "foreign-session" ? "foreign" : "session" : "leader-session",
-          getCwd: () => role === "leader" ? scenario === "other-cwd" ? "/other" : "/repo/" : "/leader",
-          getLeaderIdentity: () => role === "leader" ? { slot: "A", target: localTarget } : undefined, followerRegistry: registry,
-          runFollower: role === "leader" ? async () => { assert.fail("A local leader uses no follower IPC"); } : runFollower },
-        async callApi<TResponse>(method: string) {
-          calls.push(method);
-          if (scenario === "cleanup-unknown") throw new Error("Fixture cleanup reply lost");
-          if (scenario === "cleanup-recipient-changed") {
-            if (role === "leader") localTarget = request.binding.target;
-            else registry.register({ ...registry.get("old")!, registrationGeneration: "changed" });
-          }
-          if (scenario === "canonical-changed") {
-            const snapshot = JSON.parse(readFileSync(path, "utf8"));
-            snapshot.threads[0].instanceId = "foreign"; snapshot.threads[0].owner.instanceId = "foreign";
-            writeFileSync(path, JSON.stringify(snapshot), { mode: 0o600 });
-          }
-          return true as TResponse;
-        },
-      });
-      try {
-        if (role === "follower") await receiver.start();
-        if (scenario === "heartbeat") await routeRuntime.onWorkspaceRestoreRecipientObserved(registry.get("old")!, () => current, ctx);
-        else { routeRuntime.onUpdateCompleted(999, ctx, source.recoveryKey); await routeRuntime.waitForRestoreSettlement(); }
-        const retained = cold.list();
-        const recovered = ["completion", "heartbeat", "same-instance", "partial", "cleanup-unknown", "cleanup-recipient-changed", "canonical-changed", "no-admission", "multi-receipt"].includes(scenario);
-        if (recovered && scenario !== "partial" && scenario !== "cleanup-unknown" && scenario !== "cleanup-recipient-changed" && scenario !== "canonical-changed") assert.deepEqual(retained, []);
-        else {
-          assert.equal(retained.length, 1);
-          assert.deepEqual(retained[0]!.request, intent.request);
-          assert.deepEqual(retained[0]!.recipient, intent.recipient, "original grant stays immutable");
-          assert.deepEqual(retained[0]!.routing?.acceptances, intent.routing?.acceptances);
-          assert.deepEqual(retained[0]!.routing?.settlements.filter(value => value.kind !== "queued").flatMap(value => value.updateIds), scenario === "partial" ? [100]
-            : ["cleanup-unknown", "cleanup-recipient-changed", "canonical-changed", "already-issued", "publication-after"].includes(scenario) ? [100, 101] : []);
-          assert.equal(retained[0]!.routing?.cleanup, ["cleanup-unknown", "cleanup-recipient-changed", "canonical-changed", "already-issued"].includes(scenario) ? "issued" : undefined);
-          if (sourceKind === "queued") assert.ok(retained[0]!.routing?.settlements.filter(value => value.kind !== "queued")
-            .every(value => value.kind === "queue-completed"), "only receipt-terminal ACKs upgrade queued admission");
-        }
-        assert.equal(calls.filter(value => value === "inspect").length, scenario === "same-instance" ? 0
-          : recovered || ["late-read-missing", "recipient-changed", "publication-before", "publication-after"].includes(scenario) ? 1 : 0,
-          "an unchanged local ready recipient needs no readiness republication; follower recovery uses one inspect RPC");
-        assert.equal(calls.includes("apply"), false);
-        if (["missing", "foreign", "unreadable", "no-reader", "wrong-binding", "authority-ended", "already-issued", "foreign-session", "other-cwd", "old-target", "owner-missing", "owner-scope", "admission-only"].includes(scenario)) {
-          assert.equal(await readFile(path, "utf8"), canonicalBefore, "unknown evidence cannot adopt or settle");
-          assert.deepEqual(calls, []);
-        }
-        assert.equal(readFileSync(`${path}.source`, "utf8"), sourceBytes, "continuation inspects; it never retries removal or repairs the source");
-        if (scenario === "multi-receipt") assert.deepEqual(terminalPublications.map(value => value.updateIds), [[100], [101]],
-          "distinct receipts remain separate terminal evidence, never a fabricated combined receipt");
-        assert.deepEqual(references.list(), []);
-        assert.equal(coldThreads.listWorkspaceBindings()[0]!.slot, "A");
-        assert.deepEqual(coldThreads.listWorkspaceBindings()[0]!.target, request.target);
-        const count = calls.length;
-        publicationFault = false;
-        routeRuntime.onUpdateCompleted(999, ctx, source.recoveryKey); await routeRuntime.waitForRestoreSettlement();
-        if (["cleanup-unknown", "cleanup-recipient-changed", "canonical-changed", "already-issued"].includes(scenario)) assert.equal(calls.length, count, "issued deletion never replays");
-        if (scenario === "publication-before" || scenario === "publication-after") {
-          assert.deepEqual(cold.list(), [], "a new hint reconciles retained ACKs after interrupted canonical publication, never disposal");
-          assert.equal(calls.filter(value => value === "inspect").length, role === "leader" ? 1 : 2,
-            "retained local readiness is checked read-only rather than republished");
-          assert.equal(readFileSync(`${path}.source`, "utf8"), sourceBytes);
-        }
-        if (scenario === "foreign" || scenario === "unreadable" || scenario === "authority-ended") assert.ok(events.length > 0);
-      } finally { if (role === "follower") await receiver.stop(); }
-    }, role);
-  });
-}
-}
-
-const recipientWakeCases = ["recipient-wake", "recipient-cwd", "recipient-held", "recipient-stale", "recipient-unknown", "recipient-lost-source", "recipient-changed", "recipient-cleanup-unknown"];
-const cleanupWakeCases = ["wake-normal", "wake-unknown", "wake-foreign", "wake-authority"];
-const journalProtectionCases = ["journal-protected", "journal-unknown", "journal-missing", "journal-late", "journal-observation-error"];
-const ownerBearingReferenceCases = ["session-reference-queued-group", "session-reference-shared-offer", "session-reference-shared-control"];
-const sessionReferenceCases = ["session-reference-empty", "session-reference-pending", "session-reference-unreadable", "session-reference-missing", ...ownerBearingReferenceCases];
-const leaderBoundaryFaults = ["leader-recovery", "leader-disk", "leader-owner", "leader-context"];
-const warmCleanupCases = ["warm-cleanup-context", "warm-cleanup-generation", "warm-cleanup-epoch", "warm-cleanup-canonical"];
-const warmDisposalCases = ["warm-disposal-before", "warm-readback-lost", "warm-readback-missing", "warm-readback-context", "warm-readback-canonical"];
-const queuedTerminalMixedCases = ["queue-terminal-mixed", "queue-terminal-mixed-lost"];
-const queuedTerminalCases = ["queue-terminal", "queue-terminal-group", "queue-terminal-lost", "queue-terminal-reader", "queue-terminal-publication", "queue-terminal-discard", ...queuedTerminalMixedCases];
-const queuedGroupCases = ["queue-group", "queue-group-before", "queue-group-after", "queue-group-missing",
-  "queue-group-source", "queue-group-offer", "queue-group-cold", "queue-terminal-group"];
-const queuedProofCases = ["queue-proof", "queue-before-rename", "queue-after-rename", "queue-no-proof", "queue-read-missing",
-  "queue-read-throws", "queue-authority", "queue-recipient", "queue-post-read-missing", "queue-post-read-source", "queue-post-read-recipient",
-  "queue-post-admission-recipient", "queue-cold", ...queuedGroupCases, ...queuedTerminalCases.filter(value => !queuedGroupCases.includes(value))];
-const forwardProofCases = ["acceptance-before-rename", "acceptance-after-rename", "acceptance-return-no-proof",
-  "acceptance-source-changed", "source-removal-before-write", "source-removal-lost-ack", "source-cas-changed"];
-const producerHistoryLossCases = ["history-before-recipient-ack", "history-after-source-ack"];
-for (const role of ["leader", "follower"] as const) {
-  for (const lostReply of [false, true]) {
-    for (const delivery of lostReply ? ["normal", "local-regression", "canonical-regression", ...(role === "leader" ? leaderBoundaryFaults : [])] : role === "follower"
-      ? ["normal", "lost-ack", "registration-change", "cleanup-unknown", "authority-ended", "settlement-publication-interrupted", "session-change", "target-change", "queued-before", "queued-during", "active-before", "canonical-before-ack", "canonical-after-ready", "registry-recovery", "registry-disk-regression", ...journalProtectionCases, ...sessionReferenceCases, ...cleanupWakeCases, ...recipientWakeCases, ...forwardProofCases, ...producerHistoryLossCases, ...warmCleanupCases, ...warmDisposalCases, "warm-cleanup-registration"]
-      : ["normal", "cleanup-unknown", "authority-ended", "settlement-publication-interrupted", "session-change", "target-change", "queued-before", "queued-during", "active-before", "canonical-before-ack", "canonical-after-ready", ...leaderBoundaryFaults, ...journalProtectionCases, ...cleanupWakeCases, ...queuedProofCases, ...warmCleanupCases, ...warmDisposalCases]) {
-    test(`Restore button uses durable relocation at full capacity (${role}, lost reply: ${lostReply}, delivery: ${delivery})`, async (t) => {
-      await withTopicStore(async (threadStore, path) => {
-        const instanceId = role === "leader" ? "leader-a" : "follower-a";
-        const oldTarget = { chatId: 7, threadId: 7 };
-        const target = { chatId: 7, threadId: 42 };
-        threadStore.upsert({ profileKey: role === "leader" ? "cwd:/repo" : "manual:owner",
-          owner: role === "leader" ? { kind: "leader", cwd: "/repo", instanceId } : { kind: "manual-follower", instanceId: "owner" },
-          instanceId, target: oldTarget, slot: "A", threadName: "Coral", status: "active", createdAtMs: 1, updatedAtMs: 1 });
-        const binding: Threads.TelegramWorkspaceThreadBinding = { ...Threads.createTelegramWorkspaceBindingIdentity("/repo", 0, "session")!,
-          target: oldTarget, slot: "A", threadName: "Coral", updatedAtMs: 1,
-          ...(delivery === "journal-protected" || delivery === "journal-unknown" || warmDisposalCases.includes(delivery)
-            ? { journalBindingKeys: ["manual:independent"], journalBindingsComplete: true as const } :
-            recipientWakeCases.includes(delivery) ? { journalBindingKeys: [`manual:${instanceId}`], journalBindingsComplete: true as const } :
-            sessionReferenceCases.includes(delivery) ? { journalBindingKeys: [], journalBindingsComplete: true as const,
-              journalSources: ["predecessor", "current"].map(sessionId => ({ sessionId, recipientBindingKey: "manual:independent" })) } : {}) };
-        threadStore.upsertWorkspaceBinding(binding);
-        for (let index = 1; index < 26; index += 1) {
-          const slot = String.fromCharCode(65 + index);
-          const otherTarget = { chatId: 7, threadId: 100 + index };
-          const controller = role === "follower" && index === 1;
-          threadStore.upsert({ profileKey: controller ? "cwd:/repo" : `manual:other-${slot}`,
-            owner: controller ? { kind: "leader", cwd: "/repo", instanceId: "leader-a" } : { kind: "manual-follower", instanceId: `other-${slot}` },
-            instanceId: controller ? "leader-a" : `other-${slot}`, target: otherTarget, slot, status: "active", createdAtMs: 1, updatedAtMs: 1 });
-          threadStore.upsertWorkspaceBinding({ ...Threads.createTelegramWorkspaceBindingIdentity(controller ? "/repo" : `/other-${slot}`, 0, `session-${slot}`)!,
-            target: otherTarget, slot, updatedAtMs: 1 });
-        }
-        if (delivery === "leader-recovery") {
-          const other = threadStore.listWorkspaceBindings().find(value => value.slot === "Z")!;
-          threadStore.upsertPendingProvision({ id: "leader-late", owner: "manual-follower", instanceId: "other-Z",
-            profileKey: "manual:other-Z", workspaceBindingKey: other.bindingKey, slot: "Z", target: other.target, startedAtMs: 1 });
-        }
-        await threadStore.persist();
-        const warmDisposal = warmDisposalCases.includes(delivery);
-        const queueProof = queuedProofCases.includes(delivery) || role === "leader" && warmDisposal;
-        const journalOptions = { path: sessionReferenceCases.includes(delivery)
-          ? Paths.resolveTelegramSessionPollingJournalPath("controller", dirname(path), "default") : `${path}.inbox`,
-          botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:restore", botId: 7 }) };
-        const resolveJournal = Journal.createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => undefined,
-          getBotToken: () => "fixture:restore", getBotId: () => 7, getJournalPath: () => journalOptions.path,
-          getQueueRuntimeIdentity: queuedTerminalCases.includes(delivery)
-            ? () => ({ instanceId: "leader-a", processId: process.pid, processBirthId: `${process.pid}:restore-controls` }) : undefined,
-          withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dirname(path), "journals.transaction")) });
-        const journal = resolveJournal()!.journal;
-        const journalBindingKey = Journal.createTelegramUpdateJournalBindingKey(journalOptions);
-        const store = threadStore.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64) });
-        const admission = createTelegramWorkspaceAdmissionLedger({ path: `${path}.admission`, profileKey: "profile:restore",
-          owner: { processId: process.pid, processBirthId: `${process.pid}:restore-controls` }, getProcessLiveness: () => "alive" });
-        const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => admission });
-        const calls: string[] = [];
-        const operationIds: string[] = [];
-        const ctx = { cwd: "/repo" };
-        let current = true, contextActive = true, generation = 1, epoch = "epoch";
-        let warmCleanupInterrupted = false;
-        let independentImage: string | undefined;
-        let sessionId = role === "leader" ? "session" : "session-B";
-        const recipientFrames: Array<() => boolean> = [];
-        let repeatAck: (() => void) | undefined;
-        const leaderState = Threads.createTelegramLeaderThreadStateRuntime();
-        leaderState.set({ target: role === "leader" ? oldTarget : { chatId: 7, threadId: 101 }, slot: role === "leader" ? "A" : "B", threadName: "Coral" });
-        const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "fixture",
-          capabilities: [Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE] });
-        const recipientJournal = Journal.createTelegramUpdateJournalStore({ ...journalOptions, path: `${path}.recipient` });
-        const independentPath = `${path}.independent`;
-        const independentJournal = Journal.createTelegramUpdateJournalStore({ ...journalOptions, path: independentPath });
-        const addIndependentWork = () => {
-          independentJournal.appendBatch([{ update_id: 99, message: { message_id: 99, message_thread_id: 77,
-            chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "Independent accepted work" } }]);
-          independentJournal.markQueued({ queueKind: "prompt", receiptId: "independent", sourceUpdateIds: [99],
-            owner: { instanceId: "independent", processId: process.pid, processBirthId: `${process.pid}:independent`, sessionGeneration: 1 } });
-        };
-        if (delivery === "journal-protected" || delivery === "journal-unknown" || warmDisposal) addIndependentWork();
-        if (warmDisposal) independentImage = readFileSync(independentPath, "utf8");
-        if (delivery === "journal-unknown") writeFileSync(independentPath, "{broken", { mode: 0o600 });
-        const inspectJournal = (journalPath: string) => {
-          const evidence = Journal.inspectTelegramUpdateJournalFamily({ directory: dirname(path), path: journalPath,
-            profile: "default", botIdentity: journalOptions.botIdentity,
-            limits: { maxFiles: 128, maxBytes: 1_000_000, maxEntries: 128, maxWork: 10_000 } });
-          if (evidence.kind !== "present") throw new Error("Protection evidence unavailable");
-          return { entries: evidence.file.entries };
-        };
-        const references = Journal.createTelegramUpdateJournalReferenceRegistry();
-        const sessionPaths = ["predecessor", "current", "successor"].map(sessionId =>
-          Paths.resolveTelegramSessionJournalPath(sessionId, "manual:independent", dirname(path), "default"));
-        const sessionJournals = sessionReferenceCases.includes(delivery) ? sessionPaths.map(sourcePath => {
-          const source = Journal.createTelegramUpdateJournalStore({ ...journalOptions, path: sourcePath });
-          source.appendBatch([{ update_id: 99, message: { message_id: 99, message_thread_id: 77,
-            chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "Historical source" } }]);
-          source.removeCompleted([99]);
-          return source;
-        }) : [];
-        const protectionSerialization = Journal.createTelegramJournalSourceSerialization(() => join(dirname(path), "journals.transaction"));
-        const sessionBindings = Journal.createTelegramUpdateJournalBindingRuntime({
-          base: { getProfileName: () => "default", getBotToken: () => "fixture:restore", getBotId: () => 7,
-            withSourceSerialization: protectionSerialization },
-          getLeaderJournalPath: () => journalOptions.path, getRuntimeDir: () => Paths.resolveTelegramTempDir(dirname(path)),
-          getFollowerJournalPath: (key, profile, sessionId) => sessionId
-            ? Paths.resolveTelegramSessionJournalPath(sessionId, key, dirname(path), profile)
-            : Paths.resolveTelegramFollowerJournalPath(key, dirname(path), profile),
-          getActiveFollowerBindingKey: () => "manual:independent", getActiveFollowerSessionId: () => "current", isFollowerRegistered: () => false,
-        });
-        const captureProtection = createTelegramWorkspaceExternalProtectionCapture({ listFollowers: () => [],
-          getActiveTurnTarget: () => undefined, getQueuedItems: () => [],
-          resolveLeaderJournal: () => ({ recoveryKey: journalOptions.path, journal,
-            readForProtection: () => inspectJournal(journalOptions.path) }),
-          createFollowerJournalResolver(key) {
-            if (recipientWakeCases.includes(delivery)) {
-              assert.equal(key, `manual:${instanceId}`);
-              return () => ({ recoveryKey: `${path}.recipient`, journal: recipientJournal,
-                readForProtection: () => inspectJournal(`${path}.recipient`) });
-            }
-            assert.equal(key, "manual:independent");
-            return () => ({ recoveryKey: independentPath, journal: independentJournal,
-              readForProtection: () => inspectJournal(independentPath) });
-          },
-          ...(sessionReferenceCases.includes(delivery) ? {
-            createSessionJournalResolver: sessionBindings.createRecipientResolver,
-            createJournalPathResolver: sessionBindings.createPathResolver,
-            inspectJournalNamespace: () => Journal.inspectTelegramSessionJournalNamespace({
-              directory: Paths.resolveTelegramTempDir(dirname(path)), profile: "default", pollingPath: journalOptions.path,
-              botIdentity: journalOptions.botIdentity,
-              limits: { maxDirectoryEntries: 1000, maxFiles: 256, maxBytes: 1_000_000, maxEntries: 1000, maxWork: 10_000 },
-            }),
-          } : {}),
-          withJournalReference(reader, observe) {
-            return references.withReference({ referenceClass: "workspace-retirement", recoveryKey: reader.recoveryKey! }, () => {
-              assert.ok(references.list().some(reference => reference.recoveryKey === reader.recoveryKey));
-              return observe();
-            });
-          },
-        });
-        let allowCleanupWake = false;
-        let protectionReads = 0;
-        let nativeProtectionReads = 0;
-        const sessionReferenceObservations: Array<{ afterClose: boolean; sources: Threads.TelegramWorkspaceJournalSource[] | undefined }> = [];
-        let sessionReferenceImage: string | undefined;
-        let ownerBearingJournal: Journal.TelegramUpdateJournalStore | undefined;
-        let ownerBearingPath: string | undefined;
-        let ownerBearingImage: string | undefined;
-        let ownerBearingOriginals: Journal.TelegramUpdateJournalEntry[] | undefined;
-        const ownerBearingProtection: Array<ReturnType<typeof captureProtection>["acceptedWork"]> = [];
-        let sessionReferenceBoundaryCompleted = false;
-        const socketPath = Bus.getTelegramBusFollowerSocketPath(instanceId, dirname(path));
-        const followerRegistry = Bus.createTelegramBusFollowerRegistry();
-        followerRegistry.register({ instanceId, registrationGeneration: "registered", profileKey: `manual:${instanceId}`,
-          cwd: delivery === "recipient-cwd" ? "/repo/" : "/repo", sessionId: "session", slot: "A", target: oldTarget, busSocketPath: socketPath, protocol,
-          // A real connection time: wake cases start the leader prune loop, which drops an epoch-1 heartbeat after its first tick.
-          connectedAtMs: Date.now() });
-        const followerState = createTelegramBusFollowerRegistrationState();
-        followerState.setRegistered(true, oldTarget, { slot: "A", threadName: "Coral", generation: "registered", leaderProtocol: protocol });
-        const followerStore = Threads.createTelegramTopicTargetStore({ path });
-        const followerRestore = followerStore.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64) });
-        const restoreHandler = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId, registrationState: followerState,
-          topicTargetStore: followerStore, getWorkspaceAdmission: () => admission,
-          readRestoreIntent: id => followerRestore.list().find(value => value.request.operationId === id),
-          getContextAuthority: () => current ? { profileBindingKey: "profile:restore", operatorUserId: 7,
-            executor: { instanceId: "leader-a", leaderEpoch: "epoch" }, sessionId: "session", cwd: "/repo", generation: 1,
-            leaderProtocol: protocol } : undefined });
-        const producerHistoryLoss = producerHistoryLossCases.includes(delivery);
-        let releaseRecipientAck = () => {}, releaseRecipientWork = () => {};
-        let enteredRecipientAdmission = () => {}, enteredRecipientWork = () => {};
-        const recipientAckHold = new Promise<void>(resolve => { releaseRecipientAck = resolve; });
-        const recipientWorkHold = new Promise<void>(resolve => { releaseRecipientWork = resolve; });
-        const recipientAdmissionEntered = new Promise<void>(resolve => { enteredRecipientAdmission = resolve; });
-        const recipientWorkEntered = new Promise<void>(resolve => { enteredRecipientWork = resolve; });
-        let recipientAdmitted = false, recipientReturned = false, recipientWorking = false, recipientFinished = false;
-        let historyLost = false, lostHistoryBytes: string | undefined;
-        let originalCompletion: Parameters<typeof journal.inspectSourceCompletion>[0] | undefined;
-        const loseProducerHistory = () => {
-          assert.equal(historyLost, false);
-          const snapshot = JSON.parse(readFileSync(path, "utf8"));
-          assert.ok(snapshot.workspaceRestore?.operations.length === 1, "The chooser producer, not a private fixture birth, published this operation");
-          assert.deepEqual(snapshot.workspaceRestore.operations[0].request.source, { journalBindingKey, updateIds: [100] });
-          assert.equal(snapshot.workspaceRestore.operations[0].routing?.acceptances?.length ?? 0, delivery === "history-after-source-ack" ? 1 : 0);
-          delete snapshot.workspaceRestore;
-          lostHistoryBytes = JSON.stringify(snapshot);
-          writeFileSync(path, lostHistoryBytes, { mode: 0o600 });
-          historyLost = true;
-        };
-        const admissionPort = createTelegramBusFollowerDurableAdmissionRuntime({ journal: recipientJournal,
-          signalWorker() {
-            calls.push("forward");
-            if (delivery === "registration-change") followerRegistry.register({ ...followerRegistry.get(instanceId)!, registrationGeneration: "replacement" });
-          } });
-        const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId,
-          getAuthSecret: () => "restore-forward-secret", getRegistrationGeneration: followerState.getGeneration,
-          getRecipientBindingKey: () => `manual:${instanceId}`, getContext: () => ctx,
-          isWorkspaceRestoreEnabled: () => true, async handleWorkspaceRestore(input) {
-            calls.push(input.mode); operationIds.push(input.operationId);
-            const observation = await restoreHandler(input, ctx);
-            if (lostReply && input.mode === "apply") throw new Error("Readiness reply lost after apply");
-            return observation;
-          },
-          durableAdmission: { async admit(envelope, context) {
-            const receipt = await admissionPort.admit(envelope, context);
-            if (producerHistoryLoss) {
-              recipientAdmitted = true;
-              enteredRecipientAdmission();
-              if (delivery === "history-before-recipient-ack") await recipientAckHold;
-              recipientReturned = true;
-            }
-            if (delivery === "lost-ack" || delivery === "recipient-lost-source") throw new Error("Reply lost after recipient append");
-            if (delivery === "acceptance-source-changed") journal.markQueued({ queueKind: "prompt", receiptId: "independent-source",
-              sourceUpdateIds: [100], owner: { instanceId: "independent", processId: process.pid,
-                processBirthId: `${process.pid}:changed-source`, sessionGeneration: 1 } });
-            return receipt;
-          } } });
-        const forwarder = Bus.createTelegramBusForeignOwnedUpdateForwarder<TestContext,
-          Updates.TelegramMessageReactionUpdated, TestCallbackQuery, TestMessage>({ socketPath,
-          createRequestId: () => "restore-forward", getAuthSecret: () => "restore-forward-secret" });
-        let requestIndex = 0;
-        const runFollower = Bus.createTelegramBusWorkspaceRestoreController({ getFollower: followerRegistry.get,
-          localProtocolIdentity: protocol, getAuthSecret: () => "restore-forward-secret", createRequestId: () => `restore-${++requestIndex}` });
-        const regressCanonical = (updateMemory = true) => {
-          // Simulate an unsupported writer/corrupt snapshot, bypassing the supporting publisher's guard.
-          const owner = store.list()[0]!.request.owner;
-          const snapshot = JSON.parse(readFileSync(path, "utf8"));
-          snapshot.workspaceBindings = snapshot.workspaceBindings.map((value: Threads.TelegramWorkspaceThreadBinding) =>
-            value.bindingKey === binding.bindingKey ? { ...binding } : value);
-          snapshot.threads = snapshot.threads.map((value: Threads.TelegramTopicTargetRecord) =>
-            value.instanceId === instanceId ? { ...value, target: oldTarget } : value);
-          writeFileSync(path, JSON.stringify(snapshot), { mode: 0o600 });
-          if (updateMemory) {
-            threadStore.upsertWorkspaceBinding({ ...binding });
-            threadStore.upsert({ ...owner });
-          }
-        };
-        const independentTurn: Queue.PendingTelegramTurn = { kind: "prompt", chatId: 7, target: oldTarget, replyToMessageId: 0,
-          queueOrder: 0, queueLane: delivery === "queued-before" || delivery === "queued-during" ? "steer" : "default",
-          laneOrder: 0, statusSummary: "Independent work", historyText: "Independent work",
-          sourceMessageIds: [], queuedAttachments: [], content: [{ type: "text", text: "Independent work" }],
-          ...(delivery === "queued-during" ? { steerAttempted: true } : {}) };
-        let observations = 0;
-        let settlementUnavailable = delivery === "settlement-publication-interrupted";
-        let interruptedPublications = 0;
-        let guardedCanonical: string | undefined;
-        let acceptancePublications = 0;
-        let capturedSourceHash: string | undefined;
-        const grouped = queuedGroupCases.includes(delivery), sourceIds = grouped ? [100, 101] : [100];
-        // Whole-group Restore needs both admitted originals; filesystem latency must not split the fixture album.
-        let flushGroup: (() => void) | undefined;
-        if (grouped) {
-          const schedule = globalThis.setTimeout;
-          t.mock.method(globalThis, "setTimeout", (callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-            if (ms !== 1200) return schedule(callback, ms, ...args);
-            const timer = schedule(() => {}, 2_147_483_647);
-            t.after(() => clearTimeout(timer));
-            flushGroup = () => { clearTimeout(timer); callback(...args); };
-            return timer;
-          });
-        }
-        const sourceHashes = new Map<number, string>();
-        let queueObservers = 0, inboundGroups = 0;
-        let queueProofReads = 0, queuePublicationUnavailable = delivery === "queue-cold" || delivery === "queue-group-cold";
-        let warmSourceDisposals = 0, warmProofReads = 0, warmReadbackFault = true, warmContinuationStarted = false;
-        let warmRetainedProof: Journal.TelegramUpdateJournalSourceCompletion | undefined;
-        let scopedDisposals = 0, terminalHints = 0, terminalReaderUnavailable = delivery === "queue-terminal-reader",
-          terminalPublicationUnavailable = delivery === "queue-terminal-publication";
-        const { routeRuntime, telegramQueueStore, activeTurnRuntime, events } = createRouteHarness({
-          processInbound: grouped ? async (files, rawText) => {
-            inboundGroups++; return { rawText, promptFiles: files, handlerOutputs: [], handledFiles: [] };
-          } : undefined,
-          threadStore: { ...threadStore, withWorkspaceRestoreSnapshot(expected, observe) {
-            observations += 1;
-            const inject = leaderBoundaryFaults.includes(delivery) && observations === (lostReply ? 2 : 1);
-            if (inject) {
-              if (delivery === "leader-recovery") withTelegramFileTransaction(`${path}.transaction`, () => {
-                writeFileSync(`${path}.provision-recovery.json`, JSON.stringify({ "leader-late": {
-                  instanceId: "other-Z", profileKey: "manual:other-Z", target } }), { mode: 0o600 });
-              });
-              if (delivery === "leader-disk") regressCanonical(false);
-              if (delivery === "leader-owner") {
-                const snapshot = JSON.parse(readFileSync(path, "utf8"));
-                snapshot.threads = snapshot.threads.filter((value: Threads.TelegramTopicTargetRecord) => value.instanceId !== instanceId);
-                writeFileSync(path, JSON.stringify(snapshot), { mode: 0o600 });
-              }
-              guardedCanonical = readFileSync(path, "utf8");
-            }
-            threadStore.withWorkspaceRestoreSnapshot(expected, snapshot => {
-              assert.throws(() => withTelegramFileTransaction(`${path}.transaction`, () => assert.fail("unlocked leader observation"),
-                { attempts: 1, retryDelayMs: 0 }), /Timed out acquiring Telegram lock transaction/);
-              if (inject && delivery === "leader-context") sessionId = "replacement-session";
-              return observe(snapshot);
-            });
-            if (delivery === "journal-observation-error" && "routing" in expected && expected.routing) throw new Error("Observation boundary failed after callback");
-          } }, instanceId: "leader-a",
-          async runWorkspaceOperation(input, operation) {
-            const result = await operations.run(input, operation);
-            if (delivery === "queue-post-admission-recipient" && input.operationKind === "workspace.restore-queue-acceptance") {
-              leaderState.set({ target: oldTarget, slot: "A", threadName: "Coral" });
-            }
-            return result;
-          }, getAdmissionJournalBinding: () => journalBindingKey,
-          getWorkspaceRestoreStore: () => ({ ...store, recordSourceAcceptance(expected, evidence, authority) {
-            acceptancePublications += 1;
-            const original = journal.read().entries.find(entry => entry.updateId === evidence.updateId)!;
-            assert.equal(original.state, queueProof ? "queued" : "pending", "acceptance publication precedes source removal or queue readiness");
-            capturedSourceHash = createHash("sha256").update(JSON.stringify(original)).digest("hex");
-            sourceHashes.set(evidence.updateId, capturedSourceHash);
-            assert.equal(evidence.sourceSha256, capturedSourceHash, "hash belongs to the journal original, not the relocated message");
-            assert.ok(admission.read().leases.length > 0, "proof publication uses the dispatch admission, not a reentrant gate");
-            const secondGroupSource = grouped && evidence.updateId === 101;
-            if (delivery === "acceptance-return-no-proof" || delivery === "queue-no-proof" || secondGroupSource && delivery === "queue-group-missing") return expected;
-            if (delivery === "queue-before-rename" || delivery === "queue-after-rename" || queuePublicationUnavailable && (!grouped || secondGroupSource) ||
-                secondGroupSource && (delivery === "queue-group-before" || delivery === "queue-group-after")) {
-              assert.equal(evidence.kind, "queued");
-              return threadStore.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64), onPublicationBoundary(point) {
-                if (point === (delivery === "queue-before-rename" || delivery === "queue-group-before" || queuePublicationUnavailable ? "after-write-before-rename" : "after-rename")) {
-                  throw new Error("Fixture queued acceptance publication interrupted");
-                }
-              } }).recordSourceAcceptance(expected, evidence, authority);
-            }
-            if (delivery === "acceptance-before-rename" || delivery === "acceptance-after-rename") {
-              return threadStore.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64), onPublicationBoundary(point) {
-                if (point === (delivery === "acceptance-before-rename" ? "after-write-before-rename" : "after-rename")) {
-                  throw new Error("Fixture forwarding acceptance publication interrupted");
-                }
-              } }).recordSourceAcceptance(expected, evidence, authority);
-            }
-            const duplicateBytes = grouped && expected.routing?.acceptances?.some(value => value.updateId === evidence.updateId)
-              ? readFileSync(path, "utf8") : undefined;
-            const accepted = store.recordSourceAcceptance(expected, evidence, authority);
-            if (duplicateBytes !== undefined) assert.equal(readFileSync(path, "utf8"), duplicateBytes, "duplicate group proof does not create another canonical revision");
-            if (secondGroupSource && delivery === "queue-group-offer") {
-              journal.offerQueuedHandoff({ queueKind: original.queueKind!, receiptId: original.queueReceiptId!, sourceUpdateIds: sourceIds,
-                expectedOwner: original.queueOwner!, recipientOwner: { instanceId: "independent", processId: process.pid + 1,
-                  processBirthId: "fixture-group-recipient", sessionGeneration: 1 }, handoffToken: "b".repeat(32) });
-            }
-            if (delivery === "source-cas-changed") journal.markExecutionFailure({ updateId: 100, expectedAttemptCount: 0,
-              failedAtMs: 1000, failureClass: "fixture", summary: "changed source after acceptance", disposition: "retry-wait",
-              nextRetryAtMs: Date.now() + 60_000 });
-            return accepted;
-          }, recordSourceSettlement(expected, evidence, authority) {
-            if (terminalPublicationUnavailable && evidence.kind === "queue-completed") throw new Error("Fixture terminal queue publication interrupted");
-            if (settlementUnavailable) {
-              interruptedPublications += 1;
-              const source = journal.read().entries.find(entry => entry.updateId === 100);
-              assert.equal(source?.state, role === "leader" ? "queued" : undefined,
-                "the observer runs after queue receipt commit or source removal, not before it");
-              throw new Error("Fixture Restore settlement publication unavailable");
-            }
-            return store.recordSourceSettlement(expected, evidence, authority);
-          } }), hasWorkspaceRestoreAuthority: () => current, getSessionGeneration: () => generation,
-          isContextActive: context => context === ctx && contextActive,
-          captureWorkspaceExternalProtection: delivery === "journal-missing" ? undefined : (candidate, options) => {
-            protectionReads += 1;
-            assert.equal(options?.requireBindingProvenance, true);
-            assert.ok(admission.read().leases.length > 0);
-            assert.throws(() => withTelegramFileTransaction(`${path}.transaction`, () => assert.fail("unlocked protection"),
-              { attempts: 1, retryDelayMs: 0 }), /Timed out acquiring Telegram lock transaction/);
-            assert.deepEqual(candidate.target, oldTarget);
-            if (recipientWakeCases.includes(delivery)) return captureProtection(candidate, options);
-            if (sessionReferenceCases.includes(delivery)) {
-              sessionReferenceObservations.push({ afterClose: calls.includes("closeForumTopic"), sources: structuredClone(candidate.journalSources) });
-              const evidence = captureProtection(candidate, options);
-              nativeProtectionReads++;
-              if (ownerBearingReferenceCases.includes(delivery) && calls.includes("closeForumTopic")) ownerBearingProtection.push(evidence.acceptedWork);
-              return evidence;
-            }
-            if (delivery === "settlement-publication-interrupted" || forwardProofCases.includes(delivery) || queuedProofCases.includes(delivery)) return { acceptedWork: "unknown",
-              liveOwner: "unknown", deliveryAuthority: "unknown" };
-            if (cleanupWakeCases.includes(delivery)) return { acceptedWork: allowCleanupWake ? "clear" : "unknown",
-              liveOwner: "unknown", deliveryAuthority: "unknown" };
-            if (delivery === "journal-protected" || delivery === "journal-unknown" || warmDisposal ||
-                (delivery === "journal-late" && calls.includes("closeForumTopic"))) {
-              assert.deepEqual(candidate.journalBindingKeys, ["manual:independent"], "fresh canonical references reach inspection");
-              const evidence = captureProtection(candidate, options);
-              nativeProtectionReads += 1;
-              assert.equal(evidence.acceptedWork, delivery === "journal-unknown" ? "unknown" : "protected");
-              return evidence;
-            }
-            // Other cases isolate dispatch/cleanup with an explicitly supplied clear-evidence precondition.
-            return { acceptedWork: "clear", liveOwner: "unknown", deliveryAuthority: "unknown" };
-          },
-          getCurrentLeaderEpoch: () => epoch,
-          callApi: async (method, body) => {
-            calls.push(method);
-            if (method === "closeForumTopic" && (warmCleanupCases.includes(delivery) || delivery === "warm-cleanup-registration")) {
-              addIndependentWork();
-              independentImage = readFileSync(independentPath, "utf8");
-              await Promise.resolve();
-              warmCleanupInterrupted = true;
-              if (delivery === "warm-cleanup-context") contextActive = false;
-              if (delivery === "warm-cleanup-generation") generation = 2;
-              if (delivery === "warm-cleanup-epoch") epoch = "replacement-epoch";
-              if (delivery === "warm-cleanup-canonical") regressCanonical();
-              if (delivery === "warm-cleanup-registration") followerRegistry.register({ ...followerRegistry.get(instanceId)!, registrationGeneration: "replacement" });
-            }
-            if (method === "closeForumTopic" && delivery === "recipient-changed") {
-              followerRegistry.register({ ...followerRegistry.get(instanceId)!, registrationGeneration: "replacement" });
-            }
-            if (method === "closeForumTopic" && cleanupWakeCases.includes(delivery)) {
-              assert.deepEqual(store.list()[0]?.routing?.settlements.flatMap(value => value.updateIds), [100],
-                "the wake never becomes settlement evidence for unrelated source IDs");
-            }
-            if (method === "closeForumTopic" && sessionReferenceCases.includes(delivery)) {
-              const writer = Threads.createTelegramTopicTargetStore({ path }); await writer.load();
-              const canonical = writer.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)!;
-              const pruned = writer.commitWorkspaceJournalEvidence(canonical, [], true, binding.journalSources!.slice(1));
-              assert.ok(pruned);
-              writer.upsertWorkspaceBinding({ ...pruned, journalSources: [...pruned.journalSources!,
-                { sessionId: "successor", recipientBindingKey: "manual:independent" }] });
-              await writer.persist();
-              const published = Threads.createTelegramTopicTargetStore({ path }); await published.load();
-              assert.deepEqual(published.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.journalSources,
-                [{ sessionId: "current", recipientBindingKey: "manual:independent" },
-                  { sessionId: "successor", recipientBindingKey: "manual:independent" }]);
-              assert.deepEqual(store.list()[0]!.request.binding.journalSources, binding.journalSources,
-                "the immutable request still requires the predecessor even after canonical pruning");
-              if (delivery === "session-reference-pending") sessionJournals[0]!.appendBatch([{ update_id: 101,
-                message: { message_id: 101, message_thread_id: 77, chat: { id: 7, type: "private" },
-                  from: { id: 7, is_bot: false }, voice: { file_id: "unsupported", duration: 1 } } }]);
-              if (ownerBearingReferenceCases.includes(delivery)) {
-                ownerBearingPath = delivery === "session-reference-queued-group" ? sessionPaths[0]! :
-                  Paths.resolveTelegramSessionJournalPath("unrelated", "manual:shared", dirname(path), "default");
-                ownerBearingJournal = Journal.createTelegramUpdateJournalStore({ ...journalOptions, path: ownerBearingPath });
-                const sourceUpdateIds = delivery === "session-reference-shared-control" ? [110] : [110, 111];
-                ownerBearingJournal.appendBatch(sourceUpdateIds.map(update_id => ({ update_id, message: {
-                  message_id: update_id, message_thread_id: 77, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false },
-                  text: delivery === "session-reference-shared-control" ? "/continue" : `Accepted group ${update_id}` } })));
-                ownerBearingJournal.markQueued({ queueKind: delivery === "session-reference-shared-control" ? "control" : "prompt",
-                  receiptId: "independent-group", sourceUpdateIds, owner: { instanceId: "independent", processId: process.pid,
-                    processBirthId: `${process.pid}:independent`, sessionGeneration: 1 } });
-                const entry = ownerBearingJournal.read().entries.find(entry => entry.updateId === 110)!;
-                const receipt = { queueKind: entry.queueKind!, receiptId: entry.queueReceiptId!, sourceUpdateIds, queueOwner: entry.queueOwner! };
-                const ownerKey = Journal.createTelegramUpdateJournalBindingKey({ ...journalOptions, path: ownerBearingPath });
-                assert.equal(sessionBindings.inspectQueuedReceipt(ownerKey, receipt)?.sources.length, sourceUpdateIds.length);
-                if (delivery === "session-reference-shared-offer") {
-                  ownerBearingJournal.offerQueuedHandoff({ ...receipt, expectedOwner: receipt.queueOwner,
-                    recipientOwner: { instanceId: "recipient", processId: process.pid + 1, processBirthId: "recipient-birth", sessionGeneration: 2 },
-                    handoffToken: Journal.createTelegramUpdateQueueHandoffToken() });
-                  assert.equal(sessionBindings.inspectQueuedReceipt(ownerKey, receipt), undefined);
-                }
-                ownerBearingOriginals = ownerBearingJournal.read().entries;
-                ownerBearingImage = readFileSync(ownerBearingPath, "utf8");
-              }
-              if (delivery === "session-reference-unreadable") await writeFile(sessionPaths[0]!, "{broken");
-              if (delivery === "session-reference-missing") {
-                await rm(sessionPaths[0]!);
-                await rm(`${sessionPaths[0]}.segments`, { recursive: true, force: true });
-              } else sessionReferenceImage = readFileSync(sessionPaths[0]!, "utf8");
-              sessionReferenceBoundaryCompleted = true;
-            }
-            if (method === "closeForumTopic" && delivery === "journal-late") {
-              addIndependentWork();
-              const writer = Threads.createTelegramTopicTargetStore({ path }); await writer.load();
-              writer.upsertWorkspaceBinding({ ...writer.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)!,
-                journalBindingKeys: ["manual:independent"], journalBindingsComplete: true });
-              await writer.persist();
-              assert.equal(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.journalBindingKeys, undefined,
-                "the working projection intentionally lacks the newly published reference");
-            }
-            if (method === "editForumTopic" && delivery === "canonical-after-ready") {
-              regressCanonical();
-            }
-            if ((method === "editForumTopic" && delivery === "queued-before") ||
-                (method === "closeForumTopic" && delivery === "queued-during")) {
-              telegramQueueStore.setQueuedItems([...telegramQueueStore.getQueuedItems(), independentTurn]);
-            }
-            if (method === "editForumTopic" && delivery === "active-before") activeTurnRuntime.set(independentTurn);
-            if (method === "editForumTopic" && delivery === "session-change") {
-              if (role === "leader") sessionId = "replacement-session";
-              else followerRegistry.register({ ...followerRegistry.get(instanceId)!, sessionId: "replacement-session" });
-            }
-            if (method === "editForumTopic" && delivery === "target-change") {
-              if (role === "leader") leaderState.set({ target: oldTarget, slot: "A", threadName: "Coral" });
-              else followerRegistry.register({ ...followerRegistry.get(instanceId)!, target: oldTarget });
-            }
-            if (method === "closeForumTopic" || method === "deleteForumTopic") {
-              assert.equal(body.message_thread_id, oldTarget.threadId, "cleanup is bound to the old target");
-              if (method === "deleteForumTopic" && (delivery === "cleanup-unknown" || delivery === "recipient-cleanup-unknown")) throw new Error("Deletion reply lost");
-            }
-            return {} as never;
-          },
-          setCurrentLeaderIdentity(value) {
-            assert.ok(admission.read().leases.length > 0);
-            assert.throws(() => withTelegramFileTransaction(`${path}.transaction`, () => assert.fail("unlocked leader effect"),
-              { attempts: 1, retryDelayMs: 0 }), /Timed out acquiring Telegram lock transaction/);
-            calls.push("apply"); operationIds.push(store.list()[0]!.request.operationId);
-            leaderState.set(value);
-            if (delivery === "canonical-before-ack") regressCanonical();
-            if (lostReply) throw new Error("Local readiness reply lost after apply");
-          },
-          workspaceRestoreRecipient: { getSessionId: () => sessionId, getCwd: () => "/repo",
-            getLeaderIdentity: leaderState.getIdentity, followerRegistry,
-            async runFollower(input) {
-              recipientFrames.push(input.isCurrent);
-              const observation = await runFollower(input);
-              if (delivery === "canonical-before-ack") regressCanonical();
-              if (input.mode === "apply" && delivery === "registry-disk-regression") regressCanonical(false);
-              if (input.mode === "apply" && delivery === "registry-recovery") {
-                const other = threadStore.listWorkspaceBindings().find(value => value.slot === "Z")!;
-                const pending = { id: "late-registry", owner: "manual-follower" as const, instanceId: "other-Z",
-                  profileKey: "manual:other-Z", workspaceBindingKey: other.bindingKey, slot: "Z", startedAtMs: 1 };
-                threadStore.upsertPendingProvision(pending); await threadStore.persist();
-                await threadStore.recordPendingProvisionTargetRecovery(pending, target);
-              }
-              return observation;
-            } },
-          getLiveThreadTargets: () => [leaderState.getIdentity()!.target!,
-            ...(role === "follower" ? followerRegistry.list().flatMap(value => value.target ? [value.target] : []) : [])],
-          getMessageOwnership: (chatId, messageId) => chatId === 7 && messageId === 99 ? { instanceId: "leader-a" } : undefined,
-          getTargetOwnership: candidate => role === "follower" ? Bus.getTelegramFollowerTargetOwnership({ target: candidate,
-            currentInstanceId: "leader-a", followers: followerRegistry.list(), activeThreadRecords: threadStore.list() }) : undefined,
-          inspectRestoreQueuedReceipt(expected) {
-            queueProofReads++;
-            if (queueProofReads === 2 && delivery === "queue-post-read-missing") return undefined;
-            if (queueProofReads === 2 && delivery === "queue-post-read-recipient") leaderState.set({ target: oldTarget, slot: "A", threadName: "Coral" });
-            assert.ok(admission.read().leases.length > 0, "queued proof uses fresh Workspace admission");
-            if (delivery === "queue-read-missing") return undefined;
-            if (delivery === "queue-read-throws") throw new Error("Fixture queue observation refused");
-            if (delivery === "queue-authority") current = false;
-            if (delivery === "queue-recipient") leaderState.set({ target: oldTarget, slot: "A", threadName: "Coral" });
-            assert.equal(expected.journalBindingKey, journalBindingKey);
-            const proof = references.withReference({ referenceClass: "operator-disposition", recoveryKey: journalBindingKey }, () =>
-              resolveJournal()!.journal.inspectQueuedReceipt({ queueKind: expected.queueKind, receiptId: expected.receiptId,
-                sourceUpdateIds: [...expected.sourceUpdateIds], queueOwner: { ...expected.queueOwner } }));
-            if (proof && queueProofReads === 2 && (delivery === "queue-post-read-source" || delivery === "queue-group-source")) {
-              return { ...proof, sources: proof.sources.map(source => ({ ...source,
-                sourceSha256: delivery === "queue-group-source" && source.updateId === 100 ? source.sourceSha256 : "b".repeat(64) })) };
-            }
-            return proof;
-          },
-          inspectRestoreSourceCompletion: queuedTerminalCases.includes(delivery) || warmDisposal ? expected => {
-            const { journalBindingKey: bindingKey, ...scope } = expected;
-            assert.equal(bindingKey, journalBindingKey);
-            assert.ok(admission.read().leases.length > 0, "readback holds fresh profile admission");
-            const proof = references.withReference({ referenceClass: "operator-disposition", recoveryKey: journalBindingKey },
-              () => resolveJournal()!.journal.inspectSourceCompletion(scope));
-            if (warmContinuationStarted) {
-              warmProofReads++;
-              assert.deepEqual(proof, warmRetainedProof, "continuation reads only the exact immutable ACK");
-              if (warmReadbackFault && warmProofReads === 2) {
-                assert.equal(store.list()[0]?.readyRecipient?.generation, "2", "fresh successor inspection precedes post-await proof reread");
-                if (delivery === "warm-readback-missing") return undefined;
-                if (delivery === "warm-readback-context") contextActive = false;
-              }
-            }
-            return proof ? { ...proof, journalBindingKey } : undefined;
-          } : undefined,
-          foreignOwnedUpdateForwarder: forwarder });
-        const heartbeatPath = `${path}.leader.sock`;
-        const heartbeatFrames: Array<() => boolean> = [];
-        const heartbeatRuntime = createTelegramBusLeaderRuntime<TestContext>({ socketPath: heartbeatPath,
-          authSecret: "restore-forward-secret", protocolIdentity: protocol, followerRegistry,
-          getCurrentLeaderEpoch: () => "epoch", getAllowedUserId: () => 7, getTelegramProfile: () => "default",
-          startPolling() {}, stopPolling() {}, isFollowerProcessAlive: () => true,
-          onWorkspaceRestoreRecipientObserved(follower, isCurrent) {
-            assert.deepEqual(admission.read().leases, [], "heartbeat lends no Workspace admission");
-            heartbeatFrames.push(isCurrent);
-            return routeRuntime.onWorkspaceRestoreRecipientObserved(follower, isCurrent, ctx);
-          } });
-        let heartbeats = 0;
-        const heartbeat = async () => {
-          const response = await Bus.sendTelegramBusLocalEnvelope({ socketPath: heartbeatPath, envelope: {
-            kind: "follower.heartbeat", requestId: `wake:${++heartbeats}`, auth: "restore-forward-secret", instanceId,
-            registrationGeneration: followerRegistry.get(instanceId)!.registrationGeneration, sentAtMs: 1,
-          } });
-          assert.equal(response?.kind === "bus.ack" && response.ok, true);
-          await routeRuntime.waitForRestoreSettlement();
-        };
-        const recipientExecutions: number[] = [];
-        const recipientWorker = Updates.createTelegramUpdateAdmissionWorkerRuntime<Journal.TelegramJournaledUpdate, TestContext>({
-          journal: recipientJournal, hasAuthority: () => true,
-          async defaultHandle(update) {
-            recipientExecutions.push(update.update_id);
-            if (producerHistoryLoss) {
-              recipientWorking = true;
-              enteredRecipientWork();
-              await recipientWorkHold;
-              recipientFinished = true;
-            }
-          },
-        });
-        const failures: unknown[] = [];
-        const workerOwner = Updates.createTelegramUpdateWorkerOwnerRuntime<TestContext>({ instanceId: "leader-a",
-          processId: process.pid, processBirthId: `${process.pid}:restore-controls`, getSessionGeneration: () => 1,
-          isContextCurrent: () => true, dispatchNext() {}, requestQueueHandoffReconciliation() {},
-          afterQueueReceiptCommitted(receipt, context) {
-            queueObservers++;
-            if (queuedProofCases.includes(delivery) && receipt.sourceUpdateIds.some(id => sourceIds.includes(id))) {
-              for (const id of sourceIds) {
-                const proof = store.list()[0]?.routing?.acceptances?.find(value => value.updateId === id);
-                assert.equal(proof?.kind, "queued", "all canonical acceptances must precede dispatch readiness observer");
-                assert.equal(proof.sourceSha256, sourceHashes.get(id));
-              }
-              assert.deepEqual(receipt.sourceUpdateIds, sourceIds);
-            }
-            repeatAck = () => routeRuntime.onQueueReceiptCommitted(receipt, context);
-            repeatAck();
-            assert.equal(store.list()[0]?.routing?.cleanup, undefined, "ACK cannot reenter the still-held dispatch gate");
-            if (delivery === "authority-ended") current = false;
-          }, afterUpdateCompleted(id, context, sourceBinding) {
-            routeRuntime.onUpdateCompleted(id, context, sourceBinding);
-            if (id !== 100 || producerHistoryLoss) return;
-            repeatAck = () => routeRuntime.onUpdateCompleted(id, context, sourceBinding);
-            assert.equal(store.list()[0]?.routing?.cleanup, undefined, "ACK cannot reenter the still-held dispatch gate");
-            if (delivery === "authority-ended") current = false;
-          } });
-        const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<Journal.TelegramJournaledUpdate & Updates.TelegramUpdateFlow, TestContext>({
-          journal: { ...journal, completeQueuedExact(receipts, completions) {
-            scopedDisposals++;
-            if (warmDisposal && delivery === "warm-disposal-before") throw new Error("Fixture warm disposal interrupted before publication");
-            const result = journal.completeQueuedExact(receipts, completions);
-            if (warmDisposal) throw new Error("Fixture warm disposal reply lost after publication");
-            if (delivery === "queue-terminal-lost" || delivery === "queue-terminal-mixed-lost") throw new Error("Fixture queued disposal ACK lost");
-            return result;
-          }, inspectSourceCompletion(scope) {
-            if (scopedDisposals && terminalReaderUnavailable) return undefined;
-            return journal.inspectSourceCompletion(scope);
-          }, removeCompletedExact(updateIds, expectedSources, completions) {
-            if (warmDisposal && updateIds.includes(100)) {
-              warmSourceDisposals++;
-              if (delivery === "warm-disposal-before") throw new Error("Fixture warm source disposal interrupted before publication");
-            }
-            if (updateIds.includes(100) && role === "follower") {
-              const accepted = store.list()[0]?.routing?.acceptances?.find(value => value.updateId === 100);
-              assert.equal(accepted?.kind, "forwarded", "the worker cannot remove a forwarded Restore original before acceptance publishes");
-              assert.equal(accepted.sourceSha256, capturedSourceHash);
-              assert.deepEqual(expectedSources, [{ updateId: 100, sourceSha256: accepted.sourceSha256 }]);
-              assert.deepEqual(completions, [{ updateId: 100, sourceSha256: accepted.sourceSha256,
-                completionSha256: Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(store.list()[0]!, accepted) }]);
-              if (delivery === "source-removal-before-write") throw new Error("Fixture source removal not published");
-            }
-            const result = journal.removeCompletedExact(updateIds, expectedSources, completions);
-            if (delivery === "history-after-source-ack" && updateIds.includes(100)) {
-              assert.equal(completions?.length, 1);
-              originalCompletion = completions![0]!;
-              assert.deepEqual(journal.inspectSourceCompletion(originalCompletion), originalCompletion, "Native source ACK exists before history loss");
-              loseProducerHistory();
-            }
-            if (updateIds.includes(100) && (delivery === "source-removal-lost-ack" || warmDisposal)) throw new Error("Fixture source removal ACK lost");
-            return result;
-          } }, getJournalBindingKey: () => journalBindingKey, hasAuthority: () => true,
-          getQueueOwnerIdentity: () => ({ instanceId: "leader-a", processId: process.pid, processBirthId: `${process.pid}:restore-controls`, sessionGeneration: 1 }),
-          defaultHandle: (update, ctx) => routeRuntime.handleUpdate(update as TestUpdate, ctx),
-          beforeQueueReceiptPublished: queueProof ? routeRuntime.beforeQueueReceiptPublished : undefined,
-          onQueueReceiptCompleted(receipt, context) {
-            terminalHints++;
-            assert.equal(worker.getState().queuedClaimCount, queuedTerminalMixedCases.includes(delivery) ? 1 : 0,
-              "terminal notification clears only its scoped sources, not independent ordinary siblings");
-            routeRuntime.onQueueReceiptCompleted(receipt, context);
-          },
-          onQueueReceiptCommitted: workerOwner.onQueueReceiptCommitted,
-          onUpdateCompleted: workerOwner.onUpdateCompleted,
-          recordRuntimeEvent(_category, error) { failures.push(error); } });
-        let callbackId = 1000;
-        const click = async (data: string, threadId = 42) => {
-          journal.appendBatch([{ update_id: ++callbackId, callback_query: { id: `${data}:${callbackId}`, from: { id: 7, is_bot: false },
-            message: { message_id: 99, message_thread_id: threadId, chat: { id: 7, type: "private" } }, data } }]);
-          worker.signal();
-          await worker.waitForDrain();
-        };
-        try {
-          if (role === "follower") await receiver.start();
-          if (recipientWakeCases.includes(delivery)) await heartbeatRuntime.startPolling(ctx);
-          worker.start(ctx);
-          await worker.waitForDrain();
-          journal.appendBatch(sourceIds.map(id => ({ update_id: id, message: { ...unboundTopicUpdate().message!,
-            chat: { id: 7, type: "private" }, ...(grouped ? { message_id: id, text: undefined, caption: `Grouped source ${id}`, media_group_id: "restore-group" } : {}) } })));
-          worker.signal();
-          await worker.waitForDrain();
-          if (grouped) {
-            assert.equal(inboundGroups, 0, "unbound album originals are deferred before semantic admission");
-            assert.ok(flushGroup, "both originals entered the unbound album debounce");
-            flushGroup();
-            const chooserDeadline = Date.now() + 10_000;
-            while (!events.some(value => value.includes("rerouterestore:1")) && Date.now() < chooserDeadline) {
-              await new Promise<void>(resolve => setTimeout(resolve, 10));
-            }
-            assert.match(events.join("\n"), /rerouterestore:1/, "one native coalesced chooser governs both originals");
-            await click("rerouterestore:1");
-            assert.match(events.join("\n"), /reroutenew:1:7/, "the shared Restore selection names the same binding");
-          }
-          assert.equal(journal.read().entries[0]?.state, "pending");
-          if (producerHistoryLoss) {
-            const originalSource = structuredClone(journal.read().entries.find(entry => entry.updateId === 100)!);
-            let producerDrained = false;
-            const producer = click("reroutenew:1:7").finally(() => { producerDrained = true; });
-            if (delivery === "history-before-recipient-ack") {
-              await Promise.race([recipientAdmissionEntered, producer.then(() => assert.fail("Source callback drained before native recipient admission"))]);
-              assert.equal(recipientAdmitted, true, "Actual durable recipient admission precedes the held native reply");
-              assert.equal(recipientReturned, false); assert.equal(producerDrained, false);
-              assert.deepEqual(journal.read().entries.find(entry => entry.updateId === 100), originalSource);
-              assert.equal(recipientJournal.read().entries.find(entry => entry.updateId === 100)?.state, "pending");
-              loseProducerHistory();
-              releaseRecipientAck();
-            }
-            await producer; await routeRuntime.waitForRestoreSettlement();
-            assert.equal(recipientAdmitted, true); assert.equal(recipientReturned, true); assert.equal(producerDrained, true);
-            assert.equal(operationIds.length, 1);
-            assert.equal(historyLost, true, `Producer history-loss boundary was not reached: ${failures.map(String).join("; ")}`);
-            const sourceDisposed = delivery === "history-after-source-ack";
-            assert.deepEqual(journal.read().entries.find(entry => entry.updateId === 100), sourceDisposed ? undefined : originalSource,
-              "Recipient acceptance and source removal remain distinct after chooser callback processing drains");
-            if (sourceDisposed) {
-              assert.ok(originalCompletion);
-              assert.equal(originalCompletion.updateId, originalSource.updateId);
-              assert.equal(originalCompletion.sourceSha256, createHash("sha256").update(JSON.stringify(originalSource)).digest("hex"));
-              assert.deepEqual(resolveJournal()!.journal.inspectSourceCompletion(originalCompletion), originalCompletion);
-            } else {
-              assert.equal(journal.read().sourceCompletions?.some(value => value.updateId === 100) ?? false, false);
-            }
-            assert.throws(() => store.list(), error => error instanceof Threads.TelegramWorkspaceRestoreEvidenceError && error.reason === "missing-snapshot");
-            assert.equal(recipientJournal.read().entries.find(entry => entry.updateId === 100)?.state, "pending", "An ended chooser callback is not recipient worker drain");
-            recipientWorker.start(ctx);
-            let workerDrained = false;
-            const drain = recipientWorker.waitForDrain().finally(() => { workerDrained = true; });
-            await Promise.race([recipientWorkEntered, drain.then(() => assert.fail("Recipient drained without entering its original handler"))]);
-            assert.equal(recipientWorking, true); assert.equal(recipientFinished, false); assert.equal(workerDrained, false);
-            releaseRecipientWork(); await drain;
-            assert.equal(recipientFinished, true); assert.equal(workerDrained, true); assert.deepEqual(recipientExecutions, [100]);
-            assert.equal(recipientJournal.read().entries.length, 0);
-            await click("reroutenew:1:7"); await routeRuntime.waitForRestoreSettlement();
-            assert.equal(journal.read().entries.find(entry => entry.updateId === callbackId)?.state, "retry-wait", "A failed original-history guard retains the new callback rather than reauthorizing it");
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.filter(value => value === "forward").length, 1);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            assert.equal(readFileSync(path, "utf8"), lostHistoryBytes, "Neither completion, fresh worker drain nor reclick republishes lost history");
-            if (originalCompletion) assert.deepEqual(journal.inspectSourceCompletion(originalCompletion), originalCompletion, "Independent recipient drain preserves the original scoped ACK without another grant");
-            assert.deepEqual(journal.read().entries.find(entry => entry.updateId === 100), sourceDisposed ? undefined : originalSource);
-            assert.deepEqual(admission.read().leases, []);
-            assert.ok(failures.length > 0, "A fresh callback records the protective original-history refusal");
-            assert.ok(failures.every(error => error instanceof Threads.TelegramWorkspaceRestoreEvidenceError && error.reason === "missing-snapshot"), "History loss must not masquerade as network, timeout or generic failure");
-            return;
-          }
-          await click("reroutenew:1:7");
-          if (leaderBoundaryFaults.includes(delivery)) {
-            if (lostReply) await click("reroutenew:1:7");
-            assert.equal(observations, lostReply ? 2 : 1);
-            assert.equal(calls.filter(value => value === "apply").length, lostReply ? 1 : 0);
-            assert.deepEqual(leaderState.getIdentity()?.target, lostReply ? target : oldTarget);
-            assert.equal(store.list()[0]?.phase, "recipient-issued");
-            assert.equal(store.list()[0]?.routing, undefined);
-            assert.equal(journal.read().entries.find(entry => entry.updateId === 100)?.state, "pending");
-            assert.equal(telegramQueueStore.getQueuedItems().length + recipientJournal.read().entries.length, 0);
-            assert.equal(calls.includes("deleteForumTopic") || calls.includes("createForumTopic") || calls.includes("forward"), false);
-            assert.equal(readFileSync(path, "utf8"), guardedCanonical);
-            assert.deepEqual(admission.read().leases, []);
-            assert.equal(withTelegramFileTransaction(`${path}.transaction`, () => true, { attempts: 1, retryDelayMs: 0 }), true);
-            return;
-          }
-          assert.equal(operationIds.length, 1, events.join("\n"));
-          assert.ok(recipientFrames.every(isCurrent => !isCurrent()), "recipient callbacks cannot lend an ended dispatch admission");
-          if (delivery === "registry-recovery" || delivery === "registry-disk-regression") {
-            assert.deepEqual(followerRegistry.get(instanceId)?.target, oldTarget, "readiness reply alone cannot publish routing authority");
-            assert.deepEqual(followerState.getTarget(), target, "uncertainty never rolls back the recipient's issued apply");
-            assert.equal(store.list()[0]?.phase, "recipient-issued");
-            assert.equal(store.list()[0]?.routing, undefined);
-            assert.equal(journal.read().entries.find(entry => entry.update.update_id === 100)?.state, "pending");
-            assert.equal(telegramQueueStore.getQueuedItems().length + recipientJournal.read().entries.length, 0);
-            await click("reroutenew:1:7");
-            assert.deepEqual(followerRegistry.get(instanceId)?.target, oldTarget);
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.includes("forward") || calls.includes("deleteForumTopic"), false);
-            if (delivery === "registry-recovery") {
-              assert.equal(journal.read().entries.find(entry => entry.updateId === callbackId)?.state, "retry-wait",
-                "failed recovery consumption retains the callback under the existing worker failure policy");
-              assert.equal(journal.read().entries.find(entry => entry.updateId === 100)?.state, "pending");
-            }
-            return;
-          }
-          if (delivery === "canonical-before-ack" || delivery === "canonical-after-ready") {
-            const cold = Threads.createTelegramTopicTargetStore({ path }); await cold.load();
-            assert.deepEqual(cold.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target, oldTarget);
-            assert.equal(store.list()[0]?.phase, delivery === "canonical-before-ack" ? "recipient-issued" : "ready");
-            assert.equal(store.list()[0]?.routing, undefined, "regressed canonical ownership cannot issue dispatch");
-            assert.equal(journal.read().entries[0]?.state, "pending");
-            assert.equal(telegramQueueStore.getQueuedItems().length + recipientJournal.read().entries.length, 0);
-            assert.equal(calls.includes("deleteForumTopic"), false);
-            return;
-          }
-          if (delivery === "session-change" || delivery === "target-change") {
-            assert.equal(store.list()[0]?.phase, "ready");
-            assert.equal(store.list()[0]?.routing, undefined, "a changed recipient cannot obtain the dispatch grant");
-            assert.equal(journal.read().entries[0]?.state, "pending");
-            assert.equal(telegramQueueStore.getQueuedItems().length + recipientJournal.read().entries.length, 0);
-            assert.equal(calls.includes("deleteForumTopic"), false);
-            return;
-          }
-          if (delivery === "lost-ack" || delivery === "registration-change") {
-            assert.deepEqual(store.list()[0]?.routing, { settlements: [] });
-            assert.equal(journal.read().entries[0]?.state, "pending", "no source ACK was fabricated");
-            assert.equal(recipientJournal.read().entries[0]?.state, "pending", "accepted recipient work survives uncertainty");
-            await click("reroutenew:1:7");
-            assert.equal(calls.filter(value => value === "forward").length, 1, "retained dispatch grant never resends");
-            assert.equal(protectionReads, 0, "callback completion cannot wake cleanup without positive original-source settlement");
-            assert.deepEqual(store.list()[0]?.routing, { settlements: [] });
-            assert.equal(calls.includes("deleteForumTopic"), false);
-            if (delivery === "lost-ack") {
-              journal.appendBatch([{ update_id: 200, message: { ...unboundTopicUpdate().message!, message_id: 200,
-                chat: { id: 7, type: "private" }, message_thread_id: oldTarget.threadId } }]);
-              worker.signal(); await worker.waitForDrain();
-              await click("reroutenew:2:101", oldTarget.threadId);
-              assert.deepEqual(threadStore.list().find(value => value.slot === "B")?.target, { chatId: 7, threadId: 101 },
-                "another Restore cannot reuse the retained old target");
-              await click("reroute:2:101", oldTarget.threadId);
-              assert.equal(telegramQueueStore.getQueuedItems().length, 1, "independent routing still accepts its own original");
-              await click("reroute:2:101", oldTarget.threadId);
-              assert.equal(telegramQueueStore.getQueuedItems().length, 1, "cleanup retry cannot redispatch accepted work");
-              assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false,
-                "ordinary unbound cleanup cannot bypass a retained Restore");
-              assert.deepEqual(store.list()[0]?.routing, { settlements: [] });
-            }
-            return;
-          }
-          if (lostReply) {
-            assert.equal(store.list()[0]?.phase, "recipient-issued");
-            assert.deepEqual(role === "leader" ? leaderState.getIdentity()!.target : followerState.getTarget(), target,
-              "local recipient applied exactly once despite the lost readiness reply");
-            if (role === "follower") assert.deepEqual(followerRegistry.get(instanceId)?.target, oldTarget,
-              "unacknowledged readiness cannot publish follower routing authority");
-            if (delivery === "canonical-regression") {
-              regressCanonical();
-              await click("reroutenew:1:7");
-              assert.equal(store.list()[0]?.phase, "recipient-issued", "local readiness alone cannot confirm canonical relocation");
-              assert.equal(calls.filter(value => value === "apply").length, 1);
-              assert.equal(store.list()[0]?.routing, undefined);
-              assert.equal(journal.read().entries[0]?.state, "pending");
-              assert.equal(telegramQueueStore.getQueuedItems().length + recipientJournal.read().entries.length, 0);
-              assert.equal(calls.includes("deleteForumTopic"), false);
-              return;
-            }
-            if (delivery === "local-regression") {
-              if (role === "leader") leaderState.set({ target: oldTarget, slot: "A", threadName: "Coral" });
-              else followerState.setRegistered(true, oldTarget, { slot: "A", generation: "registered", leaderProtocol: protocol });
-              await click("reroutenew:1:7");
-              assert.equal(calls.filter(value => value === "apply").length, 1, "inspection cannot apply again");
-              assert.equal(store.list()[0]?.phase, "recipient-issued");
-              assert.equal(journal.read().entries[0]?.state, "pending");
-              assert.equal(telegramQueueStore.getQueuedItems().length + recipientJournal.read().entries.length, 0);
-              assert.equal(calls.includes("deleteForumTopic"), false);
-              return;
-            }
-            await click("reroute:1:101");
-            assert.equal(operationIds.length, 1, "another selection cannot reuse the pending operation");
-            await click("reroutenew:1:7");
-          }
-          await routeRuntime.waitForRestoreSettlement();
-          if (warmDisposal) {
-            const initial = store.list()[0]!;
-            assert.equal(initial.phase, "ready");
-            assert.equal(initial.routing?.acceptances?.length, 1);
-            assert.deepEqual(initial.routing?.settlements.map(value => value.kind), role === "leader" ? ["queued"] : []);
-            if (role === "leader") {
-              const turn = telegramQueueStore.getQueuedItems()[0]!;
-              const mux = Updates.createTelegramQueueAdmissionSettlementMuxRuntime([
-                Updates.createTelegramQueueAdmissionSettlementRuntime(worker),
-              ]);
-              assert.equal(mux.isItemReady(turn), true);
-              assert.equal(mux.onPromptHandedOff(turn, ctx), false, "interrupted disposal is never a terminal ACK");
-              await routeRuntime.waitForRestoreSettlement();
-            }
-            assert.equal(role === "leader" ? scopedDisposals : warmSourceDisposals, 1);
-            const acceptance = initial.routing!.acceptances![0]!;
-            const scope = { updateId: acceptance.updateId, sourceSha256: acceptance.sourceSha256,
-              completionSha256: Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(initial, acceptance) };
-            warmRetainedProof = journal.inspectSourceCompletion(scope);
-            assert.deepEqual(warmRetainedProof, delivery === "warm-disposal-before" ? undefined : scope);
-            const sourceBefore = journal.read().entries.find(value => value.updateId === 100);
-            assert.equal(sourceBefore?.state, delivery === "warm-disposal-before" ? role === "leader" ? "queued" : "pending" : undefined);
-            const sourceBytes = readFileSync(journalOptions.path, "utf8");
-            const recipientBytes = role === "follower" ? readFileSync(`${path}.recipient`, "utf8") : undefined;
-            const acceptedQueue = JSON.stringify(telegramQueueStore.getQueuedItems());
-            const siblings = threadStore.listWorkspaceBindings().filter(value => value.bindingKey !== binding.bindingKey);
-            generation = 2;
-            if (role === "follower") {
-              followerRegistry.register({ ...followerRegistry.get(instanceId)!, registrationGeneration: "2" });
-              followerState.setRegistered(true, target, { slot: "A", threadName: "Coral", generation: "2", leaderProtocol: protocol });
-            }
-            if (delivery === "warm-readback-canonical") regressCanonical();
-            warmContinuationStarted = true;
-            const hint = async () => {
-              routeRuntime.onUpdateCompleted(999, ctx, journalBindingKey);
-              await routeRuntime.waitForRestoreSettlement();
-            };
-            await hint();
-            const blocked = delivery !== "warm-readback-lost";
-            assert.deepEqual(store.list()[0]?.routing?.settlements.map(value => value.kind), blocked
-              ? role === "leader" ? ["queued"] : [] : [role === "leader" ? "queue-completed" : "completed"], events.join("\n"));
-            if (delivery === "warm-readback-missing" || delivery === "warm-readback-context") {
-              assert.equal(warmProofReads, 2, "the fault occurs after awaited successor inspection, not initial proof admission");
-              warmReadbackFault = false;
-              contextActive = true;
-              await hint();
-              assert.deepEqual(store.list()[0]?.routing?.settlements.map(value => value.kind), [role === "leader" ? "queue-completed" : "completed"]);
-            }
-            const continued = store.list()[0]!;
-            assert.deepEqual(continued.request, initial.request, "warm continuation retains the exact original intent");
-            assert.deepEqual(continued.recipient, initial.recipient, "successor inspection cannot rewrite original issuance");
-            assert.deepEqual(continued.routing?.acceptances, initial.routing?.acceptances);
-            assert.equal(continued.routing?.cleanup, undefined, "independent accepted custody protects the old tab");
-            if (delivery === "warm-disposal-before" || delivery === "warm-readback-canonical") {
-              assert.equal(continued.readyRecipient?.generation, initial.readyRecipient?.generation,
-                "absent ACK or stale canonical identity cannot publish successor readiness");
-            } else {
-              assert.equal(continued.readyRecipient?.generation, "2");
-              assert.ok(warmProofReads >= 2, "exact proof is rechecked across the await");
-              assert.ok(nativeProtectionReads > 0, "real independent receipt inspection holds cleanup");
-            }
-            const retained = store.list();
-            await hint(); await hint();
-            assert.deepEqual(store.list(), retained, "duplicate hints do not reset progress or grants");
-            assert.equal(readFileSync(journalOptions.path, "utf8"), sourceBytes, "warm continuation is source readback only");
-            assert.deepEqual(journal.inspectSourceCompletion(scope), warmRetainedProof, "the scoped ACK stays immutable");
-            assert.deepEqual(journal.read().entries.find(value => value.updateId === 100), sourceBefore);
-            assert.equal(readFileSync(independentPath, "utf8"), independentImage, "independent whole receipt and originals remain exact");
-            if (recipientBytes !== undefined) assert.equal(readFileSync(`${path}.recipient`, "utf8"), recipientBytes);
-            assert.equal(JSON.stringify(telegramQueueStore.getQueuedItems()), acceptedQueue);
-            await click("reroutenew:1:7"); await routeRuntime.waitForRestoreSettlement();
-            if (delivery === "warm-disposal-before") {
-              const inspected = store.list()[0]!;
-              assert.equal(inspected.readyRecipient?.generation, "2", "re-click may inspect readiness without a terminal ACK");
-              assert.deepEqual(inspected.request, continued.request);
-              assert.deepEqual(inspected.recipient, continued.recipient);
-              assert.deepEqual(inspected.routing, continued.routing, "readiness is not source disposition or cleanup");
-            } else assert.deepEqual(store.list(), retained, "re-click cannot repeat apply, delivery or disposal");
-            assert.deepEqual(journal.inspectSourceCompletion(scope), warmRetainedProof);
-            assert.deepEqual(journal.read().entries.find(value => value.updateId === 100), sourceBefore);
-            assert.equal(readFileSync(independentPath, "utf8"), independentImage);
-            if (recipientBytes !== undefined) assert.equal(readFileSync(`${path}.recipient`, "utf8"), recipientBytes);
-            assert.equal(JSON.stringify(telegramQueueStore.getQueuedItems()), acceptedQueue);
-            assert.deepEqual(threadStore.listWorkspaceBindings().filter(value => value.bindingKey !== binding.bindingKey), siblings);
-            assert.equal(threadStore.listWorkspaceBindings().length, 26);
-            if (delivery !== "warm-readback-canonical") {
-              assert.deepEqual(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target, target);
-              assert.equal(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.slot, "A");
-            }
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.filter(value => value === "forward").length, role === "follower" ? 1 : 0);
-            assert.equal(role === "leader" ? scopedDisposals : warmSourceDisposals, 1, "warm recovery never retries issued disposal");
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic") || calls.includes("createForumTopic"), false);
-            assert.deepEqual(admission.read().leases, []);
-            assert.deepEqual(references.list(), []);
-            return;
-          }
-          if (forwardProofCases.includes(delivery)) {
-            const proofPublished = ["acceptance-after-rename", "source-removal-before-write", "source-removal-lost-ack", "source-cas-changed"].includes(delivery);
-            const sourceRemoved = delivery === "acceptance-after-rename" || delivery === "source-removal-lost-ack";
-            const coldThreads = Threads.createTelegramTopicTargetStore({ path }); await coldThreads.load();
-            const coldRestore = coldThreads.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64) });
-            const retained = coldRestore.list();
-            assert.equal(retained[0]?.phase, "ready");
-            assert.equal(retained[0]?.routing?.acceptances?.length ?? 0, proofPublished ? 1 : 0);
-            assert.equal(retained[0]?.routing?.settlements.length, delivery === "acceptance-after-rename" ? 1 : 0);
-            assert.equal(retained[0]?.routing?.cleanup, undefined);
-            const acceptance = retained[0]?.routing?.acceptances?.[0];
-            if (acceptance) {
-              const completion = { updateId: acceptance.updateId, sourceSha256: acceptance.sourceSha256,
-                completionSha256: Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(retained[0]!, acceptance) };
-              assert.deepEqual(resolveJournal()!.journal.inspectSourceCompletion(completion), sourceRemoved ? completion : undefined,
-                "cold native binding observes durable disposal only when the exact journal publication succeeded");
-            }
-            const original = journal.read().entries.find(entry => entry.updateId === 100);
-            assert.equal(original?.state, sourceRemoved ? undefined : delivery === "acceptance-source-changed" ? "queued" : delivery === "source-cas-changed" ? "retry-wait" : "pending");
-            if (original?.state === "queued") assert.equal(original.queueOwner?.instanceId, "independent");
-            assert.equal(acceptancePublications, delivery === "acceptance-source-changed" ? 0 : 1);
-            assert.equal(calls.filter(value => value === "forward").length, 1);
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            const recipientBefore = readFileSync(`${path}.recipient`, "utf8");
-            assert.equal(recipientJournal.read().entries[0]?.state, "pending", "positive acceptance preserves recipient custody");
-            await click("reroutenew:1:7"); await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), retained, "reclick cannot repeat apply/forwarding or infer disposition from acceptance");
-            assert.equal(readFileSync(`${path}.recipient`, "utf8"), recipientBefore);
-            assert.equal(calls.filter(value => value === "forward").length, 1);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (queuedTerminalCases.includes(delivery)) {
-            const mixed = queuedTerminalMixedCases.includes(delivery);
-            if (mixed) {
-              journal.appendBatch([{ update_id: 200, message: { ...unboundTopicUpdate().message!, message_id: 200,
-                chat: { id: 7, type: "private" }, text: "Independent ordinary input" } }]);
-              worker.signal(); await worker.waitForDrain(); await routeRuntime.waitForRestoreSettlement();
-            }
-            const turns = telegramQueueStore.getQueuedItems();
-            const turn = mixed ? { admissionReceipts: turns.flatMap(value => value.admissionReceipts ?? []) } : turns[0]!;
-            const settlement = Updates.createTelegramQueueAdmissionSettlementRuntime(worker);
-            const mux = Updates.createTelegramQueueAdmissionSettlementMuxRuntime([settlement]);
-            assert.equal(mux.isItemReady(turn), true);
-            assert.deepEqual(store.list()[0]!.routing!.settlements.map(value => value.kind), ["queued"]);
-            const complete = () => delivery === "queue-terminal-discard" ? mux.onItemsDiscarded([turn], ctx) : mux.onPromptHandedOff(turn, ctx);
-            const uncertain = delivery === "queue-terminal-lost" || delivery === "queue-terminal-reader" || delivery === "queue-terminal-mixed-lost";
-            assert.equal(complete(), !uncertain, "the production lifecycle caller supplies no explicit source scopes");
-            await routeRuntime.waitForRestoreSettlement();
-            assert.equal(scopedDisposals, 1);
-            assert.equal(journal.read().entries.some(value => sourceIds.includes(value.updateId)), false);
-            for (const acceptance of store.list()[0]!.routing!.acceptances!) {
-              const scope = { updateId: acceptance.updateId, sourceSha256: acceptance.sourceSha256,
-                completionSha256: Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(store.list()[0]!, acceptance) };
-              assert.deepEqual(journal.inspectSourceCompletion(scope), scope);
-            }
-            assert.equal(terminalHints, uncertain ? 0 : 1);
-            assert.deepEqual(store.list()[0]!.routing!.settlements.map(value => value.kind),
-              uncertain || terminalPublicationUnavailable ? ["queued"] : ["queue-completed"]);
-            const disposedBytes = readFileSync(journalOptions.path, "utf8");
-            if (uncertain) {
-              assert.equal(mux.isItemReady(turn), false, "issued disposal reconciliation is never dispatch readiness");
-              assert.equal(mux.onPromptHandedOff(turn, { cwd: "/foreign-context" }), false, "completion-only selection cannot borrow another context");
-              assert.equal(mux.onItemsDiscarded([turn], ctx), false, "an issued handoff attempt cannot become a discard grant");
-              if (mixed) assert.equal(journal.read().entries.some(value => value.updateId === 200 && value.state === "queued"), true,
-                "uncertain scoped disposal preserves the independent ordinary receipt");
-              terminalReaderUnavailable = false;
-              assert.equal(complete(), true, "completion-only owner selection permits exact retained proof reconciliation");
-              await routeRuntime.waitForRestoreSettlement();
-              assert.equal(terminalHints, 1);
-            }
-            if (terminalPublicationUnavailable) {
-              terminalPublicationUnavailable = false;
-              routeRuntime.onUpdateCompleted(999, ctx, journalBindingKey);
-              await routeRuntime.waitForRestoreSettlement();
-            }
-            assert.equal(scopedDisposals, 1, "no lost reply can replay an issued receipt disposal");
-            if (!mixed || !uncertain) assert.equal(readFileSync(journalOptions.path, "utf8"), disposedBytes);
-            if (mixed) {
-              assert.equal(journal.read().entries.some(value => value.updateId === 200), false);
-              assert.equal(journal.inspectSourceCompletion({ updateId: 200, sourceSha256: "f".repeat(64), completionSha256: "f".repeat(64) }), undefined,
-                "ordinary lifecycle completion never invents a Restore marker");
-            }
-            assert.deepEqual(store.list()[0]!.routing!.settlements.map(value => [value.kind, value.updateIds]), [["queue-completed", sourceIds]]);
-            assert.equal(worker.getState().queuedClaimCount, 0);
-            assert.equal(inboundGroups, grouped ? 1 : 0);
-            assert.equal(telegramQueueStore.getQueuedItems().length, mixed ? 2 : 1, "this fixture supplies lifecycle handoff, not actual Pi execution");
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false, "unknown accepted-work clearance still protects the old target");
-            assert.equal(store.list()[0]!.routing!.cleanup, undefined);
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (grouped) {
-            const ready = delivery === "queue-group" || delivery === "queue-group-after";
-            const partial = ["queue-group-before", "queue-group-missing", "queue-group-cold"].includes(delivery);
-            const sources = journal.read().entries.filter(value => sourceIds.includes(value.updateId));
-            assert.deepEqual(sources.map(value => [value.updateId, value.state]), sourceIds.map(id => [id, "queued"]));
-            const receipt = { journalBindingKey, receiptId: sources[0]!.queueReceiptId!, queueKind: sources[0]!.queueKind!, sourceUpdateIds: sourceIds };
-            assert.equal(worker.isQueueReceiptCommitted(receipt), ready, "one missing source proof holds the entire group");
-            const retained = store.list()[0]!;
-            assert.deepEqual(retained.request.source.updateIds, sourceIds);
-            assert.deepEqual(retained.routing?.acceptances?.map(value => value.updateId), partial ? [100] : sourceIds);
-            assert.deepEqual(retained.routing?.settlements.flatMap(value => value.updateIds), ready ? sourceIds : []);
-            assert.equal(queueObservers, ready ? 1 : 0, "grouped late reports publish readiness only once, after every proof");
-            assert.equal(inboundGroups, 1);
-            assert.equal(telegramQueueStore.getQueuedItems().length, 1);
-            assert.deepEqual(telegramQueueStore.getQueuedItems()[0]?.admissionReceipts?.map(value => value.sourceUpdateIds), [sourceIds]);
-            assert.deepEqual(sources[0]!.queueOwner, sources[1]!.queueOwner);
-            assert.equal(sources.every(value => !!value.queueHandoff), delivery === "queue-group-offer");
-            const originalBytes = readFileSync(journalOptions.path, "utf8"), queueBefore = JSON.stringify(telegramQueueStore.getQueuedItems());
-            if (delivery === "queue-group-cold") {
-              const firstProof = retained.routing!.acceptances![0]!;
-              await worker.stop(); queuePublicationUnavailable = false;
-              worker.start(ctx); await worker.waitForDrain(); await routeRuntime.waitForRestoreSettlement();
-              assert.equal(worker.isQueueReceiptCommitted(receipt), true);
-              assert.deepEqual(store.list()[0]?.routing?.acceptances?.map(value => value.updateId), sourceIds);
-              assert.deepEqual(store.list()[0]?.routing?.acceptances?.[0], firstProof, "partial committed evidence survives exact duplicate readback");
-              assert.deepEqual(store.list()[0]?.routing?.settlements.flatMap(value => value.updateIds), sourceIds);
-              assert.equal(queueObservers, 1);
-              assert.equal(readFileSync(journalOptions.path, "utf8"), originalBytes, "reconstruction publishes proof, not journal disposition");
-            }
-            const canonical = store.list();
-            if (delivery === "queue-group-source") queueProofReads = 0;
-            await click("reroutenew:1:7"); await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), canonical);
-            assert.equal(JSON.stringify(telegramQueueStore.getQueuedItems()), queueBefore);
-            assert.equal(inboundGroups, 1, "neither retry nor worker reconstruction reprocesses the album");
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic") || calls.includes("createForumTopic"), false);
-            assert.deepEqual(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target, target);
-            assert.equal(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.slot, "A");
-            assert.equal(threadStore.listWorkspaceBindings().length, 26, "a grouped Restore preserves full-capacity binding ownership");
-            assert.deepEqual(admission.read().leases, []);
-            if (ready) assert.deepEqual(failures, []);
-            else assert.ok(failures.length > 0, "uncertain group proof emits a diagnostic without readiness");
-            assert.ok(failures.every(value => !String(value).includes("Timed out acquiring")));
-            return;
-          }
-          if (queuedProofCases.includes(delivery)) {
-            const positive = delivery === "queue-proof" || delivery === "queue-after-rename";
-            const source = journal.read().entries.find(value => value.updateId === 100)!;
-            assert.equal(source.state, "queued", "accepted local work retains its durable owner on proof failure");
-            const receipt = { journalBindingKey, receiptId: source.queueReceiptId!, queueKind: source.queueKind!, sourceUpdateIds: [100] };
-            assert.equal(worker.isQueueReceiptCommitted(receipt), positive);
-            const published = positive || delivery.startsWith("queue-post-");
-            assert.equal(store.list()[0]?.routing?.acceptances?.length ?? 0, published ? 1 : 0);
-            assert.deepEqual(store.list()[0]?.routing?.settlements.flatMap(value => value.updateIds), positive ? [100] : []);
-            assert.equal(acceptancePublications, ["queue-proof", "queue-before-rename", "queue-after-rename", "queue-no-proof", "queue-cold"].includes(delivery) || delivery.startsWith("queue-post-") ? 1 : 0);
-            assert.equal(telegramQueueStore.getQueuedItems().length, 1, "queue acceptance never rolls back local work");
-            if (delivery === "queue-cold") {
-              const queued = JSON.stringify(telegramQueueStore.getQueuedItems());
-              await worker.stop();
-              queuePublicationUnavailable = false;
-              worker.start(ctx); await worker.waitForDrain(); await routeRuntime.waitForRestoreSettlement();
-              assert.equal(worker.isQueueReceiptCommitted(receipt), true);
-              assert.equal(store.list()[0]?.routing?.acceptances?.[0]?.kind, "queued");
-              assert.deepEqual(store.list()[0]?.routing?.settlements.flatMap(value => value.updateIds), [100]);
-              assert.equal(JSON.stringify(telegramQueueStore.getQueuedItems()), queued, "same-process reconstruction never enqueues original again");
-            }
-            const retained = store.list();
-            const before = JSON.stringify(telegramQueueStore.getQueuedItems());
-            // Post-publication fault probes leave the accepted proof protected; do not lend changed recipient authority.
-            if (delivery === "queue-post-read-missing" || delivery === "queue-post-read-source") queueProofReads = 0;
-            await click("reroutenew:1:7"); await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), retained, "reclick never publishes another proof or delivery grant");
-            assert.equal(JSON.stringify(telegramQueueStore.getQueuedItems()), before);
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (delivery === "settlement-publication-interrupted") {
-            assert.equal(interruptedPublications, 1);
-            await worker.stop();
-            const coldThreads = Threads.createTelegramTopicTargetStore({ path });
-            await coldThreads.load();
-            const coldRestore = coldThreads.workspaceRestore({ profileName: "default", tokenSha256: "a".repeat(64) });
-            const retained = coldRestore.list();
-            const coldJournal = Journal.createTelegramUpdateJournalStore(journalOptions);
-            const source = coldJournal.read().entries.find(entry => entry.updateId === 100);
-            assert.equal(source?.state, role === "leader" ? "queued" : undefined);
-            assert.equal(retained[0]?.phase, "ready");
-            assert.deepEqual(retained[0]?.routing?.settlements, []);
-            assert.equal(retained[0]?.routing?.acceptances?.length ?? 0, role === "follower" ? 1 : 0,
-              "forwarding acceptance now survives independently of a lost source-removal settlement publication");
-            assert.deepEqual(coldThreads.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target, target);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            const accepted = role === "leader" ? structuredClone(telegramQueueStore.getQueuedItems()) : recipientJournal.read();
-            settlementUnavailable = false;
-            // Restart this worker's claims/cache, not the Pi process. Only surviving queue receipts can re-emit proof.
-            worker.start(ctx); await worker.waitForDrain(); await routeRuntime.waitForRestoreSettlement();
-            await click("reroutenew:1:7"); await routeRuntime.waitForRestoreSettlement();
-            assert.equal(store.list()[0]?.routing?.settlements.length, role === "leader" ? 1 : 0,
-              "acceptance alone and unrelated callback completion cannot stand in for journal-owner source disposition");
-            assert.equal(store.list()[0]?.routing?.cleanup, undefined);
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(role === "leader" ? telegramQueueStore.getQueuedItems().length : calls.filter(value => value === "forward").length, 1);
-            assert.deepEqual(role === "leader" ? telegramQueueStore.getQueuedItems() : recipientJournal.read(), accepted);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (recipientWakeCases.includes(delivery)) {
-            assert.equal(store.list()[0]?.routing?.settlements.length, delivery === "recipient-lost-source" ? 0 : 1);
-            assert.equal(store.list()[0]?.routing?.cleanup, undefined);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            await heartbeat();
-            assert.equal(calls.includes("deleteForumTopic"), false, "presence cannot clear durably accepted recipient input");
-            assert.equal(recipientJournal.read().entries[0]?.state, "pending");
-            // A real recipient worker consumes a deterministic marker; no source-leader completion callback is emitted.
-            recipientWorker.start(ctx); await recipientWorker.waitForDrain(); await recipientWorker.stop();
-            assert.deepEqual(recipientExecutions, [100]);
-            assert.deepEqual(inspectJournal(`${path}.recipient`).entries, []);
-            if (delivery === "recipient-held") recipientJournal.appendBatch([{ update_id: 99,
-              message: { message_id: 99, message_thread_id: 77, chat: { id: 7, type: "private" },
-                from: { id: 7, is_bot: false }, text: "Independent accepted marker" } }]);
-            if (delivery === "recipient-stale") followerRegistry.register({ ...followerRegistry.get(instanceId)!, registrationGeneration: "replacement" });
-            if (delivery === "recipient-unknown") writeFileSync(`${path}.recipient`, "{broken", { mode: 0o600 });
-            await heartbeat();
-            if (delivery === "recipient-held") {
-              assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-              assert.equal(inspectJournal(`${path}.recipient`).entries[0]?.updateId, 99);
-              recipientWorker.start(ctx); await recipientWorker.waitForDrain(); await recipientWorker.stop();
-              assert.deepEqual(recipientExecutions, [100, 99]);
-              await heartbeat();
-            }
-            if (delivery === "recipient-stale" || delivery === "recipient-unknown" || delivery === "recipient-lost-source" || delivery === "recipient-changed" || delivery === "recipient-cleanup-unknown") {
-              const retained = structuredClone(store.list());
-              const issued = delivery === "recipient-changed" || delivery === "recipient-cleanup-unknown";
-              assert.equal(retained[0]?.routing?.cleanup, issued ? "issued" : undefined);
-              assert.equal(calls.filter(value => value === "deleteForumTopic").length, delivery === "recipient-cleanup-unknown" ? 1 : 0);
-              assert.equal(calls.filter(value => value === "closeForumTopic").length, issued ? 1 : 0);
-              if (delivery === "recipient-lost-source") {
-                assert.deepEqual(retained[0]?.routing?.settlements, []);
-                assert.equal(journal.read().entries.find(entry => entry.updateId === 100)?.state, "pending");
-              }
-              if (delivery === "recipient-unknown") assert.equal(readFileSync(`${path}.recipient`, "utf8"), "{broken");
-              await heartbeat();
-              assert.deepEqual(store.list(), retained, "heartbeat cannot invent settlement, adopt a successor or replay issued cleanup");
-              assert.equal(calls.filter(value => value === "deleteForumTopic").length, delivery === "recipient-cleanup-unknown" ? 1 : 0);
-            } else {
-              assert.deepEqual(store.list(), []);
-              assert.equal(calls.filter(value => value === "deleteForumTopic").length, 1);
-              await heartbeat();
-              assert.equal(calls.filter(value => value === "deleteForumTopic").length, 1);
-            }
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.filter(value => value === "forward").length, 1);
-            assert.deepEqual(admission.read().leases, []);
-            assert.deepEqual(references.list(), []);
-            assert.ok(heartbeatFrames.length > 0);
-            assert.ok(heartbeatFrames.every(current => !current()));
-            return;
-          }
-          if (store.list()[0]?.routing?.settlements.some(value => value.kind === "queued")) {
-            const retained = structuredClone(store.list());
-            assert.equal(retained[0]?.routing?.settlements.length, 1);
-            assert.equal(retained[0]?.routing?.settlements[0]?.kind, "queued");
-            assert.equal(retained[0]?.routing?.cleanup, undefined, "admitted work is not terminal disposition, even with supplied clearance");
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            assert.equal(journal.read().entries.find(value => value.updateId === 100)?.state, "queued");
-            const accepted = JSON.stringify(telegramQueueStore.getQueuedItems());
-            assert.ok(repeatAck); repeatAck();
-            routeRuntime.onUpdateCompleted(999, ctx, journalBindingKey); await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), retained, "unrelated completion cannot turn admission into a terminal ACK");
-            assert.equal(JSON.stringify(telegramQueueStore.getQueuedItems()), accepted, "accepted recipient work remains intact");
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (cleanupWakeCases.includes(delivery)) {
-            const retained = structuredClone(store.list());
-            assert.equal(retained[0]?.routing?.settlements.length, 1);
-            assert.equal(retained[0]?.routing?.cleanup, undefined);
-            assert.equal(calls.includes("closeForumTopic") || calls.includes("deleteForumTopic"), false);
-            const reads = protectionReads;
-            allowCleanupWake = delivery !== "wake-unknown";
-            routeRuntime.onQueueReceiptCommitted({ receiptId: "unrelated", queueKind: "prompt", sourceUpdateIds: [999], journalBindingKey }, ctx);
-            await routeRuntime.waitForRestoreSettlement();
-            assert.equal(protectionReads, reads, "new unrelated queued work is not a completion wake");
-            assert.deepEqual(store.list(), retained);
-            if (delivery === "wake-foreign" || delivery === "wake-authority") {
-              if (delivery === "wake-authority") current = false;
-              routeRuntime.onUpdateCompleted(999, ctx, delivery === "wake-foreign" ? "foreign-journal" : journalBindingKey);
-              await routeRuntime.waitForRestoreSettlement();
-              assert.equal(protectionReads, reads, "a foreign or stale wake cannot inspect or mutate this operation");
-              assert.deepEqual(store.list(), retained);
-              assert.equal(calls.includes("deleteForumTopic"), false);
-              if (delivery === "wake-authority") return;
-            }
-            // Real worker completion of this later chooser callback is a wake, not original-source evidence.
-            await click("reroutenew:1:7");
-            await routeRuntime.waitForRestoreSettlement();
-            assert.ok(protectionReads > reads);
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(role === "leader" ? telegramQueueStore.getQueuedItems().length : calls.filter(value => value === "forward").length, 1);
-            if (delivery === "wake-unknown") {
-              assert.deepEqual(store.list(), retained, "unknown protection remains nonterminal after a valid wake");
-              assert.equal(calls.includes("deleteForumTopic"), false);
-            } else {
-              assert.deepEqual(store.list(), []);
-              assert.equal(calls.filter(value => value === "deleteForumTopic").length, 1);
-              assert.ok(repeatAck); repeatAck(); await routeRuntime.waitForRestoreSettlement();
-              assert.equal(calls.filter(value => value === "deleteForumTopic").length, 1);
-            }
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (sessionReferenceCases.includes(delivery)) {
-            assert.equal(sessionReferenceBoundaryCompleted, true, "the injected close-await boundary completed without a swallowed fixture assertion");
-            assert.equal(threadStore.listWorkspaceBindings().length, 26);
-            assert.ok(nativeProtectionReads >= 2, "fresh production address resolution runs before and after close await");
-            assert.ok(sessionReferenceObservations.some(observation => observation.afterClose));
-            assert.deepEqual(references.list(), []);
-            assert.equal(calls.filter(value => value === "closeForumTopic").length, 1);
-            assert.equal(calls.filter(value => value === "deleteForumTopic").length, delivery === "session-reference-empty" ? 1 : 0,
-              "missing, nonempty or unreadable predecessor evidence must refuse deletion after the close await");
-            for (const observation of sessionReferenceObservations) assert.deepEqual(observation.sources, observation.afterClose
-              ? [...binding.journalSources!, { sessionId: "successor", recipientBindingKey: "manual:independent" }]
-              : binding.journalSources, "exact predecessor/current session addresses survive canonical metadata pruning without duplicates");
-            assert.deepEqual(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target, target);
-            const retained = structuredClone(store.list());
-            assert.equal(retained.length, delivery === "session-reference-empty" ? 0 : 1);
-            if (retained.length) assert.equal(retained[0]?.routing?.cleanup, "issued");
-            const accepted = readFileSync(`${path}.recipient`, "utf8");
-            await click("reroutenew:1:7"); await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), retained, "a blocked issued cleanup never repeats after another hint");
-            assert.equal(readFileSync(`${path}.recipient`, "utf8"), accepted, "independent recipient custody stays unchanged");
-            if (delivery === "session-reference-missing") await assert.rejects(readFile(sessionPaths[0]!), { code: "ENOENT" });
-            else assert.equal(readFileSync(sessionPaths[0]!, "utf8"), sessionReferenceImage, "inspection never repairs or disposes predecessor evidence");
-            if (ownerBearingJournal) {
-              assert.ok(ownerBearingProtection.length > 0);
-              for (const protection of ownerBearingProtection) assert.equal(protection,
-                delivery === "session-reference-queued-group" ? "protected" : "unknown",
-                "Binding-owned work protects irrespective of source target; nonempty discovered/shared custody never gains an exemption");
-              assert.equal(readFileSync(ownerBearingPath!, "utf8"), ownerBearingImage, "Protection cannot settle or rewrite independent custody");
-              assert.deepEqual(ownerBearingJournal.read().entries, ownerBearingOriginals, "Whole group, owner/acquisition and handoff stay exact");
-              assert.ok(ownerBearingOriginals!.every(entry => entry.state === "queued" && (entry.update.message as TestMessage).message_thread_id === 77));
-              assert.notEqual(oldTarget.threadId, 77);
-              assert.notEqual(target.threadId, 77);
-            }
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.filter(value => value === "forward").length, 1);
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (journalProtectionCases.includes(delivery)) {
-            const retained = structuredClone(store.list());
-            assert.equal(retained[0]?.routing?.settlements.length, 1);
-            assert.equal(retained[0]?.routing?.cleanup, delivery === "journal-late" ? "issued" : undefined);
-            assert.equal(calls.includes("deleteForumTopic"), false);
-            assert.equal(calls.filter(value => value === "closeForumTopic").length, delivery === "journal-late" ? 1 : 0);
-            assert.ok(delivery === "journal-missing" ||
-              (protectionReads > 0 && (delivery === "journal-observation-error" || nativeProtectionReads > 0)));
-            assert.deepEqual(references.list(), []);
-            if (delivery === "journal-unknown") assert.equal(readFileSync(independentPath, "utf8"), "{broken");
-            else if (delivery !== "journal-missing" && delivery !== "journal-observation-error") assert.equal(inspectJournal(independentPath).entries[0]?.state, "queued");
-            assert.deepEqual(admission.read().leases, []);
-            assert.ok(repeatAck); repeatAck(); await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), retained);
-            assert.equal(calls.includes("deleteForumTopic"), false, "protection cannot confirm or replay cleanup");
-            return;
-          }
-          if (delivery === "queued-before" || delivery === "queued-during" || delivery === "active-before") {
-            const retained = structuredClone(store.list());
-            assert.equal(retained[0]?.routing?.settlements.length, 1);
-            assert.equal(retained[0]?.routing?.cleanup, delivery === "queued-during" ? "issued" : undefined);
-            assert.equal(calls.includes("deleteForumTopic"), false);
-            assert.equal(calls.filter(value => value === "closeForumTopic").length, delivery === "queued-during" ? 1 : 0);
-            assert.deepEqual(delivery === "active-before" ? activeTurnRuntime.get() :
-              telegramQueueStore.getQueuedItems().find(value => value === independentTurn), independentTurn,
-              "independent accepted work remains untouched");
-            if (delivery !== "active-before") {
-              assert.equal(independentTurn.queueLane, "steer");
-              assert.equal(Queue.countExecutableTelegramQueueItems([independentTurn]), delivery === "queued-during" ? 0 : 1,
-                "Frozen Steer is non-executable but remains accepted target work for Restore protection");
-            }
-            if (delivery === "queued-during") telegramQueueStore.setQueuedItems(telegramQueueStore.getQueuedItems().filter(value => value !== independentTurn));
-            assert.ok(repeatAck); repeatAck(); await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), retained, "protection is not deletion evidence or permission to retry an issued grant");
-            assert.equal(calls.includes("deleteForumTopic"), false);
-            return;
-          }
-          if (warmCleanupCases.includes(delivery) || delivery === "warm-cleanup-registration") {
-            assert.equal(warmCleanupInterrupted, true, "the fence changes inside the actual close await");
-            const retained = structuredClone(store.list());
-            assert.equal(retained.length, 1);
-            assert.equal(retained[0]?.routing?.cleanup, "issued");
-            assert.equal(retained[0]?.routing?.settlements.length, 1);
-            assert.equal(calls.filter(value => value === "closeForumTopic").length, 1);
-            assert.equal(calls.includes("deleteForumTopic"), false, "post-await fence prevents the second transport effect");
-            const accepted = structuredClone(role === "leader" ? journal.read().entries : recipientJournal.read().entries);
-            assert.equal(accepted[0]?.state, role === "leader" ? "queued" : "pending");
-            const relocated = readFileSync(path, "utf8");
-            contextActive = true; generation = 1; epoch = "epoch";
-            if (delivery === "warm-cleanup-registration") followerRegistry.register({ ...followerRegistry.get(instanceId)!, registrationGeneration: "registered" });
-            assert.ok(repeatAck);
-            repeatAck(); await routeRuntime.waitForRestoreSettlement();
-            await click("reroutenew:1:7");
-            assert.deepEqual(store.list(), retained, "regained warm authority cannot retire or replay issued cleanup");
-            assert.equal(readFileSync(path, "utf8"), relocated, "hints and re-click leave canonical publication unchanged");
-            assert.deepEqual(role === "leader" ? journal.read().entries.filter(entry => entry.updateId === 100) : recipientJournal.read().entries, accepted);
-            assert.equal(readFileSync(independentPath, "utf8"), independentImage, "independent receipt and whole owner remain byte-exact");
-            assert.equal(calls.filter(value => value === "apply").length, 1);
-            assert.equal(calls.filter(value => value === "forward").length, role === "follower" ? 1 : 0);
-            assert.equal(calls.filter(value => value === "closeForumTopic").length, 1);
-            assert.equal(calls.includes("deleteForumTopic") || calls.includes("createForumTopic"), false);
-            assert.deepEqual(admission.read().leases, []);
-            return;
-          }
-          if (delivery === "cleanup-unknown" || delivery === "authority-ended") {
-            const retained = structuredClone(store.list());
-            assert.equal(retained[0]?.routing?.cleanup, delivery === "cleanup-unknown" ? "issued" : undefined);
-            assert.equal(retained[0]?.routing?.settlements.length, delivery === "cleanup-unknown" ? 1 : 0);
-            assert.equal(calls.filter(value => value === "deleteForumTopic").length, delivery === "cleanup-unknown" ? 1 : 0);
-            assert.equal(role === "leader" ? journal.read().entries[0]?.state : recipientJournal.read().entries[0]?.state,
-              role === "leader" ? "queued" : "pending", "accepted work is untouched");
-            assert.ok(repeatAck);
-            repeatAck();
-            await routeRuntime.waitForRestoreSettlement();
-            assert.deepEqual(store.list(), retained, "duplicate or stale proof cannot replay cleanup");
-            assert.equal(calls.filter(value => value === "deleteForumTopic").length, delivery === "cleanup-unknown" ? 1 : 0);
-            return;
-          }
-          assert.equal(calls.filter(value => value === "apply").length, 1);
-          if (role === "follower") assert.equal(calls.filter(value => value === "inspect").length, lostReply ? 1 : 0);
-          assert.equal(new Set(operationIds).size, 1);
-          assert.deepEqual(store.list(), []);
-          assert.deepEqual(failures, []);
-          assert.equal(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.slot, "A");
-          assert.deepEqual(threadStore.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target, target);
-          assert.equal(threadStore.list().find(value => value.instanceId === instanceId)?.slot, "A");
-          assert.equal(threadStore.listWorkspaceBindings().length, 26);
-          const cold = Threads.createTelegramTopicTargetStore({ path });
-          await cold.load();
-          assert.deepEqual(cold.listWorkspaceBindings().find(value => value.bindingKey === binding.bindingKey)?.target, target);
-          assert.equal(cold.list().find(value => value.instanceId === instanceId)?.slot, "A");
-          assert.equal(calls.includes("createForumTopic"), false);
-          assert.equal(calls.filter(value => value === "deleteForumTopic").length, 1, "fresh-admission cleanup executes once");
-          assert.equal(role === "leader" ? telegramQueueStore.getQueuedItems().length : calls.filter(value => value === "forward").length, 1);
-          assert.equal(journal.read().entries.length, role === "leader" ? 1 : 0);
-          if (role === "follower") {
-            assert.deepEqual(recipientJournal.read().entries.map(entry => ({ id: entry.updateId, state: entry.state })),
-              [{ id: 100, state: "pending" }], "retiring source authority preserves durably accepted follower work");
-          }
-          await click("reroutenew:1:7");
-          assert.equal(operationIds.length, role === "follower" && lostReply ? 2 : 1, "completed chooser cannot dispatch again");
-        } finally {
-          releaseRecipientAck(); releaseRecipientWork();
-          await worker.stop(); await recipientWorker.stop(); await receiver.stop();
-          if (recipientWakeCases.includes(delivery)) await heartbeatRuntime.stopPolling();
-          if (!grouped && queuedProofCases.includes(delivery) && !queuedTerminalCases.includes(delivery) && !["queue-proof", "queue-after-rename"].includes(delivery)) {
-            assert.ok(failures.length > 0, "uncertain acceptance suppresses readiness and records a diagnostic");
-            assert.ok(failures.every(value => !String(value).includes("Timed out acquiring")), "fresh admission never reenters canonical storage");
-          } else if (delivery === "registry-recovery") {
-            assert.equal(failures.length, 1);
-            assert.match(String(failures[0]), /Protected Workspace Restore provisioning recovery conflict/);
-          } else if (delivery === "source-removal-before-write" || delivery === "source-removal-lost-ack") {
-            assert.ok(failures.some(value => String(value).includes("Fixture source removal")));
-          } else if (delivery === "queue-terminal-lost" || delivery === "queue-terminal-reader" || delivery === "queue-terminal-mixed-lost") {
-            assert.equal(failures.length, 1);
-            assert.match(String(failures[0]), /queued disposal ACK lost|ACK was not retained/);
-          } else if (delivery === "source-cas-changed") {
-            assert.ok(failures.some(value => String(value).includes("exact completion source changed")));
-          } else if (warmDisposal) {
-            assert.equal(failures.length, 1);
-            assert.match(String(failures[0]), /Fixture warm .*disposal|Fixture source removal ACK lost/);
-          } else if (!grouped && !producerHistoryLoss) assert.deepEqual(failures, []);
-        }
-      });
-    });
-    }
-  }
-}
 
 test("Retained Workspace fence blocks reroute replacement before store or API mutation", async () => {
   for (const phase of ["fenced", "deletion-issued"] as const) {
@@ -15133,251 +12816,6 @@ test("Routing runtime treats pruned failed topic history as unbound", async () =
 });
 
 
-test("Inspect-only recovery never commits a new relocation or applies a target", async () => {
-  await fixture(async ({ store, request, auth, path }) => {
-    const before = await readFile(path, "utf8").catch(() => undefined);
-    const modes: string[] = [];
-    const successor = { kind: "leader" as const, instanceId: "next", sessionId: "session", generation: "2" };
-    const run = () => advanceTelegramWorkspaceRestore({ request, authority: auth, restoreStore: store, inspectOnly: true,
-      getRecipient: () => successor, async runRecipient(action) {
-        modes.push(action.mode);
-        return { operationId: request.operationId, recipient: successor, target: request.target, slot: "A", ready: true };
-      } });
-    assert.equal(await run(), undefined);
-    assert.deepEqual(store.list(), [], "no retained operation means nothing to recover");
-    assert.equal(await readFile(path, "utf8").catch(() => undefined), before);
-    await store.commit(request, auth);
-    assert.equal((await run())?.phase, "ready");
-    assert.deepEqual(modes, ["inspect"], "the first grant is proven by inspection, never applied");
-    assert.deepEqual(store.list()[0]?.recipient, successor);
-  });
-});
-
-test("Restore routing rechecks authority after its final ready observation", async () => {
-  await fixture(async ({ store, request, auth }) => {
-    let current = true;
-    auth.isCurrent = () => current;
-    const result = await advanceTelegramWorkspaceRestore({ request, authority: auth,
-      restoreStore: { ...store, list() {
-        const operations = store.list();
-        if (operations[0]?.phase === "ready") current = false;
-        return operations;
-      } }, getRecipient: () => recipient("leader"),
-      async runRecipient() { return { operationId: request.operationId, recipient: recipient("leader"), target: request.target, slot: "A", ready: true }; },
-    });
-    assert.equal(result, undefined);
-    assert.equal(store.list()[0]?.phase, "ready");
-    assert.equal(store.list()[0]?.routing, undefined, "a readiness observation never grants source dispatch");
-  });
-});
-
-for (const phase of ["relocated", "issued", "ready", "routed"] as const) {
-  for (const fault of ["none", "adopt-reply", "authority", "operator", "request", "ended-successor"] as const) {
-    test(`Restore successor adopts only exact retained authority (${phase}/${fault})`, async () => {
-      await fixture(async ({ store, open, request, auth, path }) => {
-        let retained = (await store.commit(request, auth))!;
-        if (phase !== "relocated") retained = store.issueRecipient(retained, recipient("leader"), auth)!.intent;
-        if (phase === "ready" || phase === "routed") retained = store.confirmReady(retained, recipient("leader"), auth)!;
-        if (phase === "routed") {
-          retained = store.issueRouting(retained, auth)!.intent;
-          retained = store.recordSourceSettlement(retained, { ...request.source, kind: "completed" }, auth)!;
-          retained = store.issueCleanup(retained, auth)!.intent;
-        }
-        const old = { ...auth, executor: { ...auth.executor } };
-        let current = fault !== "ended-successor";
-        const next = { executor: { instanceId: "next-leader", leaderEpoch: "next-epoch" },
-          operatorUserId: fault === "operator" ? 8 : 7, isCurrent: () => current };
-        let armed = fault === "adopt-reply" || fault === "authority";
-        const successor = open({ onPublicationBoundary(boundary) {
-          const operation = successor.list()[0];
-          if (!armed || boundary !== "after-rename" || operation?.executor.instanceId !== "next-leader" ||
-              operation.phase !== retained.phase) return;
-          armed = false;
-          if (fault === "authority") current = false;
-          else throw new Error("Lost adoption publication response");
-        } });
-        const modes: string[] = [];
-        const attempt = () => advanceTelegramWorkspaceRestore({ request: fault === "request"
-          ? { ...request, source: { ...request.source, updateIds: [100] } } : request,
-          authority: next, restoreStore: successor, getRecipient: () => recipient("leader"),
-          async runRecipient(action) {
-            modes.push(action.mode);
-            assert.equal(action.isCurrent(), true);
-            assert.deepEqual(successor.list()[0]?.executor, next.executor, "effects follow durable adoption");
-            return { operationId: request.operationId, recipient: recipient("leader"), target: request.target, slot: "A", ready: true };
-          } });
-        const before = await readFile(path, "utf8");
-        const result = await attempt().catch(() => undefined);
-        if (fault === "operator" || fault === "request" || fault === "ended-successor") {
-          assert.equal(result, undefined);
-          assert.equal(await readFile(path, "utf8"), before, "mismatched authority cannot adopt or rewrite evidence");
-          assert.deepEqual(modes, []);
-          assert.deepEqual(store.list(), [retained]);
-          return;
-        }
-        if (fault === "authority") {
-          assert.equal(result, undefined);
-          assert.deepEqual(modes, [], "authority lost after adoption cannot reach the recipient");
-          assert.deepEqual(store.list(), [{ ...retained, executor: next.executor, revision: retained.revision + 1,
-            updatedAtMs: store.list()[0]!.updatedAtMs }]);
-          current = true;
-        }
-        const ready = fault === "authority" ? await attempt() : result;
-        assert.equal(ready?.phase, "ready");
-        assert.deepEqual(modes, [phase === "relocated" ? "apply" : "inspect"], "a successor never replays an issued apply");
-        assert.deepEqual(ready?.executor, next.executor);
-        assert.deepEqual(ready?.recipient, recipient("leader"));
-        assert.deepEqual(ready?.request, request);
-        assert.deepEqual(ready?.routing, retained.routing, "adoption cannot reset or settle routing and cleanup");
-        assert.equal(successor.issueRecipient(ready!, recipient("leader"), next), undefined);
-        if (phase === "routed") {
-          assert.equal(successor.issueRouting(ready!, next), undefined);
-          assert.equal(successor.issueCleanup(ready!, next), undefined);
-          assert.equal(successor.retire(ready!, next), undefined);
-        }
-        old.isCurrent = () => true;
-        assert.equal(store.confirmReady(retained, recipient("leader"), old), undefined, "the predecessor executor is fenced");
-        assert.equal(store.issueRecipient(retained, recipient("leader"), old), undefined);
-        const settled = await readFile(path, "utf8");
-        assert.deepEqual(await attempt(), ready, "unchanged adopted readiness is idempotent");
-        assert.equal(await readFile(path, "utf8"), settled);
-        assert.equal(modes.at(-1), "inspect");
-      });
-    });
-  }
-}
-
-for (const role of ["leader", "follower"] as const) {
-  for (const fault of ["none", "apply-reply", "issuance-reply", "ready-reply", "target", "slot", "generation", "authority"] as const) {
-    test(`Restore attempt reaches readiness or stays protected across re-entry (${role}/${fault})`, async () => {
-      await fixture(async ({ open, threads, request, auth }) => {
-        let armed = true;
-        const store = open({ onPublicationBoundary(boundary) {
-          if (!armed || boundary !== "after-rename") return;
-          const phase = store.list()[0]?.phase;
-          if ((fault === "issuance-reply" && phase === "recipient-issued") || (fault === "ready-reply" && phase === "ready")) {
-            armed = false;
-            throw new Error("Lost publication response");
-          }
-        } });
-        let target = { ...request.binding.target };
-        let liveRecipient = recipient(role);
-        let current = true;
-        let applies = 0;
-        const modes: string[] = [];
-        auth.isCurrent = () => current;
-        const attempt = (restoreStore = store) => advanceTelegramWorkspaceRestore({ request, authority: auth, restoreStore,
-          getRecipient: () => liveRecipient,
-          async runRecipient(action) {
-            modes.push(action.mode);
-            assert.equal(restoreStore.list()[0]?.phase === "recipient-issued" || restoreStore.list()[0]?.phase === "ready", true);
-            assert.deepEqual(threads.listWorkspaceBindings()[0]?.target, request.target);
-            assert.equal(threads.list()[0]?.slot, request.binding.slot);
-            if (action.mode === "apply") {
-              applies += 1;
-              target = { ...request.target };
-              if (fault === "apply-reply" && armed) { armed = false; throw new Error("Lost recipient response"); }
-              if (fault === "generation") liveRecipient = { ...liveRecipient, generation: "new-generation" };
-              if (fault === "authority") current = false;
-            }
-            return { operationId: request.operationId, recipient: recipient(role), target: fault === "target" ? request.binding.target : target,
-              slot: fault === "slot" ? "B" : request.binding.slot!, ready: target.threadId === request.target.threadId };
-          } });
-        if (fault === "apply-reply") await assert.rejects(() => attempt(), /Lost recipient response/);
-        else assert.equal((await attempt())?.phase, fault === "none" || fault === "ready-reply" ? "ready" : undefined);
-        const recovered = await attempt(open());
-        const canRecover = ["none", "ready-reply", "apply-reply"].includes(fault);
-        assert.equal(recovered?.phase, canRecover ? "ready" : undefined);
-        assert.equal(applies, fault === "issuance-reply" ? 0 : 1);
-        assert.deepEqual(modes, fault === "authority" ? ["apply"] :
-          fault === "issuance-reply" ? ["inspect", "inspect"] : ["apply", "inspect"]);
-        assert.equal(store.list()[0]?.phase, canRecover ? "ready" : "recipient-issued");
-        assert.deepEqual(store.list()[0]?.request.source, request.source, "readiness never retires source custody");
-        assert.equal(threads.list()[0]?.slot, "A");
-        assert.deepEqual(threads.listWorkspaceBindings()[0]?.target, request.target);
-      }, role);
-    });
-  }
-}
-
-for (const mode of ["registration", "process", "executor", "reply-loss", "old-target", "foreign-session", "ambiguous-owner"] as const) {
-  test(`Restore successor can only inspect the same session's canonical target (${mode})`, async () => {
-    await fixture(async ({ store, open, threads, request, auth, path }) => {
-      const relocated = await store.commit(request, auth);
-      let issued = store.issueRecipient(relocated!, recipient("follower"), auth)!.intent;
-      if (mode === "executor") {
-        auth.executor = { instanceId: "new-leader", leaderEpoch: "new-epoch" };
-        issued = store.adopt(issued, auth)!;
-      }
-      const instanceId = mode === "registration" ? "old" : "successor";
-      threads.upsert({ ...threads.list()[0]!, instanceId });
-      if (mode === "ambiguous-owner") threads.upsert({ ...threads.list()[0]!, profileKey: "manual:other",
-        owner: { kind: "manual-follower", instanceId: "other" }, instanceId: "other" });
-      await threads.persist();
-      const state = createTelegramBusFollowerRegistrationState();
-      state.setRegistered(true, mode === "old-target" ? request.binding.target : request.target,
-        { slot: "A", generation: "successor-registration" });
-      const scope = { executor: auth.executor, profileBindingKey: "profile:restore", operatorUserId: 7,
-        cwd: "/repo", sessionId: mode === "foreign-session" ? "different-session" : "session", generation: 2 };
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dirname(path), "admission.json"),
-        profileKey: scope.profileBindingKey, owner: { processId: process.pid, processBirthId: `${process.pid}:successor` },
-        getProcessLiveness: () => "alive" });
-      const handler = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId, getContextAuthority: () => scope,
-        readRestoreIntent: id => store.list().find(value => value.request.operationId === id), topicTargetStore: threads,
-        registrationState: { ...state, setRegistered() { assert.fail("Successor must not apply the old grant"); } },
-        getWorkspaceAdmission: () => ledger });
-      const packet = { operationId: request.operationId, registrationGeneration: "successor-registration", mode: "inspect" as const };
-      await assert.rejects(() => handler({ ...packet, mode: "apply" }, {}), /does not match this recipient/);
-      const actual = { kind: "follower" as const, instanceId, sessionId: scope.sessionId, generation: packet.registrationGeneration };
-      if (mode === "foreign-session" || mode === "ambiguous-owner") {
-        await assert.rejects(() => handler(packet, {}), /does not match this recipient|canonical binding is not committed/);
-        assert.equal(store.list()[0]?.phase, "recipient-issued");
-        return;
-      }
-      const socketPath = getTelegramBusFollowerSocketPath(instanceId, dirname(path));
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE] });
-      const ctx = {};
-      const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId,
-        getAuthSecret: () => "successor-secret", getRegistrationGeneration: state.getGeneration, getRecipientBindingKey: () => "unused",
-        getContext: () => ctx, isWorkspaceRestoreEnabled: () => true, handleWorkspaceRestore: handler,
-        durableAdmission: { async admit() { assert.fail("Readiness is not input admission"); } } });
-      let sequence = 0;
-      const control = createTelegramBusWorkspaceRestoreController({ localProtocolIdentity: protocol,
-        getAuthSecret: () => "successor-secret", createRequestId: () => `successor-${++sequence}`,
-        getFollower: () => ({ instanceId, registrationGeneration: actual.generation, sessionId: actual.sessionId, slot: "A",
-          cwd: "/repo", target: state.getTarget(), busSocketPath: socketPath, protocol, connectedAtMs: 1, lastHeartbeatMs: 1 }) });
-      const modes: string[] = [];
-      let loseReadyReply = mode === "reply-loss";
-      const attempt = () => advanceTelegramWorkspaceRestore({ request, authority: auth, restoreStore: open({ onPublicationBoundary(boundary) {
-        if (loseReadyReply && boundary === "after-rename" && store.list()[0]?.phase === "ready") {
-          loseReadyReply = false;
-          throw new Error("Lost successor readiness publication response");
-        }
-      } }),
-        getRecipient: () => actual, async runRecipient(action) {
-          modes.push(action.mode);
-          assert.equal(action.isCurrent(), true);
-          return control({ operationId: request.operationId, instanceId, sessionId: actual.sessionId, slot: "A",
-            target: request.target, oldTarget: request.binding.target, mode: action.mode, isCurrent: action.isCurrent });
-        } });
-      await receiver.start();
-      try {
-        const ready = await attempt();
-        assert.equal(ready?.phase, mode === "old-target" ? undefined : "ready");
-        if (ready) {
-          assert.deepEqual(ready.recipient, issued.recipient, "original issuance identity never changes");
-          assert.deepEqual(ready.readyRecipient, actual);
-          assert.deepEqual(ready.request.source, request.source);
-          assert.deepEqual(await attempt(), ready, "unchanged ready observation does not rewrite evidence");
-        }
-        assert.equal(modes.every(value => value === "inspect"), true);
-        assert.equal(store.issueRecipient(store.list()[0]!, actual, auth), undefined);
-        assert.deepEqual(state.getTarget(), mode === "old-target" ? request.binding.target : request.target);
-      } finally { await receiver.stop(); }
-    }, "follower");
-  });
-}
-
 for (const name of ["abort", "stop", "next", "continue", "selected_template"] as const) for (const scenario of ["idle", "busy", "unavailable", "missing-cap", "pre-dispatch",
   ...(name === "continue" || name === "selected_template" ? ["queue-ack-lost", "scope-lost"] as const : ["reply-lost"] as const),
   ...(name === "selected_template" ? ["template-drift"] as const : []), ...(name === "stop" ? ["discard-refused", "slow-apply"] as const : [])] as const) {
@@ -15417,7 +12855,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
           return worker = Updates.createTelegramUpdateAdmissionWorkerRuntime({ journal, getJournalBindingKey: () => recipientKey, hasAuthority: () => true,
             isContextCurrent: value => value === ctx, getQueueOwnerIdentity: () => ({ instanceId: "old", processId: process.pid, processBirthId: `${process.pid}:abort`, sessionGeneration: 1 }),
             beforeQueueReceiptPublished(receipt, owner, context, current) {
-              const scope = queuedHarness?.routeRuntime.beforeQueueReceiptPublished(receipt, owner, context, current);
+              const scope = queuedHarness?.routeRuntime.prepareHeldQueueReceipt(receipt, owner, context, current);
               if (fault === "scope-lost") throw new Error("Queue scope result lost"); return scope;
             },
             async defaultHandle() { defaults++; assert.fail("A held command cannot enter the ordinary handler"); } }); } });
@@ -15439,8 +12877,8 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
         beginCommandEffectWork: publication.beginWork, recordRuntimeEvent() { delivered.resolve(); },
         async sendTextReply() { assert.fail("A held follower reply cannot use ordinary follower delivery"); },
       } as unknown as Parameters<typeof Commands.createTelegramCommandHandlerTargetRuntime<Commands.TelegramCommandRuntimeMessage, typeof ctx>>[0]);
-      const targetOwner = createTelegramBusFollowerWorkspaceRestoreHandler<typeof ctx>({ instanceId: "old", getContextAuthority: () => ({ executor: f.auth.executor,
-        profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol }), readRestoreIntent: () => undefined,
+      const targetOwner = createTelegramBusFollowerLiveRebindTarget<typeof ctx>({ instanceId: "old", getContextAuthority: () => ({ executor: f.auth.executor,
+        profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol }),
         readLiveRebindIntent: () => f.store.listLiveRebindings()[0], topicTargetStore: f.threads, registrationState: registration,
         getWorkspaceAdmission: () => createTelegramWorkspaceAdmissionLedger({ path: `${f.path}.admission`, profileKey: "scope",
           owner: { processId: process.pid, processBirthId: `${process.pid}:abort-target` }, getProcessLiveness: () => "alive" }) });
@@ -15458,7 +12896,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
         getAuthSecret: () => "secret", getRegistrationGeneration: registration.getGeneration, createRequestId: () => `held-abort-${++nonce}` }, protocolIdentity: protocol,
         recipient: { registrationState: registration, getJournalBindingKey: admission.getJournalBindingKey,
           getProcessIdentity: () => ({ processId: process.pid, processBirthId: `${process.pid}:abort` }),
-          getContextAuthority: createTelegramBusFollowerRestoreContextGetter({ capability: Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
+          getContextAuthority: createTelegramBusFollowerTargetContextGetter({ capability: Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
             isContextCurrent: value => value === ctx && current, getSessionId: () => "session", getCwd: () => "/repo", getGeneration: () => 1,
             getProfileBindingKey: () => f.request.owner.profileKey, getOperatorUserId: () => 7, getAuthenticatedSecret: () => "secret", getLeaderProtocol: () => protocol,
             getLeaderState: () => ({ kind: "active-elsewhere", lock: { pid: process.pid, instanceId: "leader", leaderEpoch: epoch, busSecret: "secret" } }) }) } });
@@ -15513,7 +12951,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
         getAdmissionJournalBinding: () => f.request.source.journalBindingKey, getSessionGeneration: () => 1, getCurrentLeaderEpoch: () => epoch, isContextActive: value => value === ctx,
         runWorkspaceOperation: operations.run, hasWorkspaceLiveRebindAuthority: () => true, hasWorkspaceRestoreAuthority: () => false, getLiveThreadTargets: () => [f.request.binding.target],
         workspaceRestoreRecipient: { getSessionId: () => "caller-session", getCwd: () => "/caller", getLeaderIdentity: () => ({ target: { chatId: 7, threadId: 80 }, slot: "B" }), followerRegistry: registry,
-          runFollower: async () => { assert.fail("A held abort cannot borrow legacy Restore"); }, liveFollower },
+          liveFollower },
         async callApi(method, _body, options) {
           if (method === "editForumTopic") return true as never;
           assert.equal(method, "deleteForumTopic"); assert.equal(options?.maxAttempts, 1);
@@ -15580,7 +13018,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
           assert.equal(queuedHarness!.telegramQueueStore.getQueuedItems().length, 1, "Observation cannot enqueue again or edit queue memory");
           assert.equal(prepares, 1); assert.equal(getters, 1); assert.equal(defaults, 0); assert.equal(aborts, 0); assert.equal(clears, 0); assert.equal(apiRequests.length, 0);
           assert.equal(f.store.listLiveRebindings()[0]?.phase, prelaunch ? "finished" : "released"); assert.deepEqual(registration.getTarget(), f.request.target);
-          assert.deepEqual(ledger.read().leases, []); assert.deepEqual(f.store.list(), []);
+          assert.deepEqual(ledger.read().leases, []);
           return;
         }
         if (fault === "discard-refused") {
@@ -15621,7 +13059,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
           : `Command source disposal confirmed; ${consequence} and old-Thread cleanup are not confirmed`)), JSON.stringify(harness.events));
         await click(); await sourceWorker.waitForDrain(); await new Promise(resolve => setImmediate(resolve));
         assert.equal(aborts, fault === "busy" ? 1 : 0); assert.equal(clears, name === "stop" ? 1 : 0); assert.equal(apiRequests.length, willReply ? 1 : 0); assert.equal(donorRemovals, 1); assert.equal(prepares, 1);
-        assert.deepEqual(ledger.read().leases, []); assert.deepEqual(f.store.list(), []);
+        assert.deepEqual(ledger.read().leases, []);
       } finally {
         globalThis.fetch = originalFetch;
         await leaderRuntime.stopPolling(); await receiver.stop(); await sourceWorker.stop(); await admission.onSessionShutdown();
