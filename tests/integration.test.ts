@@ -66,6 +66,7 @@ import * as Ownership from "../lib/ownership.ts";
 import * as Queue from "../lib/queue.ts";
 import * as Polling from "../lib/polling.ts";
 import * as Paths from "../lib/paths.ts";
+import { createTelegramSessionFolderSweeper } from "../lib/recovery.ts";
 import * as Sync from "../lib/sync.ts";
 import * as Updates from "../lib/updates.ts";
 import {
@@ -6454,9 +6455,15 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
   const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
   const pollingJournal = Journal.createTelegramUpdateJournalStore({ path: pollingPath, botIdentity });
   const serialize = Journal.createTelegramJournalSourceSerialization(() => guard);
+  // This fixture has no registered follower. Keep its distinct synthetic recipient family
+  // under the active session; the real leader is allowed to sweep unbound session folders.
   const recipient = scenario.startsWith("queued-") ? Journal.createTelegramUpdateJournalStore({
-    path: Paths.resolveTelegramSessionJournalPath("native-forward-recipient", "manual:recipient", dir), botIdentity,
+    path: Paths.resolveTelegramSessionJournalPath(sessionId, "manual:recipient", dir), botIdentity,
   }) : undefined;
+  const sweepFixtureSessions = createTelegramSessionFolderSweeper({
+    getSessionsDir: () => Paths.resolveTelegramSessionsDir(dir), getProfileName: () => undefined,
+    getKeptSessionIds: () => [sessionId],
+  });
   const from = { id: 77, is_bot: false, first_name: "Owner" }, chat = { id: 77, type: "private" };
   const frame = () => Threads.parseTelegramWorkspaceStateSection(
     Locks.readTelegramRuntimeState(statePath).profiles.default?.workspace, "default",
@@ -6515,9 +6522,14 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
       if (body.message_thread_id === 41) {
         forwards++;
         // Model the recipient's pending admission with real journal evidence, independently of the Pi harness.
-        if (recipient) assert.deepEqual(serialize(() => recipient.appendBatch([{ update_id: 100, message: {
-          message_id: 502, message_thread_id: 41, chat, from, text: "route this",
-        } }])).addedUpdateIds, [100]);
+        if (recipient) {
+          assert.deepEqual(serialize(() => recipient.appendBatch([{ update_id: 100, message: {
+            message_id: 502, message_thread_id: 41, chat, from, text: "route this",
+          } }])).addedUpdateIds, [100]);
+          // Exercise the interleaving deterministically, without waiting for the leader's prune tick.
+          sweepFixtureSessions.sweep();
+          assert.deepEqual(recipient.read().entries.map(entry => [entry.updateId, entry.state]), [[100, "pending"]]);
+        }
       }
       return response({ message_id: body.message_thread_id === 41 ? 502 : 501, chat, message_thread_id: body.message_thread_id });
     }
