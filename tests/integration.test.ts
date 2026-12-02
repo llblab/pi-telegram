@@ -60,6 +60,7 @@ import * as Journal from "../lib/journal.ts";
 import * as Locks from "../lib/locks.ts";
 import * as Lifecycle from "../lib/lifecycle.ts";
 import * as Logging from "../lib/logging.ts";
+import type { TelegramRuntimeEvent } from "../lib/status.ts";
 import type { ExtensionAPI, ExtensionContext } from "../lib/pi.ts";
 import * as Ownership from "../lib/ownership.ts";
 import * as Queue from "../lib/queue.ts";
@@ -6540,16 +6541,18 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
   const restoreFetch = setTestFetch(family === "auto" ? respond : async () => assert.fail("Forced family used global fetch"));
   const restoreHttps = setTelegramApiHttpsFetchForTesting(family === "ipv4" ? respond : async () => assert.fail("Auto used forced-family HTTPS"));
   const rename = fs.renameSync;
-  let queuedAtBoundary = false;
+  let boundaryMatches = 0, queuedAtBoundaryAt: number | undefined;
   if (recipient) {
     fs.renameSync = (source, target) => {
       rename(source, target);
-      if (queuedAtBoundary) return;
+      if (queuedAtBoundaryAt !== undefined) return;
       const boundary = scenario === "queued-before-reconcile" ? target === statePath
         : source === guard && String(target).startsWith(`${guard}.released.`);
-      if (!boundary || !frame()?.cleanupIssued) return;
+      if (!boundary) return;
+      boundaryMatches++;
+      if (!frame()?.cleanupIssued) return;
       // Insert just after grant publication or just after the reconciler's post-grant source check.
-      queuedAtBoundary = true;
+      queuedAtBoundaryAt = performance.now();
       const receipt = { queueKind: "prompt" as const, receiptId: "foreign-receipt", sourceUpdateIds: [100] };
       const queued = serialize(() => recipient.markQueued({ ...receipt, owner: {
         instanceId: "fixture-recipient", processId: process.pid, sessionGeneration: 1,
@@ -6581,7 +6584,33 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
     assert.equal(forwards, 1);
     await handlers.get("agent_start")?.({}, ctx);
     if (scenario !== "serialization") {
-      await waitForCondition(() => recipient ? queuedAtBoundary && frame()?.cleanupIssued !== true : refusedDelete() !== undefined, 5000);
+      const waitStarted = performance.now();
+      await waitForCondition(() => recipient ? queuedAtBoundaryAt !== undefined && frame()?.cleanupIssued !== true : refusedDelete() !== undefined, 5000)
+        .catch(async cause => {
+          const sample = <T>(read: () => T) => {
+            try { return read(); }
+            catch (error) { return { readError: error instanceof Error ? error.message.slice(0, 200) : "Unknown read error" }; }
+          };
+          const stage = sample(() => {
+            const retained = frame();
+            return retained ? { phase: retained.phase, resolved: Threads.isTelegramTemporaryThreadFullyResolved(retained),
+              cleanupIssued: retained.cleanupIssued === true } : { phase: "absent" };
+          });
+          const sourceStates = (journal: typeof pollingJournal) => sample(() => journal.read().entries.map(entry => entry.state));
+          const events = sample(() => fs.readFileSync(logPath, "utf8").split("\n").filter(Boolean)
+            .flatMap(line => {
+              const { category, message, details } = JSON.parse(line) as TelegramRuntimeEvent;
+              const phase = details?.phase;
+              return typeof phase === "string" && /^(?:temporary-thread-(?:retire|cleanup)|thread-reconciler-unbound-user-message-)/u.test(phase)
+                ? [{ category, phase, message: message.slice(0, 200), requestIssued: details?.requestIssued }] : [];
+            }).slice(-8));
+          throw new Error(`Native Forward cleanup did not reach its expected boundary: ${JSON.stringify({
+            scenario, family, elapsedMs: Math.round(performance.now() - waitStarted), boundaryMatches,
+            queuedAtMs: queuedAtBoundaryAt === undefined ? null : Math.round(queuedAtBoundaryAt - waitStarted),
+            recipientReceipt: !!recipientReceipt, dispatches, forwards, deletes, stage,
+            donorStates: sourceStates(pollingJournal), recipientStates: recipient && sourceStates(recipient), events,
+          })}`, { cause });
+        });
       const retained = frame();
       assert.ok(retained && Threads.isTelegramTemporaryThreadFullyResolved(retained), "Donor settlement must precede native cleanup");
       assert.deepEqual(pollingJournal.read().entries, []);
