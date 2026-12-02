@@ -85,7 +85,7 @@ function firstObservationHarness() {
     onFirstUpdateBatch(scope) { events.push("first"); captured = scope; scope.assertCurrent(scope.updates[0]); },
     onSuccessfulResponse() { events.push("response"); }, onPhaseChange(phase) { events.push(phase); },
     appendUpdateBatch() { events.push("append"); }, signalUpdateWorker() { events.push("signal"); controller.abort(); },
-    async persistConfig() { assert.fail("No config write expected"); }, onErrorStatus() { events.push("error"); }, onStatusReset() {},
+    onErrorStatus() { events.push("error"); }, onStatusReset() {},
     async sleep() { events.push("retry"); controller.abort(); }, recordRuntimeEvent(_owner, error) { errors.push(error); },
   };
   return { deps, controller, events, errors, raw, get scope() { return captured; }, run: () => runTelegramPollLoop(deps) };
@@ -393,21 +393,16 @@ test("Polling cursor cutover never removes config authority when journal publica
 });
 
 test("Polling batch admission journals one latest cursor before worker signal", async () => {
-  const config = { botToken: "123:abc", lastUpdateId: 999 };
   let acceptedThroughUpdateId = 5;
   const events: string[] = [];
   const result = await admitTelegramPollingUpdateBatch({
     updates: [{ update_id: 6 }, { update_id: 7 }],
-    config,
     getAcceptedThroughUpdateId: () => acceptedThroughUpdateId,
     appendBatch(updates, cursor) {
       events.push(
         `append:${updates.map((update) => update.update_id).join(",")}:${cursor}`,
       );
       acceptedThroughUpdateId = cursor!;
-    },
-    async persistConfig() {
-      events.push("unexpected-config-persist");
     },
     signalWorker() {
       events.push("signal");
@@ -417,7 +412,6 @@ test("Polling batch admission journals one latest cursor before worker signal", 
     },
   });
   assert.deepEqual(result, { updateCount: 2, latestUpdateId: 7 });
-  assert.equal(config.lastUpdateId, 999);
   assert.equal(acceptedThroughUpdateId, 7);
   assert.deepEqual(events, [
     "phase:persisting-journal:6",
@@ -427,18 +421,14 @@ test("Polling batch admission journals one latest cursor before worker signal", 
 });
 
 test("Polling batch admission leaves offset and worker untouched when journal append fails", async () => {
-  const config = { botToken: "123:abc", lastUpdateId: 5 };
-  let persistCalls = 0;
+  const cursor = { acceptedThrough: 5 };
   let signalCalls = 0;
   await assert.rejects(
     admitTelegramPollingUpdateBatch({
       updates: [{ update_id: 6 }, { update_id: 7 }],
-      config,
+      getAcceptedThroughUpdateId: () => cursor.acceptedThrough,
       appendBatch() {
         throw new Error("journal unavailable");
-      },
-      async persistConfig() {
-        persistCalls += 1;
       },
       signalWorker() {
         signalCalls += 1;
@@ -446,25 +436,19 @@ test("Polling batch admission leaves offset and worker untouched when journal ap
     }),
     /journal unavailable/u,
   );
-  assert.equal(config.lastUpdateId, 5);
-  assert.equal(persistCalls, 0);
+  assert.equal(cursor.acceptedThrough, 5);
   assert.equal(signalCalls, 0);
 });
 
 test("Polling batch admission leaves cursor and worker untouched when atomic journal publication fails", async () => {
-  const config = { botToken: "123:abc", lastUpdateId: 999 };
   let acceptedThroughUpdateId = 5;
   let signalCalls = 0;
   await assert.rejects(
     admitTelegramPollingUpdateBatch({
       updates: [{ update_id: 6 }],
-      config,
       getAcceptedThroughUpdateId: () => acceptedThroughUpdateId,
       appendBatch() {
         throw new Error("journal commit failed");
-      },
-      async persistConfig() {
-        assert.fail("config persistence must not own the polling cursor");
       },
       signalWorker() {
         signalCalls += 1;
@@ -473,7 +457,6 @@ test("Polling batch admission leaves cursor and worker untouched when atomic jou
     /journal commit failed/u,
   );
   assert.equal(acceptedThroughUpdateId, 5);
-  assert.equal(config.lastUpdateId, 999);
   assert.equal(signalCalls, 0);
 });
 
@@ -482,12 +465,10 @@ test("Polling batch admission fails closed on non-monotonic ids", async () => {
   await assert.rejects(
     admitTelegramPollingUpdateBatch({
       updates: [{ update_id: 7 }, { update_id: 6 }],
-      config: { botToken: "123:abc" },
       getAcceptedThroughUpdateId: () => 5,
       appendBatch() {
         appendCalls += 1;
       },
-      async persistConfig() {},
       signalWorker() {},
     }),
     TelegramPollingBatchValidationError,
@@ -496,25 +477,19 @@ test("Polling batch admission fails closed on non-monotonic ids", async () => {
 });
 
 test("Polling restart replays journal authority after offset commit but before worker signal", async () => {
-  const config = { botToken: "123:abc", lastUpdateId: 999 };
   let acceptedThroughUpdateId = 5;
   const journal = new Set<number>();
   await admitTelegramPollingUpdateBatch({
     updates: [{ update_id: 6 }],
-    config,
     getAcceptedThroughUpdateId: () => acceptedThroughUpdateId,
     appendBatch(updates, cursor) {
       for (const update of updates) journal.add(update.update_id);
       acceptedThroughUpdateId = cursor!;
     },
-    async persistConfig() {
-      assert.fail("config persistence must not own the polling cursor");
-    },
     signalWorker() {
       throw new Error("process exited before worker signal");
     },
   });
-  assert.equal(config.lastUpdateId, 999);
   assert.equal(acceptedThroughUpdateId, 6);
   assert.deepEqual([...journal], [6]);
 
@@ -526,7 +501,6 @@ test("Polling restart replays journal authority after offset commit but before w
 });
 
 test("Polling batch admission contains worker signal failures after durable offset", async () => {
-  const config = { botToken: "123:abc", lastUpdateId: 999 };
   let acceptedThroughUpdateId = 5;
   const runtimeEvents: Array<{
     error: unknown;
@@ -534,13 +508,9 @@ test("Polling batch admission contains worker signal failures after durable offs
   }> = [];
   await admitTelegramPollingUpdateBatch({
     updates: [{ update_id: 6 }],
-    config,
     getAcceptedThroughUpdateId: () => acceptedThroughUpdateId,
     appendBatch(_updates, cursor) {
       acceptedThroughUpdateId = cursor!;
-    },
-    async persistConfig() {
-      assert.fail("config persistence must not own the polling cursor");
     },
     signalWorker() {
       throw new Error("worker unavailable");
@@ -549,7 +519,6 @@ test("Polling batch admission contains worker signal failures after durable offs
       runtimeEvents.push({ error, details });
     },
   });
-  assert.equal(config.lastUpdateId, 999);
   assert.equal(acceptedThroughUpdateId, 6);
   assert.equal(runtimeEvents.length, 1);
   assert.match(String(runtimeEvents[0]?.error), /worker unavailable/u);
@@ -1868,7 +1837,6 @@ test("Durable polling assembly owns journal ports and cursor bootstrap validatio
     getUpdates: async () => {
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => undefined,
     journal: {
       appendBatch: () => ({ nonExcludedUpdateIds: [] }),
       getAcceptedThroughUpdateId: () => undefined,
@@ -1910,7 +1878,7 @@ test("Durable polling prepares only admitted non-excluded runs before any microt
     const included = scenario === "excluded" ? [] : scenario === "barrier" ? [1, 3] : [1, 2, 3];
     const assembly = createTelegramDurablePollingRuntimeAssembly<{ update_id: number }, string>({
       getConfig: () => ({ botToken: "fixture" }), hasBotToken: () => true,
-      deleteWebhook: async () => {}, persistConfig: async () => {},
+      deleteWebhook: async () => {},
       getUpdates: async () => {
         if (calls++ === 0) return [{ update_id: 1 }, { update_id: 2 }, { update_id: 3 }];
         finished();
@@ -1970,9 +1938,6 @@ test("Polling controller runtime binds loop runner and controller state", async 
     getUpdates: async () => {
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => {
-      events.push("persist");
-    },
     ...NOOP_JOURNAL_ADMISSION,
     stopTypingLoop: () => {
       events.push("typing:stop");
@@ -2021,9 +1986,6 @@ test("Polling controller exposes exact phases and retained response evidence", a
     getAcceptedThroughUpdateId: () => acceptedThroughUpdateId,
     getJournalEntryCount: () => 0,
     signalUpdateWorker: () => {},
-    persistConfig: async () => {
-      assert.fail("config persistence must not own the polling cursor");
-    },
     stopTypingLoop: () => {},
     updateStatus: () => {},
   });
@@ -2090,7 +2052,6 @@ test("Poll loop cancels stalled getUpdates at its owner-derived budget", async (
       requestSignal = signal;
       return await new Promise<never>(() => {});
     },
-    persistConfig: async () => {},
     ...NOOP_JOURNAL_ADMISSION,
     onErrorStatus: (message) => {
       statusMessages.push(message);
@@ -2143,9 +2104,6 @@ test("Poll loop runner binds config, status, and transport ports", async () => {
       if (calls === 1) return [{ update_id: 6 }];
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => {
-      assert.fail("config persistence must not own the polling cursor");
-    },
     appendUpdateBatch: (updates, cursor) => {
       events.push(
         `append:${updates.map((update) => update.update_id).join(",")}:${cursor}`,
@@ -2195,7 +2153,6 @@ test("Poll loop runner ignores stale-context status failures while retrying", as
       if (calls === 1) throw new Error("network down");
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => {},
     ...NOOP_JOURNAL_ADMISSION,
     updateStatus: (_ctx: string, message?: string) => {
       events.push(`status:${message ?? "ok"}`);
@@ -2251,9 +2208,6 @@ test("Journal-first poll loop advances before unresolved worker execution", asyn
       events.push("signal");
       unresolvedWorker = new Promise<void>(() => {});
     },
-    persistConfig: async () => {
-      assert.fail("config persistence must not own the polling cursor");
-    },
 
     onErrorStatus: () => {},
     onStatusReset: () => {},
@@ -2286,7 +2240,6 @@ test("Journal-first poll loop rejects a missing cursor with retained authority",
       appendUpdateBatch: () => undefined,
       getJournalEntryCount: () => 1,
       signalUpdateWorker: () => {},
-      persistConfig: async () => {},
       onErrorStatus: () => {},
       onStatusReset: () => {},
       sleep: async () => {},
@@ -2313,9 +2266,6 @@ test("Poll loop bootstraps once and journals each response batch", async () => {
       if (getUpdatesCalls === 1) return [{ update_id: 5 }];
       if (getUpdatesCalls === 2) return [{ update_id: 6 }, { update_id: 7 }];
       throw new DOMException("stop", "AbortError");
-    },
-    persistConfig: async () => {
-      assert.fail("config persistence must not own the polling cursor");
     },
     appendUpdateBatch: (updates, cursor) => {
       lifecycle.push(
@@ -2360,7 +2310,6 @@ test("Poll loop stops without status reset when aborted during retry sleep", asy
       calls += 1;
       throw new Error("network down");
     },
-    persistConfig: async () => {},
     ...NOOP_JOURNAL_ADMISSION,
     onErrorStatus: (message) => {
       statusMessages.push(`error:${message}`);
@@ -2397,7 +2346,6 @@ test("Poll loop suppresses getUpdates conflicts while another long poll drains",
       }
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => {},
     onErrorStatus: (message) => {
       statusMessages.push(`error:${message}`);
     },
@@ -2441,7 +2389,7 @@ test("Poll loop bounds consecutive conflicts, including bootstrap, and resets on
         ctx: TEST_CONTEXT, signal: new AbortController().signal,
         config: { botToken: "test-token" }, ...NOOP_JOURNAL_ADMISSION,
         getAcceptedThroughUpdateId: () => cursor,
-        deleteWebhook: async () => {}, persistConfig: async () => {},
+        deleteWebhook: async () => {},
         getUpdates: async () => {
           const outcome = outcomes[calls++];
           if (outcome === "success") return [];
@@ -2553,7 +2501,6 @@ test("Poll loop reports retryable errors and sleeps before retrying", async () =
       }
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => {},
     onErrorStatus: (message) => {
       statusMessages.push(`error:${message}`);
     },
@@ -2592,7 +2539,6 @@ test("Poll loop caps retry delay but recovers after a prolonged outage without r
       if (calls === 13) return [];
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => {},
     onErrorStatus: () => {},
     onStatusReset: () => {},
     onSuccessfulResponse: (count) => { responses.push(count); },
@@ -2619,7 +2565,6 @@ test("Poll loop resets backoff after successful durable admission", async () => 
       if (calls === 2) return [];
       throw new DOMException("stop", "AbortError");
     },
-    persistConfig: async () => {},
     onErrorStatus: () => {},
     onStatusReset: () => {},
     sleep: async (ms) => {
@@ -2655,7 +2600,6 @@ test("Successful HTTP responses do not reset backoff while durable admission fai
       if (calls === 5) throw new DOMException("stop", "AbortError");
       return [{ update_id: calls + 1 }];
     },
-    persistConfig: async () => {},
     onErrorStatus: () => {},
     onStatusReset: () => {},
     sleep: async (ms) => { sleeps.push(ms); },

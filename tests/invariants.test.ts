@@ -698,6 +698,26 @@ test("CI shards cover every domain file exactly once without widening deadlines"
     assert.throws(() => execFileSync(process.execPath, [runner, ...args], { stdio: "pipe" }));
 });
 
+test("Every Validate shard packs its own built checkout before testing", () => {
+  const { scripts } = JSON.parse(readFileSync(join(PROJECT_ROOT, "package.json"), "utf8"));
+  assert.equal(scripts.prepack, "npm run build");
+  assert.equal(scripts["pack:check"], "npm pack --dry-run");
+  const steps = validateWorkflowSource.split(/\r?\n(?=      - name: )/u).slice(1);
+  const stepIndex = (name: string) => steps.findIndex(step => step.startsWith(`      - name: ${name}\n`) || step.startsWith(`      - name: ${name}\r\n`));
+  const hook = stepIndex("Verify package build hook"), pack = stepIndex("Build and check package contents");
+  assert.ok(hook > stepIndex("Install dependencies") && pack > hook);
+  assert.match(steps[hook]!, /scripts\?\.prepack !== 'npm run build'/u);
+  assert.match(steps[pack]!, /run: npm run pack:check -- --foreground-scripts --ignore-scripts=false/u);
+  assert.equal(steps.filter(step => /\brun: npm run pack:check\b/u.test(step)).length, 1);
+  assert.doesNotMatch(validateWorkflowSource, /\brun: npm run build\s*$/mu);
+  const typecheck = stepIndex("Run typecheck");
+  assert.ok(pack < typecheck && typecheck < stepIndex("Run integration name shard") && typecheck < stepIndex("Run domain tests"));
+  for (const index of [hook, pack, typecheck]) {
+    assert.doesNotMatch(steps[index]!, /^        (if|continue-on-error):/mu, "Prerequisites apply to every shard and failures cannot be suppressed");
+  }
+  assert.match(steps[stepIndex("Preserve recovery integration evidence")]!, /if: always\(\) && matrix\.suite == 'integration'/u);
+});
+
 test("CI runner forwards the exact shard to its native child without inherited filters", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-telegram-ci-spec # % λ-"));
   try {

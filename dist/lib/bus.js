@@ -59,7 +59,6 @@ export const TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE = "thread-display-mode-
 export const TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT = "directory-display-format-v1";
 export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT = "workspace-follower-auto-connect-v1";
 export const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT = "session-replacement-intent-v1";
-export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE = "workspace-restore-v1";
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
 export const TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND = "live-rebind-pre-dispatch-reader-v2";
 /** Shared Workspace decoder understands non-creating, unissued cancelled-orphan intents; no execution/deletion grant. */
@@ -688,28 +687,6 @@ export function parseTelegramBusEnvelope(line) {
             }
             break;
         }
-        case "leader.workspaceRestore":
-            if (typeof value.recipientInstanceId === "string" &&
-                value.recipientInstanceId &&
-                typeof value.recipientRegistrationGeneration === "string" &&
-                value.recipientRegistrationGeneration &&
-                typeof value.operationId === "string" &&
-                value.operationId.length > 0 &&
-                value.operationId.length <= 128 &&
-                (value.mode === "apply" || value.mode === "inspect") &&
-                typeof value.sentAtMs === "number" &&
-                Number.isFinite(value.sentAtMs)) {
-                envelope = {
-                    kind: "leader.workspaceRestore",
-                    requestId,
-                    recipientInstanceId: value.recipientInstanceId,
-                    recipientRegistrationGeneration: value.recipientRegistrationGeneration,
-                    operationId: value.operationId,
-                    mode: value.mode,
-                    sentAtMs: value.sentAtMs,
-                };
-            }
-            break;
         case "leader.offerQueueHandoff":
             envelope = parseQueueHandoffEnvelope(value, requestId, "leader.offerQueueHandoff");
             break;
@@ -1098,9 +1075,10 @@ export function createTelegramBusForeignOwnedUpdateForwarder(deps) {
             recipientRegistrationGeneration: prepared.recipientRegistrationGeneration,
             delivery: prepared.delivery,
         };
-        return send(prepared.sourceReference
+        const envelope = prepared.sourceReference
             ? { kind: "leader.wakeInputCustody", ...base, sentAtMs: getNowMs() }
-            : build(base, getNowMs()), ownership, assertAuthority);
+            : build(base, getNowMs());
+        return send(envelope, ownership, assertAuthority);
     };
     return {
         forwardCallback: ({ query, ownership }) => forward("leader.forwardCallback", query, ownership, (base, sentAtMs) => ({
@@ -1145,104 +1123,6 @@ export function listTelegramBusLiveThreadTargets(input) {
             targets.push(follower.target);
     }
     return targets;
-}
-/** Caller owns the durable one-shot apply grant. Inspections never grant another apply. */
-export function createTelegramBusWorkspaceRestoreController(deps) {
-    return async (input) => {
-        const isCurrent = input.isCurrent.bind(input);
-        if (!isCurrent())
-            return undefined;
-        const follower = deps.getFollower(input.instanceId);
-        const secret = deps.getAuthSecret();
-        if (!secret ||
-            !follower?.registrationGeneration ||
-            !follower.busSocketPath ||
-            follower.sessionId !== input.sessionId ||
-            follower.slot !== input.slot ||
-            !hasTelegramBusSharedCapabilities(deps.localProtocolIdentity, follower.protocol, [TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE]))
-            return undefined;
-        const captured = structuredClone(follower);
-        const expected = {
-            operationId: input.operationId,
-            sessionId: input.sessionId,
-            slot: input.slot,
-            target: { ...input.target },
-            oldTarget: { ...input.oldTarget },
-            mode: input.mode,
-        };
-        const current = () => {
-            if (!isCurrent() ||
-                deps.getAuthSecret() !== secret ||
-                !hasTelegramBusCapability(deps.localProtocolIdentity, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE))
-                return false;
-            const live = deps.getFollower(captured.instanceId);
-            return (!!live &&
-                live.registrationGeneration === captured.registrationGeneration &&
-                live.sessionId === captured.sessionId &&
-                live.cwd === captured.cwd &&
-                live.slot === captured.slot &&
-                live.busSocketPath === captured.busSocketPath &&
-                live.target?.chatId === captured.target?.chatId &&
-                live.target?.threadId === captured.target?.threadId &&
-                hasTelegramBusCapability(live.protocol, TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE) &&
-                getTelegramBusProtocolCompatibility({
-                    local: deps.localProtocolIdentity,
-                    remote: live.protocol,
-                }).compatible);
-        };
-        if (!current())
-            return undefined;
-        const requestId = deps.createRequestId();
-        const response = await sendTelegramBusLocalEnvelope({
-            socketPath: captured.busSocketPath,
-            timeoutMs: deps.timeoutMs ?? TELEGRAM_BUS_FOLLOWER_CONTROL_TIMEOUT_MS,
-            retry: { attempts: 1, delayMs: 0 },
-            envelope: {
-                kind: "leader.workspaceRestore",
-                requestId,
-                recipientInstanceId: captured.instanceId,
-                recipientRegistrationGeneration: captured.registrationGeneration,
-                operationId: expected.operationId,
-                mode: expected.mode,
-                auth: secret,
-                sentAtMs: Date.now(),
-            },
-        });
-        if (!current() ||
-            response?.kind !== "bus.ack" ||
-            response.requestId !== requestId ||
-            response.ok !== true ||
-            !response.result ||
-            typeof response.result !== "object")
-            return undefined;
-        const result = response.result;
-        const recipient = result.recipient;
-        const target = parseThreadTarget(result.target);
-        const wanted = result.ready === true ? expected.target : expected.oldTarget;
-        if (result.operationId !== expected.operationId ||
-            typeof result.ready !== "boolean" ||
-            result.slot !== expected.slot ||
-            !target ||
-            target.chatId !== wanted.chatId ||
-            target.threadId !== wanted.threadId ||
-            recipient?.kind !== "follower" ||
-            recipient.instanceId !== captured.instanceId ||
-            recipient.sessionId !== expected.sessionId ||
-            recipient.generation !== captured.registrationGeneration)
-            return undefined;
-        return {
-            operationId: expected.operationId,
-            recipient: {
-                kind: "follower",
-                instanceId: captured.instanceId,
-                sessionId: expected.sessionId,
-                generation: captured.registrationGeneration,
-            },
-            target,
-            slot: expected.slot,
-            ready: result.ready,
-        };
-    };
 }
 /** Each capability has its own effect boundary; transport retries never replay save/dispatch/disposal. */
 export function createTelegramBusLiveRebindController(deps) {

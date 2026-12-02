@@ -8,7 +8,7 @@ import * as Commands from "./commands.ts";
 import { type TelegramConfigStore } from "./config.ts";
 import * as Delivery from "./delivery.ts";
 import type { TelegramInboundHandlerRuntime } from "./inbound.ts";
-import type { TelegramForwardedTabJournalScope, TelegramUpdateJournalAbandonedPendingEvidence, TelegramUpdateJournalQueuedCompletion, TelegramUpdateJournalQueuedReceiptEvidence, TelegramOrdinaryV4InputCandidate, TelegramOrdinaryV4SelectionGuard } from "./journal.ts";
+import type { TelegramForwardedTabJournalScope, TelegramUpdateJournalAbandonedPendingEvidence, TelegramOrdinaryV4InputCandidate, TelegramOrdinaryV4SelectionGuard } from "./journal.ts";
 import * as Media from "./media.ts";
 import * as Menu from "./menu.ts";
 import * as Model from "./model.ts";
@@ -25,7 +25,6 @@ import * as TextGroups from "./text-groups.ts";
 import * as ThreadReconciler from "./thread-reconciler.ts";
 import type { TelegramInstanceThreadIdentityCandidate, TelegramTopicTargetRecord } from "./threads.ts";
 import * as Turns from "./turns.ts";
-import type { createTelegramWorkspaceExternalProtectionCapture } from "./workspace-retirement.ts";
 interface TelegramPromptPeerView {
     id?: unknown;
     is_bot?: unknown;
@@ -121,30 +120,6 @@ export declare function createTelegramLiveRebindCoordinator(input: {
     observeCommandCompletion(): "unknown" | "released" | undefined;
     advance(): Promise<"protected" | "unknown" | "released">;
 };
-/** One admitted Restore attempt through recipient readiness, never source dispatch or cleanup. */
-export declare function advanceTelegramWorkspaceRestore(input: {
-    request: Threads.TelegramWorkspaceRestoreRequest;
-    authority: Threads.TelegramWorkspaceRestoreAuthority;
-    restoreStore: Threads.TelegramWorkspaceRestore;
-    getRecipient: () => Threads.TelegramWorkspaceRestoreRecipient | undefined;
-    /** Adapter proves current canonical ownership and authenticates observations; apply needs a fresh issuance. */
-    runRecipient: (input: {
-        intent: Threads.TelegramWorkspaceRestoreIntent;
-        mode: "apply" | "inspect";
-        isCurrent: () => boolean;
-    }) => Promise<{
-        operationId: string;
-        recipient: Threads.TelegramWorkspaceRestoreRecipient;
-        target: Threads.TelegramWorkspaceRestoreRequest["target"];
-        slot: string;
-        ready: boolean;
-    } | undefined>;
-    /**
-     * Recovery for a same-session successor already on the relocated target: it may receive the first grant, but only
-     * read-only inspection runs. It never commits a new relocation or applies a target.
-     */
-    inspectOnly?: true;
-}): Promise<Threads.TelegramWorkspaceRestoreIntent | undefined>;
 export declare const TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS: number;
 /** The toast for expired or previous-process routing controls; the chooser notice is written separately. */
 export declare const TELEGRAM_ROUTING_CHOICE_EXPIRED = "Routing choice expired";
@@ -220,21 +195,11 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     captureOrphanIntentReaderCompatibility?: () => (() => boolean) | undefined;
     /** V2 codec compatibility, freshly captured per admitted orphan cleanup attempt. */
     captureOrphanCleanupReaderCompatibility?: () => (() => boolean) | undefined;
-    captureWorkspaceExternalProtection?: ReturnType<typeof createTelegramWorkspaceExternalProtectionCapture>;
-    /** Strict committed abandonment plus retained original; shared by Restore and temporary-input cancellation. */
+    /** Strict committed abandonment plus retained original for temporary-input cancellation. */
     inspectRestoreSourceAbandonment?: (updateId: number, journalBindingKey: string) => (Threads.TelegramTemporaryThreadCancellationEvidence & Partial<Pick<TelegramUpdateJournalAbandonedPendingEvidence, "retainedPath" | "originalTarget">>) | undefined;
     inspectRoutingInputGroupExpiry?: (input: Threads.TelegramTemporaryThreadInput) => readonly Threads.TelegramTemporaryThreadCancellationEvidence[] | undefined;
-    /** Strict active-journal observation only; a hint or missing source never substitutes for this ACK. */
-    inspectRestoreSourceCompletion?: (expected: Updates.TelegramDeferredSourceEvidence & {
-        completionSha256: string;
-    }) => (Updates.TelegramDeferredSourceEvidence & {
-        completionSha256: string;
-    }) | undefined;
-    inspectRestoreQueuedReceipt?: (expected: TelegramUpdateJournalQueuedCompletion & {
-        journalBindingKey: string;
-    }) => TelegramUpdateJournalQueuedReceiptEvidence | undefined;
     hasWorkspaceRestoreAuthority?: () => boolean;
-    /** Exact live root authority; capability advertisement alone cannot replace owned profile/session/recipient fences. */
+    /** Present when this composition supports Live Rebind. Its result checks current transport ownership, not protocol support. */
     hasWorkspaceLiveRebindAuthority?: () => boolean;
     canUsePreDispatchRebind?: (recipient?: Threads.TelegramWorkspaceRestoreRecipient) => boolean;
     /** Strict complete namespace plus exact current/historical references; only an empty result clears journal protection. */
@@ -265,7 +230,6 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
             threadId: number;
         }, ctx: TContext) => Bus.TelegramBusLiveRebindWorkState;
         followerRegistry: Pick<Bus.TelegramBusFollowerRegistry, "get" | "register">;
-        runFollower: ReturnType<typeof Bus.createTelegramBusWorkspaceRestoreController>;
         liveFollower?: {
             /** Pure trusted assembly availability (Commands/native/menu and local protocol), never future target activation. */
             isSelectedCommandAvailable?(follower: Readonly<Bus.TelegramBusFollowerView>, name: string): boolean;
@@ -398,11 +362,8 @@ export declare function createTelegramInboundRouteRuntime<TUpdate extends Update
         forgotten: number;
         deleted: number;
     }>;
-    beforeQueueReceiptPublished: NonNullable<Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["beforeQueueReceiptPublished"]>;
-    onQueueReceiptCommitted: NonNullable<Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["onQueueReceiptCommitted"]>;
-    onQueueReceiptCompleted: NonNullable<Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["onQueueReceiptCompleted"]>;
-    onUpdateCompleted: NonNullable<Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["onUpdateCompleted"]>;
-    onWorkspaceRestoreRecipientObserved(follower: Bus.TelegramBusFollowerView, isCurrent: () => boolean, ctx: TContext | undefined): Promise<void> | undefined;
+    prepareHeldQueueReceipt: NonNullable<Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["beforeQueueReceiptPublished"]>;
+    onTemporaryInputCompleted(updateIds: readonly number[], ctx: TContext, journalBindingKey?: string): void;
     waitForRestoreSettlement(): Promise<void>;
     /** Commands-owned registry port for dormant scoped recipient assembly, not ordinary update replay. */
     prepareHeldCommand: ReturnType<typeof Commands.createTelegramCommandHandlerTargetRuntime<TMessage, TContext>>["prepareHeldCommand"];

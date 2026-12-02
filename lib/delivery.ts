@@ -2952,65 +2952,76 @@ export function createTelegramBridgeDeliveryRuntime(
     if (isThreadedDelivery(getPolicyView()) && target.threadId === undefined)
       throw new Error("Telegram All is input-only in Threaded Mode.");
   };
-  const getAttachmentBotId = deps.getAttachmentReceiverBotId, readAttachmentProfile = deps.getProfileName,
-    readAttachmentTransport = deps.isTransportActive, captureAttachmentOrigin = deps.captureInputPublication,
-    attachmentApi = deps.api, sendAttachment = deps.api.sendMessage, captureAttachmentPeer = deps.api.captureAttachmentPublication;
-  const publishAttachmentQuestion: TelegramDeliveryRuntimeDeps["publishAttachmentQuestion"] = getAttachmentBotId ? async (rawTarget, rawChunk, options) => {
-    const target = Object.freeze(cloneTarget(rawTarget)), markup = structuredClone(options.replyMarkup);
-    const text = rawChunk.text, parseMode = rawChunk.parseMode, assertQuestion = options.assertAuthority;
-    if (!getTelegramAttachmentControlId(markup) || options.replyToMessageId !== undefined)
-      throw new Error("Attachment publication requires an exact private question.");
-    const direct = getPolicyView().ownsDirect, profile = readAttachmentProfile?.call(deps), botId = readTelegramTextInputReceiverBotId(getAttachmentBotId, target);
-    const peer = direct ? undefined : captureAttachmentPeer?.call(attachmentApi, target), peerGuard = peer?.assertCurrent, publishPeer = peer?.publish;
-    let lost = false, checking = false, receiptReturned = false;
-    let record: ((messageId: number) => void) | undefined, assertOrigin: (() => void) | undefined;
-    const portsCurrent = () => deps.getTargetPolicyView === getPolicyView && deps.getProfileName === readAttachmentProfile &&
-      deps.isTransportActive === readAttachmentTransport && deps.getAttachmentReceiverBotId === getAttachmentBotId &&
-      deps.captureInputPublication === captureAttachmentOrigin && deps.api === attachmentApi && deps.api.sendMessage === sendAttachment &&
-      deps.api.captureAttachmentPublication === captureAttachmentPeer && peer?.assertCurrent === peerGuard && peer?.publish === publishPeer &&
-      (record as typeof record & { readonly assertCurrent?: () => void })?.assertCurrent === assertOrigin;
-    const assertNative = () => {
-      if (lost || typeof direct !== "boolean" || !profile || botId === undefined || !portsCurrent()) throw new TelegramDeliveryTransportGenerationError();
-      assertTransportActive(); assertOutputTarget(target);
-      const policy = getPolicyView();
-      if (policy.ownsDirect !== direct || !direct && (!peer || !peerGuard || !publishPeer) || !policy.canDeliver || !isTelegramDeliveryExplicitTargetAuthorized(target, policy) ||
-        readAttachmentProfile?.call(deps) !== profile || readTelegramTextInputReceiverBotId(getAttachmentBotId, target) !== botId || !portsCurrent())
-        throw new TelegramDeliveryTransportGenerationError();
-      if (!direct) { peerGuard!.call(peer); assertOrigin?.call(record); }
-      if (lost || !portsCurrent() || getPolicyView().ownsDirect !== direct) throw new TelegramDeliveryTransportGenerationError();
+  // Ordinary Delivery keeps its private-marker refusal, but never captures a positive
+  // Attachment publisher unless this Bridge was built with an explicit readiness query.
+  const prepareAttachmentPublication = (): Pick<TelegramDeliveryRuntimeDeps, "getAttachmentReceiverBotId" | "publishAttachmentQuestion"> => {
+    const getAttachmentBotId = deps.getAttachmentReceiverBotId;
+    if (!getAttachmentBotId) return {};
+    const readAttachmentProfile = deps.getProfileName,
+      readAttachmentTransport = deps.isTransportActive, captureAttachmentOrigin = deps.captureInputPublication,
+      attachmentApi = deps.api, sendAttachment = deps.api.sendMessage, captureAttachmentPeer = deps.api.captureAttachmentPublication;
+    const publishAttachmentQuestion: NonNullable<TelegramDeliveryRuntimeDeps["publishAttachmentQuestion"]> = async (rawTarget, rawChunk, options) => {
+      const target = Object.freeze(cloneTarget(rawTarget)), markup = structuredClone(options.replyMarkup);
+      const text = rawChunk.text, parseMode = rawChunk.parseMode, assertQuestion = options.assertAuthority;
+      if (!getTelegramAttachmentControlId(markup) || options.replyToMessageId !== undefined)
+        throw new Error("Attachment publication requires an exact private question.");
+      const direct = getPolicyView().ownsDirect, profile = readAttachmentProfile?.call(deps), botId = readTelegramTextInputReceiverBotId(getAttachmentBotId, target);
+      const peer = direct ? undefined : captureAttachmentPeer?.call(attachmentApi, target), peerGuard = peer?.assertCurrent, publishPeer = peer?.publish;
+      let lost = false, checking = false, receiptReturned = false;
+      let record: ((messageId: number) => void) | undefined, assertOrigin: (() => void) | undefined;
+      const portsCurrent = () => deps.getTargetPolicyView === getPolicyView && deps.getProfileName === readAttachmentProfile &&
+        deps.isTransportActive === readAttachmentTransport && deps.getAttachmentReceiverBotId === getAttachmentBotId &&
+        deps.captureInputPublication === captureAttachmentOrigin && deps.api === attachmentApi && deps.api.sendMessage === sendAttachment &&
+        deps.api.captureAttachmentPublication === captureAttachmentPeer && peer?.assertCurrent === peerGuard && peer?.publish === publishPeer &&
+        (record as typeof record & { readonly assertCurrent?: () => void })?.assertCurrent === assertOrigin;
+      const assertNative = () => {
+        if (lost || typeof direct !== "boolean" || !profile || botId === undefined || !portsCurrent()) throw new TelegramDeliveryTransportGenerationError();
+        assertTransportActive(); assertOutputTarget(target);
+        const policy = getPolicyView();
+        if (policy.ownsDirect !== direct || !direct && (!peer || !peerGuard || !publishPeer) || !policy.canDeliver || !isTelegramDeliveryExplicitTargetAuthorized(target, policy) ||
+          readAttachmentProfile?.call(deps) !== profile || readTelegramTextInputReceiverBotId(getAttachmentBotId, target) !== botId || !portsCurrent())
+          throw new TelegramDeliveryTransportGenerationError();
+        if (!direct) { peerGuard!.call(peer); assertOrigin?.call(record); }
+        if (lost || !portsCurrent() || getPolicyView().ownsDirect !== direct) throw new TelegramDeliveryTransportGenerationError();
+      };
+      const assertRetained = () => {
+        if (checking) { lost = true; throw new TelegramDeliveryTransportGenerationError(); }
+        checking = true;
+        try { assertNative(); }
+        catch (error) { lost = true; throw error; }
+        finally { checking = false; }
+      };
+      const assertPublication = () => {
+        assertRetained(); assertQuestion?.(); assertRetained();
+      };
+      assertPublication();
+      record = captureAttachmentOrigin?.call(deps, target);
+      assertOrigin = (record as typeof record & { readonly assertCurrent?: () => void })?.assertCurrent;
+      if (!record || !direct && !assertOrigin) throw new Error("Attachment publication ownership is unavailable.");
+      assertPublication();
+      try {
+        const body = { chat_id: target.chatId, text,
+          ...(parseMode === "html" ? { parse_mode: "HTML" as const } : {}), ...getTelegramTargetThreadParams(target), reply_markup: markup! };
+        const sent = direct ? await sendAttachment.call(attachmentApi, body, { assertAuthority: assertPublication }) : await publishPeer!.call(peer, body, assertPublication);
+        receiptReturned = true; assertPublication();
+        const messageId = "message_id" in sent ? sent.message_id : sent.messageId;
+        if (!Number.isSafeInteger(messageId) || messageId <= 0 || "botId" in sent && sent.botId !== botId) throw new Error("Attachment publication receipt is unavailable.");
+        record(messageId); assertPublication();
+        return direct ? messageId : Object.freeze({ messageId, assertCurrent: assertRetained });
+      } catch (error) {
+        // Invocation alone is not HTTP issuance proof; an unexplained failure still cannot certify no effect.
+        const refusedBeforeIssue = error instanceof TelegramApiAuthorityError && !error.requestIssued;
+        if (!isTelegramApiCommitUnknownError(error) && (receiptReturned || !refusedBeforeIssue && !isTelegramApiRequestRejected(error, "sendMessage")))
+          throw new TelegramApiCommitUnknownError("sendMessage", error);
+        throw error;
+      }
     };
-    const assertRetained = () => {
-      if (checking) { lost = true; throw new TelegramDeliveryTransportGenerationError(); }
-      checking = true;
-      try { assertNative(); }
-      catch (error) { lost = true; throw error; }
-      finally { checking = false; }
+    return {
+      getAttachmentReceiverBotId: target => readTelegramTextInputReceiverBotId(getAttachmentBotId, target),
+      publishAttachmentQuestion,
     };
-    const assertPublication = () => {
-      assertRetained(); assertQuestion?.(); assertRetained();
-    };
-    assertPublication();
-    record = captureAttachmentOrigin?.call(deps, target);
-    assertOrigin = (record as typeof record & { readonly assertCurrent?: () => void })?.assertCurrent;
-    if (!record || !direct && !assertOrigin) throw new Error("Attachment publication ownership is unavailable.");
-    assertPublication();
-    try {
-      const body = { chat_id: target.chatId, text,
-        ...(parseMode === "html" ? { parse_mode: "HTML" as const } : {}), ...getTelegramTargetThreadParams(target), reply_markup: markup! };
-      const sent = direct ? await sendAttachment.call(attachmentApi, body, { assertAuthority: assertPublication }) : await publishPeer!.call(peer, body, assertPublication);
-      receiptReturned = true; assertPublication();
-      const messageId = "message_id" in sent ? sent.message_id : sent.messageId;
-      if (!Number.isSafeInteger(messageId) || messageId <= 0 || "botId" in sent && sent.botId !== botId) throw new Error("Attachment publication receipt is unavailable.");
-      record(messageId); assertPublication();
-      return direct ? messageId : Object.freeze({ messageId, assertCurrent: assertRetained });
-    } catch (error) {
-      // Invocation alone is not HTTP issuance proof; an unexplained failure still cannot certify no effect.
-      const refusedBeforeIssue = error instanceof TelegramApiAuthorityError && !error.requestIssued;
-      if (!isTelegramApiCommitUnknownError(error) && (receiptReturned || !refusedBeforeIssue && !isTelegramApiRequestRejected(error, "sendMessage")))
-        throw new TelegramApiCommitUnknownError("sendMessage", error);
-      throw error;
-    }
-  } : undefined;
+  };
+  const attachmentPublication = prepareAttachmentPublication();
   const uiAuthority = (target: TelegramDeliveryTarget, assertCurrent: () => void): TelegramApiUiAuthorityOptions => {
     const assertAuthority = () => { assertTransportActive(); assertOutputTarget(target); assertCurrent(); };
     return getPolicyView().ownsDirect ? { assertAuthority } : { assertLocalAuthority: assertAuthority };
@@ -3095,8 +3106,7 @@ export function createTelegramBridgeDeliveryRuntime(
         }
       } } : undefined;
     },
-    getAttachmentReceiverBotId: getAttachmentBotId ? target => readTelegramTextInputReceiverBotId(getAttachmentBotId, target) : undefined,
-    publishAttachmentQuestion,
+    ...attachmentPublication,
     getTextInputReceiverBotId: target => readTelegramTextInputReceiverBotId(getInputReceiverBotId, target),
     getConfirmationAuthority() {
       const profile = deps.getProfileName?.(), view = getPolicyView();

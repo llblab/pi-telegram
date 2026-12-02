@@ -39,7 +39,6 @@ import {
   TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT,
   TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE,
   TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT,
-  TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
   TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
   type TelegramBusEnvelope,
   type TelegramBusLeaderQueueHandoffOffer,
@@ -1489,7 +1488,7 @@ export type TelegramBusFollowerRegistrationCommitter = (
 
 export interface TelegramBusLeaderRuntimeDeps<TContext> extends Omit<
   TelegramBusLeaderEnvelopeHandlerDeps,
-  "runFollowerMutation" | "getWorkspaceRestoreObservationGeneration"
+  "runFollowerMutation"
 > {
   socketPath: TelegramBusSocketPathSource;
   commitEndpointPublication?: (commit: () => void) => boolean;
@@ -3140,13 +3139,6 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
   /** The leader's own Thread capability, relayed on heartbeats so followers need not probe Telegram themselves. */
   getThreadCapability?: () => boolean | undefined;
   onFollowerRegistered?: () => void;
-  /** Observation only: reacquire admission and inspect work, never infer completion.
-   * Listener settlement ends its currentness fence; return asynchronous work to retain that fence. */
-  onWorkspaceRestoreRecipientObserved?: (
-    follower: TelegramBusFollowerView,
-    isCurrent: () => boolean,
-  ) => Promise<void> | void;
-  getWorkspaceRestoreObservationGeneration?: () => number | undefined;
   recordRuntimeEvent?: (
     category: string,
     error: unknown,
@@ -3245,19 +3237,6 @@ export function createTelegramBusLeaderEnvelopeHandler(
   };
   const runFollowerMutation =
     deps.runFollowerMutation ?? createTelegramBusFollowerMutationRunner();
-  const recipientObservations = new Map<
-    string,
-    {
-      epoch: number | string;
-      operator: number;
-      profile: string | undefined;
-      runtimeGeneration: number | undefined;
-      follower: Omit<
-        TelegramBusFollowerView,
-        "lastHeartbeatMs" | "connectedAtMs" | "threadName"
-      >;
-    }
-  >();
   /** Rename and reset share one generation- and target-fenced Workspace Thread name change. */
   const changeFollowerThreadName = (
     envelope: Extract<
@@ -3330,109 +3309,6 @@ export function createTelegramBusLeaderEnvelopeHandler(
         }
       },
     );
-  const observeRestoreRecipient = (follower: TelegramBusFollowerView): void => {
-    if (
-      !deps.authSecret ||
-      !deps.onWorkspaceRestoreRecipientObserved ||
-      !deps.getTelegramProfile ||
-      !hasTelegramBusCapability(
-        deps.protocolIdentity,
-        TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-      ) ||
-      !hasTelegramBusCapability(
-        follower.protocol,
-        TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-      )
-    )
-      return;
-    const instanceId = follower.instanceId;
-    const report = (error: unknown): void => {
-      try {
-        deps.recordRuntimeEvent?.("bus", error, {
-          phase: "workspace-restore-recipient-observation",
-          instanceId,
-        });
-      } catch {
-        /* Optional observation diagnostics must not break transport liveness. */
-      }
-    };
-    try {
-      const epoch = deps.getCurrentLeaderEpoch?.(),
-        operator = deps.getAllowedUserId?.();
-      const runtimeGeneration =
-        deps.getWorkspaceRestoreObservationGeneration?.();
-      if (
-        epoch === undefined ||
-        operator === undefined ||
-        (deps.getWorkspaceRestoreObservationGeneration &&
-          runtimeGeneration === undefined)
-      )
-        return;
-      const snapshot = structuredClone(follower);
-      const observed = {
-        epoch,
-        operator,
-        profile: deps.getTelegramProfile(),
-        runtimeGeneration,
-        follower: {
-          ...snapshot,
-          registrationIncarnation: undefined,
-          lastHeartbeatMs: undefined,
-          connectedAtMs: undefined,
-          threadName: undefined,
-        },
-      };
-      if (isDeepStrictEqual(recipientObservations.get(instanceId), observed))
-        return;
-      recipientObservations.set(instanceId, observed);
-      const isCurrent = (): boolean => {
-        const live = deps.followerRegistry.get(instanceId);
-        return (
-          recipientObservations.get(instanceId) === observed &&
-          deps.getWorkspaceRestoreObservationGeneration?.() ===
-            observed.runtimeGeneration &&
-          hasTelegramBusCapability(
-            deps.protocolIdentity,
-            TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-          ) &&
-          deps.getCurrentLeaderEpoch?.() === observed.epoch &&
-          deps.getAllowedUserId?.() === observed.operator &&
-          deps.getTelegramProfile?.() === observed.profile &&
-          !!live &&
-          hasTelegramBusCapability(
-            live.protocol,
-            TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-          ) &&
-          isDeepStrictEqual(
-            {
-              ...live,
-              registrationIncarnation: undefined,
-              lastHeartbeatMs: undefined,
-              connectedAtMs: undefined,
-              threadName: undefined,
-            },
-            observed.follower,
-          )
-        );
-      };
-      // A heartbeat is a hint, not completion proof. Never await the listener before acknowledging it.
-      void Promise.resolve()
-        .then(() => {
-          if (isCurrent())
-            return deps.onWorkspaceRestoreRecipientObserved?.(
-              structuredClone(snapshot),
-              isCurrent,
-            );
-        })
-        .catch(report)
-        .finally(() => {
-          if (recipientObservations.get(instanceId) === observed)
-            recipientObservations.delete(instanceId);
-        });
-    } catch (error) {
-      report(error);
-    }
-  };
   const handleAgentRequest = async (
     envelope: Extract<
       TelegramBusEnvelope,
@@ -3755,16 +3631,6 @@ export function createTelegramBusLeaderEnvelopeHandler(
                   "Telegram follower registration requires leader ownership.",
                 );
               }
-              if (
-                hasTelegramBusCapability(
-                  deps.protocolIdentity,
-                  TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-                ) &&
-                !deps.commitFollowerRegistration
-              )
-                throw new Error(
-                  "Workspace Restore registration publication protection is unavailable.",
-                );
               // Admission may have waited behind a first schema write after the bootstrap's optimistic check.
               if (!registrationCurrent()) throw new Error("Telegram follower registration lost leader ownership.");
               const target = await deps.provisionFollowerTarget?.(
@@ -4159,7 +4025,6 @@ export function createTelegramBusLeaderEnvelopeHandler(
           envelope.instanceId,
           getNowMs(),
         );
-        if (follower) observeRestoreRecipient(follower);
         const displayTitle = follower
           ? deps.getFollowerDisplayTitle?.(follower)
           : undefined;
@@ -4924,10 +4789,6 @@ export function createTelegramBusLeaderRuntime<TContext>(
     getFollowerDisplayTitle: deps.getFollowerDisplayTitle,
     getThreadCapability: deps.getThreadCapability,
     onFollowerRegistered: deps.onFollowerRegistered,
-    onWorkspaceRestoreRecipientObserved:
-      deps.onWorkspaceRestoreRecipientObserved,
-    getWorkspaceRestoreObservationGeneration: () =>
-      pruneInterval ? pruneGeneration : undefined,
     recordRuntimeEvent: deps.recordRuntimeEvent,
     applyThreadDisplayMode: deps.applyThreadDisplayMode,
     getThreadDisplayMode: deps.getThreadDisplayMode,

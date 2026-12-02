@@ -63,7 +63,7 @@ The connected Pi instance owns Telegram polling. Use `/telegram-connect <profile
 
 If a follower connects while its original leader's Thread mode or local IPC endpoint is still becoming ready, `/telegram-connect` uses one eight-second readiness budget without another command. Connection waiting is allowed only before native registration issuance; an issued request keeps its independent ACK timeout. Only acknowledged registration grants follower delivery; a timeout or changed session/profile/owner ends that attempt without takeover. Positive Classic mode keeps explicit takeover. See [Runtime Self-Healing](./docs/architecture.md#runtime-self-healing-high-priority-planned) for scope and acceptance limits.
 
-`/telegram-connect` can reset a damaged shared `state.json` once it can safely acquire the state transaction. This forgets every profile's runtime continuity, including old Thread bindings and unfinished Restore work, without touching `telegram.json`, Pi history or Telegram tabs. If the legacy state guard itself is damaged, follow the [one-time offline preparation](./docs/architecture.md#damaged-state-reset-operator-approved) on a supported host, then reconnect normally. Do not delete guard files or repeat Connect against incomplete preparation. Permission errors still stop connection.
+`/telegram-connect` can reset a damaged shared `state.json` once it can safely acquire the state transaction. This forgets every profile's runtime continuity without touching `telegram.json`, Pi history or Telegram tabs. Detectable unfinished [legacy Workspace Restore transfers](./docs/multi-instance-bus.md#legacy-workspace-restore-retirement-preflight) block the reset. If the legacy state guard itself is damaged, follow the [one-time offline preparation](./docs/architecture.md#cold-cutover-for-a-damaged-transaction-guard) on a supported host, then reconnect normally. Do not delete guard files or repeat Connect against incomplete preparation. Permission errors still stop connection.
 
 If Thread creation was interrupted, an explicit `/telegram-connect` can reset that unfinished attempt and try a fresh connection without clearing queued prompts or taking over a live leader. A lost Telegram response may leave an extra tab behind; known tabs are reused rather than blindly recreated. Both peers need connection-recovery support. See [Connection Recovery](./docs/architecture.md#explicit-connection-recovery).
 
@@ -381,6 +381,8 @@ Full validation:
 ```bash
 npm run validate
 ```
+
+In GitHub Validate, each shard runs the package dry run before testing. The dry run invokes the local `prepack` build, so package inspection and compiled tests use the same checkout without a second build. Typechecking, native test output and recovery artifacts remain per shard.
 
 `npm run audit` fails closed over dependencies owned and shipped by `pi-telegram`, omitting Pi host packages declared as peers because the host selects and supplies their dependency graph. Use `npm run audit:host` separately to inspect the complete installed development graph, including upstream Pi advisories; host findings remain visible without being misattributed to this extension's release artifact.
 

@@ -4985,11 +4985,21 @@ test("Attachment direct publisher remains closed in production-shaped defaults a
   let requests = 0;
   const runtime = createTelegramBridgeDeliveryRuntime({ generation: "attachment-closed", getProfileName: () => "default",
     getTargetPolicyView: () => ({ canDeliver: true, ownsDirect: true, allowedChatId: 42 }), getActiveTurnTarget: () => undefined,
-    recordOwnership() {}, api: { async sendMessage() { requests++; return { message_id: 501 }; }, async editMessageText() { return "edited"; }, async deleteMessage() {}, async sendChatAction() { return true; } } });
+    recordOwnership() {},
+    get captureInputPublication() { return assert.fail("No private publication owner without receiver readiness"); },
+    api: {
+      get captureAttachmentPublication() { return assert.fail("No peer publication capture without receiver readiness"); },
+      async sendMessage() { requests++; return { message_id: 501 }; }, async editMessageText() { return "edited"; },
+      async deleteMessage() {}, async sendChatAction() { return true; },
+    },
+  });
   try {
+    const scope = { kind: "instance" } as const;
     const opened = await runtime.openAttachmentQuestion!(attachmentQuestion()); assert.ok(!opened.ok); assert.equal(opened.reason, "runtime-unavailable");
-    const sent = await runtime.sendView({ text: "Unowned question", replyMarkup: { inline_keyboard: [[{ text: "Cancel", callback_data: `tgattach:${"a".repeat(32)}:cancel` }]] } }, { scope: { kind: "instance" } });
+    const sent = await runtime.sendView({ text: "Unowned question", replyMarkup: { inline_keyboard: [[{ text: "Cancel", callback_data: `tgattach:${"a".repeat(32)}:cancel` }]] } }, { scope });
     assert.ok(!sent.ok); assert.equal(requests, 0);
+    assert.ok((await runtime.sendView({ text: "Ordinary view" }, { scope })).ok);
+    assert.equal(requests, 1);
   } finally { runtime.shutdown(); }
 });
 

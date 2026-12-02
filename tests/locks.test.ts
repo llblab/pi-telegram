@@ -36,7 +36,7 @@ import { createTelegramSessionFolderSweeper } from "../lib/recovery.ts";
 import { TelegramFollowerRegistrationCancelledError, type TelegramFollowerRegistrationResult, type TelegramFollowerRegistrationOptions } from "../lib/polling.ts";
 import { createTelegramConfigStore } from "../lib/config.ts";
 import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } from "../lib/workspace-admission.ts";
-import { createTelegramTopicTargetStore } from "../lib/threads.ts";
+import { assertNoLegacyWorkspaceRestoreOperations, createTelegramTopicTargetStore } from "../lib/threads.ts";
 import {
   createTelegramLockedPollingRuntime,
   createTelegramRuntimeStateCutover,
@@ -1078,6 +1078,41 @@ for (const damaged of ["{", "null", '{"version":3,"profiles":{}}', '{"version":2
     } finally { rmSync(temp.dir, { recursive: true, force: true }); }
   });
 }
+
+for (const damagedSibling of [{ transport: { pid: "wrong" } }, { unknownSection: true }] as const) {
+  test(`Optimistic reset preserves legacy Workspace Restore evidence across sibling damage (${Object.keys(damagedSibling)[0]})`, () => {
+    const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+    const before = JSON.stringify({ version: 2, profiles: {
+      default: damagedSibling,
+      work: { workspace: { workspaceRestore: { operations: [{ phase: "recipient-issued" }] } } },
+    } });
+    try {
+      writeFileSync(path, before, { mode: 0o600 });
+      assert.throws(() => resetDamagedTelegramRuntimeState(path, undefined, undefined, undefined, assertNoLegacyWorkspaceRestoreOperations),
+        /Unresolved legacy Workspace Restore evidence/u);
+      assert.equal(readFileSync(path, "utf8"), before);
+      assert.deepEqual(readdirSync(join(temp.dir, "runtime")), [], "refusal precedes reset staging");
+    } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+  });
+}
+
+test("Transport observations and acquisition refuse valid retired Workspace evidence across profiles", () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  const before = JSON.stringify({ version: 2, profiles: {
+    default: { transport: { pid: 12345, cwd: "/repo" } },
+    work: { workspace: { workspaceRestore: { operations: [{ phase: "relocated" }] } } },
+  } });
+  try {
+    writeFileSync(path, before, { mode: 0o600 });
+    const owner = createTelegramLockRuntime({ statePath: path, pid: process.pid, isProcessAlive: () => true,
+      assertWorkspaceCanActivate: assertNoLegacyWorkspaceRestoreOperations });
+    assert.equal(owner.getState().kind, "inactive", "An existing peer is not a permitted follower target on retired state");
+    assert.equal(owner.getOwnedLeaderEpoch(), undefined);
+    assert.equal(owner.owns(), false);
+    assert.throws(() => owner.acquire({ cwd: "/repo" }), /Unresolved legacy Workspace Restore evidence/u);
+    assert.equal(readFileSync(path, "utf8"), before);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
 
 test("Healthy runtime state is never reset and elections never reset", async () => {
   const temp = createTempLockPath(), path = join(temp.dir, "state.json");

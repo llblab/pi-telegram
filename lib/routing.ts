@@ -16,8 +16,6 @@ import type { TelegramInboundHandlerRuntime } from "./inbound.ts";
 import type {
   TelegramForwardedTabJournalScope,
   TelegramUpdateJournalAbandonedPendingEvidence,
-  TelegramUpdateJournalQueuedCompletion,
-  TelegramUpdateJournalQueuedReceiptEvidence,
   TelegramOrdinaryV4InputCandidate,
   TelegramOrdinaryV4SelectionGuard,
 } from "./journal.ts";
@@ -46,7 +44,6 @@ import type {
 } from "./threads.ts";
 import * as Turns from "./turns.ts";
 import * as WorkspaceIdentity from "./workspace-identity.ts";
-import type { createTelegramWorkspaceExternalProtectionCapture } from "./workspace-retirement.ts";
 
 interface TelegramPromptPeerView {
   id?: unknown;
@@ -1150,176 +1147,6 @@ export function createTelegramLiveRebindCoordinator(input: {
   };
 }
 
-/** One admitted Restore attempt through recipient readiness, never source dispatch or cleanup. */
-export async function advanceTelegramWorkspaceRestore(input: {
-  request: Threads.TelegramWorkspaceRestoreRequest;
-  authority: Threads.TelegramWorkspaceRestoreAuthority;
-  restoreStore: Threads.TelegramWorkspaceRestore;
-  getRecipient: () => Threads.TelegramWorkspaceRestoreRecipient | undefined;
-  /** Adapter proves current canonical ownership and authenticates observations; apply needs a fresh issuance. */
-  runRecipient: (input: {
-    intent: Threads.TelegramWorkspaceRestoreIntent;
-    mode: "apply" | "inspect";
-    isCurrent: () => boolean;
-  }) => Promise<
-    | {
-        operationId: string;
-        recipient: Threads.TelegramWorkspaceRestoreRecipient;
-        target: Threads.TelegramWorkspaceRestoreRequest["target"];
-        slot: string;
-        ready: boolean;
-      }
-    | undefined
-  >;
-  /**
-   * Recovery for a same-session successor already on the relocated target: it may receive the first grant, but only
-   * read-only inspection runs. It never commits a new relocation or applies a target.
-   */
-  inspectOnly?: true;
-}): Promise<Threads.TelegramWorkspaceRestoreIntent | undefined> {
-  const isCurrent = input.authority.isCurrent.bind(input.authority);
-  if (!isCurrent()) return undefined;
-  const request = structuredClone(input.request);
-  if (!Threads.isTelegramWorkspaceRestoreRequest(request)) return undefined;
-  const getRecipient = input.getRecipient;
-  const runRecipient = input.runRecipient;
-  const observedRecipient = getRecipient();
-  if (
-    !Threads.isTelegramWorkspaceRestoreRecipient(observedRecipient) ||
-    observedRecipient.sessionId !== request.binding.sessionId
-  )
-    return undefined;
-  const recipient = structuredClone(observedRecipient);
-  const executor = structuredClone(input.authority.executor);
-  const operatorUserId = input.authority.operatorUserId;
-  const current = (): boolean =>
-    isCurrent() &&
-    input.authority.operatorUserId === operatorUserId &&
-    isDeepStrictEqual(input.authority.executor, executor) &&
-    isDeepStrictEqual(getRecipient(), recipient);
-  const authority = { executor, operatorUserId, isCurrent: current };
-  const { restoreStore } = input;
-  const retained = (): Threads.TelegramWorkspaceRestoreIntent | undefined => {
-    if (!current()) return undefined;
-    const found = restoreStore
-      .list()
-      .find((value) => value.request.operationId === request.operationId);
-    return current() &&
-      found &&
-      isDeepStrictEqual(found.request, request) &&
-      found.operatorUserId === operatorUserId &&
-      isDeepStrictEqual(found.executor, executor)
-      ? found
-      : undefined;
-  };
-  let intent = retained();
-  const predecessor = intent
-    ? undefined
-    : restoreStore
-        .list()
-        .find((value) => value.request.operationId === request.operationId);
-  if (
-    predecessor &&
-    current() &&
-    isDeepStrictEqual(predecessor.request, request) &&
-    predecessor.operatorUserId === operatorUserId &&
-    !isDeepStrictEqual(predecessor.executor, executor)
-  ) {
-    // Adoption transfers executor authority only. Issued grants stay issued, so a successor can merely inspect them.
-    try {
-      intent = restoreStore.adopt(predecessor, authority);
-    } catch (error) {
-      intent = retained();
-      if (!intent) throw error;
-    }
-    if (!current() || !intent) return undefined;
-    intent = retained();
-    if (!intent) return undefined;
-  }
-  if (input.inspectOnly && !intent) return undefined;
-  if (!intent || intent.phase === "relocated") {
-    if (
-      (!input.inspectOnly &&
-        recipient.instanceId !== request.owner.instanceId) ||
-      recipient.kind !==
-        (request.owner.owner?.kind === "leader" ? "leader" : "follower")
-    )
-      return undefined;
-    intent = await restoreStore.commit(request, authority);
-    if (!current() || !intent) return undefined;
-  }
-  let mode: "apply" | "inspect" = "inspect";
-  if (intent.phase === "relocated") {
-    try {
-      const issuance = restoreStore.issueRecipient(
-        intent,
-        recipient,
-        authority,
-      );
-      if (issuance) {
-        intent = issuance.intent;
-        mode = input.inspectOnly ? "inspect" : "apply";
-      } else intent = retained();
-    } catch (error) {
-      intent = retained();
-      if (intent?.phase !== "recipient-issued") throw error;
-      // A retained issued phase is not a fresh grant, even when publication's reply was lost.
-    }
-  }
-  if (
-    !current() ||
-    !intent ||
-    !["recipient-issued", "ready"].includes(intent.phase) ||
-    (mode === "apply" && !isDeepStrictEqual(intent.recipient, recipient))
-  )
-    return undefined;
-  const expected = structuredClone(intent);
-  if (!isDeepStrictEqual(retained(), expected)) return undefined;
-  const observation = await runRecipient({
-    intent: structuredClone(expected),
-    mode,
-    isCurrent: current,
-  });
-  if (
-    !current() ||
-    !isDeepStrictEqual(retained(), expected) ||
-    !observation ||
-    observation.ready !== true ||
-    observation.operationId !== request.operationId ||
-    !isDeepStrictEqual(observation.recipient, recipient) ||
-    !isDeepStrictEqual(observation.target, request.target) ||
-    observation.slot !== request.binding.slot
-  )
-    return undefined;
-  if (
-    expected.phase === "ready" &&
-    isDeepStrictEqual(expected.readyRecipient ?? expected.recipient, recipient)
-  )
-    return retained();
-  try {
-    intent =
-      mode === "inspect"
-        ? restoreStore.confirmInspectedReady(expected, recipient, authority)
-        : restoreStore.confirmReady(expected, recipient, authority);
-  } catch (error) {
-    intent = retained();
-    if (
-      intent?.phase !== "ready" ||
-      !isDeepStrictEqual(intent.readyRecipient ?? intent.recipient, recipient)
-    )
-      throw error;
-  }
-  const confirmed = retained();
-  return current() &&
-    confirmed?.phase === "ready" &&
-    isDeepStrictEqual(
-      confirmed.readyRecipient ?? confirmed.recipient,
-      recipient,
-    )
-    ? confirmed
-    : undefined;
-}
-
 async function deleteReservedTelegramTopicThroughReconciler(
   deps: {
     callApi?: <TResponse>(
@@ -1666,10 +1493,7 @@ export interface TelegramInboundRouteRuntimeDeps<
   captureOrphanIntentReaderCompatibility?: () => (() => boolean) | undefined;
   /** V2 codec compatibility, freshly captured per admitted orphan cleanup attempt. */
   captureOrphanCleanupReaderCompatibility?: () => (() => boolean) | undefined;
-  captureWorkspaceExternalProtection?: ReturnType<
-    typeof createTelegramWorkspaceExternalProtectionCapture
-  >;
-  /** Strict committed abandonment plus retained original; shared by Restore and temporary-input cancellation. */
+  /** Strict committed abandonment plus retained original for temporary-input cancellation. */
   inspectRestoreSourceAbandonment?: (
     updateId: number,
     journalBindingKey: string,
@@ -1678,21 +1502,8 @@ export interface TelegramInboundRouteRuntimeDeps<
     input: Threads.TelegramTemporaryThreadInput,
   ) =>
     readonly Threads.TelegramTemporaryThreadCancellationEvidence[] | undefined;
-  /** Strict active-journal observation only; a hint or missing source never substitutes for this ACK. */
-  inspectRestoreSourceCompletion?: (
-    expected: Updates.TelegramDeferredSourceEvidence & {
-      completionSha256: string;
-    },
-  ) =>
-    | (Updates.TelegramDeferredSourceEvidence & { completionSha256: string })
-    | undefined;
-  inspectRestoreQueuedReceipt?: (
-    expected: TelegramUpdateJournalQueuedCompletion & {
-      journalBindingKey: string;
-    },
-  ) => TelegramUpdateJournalQueuedReceiptEvidence | undefined;
   hasWorkspaceRestoreAuthority?: () => boolean;
-  /** Exact live root authority; capability advertisement alone cannot replace owned profile/session/recipient fences. */
+  /** Present when this composition supports Live Rebind. Its result checks current transport ownership, not protocol support. */
   hasWorkspaceLiveRebindAuthority?: () => boolean;
   canUsePreDispatchRebind?: (recipient?: Threads.TelegramWorkspaceRestoreRecipient) => boolean;
   /** Strict complete namespace plus exact current/historical references; only an empty result clears journal protection. */
@@ -1737,9 +1548,6 @@ export interface TelegramInboundRouteRuntimeDeps<
       ctx: TContext,
     ) => Bus.TelegramBusLiveRebindWorkState;
     followerRegistry: Pick<Bus.TelegramBusFollowerRegistry, "get" | "register">;
-    runFollower: ReturnType<
-      typeof Bus.createTelegramBusWorkspaceRestoreController
-    >;
     liveFollower?: {
       /** Pure trusted assembly availability (Commands/native/menu and local protocol), never future target activation. */
       isSelectedCommandAvailable?(
@@ -2064,23 +1872,14 @@ export function createTelegramInboundRouteRuntime<
     input: Updates.TelegramHeldSourcePreparation<TContext>,
     captureTransport?: (ctx: TContext) => (() => boolean) | undefined,
   ): Promise<{ forgotten: number; deleted: number }>;
-  beforeQueueReceiptPublished: NonNullable<
+  prepareHeldQueueReceipt: NonNullable<
     Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["beforeQueueReceiptPublished"]
   >;
-  onQueueReceiptCommitted: NonNullable<
-    Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["onQueueReceiptCommitted"]
-  >;
-  onQueueReceiptCompleted: NonNullable<
-    Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["onQueueReceiptCompleted"]
-  >;
-  onUpdateCompleted: NonNullable<
-    Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["onUpdateCompleted"]
-  >;
-  onWorkspaceRestoreRecipientObserved(
-    follower: Bus.TelegramBusFollowerView,
-    isCurrent: () => boolean,
-    ctx: TContext | undefined,
-  ): Promise<void> | undefined;
+  onTemporaryInputCompleted(
+    updateIds: readonly number[],
+    ctx: TContext,
+    journalBindingKey?: string,
+  ): void;
   waitForRestoreSettlement(): Promise<void>;
   /** Commands-owned registry port for dormant scoped recipient assembly, not ordinary update replay. */
   prepareHeldCommand: ReturnType<
@@ -2134,22 +1933,22 @@ export function createTelegramInboundRouteRuntime<
     isCurrent: () => boolean,
   ): Promise<boolean>;
 } {
-  type PendingRerouteCleanup =
+  type PendingRerouteCleanup = {
+    target: { chatId: number; threadId: number };
+    messageId?: number;
+    temporaryThread?: Threads.TelegramTemporaryThreadEntry;
+  };
+  type LocalLiveRebindCommand =
+    | { kind: "template"; command: Commands.ParsedTelegramCommand; expandedSha256: string }
     | {
-        kind: "unbound";
-        target: { chatId: number; threadId: number };
-        messageId?: number;
-        temporaryThread?: Threads.TelegramTemporaryThreadEntry;
-      }
-    | {
-        kind: "previous-leader";
-        target: { chatId: number; threadId: number };
-      }
-    | {
-        kind: "replaced-follower";
-        target: { chatId: number; threadId: number };
-        instanceId?: string;
+        kind: "continue" | "menu" | "abort" | "next" | "stop" | "help" | "name" | "confirmation" | "extension";
+        command: Commands.ParsedTelegramCommand;
       };
+  type LiveRebindChoice =
+    | LocalLiveRebindCommand
+    | { kind: "prompt" }
+    // Only syntax is known locally. The peer still prepares against its own registry.
+    | { kind: "follower"; command: Commands.ParsedTelegramCommand };
   type PendingUnboundReroute = {
     sourceTarget: Queue.TelegramQueueTarget;
     chooserMessageId?: number;
@@ -2159,27 +1958,10 @@ export function createTelegramInboundRouteRuntime<
     routingOperatorUserId?: number;
     expiresAtMs?: number;
     phase: PendingReroutePhase;
-    workspaceRestore?: {
-      operationId: string;
-      record: Threads.TelegramTopicTargetRecord;
-      messages: TMessage[];
-    };
     liveRebind?: {
       record: Threads.TelegramTopicTargetRecord;
       messages: TMessage[];
-      template?: {
-        command: Commands.ParsedTelegramCommand;
-        expandedSha256: string;
-      };
-      continueCommand?: Commands.ParsedTelegramCommand;
-      menuCommand?: Commands.ParsedTelegramCommand;
-      abortCommand?: Commands.ParsedTelegramCommand;
-      nextCommand?: Commands.ParsedTelegramCommand;
-      stopCommand?: Commands.ParsedTelegramCommand;
-      helpCommand?: Commands.ParsedTelegramCommand;
-      nameCommand?: Commands.ParsedTelegramCommand;
-      confirmationCommand?: Commands.ParsedTelegramCommand;
-      extensionCommand?: Commands.ParsedTelegramCommand;
+      readonly choice: LiveRebindChoice;
       extensionKind?: Commands.PreparedSelectedCommand["kind"];
       coordinator?: ReturnType<typeof createTelegramLiveRebindCoordinator>;
       commandCompletionWaited?: true;
@@ -2722,16 +2504,11 @@ export function createTelegramInboundRouteRuntime<
   const applyThreadCleanupPlan = async (
     plan: ThreadReconciler.ThreadReconciliationPlan,
     assertExecutionCurrent?: () => void,
-    restoreCleanup?: Threads.TelegramWorkspaceRestoreIntent,
     temporaryCleanup?: Threads.TelegramTemporaryThreadEntry,
     noteUnsentSourceVeto?: () => void,
   ): Promise<boolean> => {
     assertExecutionCurrent?.();
-    if (
-      (restoreCleanup && restoreCleanup.routing?.cleanup !== "issued") ||
-      (temporaryCleanup && !temporaryCleanup.cleanupIssued)
-    )
-      return false;
+    if (temporaryCleanup && !temporaryCleanup.cleanupIssued) return false;
     let protectedTarget = false,
       temporaryDeleteConfirmed = false,
       temporaryTransportUncertain = false,
@@ -2756,7 +2533,7 @@ export function createTelegramInboundRouteRuntime<
           temporaryTransportUncertain ||
           lostTemporaryGrant ||
           siblingProtected ||
-          isRerouteTargetProtected(target, restoreCleanup, temporaryCleanup, undefined,
+          isRerouteTargetProtected(target, temporaryCleanup, undefined,
             !temporaryApiEntered ? noteUnsentSourceVeto : undefined);
         protectedTarget ||= protectedNow;
         return protectedNow;
@@ -2948,7 +2725,6 @@ export function createTelegramInboundRouteRuntime<
           !!pending.abandonment &&
           !isPendingRerouteCancelled(pending) &&
           isPendingRerouteUntouched(pending) &&
-          !pending.workspaceRestore &&
           !entry.forwardedInputs?.some((input) =>
             isDeepStrictEqual(input, groupOf(pending)),
           ) &&
@@ -2965,7 +2741,6 @@ export function createTelegramInboundRouteRuntime<
   };
   const isRerouteTargetProtected = (
     target: Queue.TelegramQueueTarget,
-    ownRestore?: Threads.TelegramWorkspaceRestoreIntent,
     ownTemporary?: Threads.TelegramTemporaryThreadEntry,
     restoreFrom?: PendingUnboundReroute,
     noteSourceVeto?: () => void,
@@ -3043,76 +2818,7 @@ export function createTelegramInboundRouteRuntime<
         return true;
       }
     }
-    const retained = store?.list() ?? [];
-    // Exempt only the exact operation's old target. Cleanup itself also requires its issued grant.
-    if (
-      ownRestore &&
-      (!matches(ownRestore.request.binding.target) ||
-        !retained.some((intent) => isDeepStrictEqual(intent, ownRestore)))
-    )
-      return true;
-    if (
-      retained.some(
-        (intent) =>
-          (matches(intent.request.binding.target) ||
-            matches(intent.request.target)) &&
-          !(
-            ownRestore &&
-            isDeepStrictEqual(intent, ownRestore) &&
-            matches(intent.request.binding.target)
-          ),
-      )
-    )
-      return true;
-    if (!ownRestore) return false;
-    let acceptedWorkClear = false;
-    try {
-      deps.threadStore?.withWorkspaceRestoreSnapshot(ownRestore, (snapshot) => {
-        const bindings =
-          snapshot.workspaceBindings?.filter(
-            (binding) =>
-              binding.bindingKey === ownRestore.request.binding.bindingKey,
-          ) ?? [];
-        if (bindings.length !== 1 || !deps.captureWorkspaceExternalProtection)
-          return undefined;
-        const binding = bindings[0]!;
-        // Relocation does not erase predecessor references or prove where their work executes.
-        const journalBindingKeys = [
-          ...new Set([
-            ...(ownRestore.request.binding.journalBindingKeys ?? []),
-            ...(binding.journalBindingKeys ?? []),
-          ]),
-        ];
-        const journalSources = [
-          ...new Map(
-            [
-              ...(ownRestore.request.binding.journalSources ?? []),
-              ...(binding.journalSources ?? []),
-            ].map((source) => [
-              JSON.stringify([source.sessionId, source.recipientBindingKey]),
-              source,
-            ]),
-          ).values(),
-        ];
-        acceptedWorkClear =
-          deps.captureWorkspaceExternalProtection(
-            {
-              ...binding,
-              target: ownRestore.request.binding.target,
-              journalBindingKeys,
-              journalSources,
-            },
-            { requireBindingProvenance: true },
-          ).acceptedWork === "clear";
-        return undefined;
-      });
-    } catch (error) {
-      acceptedWorkClear = false;
-      deps.recordRuntimeEvent?.("telegram", error, {
-        phase: "workspace-restore-protection",
-      });
-    }
-    return !acceptedWorkClear;
+    return false;
   };
   /** Best-effort, once consumed: All keeps no copy of an input whose routing tab carried it; failure is only recorded. */
   const deleteAllTabMessages = async (
@@ -3393,1271 +3099,12 @@ export function createTelegramInboundRouteRuntime<
     return applyThreadCleanupPlan(
       scoped,
       assertExecutionCurrent,
-      undefined,
       ownTemporary,
       noteUnsentSourceVeto,
     );
   };
-  const closePreviousLeaderThread = async (
-    target: { chatId: number; threadId: number } | undefined,
-    assertExecutionCurrent?: () => void,
-    restoreCleanup?: Threads.TelegramWorkspaceRestoreIntent,
-  ): Promise<boolean> => {
-    if (!target || !deps.threadStore) return true;
-    const currentLeaderEpoch = deps.getCurrentLeaderEpoch?.();
-    return applyThreadCleanupPlan(
-      {
-        actions: [
-          {
-            kind: "close-delete-previous-leader-topic",
-            target,
-            reason: "previous-leader",
-            instanceId: deps.getCurrentInstanceId?.(),
-            ...(currentLeaderEpoch !== undefined
-              ? { leaderEpoch: currentLeaderEpoch }
-              : {}),
-          },
-        ],
-      },
-      assertExecutionCurrent,
-      restoreCleanup,
-    );
-  };
-  const closeReplacedFollowerThread = async (
-    target: { chatId: number; threadId: number } | undefined,
-    instanceId: string | undefined,
-    assertExecutionCurrent?: () => void,
-    restoreCleanup?: Threads.TelegramWorkspaceRestoreIntent,
-  ): Promise<boolean> => {
-    if (!target || !deps.threadStore) return true;
-    const currentLeaderEpoch = deps.getCurrentLeaderEpoch?.();
-    return applyThreadCleanupPlan(
-      {
-        actions: [
-          {
-            kind: "close-delete-replaced-follower-topic",
-            target,
-            reason: "replaced-follower",
-            instanceId,
-            ...(currentLeaderEpoch !== undefined
-              ? { leaderEpoch: currentLeaderEpoch }
-              : {}),
-          },
-        ],
-      },
-      assertExecutionCurrent,
-      restoreCleanup,
-    );
-  };
-  // Worker ACK observers outlive callback admission. Re-enter the existing Workspace gate;
-  // never await this continuation while holding the dispatch invocation's gate.
+  // Asynchronous cleanup outlives the source callback or receipt; destructive attempts retain their own admission.
   const restoreSettlementTasks = new Set<Promise<void>>();
-  /**
-   * After a Restore into a temporary tab reached positive terminal settlement, every still-unassigned sibling there is retained
-   * privately and cancelled without Pi delivery. Missing proof, authority or abandonment leaves that sibling pending and the
-   * tab's temporary entry protected; selected, queued, running or unknown work is never touched.
-   */
-  const disposeTemporaryThreadSiblingsAfterRestore = async (
-    intent: Threads.TelegramWorkspaceRestoreIntent,
-    ctx: TContext,
-    restoreCurrent: () => boolean,
-  ): Promise<void> => {
-    const target = intent.request.target,
-      cap = captureTemporaryThreadAuthority(ctx, restoreCurrent);
-    const entry = findCreatedTemporaryThread(target);
-    if (!cap || !entry || !entry.target || !cap.isCurrent()) return;
-    const operatorUserId = intent.operatorUserId,
-      journalBindingKey = intent.request.source.journalBindingKey;
-    if (
-      cap.operatorUserId !== operatorUserId ||
-      cap.journalBindingKey !== journalBindingKey ||
-      entry.operatorUserId !== operatorUserId ||
-      entry.source.journalBindingKey !== journalBindingKey
-    )
-      return;
-    const group = {
-      journalBindingKey,
-      updateIds: [...intent.request.source.updateIds],
-    };
-    if (
-      !Threads.getTelegramTemporaryThreadInputs(entry).some((input) =>
-        isDeepStrictEqual(input, group),
-      )
-    )
-      return;
-    for (const [id, pending] of [...pendingUnboundReroutes]) {
-      const cancellation = pending.abandonment;
-      if (
-        pending.sourceTarget.chatId !== target.chatId ||
-        pending.sourceTarget.threadId !== target.threadId ||
-        pending.workspaceRestore?.operationId === intent.request.operationId ||
-        !cancellation ||
-        pending.messages.length === 0 ||
-        isPendingRerouteCancelled(pending) ||
-        cancellation.running
-      )
-        continue;
-      const current = (): boolean =>
-        cap.isCurrent() &&
-        pendingUnboundReroutes.get(id) === pending &&
-        pending.abandonment === cancellation &&
-        isPendingRerouteUntouched(pending) &&
-        !pending.workspaceRestore &&
-        pending.messages.every(
-          (source) =>
-            Updates.getTelegramUpdateExecutionFence(source)?.signal.aborted ===
-            false,
-        ) &&
-        cancellation.ownerUserId === operatorUserId &&
-        cancellation.journalBindingKey === journalBindingKey;
-      if (!current()) continue;
-      cancellation.running = true;
-      try {
-        cancellation.attempted = true;
-        if (!abandonPendingRerouteSources(pending, operatorUserId, current))
-          continue;
-        if (!recordCancelledTemporaryThreadInput(pending, ctx, current))
-          continue;
-        // A sibling cancelled by Restore stays visible in the restored tab, like a desktop input typed there.
-        if (await retireCancellationChooser(id, pending, current))
-          await releaseAllTabCopiesIntoSurvivingTab(pending);
-      } catch (error) {
-        deps.recordRuntimeEvent?.("routing", error, {
-          phase: "temporary-thread-restore-sibling",
-          rerouteId: id,
-        });
-      } finally {
-        cancellation.running = false;
-      }
-    }
-    // The entry is released only after every sibling is gone and the Restore group's completion is the single uncancelled input.
-    if (
-      hasPendingRerouteForTarget(
-        target,
-        (pending) =>
-          pending.workspaceRestore?.operationId === intent.request.operationId,
-      ) ||
-      !cap.isCurrent()
-    )
-      return;
-    const fresh = findCreatedTemporaryThread(target),
-      owned = fresh && cap.adopt(fresh);
-    if (owned && cap.isCurrent())
-      cap.store.retireTemporaryThread(owned, cap.authority, group);
-  };
-  const observeRestoreSettlement = (
-    signal:
-      | {
-          kind: "source";
-          evidence: Threads.TelegramWorkspaceRestoreSourceSettlement;
-        }
-      | {
-          kind: "recipient";
-          follower: Bus.TelegramBusFollowerView;
-          isCurrent: () => boolean;
-        },
-    ctx: TContext,
-  ): Promise<void> | undefined => {
-    if (
-      !deps.hasWorkspaceRestoreAuthority?.() ||
-      !deps.runWorkspaceOperation ||
-      !deps.getWorkspaceRestoreStore ||
-      !deps.getSessionGeneration ||
-      deps.isContextActive?.(ctx) === false
-    )
-      return;
-    const evidence =
-      signal.kind === "source" ? structuredClone(signal.evidence) : undefined;
-    const follower =
-      signal.kind === "recipient"
-        ? structuredClone(signal.follower)
-        : undefined;
-    const recipientCurrent = (): boolean => {
-      if (signal.kind !== "recipient" || !follower) return true;
-      const live = deps.workspaceRestoreRecipient?.followerRegistry.get(
-        follower.instanceId,
-      );
-      return (
-        signal.isCurrent() &&
-        !!live &&
-        Bus.hasTelegramBusCapability(
-          live.protocol,
-          Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-        ) &&
-        isDeepStrictEqual(
-          {
-            ...live,
-            registrationIncarnation: undefined,
-            lastHeartbeatMs: undefined,
-            connectedAtMs: undefined,
-            threadName: undefined,
-          },
-          {
-            ...follower,
-            registrationIncarnation: undefined,
-            lastHeartbeatMs: undefined,
-            connectedAtMs: undefined,
-            threadName: undefined,
-          },
-        )
-      );
-    };
-    const recipientMatches = (
-      intent: Threads.TelegramWorkspaceRestoreIntent,
-    ): boolean => {
-      if (!follower) return true;
-      const ready = intent.readyRecipient ?? intent.recipient;
-      return (
-        ready?.kind === "follower" &&
-        ready.instanceId === follower.instanceId &&
-        ready.sessionId === follower.sessionId &&
-        ready.generation === follower.registrationGeneration &&
-        !!follower.cwd &&
-        intent.request.binding.cwd ===
-          WorkspaceIdentity.normalizeTelegramWorkspacePath(follower.cwd) &&
-        intent.request.binding.slot === follower.slot &&
-        isDeepStrictEqual(intent.request.target, follower.target)
-      );
-    };
-    // A same-session successor already registered on the relocated target may prove an issued grant by inspection only.
-    const inspectableSuccessor = (
-      intent: Threads.TelegramWorkspaceRestoreIntent,
-    ): boolean =>
-      !!follower?.registrationGeneration &&
-      !!follower.cwd &&
-      (intent.phase === "relocated" || intent.phase === "recipient-issued") &&
-      intent.request.owner.owner?.kind === "manual-follower" &&
-      follower.sessionId === intent.request.binding.sessionId &&
-      intent.request.binding.cwd ===
-        WorkspaceIdentity.normalizeTelegramWorkspacePath(follower.cwd) &&
-      intent.request.binding.slot === follower.slot &&
-      isDeepStrictEqual(intent.request.target, follower.target);
-    const instanceId = deps.getCurrentInstanceId?.(),
-      epoch = deps.getCurrentLeaderEpoch?.();
-    const operatorUserId = deps.configStore.getAllowedUserId();
-    const generation = deps.getSessionGeneration(),
-      scope = deps.getAdmissionScope?.();
-    const sourceBinding = deps.getAdmissionJournalBinding?.();
-    if (
-      !instanceId ||
-      epoch === undefined ||
-      operatorUserId === undefined ||
-      !scope ||
-      !sourceBinding ||
-      (evidence && evidence.journalBindingKey !== sourceBinding) ||
-      !recipientCurrent()
-    )
-      return;
-    // This same-session leader already runs on the relocated target; it may only inspect an issued leader grant.
-    const leaderSessionId = deps.workspaceRestoreRecipient?.getSessionId(ctx);
-    const leaderCwd = deps.workspaceRestoreRecipient?.getCwd(ctx);
-    const leaderAt = (
-      request: Threads.TelegramWorkspaceRestoreRequest,
-    ): boolean => {
-      const ports = deps.workspaceRestoreRecipient;
-      const cwd = ports?.getCwd(ctx),
-        local = ports?.getLeaderIdentity();
-      return (
-        !!cwd &&
-        cwd === leaderCwd &&
-        ports?.getSessionId(ctx) === leaderSessionId &&
-        leaderSessionId === request.binding.sessionId &&
-        WorkspaceIdentity.normalizeTelegramWorkspacePath(cwd) ===
-          request.binding.cwd &&
-        !!local &&
-        local.slot === request.binding.slot &&
-        isDeepStrictEqual(local.target, request.target)
-      );
-    };
-    const observeLeaderRestore = (
-      intent: Threads.TelegramWorkspaceRestoreIntent,
-      recipient: Threads.TelegramWorkspaceRestoreRecipient,
-      isCurrent: () => boolean,
-    ): Awaited<
-      ReturnType<
-        Parameters<typeof advanceTelegramWorkspaceRestore>[0]["runRecipient"]
-      >
-    > => {
-      const threads = deps.threadStore;
-      if (!threads || !isCurrent() || !leaderAt(intent.request))
-        return undefined;
-      const { request } = intent;
-      let observation: Awaited<
-        ReturnType<
-          Parameters<typeof advanceTelegramWorkspaceRestore>[0]["runRecipient"]
-        >
-      >;
-      threads.withWorkspaceRestoreSnapshot(intent, (snapshot) => {
-        if (!isCurrent() || !leaderAt(request)) return;
-        const owner = findRelocatedBindingOwner(snapshot, request)?.owner;
-        if (
-          owner?.owner?.kind !== "leader" ||
-          owner.instanceId !== recipient.instanceId ||
-          owner.owner.instanceId !== recipient.instanceId ||
-          !owner.owner.cwd ||
-          WorkspaceIdentity.normalizeTelegramWorkspacePath(owner.owner.cwd) !==
-            request.binding.cwd
-        )
-          return;
-        observation = {
-          operationId: request.operationId,
-          recipient,
-          target: request.target,
-          slot: request.binding.slot!,
-          ready: true,
-        };
-      });
-      return isCurrent() && leaderAt(request) ? observation : undefined;
-    };
-    // Same-process lost replies stay with their chooser; this path only serves a restarted leader process.
-    const inspectableLeader = (
-      intent: Threads.TelegramWorkspaceRestoreIntent,
-    ): boolean =>
-      !!evidence &&
-      intent.request.owner.owner?.kind === "leader" &&
-      leaderAt(intent.request) &&
-      (intent.phase === "relocated"
-        ? intent.request.owner.instanceId !== instanceId
-        : intent.phase === "recipient-issued" &&
-          intent.recipient?.kind === "leader" &&
-          intent.recipient.instanceId !== instanceId);
-    const current = (): boolean =>
-      deps.hasWorkspaceRestoreAuthority?.() === true &&
-      deps.isContextActive?.(ctx) !== false &&
-      deps.getSessionGeneration?.() === generation &&
-      deps.getAdmissionScope?.() === scope &&
-      deps.getAdmissionJournalBinding?.() === sourceBinding &&
-      deps.getCurrentInstanceId?.() === instanceId &&
-      deps.getCurrentLeaderEpoch?.() === epoch &&
-      deps.configStore.getAllowedUserId() === operatorUserId &&
-      recipientCurrent();
-    const recoveryRecipient = (
-      intent: Threads.TelegramWorkspaceRestoreIntent,
-    ): Bus.TelegramBusFollowerView | undefined => {
-      const ready = intent.readyRecipient ?? intent.recipient;
-      if (
-        !deps.inspectRestoreSourceCompletion ||
-        !deps.workspaceRestoreRecipient ||
-        intent.phase !== "ready" ||
-        !intent.routing ||
-        intent.routing.cleanup !== undefined ||
-        intent.operatorUserId !== operatorUserId ||
-        !intent.routing.acceptances?.some((value) => value.kind === "forwarded")
-      )
-        return undefined;
-      const live = deps.workspaceRestoreRecipient.followerRegistry.get(
-        follower?.instanceId ?? ready?.instanceId ?? "",
-      );
-      return ready?.kind === "follower" &&
-        live?.registrationGeneration &&
-        live.cwd &&
-        Bus.hasTelegramBusCapability(
-          live.protocol,
-          Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-        ) &&
-        Bus.hasTelegramBusCapability(
-          live.protocol,
-          Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
-        ) &&
-        live.sessionId === intent.request.binding.sessionId &&
-        WorkspaceIdentity.normalizeTelegramWorkspacePath(live.cwd) ===
-          intent.request.binding.cwd &&
-        live.slot === intent.request.binding.slot &&
-        isDeepStrictEqual(live.target, intent.request.target)
-        ? live
-        : undefined;
-    };
-    const recoveryLeader = (
-      intent: Threads.TelegramWorkspaceRestoreIntent,
-    ): Threads.TelegramWorkspaceRestoreRecipient | undefined => {
-      const ready = intent.readyRecipient ?? intent.recipient;
-      if (
-        evidence?.kind !== "completed" ||
-        !deps.inspectRestoreSourceCompletion ||
-        !deps.threadStore ||
-        intent.phase !== "ready" ||
-        !intent.routing ||
-        intent.routing.cleanup !== undefined ||
-        intent.operatorUserId !== operatorUserId ||
-        intent.request.owner.owner?.kind !== "leader" ||
-        ready?.kind !== "leader" ||
-        ready.sessionId !== intent.request.binding.sessionId ||
-        !leaderAt(intent.request) ||
-        !intent.routing.acceptances?.some(
-          (value) => value.kind === "completed" || value.kind === "queued",
-        )
-      )
-        return undefined;
-      return {
-        kind: "leader",
-        instanceId,
-        sessionId: intent.request.binding.sessionId!,
-        generation: String(generation),
-      };
-    };
-    let selected: string[];
-    try {
-      selected =
-        deps
-          .getWorkspaceRestoreStore()
-          ?.list()
-          .filter((intent) => {
-            if (intent.request.source.journalBindingKey !== sourceBinding)
-              return false;
-            if (
-              evidence &&
-              intent.request.source.updateIds.some((id) =>
-                evidence.updateIds.includes(id),
-              )
-            )
-              return true;
-            if (
-              ((evidence?.kind === "completed" || follower) &&
-                recoveryRecipient(intent)) ||
-              recoveryLeader(intent)
-            )
-              return true;
-            if (
-              follower &&
-              deps.workspaceRestoreRecipient &&
-              inspectableSuccessor(intent)
-            )
-              return true;
-            if (deps.threadStore && inspectableLeader(intent)) return true;
-            // Completion rechecks an unsent Restore whose originals may all have been abandoned before its retirement published.
-            if (
-              evidence?.kind === "completed" &&
-              deps.inspectRestoreSourceAbandonment &&
-              intent.phase === "ready" &&
-              intent.routing === undefined
-            )
-              return true;
-            // Hints only wake fully settled, unissued cleanup. They never settle another source.
-            return (
-              (evidence?.kind === "completed" || !!follower) &&
-              intent.phase === "ready" &&
-              intent.routing?.cleanup === undefined &&
-              recipientMatches(intent) &&
-              intent.request.source.updateIds.every((id) =>
-                intent.routing?.settlements.some(
-                  (value) =>
-                    value.kind !== "queued" && value.updateIds.includes(id),
-                ),
-              )
-            );
-          })
-          .map((intent) => intent.request.operationId) ?? [];
-    } catch (error) {
-      deps.recordRuntimeEvent?.("telegram", error, {
-        phase: "workspace-restore-settlement",
-      });
-      return;
-    }
-    if (!selected.length || !current()) return;
-    const task = Promise.resolve()
-      .then(() =>
-        deps.runWorkspaceOperation!(
-          {
-            operationId: `restore-settlement-${randomBytes(16).toString("hex")}`,
-            operationKind: "workspace.restore-settlement",
-            scopes: [{ kind: "profile" }],
-          },
-          async () => {
-            if (!current()) return;
-            const store = deps.getWorkspaceRestoreStore!();
-            if (!store) return;
-            const authority: Threads.TelegramWorkspaceRestoreAuthority = {
-              executor: { instanceId, leaderEpoch: String(epoch) },
-              operatorUserId,
-              isCurrent: current,
-            };
-            const assertCurrent = (): void => {
-              if (!current())
-                throw new Error(
-                  "Workspace Restore settlement authority ended.",
-                );
-            };
-            // Exact owner abandonment of every original is terminal for an unsent Restore; no cleanup or delivery follows.
-            const abandoned = (
-              value: Threads.TelegramWorkspaceRestoreIntent,
-            ): boolean => {
-              if (
-                evidence?.kind !== "completed" ||
-                !value.request.source.updateIds.length
-              )
-                return false;
-              return value.request.source.updateIds.every((updateId) => {
-                const proof = deps.inspectRestoreSourceAbandonment?.(
-                  updateId,
-                  sourceBinding,
-                );
-                assertCurrent();
-                return (
-                  proof?.journalBindingKey === sourceBinding &&
-                  proof.updateId === updateId &&
-                  proof.operatorAuthorityId ===
-                    `telegram-owner:${operatorUserId}`
-                );
-              });
-            };
-            for (const operationId of selected) {
-              assertCurrent();
-              let intent = store
-                .list()
-                .find((value) => value.request.operationId === operationId);
-              let settlementCurrent = current;
-              let settlementCanonicalCurrent: (() => boolean) | undefined;
-              let retired = false;
-              if (
-                follower &&
-                intent &&
-                inspectableSuccessor(intent) &&
-                intent.operatorUserId === operatorUserId
-              ) {
-                const ports = deps.workspaceRestoreRecipient!;
-                const successor: Threads.TelegramWorkspaceRestoreRecipient = {
-                  kind: "follower",
-                  instanceId: follower.instanceId,
-                  sessionId: follower.sessionId!,
-                  generation: follower.registrationGeneration!,
-                };
-                const { request } = intent;
-                // Adoption plus inspect never consumes the original apply grant, delivers input or issues cleanup.
-                await advanceTelegramWorkspaceRestore({
-                  request,
-                  authority,
-                  restoreStore: store,
-                  inspectOnly: true,
-                  getRecipient: () => (current() ? successor : undefined),
-                  async runRecipient(action) {
-                    if (action.mode !== "inspect" || !action.isCurrent())
-                      return undefined;
-                    return ports.runFollower({
-                      operationId: request.operationId,
-                      instanceId: successor.instanceId,
-                      sessionId: successor.sessionId,
-                      slot: request.binding.slot!,
-                      target: request.target,
-                      oldTarget: request.binding.target,
-                      mode: "inspect",
-                      isCurrent: action.isCurrent,
-                    });
-                  },
-                });
-                continue;
-              }
-              if (
-                intent &&
-                inspectableLeader(intent) &&
-                intent.operatorUserId === operatorUserId
-              ) {
-                const threads = deps.threadStore!;
-                const leader: Threads.TelegramWorkspaceRestoreRecipient = {
-                  kind: "leader",
-                  instanceId,
-                  sessionId: intent.request.binding.sessionId!,
-                  generation: String(generation),
-                };
-                const { request } = intent;
-                await threads.load();
-                assertCurrent();
-                await advanceTelegramWorkspaceRestore({
-                  request,
-                  authority,
-                  restoreStore: store,
-                  inspectOnly: true,
-                  getRecipient: () =>
-                    current() && leaderAt(request) ? leader : undefined,
-                  async runRecipient(action) {
-                    if (action.mode !== "inspect") return undefined;
-                    return observeLeaderRestore(
-                      action.intent,
-                      leader,
-                      action.isCurrent,
-                    );
-                  },
-                });
-                continue;
-              }
-              if (
-                intent?.phase === "ready" &&
-                intent.routing === undefined &&
-                intent.operatorUserId === operatorUserId &&
-                intent.request.source.journalBindingKey === sourceBinding &&
-                abandoned(intent)
-              ) {
-                const owned = isDeepStrictEqual(
-                  intent.executor,
-                  authority.executor,
-                )
-                  ? intent
-                  : store.adopt(intent, authority);
-                assertCurrent();
-                if (owned)
-                  store.retireAbandoned(
-                    owned,
-                    owned.request.source.updateIds,
-                    authority,
-                  );
-                continue;
-              }
-              const liveRecipient = intent && recoveryRecipient(intent),
-                localRecipient = intent && recoveryLeader(intent);
-              if (
-                intent &&
-                (liveRecipient || localRecipient) &&
-                intent.request.source.journalBindingKey === sourceBinding
-              ) {
-                const expected = intent,
-                  ports = deps.workspaceRestoreRecipient!;
-                const recoveryCurrent = (): boolean =>
-                  current() &&
-                  (localRecipient
-                    ? leaderAt(expected.request) &&
-                      isDeepStrictEqual(
-                        recoveryLeader(expected),
-                        localRecipient,
-                      )
-                    : isDeepStrictEqual(
-                        {
-                          ...recoveryRecipient(expected),
-                          lastHeartbeatMs: undefined,
-                          connectedAtMs: undefined,
-                          threadName: undefined,
-                        },
-                        {
-                          ...liveRecipient,
-                          lastHeartbeatMs: undefined,
-                          connectedAtMs: undefined,
-                          threadName: undefined,
-                        },
-                      ));
-                // Storage authority callbacks check live fences only; canonical reads cannot re-enter their transaction lock.
-                const recoveryAuthority = {
-                  ...authority,
-                  isCurrent: recoveryCurrent,
-                };
-                settlementCurrent = recoveryCurrent;
-                if (localRecipient) {
-                  settlementCanonicalCurrent = () =>
-                    !!intent &&
-                    !!observeLeaderRestore(
-                      intent,
-                      localRecipient,
-                      recoveryCurrent,
-                    );
-                  if (!settlementCanonicalCurrent()) continue; // A local target alone cannot authorize executor adoption.
-                }
-                const inspect = (
-                  acceptance: Threads.TelegramWorkspaceRestoreSourceAcceptance,
-                  operation: Threads.TelegramWorkspaceRestoreIntent,
-                ): boolean => {
-                  const completion = {
-                    journalBindingKey: sourceBinding,
-                    updateId: acceptance.updateId,
-                    sourceSha256: acceptance.sourceSha256,
-                    completionSha256:
-                      Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(
-                        operation,
-                        acceptance,
-                      ),
-                  };
-                  const observed = deps.inspectRestoreSourceCompletion!({
-                    ...completion,
-                  });
-                  if (!recoveryCurrent())
-                    throw new Error(
-                      "Workspace Restore completion observation authority ended.",
-                    );
-                  return isDeepStrictEqual(observed, completion);
-                };
-                // Inspect proof before adopting: missing/foreign ACKs cannot even re-key the retained operation.
-                const accepted = expected.routing!.acceptances!.filter(
-                  (value) =>
-                    (localRecipient
-                      ? value.kind === "completed" || value.kind === "queued"
-                      : value.kind === "forwarded") && inspect(value, expected),
-                );
-                if (accepted.length) {
-                  const successor: Threads.TelegramWorkspaceRestoreRecipient =
-                    localRecipient ?? {
-                      kind: "follower",
-                      instanceId: liveRecipient!.instanceId,
-                      sessionId: liveRecipient!.sessionId!,
-                      generation: liveRecipient!.registrationGeneration!,
-                    };
-                  const { request } = expected;
-                  const inspected = await advanceTelegramWorkspaceRestore({
-                    request,
-                    authority: recoveryAuthority,
-                    restoreStore: store,
-                    inspectOnly: true,
-                    getRecipient: () =>
-                      recoveryCurrent() ? successor : undefined,
-                    async runRecipient(action) {
-                      if (action.mode !== "inspect" || !action.isCurrent())
-                        return undefined;
-                      if (localRecipient)
-                        return observeLeaderRestore(
-                          action.intent,
-                          successor,
-                          action.isCurrent,
-                        );
-                      return ports.runFollower({
-                        operationId: request.operationId,
-                        instanceId: successor.instanceId,
-                        sessionId: successor.sessionId,
-                        slot: request.binding.slot!,
-                        target: request.target,
-                        oldTarget: request.binding.target,
-                        mode: "inspect",
-                        isCurrent: action.isCurrent,
-                      });
-                    },
-                  });
-                  if (!inspected || !recoveryCurrent()) continue;
-                  intent = inspected;
-                  if (
-                    settlementCanonicalCurrent &&
-                    !settlementCanonicalCurrent()
-                  )
-                    continue;
-                  // The await cannot lend earlier readback; confirm each immutable proof again before publication.
-                  const settledIds = new Set(
-                    intent
-                      .routing!.settlements.filter(
-                        (value) => value.kind !== "queued",
-                      )
-                      .flatMap((value) => value.updateIds),
-                  );
-                  const recovered = new Map<
-                    string,
-                    Threads.TelegramWorkspaceRestoreSourceSettlement
-                  >();
-                  for (const acceptance of accepted.filter(
-                    (value) =>
-                      !settledIds.has(value.updateId) &&
-                      inspect(value, intent!),
-                  )) {
-                    const key =
-                      acceptance.kind === "queued"
-                        ? JSON.stringify([
-                            acceptance.receiptId,
-                            acceptance.queueKind,
-                          ])
-                        : "completed";
-                    const settlement = recovered.get(key) ?? {
-                      journalBindingKey: sourceBinding,
-                      updateIds: [],
-                      ...(acceptance.kind === "queued"
-                        ? {
-                            kind: "queue-completed" as const,
-                            receiptId: acceptance.receiptId,
-                            queueKind: acceptance.queueKind,
-                          }
-                        : { kind: "completed" as const }),
-                    };
-                    settlement.updateIds.push(acceptance.updateId);
-                    recovered.set(key, settlement);
-                  }
-                  for (const settlement of recovered.values()) {
-                    intent = store.recordSourceSettlement(
-                      intent!,
-                      settlement,
-                      recoveryAuthority,
-                    );
-                    if (!intent) break;
-                  }
-                  if (!intent) continue;
-                }
-              }
-              // Source hints carry no registry fence; cleanup must keep the acknowledged recipient exact across awaits.
-              const readyRecipientCurrent = (): boolean => {
-                const ready = intent?.readyRecipient ?? intent?.recipient;
-                if (intent?.phase !== "ready" || ready?.kind !== "follower")
-                  return true;
-                const live =
-                  deps.workspaceRestoreRecipient?.followerRegistry.get(
-                    ready.instanceId,
-                  );
-                return (
-                  !!live?.cwd &&
-                  live.registrationGeneration === ready.generation &&
-                  live.sessionId === ready.sessionId &&
-                  WorkspaceIdentity.normalizeTelegramWorkspacePath(live.cwd) ===
-                    intent.request.binding.cwd &&
-                  live.slot === intent.request.binding.slot &&
-                  isDeepStrictEqual(live.target, intent.request.target) &&
-                  Bus.hasTelegramBusCapability(
-                    live.protocol,
-                    Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-                  ) &&
-                  Bus.hasTelegramBusCapability(
-                    live.protocol,
-                    Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
-                  )
-                );
-              };
-              const settlementAuthority = {
-                ...authority,
-                isCurrent: function () {
-                  return settlementCurrent() && readyRecipientCurrent();
-                },
-              };
-              const assertSettlementCurrent = (): void => {
-                if (
-                  !settlementAuthority.isCurrent() ||
-                  (!retired &&
-                    settlementCanonicalCurrent &&
-                    !settlementCanonicalCurrent())
-                ) {
-                  throw new Error(
-                    "Workspace Restore settlement authority ended.",
-                  );
-                }
-              };
-              assertSettlementCurrent();
-              if (
-                !intent ||
-                intent.phase !== "ready" ||
-                !intent.routing ||
-                !isDeepStrictEqual(intent.executor, authority.executor) ||
-                intent.operatorUserId !== operatorUserId ||
-                intent.request.source.journalBindingKey !== sourceBinding
-              )
-                continue;
-              const settled = new Set(
-                intent.routing.settlements.flatMap((value) => value.updateIds),
-              );
-              if (
-                follower &&
-                (intent.routing.cleanup !== undefined ||
-                  !recipientMatches(intent) ||
-                  !intent.request.source.updateIds.every((id) =>
-                    settled.has(id),
-                  ))
-              )
-                continue;
-              const updateIds =
-                evidence?.updateIds.filter(
-                  (id) =>
-                    intent!.request.source.updateIds.includes(id) &&
-                    !settled.has(id),
-                ) ?? [];
-              if (evidence && updateIds.length) {
-                intent = store.recordSourceSettlement(
-                  intent,
-                  { ...evidence, updateIds },
-                  settlementAuthority,
-                );
-                if (!intent) continue;
-              }
-              // The chooser follows the success proof, never old-thread cleanup, which may stay protected indefinitely.
-              const retireRestoreChoosers = async (): Promise<void> => {
-                for (const [id, pending] of pendingUnboundReroutes) {
-                  if (pending.workspaceRestore?.operationId !== operationId)
-                    continue;
-                  pending.phase = { kind: "finalizing", message: "Restored" };
-                  if (pending.chooserMessageId === undefined) continue;
-                  assertSettlementCurrent();
-                  await retireRerouteChooserMessage(
-                    pending.sourceTarget.chatId,
-                    pending.chooserMessageId,
-                    "<b>✅ Message routed.</b>",
-                    assertSettlementCurrent,
-                  );
-                  assertSettlementCurrent();
-                  if (pendingUnboundReroutes.get(id) === pending)
-                    removePendingReroute(id);
-                }
-              };
-              if (intent.routing?.cleanup === undefined) {
-                if (
-                  !intent.request.source.updateIds.every((id) =>
-                    intent!.routing!.settlements.some(
-                      (value) =>
-                        value.kind !== "queued" && value.updateIds.includes(id),
-                    ),
-                  )
-                )
-                  continue;
-                // Positive settlement of every selected source is the success proof.
-                await disposeTemporaryThreadSiblingsAfterRestore(
-                  intent,
-                  ctx,
-                  settlementAuthority.isCurrent,
-                );
-                assertSettlementCurrent();
-                await retireRestoreChoosers();
-                if (
-                  isRerouteTargetProtected(
-                    intent.request.binding.target,
-                    intent,
-                  )
-                )
-                  continue;
-                const grant = store.issueCleanup(intent, settlementAuthority);
-                if (!grant) continue;
-                intent = grant.intent;
-                const oldTarget = intent.request.binding.target;
-                const completed =
-                  intent.request.owner.owner?.kind === "leader"
-                    ? await closePreviousLeaderThread(
-                        oldTarget,
-                        assertSettlementCurrent,
-                        intent,
-                      )
-                    : await closeReplacedFollowerThread(
-                        oldTarget,
-                        intent.request.owner.instanceId,
-                        assertSettlementCurrent,
-                        intent,
-                      );
-                assertSettlementCurrent();
-                if (!completed) continue; // Issued uncertainty stays protected, never downgraded or retried.
-                intent = store.recordCleanup(
-                  intent,
-                  { kind: "completed", target: oldTarget },
-                  settlementAuthority,
-                );
-                if (!intent) continue;
-              }
-              if (!store.retire(intent, settlementAuthority)) continue;
-              retired = true;
-              await retireRestoreChoosers();
-            }
-          },
-        ),
-      )
-      .catch((error) => {
-        deps.recordRuntimeEvent?.("telegram", error, {
-          phase: "workspace-restore-settlement",
-        });
-      });
-    restoreSettlementTasks.add(task);
-    void task.finally(() => restoreSettlementTasks.delete(task));
-    return task;
-  };
-  const beforeQueueReceiptPublished: NonNullable<
-    Updates.TelegramUpdateWorkerRuntimeDeps<TContext>["beforeQueueReceiptPublished"]
-  > = async (receipt, queueOwner, ctx, isWorkerCurrent) => {
-    const heldScopes = commandHandler.prepareHeldQueueReceipt(
-      receipt,
-      queueOwner,
-      ctx,
-      isWorkerCurrent,
-    );
-    if (heldScopes !== undefined) return heldScopes;
-    const store = deps.getWorkspaceRestoreStore?.();
-    if (!store) return;
-    const selected = store
-      .list()
-      .filter(
-        (intent) =>
-          intent.request.source.journalBindingKey ===
-            receipt.journalBindingKey &&
-          intent.request.source.updateIds.some((id) =>
-            receipt.sourceUpdateIds.includes(id),
-          ),
-      )
-      .map((intent) => intent.request.operationId);
-    if (!selected.length) return;
-    const instanceId = deps.getCurrentInstanceId?.(),
-      epoch = deps.getCurrentLeaderEpoch?.();
-    const generation = deps.getSessionGeneration?.(),
-      scope = deps.getAdmissionScope?.(),
-      operatorUserId = deps.configStore.getAllowedUserId();
-    const binding = receipt.journalBindingKey,
-      ports = deps.workspaceRestoreRecipient,
-      threads = deps.threadStore;
-    if (
-      !instanceId ||
-      epoch === undefined ||
-      generation === undefined ||
-      !scope ||
-      !binding ||
-      operatorUserId === undefined ||
-      !ports ||
-      !threads ||
-      !deps.runWorkspaceOperation ||
-      !deps.inspectRestoreQueuedReceipt
-    ) {
-      throw new Error(
-        "Workspace Restore queued acceptance authority is unavailable.",
-      );
-    }
-    const expectedReceipt: TelegramUpdateJournalQueuedCompletion = {
-      queueKind: receipt.queueKind,
-      receiptId: receipt.receiptId,
-      sourceUpdateIds: [...receipt.sourceUpdateIds],
-      queueOwner: { ...queueOwner },
-    };
-    const current = (): boolean =>
-      isWorkerCurrent() &&
-      deps.hasWorkspaceRestoreAuthority?.() === true &&
-      deps.isContextActive?.(ctx) !== false &&
-      deps.getSessionGeneration?.() === generation &&
-      deps.getAdmissionScope?.() === scope &&
-      deps.getAdmissionJournalBinding?.() === binding &&
-      deps.getCurrentInstanceId?.() === instanceId &&
-      deps.getCurrentLeaderEpoch?.() === epoch &&
-      deps.configStore.getAllowedUserId() === operatorUserId &&
-      queueOwner.instanceId === instanceId &&
-      queueOwner.sessionGeneration === generation;
-    const assertCurrent = (): void => {
-      if (!current())
-        throw new Error(
-          "Workspace Restore queued acceptance authority changed.",
-        );
-    };
-    assertCurrent();
-    const recipientGuards: Array<() => boolean> = [];
-    const sourceCompletions: Updates.TelegramQueueSourceCompletion[] = [];
-    await deps.runWorkspaceOperation(
-      {
-        operationId: `restore-queue-acceptance-${randomBytes(16).toString("hex")}`,
-        operationKind: "workspace.restore-queue-acceptance",
-        scopes: [{ kind: "profile" }],
-      },
-      async () => {
-        assertCurrent();
-        const active = deps.getWorkspaceRestoreStore?.();
-        if (!active)
-          throw new Error(
-            "Workspace Restore queued acceptance storage disappeared.",
-          );
-        const proof = deps.inspectRestoreQueuedReceipt!({
-          ...structuredClone(expectedReceipt),
-          journalBindingKey: binding,
-        });
-        assertCurrent();
-        if (
-          !proof ||
-          !isDeepStrictEqual(proof.receipt, expectedReceipt) ||
-          !/^[a-f0-9]{64}$/u.test(proof.queueOwnerSha256) ||
-          proof.sources.length !== receipt.sourceUpdateIds.length ||
-          proof.sources.some(
-            (source, index) =>
-              source.updateId !== receipt.sourceUpdateIds[index] ||
-              !/^[a-f0-9]{64}$/u.test(source.sourceSha256),
-          )
-        ) {
-          throw new Error(
-            "Workspace Restore queued receipt proof is unavailable.",
-          );
-        }
-        for (const operationId of selected) {
-          let intent = active
-            .list()
-            .find((value) => value.request.operationId === operationId);
-          const recipient = intent?.readyRecipient ?? intent?.recipient;
-          if (
-            !intent ||
-            intent.phase !== "ready" ||
-            !intent.routing ||
-            intent.operatorUserId !== operatorUserId ||
-            !isDeepStrictEqual(intent.executor, {
-              instanceId,
-              leaderEpoch: String(epoch),
-            }) ||
-            intent.request.source.journalBindingKey !== binding ||
-            recipient?.kind !== "leader" ||
-            recipient.instanceId !== instanceId ||
-            recipient.generation !== String(generation) ||
-            recipient.sessionId !== intent.request.binding.sessionId
-          ) {
-            throw new Error(
-              "Workspace Restore queued recipient proof changed.",
-            );
-          }
-          const request = intent.request;
-          const localRecipientMatches = (): boolean => {
-            const local = ports.getLeaderIdentity(),
-              cwd = ports.getCwd(ctx);
-            return (
-              !!local &&
-              local.slot === request.binding.slot &&
-              isDeepStrictEqual(local.target, request.target) &&
-              ports.getSessionId(ctx) === recipient.sessionId &&
-              !!cwd &&
-              WorkspaceIdentity.normalizeTelegramWorkspacePath(cwd) ===
-                request.binding.cwd
-            );
-          };
-          const liveRecipientCurrent = (): boolean =>
-            current() && localRecipientMatches();
-          const recipientCurrent = (): boolean => {
-            if (!liveRecipientCurrent()) return false;
-            let committed = false;
-            threads.withWorkspaceRestoreSnapshot(intent!, (snapshot) => {
-              const live =
-                snapshot.workspaceBindings?.filter(
-                  (value) => value.bindingKey === request.binding.bindingKey,
-                ) ?? [];
-              const owners = snapshot.threads.filter(
-                (value) =>
-                  value.status === "active" &&
-                  (value.slot === request.binding.slot ||
-                    isDeepStrictEqual(value.target, request.target)),
-              );
-              committed =
-                live.length === 1 &&
-                live[0]?.sessionId === recipient.sessionId &&
-                live[0].cwd === request.binding.cwd &&
-                live[0].slot === request.binding.slot &&
-                live[0].inactiveSinceMs === undefined &&
-                isDeepStrictEqual(live[0].target, request.target) &&
-                owners.length === 1 &&
-                owners[0]?.owner?.kind === "leader" &&
-                owners[0].instanceId === instanceId &&
-                owners[0].owner.instanceId === instanceId &&
-                !!owners[0].owner.cwd &&
-                WorkspaceIdentity.normalizeTelegramWorkspacePath(
-                  owners[0].owner.cwd,
-                ) === request.binding.cwd &&
-                owners[0].profileKey === request.owner.profileKey &&
-                owners[0].slot === request.binding.slot &&
-                isDeepStrictEqual(owners[0].target, request.target) &&
-                localRecipientMatches();
-            });
-            return committed && liveRecipientCurrent();
-          };
-          recipientGuards.push(recipientCurrent);
-          // Storage owns the canonical CAS; its in-transaction authority callback cannot reacquire the snapshot lock.
-          const authority: Threads.TelegramWorkspaceRestoreAuthority = {
-            executor: { instanceId, leaderEpoch: String(epoch) },
-            operatorUserId,
-            isCurrent: liveRecipientCurrent,
-          };
-          for (const source of proof.sources.filter((value) =>
-            request.source.updateIds.includes(value.updateId),
-          )) {
-            if (!recipientCurrent())
-              throw new Error(
-                "Workspace Restore queued recipient authority changed.",
-              );
-            const evidence: Threads.TelegramWorkspaceRestoreSourceAcceptance = {
-              ...source,
-              journalBindingKey: binding,
-              recipient,
-              kind: "queued",
-              receiptId: receipt.receiptId,
-              queueKind: receipt.queueKind,
-              queueOwnerSha256: proof.queueOwnerSha256,
-            };
-            let accepted: Threads.TelegramWorkspaceRestoreIntent | undefined,
-              failure: unknown;
-            try {
-              accepted = active.recordSourceAcceptance(
-                intent,
-                evidence,
-                authority,
-              );
-            } catch (error) {
-              failure = error;
-            }
-            if (!accepted)
-              accepted = active
-                .list()
-                .find(
-                  (value) =>
-                    value.request.operationId === operationId &&
-                    isDeepStrictEqual(value.request, request) &&
-                    isDeepStrictEqual(value.executor, authority.executor) &&
-                    value.operatorUserId === operatorUserId &&
-                    value.routing?.acceptances?.some((retained) =>
-                      isDeepStrictEqual(retained, evidence),
-                    ),
-                );
-            if (
-              !accepted ||
-              !isDeepStrictEqual(accepted.request, request) ||
-              !isDeepStrictEqual(accepted.executor, authority.executor) ||
-              accepted.operatorUserId !== operatorUserId ||
-              !accepted.routing?.acceptances?.some((value) =>
-                isDeepStrictEqual(value, evidence),
-              )
-            ) {
-              throw (
-                failure ??
-                new Error(
-                  "Workspace Restore queued acceptance was not published.",
-                )
-              );
-            }
-            intent = accepted;
-            sourceCompletions.push({
-              ...source,
-              journalBindingKey: binding,
-              completionSha256:
-                Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(
-                  accepted,
-                  evidence,
-                ),
-            });
-            if (!recipientCurrent())
-              throw new Error(
-                "Workspace Restore queued recipient authority changed.",
-              );
-          }
-        }
-        const observed = deps.inspectRestoreQueuedReceipt!({
-          ...structuredClone(expectedReceipt),
-          journalBindingKey: binding,
-        });
-        assertCurrent();
-        if (!isDeepStrictEqual(observed, proof))
-          throw new Error(
-            "Workspace Restore queued receipt changed after publication.",
-          );
-      },
-    );
-    assertCurrent();
-    if (recipientGuards.some((guard) => !guard()))
-      throw new Error(
-        "Workspace Restore queued recipient changed after admission.",
-      );
-    return sourceCompletions.sort((a, b) => a.updateId - b.updateId);
-  };
-  const onQueueReceiptCompleted = (
-    receipt: Updates.TelegramQueueAdmissionReceiptLike,
-    ctx: TContext,
-  ): void => {
-    // A hint re-enters admission and rereads scoped proof; it never supplies completed command evidence for a queued source.
-    if (!receipt.journalBindingKey) return;
-    observeRestoreSettlement(
-      {
-        kind: "source",
-        evidence: {
-          journalBindingKey: receipt.journalBindingKey,
-          updateIds: [...receipt.sourceUpdateIds],
-          kind: "completed",
-        },
-      },
-      ctx,
-    );
-    for (const updateId of receipt.sourceUpdateIds)
-      retireCompletedTemporaryThread(updateId, ctx, receipt.journalBindingKey);
-  };
-  const onQueueReceiptCommitted = (
-    receipt: Updates.TelegramQueueAdmissionReceiptLike,
-    ctx: TContext,
-  ): void => {
-    if (receipt.journalBindingKey)
-      observeRestoreSettlement(
-        {
-          kind: "source",
-          evidence: {
-            journalBindingKey: receipt.journalBindingKey,
-            updateIds: [...receipt.sourceUpdateIds],
-            kind: "queued",
-            receiptId: receipt.receiptId,
-            queueKind: receipt.queueKind,
-          },
-        },
-        ctx,
-      );
-  };
   // Worker-confirmed source completion is the only evidence for a Forwarded input. It records a durable group fact and
   // starts the same delayed, fully rechecked cleanup as the last Cancel; deletion itself never happens here.
   const completedTemporaryInputIds = new Map<string, Set<number>>();
@@ -4674,30 +3121,14 @@ export function createTelegramInboundRouteRuntime<
     )
       return;
     const store = cap.store;
-    const matches = (entry: Threads.TelegramTemporaryThreadEntry) =>
-      entry.source.journalBindingKey === journalBindingKey &&
-      entry.source.updateId === updateId;
     const inGroup = (entry: Threads.TelegramTemporaryThreadEntry) =>
       Threads.getTelegramTemporaryThreadInputs(entry).some(
         (input) =>
           input.journalBindingKey === journalBindingKey &&
           input.updateIds.includes(updateId),
       );
-    let restoreOwned = false;
     try {
-      if (
-        !store
-          .listTemporaryThreads()
-          .some((entry) => matches(entry) || inGroup(entry))
-      )
-        return;
-      restoreOwned = store
-        .list()
-        .some(
-          (intent) =>
-            intent.request.source.journalBindingKey === journalBindingKey &&
-            intent.request.source.updateIds.includes(updateId),
-        );
+      if (!store.listTemporaryThreads().some(inGroup)) return;
     } catch (error) {
       deps.recordRuntimeEvent?.("routing", error, {
         phase: "temporary-thread-retire",
@@ -4714,22 +3145,8 @@ export function createTelegramInboundRouteRuntime<
           },
           async () => {
             if (!cap.isCurrent()) return;
-            let entry = store
-              .listTemporaryThreads()
-              .find(restoreOwned ? matches : inGroup);
+            let entry = store.listTemporaryThreads().find(inGroup);
             if (!entry) return;
-            if (restoreOwned) {
-              // A Restore keeps its own lifecycle: only its source entry may be released, never by Forward bookkeeping.
-              if (
-                entry.target &&
-                hasOtherTemporaryThreadReroute(entry.target, entry)
-              )
-                return;
-              entry = cap.adopt(entry);
-              if (entry && cap.isCurrent())
-                store.retireTemporaryThread(entry, cap.authority);
-              return;
-            }
             const group = Threads.getTelegramTemporaryThreadInputs(entry).find(
               (input) =>
                 input.journalBindingKey === journalBindingKey &&
@@ -4765,25 +3182,9 @@ export function createTelegramInboundRouteRuntime<
             )
               return;
             scheduleTemporaryThreadCleanup(target, ctx);
-            return true;
           },
         ),
       )
-      .then((published) => {
-        // A sibling may complete after Restore already settled. Reinspect only after its terminal fact publishes and admission releases.
-        if (published && cap.isCurrent())
-          observeRestoreSettlement(
-            {
-              kind: "source",
-              evidence: {
-                journalBindingKey,
-                updateIds: [updateId],
-                kind: "completed",
-              },
-            },
-            ctx,
-          );
-      })
       .catch((error) => {
         deps.recordRuntimeEvent?.("routing", error, {
           phase: "temporary-thread-retire",
@@ -4792,125 +3193,60 @@ export function createTelegramInboundRouteRuntime<
     restoreSettlementTasks.add(task);
     void task.finally(() => restoreSettlementTasks.delete(task));
   };
-  const onUpdateCompleted = (
-    updateId: number,
-    ctx: TContext,
-    journalBindingKey?: string,
-  ): void => {
-    if (!journalBindingKey) return;
-    observeRestoreSettlement(
-      {
-        kind: "source",
-        evidence: {
-          journalBindingKey,
-          updateIds: [updateId],
-          kind: "completed",
-        },
-      },
-      ctx,
-    );
-    retireCompletedTemporaryThread(updateId, ctx, journalBindingKey);
-  };
-  const getLiveRebindMenu = (messages: readonly TMessage[]) => {
-    const command =
-      messages.length === 1
-        ? parseInputCommand(messages)
-        : undefined;
-    const action = command && Commands.buildTelegramCommandAction(command.name);
-    if (
-      !command ||
-      !action ||
-      !["status", "model", "thinking", "queue", "settings"].includes(
-        action.kind,
-      ) ||
-      (action.kind === "settings" && !deps.openSettingsMenu)
-    )
-      return undefined;
-    return command;
-  };
-  const getLiveRebindAbort = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1) return undefined;
-    const command = parseInputCommand(messages);
-    return command?.name === "abort" ? command : undefined;
-  };
-  const getLiveRebindNext = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1) return undefined;
-    const command = parseInputCommand(messages);
-    return command?.name === "next" ? command : undefined;
-  };
-  const getLiveRebindStop = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1 || !deps.cancelNextDispatchAnnouncement)
-      return undefined;
-    const command = parseInputCommand(messages);
-    return command?.name === "stop" ? command : undefined;
-  };
-  const getLiveRebindHelp = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1) return undefined;
-    const command = parseInputCommand(messages);
-    return command?.name === "start" || command?.name === "help"
-      ? command
-      : undefined;
-  };
-  const getLiveRebindName = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1) return undefined;
-    const command = parseInputCommand(messages);
-    if (
-      command?.name !== "name" ||
-      (command.args.trim()
-        ? /^[A-Z]$/.test(command.args.trim())
-          ? !deps.resetCurrentThreadName
-          : !deps.renameCurrentThread
-        : !deps.sendInteractiveMessage ||
-          !deps.captureThreadNameRecipientAuthority)
-    )
-      return undefined;
-    return command;
-  };
-  const getLiveRebindConfirmation = (messages: readonly TMessage[]) => {
-    if (
-      messages.length !== 1 ||
-      !deps.sendInteractiveMessage ||
-      !deps.captureThreadNameRecipientAuthority
-    )
-      return undefined;
-    const command = parseInputCommand(messages);
-    return command?.name === "compact" || command?.name === "new"
-      ? command
-      : undefined;
-  };
-  const getLiveRebindContinue = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1) return undefined;
-    const command = parseInputCommand(messages);
-    return command?.name === "continue" ? command : undefined;
-  };
-  const getLiveRebindTemplate = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1) return undefined;
-    const command = parseInputCommand(messages);
-    if (
-      !command ||
-      reservedCommandNames().has(command.name) ||
-      Commands.findTelegramExtensionCommand(command.name)
-    )
-      return undefined;
-    try {
-      const expanded = expandPromptTemplateCommand(command.name, command.args);
-      return expanded === undefined
-        ? undefined
-        : {
-            command,
-            expandedSha256: createHash("sha256").update(expanded).digest("hex"),
-          };
-    } catch {
-      return undefined;
+  const classifyStagedMenu = (action: Commands.TelegramCommandAction): "menu" | "help" | undefined => {
+    switch (action.kind) {
+      case "status": case "model": case "thinking": case "queue": return "menu";
+      case "settings": return deps.openSettingsMenu ? "menu" : undefined;
+      case "help": return "help";
     }
   };
-  const getLiveRebindExtension = (messages: readonly TMessage[]) => {
-    if (messages.length !== 1) return undefined;
-    const command = parseInputCommand(messages);
-    return command &&
-      Commands.findTelegramExtensionCommand(command.name)?.selected
-      ? command
-      : undefined;
+  const classifyLocalLiveRebindCommand = (command: Commands.ParsedTelegramCommand | undefined): LocalLiveRebindCommand | undefined => {
+    if (!command) return undefined;
+    const action = Commands.buildTelegramCommandAction(command.name);
+    const menu = classifyStagedMenu(action);
+    if (menu) return { kind: menu, command };
+    switch (action.kind) {
+      case "abort": case "next": case "continue":
+        return { kind: action.kind, command };
+      case "stop":
+        return deps.cancelNextDispatchAnnouncement ? { kind: "stop", command } : undefined;
+      case "name": {
+        const args = command.args.trim();
+        const available = args ? (/^[A-Z]$/.test(args) ? deps.resetCurrentThreadName : deps.renameCurrentThread)
+          : deps.sendInteractiveMessage && deps.captureThreadNameRecipientAuthority;
+        return available ? { kind: "name", command } : undefined;
+      }
+      case "compact": case "new":
+        return deps.sendInteractiveMessage && deps.captureThreadNameRecipientAuthority ? { kind: "confirmation", command } : undefined;
+      case "ignore": {
+        const extension = Commands.findTelegramExtensionCommand(command.name);
+        if (extension) return extension.selected ? { kind: "extension", command } : undefined;
+        try {
+          const expanded = expandPromptTemplateCommand(command.name, command.args);
+          return expanded === undefined ? undefined
+            : { kind: "template", command, expandedSha256: createHash("sha256").update(expanded).digest("hex") };
+        } catch {
+          return undefined;
+        }
+      }
+    }
+  };
+  const chooseLiveRebind = (pending: PendingUnboundReroute, record: Threads.TelegramTopicTargetRecord): LiveRebindChoice | undefined => {
+    const follower = record.owner?.kind === "manual-follower";
+    const command = parseInputCommand(pending.messages);
+    // A grouped producer cannot borrow prompt admission, and a follower command needs one exact original.
+    if (pending.messages.length > 1 && command &&
+      (follower || Commands.findTelegramExtensionCommand(command.name))) return undefined;
+    if (pending.messages.length === 1 && command) {
+      if (pending.dispatchKind === "command") {
+        // Keep any local digest/port checks even for a held follower command. They never grant peer execution.
+        const local = classifyLocalLiveRebindCommand(command);
+        if (local) return local;
+      }
+      // The leader's registry does not decide which command a follower can execute.
+      if (follower) return { kind: "follower", command };
+    }
+    return pending.dispatchKind === "prompt" ? { kind: "prompt" } : undefined;
   };
   const prepareLiveSelection = async (
     selection: NonNullable<PendingUnboundReroute["liveRebind"]>,
@@ -4965,15 +3301,11 @@ export function createTelegramInboundRouteRuntime<
     const liveFollower = ports.liveFollower,
       followerRun = liveFollower?.run,
       followerJournal = liveFollower?.getJournalBindingKey;
-    const commandName =
-      !isLeader && selection.messages.length === 1
-        ? parseInputCommand(selection.messages)?.name
-        : undefined;
-    const selectedCommand = commandName
-      ? { name: commandName, target: { ...target } }
+    const { choice } = selection;
+    const heldSelected = !isLeader && choice.kind !== "prompt"
+      ? { name: choice.command.name, target: { ...target } }
       : undefined;
-    const heldSelected = selectedCommand,
-      commandAvailability = liveFollower?.isSelectedCommandAvailable;
+    const commandAvailability = liveFollower?.isSelectedCommandAvailable;
     const recipientJournalKey = isLeader
       ? journalBindingKey
       : follower && liveFollower?.getJournalBindingKey(follower);
@@ -5032,60 +3364,19 @@ export function createTelegramInboundRouteRuntime<
         return false;
       }
     };
+    const choiceCurrent = () => {
+      if (choice.kind === "prompt") return true;
+      if (selection.messages.length !== 1) return false;
+      const command = parseInputCommand(selection.messages);
+      return choice.kind === "follower"
+        ? isDeepStrictEqual(command, choice.command)
+        : isDeepStrictEqual(classifyLocalLiveRebindCommand(command), choice);
+    };
     const current = () =>
       selection.isCurrent?.() === true &&
       recipientLifetime() &&
       registrationCurrent() &&
-      (!selection.extensionCommand ||
-        isDeepStrictEqual(
-          getLiveRebindExtension(selection.messages),
-          selection.extensionCommand,
-        )) &&
-      (!selection.menuCommand ||
-        isDeepStrictEqual(
-          getLiveRebindMenu(selection.messages),
-          selection.menuCommand,
-        )) &&
-      (!selection.abortCommand ||
-        isDeepStrictEqual(
-          getLiveRebindAbort(selection.messages),
-          selection.abortCommand,
-        )) &&
-      (!selection.nextCommand ||
-        isDeepStrictEqual(
-          getLiveRebindNext(selection.messages),
-          selection.nextCommand,
-        )) &&
-      (!selection.stopCommand ||
-        isDeepStrictEqual(
-          getLiveRebindStop(selection.messages),
-          selection.stopCommand,
-        )) &&
-      (!selection.helpCommand ||
-        isDeepStrictEqual(
-          getLiveRebindHelp(selection.messages),
-          selection.helpCommand,
-        )) &&
-      (!selection.nameCommand ||
-        isDeepStrictEqual(
-          getLiveRebindName(selection.messages),
-          selection.nameCommand,
-        )) &&
-      (!selection.confirmationCommand ||
-        isDeepStrictEqual(
-          getLiveRebindConfirmation(selection.messages),
-          selection.confirmationCommand,
-        )) &&
-      (!selection.template ||
-        isDeepStrictEqual(
-          getLiveRebindTemplate(selection.messages),
-          selection.template,
-        )) &&
-      (!selection.continueCommand ||
-        isDeepStrictEqual(
-          getLiveRebindContinue(selection.messages),
-          selection.continueCommand,
-        ));
+      choiceCurrent();
     const recipient = {
       kind: isLeader ? ("leader" as const) : ("follower" as const),
       instanceId: isLeader ? instanceId : follower!.instanceId,
@@ -5113,7 +3404,7 @@ export function createTelegramInboundRouteRuntime<
             commandAvailability.call(
               liveFollower,
               structuredClone(live),
-              selectedCommand!.name,
+              heldSelected.name,
             ) !== true
           )
             return false;
@@ -5188,9 +3479,7 @@ export function createTelegramInboundRouteRuntime<
     if (!current() || !getRecipient()) return undefined;
     let commandCurrent: (() => boolean) | undefined;
     const useLiveRecipientSnapshot =
-      !!selection.nameCommand ||
-      !!selection.confirmationCommand ||
-      !!selection.extensionCommand;
+      choice.kind === "name" || choice.kind === "confirmation" || choice.kind === "extension";
     const assertRecipientCurrent = () => {
       let confirmed = false;
       if (isLeader && recipientLifetime()) {
@@ -5273,58 +3562,6 @@ export function createTelegramInboundRouteRuntime<
       reportCompleted: () =>
         Updates.reportTelegramUpdateCompleted(original, source),
     });
-    const menu =
-      isLeader &&
-      selection.menuCommand &&
-      source &&
-      commandHandler.prepareSelectedMenuCommand(
-        selection.menuCommand,
-        retargetedOriginal(),
-        ctx,
-        selectedPorts("menu"),
-      );
-    const abort =
-      isLeader &&
-      selection.abortCommand &&
-      source &&
-      commandHandler.prepareSelectedCommand(
-        selection.abortCommand,
-        retargetedOriginal(),
-        ctx,
-        selectedPorts("abort"),
-      );
-    const next =
-      isLeader &&
-      selection.nextCommand &&
-      source &&
-      commandHandler.prepareSelectedCommand(
-        selection.nextCommand,
-        retargetedOriginal(),
-        ctx,
-        selectedPorts("next"),
-      );
-    const stop =
-      isLeader &&
-      selection.stopCommand &&
-      source &&
-      commandHandler.prepareSelectedCommand(
-        selection.stopCommand,
-        retargetedOriginal(),
-        ctx,
-        selectedPorts("stop"),
-      );
-    const help =
-      isLeader &&
-      selection.helpCommand &&
-      source &&
-      (selection.helpCommand.name === "start"
-        ? commandHandler.prepareSelectedStartCommand
-        : commandHandler.prepareSelectedHelpCommand)(
-        selection.helpCommand,
-        retargetedOriginal(),
-        ctx,
-        selectedPorts("help/start"),
-      );
     const sourceFence =
       original && Updates.getTelegramUpdateExecutionFence(original);
     let releaseSelectedSource: (() => void) | undefined;
@@ -5347,14 +3584,11 @@ export function createTelegramInboundRouteRuntime<
         finishSelectedSource();
       }
     };
-    const name =
-      isLeader &&
-      selection.nameCommand &&
-      source &&
-      (selection.nameCommand.args.trim()
+    const prepareName = (command: Commands.ParsedTelegramCommand) =>
+      (command.args.trim()
         ? commandHandler.prepareSelectedNameCommand
         : commandHandler.prepareSelectedNameDialogCommand)(
-        selection.nameCommand,
+        command,
         retargetedOriginal(),
         ctx,
         {
@@ -5363,10 +3597,7 @@ export function createTelegramInboundRouteRuntime<
             if (
               !releaseSelectedSource ||
               !recipientLifetime() ||
-              !isDeepStrictEqual(
-                getLiveRebindName(selection.messages),
-                selection.nameCommand,
-              )
+              !choiceCurrent()
             )
               throw new Error(
                 "Live-rebind selected name source authority changed (lifetime or syntax).",
@@ -5396,14 +3627,11 @@ export function createTelegramInboundRouteRuntime<
     const captureConfirmationRecipient =
       deps.captureThreadNameRecipientAuthority;
     let confirmationRecipient: (() => void) | undefined;
-    const confirmation =
-      isLeader &&
-      selection.confirmationCommand &&
-      source &&
-      (selection.confirmationCommand.name === "new"
+    const prepareConfirmation = (command: Commands.ParsedTelegramCommand) =>
+      (command.name === "new"
         ? commandHandler.prepareSelectedNewCommand
         : commandHandler.prepareSelectedCompactCommand)(
-        selection.confirmationCommand,
+        command,
         retargetedOriginal(),
         ctx,
         {
@@ -5411,10 +3639,7 @@ export function createTelegramInboundRouteRuntime<
             if (
               !releaseSelectedSource ||
               !recipientLifetime() ||
-              !isDeepStrictEqual(
-                getLiveRebindConfirmation(selection.messages),
-                selection.confirmationCommand,
-              ) ||
+              !choiceCurrent() ||
               !originalUnchanged()
             )
               throw new Error(
@@ -5433,9 +3658,24 @@ export function createTelegramInboundRouteRuntime<
           reportCompleted: reportSelectedCompleted,
         },
       );
+    const prepareLocalCommand = () => {
+      if (!isLeader || !source) return undefined;
+      switch (choice.kind) {
+        case "menu":
+          return commandHandler.prepareSelectedMenuCommand(choice.command, retargetedOriginal(), ctx, selectedPorts("menu"));
+        case "abort": case "next": case "stop":
+          return commandHandler.prepareSelectedCommand(choice.command, retargetedOriginal(), ctx, selectedPorts(choice.kind));
+        case "help": {
+          const prepare = choice.command.name === "start" ? commandHandler.prepareSelectedStartCommand : commandHandler.prepareSelectedHelpCommand;
+          return prepare(choice.command, retargetedOriginal(), ctx, selectedPorts("help/start"));
+        }
+        case "name": return prepareName(choice.command);
+        case "confirmation": return prepareConfirmation(choice.command);
+      }
+    };
+    let completeCommand: (() => Promise<unknown>) | undefined = prepareLocalCommand();
     let extensionIssued = false,
       extensionRecipient: (() => void) | undefined;
-    let extension: (() => Promise<void>) | undefined;
     let generated:
       | {
           continue(
@@ -5445,7 +3685,7 @@ export function createTelegramInboundRouteRuntime<
           observe(): boolean;
         }
       | undefined;
-    if (selection.extensionCommand) {
+    if (choice.kind === "extension") {
       // Establish authenticated preparation and execution owners before any source freeze or binding effect.
       if (!isLeader || !source || !deps.captureThreadNameRecipientAuthority)
         return undefined;
@@ -5457,12 +3697,8 @@ export function createTelegramInboundRouteRuntime<
       const assertExtensionSource = () => {
         if (
           !(extensionIssued
-            ? !!releaseSelectedSource && recipientLifetime()
+            ? !!releaseSelectedSource && recipientLifetime() && choiceCurrent()
             : current()) ||
-          !isDeepStrictEqual(
-            getLiveRebindExtension(selection.messages),
-            selection.extensionCommand,
-          ) ||
           !originalUnchanged()
         )
           throw new Error(
@@ -5491,7 +3727,7 @@ export function createTelegramInboundRouteRuntime<
         assertRecipientCurrent();
       };
       const prepared = await Commands.prepareTelegramSelectedExtensionCommand(
-        selection.extensionCommand,
+        choice.command,
         {
           assertSourceCurrent: assertExtensionSource,
           assertRecipientCurrent: assertExtensionRecipient,
@@ -5501,7 +3737,7 @@ export function createTelegramInboundRouteRuntime<
       extensionRegistrationCurrent = prepared.assertRegistrationCurrent;
       selection.extensionKind = prepared.plan.kind;
       if (prepared.plan.kind === "command-only") {
-        extension = commandHandler.prepareSelectedExtensionCommand(
+        completeCommand = commandHandler.prepareSelectedExtensionCommand(
           prepared,
           retargetedOriginal(),
           ctx,
@@ -5588,29 +3824,13 @@ export function createTelegramInboundRouteRuntime<
           },
         };
       }
-      if ((!extension && !generated) || !current() || !getRecipient())
+      if ((!completeCommand && !generated) || !current() || !getRecipient())
         return undefined;
     }
-    if (
-      !selectedCommand &&
-      ((selection.menuCommand && !menu) ||
-        (selection.abortCommand && !abort) ||
-        (selection.nextCommand && !next) ||
-        (selection.stopCommand && !stop) ||
-        (selection.helpCommand && !help) ||
-        (selection.nameCommand && !name) ||
-        (selection.confirmationCommand && !confirmation))
-    )
+    const queuedCommand = choice.kind === "continue" || choice.kind === "template" ? choice.command : undefined;
+    if (isLeader && choice.kind !== "prompt" && !queuedCommand && !completeCommand && !generated)
       return undefined;
-    const completeCommand =
-      menu ||
-      abort ||
-      next ||
-      stop ||
-      help ||
-      name ||
-      confirmation ||
-      extension;
+    const heldLocalCompletion = useLiveRecipientSnapshot && !!completeCommand;
     const preDispatchCleanup =
       deps.runWorkspaceOperation !== undefined && deps.canUsePreDispatchRebind?.(recipient) === true;
     const createCoordinator = () =>
@@ -5667,7 +3887,7 @@ export function createTelegramInboundRouteRuntime<
             const result = await inspectLiveRebindRecipient(intent, ctx, isLeader ? "issue" : "follower-issue", isCurrent);
             if (!isCurrent()) return false;
             // A session-replacing producer cannot retain an old-session cleanup grant across its gateway.
-            if (result?.status === "not-ready" && selection.confirmationCommand?.name === "new")
+            if (result?.status === "not-ready" && choice.kind === "confirmation" && choice.command.name === "new")
               return !!store.advanceLiveRebind(intent, "protect-old-target", { executor: intent.executor, operatorUserId, isCurrent });
             return result?.status === "not-ready" || result?.status === "finished" && result.recorded;
           },
@@ -5675,7 +3895,7 @@ export function createTelegramInboundRouteRuntime<
         follower: isLeader
           ? undefined
           : {
-              ...(selectedCommand ? { selectedCommand } : {}),
+              ...(heldSelected ? { selectedCommand: heldSelected } : {}),
               async run(action) {
                 const observation = await (
                   heldSelected ? followerRun! : liveFollower!.run
@@ -5783,12 +4003,12 @@ export function createTelegramInboundRouteRuntime<
                       isCurrent: () => boolean,
                     ) {
                       commandCurrent = isCurrent;
-                      if (name || confirmation || extension) {
+                      if (heldLocalCompletion) {
                         if (!isCurrent())
                           throw new Error(
                             "Live-rebind selected command issuance authority changed.",
                           );
-                        if (extension) {
+                        if (choice.kind === "extension") {
                           extensionRecipient =
                             deps.captureThreadNameRecipientAuthority?.(
                               { ...target },
@@ -5805,7 +4025,7 @@ export function createTelegramInboundRouteRuntime<
                             );
                           extensionIssued = true;
                         }
-                        if (confirmation) {
+                        if (choice.kind === "confirmation") {
                           // Reuse only root recipient identity capture, never naming input/publication semantics.
                           confirmationRecipient =
                             captureConfirmationRecipient?.({ ...target }, ctx);
@@ -5826,29 +4046,14 @@ export function createTelegramInboundRouteRuntime<
                         .catch((error) => {
                           try {
                             deps.recordRuntimeEvent?.("routing", error, {
-                              phase: extension
-                                ? "live-rebind-selected-extension"
-                                : confirmation
-                                  ? `live-rebind-selected-${selection.confirmationCommand!.name}`
-                                  : name
-                                    ? "live-rebind-selected-name"
-                                    : help
-                                      ? `live-rebind-selected-${selection.helpCommand!.name}`
-                                      : stop
-                                        ? "live-rebind-selected-stop"
-                                        : next
-                                          ? "live-rebind-selected-next"
-                                          : abort
-                                            ? "live-rebind-selected-abort"
-                                            : "live-rebind-selected-menu",
+                              phase: `live-rebind-selected-${choice.kind === "help" || choice.kind === "confirmation" ? choice.command.name : choice.kind}`,
                             });
                           } catch {
                             /* Diagnostics cannot replay the issued command or reject detached work. */
                           }
                         })
                         .finally(() => {
-                          if (name || confirmation || extension)
-                            finishSelectedSource();
+                          if (heldLocalCompletion) finishSelectedSource();
                         });
                     },
                   }
@@ -5861,7 +4066,7 @@ export function createTelegramInboundRouteRuntime<
                         generated.continue(messages as TMessage[], isCurrent),
                       observeAdmission: generated.observe,
                     }
-                  : selection.template || selection.continueCommand
+                  : queuedCommand
                     ? {
                         continue(
                           messages: readonly unknown[],
@@ -5929,8 +4134,6 @@ export function createTelegramInboundRouteRuntime<
           )
             return "protected";
           source = selected[0]!.source;
-          const queuedCommand =
-            selection.continueCommand ?? selection.template?.command;
           if (isLeader && queuedCommand) {
             selectedQueue = commandHandler.prepareSelectedQueueCommand(
               queuedCommand,
@@ -6559,514 +4762,6 @@ export function createTelegramInboundRouteRuntime<
   };
   const onSessionSettled = (ctx: TContext): void => { wakeLiveRebindCleanup(ctx, "session-settled"); wakeTemporaryThreadCleanup(ctx); };
   const onDeliverySettled = (ctx: TContext): void => { wakeLiveRebindCleanup(ctx, "delivery-drained"); wakeTemporaryThreadCleanup(ctx); };
-  const restoreWorkspace = deps.workspaceRestoreRecipient
-    ? async (input: {
-        operationId: string;
-        record: Threads.TelegramTopicTargetRecord;
-        target: Threads.TelegramTopicTargetRecord["target"];
-        messages: readonly TMessage[];
-        ctx: TContext;
-        isCurrent: () => boolean;
-        dispatch: (
-          recipient: { kind: "leader" | "follower"; instanceId: string },
-          isRecipientCurrent: () => boolean,
-          recordForwardAcceptance: (
-            message: TMessage,
-            delivery: Bus.TelegramBusFollowerDeliveryIdentity,
-          ) => Updates.TelegramDeferredSourceEvidence,
-          recordLocalAcceptance: (
-            message: TMessage,
-          ) => Updates.TelegramDeferredSourceEvidence,
-        ) => Promise<boolean>;
-      }) => {
-        const ports = deps.workspaceRestoreRecipient!;
-        const threads = deps.threadStore;
-        if (
-          !threads ||
-          !deps.getWorkspaceRestoreStore ||
-          !deps.getSessionGeneration ||
-          !deps.hasWorkspaceRestoreAuthority?.() ||
-          !input.isCurrent() ||
-          input.target.threadId === undefined
-        )
-          return "protected";
-        const instanceId = deps.getCurrentInstanceId?.(),
-          epoch = deps.getCurrentLeaderEpoch?.();
-        const operatorUserId = deps.configStore.getAllowedUserId(),
-          scope = deps.getAdmissionScope?.();
-        const journalBindingKey = deps.getAdmissionJournalBinding?.(),
-          generation = deps.getSessionGeneration();
-        const sourceIds = Updates.collectTelegramAdmissionSourceUpdateIds(
-          input.messages,
-        );
-        if (
-          !instanceId ||
-          epoch === undefined ||
-          operatorUserId === undefined ||
-          !scope ||
-          !journalBindingKey ||
-          !sourceIds.length
-        )
-          return "protected";
-        const current = (): boolean =>
-          input.isCurrent() &&
-          deps.hasWorkspaceRestoreAuthority?.() === true &&
-          deps.isContextActive?.(input.ctx) !== false &&
-          deps.getSessionGeneration?.() === generation &&
-          deps.getCurrentInstanceId?.() === instanceId &&
-          deps.getCurrentLeaderEpoch?.() === epoch &&
-          deps.getAdmissionScope?.() === scope &&
-          deps.getAdmissionJournalBinding?.() === journalBindingKey &&
-          deps.configStore.getAllowedUserId() === operatorUserId;
-        await threads.load();
-        if (!current()) return "protected";
-        const store = deps.getWorkspaceRestoreStore();
-        if (!store) return "protected";
-        const retained = store
-          .list()
-          .find((value) => value.request.operationId === input.operationId);
-        const bindings = threads
-          .listWorkspaceBindings()
-          .filter((value) =>
-            isDeepStrictEqual(value.target, input.record.target),
-          );
-        const binding =
-          retained?.request.binding ??
-          (bindings.length === 1 ? bindings[0] : undefined);
-        if (!binding || !binding.sessionId || !binding.slot) return "protected";
-        const { sessionId, slot } = binding;
-        const request: Threads.TelegramWorkspaceRestoreRequest = {
-          operationId: input.operationId,
-          binding,
-          owner: structuredClone(input.record),
-          target: {
-            chatId: input.target.chatId,
-            threadId: input.target.threadId,
-          },
-          source: { journalBindingKey, updateIds: sourceIds },
-        };
-        if (retained && !isDeepStrictEqual(retained.request, request))
-          return "protected";
-        const getRecipient = (
-          snapshot?: Readonly<
-            Pick<
-              Threads.TelegramTopicTargetFile,
-              "threads" | "workspaceBindings"
-            >
-          >,
-        ): Threads.TelegramWorkspaceRestoreRecipient | undefined => {
-          if (!current()) return undefined;
-          const liveBindings = (
-            snapshot
-              ? (snapshot.workspaceBindings ?? [])
-              : threads.listWorkspaceBindings()
-          ).filter((value) => value.bindingKey === binding.bindingKey);
-          const live = liveBindings[0];
-          if (
-            liveBindings.length !== 1 ||
-            live?.sessionId !== binding.sessionId ||
-            live.cwd !== binding.cwd ||
-            live.slot !== binding.slot ||
-            live.inactiveSinceMs !== undefined ||
-            (!isDeepStrictEqual(live.target, binding.target) &&
-              !isDeepStrictEqual(live.target, request.target))
-          )
-            return undefined;
-          const records = (snapshot ? snapshot.threads : threads.list()).filter(
-            (value) =>
-              value.status === "active" &&
-              (value.slot === binding.slot ||
-                isDeepStrictEqual(value.target, live.target)),
-          );
-          const record = records[0];
-          if (
-            records.length !== 1 ||
-            record?.slot !== binding.slot ||
-            !isDeepStrictEqual(record.target, live.target)
-          )
-            return undefined;
-          if (
-            record.owner?.kind === "leader" &&
-            record.instanceId === instanceId
-          ) {
-            const cwd = ports.getCwd(input.ctx);
-            if (
-              ports.getSessionId(input.ctx) !== sessionId ||
-              !cwd ||
-              WorkspaceIdentity.normalizeTelegramWorkspacePath(cwd) !==
-                binding.cwd ||
-              !deps.setCurrentLeaderIdentity
-            )
-              return undefined;
-            return {
-              kind: "leader",
-              instanceId,
-              sessionId,
-              generation: String(generation),
-            };
-          }
-          if (record.owner?.kind !== "manual-follower" || !record.instanceId)
-            return undefined;
-          const follower = ports.followerRegistry.get(record.instanceId);
-          if (
-            !follower?.registrationGeneration ||
-            !follower.cwd ||
-            follower.sessionId !== sessionId ||
-            WorkspaceIdentity.normalizeTelegramWorkspacePath(follower.cwd) !==
-              binding.cwd ||
-            follower.slot !== slot ||
-            !Bus.hasTelegramBusCapability(
-              follower.protocol,
-              Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE,
-            )
-          )
-            return undefined;
-          return {
-            kind: "follower",
-            instanceId: follower.instanceId,
-            sessionId,
-            generation: follower.registrationGeneration,
-          };
-        };
-        const hasCommittedTarget = (): boolean =>
-          threads
-            .listWorkspaceBindings()
-            .some(
-              (value) =>
-                value.bindingKey === binding.bindingKey &&
-                isDeepStrictEqual(value.target, request.target),
-            );
-        const authority = {
-          executor: { instanceId, leaderEpoch: String(epoch) },
-          operatorUserId,
-          isCurrent: current,
-        };
-        const ready = await advanceTelegramWorkspaceRestore({
-          request,
-          authority,
-          restoreStore: store,
-          getRecipient,
-          async runRecipient(action) {
-            const recipient = getRecipient();
-            if (!recipient || !action.isCurrent() || !hasCommittedTarget())
-              return undefined;
-            if (recipient.kind === "follower") {
-              const follower = ports.followerRegistry.get(recipient.instanceId);
-              const observation = await ports.runFollower({
-                operationId: request.operationId,
-                instanceId: recipient.instanceId,
-                sessionId: recipient.sessionId,
-                slot: binding.slot!,
-                target: request.target,
-                oldTarget: binding.target,
-                mode: action.mode,
-                isCurrent: action.isCurrent,
-              });
-              if (!action.isCurrent() || !hasCommittedTarget())
-                return undefined;
-              if (!follower || !observation?.ready) return observation;
-              if (
-                observation.operationId !== request.operationId ||
-                !isDeepStrictEqual(observation.recipient, recipient) ||
-                !isDeepStrictEqual(observation.target, request.target) ||
-                observation.slot !== binding.slot
-              )
-                return undefined;
-              const actual = ports.followerRegistry.get(recipient.instanceId);
-              if (
-                !actual ||
-                actual.registrationGeneration !==
-                  follower.registrationGeneration ||
-                actual.sessionId !== follower.sessionId ||
-                actual.cwd !== follower.cwd ||
-                actual.slot !== follower.slot ||
-                actual.profileKey !== follower.profileKey ||
-                actual.busSocketPath !== follower.busSocketPath ||
-                !isDeepStrictEqual(actual.target, follower.target) ||
-                !isDeepStrictEqual(actual.protocol, follower.protocol)
-              )
-                return undefined;
-              threads.commitWorkspaceRestoreRegistration(
-                {
-                  target: request.target,
-                  bindingKey: binding.bindingKey,
-                  slot: binding.slot,
-                },
-                () => {
-                  if (!action.isCurrent())
-                    throw new Error(
-                      "Workspace Restore recipient authority changed.",
-                    );
-                  ports.followerRegistry.register({
-                    ...actual,
-                    target: request.target,
-                    connectedAtMs: actual.connectedAtMs,
-                  });
-                },
-              );
-              return observation;
-            }
-            let observation: Awaited<
-              ReturnType<
-                Parameters<
-                  typeof advanceTelegramWorkspaceRestore
-                >[0]["runRecipient"]
-              >
-            >;
-            threads.withWorkspaceRestoreSnapshot(action.intent, (snapshot) => {
-              if (
-                !action.isCurrent() ||
-                !isDeepStrictEqual(getRecipient(snapshot), recipient)
-              )
-                return;
-              const live = snapshot.workspaceBindings?.find(
-                (value) => value.bindingKey === binding.bindingKey,
-              );
-              if (!live || !isDeepStrictEqual(live.target, request.target))
-                return;
-              const local = ports.getLeaderIdentity();
-              if (
-                !local ||
-                local.slot !== binding.slot ||
-                (!isDeepStrictEqual(local.target, binding.target) &&
-                  !isDeepStrictEqual(local.target, request.target))
-              )
-                return;
-              if (
-                action.mode === "apply" &&
-                !isDeepStrictEqual(local.target, request.target)
-              ) {
-                if (
-                  action.intent.phase !== "recipient-issued" ||
-                  !action.isCurrent()
-                )
-                  return;
-                deps.setCurrentLeaderIdentity!({
-                  target: request.target,
-                  slot: binding.slot,
-                  threadName: request.owner.threadName,
-                });
-              }
-              if (
-                !action.isCurrent() ||
-                !isDeepStrictEqual(getRecipient(snapshot), recipient)
-              )
-                return;
-              const observed = ports.getLeaderIdentity();
-              if (!observed || observed.slot !== binding.slot) return;
-              observation = {
-                operationId: request.operationId,
-                recipient,
-                target: observed.target as typeof request.target,
-                slot: binding.slot!,
-                ready: isDeepStrictEqual(observed.target, request.target),
-              };
-            });
-            return observation;
-          },
-        }).catch((error) => {
-          deps.recordRuntimeEvent?.("telegram", error, {
-            phase: "workspace-restore-recipient",
-          });
-          return undefined;
-        });
-        if (!ready || !current() || ready.routing) return "protected";
-        const recipient = ready.readyRecipient ?? ready.recipient;
-        const recipientCurrent = (): boolean => {
-          if (
-            !current() ||
-            !recipient ||
-            !hasCommittedTarget() ||
-            !isDeepStrictEqual(getRecipient(), recipient)
-          )
-            return false;
-          const observed =
-            recipient.kind === "leader"
-              ? ports.getLeaderIdentity()
-              : ports.followerRegistry.get(recipient.instanceId);
-          return (
-            observed?.slot === slot &&
-            isDeepStrictEqual(observed.target, request.target)
-          );
-        };
-        if (!recipient || !recipientCurrent()) return "protected";
-        if (deps.callApi) {
-          try {
-            await deps.callApi("editForumTopic", {
-              chat_id: request.target.chatId,
-              message_thread_id: request.target.threadId,
-              name:
-                deps.getDisplayTitle?.(request.target) ??
-                ThreadNaming.getTelegramTopicTitleForThreadName(
-                  getRestoredThreadName(request.owner, slot),
-                  slot,
-                ),
-            });
-          } catch (error) {
-            deps.recordRuntimeEvent?.("telegram", error, {
-              phase: "workspace-restore-title",
-            });
-          }
-        }
-        if (
-          !recipientCurrent() ||
-          !store.issueRouting(ready, {
-            ...authority,
-            isCurrent: recipientCurrent,
-          })
-        )
-          return "protected";
-        const recordAcceptance = (
-          message: TMessage,
-          delivery?: Bus.TelegramBusFollowerDeliveryIdentity,
-        ): Updates.TelegramDeferredSourceEvidence => {
-          if (
-            !recipientCurrent() ||
-            recipient.kind !== (delivery ? "follower" : "leader")
-          )
-            throw new Error("Workspace Restore acceptance authority changed.");
-          const source = Updates.inspectTelegramDeferredSource(message);
-          const follower = ports.followerRegistry.get(recipient.instanceId);
-          const ownership = deps.getTargetOwnership?.(request.target);
-          if (
-            !source ||
-            source.journalBindingKey !== journalBindingKey ||
-            !request.source.updateIds.includes(source.updateId) ||
-            (delivery &&
-              (!follower ||
-                ownership?.instanceId !== recipient.instanceId ||
-                ownership.ownerGeneration !== recipient.generation ||
-                !ownership.recipientBindingKey ||
-                delivery.sourceUpdateId !== source.updateId ||
-                delivery.recipientBindingKey !==
-                  ownership.recipientBindingKey ||
-                delivery.deliveryId !==
-                  Bus.createTelegramBusFollowerDeliveryIdentity({
-                    kind: "leader.forwardMessage",
-                    recipientBindingKey: ownership.recipientBindingKey,
-                    sourceUpdateId: source.updateId,
-                  }).deliveryId)) ||
-            !recipientCurrent()
-          )
-            throw new Error(
-              "Workspace Restore acceptance source or delivery changed.",
-            );
-          const evidence: Threads.TelegramWorkspaceRestoreSourceAcceptance = {
-            ...source,
-            recipient,
-            ...(delivery
-              ? {
-                  kind: "forwarded",
-                  deliveryId: delivery.deliveryId,
-                  recipientBindingKey: delivery.recipientBindingKey,
-                }
-              : { kind: "completed" }),
-          };
-          const expected = store
-            .list()
-            .find((value) => value.request.operationId === request.operationId);
-          if (
-            !expected ||
-            !isDeepStrictEqual(expected.request, request) ||
-            !expected.routing ||
-            !recipientCurrent()
-          )
-            throw new Error("Workspace Restore dispatch proof is unavailable.");
-          let accepted: Threads.TelegramWorkspaceRestoreIntent | undefined;
-          let failure: { error: unknown } | undefined;
-          const acceptanceAuthority = {
-            ...authority,
-            isCurrent: recipientCurrent,
-          };
-          try {
-            accepted = store.recordSourceAcceptance(
-              expected,
-              evidence,
-              acceptanceAuthority,
-            );
-          } catch (error) {
-            failure = { error };
-          }
-          if (!recipientCurrent())
-            throw new Error("Workspace Restore acceptance authority changed.");
-          // A lost rename reply observes only the exact full retained proof; it never resends the accepted message.
-          if (!accepted) {
-            const observed = store
-              .list()
-              .find(
-                (value) => value.request.operationId === request.operationId,
-              );
-            if (
-              observed &&
-              isDeepStrictEqual(observed.request, request) &&
-              isDeepStrictEqual(observed.executor, authority.executor) &&
-              observed.operatorUserId === operatorUserId &&
-              observed.routing?.acceptances?.some((value) =>
-                isDeepStrictEqual(value, evidence),
-              )
-            )
-              accepted = observed;
-          }
-          if (
-            !accepted ||
-            !isDeepStrictEqual(accepted.request, request) ||
-            !isDeepStrictEqual(accepted.executor, authority.executor) ||
-            accepted.operatorUserId !== operatorUserId ||
-            !accepted.routing?.acceptances?.some((value) =>
-              isDeepStrictEqual(value, evidence),
-            ) ||
-            !recipientCurrent()
-          )
-            throw (
-              failure?.error ??
-              new Error("Workspace Restore acceptance was not published.")
-            );
-          return {
-            ...source,
-            completionSha256:
-              Threads.getTelegramWorkspaceRestoreSourceCompletionSha256(
-                accepted,
-                evidence,
-              ),
-          };
-        };
-        try {
-          await input.dispatch(
-            recipient,
-            recipientCurrent,
-            recordAcceptance,
-            (message) => recordAcceptance(message),
-          );
-        } catch (error) {
-          deps.recordRuntimeEvent?.("telegram", error, {
-            phase: "workspace-restore-dispatch",
-          });
-        }
-        // Positive worker ACKs own settlement and cleanup under a subsequent admission.
-        return "protected";
-      }
-    : undefined;
-  const retryPendingRerouteCleanup = async (
-    cleanup: PendingRerouteCleanup,
-    assertExecutionCurrent?: () => void,
-  ): Promise<boolean> => {
-    if (cleanup.kind === "unbound") {
-      return closeReroutedUnboundTopic(
-        cleanup.target,
-        cleanup.messageId,
-        assertExecutionCurrent,
-        cleanup.temporaryThread,
-      );
-    }
-    if (cleanup.kind === "previous-leader") {
-      return closePreviousLeaderThread(cleanup.target, assertExecutionCurrent);
-    }
-    return closeReplacedFollowerThread(
-      cleanup.target,
-      cleanup.instanceId,
-      assertExecutionCurrent,
-    );
-  };
   let dispatchReroutedCommandMessages:
     ((messages: TMessage[], ctx: TContext) => Promise<void>) | undefined;
   const dispatchPendingRerouteMessages = async (
@@ -7372,10 +5067,6 @@ export function createTelegramInboundRouteRuntime<
     threadId: number,
     ctx: TContext,
     assertExecutionCurrent?: () => void,
-    recordForwardAcceptance?: (
-      message: TMessage,
-      delivery: Bus.TelegramBusFollowerDeliveryIdentity,
-    ) => Updates.TelegramDeferredSourceEvidence,
   ): Promise<boolean> => {
     assertExecutionCurrent?.();
     const forwardMessage = deps.foreignOwnedUpdateForwarder?.forwardMessage;
@@ -7401,7 +5092,6 @@ export function createTelegramInboundRouteRuntime<
     // Issuance is durable before the RPC: an unacknowledged temporary-tab Forward never becomes another dispatch grant,
     // even after restart. Any refusal or publication failure sends nothing and keeps the input held.
     if (
-      !recordForwardAcceptance &&
       isTemporaryReroute(pending) &&
       !published &&
       !issueTemporaryThreadForward(pending, ctx)
@@ -7410,7 +5100,7 @@ export function createTelegramInboundRouteRuntime<
         pending.phase = { kind: "forward-unknown" };
       return false;
     }
-    if (!recordForwardAcceptance && isTemporaryReroute(pending))
+    if (isTemporaryReroute(pending))
       pending.phase = { kind: "forward-unknown" };
     const outcomes = await Promise.allSettled(
       messages.map((message) =>
@@ -7434,16 +5124,8 @@ export function createTelegramInboundRouteRuntime<
         outcome?.status === "fulfilled" &&
         outcome.value.status === "accepted"
       ) {
-        // Restore publishes acceptance before reporting completion; cleanup still waits for journal disposition.
-        const expectedSource = recordForwardAcceptance?.(
-          pending.messages[index],
-          outcome.value.delivery,
-        );
         assertExecutionCurrent?.();
-        Updates.reportTelegramUpdateCompleted(
-          pending.messages[index],
-          expectedSource,
-        );
+        Updates.reportTelegramUpdateCompleted(pending.messages[index]);
         return false;
       }
       if (outcome?.status === "rejected") {
@@ -7505,7 +5187,7 @@ export function createTelegramInboundRouteRuntime<
     });
     const current = () => {
       if (!lost) lost = !(base() && originalsCurrent() && !hasPendingRerouteForTarget(target) &&
-        !isRerouteTargetProtected(target, undefined, entry) && base());
+        !isRerouteTargetProtected(target, entry) && base());
       return !lost;
     };
     const authority = { ...cap.authority, sessionGeneration: generation, isCurrent: current };
@@ -7647,7 +5329,7 @@ export function createTelegramInboundRouteRuntime<
         if (!cancelledCurrent()) return;
         entry = cap.adopt(entry);
         if (!entry || !cap.isCurrent()) return;
-        if (isRerouteTargetProtected(target, undefined, entry) && deps.recoverTemporaryThreadDeadQueueOwners &&
+        if (isRerouteTargetProtected(target, entry) && deps.recoverTemporaryThreadDeadQueueOwners &&
             store.inspectTemporaryThreadTarget(entry, cap.authority)?.kind === "temporary") {
           const inputs = Threads.getTelegramTemporaryThreadInputs(entry);
           const removed = deps.recoverTemporaryThreadDeadQueueOwners(
@@ -7659,7 +5341,7 @@ export function createTelegramInboundRouteRuntime<
             { phase: "temporary-thread-dead-owner-recovery", removedUpdateCount: removed });
         }
         // Recovery is not deletion authority: recapture every ordinary protection after the journal CAS.
-        if (!cap.isCurrent() || isRerouteTargetProtected(target, undefined, entry)) return;
+        if (!cap.isCurrent() || isRerouteTargetProtected(target, entry)) return;
         const issued = store.issueTemporaryThreadCleanup(entry, cap.authority);
         if (!issued || !cap.isCurrent()) return;
         const issuedEntry = issued.entry;
@@ -8047,7 +5729,7 @@ export function createTelegramInboundRouteRuntime<
         record.target.threadId === message.message_thread_id,
     );
   };
-  /** New-world restart: forget previous-instance Restore/temporary state, then one silent delete per positively disposable tab. */
+  /** New-world restart: forget previous-instance Live Rebind and temporary metadata, then try each positively disposable tab once. */
   const forgetPreviousWorld = async (
     input: Updates.TelegramHeldSourcePreparation<TContext>,
     captureTransport?: (ctx: TContext) => (() => boolean) | undefined,
@@ -8123,8 +5805,7 @@ export function createTelegramInboundRouteRuntime<
             preserved,
           );
           if (!forgotten) return;
-          result.forgotten =
-            forgotten.operations.length + forgotten.temporaryThreads.length;
+          result.forgotten = forgotten.temporaryThreads.length;
           for (const entry of disposable) {
             const target = entry.target!;
             if (!cap.isCurrent() || !deps.callApi) break;
@@ -8144,15 +5825,7 @@ export function createTelegramInboundRouteRuntime<
                 .some(
                   (record) => record.status === "active" && same(record.target),
                 ) ||
-              cap.store
-                .listTemporaryThreads()
-                .some((entry) => same(entry.target)) ||
-              cap.store
-                .list()
-                .some(
-                  ({ request }) =>
-                    same(request.target) || same(request.binding.target),
-                )
+              cap.store.listTemporaryThreads().some((entry) => same(entry.target))
             )
               continue;
             try {
@@ -9231,19 +6904,13 @@ export function createTelegramInboundRouteRuntime<
       );
       return true;
     }
-    if (
-      pending.workspaceRestore &&
-      (!restoreWorkspace ||
-        !parsed.useNewSlot ||
-        pending.workspaceRestore.record.target.threadId !== parsed.threadId)
-    ) {
-      await deps.answerCallbackQuery(query.id, "Restore is already chosen");
-      return true;
-    }
     if (pending.phase.kind === "cleanup") {
-      const cleanupComplete = await retryPendingRerouteCleanup(
-        pending.phase.cleanup,
+      const cleanup = pending.phase.cleanup;
+      const cleanupComplete = await closeReroutedUnboundTopic(
+        cleanup.target,
+        cleanup.messageId,
         assertExecutionCurrent,
+        cleanup.temporaryThread,
       );
       if (!cleanupComplete) {
         await deps.answerCallbackQuery(
@@ -9262,11 +6929,7 @@ export function createTelegramInboundRouteRuntime<
       );
       return true;
     }
-    if (
-      !pending.workspaceRestore &&
-      isTemporaryReroute(pending) &&
-      isTemporaryThreadForwardIssued(pending)
-    ) {
+    if (isTemporaryReroute(pending) && isTemporaryThreadForwardIssued(pending)) {
       await deps.answerCallbackQuery(
         query.id,
         "Delivery unconfirmed; not resending",
@@ -9275,7 +6938,6 @@ export function createTelegramInboundRouteRuntime<
     }
     const record =
       pending.liveRebind?.record ??
-      pending.workspaceRestore?.record ??
       getTelegramRoutableThreadRecords(
         deps.threadStore.list(),
         deps.getLiveThreadTargets?.(),
@@ -9311,7 +6973,6 @@ export function createTelegramInboundRouteRuntime<
         pending.phase = {
           kind: "cleanup",
           cleanup: {
-            kind: "unbound",
             target: sourceTarget,
             ...(typeof sourceMessageId === "number"
               ? { messageId: sourceMessageId }
@@ -9352,33 +7013,14 @@ export function createTelegramInboundRouteRuntime<
     if (
       parsed.useNewSlot &&
       sourceTarget &&
-      !pending.workspaceRestore &&
       !pending.liveRebind &&
       isRerouteTargetProtected(
         sourceTarget,
-        undefined,
         pending.temporaryThread ?? findCreatedTemporaryThread(sourceTarget),
         pending,
       )
     ) {
       await deps.answerCallbackQuery(query.id, "This tab already has a Pi");
-      return true;
-    }
-    // Restore has one controller. Without it or its negotiated authority, refuse before selection so the chooser keeps
-    // its other routes and Cancel.
-    const useLiveRebind =
-      !!pending.liveRebind || deps.hasWorkspaceLiveRebindAuthority?.() === true;
-    if (
-      parsed.useNewSlot &&
-      sourceTarget &&
-      !pending.workspaceRestore &&
-      !useLiveRebind &&
-      (!restoreWorkspace || deps.hasWorkspaceRestoreAuthority?.() !== true)
-    ) {
-      await deps.answerCallbackQuery(
-        query.id,
-        "Restore unavailable; the message is kept",
-      );
       return true;
     }
     const currentInstanceId = deps.getCurrentInstanceId?.();
@@ -9416,105 +7058,6 @@ export function createTelegramInboundRouteRuntime<
       );
       return true;
     }
-    // Unsupported live selections never freeze input or borrow legacy Restore/Forward dispatch.
-    const liveTemplate =
-      pending.liveRebind?.template ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindTemplate(pending.messages)
-        : undefined);
-    const liveContinue =
-      pending.liveRebind?.continueCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindContinue(pending.messages)
-        : undefined);
-    const liveMenu =
-      pending.liveRebind?.menuCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindMenu(pending.messages)
-        : undefined);
-    const liveAbort =
-      pending.liveRebind?.abortCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindAbort(pending.messages)
-        : undefined);
-    const liveNext =
-      pending.liveRebind?.nextCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindNext(pending.messages)
-        : undefined);
-    const liveStop =
-      pending.liveRebind?.stopCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindStop(pending.messages)
-        : undefined);
-    const liveHelp =
-      pending.liveRebind?.helpCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindHelp(pending.messages)
-        : undefined);
-    const liveName =
-      pending.liveRebind?.nameCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindName(pending.messages)
-        : undefined);
-    const liveConfirmation =
-      pending.liveRebind?.confirmationCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindConfirmation(pending.messages)
-        : undefined);
-    const liveExtension =
-      pending.liveRebind?.extensionCommand ??
-      (parsed.useNewSlot && useLiveRebind && pending.dispatchKind === "command"
-        ? getLiveRebindExtension(pending.messages)
-        : undefined);
-    // Albums enter through prompt coalescing, but a producer command cannot borrow that admission mode.
-    const groupedExtension =
-      pending.messages.length > 1 &&
-      Commands.findTelegramExtensionCommand(
-        parseInputCommand(pending.messages)?.name,
-      );
-    const groupedFollowerCommand =
-      record.owner?.kind === "manual-follower" &&
-      pending.messages.length > 1 &&
-      parseInputCommand(pending.messages);
-    // Follower syntax is shared; prepareLiveSelection asks the recipient's registry before freezing or saving.
-    const selectedFollowerCommand =
-      record.owner?.kind === "manual-follower" &&
-      pending.messages.length === 1 &&
-      parseInputCommand(pending.messages);
-    if (
-      parsed.useNewSlot &&
-      useLiveRebind &&
-      (deps.hasWorkspaceLiveRebindAuthority?.() !== true ||
-        groupedExtension ||
-        groupedFollowerCommand ||
-        (pending.dispatchKind === "command" &&
-          (record.owner?.kind === "leader"
-            ? !liveTemplate &&
-              !liveContinue &&
-              !liveMenu &&
-              !liveAbort &&
-              !liveNext &&
-              !liveStop &&
-              !liveHelp &&
-              !liveName &&
-              !liveConfirmation &&
-              !liveExtension
-            : !selectedFollowerCommand)) ||
-        !deps.runWorkspaceOperation ||
-        !deps.workspaceRestoreRecipient ||
-        (record.owner?.kind === "leader"
-          ? record.instanceId !== currentInstanceId ||
-            !deps.setCurrentLeaderIdentity
-          : record.owner?.kind !== "manual-follower" ||
-            !deps.workspaceRestoreRecipient.liveFollower))
-    ) {
-      await deps.answerCallbackQuery(
-        query.id,
-        "Live rebind is unavailable for this input or recipient. The message stays pending",
-      );
-      return true;
-    }
     // Freeze only a validated actual destination, inside the same admission as its effect. Menu browsing,
     // unavailable recipients and refused Restore capability never turn a waiting source into a selected grant.
     const selectPendingDestination = async (): Promise<boolean> => {
@@ -9539,21 +7082,32 @@ export function createTelegramInboundRouteRuntime<
       pending.pauseExpiry?.();
       return true;
     };
-    if (parsed.useNewSlot && sourceTarget && useLiveRebind) {
+    if (parsed.useNewSlot) {
+      const liveChoice = deps.hasWorkspaceLiveRebindAuthority?.() === true
+        ? pending.liveRebind?.choice ?? chooseLiveRebind(pending, record)
+        : undefined;
+      if (
+        !sourceTarget ||
+        !liveChoice ||
+        !deps.runWorkspaceOperation ||
+        !deps.workspaceRestoreRecipient ||
+        (record.owner?.kind === "leader"
+          ? record.instanceId !== currentInstanceId ||
+            !deps.setCurrentLeaderIdentity
+          : record.owner?.kind !== "manual-follower" ||
+            !deps.workspaceRestoreRecipient.liveFollower)
+      ) {
+        await deps.answerCallbackQuery(
+          query.id,
+          "Live rebind is unavailable for this input or recipient. The message stays pending",
+        );
+        return true;
+      }
       const selection: NonNullable<PendingUnboundReroute["liveRebind"]> =
         pending.liveRebind ?? {
           record: structuredClone(record),
           messages: [...pending.messages],
-          template: liveTemplate,
-          continueCommand: liveContinue,
-          menuCommand: liveMenu,
-          abortCommand: liveAbort,
-          nextCommand: liveNext,
-          stopCommand: liveStop,
-          helpCommand: liveHelp,
-          nameCommand: liveName,
-          confirmationCommand: liveConfirmation,
-          extensionCommand: liveExtension,
+          choice: liveChoice,
         };
       const current = () => {
         try {
@@ -9592,7 +7146,7 @@ export function createTelegramInboundRouteRuntime<
         if (current()) outcome = await selection.coordinator.advance();
         const completionTimeoutMs = deps.liveRebindCommandCompletionTimeoutMs ?? 0;
         if (outcome === "unknown" && !selection.commandCompletionWaited && selection.record.owner?.kind === "leader" &&
-          (selection.helpCommand || selection.menuCommand || selection.abortCommand || selection.nextCommand || selection.stopCommand) &&
+          ["help", "menu", "abort", "next", "stop"].includes(selection.choice.kind) &&
           Number.isFinite(completionTimeoutMs) && completionTimeoutMs > 0 &&
           selection.coordinator.observeCommandCompletion() !== undefined) {
           selection.commandCompletionWaited = true;
@@ -9666,156 +7220,41 @@ export function createTelegramInboundRouteRuntime<
           : cleanupRow.cleanup === "unknown" || cleanupRow.cleanup === "issued" ? "old-Thread removal unconfirmed; deletion will not repeat"
             : cleanupRow.cleanup === "failed" ? "old-Thread removal failed" : "old-Thread removal was not issued"
         : undefined;
-      const commandDisposed = !!(selection.extensionCommand && selection.extensionKind !== "generated-prompt" || selection.nameCommand ||
-        selection.confirmationCommand || selection.helpCommand || selection.stopCommand || selection.nextCommand ||
-        selection.menuCommand || selection.abortCommand || selection.coordinator?.selectedCommandReference());
+      const { choice } = selection;
+      const commandDetail = (() => {
+        switch (choice.kind) {
+          case "extension": return selection.extensionKind === "generated-prompt"
+            ? undefined : "reply delivery and old-Thread cleanup are not confirmed";
+          case "name": return choice.command.args.trim()
+            ? "title/reply delivery and old-Thread cleanup are not confirmed"
+            : "name-dialog publication was handled, not title change or old-Thread cleanup";
+          case "confirmation": return `confirmation delivery and actual ${choice.command.name === "new" ? "session replacement" : "compaction"} or old-Thread cleanup are not confirmed`;
+          case "help": return "menu/sync delivery and old-Thread cleanup are not confirmed";
+          case "stop": return "abort settlement, reply delivery and old-Thread cleanup are not confirmed";
+          case "next": return "queue dispatch, transition notices and old-Thread cleanup are not confirmed";
+          case "menu": case "abort": return `${choice.kind === "menu" ? "menu" : "reply"} delivery and old-Thread cleanup are not confirmed`;
+          default: return selection.coordinator?.selectedCommandReference()
+            ? "recipient command effects and old-Thread cleanup are not confirmed" : undefined;
+        }
+      })();
       // The tab now belongs to the rebound thread; only the one-shot chooser message goes.
       await finalizePendingReroute(
         parsed.rerouteId,
         pending,
         query,
-        cleanupResult
-          ? commandDisposed ? `Command source disposal confirmed; ${cleanupResult}; delivery and follow-on effects remain independent`
-            : `Input queued in the rebound Thread; ${cleanupResult}`
-          : selection.extensionKind === "generated-prompt"
-          ? "Input queued in the rebound Thread; old-Thread cleanup is scheduled, not confirmed"
-          : selection.extensionCommand
-            ? "Command source disposal confirmed; reply delivery and old-Thread cleanup are not confirmed"
-            : selection.nameCommand
-              ? selection.nameCommand.args.trim()
-                ? "Command source disposal confirmed; title/reply delivery and old-Thread cleanup are not confirmed"
-                : "Command source disposal confirmed; name-dialog publication was handled, not title change or old-Thread cleanup"
-              : selection.confirmationCommand
-                ? `Command source disposal confirmed; confirmation delivery and actual ${selection.confirmationCommand.name === "new" ? "session replacement" : "compaction"} or old-Thread cleanup are not confirmed`
-                : selection.helpCommand
-                  ? "Command source disposal confirmed; menu/sync delivery and old-Thread cleanup are not confirmed"
-                  : selection.stopCommand
-                    ? "Command source disposal confirmed; abort settlement, reply delivery and old-Thread cleanup are not confirmed"
-                    : selection.nextCommand
-                      ? "Command source disposal confirmed; queue dispatch, transition notices and old-Thread cleanup are not confirmed"
-                      : selection.menuCommand || selection.abortCommand
-                        ? `Command source disposal confirmed; ${selection.menuCommand ? "menu" : "reply"} delivery and old-Thread cleanup are not confirmed`
-                        : selection.coordinator?.selectedCommandReference()
-                          ? "Command source disposal confirmed; recipient command effects and old-Thread cleanup are not confirmed"
-                          : "Input queued in the rebound Thread; old-Thread cleanup is scheduled, not confirmed",
+        commandDetail
+          ? `Command source disposal confirmed; ${cleanupResult ? `${cleanupResult}; delivery and follow-on effects remain independent` : commandDetail}`
+          : `Input queued in the rebound Thread; ${cleanupResult ?? "old-Thread cleanup is scheduled, not confirmed"}`,
         assertExecutionCurrent,
         true,
       );
       return true;
     }
-    if (
-      !parsed.useNewSlot &&
-      isTemporaryReroute(pending) &&
-      !resolvePendingRerouteForwardSource(pending)
-    ) {
+    if (isTemporaryReroute(pending) && !resolvePendingRerouteForwardSource(pending)) {
       await deps.answerCallbackQuery(query.id, "Source copy unavailable; not routing");
       return true;
     }
     if (!(await selectPendingDestination())) return true;
-    if (parsed.useNewSlot && sourceTarget && restoreWorkspace) {
-      const selection = (pending.workspaceRestore ??= {
-        operationId: `restore-${randomBytes(16).toString("hex")}`,
-        record: structuredClone(record),
-        messages: [...pending.messages],
-      });
-      let active = true;
-      // Delivery proof for the toast only; chooser retirement still waits for the positive settlement that follows.
-      let delivered = false;
-      const ownerUserId = deps.configStore.getAllowedUserId();
-      const leaderEpoch = deps.getCurrentLeaderEpoch?.();
-      const admissionScope = deps.getAdmissionScope?.();
-      const journalBinding = deps.getAdmissionJournalBinding?.();
-      const selectionCurrent = (): boolean => {
-        try {
-          assertExecutionCurrent();
-        } catch {
-          return false;
-        }
-        return (
-          ownerUserId === query.from.id &&
-          deps.configStore.getAllowedUserId() === ownerUserId &&
-          deps.getCurrentLeaderEpoch?.() === leaderEpoch &&
-          deps.getAdmissionScope?.() === admissionScope &&
-          deps.getAdmissionJournalBinding?.() === journalBinding &&
-          deps.isContextActive?.(ctx) !== false &&
-          pendingUnboundReroutes.get(parsed.rerouteId) === pending &&
-          pending.workspaceRestore === selection
-        );
-      };
-      const current = (): boolean => active && selectionCurrent();
-      const assertRestoreCurrent = (): void => {
-        assertExecutionCurrent();
-        if (!current()) throw new Error("Stale Workspace Restore callback.");
-      };
-      try {
-        await restoreWorkspace({
-          operationId: selection.operationId,
-          record: structuredClone(selection.record),
-          target: { ...sourceTarget },
-          messages: [...selection.messages],
-          ctx,
-          isCurrent: current,
-          async dispatch(
-            recipient,
-            isRecipientCurrent,
-            recordForwardAcceptance,
-            recordLocalAcceptance,
-          ) {
-            const assertRecipientCurrent = (): void => {
-              assertRestoreCurrent();
-              if (!isRecipientCurrent())
-                throw new Error(
-                  "Workspace Restore recipient authority changed.",
-                );
-            };
-            assertRecipientCurrent();
-            if (recipient.kind === "leader") {
-              if (recipient.instanceId !== currentInstanceId) return false;
-              const routed = cloneTelegramMessagesForThread(
-                pending.messages,
-                sourceTarget.threadId,
-              );
-              const messages =
-                pending.dispatchKind === "command"
-                  ? routed.map((message, index) =>
-                      Updates.bindTelegramUpdateCompletionAcceptance(
-                        message,
-                        () => recordLocalAcceptance(pending.messages[index]!),
-                      ),
-                    )
-                  : routed;
-              await dispatchPendingRerouteMessages(pending, messages, ctx);
-              assertRecipientCurrent();
-              delivered = true;
-              await releaseAllTabCopiesIntoSurvivingTab(pending);
-              return true;
-            }
-            const forwarded = await forwardPendingRerouteMessages(
-              pending,
-              recipient.instanceId,
-              sourceTarget.threadId,
-              ctx,
-              assertRecipientCurrent,
-              recordForwardAcceptance,
-            );
-            if (forwarded) {
-              delivered = true;
-              await releaseAllTabCopiesIntoSurvivingTab(pending);
-            }
-            return forwarded;
-          },
-        });
-      } finally {
-        active = false;
-      }
-      assertExecutionCurrent();
-      if (!selectionCurrent()) return true;
-      await deps.answerCallbackQuery(
-        query.id,
-        delivered ? "Restored" : "Restore unconfirmed; not resending",
-      );
-      return true;
-    }
     let assertRerouteCurrent = assertExecutionCurrent;
     if (isTemporaryReroute(pending)) {
       const confirmed = await publishPendingRerouteCopies(pending, record, ctx, assertExecutionCurrent,
@@ -9867,8 +7306,9 @@ export function createTelegramInboundRouteRuntime<
     const localMessages = pending.rerouteCopies
       ? cloneTelegramMessagesForThread(pending.messages, parsed.threadId, pending.rerouteCopies.bySourceUpdateId)
       : reroutedMessages;
-    const command = pending.dispatchKind === "command"
-      ? getLiveRebindMenu(localMessages) ?? getLiveRebindHelp(localMessages) : undefined;
+    const candidate = pending.dispatchKind === "command" && localMessages.length === 1
+      ? parseInputCommand(localMessages) : undefined;
+    const command = candidate && classifyStagedMenu(Commands.buildTelegramCommandAction(candidate.name)) ? candidate : undefined;
     const completion = pending.rerouteCopies && command
       ? Updates.prepareTelegramDeferredSourceCompletion(pending.messages[0]) : undefined;
     if (command && completion) {
@@ -12912,10 +10352,12 @@ export function createTelegramInboundRouteRuntime<
     shouldReviewHistoricalInput,
     shouldHoldPendingInput,
     forgetPreviousWorld,
-    beforeQueueReceiptPublished,
-    onQueueReceiptCommitted,
-    onQueueReceiptCompleted,
-    onUpdateCompleted,
+    prepareHeldQueueReceipt: commandHandler.prepareHeldQueueReceipt,
+    onTemporaryInputCompleted(updateIds, ctx, journalBindingKey) {
+      if (!journalBindingKey) return;
+      for (const updateId of updateIds)
+        retireCompletedTemporaryThread(updateId, ctx, journalBindingKey);
+    },
     prepareHeldCommand: commandHandler.prepareHeldCommand,
     canPrepareHeldCommand: commandHandler.canPrepareHeldCommand,
     onSessionSettled,
@@ -12925,14 +10367,6 @@ export function createTelegramInboundRouteRuntime<
     prepareLiveRebindFollowerCleanup,
     issueLiveRebindLeaderCleanup,
     issueLiveRebindFollowerCleanup,
-    onWorkspaceRestoreRecipientObserved(follower, isCurrent, ctx) {
-      if (ctx !== undefined)
-        return observeRestoreSettlement(
-          { kind: "recipient", follower, isCurrent },
-          ctx,
-        );
-      return undefined;
-    },
     continueLiveRebindPrompt,
     async waitForRestoreSettlement() {
       await Promise.all([...restoreSettlementTasks]);

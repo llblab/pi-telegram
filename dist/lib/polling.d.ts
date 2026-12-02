@@ -336,10 +336,8 @@ export interface TelegramPollingBatchAdmissionResult {
 }
 export interface TelegramPollingBatchAdmissionDeps<TUpdate extends TelegramUpdate> extends TelegramRuntimeEventRecorderPort {
     updates: readonly TUpdate[];
-    config: TelegramPollingConfig;
     appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number) => MaybePromise<unknown>;
     getAcceptedThroughUpdateId?: () => number | undefined;
-    persistConfig: (config: TelegramPollingConfig) => Promise<void>;
     signalWorker: () => void;
     onPhaseChange?: (phase: TelegramPollingWorkPhase, currentUpdateId?: number) => void;
 }
@@ -358,7 +356,6 @@ export interface TelegramPollLoopTransportPorts<TUpdate extends TelegramUpdate> 
     getUpdatesRequestBudgetMs?: (body: Record<string, unknown>) => number;
     /** @internal Opt-in, synchronous and fail-closed; runs before response/cursor/phase/append callbacks. No scope may escape. */
     onFirstUpdateBatch?: (scope: Readonly<TelegramPollingFirstObservation<TUpdate>>) => void;
-    persistConfig: (config: TelegramPollingConfig) => Promise<void>;
     appendUpdateBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number) => MaybePromise<unknown>;
     getAcceptedThroughUpdateId?: () => number | undefined;
     getJournalEntryCount: () => number;

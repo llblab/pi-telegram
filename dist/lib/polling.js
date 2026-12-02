@@ -236,7 +236,6 @@ export function createTelegramPollingControllerRuntime(deps) {
             getUpdates: deps.getUpdates,
             getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs,
             onFirstUpdateBatch: deps.onFirstUpdateBatch,
-            persistConfig: deps.persistConfig,
             appendUpdateBatch: deps.appendUpdateBatch,
             getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
             getJournalEntryCount: deps.getJournalEntryCount,
@@ -1210,7 +1209,6 @@ export function createTelegramPollLoopRunner(deps) {
         getUpdates: deps.getUpdates,
         getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs,
         onFirstUpdateBatch: deps.onFirstUpdateBatch,
-        persistConfig: deps.persistConfig,
         appendUpdateBatch: deps.appendUpdateBatch,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
         getJournalEntryCount: deps.getJournalEntryCount,
@@ -1401,10 +1399,8 @@ export async function runTelegramPollLoop(deps) {
             currentUpdateId = updates[0]?.update_id;
             await admitTelegramPollingUpdateBatch({
                 updates,
-                config: deps.config,
                 appendBatch: deps.appendUpdateBatch,
                 getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
-                persistConfig: deps.persistConfig,
                 signalWorker: deps.signalUpdateWorker,
                 onPhaseChange: deps.onPhaseChange,
                 recordRuntimeEvent: deps.recordRuntimeEvent,

@@ -86,7 +86,7 @@ import { createTelegramActivityPublicationRuntime } from "../lib/activity.ts";
 import { TelegramApiAuthorityError, TelegramApiCommitUnknownError, assertTelegramApiCallAuthority, createDefaultTelegramBridgeApiRuntime, createTelegramApiClient, createTelegramBridgeApiRuntime, type TelegramApiCallOptions } from "../lib/telegram-api.ts";
 import { createTelegramBusAwareApiRuntime, createTelegramSelectedMenuTextApi } from "../lib/bus-api.ts";
 import { withWorkspaceRestoreFixture } from "./fixtures/workspace.ts";
-import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerRestoreContextGetter, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerWorkspaceRestoreHandler, createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
+import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerTargetContextGetter, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerLiveRebindTarget, createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { createTelegramBusSelectedMenuDeliveryHandler, createTelegramBusLeaderEnvelopeHandler, createTelegramBusLeaderRuntime, createTelegramBusLeaderApiProxy } from "../lib/bus-leader.ts";
 import { createTelegramBusMessageOwnershipRuntime } from "../lib/ownership.ts";
 import { createTelegramFollowerApiCallAuthorizer, createTelegramBusFollowerRegistry, createTelegramBusProtocolIdentity, createTelegramBusLocalServer, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusPreparedCommandSource, createTelegramBusLiveRebindController, getTelegramBusFollowerSocketPath, type TelegramBusEnvelope } from "../lib/bus.ts";
@@ -3440,9 +3440,9 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
           if (plan && (mode === "execute-lost" || mode === "ipc-execute-lost")) { const execute = plan.execute; plan.execute = async () => { await execute(); throw new Error("Execution return lost"); }; }
           return plan;
         } };
-      const targetOwner = createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old", getContextAuthority: () => ({ executor: w.auth.executor,
+      const targetOwner = createTelegramBusFollowerLiveRebindTarget({ instanceId: "old", getContextAuthority: () => ({ executor: w.auth.executor,
         profileBindingKey: "scope", operatorUserId: 7, cwd: "/repo", sessionId: "session", generation: 1, leaderProtocol: protocol }),
-        readRestoreIntent: () => undefined, readLiveRebindIntent: () => w.store.listLiveRebindings()[0], topicTargetStore: w.threads,
+        readLiveRebindIntent: () => w.store.listLiveRebindings()[0], topicTargetStore: w.threads,
         registrationState: { ...registration, setRegistered(...args) { applications++; registration.setRegistered(...args); if (mode === "local-lost") throw new Error("Local reply lost"); } },
         getWorkspaceAdmission: () => createTelegramWorkspaceAdmissionLedger({ path: `${w.path}.status-admission`, profileKey: "scope",
           owner: { processId: process.pid, processBirthId: `${process.pid}:status` }, getProcessLiveness: () => "alive" }) });
@@ -3793,7 +3793,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
         recordRuntimeEvent(_category, error, details) { pruneEvents.push({ phase: typeof details?.phase === "string" ? details.phase : undefined, message: error instanceof Error ? error.message : String(error) }); },
         callApi() { assert.fail("Root runtime must not borrow ordinary proxy"); } }) : undefined;
       const server = { start: () => rootServer ? rootServer.startPolling(f.ctx) : localServer.start(), stop: () => rootServer ? rootServer.stopPolling() : localServer.stop() };
-      const context = createTelegramBusFollowerRestoreContextGetter<typeof f.ctx>({ capability: TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
+      const context = createTelegramBusFollowerTargetContextGetter<typeof f.ctx>({ capability: TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
         isContextCurrent: value => recipientCurrent && value === f.ctx, getSessionId: () => "session", getCwd: () => "/repo", getGeneration: () => sessionGeneration,
         getProfileBindingKey: () => mode === "wire-scope" ? ledger.getProfileKey() : workspace.request.owner.profileKey, getOperatorUserId: () => 7, getAuthenticatedSecret: () => "secret", getLeaderProtocol: stateOwner.getLeaderProtocol,
         getLeaderState: () => ({ kind: "active-elsewhere", lock: { pid: 123, instanceId: "leader", leaderEpoch: "epoch", busSecret: "secret" } }) });
@@ -3828,12 +3828,12 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
         const commands = createTelegramCommandHandlerTargetRuntime(f.deps);
         const beforePreparation = readFileSync(sourceOptions.path, "utf8");
         let rootPlan: ReturnType<typeof commands.prepareHeldCommand>, rootPreparations = 0, rootGetters = 0;
-        const targetOwner = rootMode ? createTelegramBusFollowerWorkspaceRestoreHandler({ instanceId: "old",
-          getContextAuthority: createTelegramBusFollowerRestoreContextGetter<typeof f.ctx>({ capability: "live-thread-rebind-apply-v1",
+        const targetOwner = rootMode ? createTelegramBusFollowerLiveRebindTarget({ instanceId: "old",
+          getContextAuthority: createTelegramBusFollowerTargetContextGetter<typeof f.ctx>({ capability: "live-thread-rebind-apply-v1",
             isContextCurrent: value => recipientCurrent && value === f.ctx, getSessionId: () => "session", getCwd: () => "/repo", getGeneration: () => sessionGeneration,
             getProfileBindingKey: ledger.getProfileKey, getOperatorUserId: () => 7, getAuthenticatedSecret: () => "secret", getLeaderProtocol: stateOwner.getLeaderProtocol,
             getLeaderState: () => ({ kind: "active-elsewhere", lock: { pid: 123, instanceId: "leader", leaderEpoch: "epoch", busSecret: "secret" } }) }),
-          readRestoreIntent: () => undefined, readLiveRebindIntent: () => workspace.store.listLiveRebindings()[0], topicTargetStore: workspace.threads,
+          readLiveRebindIntent: () => workspace.store.listLiveRebindings()[0], topicTargetStore: workspace.threads,
           registrationState: stateOwner, getWorkspaceAdmission: () => ledger }) : undefined;
         const rootCommand = { canPrepareHeldCommand: commands.canPrepareHeldCommand, prepareHeldCommand(...args: Parameters<typeof commands.prepareHeldCommand>) {
           rootPreparations++; rootPlan = commands.prepareHeldCommand(...args);
@@ -5699,9 +5699,6 @@ test("Command admission advances polling while start-menu effects remain unsettl
       if (getUpdatesCalls === 1) return [{ update_id: 1, message }];
       controller.abort();
       throw new DOMException("stop", "AbortError");
-    },
-    persistConfig: async () => {
-      assert.fail("config persistence must not own the polling cursor");
     },
     appendUpdateBatch: (_updates, cursor) => {
       acceptedThroughUpdateId = cursor!;

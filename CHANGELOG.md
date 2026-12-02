@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+## 0.62.0: Live Rebind and Runtime Maintenance
+
+- `Thread transfer`: Live Rebind is the only tab-transfer protocol. It leaves input pending when authority cannot be confirmed. Before upgrading from legacy Workspace Restore, stop all writers and run the offline retirement check. Unresolved legacy records block activation without reset or migration. Remembered tabs for the same Pi session and temporary Forward/Cancel remain supported.
+- `Runtime maintenance`: Share selection declaration and journal segment processing without merging publication, recovery, or custody rules. Keep unpublished Attachment Request wiring inactive.
+- `CI`: Build the package once per Validate shard before typechecking and tests. Share native fixture setup without reducing platform coverage or extending deadlines.
+- `Recovery docs`: Document the offline preparation and refusal rules for a damaged transaction guard separately from the read-only Workspace Restore retirement check.
+
 ## 0.61.3: Routing Cleanup Hotfix
 
 - `Routing cleanup`: After Forward, a temporary tab can finish cleaning up if the recipient briefly queued the message during the final deletion check. The bridge checks again only when it can prove the delete request never left. A lost Telegram reply never causes a second deletion or a replay of the forwarded message.

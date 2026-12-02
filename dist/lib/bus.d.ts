@@ -46,7 +46,6 @@ export declare const TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE: "thread-displa
 export declare const TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT: "directory-display-format-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT: "workspace-follower-auto-connect-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT: "session-replacement-intent-v1";
-export declare const TELEGRAM_BUS_CAPABILITY_WORKSPACE_RESTORE: "workspace-restore-v1";
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
 export declare const TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND: "live-rebind-pre-dispatch-reader-v2";
 /** Shared Workspace decoder understands non-creating, unissued cancelled-orphan intents; no execution/deletion grant. */
@@ -172,20 +171,6 @@ export interface TelegramBusLiveRebindApplyObservation extends Omit<TelegramBusL
         threadId: number;
     };
     slot: string;
-}
-export interface TelegramBusWorkspaceRestoreObservation {
-    operationId: string;
-    recipient: {
-        kind: "follower";
-        instanceId: string;
-        sessionId: string;
-        generation: string;
-    };
-    target: TelegramTarget & {
-        threadId: number;
-    };
-    slot: string;
-    ready: boolean;
 }
 export interface TelegramBusProtocolIdentity {
     protocolVersion: number;
@@ -484,14 +469,6 @@ export type TelegramBusEnvelope = ({
     selectedCommand?: TelegramBusSelectedCommandInput;
     sentAtMs: number;
 } | {
-    kind: "leader.workspaceRestore";
-    requestId: string;
-    recipientInstanceId: string;
-    recipientRegistrationGeneration: string;
-    operationId: string;
-    mode: "apply" | "inspect";
-    sentAtMs: number;
-} | {
     kind: "leader.offerQueueHandoff";
     requestId: string;
     recipientInstanceId: string;
@@ -713,27 +690,6 @@ export declare function listTelegramBusLiveThreadTargets(input: {
     leaderTarget?: TelegramTarget;
     followers: readonly TelegramBusFollowerView[];
 }): TelegramTarget[];
-/** Caller owns the durable one-shot apply grant. Inspections never grant another apply. */
-export declare function createTelegramBusWorkspaceRestoreController(deps: {
-    getFollower: (instanceId: string) => TelegramBusFollowerView | undefined;
-    localProtocolIdentity: TelegramBusProtocolIdentity;
-    createRequestId: () => string;
-    getAuthSecret: () => string | undefined;
-    timeoutMs?: number;
-}): (input: {
-    operationId: string;
-    instanceId: string;
-    sessionId: string;
-    slot: string;
-    target: TelegramTarget & {
-        threadId: number;
-    };
-    oldTarget: TelegramTarget & {
-        threadId: number;
-    };
-    mode: "apply" | "inspect";
-    isCurrent: () => boolean;
-}) => Promise<TelegramBusWorkspaceRestoreObservation | undefined>;
 /** Each capability has its own effect boundary; transport retries never replay save/dispatch/disposal. */
 export declare function createTelegramBusLiveRebindController(deps: {
     getFollower(instanceId: string): TelegramBusFollowerView | undefined;
