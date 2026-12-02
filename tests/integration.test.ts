@@ -12856,8 +12856,10 @@ test(witness === "original-ack"
   ? `Production separate OS Restore follower separates original ACK from menu publication (${artifact})`
   : `Production separate OS Restore preserves the chooser across an ownership read gap (${artifact})`, async t => {
   const childRun = async (role: "leader" | "follower", agentDir: string) => {
+    const checkpoint = (phase: string) => process.send?.({ fixtureCheckpoint: phase, pid: process.pid });
     const { readFile } = await import("node:fs/promises");
     const { join } = await import("node:path");
+    checkpoint("domain-imports");
     const base = artifact === "source" ? "./lib/" : "./dist/lib/";
     const suffix = artifact === "source" ? ".ts" : ".js";
     const moduleUrl = (name: string) => new URL(base + name + suffix, import.meta.url).href;
@@ -12869,6 +12871,7 @@ test(witness === "original-ack"
     const PiModel: typeof import("../lib/pi.ts") = await import(moduleUrl("pi"));
     let lockState: { kind: string; pid?: number } | undefined;
     let missLiveOwnership = false, suppressOwnershipObservation = false, missedLiveSamples = 0;
+    checkpoint("install-domain-mocks");
     mock.module(moduleUrl("locks"), { namedExports: { ...LockModel, createTelegramLockRuntime(options: Parameters<typeof LockModel.createTelegramLockRuntime>[0]) {
       const actual = LockModel.createTelegramLockRuntime(options), { getState, owns } = actual;
       actual.getState = () => { const state = getState(); lockState = { kind: state.kind, ...("lock" in state ? { pid: state.lock.pid } : {}) }; return state; };
@@ -12995,7 +12998,9 @@ test(witness === "original-ack"
         return owner;
       },
     } });
+    checkpoint("root-import");
     const extension = (await import(artifact === "source" ? "./index.ts" : "./dist/index.js")).default;
+    checkpoint("root-import-complete");
     const dispatches: unknown[] = [], notices: string[] = [];
     const harness = createRuntimePiHarness({ sendUserMessage(message) { dispatches.push(message); } });
     const ctx = createRuntimeExtensionContext({ cwd: `/native-restore-${role}`,
@@ -14707,6 +14712,7 @@ test(`Production original registration separates mode publication, IPC and ACK (
   const run = async () => {
     const checkpoint = (stage: string) => console.log("registration-phases-checkpoint", stage, performance.now());
     let capturingConnect = false, nativeConnects = 0, nativeWrites = 0, wireReceipts = 0, refusals = 0, locatorLost = false, reenter = false, reentries = 0;
+    const connectCall = Promise.withResolvers<number>();
     let nativeOptions: Parameters<typeof import("../lib/bus.ts").sendTelegramBusLocalEnvelope>[0] | undefined;
     let receiverAuthority: (() => void) | undefined, receiverNativeOptions: Parameters<typeof import("../lib/bus.ts").createTelegramBusLocalServer>[0] | undefined;
     if (phase.startsWith("connect")) await holdNativeConnectEvents({
@@ -14756,6 +14762,7 @@ test(`Production original registration separates mode publication, IPC and ACK (
     sendTelegramBusLocalEnvelope(options: Parameters<typeof BusModel.sendTelegramBusLocalEnvelope>[0]) {
       if (options.envelope.kind !== "follower.register") return BusModel.sendTelegramBusLocalEnvelope(options);
       registrationCalls++;
+      if (phase.startsWith("connect")) connectCall.resolve(performance.now());
       const issuedCallback = options.onRequestIssued;
       nativeOptions = options;
       capturingConnect = true;
@@ -14785,6 +14792,9 @@ test(`Production original registration separates mode publication, IPC and ACK (
         return options.shouldDropResponse?.(request, response) ?? false;
       }, async beforeEndpointPublication() {
         await options.beforeEndpointPublication?.();
+        // A slow follower receiver precedes the governed client call; it is not native connect latency.
+        if (!leaderServer && phase === "connect-profile" && artifact === "source" && !profile)
+          await new Promise(resolve => setTimeout(resolve, 2200));
         if (!leaderServer && phase.startsWith("receiver") && !entered) {
           receiverEndpoint = BusModel.resolveTelegramBusSocketPath(options.socketPath);
           await hold();
@@ -14870,7 +14880,15 @@ test(`Production original registration separates mode publication, IPC and ACK (
       if (phase === "publication") await waitForAsyncCondition(async () => (await events()).some(row => row.details?.phase === "follower-readiness-wait"));
       if (phase.startsWith("ipc")) await waitForAsyncCondition(async () => (await events()).some(row => row.details?.phase === "follower-register-client-retry"));
       if (phase === "ack" || phase === "ack-scope-loss") await waitForCondition(() => prepared === 1 && entered);
-      if (phase.startsWith("receiver") || phase.startsWith("connect")) await waitForCondition(() => entered);
+      if (phase.startsWith("receiver")) await waitForCondition(() => entered);
+      if (phase.startsWith("connect")) {
+        // Receiver startup has its own outer work bound. Count native connect time from the first
+        // registration call, not from command entry; a retry cannot renew this deadline.
+        const startedAt = await Promise.race([connectCall.promise, following.then(() => {
+          throw new Error("Follower command settled before native registration");
+        })]);
+        await waitForCondition(() => entered, Math.max(0, 2000 - (performance.now() - startedAt)));
+      }
       checkpoint("producer-held");
       assert.equal(followerSettled, false); assert.equal(heldCompletions, 0, "The actual producer boundary has not drained");
       assert.equal(registrationCalls, phase === "publication" || phase.startsWith("receiver") ? 0 : 1);
