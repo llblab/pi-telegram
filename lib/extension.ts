@@ -1112,6 +1112,7 @@ export default function (
     generation: deliveryGenerationSeed,
     captureDrain: captureCleanupDrain,
     assistantOutput: {
+      getActiveGuestQueryId: activeTurnRuntime.getGuestQueryId,
       prepareTelegramPreview: previewRuntime.preparePublication,
       authority: {
         getPreferredTarget: proactivePushTargetGetter,

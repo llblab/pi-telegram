@@ -895,6 +895,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         generation: deliveryGenerationSeed,
         captureDrain: captureCleanupDrain,
         assistantOutput: {
+            getActiveGuestQueryId: activeTurnRuntime.getGuestQueryId,
             prepareTelegramPreview: previewRuntime.preparePublication,
             authority: {
                 getPreferredTarget: proactivePushTargetGetter,

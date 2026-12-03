@@ -18616,34 +18616,62 @@ test(`Extension runtime delivers anchored Telegram commentary once before final 
 }
 
 for (const [draftPreviews, activity] of [[false, "thinking"], [true, "quiet"]] as const) {
-test(`Extension runtime delivers the final answer before automatic compaction completes (${activity}, preview ${draftPreviews ? "on" : "off"})`, async (t) => {
+for (const boundary of ["compaction", "follow-up", ...(draftPreviews ? ["media", "guest", "empty"] : [])]) {
+const nativeFollowUp = boundary !== "compaction", media = boundary === "media", guest = boundary === "guest", empty = boundary === "empty";
+const scenario = nativeFollowUp ? `before a native Pi follow-up finishes${media ? " with first-turn media" : guest ? " after a guest query" : empty ? " after an empty stop" : ""}` : "before automatic compaction completes";
+test(`Extension runtime delivers the final answer ${scenario} (${activity}, preview ${draftPreviews ? "on" : "off"})`, async (t) => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const deliveredMarkdown: string[] = [];
+  const replyAnchors: unknown[] = [];
+  const uploads: { method: string; bytes: string; chatId: FormDataEntryValue | null; reply: unknown }[] = [];
+  const synthesized: string[] = [];
+  const guestEdits: unknown[][] = [];
+  const mediaDir = media ? await mkdtemp(join(tmpdir(), "pt-native-follow-up-")) : undefined;
+  let unregisterVoice: (() => void) | undefined;
   let dispatched = false;
   let shutdownContext: ReturnType<typeof createRuntimeExtensionContext> | undefined;
-  const { handlers, commands, pi } = createRuntimePiHarness({ sendUserMessage: () => { dispatched = true; } });
+  const { handlers, commands, tools, pi } = createRuntimePiHarness({ sendUserMessage: () => { dispatched = true; } });
   let getUpdatesCalls = 0;
   const restoreFetch = setTestFetch(async (input, init) => {
     const method = getRuntimeTelegramApiMethod(input);
+    if (media && (method === "sendDocument" || method === "sendVoice")) {
+      const form = init?.body as FormData, part = form.get(method === "sendVoice" ? "voice" : "document") as File;
+      uploads.push({ method, bytes: await part.text(), chatId: form.get("chat_id"), reply: JSON.parse(String(form.get("reply_parameters"))) });
+      return createRuntimeTelegramApiResponse({ message_id: 300 + uploads.length });
+    }
     const body = parseJsonRequestBody(init) ?? {};
     if (method === "deleteWebhook" || method === "setMyCommands" || method === "sendChatAction") return createRuntimeTelegramApiResponse(true);
+    if (guest && method === "answerGuestQuery") {
+      assert.equal(body.guest_query_id, "original-guest");
+      return createRuntimeTelegramApiResponse({ inline_message_id: "original-inline" });
+    }
+    if (guest && method === "editMessageText" && body.rich_message) guestEdits.push([body.inline_message_id, getRuntimeTelegramApiText(body)]);
     if (method === "sendRichMessageDraft" || method === "sendMessageDraft" || method === "editMessageText") return createRuntimeTelegramApiResponse(true);
     if (method === "getUpdates") {
       getUpdatesCalls += 1;
-      if (getUpdatesCalls === 1) return createRuntimeTelegramApiResponse([{ _: "other", update_id: 1, message: { message_id: 10,
-        chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false, first_name: "Test" }, text: "finish then compact" } }]);
+      if (getUpdatesCalls === 1) return createRuntimeTelegramApiResponse([{ _: "other", update_id: 1, ...(guest
+        ? { guest_message: { guest_query_id: "original-guest", message_id: 10, chat: { id: -123, type: "supergroup", title: "Guest" }, from: { id: 77, is_bot: false }, text: "guest question" } }
+        : { message: { message_id: 10, chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false, first_name: "Test" }, text: "first question" } }) }]);
       return await new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError")));
       });
     }
     if (method === "sendRichMessage" || method === "sendMessage") {
       deliveredMarkdown.push(String((body.rich_message as { markdown?: string } | undefined)?.markdown ?? body.text ?? ""));
+      replyAnchors.push(body.reply_parameters);
       return createRuntimeTelegramApiResponse({ message_id: 100 + deliveredMarkdown.length });
     }
     throw new Error(`Unexpected Telegram API method: ${method}`);
   });
   try {
-    await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0,
+    if (mediaDir) {
+      await writeFile(join(mediaDir, "result.bin"), "old-turn-file");
+      const voice = join(mediaDir, "result.ogg");
+      await writeFile(voice, "OggS-fixture");
+      const { registerTelegramVoiceSynthesisProvider } = await import("../api/voice.ts");
+      unregisterVoice = registerTelegramVoiceSynthesisProvider(async text => { synthesized.push(text); return voice; }, { id: "native-follow-up-fixture" });
+    }
+    await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0, ...(media ? { voice: { replyMode: "always" } } : {}),
       assistant: { activity, proactivePush: true, draftPreviews, rendering: "rich" } });
     await writeRuntimeTelegramLocks({});
     (await getRuntimeTelegramExtension())(pi);
@@ -18654,14 +18682,51 @@ test(`Extension runtime delivers the final answer before automatic compaction co
     await commands.get("telegram-connect")?.handler("", idleCtx);
     await waitForRuntimeState(t, "initial prompt dispatch", () => dispatched);
     await handlers.get("agent_start")?.({}, activeCtx);
-    const finalMessage = { role: "assistant", content: [{ type: "text", text: "Final **before compaction**" }] };
-    await handlers.get("message_start")?.({ message: finalMessage }, activeCtx);
-    await handlers.get("message_update")?.({ message: finalMessage, assistantMessageEvent: { type: "text_start", contentIndex: 0, partial: finalMessage } }, activeCtx);
-    await handlers.get("message_update")?.({ message: finalMessage, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Final **before compaction**", partial: finalMessage } }, activeCtx);
-    await handlers.get("message_update")?.({ message: finalMessage, assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "Final **before compaction**", partial: finalMessage } }, activeCtx);
-    await handlers.get("message_update")?.({ message: finalMessage, assistantMessageEvent: { type: "done", reason: "stop", message: finalMessage } }, activeCtx);
-    await handlers.get("message_end")?.({ message: { ...finalMessage, stopReason: "stop" } }, activeCtx);
-    await handlers.get("agent_end")?.({ messages: [{ ...finalMessage, stopReason: "stop" }] }, activeCtx);
+    const completeAnswer = async (text: string) => {
+      const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] };
+      await handlers.get("message_start")?.({ message }, activeCtx);
+      for (const event of [{ type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: text },
+        { type: "text_end", contentIndex: 0, content: text }, { type: "done", reason: "stop", message }])
+        await handlers.get("message_update")?.({ message, assistantMessageEvent: { ...event, partial: message } }, activeCtx);
+      await handlers.get("message_end")?.({ message }, activeCtx);
+      return message;
+    };
+    const first = media ? "Original voice answer" : guest ? "Guest answer" : empty ? "" : "Final **before compaction**";
+    if (mediaDir) {
+      const attach = tools.get("telegram_attach"); assert.ok(attach);
+      await attach.execute("attach-original", { paths: [join(mediaDir, "result.bin")] });
+      assert.deepEqual(uploads, [], "The attachment is queued on the original Telegram turn");
+    }
+    if (nativeFollowUp) await handlers.get("input")?.({ source: "interactive", text: "next question" }, activeCtx);
+    const finalMessage = await completeAnswer(first);
+    if (nativeFollowUp) {
+      const follow = { role: "user", content: [{ type: "text", text: "next question" }] };
+      // Pi dequeues the native follow-up after turn_end without an intervening agent_end or agent_start.
+      await handlers.get("turn_end")?.({ turnIndex: 0, message: finalMessage, toolResults: [], entries: [] }, activeCtx);
+      await handlers.get("message_start")?.({ message: follow }, activeCtx);
+      await handlers.get("message_end")?.({ message: follow }, activeCtx);
+      if (!empty) await waitForRuntimeState(t, "original Telegram reply before the follow-up answer", () => guest ? guestEdits.length > 0 : media ? uploads.length >= 2 : deliveredMarkdown.includes(first));
+      const second = "Local follow-up answer";
+      const nextMessage = await completeAnswer(second);
+      await handlers.get("turn_end")?.({ turnIndex: 1, message: nextMessage, toolResults: [], entries: [] }, activeCtx);
+      await handlers.get("agent_end")?.({ messages: [finalMessage, follow, nextMessage] }, activeCtx);
+      await handlers.get("agent_settled")?.({ aborted: false }, activeCtx);
+      await waitForRuntimeState(t, "connected companion answer", () => deliveredMarkdown.includes(second));
+      const anchor = { message_id: 10, allow_sending_without_reply: true };
+      if (media) {
+        assert.deepEqual(synthesized, [first]);
+        assert.deepEqual(uploads, [
+          { method: "sendDocument", bytes: "old-turn-file", chatId: "77", reply: anchor },
+          { method: "sendVoice", bytes: "OggS-fixture", chatId: "77", reply: null },
+        ]);
+      }
+      assert.deepEqual(guestEdits, guest ? [["original-inline", first]] : []);
+      const noOrdinaryFirst = media || guest || empty;
+      assert.deepEqual(deliveredMarkdown, noOrdinaryFirst ? [second] : [first, second]);
+      assert.deepEqual(replyAnchors, noOrdinaryFirst ? [undefined] : [anchor, undefined]);
+      return;
+    }
+    await handlers.get("agent_end")?.({ messages: [finalMessage] }, activeCtx);
     // Pi runs automatic compaction after agent_end and before agent_settled.
     await handlers.get("session_before_compact")?.({ reason: "threshold", signal: new AbortController().signal }, activeCtx);
     await waitForRuntimeState(t, "final answer while compaction is still running",
@@ -18672,11 +18737,15 @@ test(`Extension runtime delivers the final answer before automatic compaction co
     try {
       if (shutdownContext) await handlers.get("session_shutdown")?.({}, shutdownContext);
     } finally {
+      unregisterVoice?.();
+      if (mediaDir) await rm(mediaDir, { recursive: true, force: true });
       restoreFetch();
       await telegramConfig.restore();
     }
   }
 }, 20_000);
+}
+
 }
 
 test("Extension runtime preserves both busy Next notices through follower queue admission", async (t) => {

@@ -6,12 +6,9 @@ _This file owns unresolved project work only. Completed behavior belongs in `CHA
 
 - [ ] **TOOL-NAMES — Make channel-post operations explicit.** Migrate `telegram_channel_post` → `telegram_channel_post_update` (keep `action: edit | delete`) and `telegram_channel_posts` → `telegram_channel_post_list`. Preserve `telegram_attach`, `telegram_message` and `telegram_bind` as reduced domain–verb names. Advertise canonical names with a compatible legacy-call path; update Skills, injected descriptions, docs, examples, tests and packaged output. Acceptance: channel-post/registration tests prove canonical/legacy parity, unchanged operation/mutation identity and unknown-outcome refusal, without replaying destructive calls or duplicating publication. Listing remains local retained records, not Telegram channel history. This task grants no live posting, reload or release authority.
 
-## 0.62.0 — Live Rebind and runtime maintenance release
+## Completed replies across native Pi follow-ups
 
-- [ ] Obtain fresh passing PR and post-merge Validate for the release correction without skipping jobs or lengthening deadlines. On merged `c7e0756`, Intel macOS domains 2/2 observed `finished` before the busy fixture installed its old-target work. Exercise the actual release transition and a delayed observer; retain the no-delete, terminal not-issued, and settlement-wake checks.
-  - Keep the integration cancellations distinct: 7/8 reported cancellation after native pass 242 without an assertion at the cutoff; 8/8 has a thirty-minute cap annotation, an unavailable job log, no corresponding archive entry or recovery artifact, and no proof of which test ran last. Do not infer a shared cause or reuse prior green checks for the corrected merge SHA.
-- [ ] Complete operator-authorized rollout acceptance for the [Workspace Restore retirement](./docs/multi-instance-bus.md#legacy-workspace-restore-retirement-preflight). Prove writer shutdown, run the read-only check, verify remembered tabs and Live Rebind/Forward/Cancel on the loaded candidate, and preserve accepted work on refusal. Local fixtures cannot authorize loading, state changes, or Telegram effects.
-- [ ] Deliver through the protected `dev` → `main` release route. Keep pushes and tagging with the operator. After the owning Release workflow succeeds for the exact tag commit, verify the published GitHub Release and npm version, `gitHead`, and `latest`.
+- [ ] Qualify the same-run reply boundary against the full suite, including retry, abort, queue controls and session replacement. Review the resulting diff against the original authority, FIFO and no-replay contracts before handing off. Local fixtures are not a loaded release; do not replay historical answers or reload a live instance as part of validation.
 
 ## Historical platform failure attribution
 

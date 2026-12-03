@@ -158,6 +158,7 @@ export interface TelegramActivityRuntime {
     onSessionStart?: () => void;
     recordInputSource: (source: TelegramActivityInputSource) => void;
     onAgentStart: (activeTelegramTarget?: TelegramActivityTarget, replyToMessageId?: number) => void;
+    onNativeFollowUp: () => void;
     onAssistantEvent: (event: TelegramAssistantStreamEvent) => void;
     onAssistantMessageEnd: (stopReason?: string) => void;
     onToolStart: (event: {
