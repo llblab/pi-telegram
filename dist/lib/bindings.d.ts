@@ -167,6 +167,7 @@ export declare function createTelegramAssistantOutputBindingRuntime<TTransportSt
     sender: Parameters<typeof OutboundHandlers.createTelegramAssistantOutputSender<TTransportStamp>>[0];
     waitForActivityIdle?: () => Promise<void>;
     prepareTelegramPreview?: () => Activity.TelegramAssistantOutputPreparation | undefined;
+    getActiveGuestQueryId?: () => string | undefined;
     enqueue?: Activity.TelegramActivityPublicationRuntime["enqueue"];
     recordRuntimeEvent: TelegramRuntimeEventRecorder;
 }): TelegramAssistantOutputBindingRuntime<TTransportStamp>;

@@ -453,7 +453,9 @@ export function createTelegramAssistantOutputBindingRuntime(deps) {
         runtime,
         authority,
         observeEvent(event) {
-            if (event.type === "assistant-segment")
+            // Guest queries have no ordinary chat target. Their own final sender handles the answer;
+            // the missing target is not permission to project it to the connected companion.
+            if (event.type === "assistant-segment" && !deps.getActiveGuestQueryId?.())
                 runtime.accept(event);
         },
     };
@@ -890,7 +892,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
     };
     let pendingFinalPublication;
     const cancelPendingFinalPublication = () => {
-        pendingFinalPublication?.reservation.cancel();
+        pendingFinalPublication?.reservation?.cancel();
         pendingFinalPublication = undefined;
     };
     const recordPublicationFailure = (error) => {
@@ -901,7 +903,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
     const scheduleActiveTurnDelivery = (task) => {
         void publicationRuntime.enqueue(task).catch(recordPublicationFailure);
     };
-    const agentLifecycleHooks = Queue.createTelegramAgentLifecycleHooks({
+    const agentHookDeps = {
         setAbortHandler: Runtime.createTelegramContextAbortHandlerSetter(abort),
         getQueuedItems: telegramQueueStore.getQueuedItems,
         hasPendingDispatch: lifecycle.hasDispatchPending,
@@ -942,8 +944,8 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
             pendingFinalPublication = undefined;
             const matches = pending?.turn === activeTurnRuntime.get();
             if (!matches)
-                pending?.reservation.cancel();
-            const reservation = matches && pending ? pending.reservation : publicationRuntime.reserve();
+                pending?.reservation?.cancel();
+            const reservation = (matches ? pending?.reservation : undefined) ?? publicationRuntime.reserve();
             return {
                 schedule: (task) => {
                     void reservation.publish(task).catch(recordPublicationFailure);
@@ -972,6 +974,17 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
         getActiveToolExecutions: lifecycle.getActiveToolExecutions,
         setActiveToolExecutions: lifecycle.setActiveToolExecutions,
         triggerPendingModelSwitchAbort: modelSwitchController.triggerPendingAbort,
+    };
+    const agentLifecycleHooks = Queue.createTelegramAgentLifecycleHooks(agentHookDeps);
+    // Finish the Telegram reply, not the enclosing agent run. Its abort, tools, typing and queue stay live.
+    const deliverBeforeNativeFollowUp = Queue.createTelegramAgentEndHook({
+        ...agentHookDeps,
+        resetRuntimeState() {
+            activeTurnRuntime.clear();
+            activityRuntime.onNativeFollowUp();
+        },
+        waitForTypingIdle: undefined,
+        requestDeferredDispatchNextQueuedTelegramTurn() { },
     });
     const agentStartWithDedupReset = Lifecycle.createAgentStartDedupHook(agentLifecycleHooks.onAgentStart, Replies.resetTransportReplyDedup, scheduleActiveTurnDelivery);
     let uiPromptActive = false;
@@ -1186,6 +1199,19 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
         async onMessageStart(event, ctx) {
             if (!isSessionContextActive(ctx))
                 return;
+            const pending = pendingFinalPublication;
+            if (event.message.role === "user" && pending?.completedAnswer && pending.turn === activeTurnRuntime.get()) {
+                try {
+                    await deliverBeforeNativeFollowUp({ messages: [] }, ctx, pending.completedAnswer);
+                }
+                finally {
+                    // Equal-text suppression may need no publication task; don't leave its FIFO slot blocking the next answer.
+                    if (pendingFinalPublication === pending)
+                        cancelPendingFinalPublication();
+                }
+                if (!isSessionContextActive(ctx))
+                    return;
+            }
             await messageActivityHooks.onMessageStart(event, ctx);
         },
         async onMessageUpdate(event, ctx) {
@@ -1203,25 +1229,29 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
                 previewRuntime.seal();
                 activityRuntime.onAssistantMessageEnd(event.message.stopReason);
             }
-            if (event.message.role !== "assistant" ||
-                event.message.stopReason === "toolUse" ||
-                event.message.stopReason === "aborted")
+            if (event.message.role !== "assistant")
                 return;
             const turn = activeTurnRuntime.get();
-            if (!turn || turn.guestQueryId || pendingFinalPublication?.turn === turn)
+            if (!turn)
                 return;
-            cancelPendingFinalPublication();
-            const assistant = Replies.extractLatestAssistantMessageText([
-                event.message,
-            ]);
-            if (!assistant.text &&
-                assistant.stopReason !== "error" &&
-                turn.queuedAttachments.length === 0)
+            if (pendingFinalPublication?.turn !== turn)
+                cancelPendingFinalPublication();
+            const reason = event.message.stopReason;
+            if (reason === "aborted" || reason === "toolUse") {
+                if (pendingFinalPublication)
+                    pendingFinalPublication.completedAnswer = undefined;
                 return;
-            pendingFinalPublication = {
-                turn,
-                reservation: publicationRuntime.reserve(),
-            };
+            }
+            const assistant = Replies.extractLatestAssistantMessageText([event.message]);
+            const reserve = !turn.guestQueryId && (!!assistant.text || reason === "error" || turn.queuedAttachments.length > 0);
+            // A guest answer and an empty stop still close the original input. Neither needs to reserve
+            // a spot in the ordinary reply FIFO merely to keep the next user's answer out of that turn.
+            if (!reserve && reason !== "stop" && !pendingFinalPublication)
+                return;
+            const pending = pendingFinalPublication ??= { turn };
+            if (reserve)
+                pending.reservation ??= publicationRuntime.reserve();
+            pending.completedAnswer = reason === "stop" ? (assistant.text ? assistant : pending.completedAnswer ?? assistant) : undefined;
         },
         onUiPromptStart(event, ctx) {
             if (!isSessionContextActive(ctx))
@@ -1249,6 +1279,8 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
                 cancelPendingFinalPublication();
                 return;
             }
+            if (!pendingFinalPublication?.reservation)
+                pendingFinalPublication = undefined;
             activityRuntime.onAgentEnd();
             await agentLifecycleHooks.onAgentEnd(event, ctx);
         },

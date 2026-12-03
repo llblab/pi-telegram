@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## 0.62.1: Follow-up Reply Delivery Hotfix
+
+- `Reply delivery`: When Pi starts a follow-up in the same run, the bridge now sends the completed Telegram answer instead of replacing it with the next answer. The first reply keeps its prompt, files and voice settings. The follow-up uses the current companion target without quoting the old prompt, even if the first answer was empty.
+- `Guest replies`: Guest Mode sends the answer through the guest query rather than also posting it in the connected companion chat.
+
 ## 0.62.0: Live Rebind and Runtime Maintenance
 
 - `Thread transfer`: Live Rebind is the only tab-transfer protocol. It leaves input pending when authority cannot be confirmed. Before upgrading from legacy Workspace Restore, stop all writers and run the offline retirement check. Unresolved legacy records block activation without reset or migration. Remembered tabs for the same Pi session and temporary Forward/Cancel remain supported.

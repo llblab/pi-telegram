@@ -1385,25 +1385,26 @@ test(`Activity publication preserves cross-turn order with ${route}${replaceAuth
 });
 }
 
-test("Assistant output binding composes admission, delivery, and observation", async () => {
-  const sent: string[] = [];
-  const order: string[] = [];
+test("Assistant output binding routes a same-run native follow-up to its own authorized Thread", async () => {
+  const sent: unknown[][] = [];
+  let threadId = 42, generation = "first";
+  const blocked = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  let hold = false;
   const binding = createTelegramAssistantOutputBindingRuntime({
     authority: {
-      getPreferredTarget: () => ({ chatId: 7, threadId: 42 }),
+      getPreferredTarget: () => ({ chatId: 7, threadId }),
       getFallbackChatId: () => 7,
       getTransportStamp: () => "stamp-1",
       isTransportStampActive: (stamp) => stamp === "stamp-1",
-      ownsDirect: () => true,
-      getDirectEpoch: () => 1,
-      isFollowerRegistered: () => false,
-      getFollowerGeneration: () => undefined,
+      ownsDirect: () => false,
+      getDirectEpoch: () => undefined,
+      isFollowerRegistered: () => true,
+      getFollowerGeneration: () => generation,
     },
     sender: {
-      sendMessage: async () => ({ message_id: 1 }),
+      sendMessage: async () => assert.fail("Unexpected plain send"),
       sendRichMessage: async (body) => {
-        order.push("send");
-        sent.push(body.rich_message.markdown ?? "");
+        sent.push([body.chat_id, body.message_thread_id, body.reply_parameters, body.rich_message.markdown]);
         return { message_id: 2 };
       },
       editMessage: async () => undefined,
@@ -1415,25 +1416,33 @@ test("Assistant output binding composes admission, delivery, and observation", a
         killed: false,
       }),
     },
-    waitForActivityIdle: async () => {
-      order.push("activity-idle");
-    },
+    waitForActivityIdle: async () => { if (hold) { entered.resolve(); await blocked.promise; } },
     recordRuntimeEvent: () => undefined,
   });
+  const activity = Activity.createTelegramActivityRuntime({ generation: "fixture", observeEvent: binding.observeEvent,
+    dispatcher: { dispatch() {}, stop() {} } });
   binding.runtime.start();
-  binding.observeEvent({
-    type: "assistant-segment",
-    activityId: "activity-1",
-    sequence: 1,
-    source: "local",
-    timestamp: 1,
-    contentIndex: 0,
-    text: "public output",
-    placement: "final",
-  });
-  await binding.runtime.waitForIdle();
-  assert.deepEqual(sent, ["public output"]);
-  assert.deepEqual(order, ["activity-idle", "send"]);
+  try {
+    activity.onAgentStart({ chatId: 7, threadId }, 120);
+    activity.onAssistantEvent({ type: "text_end", contentIndex: 0, content: "Original commentary" });
+    activity.onAssistantEvent({ type: "toolcall_start", contentIndex: 1 });
+    await binding.runtime.waitForIdle();
+    activity.recordInputSource("interactive");
+    activity.onNativeFollowUp();
+    threadId = 43;
+    const answer = (text: string) => {
+      activity.onAssistantEvent({ type: "text_end", contentIndex: 0, content: text });
+      activity.onAssistantEvent({ type: "done" });
+    };
+    answer("Local answer");
+    await binding.runtime.waitForIdle();
+    hold = true; answer("Stale output"); await entered.promise;
+    generation = "replacement"; blocked.resolve(); await binding.runtime.waitForIdle();
+    assert.deepEqual(sent, [
+      [7, 42, { message_id: 120, allow_sending_without_reply: true }, "Original commentary"],
+      [7, 43, undefined, "Local answer"],
+    ]);
+  } finally { blocked.resolve(); activity.onSessionShutdown(); binding.runtime.stop(); }
 });
 
 function getRequiredBindingHandler(

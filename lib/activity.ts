@@ -429,6 +429,9 @@ export function createTelegramActivityBridgeRuntime(deps: {
     onAgentStart(target, replyToMessageId) {
       getRuntime()?.onAgentStart(target, replyToMessageId);
     },
+    onNativeFollowUp() {
+      getRuntime()?.onNativeFollowUp();
+    },
     onAssistantEvent(event) {
       getRuntime()?.onAssistantEvent(event);
     },
@@ -498,6 +501,7 @@ export interface TelegramActivityRuntime {
     activeTelegramTarget?: TelegramActivityTarget,
     replyToMessageId?: number,
   ) => void;
+  onNativeFollowUp: () => void;
   onAssistantEvent: (event: TelegramAssistantStreamEvent) => void;
   onAssistantMessageEnd: (stopReason?: string) => void;
   onToolStart: (event: {
@@ -644,6 +648,13 @@ export function createTelegramActivityRuntime(deps: {
       activityReplyToMessageId =
         activitySource === "telegram" ? replyToMessageId : undefined;
       emit({ type: "agent-start" });
+    },
+    onNativeFollowUp() {
+      // A new input inside the same Pi run gets its own source, never the previous prompt's target.
+      activityId = undefined;
+      activityReplyToMessageId = undefined;
+      pendingAssistantSegment = undefined;
+      ensureActivity();
     },
     onAssistantEvent(event) {
       if (event.type === "text_start") {
