@@ -6440,6 +6440,10 @@ for (const supersedingCommand of ["abort", "stop"] as const) {
 for (const family of ["auto", "ipv4"] as const)
 for (const scenario of ["serialization", "queued-before-reconcile", "queued-before-issue", "lost-delete-ack"] as const)
 test(`Production Forward ${scenario === "serialization" ? "holds ownership and journal serialization only through native delete issuance" : scenario === "lost-delete-ack" ? "never repeats an issued delete after losing its reply" : `defers native delete (${scenario})`} (${family})`, async (t) => {
+  // Run shutdown before the isolation hook restores PI_CODING_AGENT_DIR or another test installs its fetch ports.
+  // Node's test timeout can finish the test without waiting for the body's finally block.
+  let teardown: (() => Promise<void>) | undefined;
+  t.after(() => teardown?.());
   await isolateRetainedRuntimeAgentFixture(t);
   const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -6494,6 +6498,13 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
   const pending: unknown[] = [];
   let poll: (() => void) | undefined, polls = 0, creations = 0, forwards = 0, deletes = 0, acked = false;
   let chooser: { data: string; threadId: number } | undefined;
+  let phase = "connect", nativeBoundary = "not-issued", shuttingDown = false;
+  const onTimeout = () => {
+    // A runner timeout need not unwind the test body. Release only the fixture's held ACK.
+    t.diagnostic(`Forward fixture stopped: ${JSON.stringify({ family, scenario, phase, nativeBoundary, shuttingDown, polls, creations, forwards, dispatches, deletes, acked })}`);
+    reply.resolve();
+  };
+  t.signal.addEventListener("abort", onTimeout, { once: true });
   const evidence: unknown[] = [];
   const submit = (value: unknown) => { pending.push(value); poll?.(); };
   const respond: typeof fetch = async (input, init) => {
@@ -6541,11 +6552,14 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
       }
       if (recipient) return response(true);
       // Neither a competing takeover nor a source writer may enter while the native call is on the stack.
+      nativeBoundary = "checking-exclusion";
       issued.resolve(spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module"], {
         input: writer + `for (const path of [ownersGuard, guard]) assert.throws(() => withTelegramFileTransaction(path, append, { attempts: 1, recoverAbandoned: false }), /Timed out acquiring Telegram lock transaction/u); console.log("blocked");`,
         encoding: "utf8", timeout: 12000,
       }));
+      nativeBoundary = "waiting-for-reply";
       await reply.promise;
+      nativeBoundary = "reply-released";
       acked = true;
     }
     return response(true);
@@ -6576,12 +6590,27 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
     };
     syncBuiltinESMExports();
   }
+  const stopFixture = async () => {
+    shuttingDown = true;
+    if (recipient) { fs.renameSync = rename; syncBuiltinESMExports(); }
+    reply.resolve();
+    try { await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx); }
+    finally {
+      t.signal.removeEventListener("abort", onTimeout);
+      restoreHttps(); restoreFetch();
+      if (oldFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY;
+      else process.env.PI_TELEGRAM_NETWORK_FAMILY = oldFamily;
+    }
+  };
+  let stopping: Promise<void> | undefined;
+  teardown = () => stopping ??= stopFixture();
   try {
     await config.write({ botToken, botId: 123, botUsername: "test_bot", allowedUserId: 77, threads: { automaticCleanup: true } });
     await writeRuntimeTelegramLocks({});
     (await getRuntimeTelegramExtension())(pi);
     await handlers.get("session_start")?.({}, ctx);
     await commands.get("telegram-connect")?.handler("", ctx);
+    phase = "chooser";
     submit({ update_id: 100, message: { message_id: 100, date: Math.floor(Date.now() / 1000), chat, from, text: "route this" } });
     await waitForCondition(() => chooser !== undefined, 5000).catch(async cause => {
       throw new Error(JSON.stringify({ evidence, logs: await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8").catch(() => undefined) }), { cause });
@@ -6589,12 +6618,16 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
     assert.equal(chooser!.threadId, 42);
     const click = (update_id: number) => submit({ update_id, callback_query: { id: `forward-${update_id}`, data: chooser!.data, from,
       message: { message_id: 500, message_thread_id: 42, chat, date: Math.floor(Date.now() / 1000) } } });
+    phase = "menu";
     click(101);
     await waitForCondition(() => chooser?.data.startsWith("reroute:") === true, 5000);
+    phase = "dispatch";
     click(102);
     await Promise.race([dispatched.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("Forward did not dispatch"))]);
     assert.equal(forwards, 1);
+    phase = "agent-start";
     await handlers.get("agent_start")?.({}, ctx);
+    phase = "cleanup";
     if (scenario !== "serialization") {
       const waitStarted = performance.now();
       await waitForCondition(() => recipient ? queuedAtBoundaryAt !== undefined && frame()?.cleanupIssued !== true : refusedDelete() !== undefined, 5000)
@@ -6662,24 +6695,13 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
     assert.ifError(contended.error);
     assert.equal(contended.status, 0, contended.stderr?.toString());
     assert.match(String(contended.stdout), /blocked/u);
+    phase = "released-writer";
     const appended = await runNodeEval(writer + `withTelegramFileTransaction(ownersGuard, () => serialize(append)); console.log("published");`);
     assert.equal(appended.code, 0, appended.stderr);
     assert.match(appended.stdout, /published/u);
     assert.equal(acked, false);
     assert.equal(deletes, 1);
-  } finally {
-    if (recipient) {
-      fs.renameSync = rename;
-      syncBuiltinESMExports();
-    }
-    reply.resolve();
-    try { await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx); }
-    finally {
-      restoreHttps(); restoreFetch();
-      if (oldFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY;
-      else process.env.PI_TELEGRAM_NETWORK_FAMILY = oldFamily;
-    }
-  }
+  } finally { await teardown(); }
 }, 40000);
 
 for (const artifact of ["source", "compiled"] as const)
@@ -6733,7 +6755,9 @@ test(`Production connect --name keeps rename scoped to the current attempt (${ar
     await leader.handlers.get("session_start")?.({}, leaderCtx);
     if (role === "follower") {
       await leader.commands.get("telegram-connect")!.handler("", leaderCtx);
-      await waitForCondition(() => polls >= 2, 5000);
+      await waitForCondition(() => polls >= 2, 5000).catch(cause => {
+        throw new Error(`Leader bootstrap did not reach its second poll: ${JSON.stringify({ artifact, role, polls, creations, networkFamily: process.env.PI_TELEGRAM_NETWORK_FAMILY ?? "default" })}`, { cause });
+      });
       extension(follower.pi);
       await follower.handlers.get("session_start")?.({}, followerCtx);
     }
