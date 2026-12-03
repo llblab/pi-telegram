@@ -2459,6 +2459,19 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
         if (details?.phase === "live-rebind-input-admission" || prelaunchCase) admissionErrors.push(`${String(details?.phase)}: ${String(error)}`);
         return record?.(category, error, details);
       };
+      let busyAtRelease: Threads.TelegramWorkspaceLiveRebindIntent | undefined;
+      if (fault === "schedule-busy" || fault === "schedule-settled") {
+        const advance = f.store.advanceLiveRebind;
+        f.store.advanceLiveRebind = (...args) => {
+          const result = advance.apply(f.store, args);
+          if (args[1] === "release" && result) {
+            // Install old-target work at the real release, before the first cleanup timer can run.
+            busyAtRelease = structuredClone(result);
+            harness.bridgeRuntime.lifecycle.setActiveToolExecutions(1);
+          }
+          return result;
+        };
+      }
       const ports = harness.routingDeps.workspaceRestoreRecipient!;
       ports.observeLeaderWork = fault === "missing-collector" ? undefined : (target, value) => {
         samples++; assert.deepEqual(target, f.request.binding.target, "Only the operation's old target may be sampled"); assert.equal(value, ctx);
@@ -2504,6 +2517,8 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
           message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
         worker.signal(); await worker.waitForDrain();
         for (let i = 0; i < 8; i++) await new Promise<void>(resolve => setImmediate(resolve));
+        // A late observer must still see the original busy veto, even after the 800ms cleanup window.
+        if (fault === "schedule-busy") await new Promise(resolve => setTimeout(resolve, 900));
         if (prelaunchCase) {
           const value = f.store.listLiveRebindings()[0]!;
           assert.ok(value, JSON.stringify({ events: harness.events, admissionErrors }));
@@ -2539,7 +2554,8 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
           assert.deepEqual(ledger.read().leases, []); f.assertOtherProfile(); return;
         }
         assert.ok(Updates.inspectTelegramDeferredSourceCompletion(original), "The real command original is already disposed by worker ACK");
-        const intent = structuredClone(f.store.listLiveRebindings()[0]!); assert.equal(intent.phase, "released");
+        const intent = fault === "schedule-busy" || fault === "schedule-settled" ? busyAtRelease : structuredClone(f.store.listLiveRebindings()[0]!);
+        assert.ok(intent); assert.equal(intent.phase, "released");
         if (drainCase) {
           const held = publication.beginWork();
           if (fault === "schedule-first-delay") {
@@ -2635,7 +2651,6 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
         }
         if (fault.startsWith("schedule-")) {
           // The confirmed chooser release schedules bounded attempts; only a running attempt joins settlement.
-          if (fault === "schedule-busy" || fault === "schedule-settled") harness.bridgeRuntime.lifecycle.setActiveToolExecutions(1);
           if (fault === "schedule-settled") {
             // The busy first attempt leaves a minute-long wait; the settled session wakes it instead.
             await new Promise(resolve => setTimeout(resolve, 700)); await harness.routeRuntime.waitForRestoreSettlement();
