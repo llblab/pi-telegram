@@ -10310,7 +10310,8 @@ for (const settlement of ["tool-success", "manual-compaction", "manual-compactio
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pt-real-sdk-")));
   const dispatches: string[] = [], errors: string[] = [], updates: unknown[] = [], methods: string[] = [], notices: string[] = [], compactionReasons: string[] = [];
   let pollReply: ((response: Response) => void) | undefined, callback: string | undefined, buttonMessageId = 0;
-  let releaseTool = () => {}, toolStarted = false, toolAborts = 0, compactions = 0, messageId = 100;
+  let releaseTool = () => {}, toolAborts = 0, compactions = 0, messageId = 100;
+  let firstDispatchAt: number | undefined, toolStartedAt: number | undefined;
   const sdkClock = performance.now.bind(performance), sdkBorn = sdkClock();
   const sdkPhases: Array<{ phase: string; elapsedMs: number }> = [];
   let sdkPhasesDropped = 0, unsubscribeSdk = () => {};
@@ -10455,6 +10456,7 @@ for (const settlement of ["tool-success", "manual-compaction", "manual-compactio
         }
         extension({ ...pi, sendUserMessage(content, options) {
           dispatches.push(typeof content === "string" ? content : content.filter(part => part.type === "text").map(part => part.text).join("\n"));
+          if (dispatches.length === 1) { firstDispatchAt = sdkClock(); sdkPhase("fixture:first-sdk-dispatch"); }
           pi.sendUserMessage(content, options);
         } });
         if (reloadCase) pi.on("session_shutdown", () => {
@@ -10500,7 +10502,7 @@ for (const settlement of ["tool-success", "manual-compaction", "manual-compactio
         pi.on("session_compact", () => { compactions++; });
         pi.registerTool({ name: "hold_fixture", label: "Hold", description: "Isolated controllable long tool", parameters: Type.Object({}),
           async execute(_id, _params, signal) {
-            toolStarted = true;
+            toolStartedAt ??= sdkClock(); sdkPhase("fixture:held-tool-enter");
             await new Promise<void>(resolve => {
               const abort = () => { toolAborts++; resolve(); };
               releaseTool = () => { signal?.removeEventListener("abort", abort); resolve(); };
@@ -10531,11 +10533,18 @@ for (const settlement of ["tool-success", "manual-compaction", "manual-compactio
     await session.prompt("/telegram-connect");
     await session.prompt("Send the isolated fixture button to the paired Telegram chat");
     incoming({ update_id: 1, message: { message_id: 10, chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: "held fixture" } });
-    try { await waitForCondition(() => toolStarted && callback !== undefined); }
-    catch (error) {
-      await session.prompt("/telegram-status --debug");
-      const logs = await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8").catch(() => "missing log");
-      throw new Error(JSON.stringify({ dispatches, errors, methods, notices, toolStarted, callback, messages: session.messages, logs }), { cause: error });
+    assert.ok(callback, "The preceding SDK button tool must already have published its callback");
+    // Admission and queue dispatch precede the SDK call. Keep them under the fixed test cap,
+    // and measure the tool's two-second startup budget from the first actual sendUserMessage, never a later retry.
+    try {
+      await waitForRuntimeState(t, "initial Telegram prompt dispatch to the SDK", () => firstDispatchAt !== undefined);
+      const deadline = firstDispatchAt! + 2000;
+      await waitForCondition(() => toolStartedAt !== undefined, Math.max(0, deadline - sdkClock()), t.signal);
+      assert.ok(toolStartedAt !== undefined && toolStartedAt <= deadline, "Held SDK tool entered after its startup budget");
+    } catch (error) {
+      console.error("sdk-held-tool-startup", JSON.stringify({ settlement, dispatchCount: dispatches.length,
+        errorCount: errors.length, sdkPhases, sdkPhasesDropped }));
+      throw error;
     }
     for (const [id, text] of [[2, "queued fixture A"], [3, "queued fixture B"]] as const) incoming({ update_id: id, message: { message_id: id + 10,
       chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text } });
@@ -10629,7 +10638,7 @@ for (const settlement of ["tool-success", "manual-compaction", "manual-compactio
         catch (error) {
           // Capture only existing native observations before cleanup; diagnostic failure cannot replace this exact timeout.
           try { console.error("sdk-compaction-wait-failure " + JSON.stringify({ settlement, compactions, compactionReasons,
-            dispatchCount: dispatches.length, errorCount: errors.length, toolStarted, toolAborts, sdkPhases, sdkPhasesDropped,
+            dispatchCount: dispatches.length, errorCount: errors.length, toolStarted: toolStartedAt !== undefined, toolAborts, sdkPhases, sdkPhasesDropped,
             streaming: session.isStreaming, compacting: session.isCompacting, retrying: session.isRetrying })); } catch {}
           throw error;
         }
