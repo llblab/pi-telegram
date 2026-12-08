@@ -56,13 +56,6 @@ export interface TelegramStatusMenuOpenDeps<
   storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
 }
 
-function isTelegramStatusMenuCallbackAction(
-  data: string | undefined,
-  action: "model" | "thinking" | "settings",
-): boolean {
-  return data === `menu:${action}` || data === `status:${action}`;
-}
-
 export async function openTelegramStatusMenu<
   TModel extends MenuModel = MenuModel,
 >(deps: TelegramStatusMenuOpenDeps<TModel>): Promise<void> {
@@ -86,18 +79,18 @@ export async function handleTelegramStatusMenuCallbackAction(
   activeModel: MenuModel | undefined,
   deps: TelegramStatusMenuCallbackDeps,
 ): Promise<boolean> {
-  if (isTelegramStatusMenuCallbackAction(data, "model")) {
+  if (data === "menu:model") {
     await deps.updateModelMenuMessage();
     await deps.answerCallbackQuery(callbackQueryId);
     return true;
   }
-  if (isTelegramStatusMenuCallbackAction(data, "settings")) {
+  if (data === "menu:settings") {
     if (!deps.updateSettingsMenuMessage) return false;
     await deps.updateSettingsMenuMessage();
     await deps.answerCallbackQuery(callbackQueryId);
     return true;
   }
-  if (!isTelegramStatusMenuCallbackAction(data, "thinking")) return false;
+  if (data !== "menu:thinking") return false;
   if (
     await refuseUnavailableTelegramThinkingControls(
       callbackQueryId,

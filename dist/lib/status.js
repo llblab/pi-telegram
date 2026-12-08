@@ -53,7 +53,7 @@ export function formatTelegramConnectionFailure(error) {
     }
     if (code === "incompatible-protocol" ||
         /protocol.*(?:incompatible|mismatch)|incompatible.*protocol/i.test(message)) {
-        return "Telegram instances are incompatible. Update them together.";
+        return "Telegram instances are incompatible —  update them together.";
     }
     if (/unsupported.*(?:journal|version)|(?:journal|version).*unsupported/i.test(message)) {
         return "Telegram state version unsupported. Use a compatible runtime.";
@@ -973,11 +973,6 @@ function buildTelegramInboundWorkerDiagnosticLines(worker) {
             : []),
         ...(worker.blockedReason
             ? [`- blocked reason: ${worker.blockedReason}`]
-            : []),
-        ...(worker.blockedInputCustody
-            ? [
-                `- blocked input custody: update=${worker.blockedInputCustody.updateId}, kind=${worker.blockedInputCustody.kind}`,
-            ]
             : []),
         ...(worker.lastCompletedUpdateId !== undefined
             ? [

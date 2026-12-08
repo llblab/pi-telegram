@@ -90,7 +90,7 @@ export interface BuildTelegramPromptTurnOptions {
 export type BuildTelegramPromptTurnRuntimeOptions = Omit<BuildTelegramPromptTurnOptions, "readBinaryFile">;
 export interface TelegramPromptTurnRuntimeBuilderDeps<TContext = unknown> extends DownloadTelegramMessageFilesDeps {
     allocateQueueOrder: () => number;
-    processAttachments?: (files: DownloadedTelegramTurnFile[], rawText: string, ctx: TContext) => Promise<{
+    processAttachments?: (files: DownloadedTelegramTurnFile[], rawText: string, ctx: TContext, assertCurrent?: () => void) => Promise<{
         rawText: string;
         promptFiles?: DownloadedTelegramTurnFile[];
         handlerOutputs?: string[];

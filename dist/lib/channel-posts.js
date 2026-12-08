@@ -168,11 +168,20 @@ function formatTelegramChannelPostToolError(error) {
     const message = error instanceof Error ? error.message : String(error);
     return new Error(`\n${message.replace(/^\n+/u, "") || "Telegram channel post operation failed."}`);
 }
+/** The pre-0.63 name stays callable and explicitly activatable without being declared to the model. */
+function withLegacyToolName(pi, legacyName) {
+    return {
+        registerTool(definition) {
+            pi.registerTool(definition);
+            pi.registerTool({ ...definition, name: legacyName, exposure: "deferred" });
+        },
+    };
+}
 export function registerTelegramChannelPostMutationTool(pi, deps) {
-    pi.registerTool({
-        name: "telegram_channel_post",
+    withLegacyToolName(pi, "telegram_channel_post").registerTool({
+        name: "telegram_channel_post_update",
         label: "Edit or Delete Telegram Channel Post",
-        description: "Edit or delete one exact published post retained by telegram_channel_posts; a media post edit replaces its caption. Unknown outcomes are never replayed.",
+        description: "Edit or delete one exact published post retained by telegram_channel_post_list; a media post edit replaces its caption. Unknown outcomes are never replayed.",
         parameters: Type.Object({
             action: Type.Union([Type.Literal("edit"), Type.Literal("delete")]),
             operation_id: Type.String({ minLength: 1, maxLength: MAX_ID_LENGTH }),
@@ -208,8 +217,8 @@ export function registerTelegramChannelPostMutationTool(pi, deps) {
     });
 }
 export function registerTelegramChannelPostListTool(pi, deps) {
-    pi.registerTool({
-        name: "telegram_channel_posts",
+    withLegacyToolName(pi, "telegram_channel_posts").registerTool({
+        name: "telegram_channel_post_list",
         label: "Telegram Channel Posts",
         description: "List bounded local records for channel posts authored by this agent path. This does not read Telegram channel history.",
         parameters: Type.Object({

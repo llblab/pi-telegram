@@ -21,7 +21,6 @@ import {
   buildTelegramUpdateExecutionPlan,
   buildTelegramUpdateExecutionPlanFromUpdate,
   bindTelegramUpdateAdmissionSource,
-  bindTelegramUpdateCompletionAcceptance,
   buildTelegramUpdateFlowAction,
   carryTelegramUpdateExecutionFence,
   collectTelegramReactionEmojis,
@@ -4860,33 +4859,6 @@ test("Conflicting queued receipts expose exact ids without settling either sourc
   }
 });
 
-test("Admission worker selects optional custody and bypasses legacy settlement", async () => {
-  const storage = createTestUpdateWorkerJournal([1]);
-  const owner = { instanceId: "one", processId: 1, processBirthId: "1:test",
-    sessionGeneration: 1, acquisitionId: "custody", acquiredAtMs: 1 };
-  const receipt = { journalBindingKey: "journal", tokenSha256: "a".repeat(64),
-    updateId: 1, owner };
-  const worker = createTelegramUpdateAdmissionWorkerRuntime({ journal: storage.journal,
-    inputCustody: {
-      acquireInput: () => ({ acquired: true, receipt }),
-      startInput: () => ({ started: true as const, update: { update_id: 1 } }),
-      completeInput: () => ({ removedUpdateIds: [
-        ...storage.journal.removeCompleted([1]).removedUpdateIds],
-        entryCount: storage.getUpdateIds().length, serializedBytes: storage.getUpdateIds().length * 100 }),
-      queueInputs: () => { throw new Error("queue not expected"); },
-    },
-    getJournalBindingKey: () => "journal", getRecipientBindingKey: () => "workspace:owner",
-    hasAuthority: () => true,
-    async defaultHandle() {},
-  });
-  try {
-    worker.start(TEST_CONTEXT);
-    await worker.waitForDrain();
-    assert.deepEqual(storage.getUpdateIds(), []);
-    assert.deepEqual(storage.getRemovals(), [[1]]);
-  } finally { await worker.stop(); }
-});
-
 type LiveInputWorkerFixture = {
   journal: ReturnType<typeof createTelegramUpdateJournalStore>;
   worker: ReturnType<typeof createTelegramUpdateWorkerRuntime<string>>;
@@ -5190,77 +5162,6 @@ test("Live input discard rejects a queue acquisition between observation and exa
   });
 });
 
-test("Update worker consumes custodied completion without a second legacy settlement", async () => {
-  const storage = createTestUpdateWorkerJournal([1]);
-  const worker = createTelegramUpdateWorkerRuntime({ journal: storage.journal,
-    hasAuthority: () => true,
-    executeUpdate: () => { throw new Error("legacy execution must remain unused"); },
-    async executeCustodiedUpdate(update) {
-      storage.journal.removeCompleted([update.update_id]);
-      return { status: "completed" };
-    },
-  });
-  try {
-    worker.start(TEST_CONTEXT);
-    await worker.waitForDrain();
-    assert.deepEqual(storage.getUpdateIds(), []);
-    assert.deepEqual(storage.getRemovals(), [[1]]);
-    assert.equal(worker.getState().phase, "idle");
-  } finally { await worker.stop(); }
-});
-
-test("Update worker consumes already-durable late custodied completion", async () => {
-  const storage = createTestUpdateWorkerJournal([1]);
-  let signal!: AbortSignal;
-  const worker = createTelegramUpdateWorkerRuntime({ journal: storage.journal,
-    hasAuthority: () => true,
-    executeUpdate: () => { throw new Error("legacy execution must remain unused"); },
-    async executeCustodiedUpdate(_update, _ctx, currentSignal) {
-      signal = currentSignal;
-      return { status: "deferred", receipt: {
-        journalBindingKey: "journal", tokenSha256: "a".repeat(64), updateId: 1,
-        owner: { instanceId: "one", processId: 1, processBirthId: "1:test",
-          sessionGeneration: 1, acquisitionId: "running", acquiredAtMs: 1 },
-      } };
-    },
-  });
-  try {
-    worker.start(TEST_CONTEXT);
-    await worker.waitForDrain();
-    storage.journal.removeCompleted([1]);
-    worker.settleCustodied({ updateId: 1, result: { status: "completed" }, signal });
-    await worker.waitForDrain();
-    assert.deepEqual(storage.getUpdateIds(), []);
-    assert.deepEqual(storage.getRemovals(), [[1]]);
-    assert.equal(worker.getState().deferredClaimCount, 0);
-  } finally { await worker.stop(); }
-});
-
-test("Update worker blocks retained outcome-unknown custody without retry mutation", async () => {
-  const storage = createTestUpdateWorkerJournal([1]);
-  let calls = 0;
-  const worker = createTelegramUpdateWorkerRuntime({ journal: storage.journal,
-    hasAuthority: () => true,
-    executeUpdate: () => { throw new Error("legacy execution must remain unused"); },
-    async executeCustodiedUpdate() {
-      calls += 1;
-      return { status: "outcome-unknown", receipt: {
-        journalBindingKey: "journal", tokenSha256: "a".repeat(64), updateId: 1,
-        owner: { instanceId: "one", processId: 1, processBirthId: "1:test",
-          sessionGeneration: 1, acquisitionId: "running", acquiredAtMs: 1 },
-      } };
-    },
-  });
-  try {
-    worker.start(TEST_CONTEXT);
-    await worker.waitForDrain();
-    assert.equal(calls, 1);
-    assert.deepEqual(storage.getUpdateIds(), [1]);
-    assert.deepEqual(storage.getRemovals(), []);
-    assert.equal(worker.getState().blockedReason, "execution");
-  } finally { await worker.stop(); }
-});
-
 test("Update worker honors journal exclusion across an awaited snapshot, not payload flags or later approval", async () => {
   const storage = createTestUpdateWorkerJournal([
     { update_id: 1 },
@@ -5371,6 +5272,27 @@ test("Update worker rejects invalid exclusion snapshots before execution or queu
       await worker.stop();
     }
   }
+});
+
+test("Ordinary worker refuses a v4 snapshot even with an exactly owned queued prefix", async () => {
+  const storage = createTestUpdateWorkerJournal([1, 2]);
+  const owner = { instanceId: "fixture", processId: process.pid, processBirthId: `${process.pid}:v4-refusal`, sessionGeneration: 1 };
+  storage.journal.markQueued({ queueKind: "prompt", receiptId: "owned", sourceUpdateIds: [1], owner });
+  const before = storage.journal.read();
+  const calls: string[] = [];
+  const worker = createTelegramUpdateWorkerRuntime({
+    journal: { ...storage.journal, read: () => ({ ...storage.journal.read(), version: 4 } as unknown as TelegramUpdateWorkerJournalSnapshot) },
+    hasAuthority: () => true, getQueueOwnerIdentity: () => owner,
+    executeUpdate: () => { calls.push("ordinary"); return { kind: "complete" }; },
+    onQueueReceiptCommitted: () => { calls.push("recovered"); },
+  });
+  try {
+    worker.start(TEST_CONTEXT); await worker.waitForDrain();
+    assert.equal(worker.getState().phase, "blocked");
+    assert.deepEqual(calls, []);
+    assert.deepEqual(storage.getRemovals(), []);
+    assert.deepEqual(storage.journal.read(), before);
+  } finally { await worker.stop(); }
 });
 
 test("Update worker drains one validated snapshot per bounded batch", async () => {
@@ -7482,12 +7404,12 @@ for (const scenario of ["current", "before-save", "group", "before-release", "re
   });
 }
 
-for (const scenario of ["current", "cold", "raw", "missing-cas", "prepare-change", "changed", "queued", "missing", "lost-ack", "wrong-ack", "lost-report", "binding", "context", "identity", "stopped", "read-owner", "cas-owner", "accepted-without-ack", "revived"] as const) {
+for (const scenario of ["current", "cold", "raw", "missing-cas", "prepare-change", "changed", "queued", "missing", "lost-ack", "wrong-ack", "binding", "context", "identity", "stopped", "read-owner", "cas-owner", "accepted-without-ack", "revived"] as const) {
   test(`Warm source completion preparation refuses reconstruction and observes its actual ACK (${scenario})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-prepared-source-"));
     const options = { path: join(dir, "journal.json"), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) };
     const journal = createTelegramUpdateJournalStore(options), binding = createTelegramUpdateJournalBindingKey(options);
-    let carrier: unknown, original: unknown, removals = 0, reads = 0, reports = 0, ctxCurrent = true, generation = 1, liveBinding = binding;
+    let carrier: unknown, original: unknown, removals = 0, reads = 0, ctxCurrent = true, generation = 1, liveBinding = binding;
     const native = { ...journal, read() { reads++; return journal.read(); }, removeCompletedExact: scenario === "missing-cas" ? undefined : (...args: Parameters<typeof journal.removeCompletedExact>) => {
       removals++; const result = journal.removeCompletedExact(...args);
       if (scenario === "lost-ack") throw new Error("Removal ACK lost");
@@ -7498,8 +7420,7 @@ for (const scenario of ["current", "cold", "raw", "missing-cas", "prepare-change
       getQueueOwnerIdentity: () => ({ instanceId: "recipient", processId: process.pid, processBirthId: `${process.pid}:prepared`, sessionGeneration: generation }),
       async defaultHandle(update) {
         original = update.message; reportTelegramUpdateDeferred(original);
-        carrier = bindTelegramUpdateCompletionAcceptance(original, () => { reports++; throw new Error("Wrong scoped proof cannot be borrowed"); });
-        if (scenario !== "lost-report") carrier = original;
+        carrier = original;
       } });
     const append = () => journal.appendBatch([{ update_id: 100, message: { message_id: 11, message_thread_id: 10, chat: { id: 7, type: "private" }, text: "/status" } }]);
     if (scenario === "cold") append();
@@ -7524,8 +7445,7 @@ for (const scenario of ["current", "cold", "raw", "missing-cas", "prepare-change
       if (scenario === "cas-owner") native.removeCompletedExact = () => assert.fail("Cannot borrow another CAS");
       if (scenario === "accepted-without-ack") reportTelegramUpdateCompleted(original);
       const rejected = ["changed", "queued", "missing", "binding", "context", "identity", "stopped", "read-owner", "cas-owner", "accepted-without-ack", "revived"].includes(scenario);
-      if (scenario === "lost-report") assert.throws(prepared.reportCompleted, /Wrong scoped proof/);
-      else assert.equal(prepared.reportCompleted(), !rejected);
+      assert.equal(prepared.reportCompleted(), !rejected);
       if (scenario === "revived") { ctxCurrent = true; assert.equal(prepared.isCurrent(), true); }
       assert.equal(prepared.reportCompleted(), false); assert.equal(prepared.inspectCompletion(), undefined);
       await new Promise(resolve => setImmediate(resolve)); await worker.waitForDrain(); await new Promise(resolve => setImmediate(resolve));
@@ -7535,7 +7455,6 @@ for (const scenario of ["current", "cold", "raw", "missing-cas", "prepare-change
       assert.equal(reads, count); assert.equal(removals, calls); assert.equal(await readFile(options.path, "utf8"), bytes);
       assert.equal(removals, ["current", "lost-ack", "wrong-ack"].includes(scenario) ? 1 : 0);
       if (scenario === "current") { const observed = prepared.inspectCompletion()!; observed.sourceSha256 = "0".repeat(64); assert.deepEqual(prepared.inspectCompletion(), expected); await worker.stop(); assert.equal(prepared.inspectCompletion(), undefined); }
-      assert.equal(reports, scenario === "lost-report" ? 1 : 0);
     } finally { await worker.stop(); await rm(dir, { recursive: true, force: true }); }
   });
 }
@@ -8411,69 +8330,6 @@ for (const scenario of ["hold", "publisher-fails", "authority", "context", "bind
       assert.equal(carriers.length, scenario === "cold" ? 0 : ids.length, "queued originals are never semantically replayed");
       if (positive) assert.ok(inspections >= 2);
     } finally { release(); await worker.stop(); await rm(dir, { recursive: true, force: true }); }
-  });
-}
-
-for (const scenario of ["complete", "duplicate", "queued", "queued-complete", "queued-guarded", "queued-commit-fails", "publisher-fails", "missing-scope", "wrong-id", "conflicting-scope", "stopped", "detached"] as const) {
-  test(`Completion acceptance carrier gates only its local report before journal disposition (${scenario})`, async () => {
-    const dir = await mkdtemp(join(tmpdir(), "pi-completion-publisher-"));
-    const resolve = createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => undefined, getBotToken: () => "fixture",
-      getBotId: () => undefined, getJournalPath: () => join(dir, "inbox.json"),
-      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) });
-    const binding = resolve()!, journal = binding.journal;
-    journal.appendBatch([{ update_id: 1, message: { message_id: 1, chat: { id: 7, type: "private" }, text: "fixture" } }]);
-    const digest = createTelegramUpdateJournalEntryDigest(journal.read().entries[0]!);
-    const evidence = { ...digest, journalBindingKey: binding.recoveryKey, completionSha256: "a".repeat(64) };
-    let original: unknown, routed: unknown, publications = 0, removals = 0;
-    const completed: number[] = [];
-    const worker = createTelegramUpdateAdmissionWorkerRuntime<TelegramJournaledUpdate & TelegramUpdateFlow, string>({
-      journal: { ...journal, markQueued(input) {
-        if (scenario === "queued-commit-fails") throw new Error("Fixture queue commit failed before publication");
-        return journal.markQueued(input);
-      }, removeCompletedExact(ids, sources, scopes) {
-        removals++; assert.equal(publications, 1, "positive caller publication precedes disposal");
-        assert.deepEqual(scopes, [{ ...digest, completionSha256: "a".repeat(64) }]);
-        return journal.removeCompletedExact(ids, sources, scopes);
-      } }, getJournalBindingKey: () => binding.recoveryKey, hasAuthority: () => true,
-      async defaultHandle(update) { original = update.message; reportTelegramUpdateDeferred(original); },
-      onUpdateCompleted(id) { completed.push(id); },
-    });
-    try {
-      worker.start(TEST_CONTEXT); await worker.waitForDrain();
-      routed = bindTelegramUpdateCompletionAcceptance(original, () => {
-        publications++;
-        assert.equal(journal.read().entries[0]!.state, "pending");
-        if (scenario === "publisher-fails") throw new Error("Fixture local publisher refused");
-        return scenario === "missing-scope" ? { ...evidence, completionSha256: undefined } : scenario === "wrong-id" ? { ...evidence, updateId: 2 } : evidence;
-      });
-      assert.equal(getTelegramUpdateExecutionFence(routed), getTelegramUpdateExecutionFence(original));
-      if (scenario === "stopped") {
-        await worker.stop(); assert.equal(reportTelegramUpdateCompleted(routed), false); assert.equal(publications, 0);
-      } else if (scenario === "queued" || scenario === "queued-complete" || scenario === "queued-guarded" || scenario === "queued-commit-fails") {
-        reportTelegramQueueAdmission([routed], [{ receiptId: "fixture-queue", queueKind: "prompt", sourceUpdateIds: [1] }]);
-        if (scenario === "queued-complete" || scenario === "queued-commit-fails") assert.equal(reportTelegramUpdateCompleted(routed), true);
-        if (scenario === "queued-guarded") assert.throws(() => reportTelegramUpdateCompleted(routed, evidence), /queued source/);
-        await Promise.resolve(); await worker.waitForDrain();
-        if (scenario === "queued-complete") { reportTelegramUpdateCompleted(routed); reportTelegramUpdateCompleted(original); }
-        assert.equal(journal.read().entries[0]!.state, scenario === "queued-commit-fails" ? "pending" : "queued"); assert.equal(publications, 0);
-        if (scenario === "queued-commit-fails") assert.equal(worker.getState().phase, "blocked");
-        assert.equal(removals, 0); assert.deepEqual(completed, []);
-        assert.equal(journal.inspectSourceCompletion({ ...digest, completionSha256: evidence.completionSha256 }), undefined);
-      } else if (["publisher-fails", "missing-scope", "wrong-id", "conflicting-scope"].includes(scenario)) {
-        assert.throws(() => reportTelegramUpdateCompleted(routed, scenario === "conflicting-scope"
-          ? { ...evidence, completionSha256: "f".repeat(64) } : undefined));
-        assert.equal(journal.read().entries[0]!.state, "pending");
-        assert.deepEqual(completed, []); assert.equal(removals, 0);
-      } else {
-        assert.equal(reportTelegramUpdateCompleted(routed), true);
-        if (scenario === "duplicate") { reportTelegramUpdateCompleted(routed); reportTelegramUpdateCompleted(original); }
-        if (scenario === "detached") evidence.completionSha256 = "f".repeat(64);
-        await Promise.resolve(); await worker.waitForDrain();
-        assert.deepEqual(completed, [1]); assert.equal(publications, 1); assert.equal(removals, 1);
-        assert.equal(journal.read().entries.length, 0);
-      }
-      assert.equal(reportTelegramUpdateDeferred(original), scenario !== "stopped", "a route wrapper never mutates the shared original binding");
-    } finally { await worker.stop(); await rm(dir, { recursive: true, force: true }); }
   });
 }
 

@@ -20,6 +20,9 @@ export interface TelegramVoice {
     file_id: string;
     mime_type?: string;
 }
+export interface TelegramVideoNote {
+    file_id: string;
+}
 export interface TelegramRichMessage {
     blocks?: unknown[];
 }
@@ -55,6 +58,7 @@ export interface TelegramReplyToMessage {
     photo?: TelegramPhotoSize[];
     document?: TelegramDocument;
     video?: TelegramVideo;
+    video_note?: TelegramVideoNote;
     audio?: TelegramAudio;
     voice?: TelegramVoice;
     animation?: TelegramAnimation;
@@ -84,6 +88,7 @@ export interface TelegramMediaMessage {
     photo?: TelegramPhotoSize[];
     document?: TelegramDocument;
     video?: TelegramVideo;
+    video_note?: TelegramVideoNote;
     audio?: TelegramAudio;
     voice?: TelegramVoice;
     animation?: TelegramAnimation;
@@ -180,6 +185,7 @@ export interface DownloadedTelegramMessageFile {
     isImage: boolean;
     mimeType?: string;
     kind?: TelegramAttachmentKind;
+    derivedFromPath?: string;
 }
 export interface DownloadTelegramMessageFilesDeps {
     downloadFile: (fileId: string, fileName: string, source?: TelegramAttachmentSource) => Promise<string>;

@@ -13,6 +13,8 @@ import {
   createTelegramBusProtocolIdentity,
   sendTelegramBusLocalEnvelope,
   TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
+  TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
+  TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
 } from "../../lib/bus.ts";
 import { createTelegramBusLeaderEnvelopeHandler } from "../../lib/bus-leader.ts";
 import {
@@ -106,7 +108,12 @@ async function runRegistrationRecoveryRace(
   const registry = createTelegramBusFollowerRegistry();
   const protocol = createTelegramBusProtocolIdentity({
     runtimeBuild: "fixture",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF],
+    // Registration is refused unless both endpoints advertise the authority capabilities.
+    capabilities: [
+      TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
+      TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
+      TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
+    ],
   });
   const server = createTelegramBusLocalServer({
     socketPath: input.socketPath,

@@ -9,7 +9,7 @@ import { readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { createTelegramFollowerApiCallAuthorizer, createTelegramBusFollowerRegistry, createTelegramBusLocalServer, createTelegramBusProtocolIdentity, sendTelegramBusLocalEnvelope, type TelegramBusEnvelope } from "../lib/bus.ts";
+import { createTelegramFollowerApiCallAuthorizer, createTelegramBusFollowerRegistry, createTelegramBusLocalServer, createTelegramBusProtocolIdentity, sendTelegramBusLocalEnvelope, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, type TelegramBusEnvelope } from "../lib/bus.ts";
 import { createTelegramBusArtifactAuthorityCapture, createTelegramBusLeaderEnvelopeHandler } from "../lib/bus-leader.ts";
 import { createTelegramBusFollowerRegistrationState, createTelegramBusFollowerApiCaller } from "../lib/bus-follower.ts";
 import { createTelegramSessionContextStore } from "../lib/lifecycle.ts";
@@ -37,6 +37,8 @@ async function assertPackagePathNotExported(specifier: string): Promise<void> {
       error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED",
   );
 }
+
+const REGISTRATION_CAPABILITIES = [TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY];
 
 test("Public package subpaths expose the stable extension API", async () => {
   const [
@@ -209,7 +211,7 @@ for (const threaded of [false, true]) for (const outcome of ["completed", "owner
 test(`Public Task View uses lifecycle/native authenticated follower socket and exact message ownership (Thread=${threaded}, ${outcome})`, async () => {
   const { openTelegramTaskView } = await import("@llblab/pi-telegram/delivery");
   const dir = await mkdtemp(join(tmpdir(), "pt-task-socket-")), socketPath = join(dir, "bus.sock");
-  const target = { chatId: 42, ...(threaded ? { threadId: 7 } : {}) }, protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "task-view" });
+  const target = { chatId: 42, ...(threaded ? { threadId: 7 } : {}) }, protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "task-view", capabilities: REGISTRATION_CAPABILITIES });
   const registry = createTelegramBusFollowerRegistry(), state = createTelegramBusFollowerRegistrationState();
   const ownership = createTelegramBusMessageOwnershipRuntime({ instanceId: "leader", getProfileKey: () => "default", listFollowers: registry.list });
   const consumer = createTelegramBusMessageOwnershipRuntime({ instanceId: "follower", getProfileKey: () => "default", listFollowers: () => [] });
@@ -226,6 +228,7 @@ test(`Public Task View uses lifecycle/native authenticated follower socket and e
   const native = createTelegramBridgeApiRuntime({ client: createTelegramApiClient(() => "123:task-socket"), tempDir: dir,
     maxFileSizeBytes: 1, tempFileMaxAgeMs: 1, recordRuntimeEvent() {} });
   const handler = createTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry, authSecret: "secret", protocolIdentity: protocol,
+    captureApiTransport: () => () => true, getCurrentLeaderEpoch: () => "epoch", getTelegramProfile: () => "default", getAllowedUserId: () => 42,
     provisionFollowerTarget: async () => ({ ...target, ...(threaded ? { slot: "A" } : {}) }), recordFollowerMessageOwnership: ownership.recordFollower,
     authorizeFollowerApiCall: createTelegramFollowerApiCallAuthorizer({ isMessageOwned: ownership.isOwnedByFollower }),
     callApi: createTelegramBusLeaderApiProxy({ call: native.call, callMultipart: native.callMultipart, downloadFile: native.downloadFile }),
@@ -236,7 +239,8 @@ test(`Public Task View uses lifecycle/native authenticated follower socket and e
   });
   let sequence = 0;
   const caller = createTelegramBusFollowerApiCaller({ socketPath, instanceId: "follower", createRequestId: () => `task-${++sequence}`,
-    getAuthSecret: () => "secret", getRegistrationGeneration: state.getGeneration, timeoutMs: outcome === "lost-edit-ack" ? 100 : 1000 });
+    getAuthSecret: () => "secret", getRegistrationGeneration: state.getGeneration, capturePublicationRegistration: state.capturePublicationRegistration,
+    getLocalProtocol: () => protocol, getLeaderProtocol: state.getLeaderProtocol, timeoutMs: outcome === "lost-edit-ack" ? 100 : 1000 });
   const api = createTelegramBusAwareApiRuntime({ directRuntime: native, ownsDirect: () => false, callFollowerApi: caller });
   const hooks = createTelegramBridgeDeliveryLifecycleHooks({ generationSeed: "task-socket", getProfileName: () => "default",
     getTargetPolicyView: () => ({ canDeliver: state.isRegistered(), ownsDirect: false, allowedChatId: 42, followerTarget: state.getTarget() }),
@@ -246,10 +250,12 @@ test(`Public Task View uses lifecycle/native authenticated follower socket and e
     const wrongAuth = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { kind: "follower.register", requestId: "bad-auth", auth: "wrong",
       registration: { instanceId: "follower", registrationGeneration: "g1", connectedAtMs: Date.now(), protocol } } });
     assert.ok(wrongAuth?.kind === "bus.ack" && !wrongAuth.ok); assert.equal(requests.length, 0);
-    const ack = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { kind: "follower.register", requestId: "register", auth: "secret",
+    const ack = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { kind: "follower.register", requestId: "g1", auth: "secret",
       registration: { instanceId: "follower", registrationGeneration: "g1", sessionId: "task-session", sessionGeneration: 1,
         profileKey: "task-binding", connectedAtMs: Date.now(), protocol } } });
-    assert.ok(ack?.kind === "bus.ack" && ack.ok, JSON.stringify(ack)); state.setRegistered(true, target, { generation: "g1", leaderProtocol: protocol });
+    assert.ok(ack?.kind === "bus.ack" && ack.ok, JSON.stringify(ack));
+    state.setRegistered(true, target, { generation: "g1", leaderProtocol: protocol,
+      apiRegistrationIncarnation: (ack.result as { apiRegistrationIncarnation: string }).apiRegistrationIncarnation });
     await hooks.onSessionStart();
     const opened = await openTelegramTaskView({ owner: "@example/export", scope: { kind: "instance" }, title: "Export",
       state: { status: "running", text: "Preparing" }, cancellable: true, timeoutMs: 60_000, signal: new AbortController().signal });
@@ -289,7 +295,7 @@ test(`Public Artifact consumer traverses native ${direct ? "direct" : "authentic
   const polling = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true, isContextCurrent: sessions.isCurrent, getSessionId: ctx => ctx.sessionId,
     startPolling() {}, async stopPolling() {}, updateStatus() {} });
   assert.equal((await polling.start(ctx)).ok, true);
-  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "artifact", capabilities: ["artifact-document-v1"] });
+  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "artifact", capabilities: [...REGISTRATION_CAPABILITIES, "artifact-document-v1"] });
   const activity = createTelegramApiTargetActivityRuntime();
   let admissions = 0, releases = 0, requests = 0, ownership = 0;
   const httpEntered = Promise.withResolvers<void>(), releaseHttp = Promise.withResolvers<void>(), drained = Promise.withResolvers<void>();
@@ -329,12 +335,13 @@ test(`Public Artifact consumer traverses native ${direct ? "direct" : "authentic
     shouldDropResponse: envelope => outcome === "lost-ack" && envelope.kind === "follower.callApi",
     handleEnvelope(envelope) { wire.push(structuredClone(envelope)); return handle(envelope); } });
   await server.start();
-  const ack = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { kind: "follower.register", requestId: "register", auth: "secret",
+  const ack = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { kind: "follower.register", requestId: "generation", auth: "secret",
     registration: { instanceId: "follower", registrationGeneration: "generation", sessionId: "session", sessionGeneration: 1, profileKey: "artifact-binding", connectedAtMs: Date.now(), protocol } } });
   assert.ok(ack?.kind === "bus.ack" && ack.ok);
   const registration = ack.result as { registrationIncarnation: string };
   state.setRegistered(true, target, { generation: "generation", leaderProtocol: protocol, registrationIncarnation: registration.registrationIncarnation });
-  const caller = createTelegramBusFollowerApiCaller({ socketPath, instanceId: "follower", createRequestId: () => "artifact-request", getAuthSecret: () => "secret", getRegistrationGeneration: state.getGeneration, timeoutMs: outcome === "lost-ack" ? 60 : 1000 });
+  const caller = createTelegramBusFollowerApiCaller({ socketPath, instanceId: "follower", createRequestId: () => "artifact-request", getAuthSecret: () => "secret", getRegistrationGeneration: state.getGeneration,
+    capturePublicationRegistration: state.capturePublicationRegistration, getLocalProtocol: () => protocol, getLeaderProtocol: state.getLeaderProtocol, timeoutMs: outcome === "lost-ack" ? 60 : 1000 });
   const api = createTelegramBusAwareApiRuntime({ directRuntime: native, ownsDirect: () => direct, callFollowerApi: caller,
     captureDirectArtifactAuthority: polling.captureCurrentTransportAuthority, captureFollowerArtifactRegistration: state.captureArtifactRegistration,
     artifactProtocol: protocol, getFollowerProtocol: state.getLeaderProtocol });

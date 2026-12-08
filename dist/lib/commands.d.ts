@@ -7,6 +7,7 @@ import type { TelegramActivityPublicationWork } from "./activity.ts";
 import { type TelegramConfigStore } from "./config.ts";
 import type * as Delivery from "./delivery.ts";
 import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
+import { type TelegramMediaMessage } from "./media.ts";
 import type * as Pi from "./pi.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "./pi.ts";
 import type { TelegramPromptTemplateCommand } from "./prompt-templates.ts";
@@ -158,6 +159,69 @@ export declare function formatTelegramThreadDisplayNameSavedHeading(name: string
 export declare function formatTelegramAutomaticThreadDisplayNameRestoredHeading(name: string): string;
 export declare const TELEGRAM_COMPACTION_STARTED_MARKDOWN: string;
 export declare const TELEGRAM_COMPACTION_COMPLETED_MARKDOWN = "**\u2705 Compaction completed.**";
+declare const BUILTIN_COMMANDS: ({
+    name: "stop";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "name";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "new";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "quit";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "abort";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "next";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "continue";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "status";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "queue";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "compact";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "model";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "thinking";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "settings";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "help";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "start";
+    description: string;
+    menuOrder: number;
+})[];
+export type TelegramReservedCommandName = (typeof BUILTIN_COMMANDS)[number]["name"];
+export declare const TELEGRAM_RESERVED_COMMAND_NAMES: readonly TelegramReservedCommandName[];
 export declare const TELEGRAM_BOT_COMMANDS: readonly TelegramBotCommandDefinition[];
 export declare function getTelegramReservedCommandNames(): string[];
 export interface TelegramBotCommandRegistrationDeps {
@@ -287,52 +351,17 @@ export interface TelegramProfileCompletionItem {
 }
 export declare function getTelegramProfileCompletions(deps: Pick<TelegramBridgeCommandRegistrationDeps, "getProfileNames" | "getActiveProfileName">, argumentPrefix: string): TelegramProfileCompletionItem[] | null;
 export declare function registerTelegramBridgeCommands(pi: ExtensionAPI, deps: TelegramBridgeCommandRegistrationDeps): void;
-export declare const TELEGRAM_RESERVED_COMMAND_NAMES: readonly ["stop", "name", "new", "quit", "abort", "next", "continue", "status", "queue", "compact", "model", "thinking", "settings", "help", "start"];
-export type TelegramReservedCommandName = (typeof TELEGRAM_RESERVED_COMMAND_NAMES)[number];
 export declare function isTelegramReservedCommandName(commandName: string | undefined): commandName is TelegramReservedCommandName;
+type DirectCommandName = Exclude<TelegramReservedCommandName, "start" | "help">;
 export type TelegramCommandAction = {
     kind: "ignore";
     executionMode: "ignored";
 } | {
-    kind: "stop";
-    executionMode: "immediate";
-} | {
-    kind: "name";
-    executionMode: "immediate";
-} | {
-    kind: "new";
-    executionMode: "immediate";
-} | {
-    kind: "quit";
-    executionMode: "immediate";
-} | {
-    kind: "abort";
-    executionMode: "immediate";
-} | {
-    kind: "next";
-    executionMode: "immediate";
-} | {
-    kind: "continue";
-    executionMode: "immediate";
-} | {
-    kind: "queue";
-    executionMode: "immediate";
-} | {
-    kind: "compact";
-    executionMode: "immediate";
-} | {
-    kind: "status";
-    executionMode: "immediate";
-} | {
-    kind: "model";
-    executionMode: "immediate";
-} | {
-    kind: "thinking";
-    executionMode: "immediate";
-} | {
-    kind: "settings";
-    executionMode: "immediate";
-} | {
+    [K in DirectCommandName]: {
+        kind: K;
+        executionMode: "immediate";
+    };
+}[DirectCommandName] | {
     kind: "help";
     commandName: "help" | "start";
     executionMode: "immediate";
@@ -587,6 +616,8 @@ export declare function createTelegramAppMenuHtmlBuilder<TContext>(deps: {
     buildStatusHtml: (ctx: TContext) => string;
     getPromptTemplateCommands?: () => readonly TelegramPromptTemplateMenuCommand[];
 }): (ctx: TContext) => string;
+export declare function getTelegramOperatorCommandText(messages: readonly TelegramMediaMessage[]): string;
+export declare function parseTelegramOperatorCommand(messages: readonly TelegramMediaMessage[]): ParsedTelegramCommand | undefined;
 export declare function parseTelegramCommand(text: string): ParsedTelegramCommand | undefined;
 /** A lone `/` asks for the command catalogue; a bot-command-shaped token nothing recognizes gets it with a refusal. */
 export type TelegramSlashDiscovery = {
@@ -605,70 +636,6 @@ export declare function buildTelegramSlashCatalogueHtml(input: {
     unknownName?: string;
     promptTemplates?: readonly TelegramPromptTemplateMenuCommand[];
 }): string;
-export declare const TELEGRAM_COMMAND_ACTIONS: {
-    readonly stop: {
-        readonly kind: "stop";
-        readonly executionMode: "immediate";
-    };
-    readonly name: {
-        readonly kind: "name";
-        readonly executionMode: "immediate";
-    };
-    readonly new: {
-        readonly kind: "new";
-        readonly executionMode: "immediate";
-    };
-    readonly quit: {
-        readonly kind: "quit";
-        readonly executionMode: "immediate";
-    };
-    readonly abort: {
-        readonly kind: "abort";
-        readonly executionMode: "immediate";
-    };
-    readonly next: {
-        readonly kind: "next";
-        readonly executionMode: "immediate";
-    };
-    readonly continue: {
-        readonly kind: "continue";
-        readonly executionMode: "immediate";
-    };
-    readonly status: {
-        readonly kind: "status";
-        readonly executionMode: "immediate";
-    };
-    readonly queue: {
-        readonly kind: "queue";
-        readonly executionMode: "immediate";
-    };
-    readonly compact: {
-        readonly kind: "compact";
-        readonly executionMode: "immediate";
-    };
-    readonly model: {
-        readonly kind: "model";
-        readonly executionMode: "immediate";
-    };
-    readonly thinking: {
-        readonly kind: "thinking";
-        readonly executionMode: "immediate";
-    };
-    readonly settings: {
-        readonly kind: "settings";
-        readonly executionMode: "immediate";
-    };
-    readonly help: {
-        readonly kind: "help";
-        readonly commandName: "help";
-        readonly executionMode: "immediate";
-    };
-    readonly start: {
-        readonly kind: "help";
-        readonly commandName: "start";
-        readonly executionMode: "immediate";
-    };
-};
 export declare function buildTelegramCommandAction(commandName: string | undefined): TelegramCommandAction;
 export declare function handleTelegramStopCommand(deps: TelegramStopCommandDeps): Promise<void>;
 export declare function handleTelegramAbortCommand(deps: {

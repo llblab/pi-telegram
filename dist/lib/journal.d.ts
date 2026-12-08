@@ -97,37 +97,6 @@ export interface TelegramUpdateJournalFailure {
     summary: string;
 }
 export type TelegramUpdateJournalOperatorDispositionAction = "retry" | "discard";
-export interface TelegramUpdateJournalLegacyCustodyEvidence {
-    updateId: number;
-    state: "retry-wait" | "failed";
-    attemptCount: number;
-    failedAtMs: number;
-    failureClass: string;
-    summary: string;
-    nextRetryAtMs?: number;
-    terminalAtMs?: number;
-    terminalReason?: string;
-    terminalFailureId?: string;
-    evidenceSha256: string;
-}
-export interface TelegramUpdateJournalLegacyCustodyCandidate {
-    updateId: number;
-    state: "retry-wait" | "failed";
-    attemptCount: number;
-    failureClass: string;
-    evidenceSha256: string;
-}
-export interface TelegramUpdateJournalLegacyCustodyDispositionAuthority {
-    version: 1;
-    dispositionId: string;
-    updateId: number;
-    evidenceSha256: string;
-    action: "requeue-v3" | "discard";
-    operatorAuthorityId: string;
-    authorizedAtMs: number;
-}
-export declare function createTelegramUpdateJournalLegacyCustodyEvidence(entry: TelegramUpdateJournalEntry): TelegramUpdateJournalLegacyCustodyEvidence | undefined;
-export declare function normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority(value: unknown, expected: TelegramUpdateJournalLegacyCustodyEvidence): TelegramUpdateJournalLegacyCustodyDispositionAuthority | undefined;
 export interface TelegramUpdateJournalTerminalOperatorDisposition {
     failureId: string;
     updateId: number;
@@ -401,12 +370,6 @@ export interface TelegramUpdateJournalOperatorDispositionInput {
     failureId: string;
     action: TelegramUpdateJournalOperatorDispositionAction;
 }
-export interface TelegramUpdateJournalLegacyCustodyDispositionResult {
-    disposition: TelegramUpdateJournalLegacyCustodyDisposition;
-    duplicate: boolean;
-    entryCount: number;
-    serializedBytes: number;
-}
 export interface TelegramUpdateJournalOperatorDispositionResult {
     disposition: TelegramUpdateJournalTerminalOperatorDisposition;
     duplicate: boolean;
@@ -491,9 +454,6 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
     markQueued(receipt: TelegramUpdateJournalQueueReceipt): TelegramUpdateJournalQueueResult;
     markExecutionFailure(input: TelegramUpdateJournalFailureInput): TelegramUpdateJournalFailureResult;
     applyOperatorDisposition(input: TelegramUpdateJournalOperatorDispositionInput): TelegramUpdateJournalOperatorDispositionResult;
-    /** Explicit operator-only exact v1 retry disposal; no execution, custody recovery or schema upgrade. */
-    discardRetryWait(input: TelegramUpdateJournalPendingAbandonmentInput): TelegramUpdateJournalOperatorDispositionResult;
-    applyLegacyCustodyDisposition(authority: TelegramUpdateJournalLegacyCustodyDispositionAuthority): TelegramUpdateJournalLegacyCustodyDispositionResult;
     offerQueuedHandoff(input: TelegramUpdateJournalQueueHandoffInput): TelegramUpdateJournalQueueHandoffOfferResult;
     acceptQueuedHandoff(input: TelegramUpdateJournalQueueHandoffInput): TelegramUpdateJournalQueueHandoffAcceptResult;
     cancelQueuedHandoff(input: TelegramUpdateJournalQueueHandoffInput): TelegramUpdateJournalQueueHandoffCancelResult;
@@ -534,8 +494,6 @@ export interface TelegramUpdateJournalStoreOptions {
     getQueueProcessLiveness?: (owner: TelegramUpdateJournalQueueProcessIdentity) => TelegramProcessLiveness;
     /** Optional outer writer fence. Must authorize before source serialization/journal locking and must not perform journal I/O. */
     withWriterAdmission?: <T>(operation: () => T) => T;
-    /** Explicit operator authority for quarantined legacy retry/failure disposition. Production omission disables mutation. */
-    authorizeLegacyCustodyDisposition?: (authority: TelegramUpdateJournalLegacyCustodyDispositionAuthority) => boolean;
     /** Lock-only synchronous serialization, not source authorization or schema selection. Use the same config resource as admission hooks. */
     withSourceSerialization?: <T>(operation: () => T) => T;
     /** Opt-in strict consumption. Caller binds all gates to the same config resource and excludes other writers. */
@@ -565,135 +523,6 @@ export interface TelegramInputJournalSourceReference {
     tokenSha256: string;
     updateId: number;
 }
-export interface TelegramInputJournalReceipt extends TelegramInputJournalSourceReference {
-    owner: TelegramUpdateJournalQueueOwner;
-}
-export interface TelegramInputJournalReleaseResult {
-    released: boolean;
-    entryCount: number;
-    serializedBytes: number;
-}
-export interface TelegramInputJournalRecoveryInput {
-    receipt: TelegramInputJournalReceipt;
-    recoveryOwner: TelegramUpdateJournalQueueOwnerIdentity;
-}
-export interface TelegramInputJournalRecoveryResult {
-    status: "owner-alive" | "owner-unverifiable" | "unclaimed" | "recovered";
-    entryCount: number;
-    serializedBytes: number;
-}
-export interface TelegramInputJournalHandoffOfferInput {
-    receipt: TelegramInputJournalReceipt;
-    recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
-    handoffToken: string;
-}
-export interface TelegramInputJournalHandoffAcceptInput {
-    source: TelegramInputJournalSourceReference;
-    recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
-    handoffId: string;
-}
-export interface TelegramInputJournalHandoffCancelInput {
-    receipt: TelegramInputJournalReceipt;
-    recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
-    handoffId: string;
-}
-export interface TelegramInputJournalQueueInput {
-    queueKind: TelegramUpdateJournalQueueKind;
-    receiptId: string;
-    receipts: readonly TelegramInputJournalReceipt[];
-}
-export interface TelegramInputJournalQueueResult {
-    queued: boolean;
-    queueReceipt: TelegramUpdateJournalQueuedCompletion;
-    entryCount: number;
-    serializedBytes: number;
-}
-export interface TelegramInputJournalHandoffOfferResult {
-    source: TelegramInputJournalSourceReference;
-    handoff: TelegramUpdateJournalInputHandoff;
-    previousOwner: TelegramUpdateJournalQueueOwner;
-    duplicate: boolean;
-    entryCount: number;
-    serializedBytes: number;
-}
-export interface TelegramInputJournalHandoffAcceptResult {
-    handoffId: string;
-    previousOwner?: TelegramUpdateJournalQueueOwner;
-    receipt: TelegramInputJournalReceipt;
-    duplicate: boolean;
-    entryCount: number;
-    serializedBytes: number;
-}
-export interface TelegramInputJournalHandoffCancelResult {
-    handoffId: string;
-    previousOwner: TelegramUpdateJournalQueueOwner;
-    cancelled: boolean;
-    entryCount: number;
-    serializedBytes: number;
-}
-/** Native exact completion is exposed only by literal-v4 construction, never preparation/observation handles. */
-export type TelegramInputJournalStore<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> = TelegramInputJournalStoreBase<V> & (V extends 4 ? Pick<TelegramUpdateJournalStore<V>, "completeQueuedExact" | "inspectSourceCompletion"> : {});
-interface TelegramInputJournalStoreBase<V extends TelegramUpdateJournalFile["version"]> {
-    /** V4-only immutable source evidence; every success requires current ready authority. */
-    pinPrivateTextReplyDestination(input: {
-        receipt: TelegramInputJournalReceipt;
-        expectedSource: TelegramUpdateJournalEntryDigest;
-        destination: TelegramJournalPrivateTextReplyDestination;
-        assertAuthority: () => void;
-    }): {
-        pinned: boolean;
-    };
-    read: TelegramUpdateJournalStore<V>["read"];
-    appendBatch: TelegramUpdateJournalStore["appendBatch"];
-    listLegacyCustodyCandidates(): TelegramUpdateJournalLegacyCustodyCandidate[];
-    applyLegacyCustodyDisposition: TelegramUpdateJournalStore["applyLegacyCustodyDisposition"];
-    /** Removes vetoed input only; an absent ID inside the retained cursor is a no-op, not completion evidence. */
-    removeExcluded(updateIds: readonly number[]): TelegramUpdateJournalRemoveResult;
-    acquireInput(input: {
-        updateId: number;
-        recipientBindingKey: string;
-        executionUpdate?: TelegramJournaledUpdate;
-    }): {
-        acquired: boolean;
-        receipt: TelegramInputJournalReceipt;
-    };
-    /** Returns this process's exact ready authority to the same unclaimed input. */
-    releaseInput(receipt: TelegramInputJournalReceipt): TelegramInputJournalReleaseResult;
-    /** Releases exact ready authority only after process-birth liveness proves its owner dead. */
-    recoverReadyInput(input: TelegramInputJournalRecoveryInput): TelegramInputJournalRecoveryResult;
-    /** Freezes exact ready donor authority around one persisted recipient offer. */
-    offerInputHandoff(input: TelegramInputJournalHandoffOfferInput): TelegramInputJournalHandoffOfferResult;
-    /** Replaces the offered donor with one exact ready recipient acquisition. */
-    acceptInputHandoff(input: TelegramInputJournalHandoffAcceptInput): TelegramInputJournalHandoffAcceptResult;
-    /** Unfreezes only the exact unaccepted donor offer. */
-    cancelInputHandoff(input: TelegramInputJournalHandoffCancelInput): TelegramInputJournalHandoffCancelResult;
-    /** Atomically replaces exact running raw acquisitions with one grouped Pi queue receipt. */
-    queueInputs(input: TelegramInputJournalQueueInput): TelegramInputJournalQueueResult;
-    completeQueued: TelegramUpdateJournalStore["completeQueued"];
-    discardQueued: TelegramUpdateJournalStore["discardQueued"];
-    recoverDeadQueueOwner: TelegramUpdateJournalStore["recoverDeadQueueOwner"];
-    offerQueuedHandoff: TelegramUpdateJournalStore["offerQueuedHandoff"];
-    acceptQueuedHandoff: TelegramUpdateJournalStore["acceptQueuedHandoff"];
-    cancelQueuedHandoff: TelegramUpdateJournalStore["cancelQueuedHandoff"];
-    /** One durable start transition, not proof that an external effect ran. Publication errors may be commit-unknown. */
-    startInput(receipt: TelegramInputJournalReceipt): {
-        started: false;
-    } | {
-        started: true;
-        update: TelegramJournaledUpdate;
-    };
-    completeInput(receipt: TelegramInputJournalReceipt): TelegramUpdateJournalRemoveResult;
-}
-export interface TelegramInputJournalContext {
-    owner: TelegramUpdateJournalQueueOwnerIdentity;
-    recipientBindingKey: string;
-}
-export type TelegramInputJournalStoreOptions = Omit<TelegramUpdateJournalStoreOptions, "withPairedAdmission"> & Required<Pick<TelegramUpdateJournalStoreOptions, "sourceAccess" | "withSourceSerialization" | "withPairingAdmission" | "queueRuntimeIdentity">> & {
-    /** Explicit storage selection only; never migrates an existing family. */
-    storageVersion?: 3;
-    /** Bound originating profile/token/session/recipient context, not transport role; undefined revokes acquisition/start/transfer. */
-    getInputContext: () => TelegramInputJournalContext | undefined;
-};
 export interface TelegramUpdateJournalSegment {
     version: TelegramUpdateJournalFile["version"];
     revision: number;
@@ -907,7 +736,6 @@ export interface TelegramUpdateJournalRuntimeBinding {
     journal: TelegramUpdateJournalStore;
     readForProtection?: () => {
         entries: readonly TelegramUpdateJournalEntry[];
-        exists: boolean;
     };
 }
 export interface TelegramUpdateJournalRuntimeBindingResolverDeps {
@@ -947,44 +775,6 @@ export declare function withTelegramResolvedUpdateJournalReference<T>(input: {
     referenceClass: TelegramUpdateJournalReferenceClass;
     operation(binding: TelegramUpdateJournalRuntimeBinding): T;
 }): T | undefined;
-type PrivateReplyJournal = Pick<TelegramInputJournalStore<4>, "read" | "acquireInput" | "pinPrivateTextReplyDestination">;
-interface PrivateTextReplySelection {
-    purpose: "private-text-reply-first-ready";
-    source: TelegramInputJournalSourceReference;
-    expectedPendingSource: TelegramUpdateJournalEntryDigest;
-    destination: TelegramJournalPrivateTextReplyDestination;
-    assertOriginal: () => void;
-}
-interface PrivateTextReplyPreparationScope {
-    readonly journal: PrivateReplyJournal;
-    readonly sourceIdentity: Readonly<Omit<TelegramInputJournalSourceReference, "updateId">>;
-    assertCurrent(): void;
-    selectPrivateTextReplyContext(journal: PrivateReplyJournal, selection: PrivateTextReplySelection): {
-        readonly context: TelegramInputJournalContext;
-        assertCurrent(): void;
-    };
-}
-export interface TelegramPrivateTextReplyPreparationSource {
-    withScope<T>(updateId: number, operation: (scope: PrivateTextReplyPreparationScope) => T): T;
-}
-export interface TelegramPrivateTextReplyAcceptanceCandidate {
-    destination: TelegramJournalPrivateTextReplyDestination;
-    message: unknown;
-}
-export type TelegramPrivateTextReplyReceiverSelector = (candidate: TelegramPrivateTextReplyAcceptanceCandidate, assertSource: () => void) => Readonly<{
-    assertCurrent(): void;
-}> | undefined;
-export interface TelegramV4InputCandidate {
-    readonly profile: string;
-    readonly botIdentity: Readonly<TelegramUpdateJournalBotIdentity>;
-    readonly sessionId: string;
-    readonly owner: Readonly<TelegramUpdateJournalQueueOwnerIdentity>;
-    readonly source: Readonly<TelegramInputJournalSourceReference>;
-    readonly expectedSource: Readonly<TelegramUpdateJournalEntryDigest>;
-    readonly entry: TelegramUpdateJournalEntry;
-}
-export type TelegramOrdinaryV4InputCandidate = TelegramV4InputCandidate;
-export type TelegramOrdinaryV4SelectionGuard = (candidate: TelegramOrdinaryV4InputCandidate) => void;
 /** Operator-distinct authority: routing never treats it as an owner cancellation. */
 export declare const TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX = "session-successor:";
 export interface TelegramSessionPendingAdoptionInput {

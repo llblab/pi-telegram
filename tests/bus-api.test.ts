@@ -11,16 +11,66 @@ import type { TelegramInlineKeyboardMarkup } from "../lib/keyboard.ts";
 import type { TelegramApiUiAuthorityOptions } from "../lib/telegram-api.ts";
 import { createTelegramButtonActionStore, planTelegramButtonReply, handleTelegramButtonCallbackQuery } from "../lib/outbound-buttons.ts";
 import { createTelegramButtonPublicationEditor, createTelegramButtonSelectionAuthorityCapture, createTelegramQuestionAuthorityCapture, createTelegramArtifactTransportAuthorityCapture, createTelegramBusAwareApiRuntime, createTelegramSelectedMenuTextApi } from "../lib/bus-api.ts";
-import { createTelegramBusFollowerRegistrationState } from "../lib/bus-follower.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createTelegramBusFollowerApiCaller, createTelegramBusFollowerRegistrationState } from "../lib/bus-follower.ts";
+import { createTelegramBridgeDeliveryRuntime } from "../lib/delivery.ts";
 import { createTelegramExtensionSectionRegistry, handleTelegramSectionCallback, type TelegramSectionRuntimeDeps } from "../lib/sections.ts";
-import { createTelegramBusLeaderApiProxy } from "../lib/bus-leader.ts";
-import { createTelegramBusProtocolIdentity } from "../lib/bus.ts";
+import { createTelegramBusLeaderApiProxy, createTelegramBusLeaderEnvelopeHandler } from "../lib/bus-leader.ts";
+import { createTelegramBusProtocolIdentity, createTelegramBusFollowerRegistry, createTelegramBusLocalServer,
+  TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY } from "../lib/bus.ts";
 import { assertTelegramApiCallAuthority, callTelegram, createTelegramApiClient, createTelegramBridgeApiRuntime, setTelegramApiHttpsFetchForTesting, TelegramApiAuthorityError, type TelegramApiClient, type TelegramBridgeApiRuntime, type TelegramApiCallOptions } from "../lib/telegram-api.ts";
 import { captureTelegramStaleTargetRequestRecovery, type TelegramSyncState } from "../lib/sync.ts";
 import type { TelegramTopicTargetRecord } from "../lib/threads.ts";
 import { createTelegramTypingLoop, createTelegramTypingLoopStarter } from "../lib/runtime.ts";
 import { createTelegramSessionContextStore } from "../lib/lifecycle.ts";
 import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
+
+for (const scenario of ["current", "legacy", "replaced-turn", "moved-thread", "stale-registration", "lost-at-ack"] as const)
+test(`Companion typing uses original Delivery scope through follower IPC (${scenario})`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-companion-typing-")), socketPath = join(dir, "bus.sock");
+  const capabilities = [TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY];
+  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "leader", capabilities });
+  const peer = createTelegramBusProtocolIdentity({ runtimeBuild: "peer", capabilities: scenario === "legacy" ? [] : capabilities });
+  const target = { chatId: 7, threadId: 42 }, registry = createTelegramBusFollowerRegistry(), state = createTelegramBusFollowerRegistrationState();
+  const row = { instanceId: "peer", registrationGeneration: "original", target, protocol: peer, connectedAtMs: 1 };
+  registry.register(row);
+  const original = registry.get("peer")!.registrationIncarnation;
+  state.setRegistered(true, target, { generation: "original", ...(scenario === "legacy" ? {} : { apiRegistrationIncarnation: original }) });
+  let requests = 0, calls = 0, active = true, turn = {}, destination = target;
+  const handle = createTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry, authSecret: "fixture", protocolIdentity: protocol,
+    getCurrentLeaderEpoch: () => 1, getTelegramProfile: () => "default", getAllowedUserId: () => 7,
+    captureApiTransport: () => () => true, authorizeFollowerApiCall: () => true, async callApi(method, args) {
+      assert.equal(method, "call"); assert.equal(args[0], "sendChatAction");
+      assert.deepEqual(args[1], { chat_id: 7, message_thread_id: 42, action: "typing" });
+      const options = args[2] as TelegramApiCallOptions; assert.equal(options.maxAttempts, 1);
+      options.assertAuthority!(); options.onRequestIssued!(); calls++; return true;
+    } });
+  const server = createTelegramBusLocalServer({ socketPath, async handleEnvelope(envelope) {
+    requests++; assert.ok(envelope.kind === "follower.callApi");
+    assert.equal(envelope.apiRegistrationIncarnation, scenario === "legacy" ? undefined : original);
+    if (scenario === "stale-registration") registry.register(row);
+    const ack = await handle(envelope); if (scenario === "lost-at-ack") active = false; return ack;
+  } });
+  const callFollowerApi = createTelegramBusFollowerApiCaller({ socketPath, instanceId: "peer", getAuthSecret: () => "fixture",
+    getRegistrationGeneration: state.getGeneration, capturePublicationRegistration: state.capturePublicationRegistration,
+    getLocalProtocol: () => peer, getLeaderProtocol: () => protocol, createRequestId: () => "presence" });
+  const api = createTelegramBusAwareApiRuntime({ directRuntime: createDirectRuntime([]), ownsDirect: () => false, callFollowerApi });
+  const delivery = createTelegramBridgeDeliveryRuntime({ generation: "generation", isTransportActive: () => active,
+    getActiveTurnTarget: () => destination, getActiveTurnIdentity: () => turn,
+    getTargetPolicyView: () => ({ allowedChatId: 7, threaded: true, followerTarget: target, canDeliver: true, ownsDirect: false }),
+    api, recordOwnership() { assert.fail("Presence owns no message"); } });
+  try {
+    await server.start();
+    const result = delivery.sendChatAction("typing", { kind: "active-turn" });
+    if (scenario === "replaced-turn") turn = {};
+    if (scenario === "moved-thread") destination = { ...target, threadId: 43 };
+    assert.equal((await result).ok, scenario === "current");
+    assert.equal(requests, ["legacy", "replaced-turn", "moved-thread"].includes(scenario) ? 0 : 1);
+    assert.equal(calls, scenario === "current" || scenario === "lost-at-ack" ? 1 : 0);
+  } finally { await server.stop(); await rm(dir, { recursive: true, force: true }); }
+});
 
 test("Native issuance guards never delegate JSON or multipart requests to the follower bus", async () => {
   let followerCalls = 0, guardCalls = 0;

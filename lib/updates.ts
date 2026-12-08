@@ -31,7 +31,6 @@ import {
   TELEGRAM_UPDATE_JOURNAL_VERSION,
   areTelegramUpdateJournalQueueOwnersEqual,
   createTelegramUpdateJournalEntryDigest,
-  type TelegramOrdinaryV4InputCandidate,
   doesTelegramJournalUpdateNameThread,
   isTelegramJournalLoneCallbackUpdate,
   getTelegramUpdateJournalBindingPath,
@@ -39,9 +38,6 @@ import {
   isTelegramUpdateJournalQueueOwnerProcess,
   parseTelegramUpdateJournalQueueOwner,
   type TelegramJournalPrivateTextReplyDestination,
-  type TelegramInputJournalReceipt,
-  type TelegramInputJournalSourceReference,
-  type TelegramInputJournalStore,
   type TelegramJournaledUpdate,
   type TelegramRoutingInputExpiryResult,
   type TelegramRoutingInputJournal,
@@ -67,7 +63,6 @@ import {
   type TelegramUpdateJournalRoutingChooser,
   type TelegramUpdateJournalRoutingInput,
   type TelegramUpdateJournalSourceCompletion,
-  type TelegramUpdateJournalSnapshot,
 } from "./journal.ts";
 import type { TelegramMessageOwnershipStore } from "./ownership.ts";
 import { isPiStaleContextError } from "./pi.ts";
@@ -97,9 +92,7 @@ import {
   isNonEmptyWireString as isTelegramUpdateAdmissionString,
 } from "./wire.ts";
 
-// --- Private single-attempt Text source ingress ---
-
-// --- Disconnected private reply preparation ---
+// --- Private reply classification ---
 
 export type TelegramPrivateTextReplyClassification =
   | { kind: "not-private" | "unavailable" | "foreign-unavailable" }
@@ -111,10 +104,6 @@ export type TelegramPrivateTextReplyClassification =
 export type TelegramPrivateTextReplyClassifier = (
   message: unknown, assertSource: () => void,
 ) => TelegramPrivateTextReplyClassification;
-
-export type { TelegramPrivateTextReplyPreparationSource } from "./journal.ts";
-
-export type { TelegramPrivateTextReplyAcceptanceCandidate, TelegramPrivateTextReplyReceiverSelector } from "./journal.ts";
 
 // --- Extraction ---
 
@@ -833,79 +822,6 @@ export function prepareTelegramLiveDeferredInput(
           : "protected",
       cancel: () => unsettled() && prepared.cancel(),
     }
-  );
-}
-
-/** A route-owned pre-disposition acceptance publisher; wraps only this carrier, never the shared worker binding. */
-export function bindTelegramUpdateCompletionAcceptance<TValue>(
-  value: TValue,
-  publish: () => TelegramDeferredSourceEvidence,
-): TValue {
-  const binding = getTelegramUpdateAdmissionBinding(value);
-  if (
-    !binding ||
-    getTelegramUpdateExecutionFence(value)?.isCurrent() !== true
-  ) {
-    throw new TelegramUpdateAdmissionOutcomeError(
-      "Telegram completion acceptance requires a live source carrier.",
-    );
-  }
-  let retained: TelegramDeferredSourceEvidence | undefined;
-  let queued = false;
-  const scoped: TelegramUpdateAdmissionBinding = {
-    ...binding,
-    report(outcome) {
-      if (outcome.kind !== "complete") {
-        if (outcome.kind === "queued") queued = true;
-        binding.report(outcome);
-        return;
-      }
-      assertTelegramUpdateExecutionCurrent(value);
-      // A command's trailing implicit completion cannot dispose receipt-owned or uncertain queued work.
-      if (queued) {
-        if (outcome.expectedSource)
-          throw new TelegramUpdateAdmissionOutcomeError(
-            "Telegram completion acceptance cannot dispose a queued source.",
-          );
-        return;
-      }
-      if (!retained) {
-        const published = validateTelegramUpdateAdmissionOutcome(
-          { kind: "complete", expectedSource: publish() },
-          binding.sourceUpdateId,
-          new Set([binding.sourceUpdateId]),
-        );
-        if (
-          published.kind !== "complete" ||
-          !published.expectedSource?.completionSha256
-        ) {
-          throw new TelegramUpdateAdmissionOutcomeError(
-            "Telegram completion acceptance lacks its scoped journal proof.",
-          );
-        }
-        retained = published.expectedSource;
-      }
-      assertTelegramUpdateExecutionCurrent(value);
-      if (
-        outcome.expectedSource &&
-        (outcome.expectedSource.updateId !== retained.updateId ||
-          outcome.expectedSource.journalBindingKey !==
-            retained.journalBindingKey ||
-          outcome.expectedSource.sourceSha256 !== retained.sourceSha256 ||
-          (outcome.expectedSource.completionSha256 !== undefined &&
-            outcome.expectedSource.completionSha256 !==
-              retained.completionSha256))
-      ) {
-        throw new TelegramUpdateAdmissionOutcomeError(
-          "Telegram completion acceptance conflicts with its reported source.",
-        );
-      }
-      binding.report({ kind: "complete", expectedSource: { ...retained } });
-    },
-  };
-  return carryTelegramUpdateExecutionFence(
-    value,
-    bindTelegramUpdateAdmissionCarrier(value, scoped)!,
   );
 }
 
@@ -2192,7 +2108,6 @@ export type TelegramUpdateWorkerBlockedReason =
   | "journal-read"
   | "journal-write"
   | "execution"
-  | "input-custody"
   | "prior-generation-executing"
   | "invalid-outcome";
 
@@ -2202,14 +2117,6 @@ export interface TelegramUpdateWorkerStateSnapshot {
   phaseStartedAtMs?: number;
   currentUpdateId?: number;
   blockedReason?: TelegramUpdateWorkerBlockedReason;
-  blockedInputCustody?: {
-    updateId: number;
-    kind:
-      | "running-outcome-unknown"
-      | "foreign-ready"
-      | "handoff-frozen"
-      | "legacy-retry-state";
-  };
   journalEntryCount: number;
   journalSerializedBytes: number;
   oldestAdmittedAtMs?: number;
@@ -2450,11 +2357,6 @@ export interface TelegramUpdateWorkerRuntimeDeps<TContext> {
     ctx: TContext,
     signal: AbortSignal,
   ) => Promise<{ outcome: TelegramUpdateAdmissionOutcome; carrier: unknown }>;
-  executeCustodiedUpdate?: (
-    update: TelegramJournaledUpdate,
-    ctx: TContext,
-    signal: AbortSignal,
-  ) => Promise<TelegramCustodiedExecutionResult>;
   hasAuthority: (ctx: TContext) => boolean;
   getJournalBindingKey?: () => string | undefined;
   getRecipientBindingKey?: () => string | undefined;
@@ -2697,11 +2599,6 @@ export interface TelegramUpdateWorkerRuntime<TContext> {
       signal: AbortSignal;
     },
   ) => TelegramUpdateJournalPendingAbandonmentResult | undefined;
-  settleCustodied: (input: {
-    updateId: number;
-    result: TelegramCustodiedExecutionResult;
-    signal: AbortSignal;
-  }) => void;
   isQueueReceiptCommitted: (
     receipt: TelegramQueueAdmissionReceiptLike,
   ) => boolean;
@@ -2773,8 +2670,7 @@ type TelegramUpdateWorkerClaim =
   "deferred" | "queued" | "abandoning" | "historical" | "retained";
 type TelegramUpdateWorkerDrainResult = "idle" | "blocked" | "aborted";
 type TelegramUpdateWorkerExecutionSettlement =
-  | { ok: true; outcome: TelegramUpdateAdmissionOutcome; custodied?: false }
-  | { ok: true; outcome: TelegramCustodiedExecutionResult; custodied: true }
+  | { ok: true; outcome: TelegramUpdateAdmissionOutcome }
   | { ok: false; error: unknown };
 
 const TELEGRAM_UPDATE_WORKER_EXECUTION_ABORTED = Symbol(
@@ -2805,7 +2701,7 @@ function getTelegramSourceExecutionIndex(key: string, create = false): TelegramS
 
 /** The receipt's only journal entry when it is exactly this prompt update, queued unchanged under this owner. */
 function findExactQueuedPromptEntry(
-  snapshot: TelegramWorkerCoreSnapshot,
+  snapshot: TelegramUpdateWorkerJournalSnapshot,
   receiptId: string,
   updateId: number,
   queueOwner: TelegramUpdateJournalQueueOwner,
@@ -3069,64 +2965,8 @@ function clearTelegramUpdateWorkerClaimState(
   state.unsettledExecutionCount = unsettledExecutionCount;
 }
 
-const ORDINARY_V4_EXECUTION_KEY = Symbol("ordinary-v4-execution");
-type TelegramOrdinaryV4Purpose = "continue" | "text-prompt";
-class OrdinaryV4Execution {
-  #candidate: TelegramOrdinaryV4InputCandidate;
-  #message: object;
-  #assertCurrent: () => void;
-  #binding: TelegramUpdateAdmissionBinding;
-  #fence: TelegramUpdateExecutionFence;
-  #invalid = false;
-  #purpose: TelegramOrdinaryV4Purpose;
-  #content?: object;
-  constructor(key: symbol, purpose: TelegramOrdinaryV4Purpose, candidate: TelegramOrdinaryV4InputCandidate, message: object, assertCurrent: () => void) {
-    if (key !== ORDINARY_V4_EXECUTION_KEY) throw new Error("Ordinary execution requires its native owner.");
-    const binding = getTelegramUpdateAdmissionBinding(message), fence = getTelegramUpdateExecutionFence(message);
-    if (!binding || !fence || binding.sourceUpdateId !== candidate.source.updateId ||
-      binding.journalBindingKey !== candidate.source.journalBindingKey) throw new Error("Ordinary execution has no native carrier.");
-    this.#purpose = purpose; this.#candidate = candidate; this.#message = message; this.#assertCurrent = assertCurrent;
-    this.#binding = binding; this.#fence = fence;
-    if (purpose === "text-prompt") this.#content = structuredClone(message);
-    Object.freeze(this);
-  }
-  #contentCurrent(): boolean {
-    return this.#purpose !== "text-prompt" || isDeepStrictEqual(structuredClone(this.#message), this.#content);
-  }
-  read(candidate: TelegramOrdinaryV4InputCandidate, purpose: TelegramOrdinaryV4Purpose = "continue"): object {
-    try {
-      if (this.#invalid || purpose !== this.#purpose || candidate !== this.#candidate || getTelegramUpdateAdmissionBinding(this.#message) !== this.#binding ||
-        getTelegramUpdateExecutionFence(this.#message) !== this.#fence || !this.#contentCurrent()) throw new Error("Ordinary execution association changed.");
-      this.#assertCurrent(); this.#fence.assertCurrent();
-      if (this.#invalid || getTelegramUpdateAdmissionBinding(this.#message) !== this.#binding ||
-        getTelegramUpdateExecutionFence(this.#message) !== this.#fence || !this.#contentCurrent()) throw new Error("Ordinary execution carrier changed.");
-      return this.#message;
-    } catch (error) { this.#invalid = true; throw error; }
-  }
-}
-export type TelegramOrdinaryV4Execution = OrdinaryV4Execution;
-export function readTelegramOrdinaryV4Execution(execution: TelegramOrdinaryV4Execution, candidate: TelegramOrdinaryV4InputCandidate): object {
-  return OrdinaryV4Execution.prototype.read.call(execution, candidate, "continue");
-}
-export function readTelegramOrdinaryV4TextExecution(execution: TelegramOrdinaryV4Execution, candidate: TelegramOrdinaryV4InputCandidate): object {
-  return OrdinaryV4Execution.prototype.read.call(execution, candidate, "text-prompt");
-}
-type TelegramWorkerCoreSnapshot = TelegramUpdateWorkerJournalSnapshot | TelegramUpdateJournalSnapshot<4>;
-type TelegramWorkerCoreJournal = Omit<TelegramUpdateWorkerJournalPort, "read"> & { read(): TelegramWorkerCoreSnapshot };
-type TelegramWorkerCoreDeps<TContext> = Omit<TelegramUpdateWorkerRuntimeDeps<TContext>, "journal"> & { journal: TelegramWorkerCoreJournal };
-interface TelegramOrdinaryV4WorkerPolicy {
-  getAdmissibleIds(): ReadonlySet<number>;
-  canReconstruct(receipt: TelegramUpdateJournalQueuedCompletion): boolean;
-}
-
 export function createTelegramUpdateWorkerRuntime<TContext>(
   deps: TelegramUpdateWorkerRuntimeDeps<TContext>,
-): TelegramUpdateWorkerRuntime<TContext> {
-  return createTelegramUpdateWorkerCore(deps);
-}
-
-function createTelegramUpdateWorkerCore<TContext>(
-  deps: TelegramWorkerCoreDeps<TContext>, ordinaryV4?: TelegramOrdinaryV4WorkerPolicy,
 ): TelegramUpdateWorkerRuntime<TContext> {
   if ((deps.scheduleRetry === undefined) !== (deps.cancelRetry === undefined)) {
     throw new Error(
@@ -3437,7 +3277,6 @@ function createTelegramUpdateWorkerCore<TContext>(
     expectedOwner: TelegramUpdateWorkerOwner<TContext>,
   ): Promise<boolean> => {
     const ctx = expectedOwner.ctx;
-    if (ordinaryV4 && !prepareQueueReceipt) throw new Error("Ordinary v4 requires complete prepared queue scopes.");
     let sourceCompletions: TelegramQueueSourceCompletion[] | undefined;
     const normalized = bindQueueReceiptToJournal(receipt);
     const existing = committedQueueReceipts.get(receipt.receiptId);
@@ -3483,9 +3322,7 @@ function createTelegramUpdateWorkerCore<TContext>(
         deps.hasAuthority(ctx) &&
         deps.isContextCurrent?.(ctx) !== false &&
         isQueueOwnerIdentityCurrent(expectedOwner) &&
-        deps.getJournalBindingKey?.() === journalBindingKey &&
-        (!ordinaryV4 || ordinaryV4.canReconstruct({ queueKind: normalized.queueKind, receiptId: normalized.receiptId,
-          sourceUpdateIds: [...normalized.sourceUpdateIds], queueOwner: { ...queueOwner } }));
+        deps.getJournalBindingKey?.() === journalBindingKey;
       if (
         !journalBindingKey ||
         !current() ||
@@ -3511,13 +3348,12 @@ function createTelegramUpdateWorkerCore<TContext>(
             ctx,
             current,
           );
-          if (ordinaryV4 && prepared === undefined) throw new Error("Ordinary v4 queue scope preparation was not acknowledged.");
           if (prepared !== undefined) {
             sourceCompletions = normalizeTelegramQueueSourceCompletions(
               prepared,
               new Set(normalized.sourceUpdateIds),
               journalBindingKey,
-              ordinaryV4 !== undefined,
+              false,
             );
             if (!completeQueuedExact || !inspectCompletion)
               throw new Error(
@@ -3700,17 +3536,13 @@ function createTelegramUpdateWorkerCore<TContext>(
   };
 
   const refreshJournalState = async (
-    snapshot: TelegramWorkerCoreSnapshot,
+    snapshot: TelegramUpdateWorkerJournalSnapshot,
     expectedOwner: TelegramUpdateWorkerOwner<TContext>,
   ): Promise<number | undefined> => {
     // Validate the whole snapshot before reconstructing any queue authority.
     if (
-      (snapshot.version === 4 ? !ordinaryV4 :
-        snapshot.version !== TELEGRAM_UPDATE_JOURNAL_VERSION &&
-        snapshot.version !== TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION &&
-        snapshot.version !== TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION) ||
-      ((snapshot.version === TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION || snapshot.version === 4) &&
-        !deps.executeCustodiedUpdate) ||
+      (snapshot.version !== TELEGRAM_UPDATE_JOURNAL_VERSION &&
+        snapshot.version !== TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION) ||
       snapshot.entries.some(
         (entry) =>
           ((snapshot.version === TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION ||
@@ -3722,19 +3554,6 @@ function createTelegramUpdateWorkerCore<TContext>(
       throw new TelegramUpdateAdmissionOutcomeError(
         "Telegram journal snapshot has invalid pairing exclusion evidence.",
       );
-    }
-    const ordinaryQueuedIds = new Set<number>();
-    if (ordinaryV4) {
-      const groups = new Map<string, TelegramUpdateJournalQueuedCompletion>();
-      for (const entry of snapshot.entries) {
-        if (entry.state !== "queued" || !entry.queueReceiptId || !entry.queueKind || !entry.queueOwner) continue;
-        const group = groups.get(entry.queueReceiptId);
-        if (group) group.sourceUpdateIds = [...group.sourceUpdateIds, entry.updateId];
-        else groups.set(entry.queueReceiptId, { queueKind: entry.queueKind, receiptId: entry.queueReceiptId,
-          sourceUpdateIds: [entry.updateId], queueOwner: { ...entry.queueOwner } });
-      }
-      for (const group of groups.values()) if (ordinaryV4.canReconstruct(group))
-        for (const id of group.sourceUpdateIds) ordinaryQueuedIds.add(id);
     }
     const availableUpdateIds = new Set<number>();
     const queuedReceiptEntries = new Map<
@@ -3763,7 +3582,7 @@ function createTelegramUpdateWorkerCore<TContext>(
           ? entry.admittedAtMs
           : Math.min(oldestAdmittedAtMs, entry.admittedAtMs);
       if (
-        !ordinaryV4 && entry.state === "retry-wait" &&
+        entry.state === "retry-wait" &&
         entry.nextRetryAtMs !== undefined &&
         !claims.has(entry.updateId)
       ) {
@@ -3813,7 +3632,6 @@ function createTelegramUpdateWorkerCore<TContext>(
       if (
         entry.queueHandoff ||
         !entry.queueOwner ||
-        (ordinaryV4 !== undefined && !ordinaryQueuedIds.has(entry.updateId)) ||
         !isTelegramUpdateJournalQueueOwnerProcess(
           entry.queueOwner,
           expectedOwner.queueOwnerIdentity,
@@ -3979,16 +3797,13 @@ function createTelegramUpdateWorkerCore<TContext>(
       finally { source.checking = false; }
     }
     if (source.lost) throw new Error("Telegram original execution source changed.");
-    const custodied = deps.executeCustodiedUpdate !== undefined;
     if (owner !== expectedOwner || expectedOwner.controller.signal.aborted) return TELEGRAM_UPDATE_WORKER_EXECUTION_ABORTED;
     // A concurrent claim after the drain's earlier check invalidates its whole entry snapshot.
     if (getUnsettledExecutions(updateId, expectedOwner).size) return TELEGRAM_UPDATE_WORKER_EXECUTION_RECHECK;
     // Check/register is synchronous: a second worker cannot pass between observing and claiming the source.
     const sharedIndex = source.key ? getTelegramSourceExecutionIndex(source.key, true)! : undefined;
     const execution = Promise.resolve().then(
-      async (): Promise<
-        TelegramUpdateAdmissionOutcome | TelegramCustodiedExecutionResult
-      > => {
+      async (): Promise<TelegramUpdateAdmissionOutcome> => {
         if (owner !== expectedOwner || expectedOwner.controller.signal.aborted) throw new Error("Telegram update execution was cancelled before invocation.");
         return preparedExecute
           ? preparedExecute(
@@ -3996,31 +3811,18 @@ function createTelegramUpdateWorkerCore<TContext>(
               expectedOwner.ctx,
               expectedOwner.controller.signal,
             )
-          : deps.executeCustodiedUpdate
-            ? deps.executeCustodiedUpdate(
-                update,
-                expectedOwner.ctx,
-                expectedOwner.controller.signal,
-              )
-            : deps.executeUpdate(
-                update,
-                expectedOwner.ctx,
-                expectedOwner.controller.signal,
-                target,
-                freshGroupReply,
-              );
+          : deps.executeUpdate(
+              update,
+              expectedOwner.ctx,
+              expectedOwner.controller.signal,
+              target,
+              freshGroupReply,
+            );
       },
     );
     const settlement: Promise<TelegramUpdateWorkerExecutionSettlement> =
       execution.then(
-        (outcome) =>
-          custodied
-            ? {
-                ok: true,
-                outcome: outcome as unknown as TelegramCustodiedExecutionResult,
-                custodied: true,
-              }
-            : { ok: true, outcome: outcome as TelegramUpdateAdmissionOutcome },
+        (outcome) => ({ ok: true, outcome }),
         (error: unknown) => ({ ok: false, error }),
       );
     unsettledExecutions.add(settlement);
@@ -4386,7 +4188,7 @@ function createTelegramUpdateWorkerCore<TContext>(
     routingTimerToken = undefined;
   };
   const reconcileRoutingInputs = async (
-    snapshot: TelegramWorkerCoreSnapshot,
+    snapshot: TelegramUpdateWorkerJournalSnapshot,
     expectedOwner: TelegramUpdateWorkerOwner<TContext>,
   ): Promise<boolean> => {
     clearRoutingTimer();
@@ -4641,7 +4443,7 @@ function createTelegramUpdateWorkerCore<TContext>(
     ) {
       const authorityResult = checkAuthority(expectedOwner);
       if (authorityResult) return authorityResult;
-      let snapshot: TelegramWorkerCoreSnapshot;
+      let snapshot: TelegramUpdateWorkerJournalSnapshot;
       let scheduledRetryAtMs: number | undefined;
       try {
         snapshot = deps.journal.read();
@@ -4660,63 +4462,13 @@ function createTelegramUpdateWorkerCore<TContext>(
       const nowMs = getNowMs();
       const entries: TelegramUpdateWorkerJournalSnapshot["entries"][number][] =
         [];
-      const ordinaryIds = ordinaryV4?.getAdmissibleIds();
       let hasMoreEntries = false;
-      let hasOutcomeUnknownInput = false;
-      let hasUnavailableInputCustody = false;
-      let blockedInputCustody: TelegramUpdateWorkerStateSnapshot["blockedInputCustody"];
-      delete state.blockedInputCustody;
       for (const candidate of snapshot.entries) {
         if (
           livePreparation?.ids.has(candidate.updateId) &&
           (!livePreparation.released || livePreparation.status?.issued)
         )
           continue;
-        if (
-          (snapshot.version === TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION || snapshot.version === 4) &&
-          (candidate.state === "retry-wait" || candidate.state === "failed")
-        ) {
-          hasUnavailableInputCustody = true;
-          blockedInputCustody ??= {
-            updateId: candidate.updateId,
-            kind: "legacy-retry-state",
-          };
-          continue;
-        }
-        if (
-          (snapshot.version === TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION || snapshot.version === 4) &&
-          candidate.inputClaim
-        ) {
-          if (candidate.inputClaim.phase === "running") {
-            hasOutcomeUnknownInput = true;
-            if (
-              !blockedInputCustody ||
-              blockedInputCustody.kind !== "running-outcome-unknown"
-            )
-              blockedInputCustody = {
-                updateId: candidate.updateId,
-                kind: "running-outcome-unknown",
-              };
-            continue;
-          }
-          if (
-            candidate.inputClaim.handoff ||
-            !isTelegramUpdateJournalQueueOwnerProcess(
-              candidate.inputClaim.owner,
-              expectedOwner.queueOwnerIdentity,
-            )
-          ) {
-            hasUnavailableInputCustody = true;
-            blockedInputCustody ??= {
-              updateId: candidate.updateId,
-              kind: candidate.inputClaim.handoff
-                ? "handoff-frozen"
-                : "foreign-ready",
-            };
-            continue;
-          }
-        }
-        if (ordinaryIds && (candidate.preApprovalExcluded !== false || !ordinaryIds.has(candidate.updateId))) continue;
         if (
           !claims.has(candidate.updateId) &&
           (candidate.state === "pending" ||
@@ -4733,16 +4485,6 @@ function createTelegramUpdateWorkerCore<TContext>(
       }
       if (entries.length === 0) {
         scheduleNextRetry(scheduledRetryAtMs, expectedOwner);
-        if (hasOutcomeUnknownInput || hasUnavailableInputCustody) {
-          if (blockedInputCustody)
-            state.blockedInputCustody = blockedInputCustody;
-          transition(
-            "blocked",
-            blockedInputCustody?.updateId,
-            hasOutcomeUnknownInput ? "execution" : "input-custody",
-          );
-          return "blocked";
-        }
         transition("idle");
         return "idle";
       }
@@ -5024,11 +4766,6 @@ function createTelegramUpdateWorkerCore<TContext>(
             });
             continue;
           }
-          if (deps.executeCustodiedUpdate) {
-            if (ordinaryV4) recordRuntimeEvent(execution.error, { phase: "ordinary-custody-execution", updateId: entry.updateId });
-            transition("blocked", entry.updateId, "execution");
-            return "blocked";
-          }
           const completionResult = commitCompletedBatch(
             expectedOwner,
             completedUpdateIds,
@@ -5041,55 +4778,6 @@ function createTelegramUpdateWorkerCore<TContext>(
           );
           if (failureResult === "blocked" || failureResult === "aborted") {
             return failureResult;
-          }
-          snapshotInvalidated = true;
-          break;
-        }
-        if (execution.custodied) {
-          const outcome = execution.outcome;
-          if (outcome.status === "outcome-unknown") {
-            transition("blocked", entry.updateId, "execution");
-            return "blocked";
-          }
-          if (outcome.status === "deferred") {
-            claims.set(entry.updateId, "deferred");
-            transition("deferred", entry.updateId);
-            continue;
-          }
-          if (outcome.status === "queued") {
-            const receipt = normalizeQueueReceipt(outcome.queueReceipt);
-            if (
-              !isTelegramUpdateJournalQueueOwnerProcess(
-                outcome.queueReceipt.queueOwner,
-                expectedOwner.queueOwnerIdentity,
-              )
-            ) {
-              return blockWithFailure(
-                "invalid-outcome",
-                "custody-queue-owner",
-                new Error(
-                  "Telegram custodied queue receipt belongs to another process.",
-                ),
-                entry.updateId,
-              );
-            }
-            for (const sourceUpdateId of receipt.sourceUpdateIds)
-              claims.set(sourceUpdateId, "queued");
-            try {
-              await publishCommittedQueueReceipt(
-                receipt,
-                outcome.queueReceipt.queueOwner,
-                expectedOwner,
-              );
-            } catch (error) {
-              return blockWithFailure(
-                "invalid-outcome",
-                "queue-receipt-publish",
-                error,
-                entry.updateId,
-              );
-            }
-            transition("queued", entry.updateId);
           }
           snapshotInvalidated = true;
           break;
@@ -5579,7 +5267,6 @@ function createTelegramUpdateWorkerCore<TContext>(
         new Set(ids).size !== ids.length ||
         ids.some((id) => !Number.isSafeInteger(id) || id < 0) ||
         livePreparation ||
-        deps.executeCustodiedUpdate ||
         !sourcesCurrent()
       )
         return undefined;
@@ -5717,7 +5404,6 @@ function createTelegramUpdateWorkerCore<TContext>(
         !currentOwner() ||
         !expectedOwner?.startupUpdateIds ||
         livePreparation ||
-        deps.executeCustodiedUpdate ||
         !completeExact ||
         !ids.length ||
         new Set(ids).size !== ids.length ||
@@ -5731,7 +5417,7 @@ function createTelegramUpdateWorkerCore<TContext>(
         )
       )
         return undefined;
-      let before: TelegramWorkerCoreSnapshot;
+      let before: TelegramUpdateWorkerJournalSnapshot;
       try {
         before = deps.journal.read();
       } catch (error) {
@@ -6070,8 +5756,7 @@ function createTelegramUpdateWorkerCore<TContext>(
         !expectedOwner?.startupUpdateIds ||
         typeof remove !== "function" ||
         !completeExact ||
-        !current() ||
-        deps.executeCustodiedUpdate
+        !current()
       )
         return undefined;
       let original: ReturnType<typeof inspectDeferredOriginal>;
@@ -6545,103 +6230,6 @@ function createTelegramUpdateWorkerCore<TContext>(
         return;
       }
       if (result === "aborted") return;
-      transition("queued", input.updateId);
-    },
-    async settleCustodied(input) {
-      const expectedOwner = owner;
-      if (
-        !expectedOwner ||
-        expectedOwner.controller.signal !== input.signal ||
-        input.signal.aborted
-      )
-        return;
-      if (checkAuthority(expectedOwner, input.updateId)) return;
-      const claim = claims.get(input.updateId);
-      if (claim !== "deferred" && claim !== "queued") return;
-      if (input.result.status === "deferred") return;
-      if (input.result.status === "outcome-unknown") {
-        transition("blocked", input.updateId, "execution");
-        return;
-      }
-      if (input.result.status === "completed") {
-        if (claim !== "deferred") return;
-        claims.delete(input.updateId);
-        transition("idle", input.updateId);
-        pendingSignal = true;
-        launchDrain();
-        return;
-      }
-      const receipt = normalizeQueueReceipt(input.result.queueReceipt);
-      const existing = committedQueueReceipts.get(receipt.receiptId);
-      if (
-        existing &&
-        areTelegramQueueAdmissionReceiptsEqual(existing.receipt, receipt) &&
-        areTelegramUpdateJournalQueueOwnersEqual(
-          existing.queueOwner,
-          input.result.queueReceipt.queueOwner,
-        )
-      )
-        return;
-      if (existing) {
-        blockWithFailure(
-          "invalid-outcome",
-          "queue-receipt-conflict",
-          new TelegramUpdateAdmissionOutcomeError(
-            `Telegram queue receipt ${receipt.receiptId} conflicts with custodied authority.`,
-          ),
-          input.updateId,
-        );
-        return;
-      }
-      if (
-        !receipt.sourceUpdateIds.includes(input.updateId) ||
-        receipt.sourceUpdateIds.some(
-          (updateId) => claims.get(updateId) !== "deferred",
-        )
-      ) {
-        blockWithFailure(
-          "invalid-outcome",
-          "late-custody-unclaimed",
-          new TelegramUpdateAdmissionOutcomeError(
-            `Telegram update ${input.updateId} reported custodied queue without exact deferred claims.`,
-          ),
-          input.updateId,
-        );
-        return;
-      }
-      if (
-        !isTelegramUpdateJournalQueueOwnerProcess(
-          input.result.queueReceipt.queueOwner,
-          expectedOwner.queueOwnerIdentity,
-        )
-      ) {
-        blockWithFailure(
-          "invalid-outcome",
-          "custody-queue-owner",
-          new Error(
-            "Telegram custodied queue receipt belongs to another process.",
-          ),
-          input.updateId,
-        );
-        return;
-      }
-      for (const sourceUpdateId of receipt.sourceUpdateIds)
-        claims.set(sourceUpdateId, "queued");
-      try {
-        await publishCommittedQueueReceipt(
-          receipt,
-          input.result.queueReceipt.queueOwner,
-          expectedOwner,
-        );
-      } catch (error) {
-        blockWithFailure(
-          "invalid-outcome",
-          "queue-receipt-publish",
-          error,
-          input.updateId,
-        );
-        return;
-      }
       transition("queued", input.updateId);
     },
     isQueueReceiptCommitted: (receipt) =>
@@ -7361,179 +6949,6 @@ function mergeTelegramReportedAdmissionOutcome(
   );
 }
 
-export type TelegramCustodiedExecutionResult =
-  | { status: "completed" }
-  | { status: "deferred"; receipt: TelegramInputJournalReceipt }
-  | {
-      status: "queued";
-      queueReceipt: ReturnType<
-        TelegramInputJournalStore["queueInputs"]
-      >["queueReceipt"];
-    }
-  | { status: "outcome-unknown"; receipt: TelegramInputJournalReceipt };
-
-type TelegramCustodyExecutionJournal = Pick<
-  TelegramInputJournalStore,
-  "acquireInput" | "startInput" | "completeInput" | "queueInputs"
->;
-
-export interface TelegramInputCustodyHandoffAcceptanceInput {
-  sourceRecoveryKey: string;
-  recipientBindingKey: string;
-  source: TelegramInputJournalSourceReference;
-  handoffId: string;
-}
-
-export interface TelegramCustodiedSourceReferenceWakeInput {
-  deliveryId: string;
-  sourceUpdateId: number;
-  recipientBindingKey: string;
-  sourceRecoveryKey: string;
-  sourceClaim: { acquisitionId: string; handoffId: string };
-}
-
-export interface TelegramInputCustodyBusBindingRuntime<TContext> {
-  acceptHandoff(
-    input: TelegramInputCustodyHandoffAcceptanceInput,
-    ctx: TContext,
-  ): {
-    sourceRecoveryKey: string;
-    source: {
-      updateId: number;
-      owner: {
-        acquisitionId: string;
-        handoffId: string;
-      };
-    };
-    duplicate: boolean;
-  };
-  wakeSource(
-    input: TelegramCustodiedSourceReferenceWakeInput,
-    ctx: TContext,
-  ): void;
-  resolveForwardReference(input: {
-    sourceUpdateId: number;
-    recipientBindingKey: string;
-  }):
-    | {
-        sourceRecoveryKey: string;
-        source: {
-          updateId: number;
-          owner: {
-            acquisitionId: string;
-            handoffId: string;
-          };
-        };
-      }
-    | undefined;
-}
-
-export function createTelegramCustodiedExecutionSession(input: {
-  journal: TelegramCustodyExecutionJournal;
-  recipientBindingKey: string;
-}): {
-  execute(
-    update: TelegramJournaledUpdate,
-    handler: (
-      update: TelegramJournaledUpdate,
-    ) => Promise<TelegramUpdateAdmissionOutcome>,
-  ): Promise<TelegramCustodiedExecutionResult>;
-  settle(
-    updateId: number,
-    outcome: TelegramUpdateAdmissionOutcome,
-  ): Promise<TelegramCustodiedExecutionResult>;
-} {
-  const receipts = new Map<number, TelegramInputJournalReceipt>();
-  const settledQueues = new Map<
-    number,
-    Extract<TelegramCustodiedExecutionResult, { status: "queued" }>
-  >();
-  const settle = async (
-    updateId: number,
-    outcome: TelegramUpdateAdmissionOutcome,
-  ): Promise<TelegramCustodiedExecutionResult> => {
-    const receipt = receipts.get(updateId);
-    if (!receipt) {
-      const duplicate = settledQueues.get(updateId);
-      if (
-        duplicate &&
-        outcome.kind === "queued" &&
-        duplicate.queueReceipt.queueKind === outcome.queueKind &&
-        duplicate.queueReceipt.receiptId === outcome.receiptId &&
-        duplicate.queueReceipt.sourceUpdateIds.length ===
-          outcome.sourceUpdateIds.length &&
-        duplicate.queueReceipt.sourceUpdateIds.every(
-          (id, index) => id === outcome.sourceUpdateIds[index],
-        )
-      ) {
-        settledQueues.delete(updateId);
-        return duplicate;
-      }
-      throw new TelegramUpdateAdmissionOutcomeError(
-        `Telegram deferred custody ${updateId} has no exact running receipt.`,
-      );
-    }
-    if (outcome.kind === "deferred") return { status: "deferred", receipt };
-    if (outcome.kind === "queued") {
-      if (!outcome.sourceUpdateIds.includes(updateId))
-        throw new TelegramUpdateAdmissionOutcomeError(
-          "Telegram grouped queue custody omitted the settling input.",
-        );
-      const grouped = outcome.sourceUpdateIds.map((sourceUpdateId) =>
-        receipts.get(sourceUpdateId),
-      );
-      if (grouped.some((candidate) => !candidate))
-        throw new TelegramUpdateAdmissionOutcomeError(
-          "Telegram grouped queue custody omitted an exact running source receipt.",
-        );
-      const queued = input.journal.queueInputs({
-        queueKind: outcome.queueKind,
-        receiptId: outcome.receiptId,
-        receipts: grouped as TelegramInputJournalReceipt[],
-      });
-      const result = {
-        status: "queued" as const,
-        queueReceipt: queued.queueReceipt,
-      };
-      for (const sourceUpdateId of outcome.sourceUpdateIds) {
-        receipts.delete(sourceUpdateId);
-        if (sourceUpdateId !== updateId)
-          settledQueues.set(sourceUpdateId, result);
-      }
-      return result;
-    }
-    input.journal.completeInput(receipt);
-    receipts.delete(updateId);
-    return { status: "completed" };
-  };
-  return {
-    settle,
-    async execute(update, handler) {
-      const acquired = input.journal.acquireInput({
-        updateId: update.update_id,
-        recipientBindingKey: input.recipientBindingKey,
-        executionUpdate: update,
-      });
-      const started = input.journal.startInput(acquired.receipt);
-      if (!started.started)
-        return { status: "outcome-unknown", receipt: acquired.receipt };
-      receipts.set(update.update_id, acquired.receipt);
-      let outcome: TelegramUpdateAdmissionOutcome;
-      try {
-        outcome = await handler(started.update);
-      } catch (error) {
-        receipts.delete(update.update_id);
-        throw error;
-      }
-      return settle(update.update_id, outcome);
-    },
-  };
-}
-
-/**
- * Compose the stable public handler registry with source-bound semantic
- * admission. Production polling switches to this only with the journal worker.
- */
 export function createTelegramUpdateAdmissionHandle<
   TUpdate extends TelegramUpdateFlow & { update_id: number },
   TContext,
@@ -7918,65 +7333,6 @@ function createTelegramUpdateSourceAdmissionHandle<
   };
 }
 
-export function createTelegramCustodiedUpdateAdmissionHandle<
-  TUpdate extends TelegramJournaledUpdate & TelegramUpdateFlow,
-  TContext,
->(
-  deps: Omit<
-    TelegramUpdateAdmissionHandleDeps<TUpdate, TContext>,
-    | "onLateOutcome"
-    | "onLateOutcomeError"
-    | "abandonDeferred"
-    | "armRoutingInput"
-    | "getRoutingInput"
-    | "selectRoutingInput"
-    | "isRoutingInputCurrent"
-    | "supportsDeferredAbandonment"
-    | "inspectAbandoning"
-    | "inspectHistorical"
-    | "inspectDeferredSource"
-    | "inspectDeferredSourceSnapshot"
-    | "prepareDeferredLiveInput"
-    | "prepareDeferredQueueAdmission"
-    | "prepareDeferredSourceCompletion"
-    | "isHistoricalSource"
-  > & {
-    journal: TelegramCustodyExecutionJournal;
-    recipientBindingKey: string;
-    onLateOutcomeError(error: unknown, updateId: number): void;
-    onCustodiedLateSettlement?: (
-      result: TelegramCustodiedExecutionResult,
-      details: { updateId: number; signal: AbortSignal },
-    ) => void;
-  },
-): (
-  update: TUpdate,
-  ctx: TContext,
-  signal: AbortSignal,
-) => Promise<TelegramCustodiedExecutionResult> {
-  const session = createTelegramCustodiedExecutionSession({
-    journal: deps.journal,
-    recipientBindingKey: deps.recipientBindingKey,
-  });
-  const admission = createTelegramUpdateAdmissionHandle({
-    defaultHandle: deps.defaultHandle,
-    registry: deps.registry,
-    getJournalBindingKey: () => deps.recipientBindingKey,
-    async onLateOutcome(outcome, details) {
-      const result = await session.settle(details.updateId, outcome);
-      deps.onCustodiedLateSettlement?.(result, {
-        updateId: details.updateId,
-        signal: details.signal,
-      });
-    },
-    onLateOutcomeError: deps.onLateOutcomeError,
-  });
-  return (update, ctx, signal) =>
-    session.execute(update, (started) =>
-      admission(started as TUpdate, ctx, signal),
-    );
-}
-
 export interface TelegramQueueAdmissionItemLike {
   admissionReceipts?: readonly TelegramQueueAdmissionReceiptLike[];
 }
@@ -8161,7 +7517,6 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
   recoveryKey: string;
   recipientBindingKey?: string;
   journal: TelegramUpdateWorkerJournalPort & {
-    inputCustody?: TelegramCustodyExecutionJournal;
     appendBatch: (
       updates: readonly TelegramJournaledUpdate[],
       acceptedThroughUpdateId?: number,
@@ -8910,7 +8265,6 @@ export interface TelegramUpdateAdmissionRuntimeBinding<TContext> {
   bind: (input: {
     leader: TelegramUpdateAdmissionLifecycleRuntime<TContext>;
     follower: TelegramUpdateAdmissionLifecycleRuntime<TContext>;
-    inputCustodyBus?: TelegramInputCustodyBusBindingRuntime<TContext>;
   }) => void;
   getLeader: () =>
     TelegramUpdateAdmissionLifecycleRuntime<TContext> | undefined;
@@ -8920,8 +8274,6 @@ export interface TelegramUpdateAdmissionRuntimeBinding<TContext> {
     TelegramUpdateAdmissionLifecycleRuntime<TContext> | undefined;
   getSettlement: () =>
     TelegramQueueAdmissionSettlementRuntime<TContext> | undefined;
-  getInputCustodyBus: () =>
-    TelegramInputCustodyBusBindingRuntime<TContext> | undefined;
   getLifecycleForJournalBinding: (
     journalBindingKey: string,
   ) => TelegramUpdateAdmissionLifecycleRuntime<TContext> | undefined;
@@ -8937,8 +8289,6 @@ export function createTelegramUpdateAdmissionRuntimeBinding<TContext>(deps: {
   let leader: TelegramUpdateAdmissionLifecycleRuntime<TContext> | undefined;
   let follower: TelegramUpdateAdmissionLifecycleRuntime<TContext> | undefined;
   let settlement: TelegramQueueAdmissionSettlementRuntime<TContext> | undefined;
-  let inputCustodyBus:
-    TelegramInputCustodyBusBindingRuntime<TContext> | undefined;
   const getActive = () => (deps.isFollowerRegistered() ? follower : leader);
   return {
     bind(input) {
@@ -8948,13 +8298,11 @@ export function createTelegramUpdateAdmissionRuntimeBinding<TContext>(deps: {
         leader,
         follower,
       ]);
-      inputCustodyBus = input.inputCustodyBus;
     },
     getLeader: () => leader,
     getFollower: () => follower,
     getActive,
     getSettlement: () => settlement,
-    getInputCustodyBus: () => inputCustodyBus,
     getLifecycleForJournalBinding(journalBindingKey) {
       if (follower?.ownsJournalBinding(journalBindingKey)) return follower;
       return leader?.ownsJournalBinding(journalBindingKey) ? leader : undefined;
@@ -9006,7 +8354,6 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
   let journal:
     TelegramUpdateAdmissionLifecycleJournalBinding["journal"] | undefined;
   let worker: TelegramUpdateWorkerRuntime<TContext> | undefined;
-  let workerInputCustody: TelegramCustodyExecutionJournal | undefined;
   let settlement: TelegramQueueAdmissionSettlementRuntime<TContext> | undefined;
   let journalBindingKey: string | undefined;
   let operation: Promise<void> = Promise.resolve();
@@ -9053,7 +8400,6 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
     sourceReferenceBinding = undefined;
     journal = undefined;
     worker = undefined;
-    workerInputCustody = undefined;
     settlement = undefined;
     journalBindingKey = undefined;
     activeRuntimeKey = undefined;
@@ -9068,8 +8414,7 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
     if (
       replace ||
       !worker ||
-      activeRuntimeKey !== binding.runtimeKey ||
-      workerInputCustody !== binding.journal.inputCustody
+      activeRuntimeKey !== binding.runtimeKey
     ) {
       const { runtimeKey, recoveryKey } = binding;
       await stopCurrent(true);
@@ -9085,11 +8430,9 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
       }
       deps.prepareBinding?.(binding);
       const release = deps.acquireSourceReference?.(binding);
-      const inputCustody = binding.journal.inputCustody;
       try {
         journal = binding.journal;
         worker = deps.createWorker(binding.journal, binding);
-        workerInputCustody = inputCustody;
         settlement = createTelegramQueueAdmissionSettlementRuntime(worker);
         sourceReferenceBinding = { ...binding, journal };
         releaseSourceReference = release;
@@ -9352,8 +8695,6 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
         return (
           binding?.runtimeKey === expectedBinding.runtimeKey &&
           binding.recoveryKey === expectedBinding.recoveryKey &&
-          binding.journal.inputCustody ===
-            expectedBinding.journal.inputCustody &&
           binding.hasAuthority?.() !== false
         );
       };
@@ -9392,7 +8733,6 @@ export interface TelegramUpdateAdmissionLifecycleAssemblyDeps<
   TContext,
 > {
   runtimeBinding: TelegramUpdateAdmissionRuntimeBinding<TContext>;
-  inputCustodyBus?: TelegramInputCustodyBusBindingRuntime<TContext>;
   acquireSourceReference?: (
     role: "leader" | "follower",
     binding: TelegramUpdateAdmissionLifecycleJournalBinding,
@@ -9431,9 +8771,8 @@ export type TelegramUpdateAdmissionWorkerRuntimeDeps<
   TContext,
 > = Omit<
   TelegramUpdateWorkerRuntimeDeps<TContext>,
-  "executeUpdate" | "executeCustodiedUpdate"
+  "executeUpdate"
 > & {
-  inputCustody?: TelegramCustodyExecutionJournal;
   defaultHandle: (
     update: TUpdate,
     ctx: TContext,
@@ -9514,53 +8853,9 @@ export function createTelegramUpdateAdmissionWorkerRuntime<
     );
     return { outcome, carrier };
   };
-  const custodyBindingKey = deps.inputCustody
-    ? deps.getRecipientBindingKey?.()
-    : undefined;
-  if (deps.inputCustody && !custodyBindingKey)
-    throw new Error(
-      "Telegram custodied admission worker requires one recipient binding key.",
-    );
-  const executeCustodiedUpdate =
-    deps.inputCustody && custodyBindingKey
-      ? createTelegramCustodiedUpdateAdmissionHandle<TUpdate, TContext>({
-          journal: deps.inputCustody,
-          recipientBindingKey: custodyBindingKey,
-          defaultHandle: deps.defaultHandle,
-          registry: deps.registry,
-          onLateOutcomeError(error, updateId) {
-            deps.recordRuntimeEvent?.("inbound-worker", error, {
-              phase: "late-custodied-admission-handler",
-              updateId,
-            });
-          },
-          onCustodiedLateSettlement(result, details) {
-            worker?.settleCustodied({
-              updateId: details.updateId,
-              result,
-              signal: details.signal,
-            });
-          },
-        })
-      : undefined;
   worker = createTelegramUpdateWorkerRuntime({
     ...deps,
     admitPreparedLiveInput,
-    ...(executeCustodiedUpdate
-      ? {
-          executeCustodiedUpdate: async (
-            update: TelegramJournaledUpdate,
-            ctx: TContext,
-            signal: AbortSignal,
-          ) =>
-            executeCustodiedUpdate(
-              deps.prepareUpdateForExecution?.(update as TUpdate) ??
-                (update as TUpdate),
-              ctx,
-              signal,
-            ),
-        }
-      : {}),
     async executeUpdate(update, ctx, signal, target, freshGroupReply) {
       const typedUpdate = update as TUpdate;
       // Preparation may project or mutate the handler's update. It cannot choose a reply address.
@@ -9614,9 +8909,6 @@ export function createTelegramUpdateAdmissionLifecycleAssembly<
       return createTelegramUpdateAdmissionWorkerRuntime({
         ...deps.worker,
         journal,
-        ...(binding.journal.inputCustody
-          ? { inputCustody: binding.journal.inputCustody }
-          : {}),
         getJournalBindingKey: () => binding.recoveryKey,
         getRecipientBindingKey: () => binding.recipientBindingKey,
         hasAuthority: deps.leader.hasAuthority,
@@ -9655,9 +8947,6 @@ export function createTelegramUpdateAdmissionLifecycleAssembly<
       return createTelegramUpdateAdmissionWorkerRuntime({
         ...deps.worker,
         journal,
-        ...(binding.journal.inputCustody
-          ? { inputCustody: binding.journal.inputCustody }
-          : {}),
         getJournalBindingKey: () => binding.recoveryKey,
         getRecipientBindingKey: () => binding.recipientBindingKey,
         hasAuthority: () => binding.hasAuthority?.() ?? false,
@@ -9674,7 +8963,6 @@ export function createTelegramUpdateAdmissionLifecycleAssembly<
   deps.runtimeBinding.bind({
     leader,
     follower,
-    ...(deps.inputCustodyBus ? { inputCustodyBus: deps.inputCustodyBus } : {}),
   });
   return { leader, follower };
 }

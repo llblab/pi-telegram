@@ -241,12 +241,12 @@ export function createTelegramGenerativeAppBoundButtonActionInvoker(deps) {
     if (callbackWorkerDrain !== undefined && callbackWorkerDrain !== true)
         throw new Error("Callback worker drain must be true or omitted.");
     const callbackSuccessor = deps.callbackSuccessor;
-    if (callbackSuccessor !== undefined && callbackSuccessor !== true && callbackSuccessor !== "bound" || callbackSuccessor && !callbackWorkerDrain)
-        throw new Error("Callback successor requires true or bound and original worker drain.");
+    if (callbackSuccessor !== undefined && (callbackSuccessor !== "bound" || !callbackWorkerDrain))
+        throw new Error("Callback successor requires bound and original worker drain.");
     const captureExecution = callbackWorkerDrain ? deps.getExecutionFence : undefined;
     const callbackDispatch = deps.callbackDispatch;
-    if (callbackDispatch !== undefined && callbackDispatch !== true && callbackDispatch !== "qualified" || callbackDispatch && !callbackSuccessor)
-        throw new Error("Callback dispatch requires true or qualified and original successor policy.");
+    if (callbackDispatch !== undefined && (callbackDispatch !== "qualified" || !callbackSuccessor))
+        throw new Error("Callback dispatch requires qualified and original successor policy.");
     if (callbackWorkerDrain && typeof captureExecution !== "function")
         throw new Error("Callback worker execution capture is unavailable.");
     return async (action, query) => {
@@ -255,10 +255,10 @@ export function createTelegramGenerativeAppBoundButtonActionInvoker(deps) {
         try {
             const originalBinding = callbackSuccessor ? action.binding : undefined;
             const getBinding = () => callbackSuccessor ? originalBinding : action.binding;
-            const successorEnabled = callbackSuccessor === true || callbackSuccessor === "bound" && originalBinding !== undefined;
-            if (callbackDispatch && action.promptKind === "selection" || callbackDispatch === true && !getBinding())
+            const successorEnabled = originalBinding !== undefined;
+            if (callbackDispatch && action.promptKind === "selection")
                 return false;
-            const dispatchRequired = callbackDispatch === true || callbackDispatch === "qualified" && hasTelegramOrdinaryCallbackOrigin(action);
+            const dispatchRequired = callbackDispatch && hasTelegramOrdinaryCallbackOrigin(action);
             const capturedExecution = dispatchRequired && captureExecution ? Reflect.apply(captureExecution, deps, [query]) : undefined;
             const originalDispatchCheck = capturedExecution?.assertCurrent, originalDispatchSignal = capturedExecution?.signal;
             const dispatchExecution = capturedExecution && typeof originalDispatchCheck === "function" && originalDispatchSignal instanceof AbortSignal ?
@@ -290,7 +290,7 @@ export function createTelegramGenerativeAppBoundButtonActionInvoker(deps) {
             }
             if (!boundAction)
                 return false;
-            if (successorEnabled && (!getBinding() || getBinding().app !== boundAction.app))
+            if (successorEnabled && originalBinding.app !== boundAction.app)
                 throw new Error("Generative App callback origin is unavailable.");
             deps.assertExecutionCurrent(query);
             const chatId = query.message?.chat?.id;
@@ -336,7 +336,7 @@ export function createTelegramGenerativeAppBoundButtonActionInvoker(deps) {
             assertResultExecutionCurrent();
             const successor = GenerativeApps.getGenerativeAppCallbackBinding(result);
             if (dispatch) {
-                if (callbackDispatch === "qualified" && GenerativeApps.getGenerativeAppCallbackInvocationKind(successor, invocation) === "state-written") {
+                if (GenerativeApps.getGenerativeAppCallbackInvocationKind(successor, invocation) === "state-written") {
                     if (!GenerativeApps.captureGenerativeAppCallbackOwner(successor))
                         throw new Error("Generative App callback result is unavailable.");
                 }
@@ -1305,6 +1305,17 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
         onBeforeAgentStart: Prompts.createTelegramProactiveBeforeAgentStartHook({
             reconcileAvailability: modelContextAvailabilityRuntime.reconcile,
             isAvailable: canSendAgentActivity,
+            getHandlerContext(ctx) {
+                if (!isSessionContextActive(ctx))
+                    return undefined;
+                // A dispatched prompt remains in the queue until agent_start consumes it.
+                const pending = lifecycle.hasDispatchPending() ? telegramQueueStore.getQueuedItems()[0] : undefined;
+                const active = activeTurnRuntime.get();
+                if (active?.guestQueryId !== undefined || pending?.guestQueryId !== undefined)
+                    return undefined;
+                const { inboundHandlers, attachmentHandlers, outboundHandlers, handlerSetup } = configStore.get();
+                return { inboundHandlers, attachmentHandlers, outboundHandlers, handlerSetup };
+            },
         }),
     });
 }

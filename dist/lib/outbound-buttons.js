@@ -177,26 +177,8 @@ function cacheTelegramButtonRichMessage(value) {
 }
 export function createTelegramButtonActionStore(options = {}) {
     const ordinaryCallbackDispatch = options.ordinaryCallbackDispatch;
-    if (ordinaryCallbackDispatch !== undefined && ordinaryCallbackDispatch !== true && ordinaryCallbackDispatch !== "qualified")
-        throw new TypeError("Ordinary callback dispatch must be true, qualified or omitted.");
-    const ordinaryReadOnlyParent = options.ordinaryReadOnlyParent;
-    if (ordinaryReadOnlyParent !== undefined && (ordinaryReadOnlyParent !== true || !ordinaryCallbackDispatch))
-        throw new TypeError("Read-only ordinary parent requires true and original native dispatch.");
-    const ordinaryFeedbackParent = options.ordinaryFeedbackParent;
-    if (ordinaryFeedbackParent !== undefined && (ordinaryFeedbackParent !== true || !ordinaryReadOnlyParent))
-        throw new TypeError("Feedback ordinary parent requires true and original read-only parent.");
-    const ordinaryRichFeedbackParent = options.ordinaryRichFeedbackParent;
-    if (ordinaryRichFeedbackParent !== undefined && (ordinaryRichFeedbackParent !== true || !ordinaryFeedbackParent))
-        throw new TypeError("Rich feedback ordinary parent requires true and original feedback ownership.");
-    const ordinaryQueuedFeedbackParent = options.ordinaryQueuedFeedbackParent;
-    if (ordinaryQueuedFeedbackParent !== undefined && (ordinaryQueuedFeedbackParent !== true || !ordinaryFeedbackParent))
-        throw new TypeError("Queued feedback ordinary parent requires true and original feedback ownership.");
-    const ordinaryDeferredFeedbackParent = options.ordinaryDeferredFeedbackParent;
-    if (ordinaryDeferredFeedbackParent !== undefined && (ordinaryDeferredFeedbackParent !== true || !ordinaryQueuedFeedbackParent))
-        throw new TypeError("Deferred feedback ordinary parent requires true and original queued ownership.");
-    const ordinaryDeferredSdkTail = options.ordinaryDeferredSdkTail;
-    if (ordinaryDeferredSdkTail !== undefined && (ordinaryDeferredSdkTail !== true || !ordinaryDeferredFeedbackParent))
-        throw new TypeError("Deferred SDK tail requires true and original deferred feedback ownership.");
+    if (ordinaryCallbackDispatch !== undefined && ordinaryCallbackDispatch !== "qualified")
+        throw new TypeError("Ordinary callback dispatch must be qualified or omitted.");
     const ttlMs = options.ttlMs ?? TELEGRAM_BUTTON_ACTION_TTL_MS;
     const actions = new Map();
     // Metadata stays with this store, not a second interaction registry.
@@ -208,14 +190,9 @@ export function createTelegramButtonActionStore(options = {}) {
     const captureOrdinaryOwner = captureQuestionOwner ? options.captureOrdinaryBindingOwner : undefined;
     if (captureOrdinaryOwner !== undefined && typeof captureOrdinaryOwner !== "function")
         throw new TypeError("Ordinary binding owner capture must be a function or omitted.");
-    const questionAppOrigin = options.questionAppOrigin, ordinaryQuestionParent = options.ordinaryQuestionParent;
-    if (ordinaryQuestionParent !== undefined && (ordinaryQuestionParent !== true || !ordinaryReadOnlyParent || !questionAppOrigin))
-        throw new TypeError("Question ordinary parent requires true and original read-only/question origins.");
-    const ordinaryRetainedQuestionParent = options.ordinaryRetainedQuestionParent;
-    if (ordinaryRetainedQuestionParent !== undefined && (ordinaryRetainedQuestionParent !== true || !ordinaryQuestionParent || !ordinaryDeferredFeedbackParent))
-        throw new TypeError("Retained question parent requires true and original deferred/question ownership.");
-    if (questionAppOrigin !== undefined && (questionAppOrigin !== true && questionAppOrigin !== "independent" || typeof captureQuestionOwner !== "function" || typeof captureOrdinaryOwner !== "function" || typeof captureAuthority !== "function"))
-        throw new TypeError("Question app origin requires true or independent and original question/app captures.");
+    const questionAppOrigin = options.questionAppOrigin;
+    if (questionAppOrigin !== undefined && (questionAppOrigin !== "independent" || typeof captureQuestionOwner !== "function" || typeof captureOrdinaryOwner !== "function" || typeof captureAuthority !== "function"))
+        throw new TypeError("Question app origin requires independent selection and original question/app captures.");
     const groupFacts = new WeakMap(), retiredGroups = new WeakSet();
     const ensureGroupFacts = (group, birth) => {
         let facts = groupFacts.get(group);
@@ -403,28 +380,27 @@ export function createTelegramButtonActionStore(options = {}) {
         }
         const origin = { binding, lost: true, selectionLost: true };
         facts.origin = origin;
-        let base;
-        // Independent selection seals the original producer before either SDK/app capture can reenter.
-        if (questionAppOrigin === "independent")
-            try {
-                base = getAuthority(producer);
-            }
-            catch {
-                return origin;
-            }
+        // Seal the original producer before either SDK/app capture can reenter.
+        let originalProducer;
+        try {
+            originalProducer = getAuthority(producer);
+        }
+        catch {
+            return origin;
+        }
         try {
             const owner = Reflect.apply(captureQuestionOwner, options, []), history = dataFunction(owner, "assertObservedCurrent");
             if (!admissionPoisoned && owner && history) {
                 origin.owner = owner;
                 origin.assertSdkHistory = history;
-                if (ordinaryDeferredSdkTail)
+                if (ordinaryCallbackDispatch)
                     origin.matchAdmissionEvent = dataFunction(owner, "matchAdmissionEvent");
             }
             else if (owner !== undefined)
                 void Promise.resolve(owner).catch(() => { });
         }
         catch { /* A missing original SDK birth never becomes a later-runtime lookup. */ }
-        if (admissionPoisoned || !origin.owner && questionAppOrigin !== "independent")
+        if (admissionPoisoned)
             return origin;
         try {
             if (binding !== undefined) {
@@ -438,29 +414,26 @@ export function createTelegramButtonActionStore(options = {}) {
                 origin.assertAppHistory = appHistory;
             }
             origin.lost = !origin.owner || admissionPoisoned;
-            if (base) {
-                const originalProducer = base;
-                origin.selectionLost = admissionPoisoned;
-                const assertObservedCurrent = () => {
-                    if (origin.selectionLost || origin.binding !== undefined && (!origin.assertApp || !origin.assertAppHistory || dataFunction(origin.binding, "assertCurrent") !== origin.assertApp))
-                        throw new Error("Telegram question selection origin is unavailable.");
-                    originalProducer.assertObservedCurrent();
-                    origin.assertAppHistory?.();
-                };
-                origin.selectionAuthority = Object.freeze(Object.assign(() => {
-                    try {
-                        assertObservedCurrent();
-                        originalProducer();
-                        origin.assertApp?.();
-                        assertObservedCurrent();
-                    }
-                    catch (error) {
-                        origin.selectionLost = true;
-                        origin.lost = true;
-                        throw error;
-                    }
-                }, { assertObservedCurrent }));
-            }
+            origin.selectionLost = admissionPoisoned;
+            const assertObservedCurrent = () => {
+                if (origin.selectionLost || origin.binding !== undefined && (!origin.assertApp || !origin.assertAppHistory || dataFunction(origin.binding, "assertCurrent") !== origin.assertApp))
+                    throw new Error("Telegram question selection origin is unavailable.");
+                originalProducer.assertObservedCurrent();
+                origin.assertAppHistory?.();
+            };
+            origin.selectionAuthority = Object.freeze(Object.assign(() => {
+                try {
+                    assertObservedCurrent();
+                    originalProducer();
+                    origin.assertApp?.();
+                    assertObservedCurrent();
+                }
+                catch (error) {
+                    origin.selectionLost = true;
+                    origin.lost = true;
+                    throw error;
+                }
+            }, { assertObservedCurrent }));
         }
         catch { /* Unavailable original app capture refuses both selection and coordination. */ }
         return origin;
@@ -712,14 +685,12 @@ export function createTelegramButtonActionStore(options = {}) {
             value(chat, "id") !== publication.chatId || messageId !== publication.messageId || threadId !== publication.threadId ||
             actions.get(key) !== action || action.retirement || !originalRow)
             return undefined;
-        if (ordinaryCallbackDispatch === "qualified") {
-            try {
-                lifetime.assertSdkHistory();
-                physicalHistory();
-            }
-            catch {
-                return undefined;
-            }
+        try {
+            lifetime.assertSdkHistory();
+            physicalHistory();
+        }
+        catch {
+            return undefined;
         }
         const marker = Object.freeze({}), rowRef = new NativeDispatchWeakRef(action), publicationRef = new NativeDispatchWeakRef(publication), lifetimeRef = new NativeDispatchWeakRef(lifetime);
         const binding = lifetime.binding, prompt = action.prompt, deadline = deadlineOf(action);
@@ -805,8 +776,7 @@ export function createTelegramButtonActionStore(options = {}) {
                 }
                 issuedInvocation = result;
                 row.ordinaryInvocation = new NativeDispatchWeakRef(result);
-                if (ordinaryReadOnlyParent)
-                    row.ordinaryInvocationHistory = new NativeDispatchWeakRef(assertObservedCurrent);
+                row.ordinaryInvocationHistory = new NativeDispatchWeakRef(assertObservedCurrent);
                 return result;
             }
             catch {
@@ -880,7 +850,7 @@ export function createTelegramButtonActionStore(options = {}) {
         projection.authority.assertObservedCurrent();
     };
     const captureQueuedHeadFence = (assertMatch, except, admission) => {
-        const projections = ordinaryQueuedFeedbackParent ? [...publications].flatMap(publication => {
+        const projections = ordinaryCallbackDispatch ? [...publications].flatMap(publication => {
             const projection = publication.ordinaryProjection;
             return projection?.queuedClaimed ? [{ projection, result: projection.queuedResult, question: projection.questions[0], match: projection.questions[0].lifetime.matchAdmissionEvent }] : [];
         }) : [];
@@ -888,9 +858,9 @@ export function createTelegramButtonActionStore(options = {}) {
             for (const { projection, result, question, match } of projections) {
                 if (projection === except || projection.queuedLost)
                     continue;
-                if (ordinaryDeferredSdkTail && admission !== undefined) {
+                if (admission !== undefined) {
                     try {
-                        if (result?.admit) {
+                        if (result) {
                             if (projection.queuedResult !== result)
                                 throw new Error("Telegram queued result is unavailable.");
                             result.admit(admission);
@@ -918,7 +888,7 @@ export function createTelegramButtonActionStore(options = {}) {
         return keys;
     };
     const captureProjection = (publication, markup, rich) => {
-        if (publication.richMessage ? !ordinaryRichFeedbackParent || !rich || !!publication.keyboard && !markup : !markup || !!rich || publication.richKeys.size > 0)
+        if (publication.richMessage ? !rich || !!publication.keyboard && !markup : !markup || !!rich || publication.richKeys.size > 0)
             return undefined;
         const ordinary = publication.ordinary, consumed = ordinary.filter(row => row.action.retirement === "consumed"), row = consumed.length === 1 ? consumed[0] : undefined;
         if (!row?.action.ordinaryDispatch || ordinary.some(record => record !== row && record.action.retirement))
@@ -973,8 +943,8 @@ export function createTelegramButtonActionStore(options = {}) {
                     })) };
                 const previousRich = publication.richMessage;
                 const markdown = previousRich && mapTelegramRichCallbackRows(previousRich.markdown, (key, tag) => actions.get(key)?.publication === publication ? tag : retiredRichTag(publication.feedback.get(key)?.retirement));
-                const needsProjection = ordinaryFeedbackParent && publication.ordinary?.some(record => record.action.retirement === "consumed");
-                const richMessage = previousRich && (markdown !== previousRich.markdown || needsProjection && ordinaryRichFeedbackParent) ? { ...previousRich, markdown: markdown } : undefined;
+                const needsProjection = ordinaryCallbackDispatch && publication.ordinary?.some(record => record.action.retirement === "consumed");
+                const richMessage = previousRich && (markdown !== previousRich.markdown || needsProjection) ? { ...previousRich, markdown: markdown } : undefined;
                 if (changed && replyMarkup || richMessage) {
                     const projection = needsProjection ? captureProjection(publication, replyMarkup, richMessage) : undefined;
                     if (needsProjection && !projection) {
@@ -1075,13 +1045,14 @@ export function createTelegramButtonActionStore(options = {}) {
         const pendingProjection = original?.ordinaryProjection && !original.ordinaryProjection.claimed ? original.ordinaryProjection : undefined;
         if (pendingProjection)
             pendingProjection.claimed = true;
-        if (ordinaryDeferredFeedbackParent && original?.ordinaryProjection?.queuedClaimed)
+        if (original?.ordinaryProjection?.queuedClaimed)
             original.ordinaryProjection.lost = true;
-        const queuedProjection = ordinaryQueuedFeedbackParent && !pendingProjection && original?.ordinaryProjection?.claimed && !original.ordinaryProjection.queuedClaimed ? original.ordinaryProjection : undefined;
+        const queuedProjection = !pendingProjection && original?.ordinaryProjection?.claimed && !original.ordinaryProjection.queuedClaimed ? original.ordinaryProjection : undefined;
         if (queuedProjection)
             queuedProjection.queuedClaimed = true;
         // Snapshot born identities before body/parent getters; callbacks cannot introduce a successor.
-        const questionCandidates = ordinaryQuestionParent ? [...actions].flatMap(([key, action]) => {
+        const captureQuestionParents = ordinaryCallbackDispatch && questionAppOrigin !== undefined;
+        const questionCandidates = captureQuestionParents ? [...actions].flatMap(([key, action]) => {
             const group = action.completionGroup, lifetime = group && groupFacts.get(group)?.lifetime, origin = lifetime?.origin;
             return action.promptKind === "selection" && !action.publication && group && lifetime && origin && !origin.lost && origin.binding !== undefined &&
                 origin.owner === lifetime.owner && origin.owner && origin.assertApp && origin.assertAppHistory && origin.assertSdkHistory ? [{ key, action, group, lifetime, origin,
@@ -1090,7 +1061,7 @@ export function createTelegramButtonActionStore(options = {}) {
         const ordinaryCandidates = !editing ? [...actions].flatMap(([key, action]) => action.ordinary && !action.publication && !action.completionGroup
             ? [{ key, action, lifetime: action.ordinary }] : []) : [];
         const parentCandidates = (method === "editMessageText" || method === "editMessageReplyMarkup") && originals.length === 1 ? captureQuestionTails().filter(candidate => candidate.published === original) : [];
-        const retainedCandidates = ordinaryRetainedQuestionParent && queuedProjection ? queuedProjection.questions.flatMap(question => {
+        const retainedCandidates = captureQuestionParents && queuedProjection ? queuedProjection.questions.flatMap(question => {
             const lifetime = question.lifetime, origin = lifetime.origin;
             return origin && !origin.lost && origin.binding === queuedProjection.row.lifetime.binding && origin.owner === lifetime.owner && origin.assertApp && origin.assertAppHistory && origin.assertSdkHistory
                 ? [{ question, origin, birth: groupFacts.get(question.group)?.birth, attempt: lifetime.attempt, published: lifetime.published,
@@ -1133,15 +1104,15 @@ export function createTelegramButtonActionStore(options = {}) {
         const editFields = ["chat_id", "message_id", "message_thread_id", "text", "rich_message", "parse_mode", "entities", "link_preview_options", "disable_web_page_preview", "reply_markup"];
         const parentThread = original?.threadId, parentGuard = original?.assertAuthority;
         const ordinary = records.flatMap(({ key, action }) => action.ordinary && !action.completionGroup ? [{ key, action, lifetime: action.ordinary }] : []);
-        const consumedRows = ordinaryReadOnlyParent && editing ? parentOrdinary.filter(row => row.action.retirement === "consumed") : [];
+        const consumedRows = ordinaryCallbackDispatch && editing ? parentOrdinary.filter(row => row.action.retirement === "consumed") : [];
         const consumed = consumedRows.length === 1 ? consumedRows[0] : undefined;
         const invocation = consumed?.action.ordinaryInvocation && Reflect.apply(readDispatchWeakRef, consumed.action.ordinaryInvocation, []);
         const history = consumed?.action.ordinaryInvocationHistory && Reflect.apply(readDispatchWeakRef, consumed.action.ordinaryInvocationHistory, []);
-        const feedback = ordinaryFeedbackParent && consumed?.action.ordinaryFeedback;
+        const feedback = consumed?.action.ordinaryFeedback;
         const originalFeedback = feedback && feedback.origin === consumed?.action.ordinaryDispatch && feedback.ordinary === parentOrdinary && original && frameCurrent(original, feedback.frame) ? feedback : undefined;
         const retainedIncluded = retainedCandidates.filter(({ question }) => question.members.some(member => keys.has(member.key)));
         const retainedParent = retainedIncluded.length === 1 && retainedIncluded[0].question.members.every(member => occurrences.filter(key => key === member.key).length === 1) ? retainedIncluded[0] : undefined;
-        const questionRows = ordinaryQuestionParent && !ordinary.length && records.length ? (retainedParent ? records.filter(record => record.action.completionGroup !== retainedParent.question.group) : records)
+        const questionRows = questionCandidates.length && !ordinary.length && records.length ? (retainedParent ? records.filter(record => record.action.completionGroup !== retainedParent.question.group) : records)
             .map(record => questionCandidates.find(candidate => candidate.key === record.key && candidate.action === record.action && candidate.group === record.action.completionGroup)) : [];
         const firstQuestion = questionRows[0];
         const successor = ordinary.length && ordinary.every(row => !row.action.publication && row.lifetime.binding === ordinary[0].lifetime.binding) ? ordinary[0].lifetime :
@@ -1358,9 +1329,9 @@ export function createTelegramButtonActionStore(options = {}) {
                 const origins = [...heads.flatMap(head => head.lifetime.origin?.assertApp ? [head.lifetime.origin] : []), ...(retainedParent ? [retainedParent.origin] : [])];
                 const assertAppAuthority = authorityRows.length || origins.length ? () => { assertOrdinaryAuthority(authorityRows); for (const origin of origins)
                     assertQuestionAppCurrent(origin); } : undefined;
-                const deferred = ordinaryDeferredFeedbackParent && completed?.projection && !completed.projection.feedback ? completed.projection : undefined;
-                const conditional = !!deferred && !!ordinaryDeferredSdkTail, matchAdmission = conditional ? heads[0].lifetime.matchAdmissionEvent : undefined;
-                const cutHeads = conditional ? heads.map(head => ({ group: head.group, deadline: head.group.deadline, shorten: dataFunction(head.group.deadline, "shorten") })) : [];
+                const deferred = completed?.projection && !completed.projection.feedback ? completed.projection : undefined;
+                const matchAdmission = deferred ? heads[0].lifetime.matchAdmissionEvent : undefined;
+                const cutHeads = deferred ? heads.map(head => ({ group: head.group, deadline: head.group.deadline, shorten: dataFunction(head.group.deadline, "shorten") })) : [];
                 let cutoff, matching = false, committing = false;
                 const live = ({ group, lifetime, members }) => lifetime.attempt === attempt && !retiredGroups.has(group) &&
                     [...actions.values()].filter(action => action.completionGroup === group).length === members.length &&
@@ -1370,7 +1341,7 @@ export function createTelegramButtonActionStore(options = {}) {
                 const eligible = heads.filter(live);
                 const assertAvailable = () => {
                     assertRetained();
-                    if (conditional && (!matchAdmission || cutHeads.some(head => !head.shorten || Object.getOwnPropertyDescriptor(head.group, "deadline")?.value !== head.deadline || dataFunction(head.deadline, "shorten") !== head.shorten) || cutoff !== undefined && nowMs() >= cutoff))
+                    if (deferred && (!matchAdmission || cutHeads.some(head => !head.shorten || Object.getOwnPropertyDescriptor(head.group, "deadline")?.value !== head.deadline || dataFunction(head.deadline, "shorten") !== head.shorten) || cutoff !== undefined && nowMs() >= cutoff))
                         throw new Error("Telegram conditional SDK tail is unavailable.");
                     if (deferred && (publication.ordinaryProjection !== deferred || !publication.closing || !deferred.after || !deferred.queuedClaimed || deferred.lost || deferred.queuedLost ||
                         deferred.ordinary !== parentOrdinary || publication.ordinary !== (committing ? ordinary : parentOrdinary) ||
@@ -1482,36 +1453,36 @@ export function createTelegramButtonActionStore(options = {}) {
                                 if (deferred.queuedResult !== queuedResult)
                                     throw new Error("Telegram queued result is unavailable.");
                                 assertAvailable();
-                            }, complete, ...(conditional ? { admit: (admission) => {
-                                    if (matching || spent) {
-                                        deferred.queuedLost = true;
+                            }, complete, admit: (admission) => {
+                                if (matching || spent) {
+                                    deferred.queuedLost = true;
+                                    return;
+                                }
+                                matching = true;
+                                try {
+                                    if (deferred.queuedResult !== queuedResult)
+                                        throw new Error("Telegram queued result is unavailable.");
+                                    const admittedAt = Reflect.apply(matchAdmission, owner, [admission]);
+                                    if (admittedAt === undefined)
                                         return;
-                                    }
-                                    matching = true;
-                                    try {
-                                        if (deferred.queuedResult !== queuedResult)
-                                            throw new Error("Telegram queued result is unavailable.");
-                                        const admittedAt = Reflect.apply(matchAdmission, owner, [admission]);
-                                        if (admittedAt === undefined)
-                                            return;
-                                        assertAvailable();
-                                        if (!Number.isFinite(admittedAt) || cutoff !== undefined)
-                                            throw new Error("Telegram conditional SDK tail is unavailable.");
-                                        assertOriginal();
-                                        const confirmed = Reflect.apply(matchAdmission, owner, [admission, {
-                                                ...(assertAppAuthority ? { assertAuthority: assertAppAuthority } : {}), assertCurrent: assertAvailable,
-                                            }]);
-                                        if (confirmed !== admittedAt || nowMs() >= admittedAt + TELEGRAM_QUESTION_TAIL_MS)
-                                            throw new Error("Telegram conditional SDK tail is unavailable.");
-                                        cutoff = admittedAt + TELEGRAM_QUESTION_TAIL_MS;
-                                    }
-                                    catch {
-                                        deferred.queuedLost = true;
-                                    }
-                                    finally {
-                                        matching = false;
-                                    }
-                                } } : {}) });
+                                    assertAvailable();
+                                    if (!Number.isFinite(admittedAt) || cutoff !== undefined)
+                                        throw new Error("Telegram conditional SDK tail is unavailable.");
+                                    assertOriginal();
+                                    const confirmed = Reflect.apply(matchAdmission, owner, [admission, {
+                                            ...(assertAppAuthority ? { assertAuthority: assertAppAuthority } : {}), assertCurrent: assertAvailable,
+                                        }]);
+                                    if (confirmed !== admittedAt || nowMs() >= admittedAt + TELEGRAM_QUESTION_TAIL_MS)
+                                        throw new Error("Telegram conditional SDK tail is unavailable.");
+                                    cutoff = admittedAt + TELEGRAM_QUESTION_TAIL_MS;
+                                }
+                                catch {
+                                    deferred.queuedLost = true;
+                                }
+                                finally {
+                                    matching = false;
+                                }
+                            } });
                         deferred.queuedResult = queuedResult;
                     }
                     else
@@ -1587,7 +1558,7 @@ export function createTelegramButtonActionStore(options = {}) {
                             const parentCurrent = !batch || !editing || edited &&
                                 publication === original && publication.assertAuthority === parentGuard && preimageCurrent() && (!completed?.projection || !!completed.projection.feedback &&
                                 completed.projection.feedback === completed.row.action.ordinaryFeedback && completed.projection.feedback.frame === completed.projection.after ||
-                                !!ordinaryDeferredFeedbackParent && !!completed.projection.after && publication.closing && publication.ordinaryProjection === completed.projection) && (!parentOrdinary.length || (ordinaryOnlyParent ? publication.ordinary === undefined && publication.ordinarySource === firstSource : publication.ordinary === parentOrdinary)) && editParents.every(parent => questionTailCurrent(parent, completed)) &&
+                                !!completed.projection.after && publication.closing && publication.ordinaryProjection === completed.projection) && (!parentOrdinary.length || (ordinaryOnlyParent ? publication.ordinary === undefined && publication.ordinarySource === firstSource : publication.ordinary === parentOrdinary)) && editParents.every(parent => questionTailCurrent(parent, completed)) &&
                                 [...actions.values()].filter(action => action.publication === publication).length === parentRows.length;
                             projectionPreimage();
                             const projectionAcknowledged = projection && !projection.lost && edited && publication === original && publication.assertAuthority === projection.authority;
@@ -2005,7 +1976,7 @@ export function createTelegramButtonActionStore(options = {}) {
             if (questionAppOrigin)
                 for (const [key, action] of actions) {
                     const origin = action.completionGroup && groupFacts.get(action.completionGroup)?.origin;
-                    if (!origin || (questionAppOrigin === "independent" ? origin.selectionLost : origin.lost) || !origin.assertApp || !origin.binding)
+                    if (!origin || origin.selectionLost || !origin.assertApp || !origin.binding)
                         continue;
                     const binding = origin.binding, field = (key) => Object.getOwnPropertyDescriptor(binding, key)?.value;
                     if (field("app") !== owner.app)
@@ -2013,10 +1984,7 @@ export function createTelegramButtonActionStore(options = {}) {
                     let stale = owner.reset || field("generation") !== owner.generation || owner.revision !== undefined && field("revision") !== owner.revision;
                     if (!stale) {
                         try {
-                            if (questionAppOrigin === "independent")
-                                origin.selectionAuthority();
-                            else
-                                assertQuestionAppCurrent(origin);
+                            origin.selectionAuthority();
                         }
                         catch {
                             stale = true;
@@ -2166,7 +2134,7 @@ export function createTelegramButtonActionStore(options = {}) {
                             try {
                                 lifetime.assertAuthority();
                                 const owner = origin ? origin.owner : Reflect.apply(captureQuestionOwner, options, []);
-                                const match = ordinaryDeferredSdkTail ? origin ? origin.matchAdmissionEvent : dataFunction(owner, "matchAdmissionEvent") : undefined;
+                                const match = ordinaryCallbackDispatch ? origin ? origin.matchAdmissionEvent : dataFunction(owner, "matchAdmissionEvent") : undefined;
                                 lifetime.assertAuthority();
                                 owner?.assertCurrent();
                                 lifetime.assertAuthority();

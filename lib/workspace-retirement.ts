@@ -117,12 +117,9 @@ export interface TelegramWorkspaceJournalProtectionCapture {
 interface TelegramWorkspaceJournalReader {
   recoveryKey?: string;
   journal: {
-    read: () => { entries: readonly { update: unknown }[]; exists?: boolean };
+    read: () => { entries: readonly { update: unknown }[] };
   };
-  readForProtection?: () => {
-    entries: readonly { update: unknown }[];
-    exists?: boolean;
-  };
+  readForProtection?: () => { entries: readonly { update: unknown }[] };
 }
 
 export function captureTelegramWorkspaceJournalProtectionSources(input: {
@@ -190,7 +187,6 @@ export function captureTelegramWorkspaceJournalProtectionSources(input: {
         kind: "available",
         scope,
         entries: snapshot.entries,
-        ...(snapshot.exists === undefined ? {} : { exists: snapshot.exists }),
       };
     } catch {
       return { kind: "unknown", scope };
@@ -243,8 +239,6 @@ export type TelegramWorkspaceJournalProtectionSource =
           }
         | { kind: "discovered"; path: string };
       entries: readonly { update: unknown }[];
-      /** Positive filesystem presence is distinct from a complete namespace with a missing historical family. */
-      exists?: boolean;
     }
   | {
       kind: "unknown";
@@ -294,8 +288,6 @@ export function resolveTelegramWorkspaceAcceptedWorkProtection(input: {
   localAcceptedTargets: readonly { chatId: number; threadId?: number }[];
   journalSources: readonly TelegramWorkspaceJournalProtectionSource[];
   sourcesComplete: boolean;
-  /** Relocation cannot infer execution ownership from the original Telegram message target. */
-  requireBindingProvenance?: boolean;
 }): TelegramWorkspaceProtectionState {
   if (
     input.localAcceptedTargets.some((target) =>
@@ -314,20 +306,8 @@ export function resolveTelegramWorkspaceAcceptedWorkProtection(input: {
       unknown = true;
       continue;
     }
-    if (
-      input.requireBindingProvenance &&
-      source.scope.kind === "binding" &&
-      source.exists === false
-    ) {
-      unknown = true;
-      continue;
-    }
     if (source.scope.kind === "binding" && source.entries.length > 0) {
       return "protected";
-    }
-    if (input.requireBindingProvenance && source.entries.length > 0) {
-      unknown = true;
-      continue;
     }
     for (const entry of source.entries) {
       const target = getJournalUpdateTarget(entry.update);
@@ -526,7 +506,6 @@ export async function pruneTelegramWorkspaceJournalEvidence(input: {
 
 export function captureTelegramWorkspaceExternalProtection(input: {
   binding: TelegramWorkspaceThreadBinding;
-  requireBindingProvenance?: boolean;
   getLiveOwnerProtection: (
     binding: TelegramWorkspaceThreadBinding,
   ) => TelegramWorkspaceProtectionState;
@@ -557,7 +536,6 @@ export function captureTelegramWorkspaceExternalProtection(input: {
       localAcceptedTargets: local.targets,
       journalSources: journals.sources,
       sourcesComplete: journals.complete && local.complete,
-      requireBindingProvenance: input.requireBindingProvenance,
     });
   } catch {
     // Unavailable queue or journal evidence must not clear accepted work.
@@ -607,7 +585,6 @@ interface TelegramWorkspaceProtectionObserverDeps {
 export interface TelegramWorkspaceProtectionObserver {
   capture: ((
     binding: TelegramWorkspaceThreadBinding,
-    options?: { requireBindingProvenance?: boolean },
   ) => TelegramWorkspaceExternalProtectionEvidence) & {
     withSnapshot?: <T>(capture: () => T) => T;
   };
@@ -714,11 +691,9 @@ export function createTelegramWorkspaceProtectionObserver(
     };
   const captureOne = function (
     binding: TelegramWorkspaceThreadBinding,
-    options?: { requireBindingProvenance?: boolean },
   ): TelegramWorkspaceExternalProtectionEvidence {
     return captureTelegramWorkspaceExternalProtection({
       binding,
-      requireBindingProvenance: options?.requireBindingProvenance,
       getLiveOwnerProtection(candidate) {
         if (
           deps

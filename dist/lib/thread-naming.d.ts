@@ -91,3 +91,7 @@ export declare function getTelegramManualThreadDisplayNameValidationError(thread
 export declare function isTelegramTopicThreadNameValidForSlot(threadName: string, slot: string | undefined): boolean;
 export declare function getTelegramTopicName(request: TelegramThreadTitleInput, template?: string, slot?: string): string;
 export declare function getTelegramTopicTitleForThreadName(threadName: string, slot: string, template?: string): string;
+/** Keep a binding's retained name only while it still fits its slot. */
+export declare function getTelegramRestoredThreadName(record: {
+    threadName?: string;
+}, slot: string): string;

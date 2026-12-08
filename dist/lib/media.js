@@ -248,6 +248,7 @@ function hasTelegramMessagePromptContent(message) {
         (Array.isArray(message.photo) && message.photo.length > 0) ||
         !!message.document ||
         !!message.video ||
+        !!message.video_note?.file_id ||
         !!message.audio ||
         !!message.voice ||
         !!message.animation ||
@@ -760,6 +761,15 @@ export function collectTelegramFileInfos(messages) {
                     ? { userFileName: message.video.file_name }
                     : {}),
                 mimeType: message.video.mime_type,
+                kind: "video",
+                isImage: false,
+            });
+        }
+        if (typeof message.video_note?.file_id === "string" && message.video_note.file_id) {
+            files.push({
+                file_id: message.video_note.file_id,
+                fileName: `video-note-${message.message_id}.mp4`,
+                mimeType: "video/mp4",
                 kind: "video",
                 isImage: false,
             });

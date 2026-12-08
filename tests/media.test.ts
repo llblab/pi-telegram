@@ -22,6 +22,7 @@ import {
   formatTelegramHistoryText,
   getTelegramMediaGroupKey,
   guessMediaType,
+  hasTelegramMessagesPromptContent,
 } from "../lib/media.ts";
 
 type TestTimer = ReturnType<typeof setTimeout>;
@@ -89,6 +90,25 @@ for (const [flags, extension, mimeType, isImage] of [
     assert.deepEqual(files, [{ path: `/tmp/${fileName}`, fileName, mimeType, kind: "sticker", isImage }]);
   });
 }
+
+test("A standalone Telegram video note is prompt content and downloads as MP4", async () => {
+  const messages = [{ message_id: 7, chat: { id: 20 }, video_note: { file_id: "clip" } }];
+  assert.equal(hasTelegramMessagesPromptContent(messages), true);
+  const files = await downloadTelegramMessageFiles(messages, {
+    async downloadFile(id, name, source) {
+      assert.equal(id, "clip");
+      assert.deepEqual(source, { kind: "video", messageId: 7, chat: { id: 20 } });
+      return `/tmp/${name}`;
+    },
+  });
+  assert.deepEqual(files, [{
+    path: "/tmp/video-note-7.mp4",
+    fileName: "video-note-7.mp4",
+    mimeType: "video/mp4",
+    kind: "video",
+    isImage: false,
+  }]);
+});
 
 test("Media helpers collect embedded Rich Message media", () => {
   const files = collectTelegramFileInfos([

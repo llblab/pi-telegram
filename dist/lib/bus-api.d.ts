@@ -5,7 +5,6 @@
  */
 import { type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect } from "./bus.ts";
 import type { TelegramButtonPublicationObserver, TelegramButtonPublicationEditor } from "./outbound-buttons.ts";
-import type { TelegramAttachmentPublicationRegistration } from "./bus-follower.ts";
 import type { TelegramApiCallOptions, TelegramBridgeApiRuntime } from "./telegram-api.ts";
 export type TelegramBusApiCall = (method: string, args: unknown[], localOptions?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<unknown>;
 export interface TelegramBusAwareApiRuntimeDeps {
@@ -28,8 +27,6 @@ export interface TelegramBusAwareApiRuntimeDeps {
     } | undefined;
     getFollowerProtocol?: () => TelegramBusProtocolIdentity | undefined;
     artifactProtocol?: TelegramBusProtocolIdentity;
-    /** Private native registration owner, deliberately unbound by production assembly. */
-    captureAttachmentPublicationRegistration?: () => TelegramAttachmentPublicationRegistration | undefined;
 }
 /** Capture the original session and direct/follower identity for one agent selection view. */
 export declare function createTelegramButtonSelectionAuthorityCapture<TStamp>(deps: Readonly<{

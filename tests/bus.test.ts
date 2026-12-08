@@ -69,35 +69,23 @@ test(`Orphan issued-state reader support is negotiated independently (${artifact
   assert.equal(cleanup?.() === true, localV2 && remoteV2, "Equal builds or V1 do not certify the issued codec");
 });
 
-test("Attachment publication receipt is bounded immutable evidence and never a default capability", () => {
-  const raw = { version: 1, requestId: "publication", nonce: "a".repeat(32), instanceId: "follower", registrationGeneration: "g1", registrationIncarnation: "b".repeat(48),
-    botId: 777, messageId: 501, target: { chatId: 7, threadId: 11 } };
-  const receipt = parseTelegramBusAttachmentPublicationReceipt(raw); assert.ok(receipt && Object.isFrozen(receipt) && Object.isFrozen(receipt.target));
-  raw.target.chatId = 99; assert.equal(receipt.target.chatId, 7);
-  for (const changed of [{ version: 2 }, { requestId: "" }, { requestId: "x".repeat(513) }, { nonce: "a".repeat(33) },
-    { instanceId: "bad\ninstance" }, { registrationGeneration: null }, { registrationIncarnation: "" }, { registrationIncarnation: "x".repeat(48) }, { botId: 0 }, { messageId: 1.5 }, { unknown: true },
-    { target: { chatId: 0 } }, { target: { chatId: 7, threadId: -1 } }, { target: { chatId: 7, extra: true } }])
-    assert.equal(parseTelegramBusAttachmentPublicationReceipt({ ...raw, ...changed }), undefined);
-  assert.equal(createTelegramCurrentBusProtocolIdentity().capabilities.includes(TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION), false);
+test("The retired Attachment wire field refuses instead of downgrading an API call", () => {
   const envelope = { kind: "follower.callApi", requestId: "publication", instanceId: "follower", registrationGeneration: "g1",
-    attachmentRegistrationIncarnation: "b".repeat(48), method: "call", args: ["sendMessage", {}], sentAtMs: 1 };
+    apiRegistrationIncarnation: "b".repeat(48), method: "call", args: ["sendMessage", {}], sentAtMs: 1 };
   assert.deepEqual(parseTelegramBusEnvelope(JSON.stringify(envelope)), envelope);
-  for (const invalid of [null, "", "b".repeat(47), "x".repeat(48), 42])
-    assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...envelope, attachmentRegistrationIncarnation: invalid })), undefined);
+  for (const oldField of ["a".repeat(48), null, "", "b".repeat(47), "x".repeat(48), 42])
+    assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...envelope, attachmentRegistrationIncarnation: oldField })), undefined);
+  assert.equal(createTelegramCurrentBusProtocolIdentity().capabilities.includes("attachment-original-publication-v1"), false);
 });
 
 import {
   createCurrentTelegramBusProcessRuntime,
-  parseTelegramBusAttachmentPublicationReceipt,
   createTelegramCurrentBusProtocolIdentity,
-  TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION,
   TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER,
   TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER,
   parseTelegramBusArtifactDocument,
-  canUseTelegramBusInputCustodyReference,
   createTelegramBusFollowerDeliveryIdentity,
   createTelegramBusForwardOwnershipValidator,
-  createTelegramBusFollowerSourceReferenceDeliveryIdentity,
   createTelegramBusFollowerRegistry,
   type TelegramBusEnvelope,
   createTelegramBusProtocolIdentity,
@@ -116,7 +104,6 @@ import {
   getTelegramFollowerTargetOwnership,
   hasTelegramBusCapability,
   isTelegramBusEnvelopeAuthorized,
-  isTelegramBusForwardOwnershipCurrent,
   isTelegramFollowerApiCallAllowed,
   isSameTelegramBusFollowerRegistration,
   markTelegramBusCrossTargetDelivery,
@@ -128,7 +115,6 @@ import {
   stripTelegramBusApiMetadata,
   sendTelegramBusLocalEnvelope,
   TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
-  TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE,
   TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
   TELEGRAM_BUS_CAPABILITY_QUEUE_STEER,
   hasTelegramBusSteerQueueHandoffCapability,
@@ -529,27 +515,6 @@ test("Bus protocol compatibility ignores build skew and enforces capabilities", 
       ],
     },
   );
-});
-
-test("Bus custody reference requires mutual capability and exact accepted handoff", () => {
-  const capable = createTelegramBusProtocolIdentity({ runtimeBuild: "0.45.0",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE] });
-  const legacy = createTelegramBusProtocolIdentity({ runtimeBuild: "0.44.0" });
-  assert.equal(canUseTelegramBusInputCustodyReference({ local: capable, remote: capable }), true);
-  assert.equal(canUseTelegramBusInputCustodyReference({ local: capable, remote: legacy }), false);
-  assert.equal(canUseTelegramBusInputCustodyReference({ local: legacy, remote: capable }), false);
-  const source = { updateId: 44, owner: { acquisitionId: "acquisition-44",
-    handoffId: "input-handoff-44" } };
-  const delivery = createTelegramBusFollowerSourceReferenceDeliveryIdentity({
-    kind: "leader.wakeInputCustody", recipientBindingKey: "workspace:recipient",
-    sourceRecoveryKey: "journal:source", source });
-  assert.deepEqual(delivery.sourceClaim, { acquisitionId: "acquisition-44",
-    handoffId: "input-handoff-44" });
-  assert.equal(delivery.sourceRecoveryKey, "journal:source");
-  assert.throws(() => createTelegramBusFollowerSourceReferenceDeliveryIdentity({
-    kind: "leader.wakeInputCustody", recipientBindingKey: "workspace:recipient",
-    sourceRecoveryKey: "journal:source", source: { ...source, owner: {
-      acquisitionId: "acquisition-44" } } }), /requires an accepted handoff/);
 });
 
 test("Follower delivery identity stays stable across registration replacement", () => {
@@ -2895,77 +2860,6 @@ for (const mode of ["current", "source-ended-initial", "source-ended-before-conn
   });
 }
 
-test("Bus forwarder selects payload-free custody wake only for capable peers", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-bus-custody-forwarder-"));
-  const socketPath = join(dir, "bus.sock");
-  const received: TelegramBusEnvelope[] = [];
-  const server = createTelegramBusLocalServer({ socketPath, handleEnvelope(envelope) {
-    received.push(envelope);
-    return { kind: "bus.ack", requestId: envelope.requestId, ok: true,
-      ...(envelope.kind === "leader.wakeInputCustody" ? { result: {
-        deliveryId: envelope.delivery.deliveryId,
-        sourceUpdateId: envelope.delivery.sourceUpdateId } } : {}) };
-  } });
-  const capable = createTelegramBusProtocolIdentity({ runtimeBuild: "0.45.0",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE] });
-  const expectedOwnership = { instanceId: "inst-b", ownerGeneration: "g1",
-    recipientBindingKey: "workspace:recipient", protocolIdentity: capable };
-  let currentOwnership = expectedOwnership;
-  const forwarder = createTelegramBusForeignOwnedUpdateForwarder({ socketPath,
-    createRequestId: () => "leader:custody", getNowMs: () => 9_000,
-    localProtocolIdentity: capable,
-    validateForwardOwnership: ownership =>
-      isTelegramBusForwardOwnershipCurrent(ownership, currentOwnership),
-    resolveInputCustodyReference: ({ sourceUpdateId }) => {
-      if (sourceUpdateId === 46) currentOwnership = { ...expectedOwnership,
-        ownerGeneration: "g2", protocolIdentity: createTelegramBusProtocolIdentity({
-          runtimeBuild: "0.44.0" }) };
-      return sourceUpdateId === 44 || sourceUpdateId === 46 ? {
-        sourceRecoveryKey: "journal:source", source: { updateId: sourceUpdateId,
-          owner: { acquisitionId: `acquisition-${sourceUpdateId}`,
-            handoffId: `handoff-${sourceUpdateId}` } } } : undefined;
-    },
-  });
-  try {
-    await server.start();
-    const missing = await forwarder.forwardMessage({ message: {
-      message_id: 7, pi_telegram_source_update_id: 45 }, ownership: {
-      instanceId: "inst-b", ownerGeneration: "g1", recipientBindingKey: "workspace:recipient",
-      protocolIdentity: capable }, ctx: "ctx" });
-    assert.equal(missing.status, "retryable");
-    assert.equal("failureClass" in missing && missing.failureClass, "source-reference-missing");
-    const accepted = await forwarder.forwardMessage({ message: {
-      message_id: 8, text: "must-not-cross", pi_telegram_source_update_id: 44 },
-      ownership: expectedOwnership, ctx: "ctx" });
-    assert.equal(accepted.status, "accepted");
-    assert.equal(received.length, 1);
-    assert.deepEqual(received[0], { kind: "leader.wakeInputCustody", requestId: "leader:custody",
-      recipientInstanceId: "inst-b", recipientRegistrationGeneration: "g1",
-      delivery: createTelegramBusFollowerSourceReferenceDeliveryIdentity({
-        kind: "leader.wakeInputCustody", recipientBindingKey: "workspace:recipient",
-        sourceRecoveryKey: "journal:source", source: { updateId: 44,
-          owner: { acquisitionId: "acquisition-44", handoffId: "handoff-44" } } }),
-      sentAtMs: 9_000 });
-    assert.doesNotMatch(JSON.stringify(received), /must-not-cross|message_id/);
-    currentOwnership = { ...expectedOwnership, ownerGeneration: "g2",
-      protocolIdentity: createTelegramBusProtocolIdentity({ runtimeBuild: "0.44.0" }) };
-    const postAcceptRetry = await forwarder.forwardMessage({ message: {
-      message_id: 8, text: "must-not-cross", pi_telegram_source_update_id: 44 },
-      ownership: expectedOwnership, ctx: "ctx" });
-    assert.equal(postAcceptRetry.status, "retryable");
-    assert.equal("failureClass" in postAcceptRetry && postAcceptRetry.failureClass,
-      "recipient-ownership-stale");
-    assert.equal(received.length, 1);
-    currentOwnership = expectedOwnership;
-    const stale = await forwarder.forwardMessage({ message: {
-      message_id: 9, pi_telegram_source_update_id: 46 },
-      ownership: expectedOwnership, ctx: "ctx" });
-    assert.equal(stale.status, "retryable");
-    assert.equal("failureClass" in stale && stale.failureClass, "recipient-ownership-stale");
-    assert.equal(received.length, 1);
-  } finally { await server.stop(); rmSync(dir, { recursive: true, force: true }); }
-});
-
 test("Bus durable follower forwarding rejects an ACK without the exact receipt", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-bus-missing-receipt-"));
   const socketPath = join(dir, "bus.sock");
@@ -3271,7 +3165,7 @@ test("Bus forward ownership validator follows live registry replacement", () => 
   const registry = createTelegramBusFollowerRegistry();
   const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "0.45.0",
     capabilities: [TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
-      TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE] });
+      TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF] });
   registry.register({ instanceId: "follower", profileKey: "workspace:recipient",
     registrationGeneration: "g1", protocol, connectedAtMs: 1 });
   const validate = createTelegramBusForwardOwnershipValidator(registry);
@@ -3363,22 +3257,7 @@ test("Bus follower target ownership requires negotiated routing capabilities", (
       protocolIdentity: follower.protocol,
     },
   );
-  const local = createTelegramBusProtocolIdentity({ runtimeBuild: "0.45.0",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE] });
-  assert.equal(canUseTelegramBusInputCustodyReference({ local,
-    remote: getTelegramFollowerTargetOwnership({ target: { chatId: 1, threadId: 2 },
-      followers: [follower] })?.protocolIdentity }), false);
-  follower.protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "0.45.0",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
-      TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE] });
-  assert.equal(canUseTelegramBusInputCustodyReference({ local,
-    remote: getTelegramFollowerTargetOwnership({ target: { chatId: 1, threadId: 2 },
-      followers: [follower] })?.protocolIdentity }), true);
-  follower.protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "0.44.0",
-    capabilities: [TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION] });
-  assert.equal(canUseTelegramBusInputCustodyReference({ local,
-    remote: getTelegramFollowerTargetOwnership({ target: { chatId: 1, threadId: 2 },
-      followers: [follower] })?.protocolIdentity }), false);
+
 });
 
 test("Bus follower target ownership never treats persisted bindings as live authority", () => {

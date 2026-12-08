@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, normalize, relative } from "node:path";
 import test from "node:test";
@@ -79,266 +79,6 @@ test("CI dependency installation has its own bounded timing phase without retry 
     assert.match(install, /^        run: npm ci --timing$/mu);
     assert.doesNotMatch(install, /continue-on-error|retry|\|\|/u);
   }
-});
-
-test("Native lock qualification freezes an isolated candidate without runtime adoption or privileged CI", () => {
-  const directory = join(PROJECT_ROOT, "tests", "fixtures", "native-file-lock");
-  const fixture = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-  const frozen = JSON.parse(readFileSync(join(directory, "package-lock.json"), "utf8"));
-  const main = JSON.parse(readFileSync(join(PROJECT_ROOT, "package.json"), "utf8"));
-  const mainLock = JSON.parse(readFileSync(join(PROJECT_ROOT, "package-lock.json"), "utf8"));
-  assert.equal(fixture.private, true);
-  assert.deepEqual(fixture.dependencies, { "fs-native-extensions": "1.5.3" });
-  assert.deepEqual(frozen.packages[""].dependencies, fixture.dependencies);
-  assert.equal(frozen.packages["node_modules/fs-native-extensions"].version, "1.5.3");
-  assert.equal(frozen.packages["node_modules/fs-native-extensions"].integrity,
-    "sha512-pl39uoPqAdANcule683Wghiw3UlQc+tDagBtKT8ltKaK/Jxu9cDL5sMjca+4eTgrHnn3I7qRO5jPG/658GOsdg==");
-  assert.equal(Object.keys(fixture.scripts ?? {}).length, 0);
-  for (const field of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
-    assert.equal(main[field]?.["fs-native-extensions"], undefined, "Candidate qualification cannot adopt a runtime or root test dependency");
-  }
-  assert.equal(mainLock.packages["node_modules/fs-native-extensions"], undefined);
-  const workflow = readFileSync(join(PROJECT_ROOT, ".github", "workflows", "native-lock-qualification.yml"), "utf8");
-  assert.match(workflow, /^  workflow_dispatch:$/mu);
-  const paths = workflow.match(/^    paths:\n((?:      - [^\n]+\n)+)/mu)?.[1];
-  assert.ok(paths);
-  assert.deepEqual(paths.trim().split("\n").map(line => line.trim().replace(/^- "|"$/gu, "")), [
-    "scripts/probe-native-file-lock.mjs", "scripts/probe-owned-native-lease.mjs", "scripts/probe-owned-native-close-failure.mjs", "scripts/probe-native-napi-build.mjs",
-    "scripts/probe-native-package-update.mjs", "scripts/build-dist.mjs", "lib/locks.ts", "dist/lib/locks.js",
-    "scripts/package-native-lock.mjs", "scripts/build-linux-native-lock.mjs", "native/**", "tests/fixtures/native-file-lock/**", ".github/workflows/native-lock-qualification.yml",
-  ]);
-  assert.match(workflow, /^  contents: read$/mu);
-  const jobEnvironment = workflow.match(/^    env:\n((?:      [^\n]+\n)+)/mu)?.[1];
-  assert.ok(jobEnvironment);
-  assert.doesNotMatch(jobEnvironment, /\$\{\{\s*runner\./u, "Runner context is unavailable in job-level env");
-  assert.equal(workflow.match(/^      QUALIFICATION_EVIDENCE: (.+)$/mu)?.[1],
-    workflow.match(/^          path: (.+)$/mu)?.[1], "Capture and upload the same context-free evidence directory");
-  assert.match(workflow, /^          persist-credentials: false$/mu);
-  assert.match(workflow, /npm ci --prefix tests\/fixtures\/native-file-lock --ignore-scripts --bin-links=false/u);
-  assert.match(workflow, /npm audit signatures --prefix tests\/fixtures\/native-file-lock --json/u);
-  for (const probe of ["node scripts/probe-native-file-lock.mjs", "node scripts/probe-owned-native-lease.mjs", "node scripts/probe-owned-native-close-failure.mjs", "node scripts/probe-native-napi-build.mjs", "node scripts/package-native-lock.mjs", "node scripts/probe-native-package-update.mjs"]) {
-    assert.ok(workflow.indexOf("npm audit signatures") < workflow.indexOf(probe),
-      "Verify registry signatures and supplied attestations before loading either native candidate");
-  }
-  const ownership = workflow.match(/      - name: Qualify Linux and Darwin environment-owned lease fixture\n((?:        [^\n]*\n)+)/u)?.[1];
-  assert.ok(ownership);
-  assert.match(ownership, /^        if: runner\.os == 'Linux' \|\| runner\.os == 'macOS'$/mu);
-  assert.match(ownership, /flags\+=\(-bundle -undefined dynamic_lookup\)/u);
-  assert.doesNotMatch(ownership, /sha256sum/u, "Fingerprint through Node rather than a Linux-only tool");
-  assert.match(ownership, /-DOWNED_LEASE_SUPPRESS_TEARDOWN=1/u);
-  assert.match(ownership, /test "\$status" -eq 1/u);
-  assert.match(ownership, /Actual Worker exit, not a stop request or JS finally, precedes reacquisition/u);
-  assert.match(workflow, /^          exit "\$status"$/mu);
-  assert.doesNotMatch(workflow, /pull_request_target|workflow_run|^  push:|secrets\.|:\s*write\b|continue-on-error/u);
-});
-
-test("Private kernel package builds use one source and preserve image identity across runtimes", () => {
-  const fixture = readFileSync(join(PROJECT_ROOT, "tests/fixtures/native-file-lock/owned-lease.c"), "utf8");
-  const source = readFileSync(join(PROJECT_ROOT, "native/locks.c"), "utf8");
-  const packager = readFileSync(join(PROJECT_ROOT, "scripts/package-native-lock.mjs"), "utf8");
-  const workflow = readFileSync(join(PROJECT_ROOT, ".github/workflows/native-lock-qualification.yml"), "utf8");
-  assert.match(fixture, /^#include "\.\.\/\.\.\/\.\.\/native\/locks\.c"$/mu);
-  assert.doesNotMatch(fixture, /NAPI_MODULE_INIT|static .*\(/u, "The fixture cannot fork the native implementation");
-  assert.match(source, /defined\(OWNED_LEASE_DISTRIBUTION\).*defined\(OWNED_LEASE_SUPPRESS_TEARDOWN\).*defined\(OWNED_LEASE_FORGET_CLOSE_ERROR\).*defined\(OWNED_LEASE_CLOSE_FAILURE_WITNESS\)/u);
-  assert.match(source, /#error "Distribution builds cannot contain qualification fault switches"/u);
-  assert.match(packager, /Reflect\.ownKeys\(native\)\.sort\(\)/u);
-  assert.match(packager, /mkdirSync\(output, \{ mode: 0o700 \}\)/u);
-  assert.match(packager, /source: \{ file: "locks\.c", sha256: digest\(sourceBytes\)/u);
-  assert.doesNotMatch(packager, /https?:|fetch\(|rmSync|recursive: true/u, "Assembly cannot download, compile, overwrite or clean existing output");
-  assert.match(packager, /execFileSync\("readelf", \[flag, "--", binary\]/u);
-  assert.doesNotMatch(packager, /execFileSync\("(?:cc|gcc|cl|docker|sh|bash)"/u, "ELF inspection is not compilation or a shell escape");
-  assert.match(workflow, /-mmacosx-version-min=11\.0 -DOWNED_LEASE_DISTRIBUTION=1 native\/locks\.c/u);
-  assert.match(workflow, /'distribution' \{ '\/DOWNED_LEASE_DISTRIBUTION=1' \}/u);
-  assert.match(workflow, /node-version: \$\{\{ matrix\.node == '22\.19\.0' && '26\.8\.1' \|\| '22\.19\.0' \}\}/u);
-  const alternate = workflow.match(/      - name: Verify identical packaged image on alternate runtime without rebuilding\n((?:        [^\n]*\n)+)/u)?.[1];
-  assert.ok(alternate);
-  assert.match(alternate, /--backend "\$QUALIFICATION_EVIDENCE\/kernel-backend\/locks\.node"/u);
-  assert.doesNotMatch(alternate, /cc |cl\.exe|package-native-lock/u, "The alternate runtime must load the very same packaged bytes");
-});
-
-test("Native distribution admission binds canonical package inventory outside replaceable JS output", async () => {
-  const result = await runNodeEval(String.raw`
-    import assert from "node:assert/strict";
-    import fs from "node:fs";
-    import { createHash } from "node:crypto";
-    import { tmpdir } from "node:os";
-    import { join } from "node:path";
-    import { validateNativeLockDistribution } from "./scripts/package-native-lock.mjs";
-    const digest = bytes => createHash("sha256").update(bytes).digest("hex");
-    validateNativeLockDistribution("native");
-    assert.doesNotMatch(validateNativeLockDistribution.toString(), /createRequire|execFile|spawn|fetch\(/u, "Inventory admission must never execute foreign images or tools");
-    const root = fs.mkdtempSync(join(tmpdir(), "pt-native-inventory-")), dir = join(root, "native");
-    const catalog = JSON.parse(fs.readFileSync("native/catalog.json")), target = catalog.targets["linux-x64"];
-    const imagePath = join(dir, "prebuilds/linux-x64/" + target.binarySha256 + ".node"), manifestPath = join(dir, "prebuilds/linux-x64/manifest.json");
-    try {
-      for (const fault of ["source", "image", "manifest", "relabelled", "architecture", "extra-image", "hardlink", "directory", "oversized", "version"]) {
-        fs.rmSync(dir, { recursive: true, force: true }); fs.cpSync("native", dir, { recursive: true, filter: () => true });
-        if (fault === "source" || fault === "image") {
-          const path = fault === "source" ? join(dir, "locks.c") : imagePath, bytes = fs.readFileSync(path);
-          bytes[bytes.length - 1] ^= 1; fs.writeFileSync(path, bytes);
-        }
-        if (fault === "manifest") fs.appendFileSync(manifestPath, " ");
-        if (fault === "relabelled") {
-          const changed = JSON.parse(fs.readFileSync(manifestPath)); changed.napi = 9;
-          const bytes = Buffer.from(JSON.stringify(changed)); fs.writeFileSync(manifestPath, bytes);
-          const next = structuredClone(catalog); next.targets["linux-x64"].manifestSha256 = digest(bytes);
-          fs.writeFileSync(join(dir, "catalog.json"), JSON.stringify(next));
-        }
-        if (fault === "architecture") fs.mkdirSync(join(dir, "prebuilds/linux-arm64"));
-        if (fault === "extra-image") fs.writeFileSync(join(dir, "prebuilds/linux-x64/fault.node"), "unclassified");
-        if (fault === "hardlink") fs.linkSync(imagePath, join(root, "alias.node"));
-        if (fault === "directory") { fs.unlinkSync(manifestPath); fs.mkdirSync(manifestPath); }
-        if (fault === "oversized") fs.writeFileSync(join(dir, "catalog.json"), "x".repeat(16385));
-        if (fault === "version") fs.writeFileSync(join(dir, "catalog.json"), JSON.stringify({ ...catalog, version: 2 }));
-        assert.throws(() => validateNativeLockDistribution(dir), undefined, fault);
-        if (fault === "hardlink") fs.unlinkSync(join(root, "alias.node"));
-      }
-    } finally { fs.rmSync(root, { recursive: true, force: true }); }
-  `);
-  assert.equal(result.code, 0, result.stderr);
-  const pkg = JSON.parse(readFileSync(join(PROJECT_ROOT, "package.json"), "utf8"));
-  assert.ok(pkg.files.includes("native/") && pkg.files.includes("dist/"));
-  const build = readFileSync(join(PROJECT_ROOT, "scripts/build-dist.mjs"), "utf8");
-  assert.match(build, /validateNativeLockDistribution\("native"\)/u);
-  assert.doesNotMatch(build, /join\(candidate, "native"/u, "Native package code cannot move through the JS publication backup");
-  assert.match(readFileSync(join(PROJECT_ROOT, ".gitattributes"), "utf8"), /^\*\.node binary$/mu);
-});
-
-test("Linux native build pins its minimum-userland toolchain without widening container authority", () => {
-  const lock = JSON.parse(readFileSync(join(PROJECT_ROOT, "native/linux-toolchain.json"), "utf8"));
-  const builder = readFileSync(join(PROJECT_ROOT, "scripts/build-linux-native-lock.mjs"), "utf8");
-  const workflow = readFileSync(join(PROJECT_ROOT, ".github/workflows/native-lock-qualification.yml"), "utf8");
-  assert.equal(lock.version, 1); assert.equal(lock.platform, "linux/amd64"); assert.equal(lock.glibcBaseline, "2.28");
-  assert.match(lock.image, /^quay\.io\/pypa\/manylinux_2_28_x86_64@sha256:[a-f0-9]{64}$/u);
-  assert.match(lock.configDigest, /^sha256:[a-f0-9]{64}$/u);
-  assert.equal(lock.compiler, "/opt/rh/gcc-toolset-14/root/usr/bin/gcc");
-  for (const restriction of ["--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user"]) assert.ok(builder.includes(restriction));
-  assert.doesNotMatch(builder, /--privileged|--network=host|docker\.sock|\bsudo\b/u);
-  assert.match(builder, /validateLinuxNativeBuilderIdentity\(images\[0\], manifest, lock\)/u);
-  assert.match(builder, /host\.glibc, lock\.glibcBaseline/u);
-  assert.match(builder, /inspectLinuxNativeImage\(binary\)/u);
-  const macDistribution = workflow.match(/^          if \[ "\$RUNNER_OS" = macOS \]; then\n(?:            [^\n]*\n)+          fi$/mu)?.[0];
-  assert.ok(macDistribution, "Distribution compilation must retain its explicit macOS-only branch");
-  assert.match(macDistribution, /-mmacosx-version-min=11\.0 -DOWNED_LEASE_DISTRIBUTION=1/u);
-  assert.match(macDistribution, /-mmacosx-version-min=26\.0 -DOWNED_LEASE_DISTRIBUTION=1/u);
-  assert.doesNotMatch(workflow.replace(macDistribution, ""), /^\s*cc .*OWNED_LEASE_DISTRIBUTION/mu,
-    "Linux distribution may not silently return to the newer runner-host compiler");
-  const step = workflow.match(/      - name: Build Linux distribution against pinned GLIBC baseline\n((?:        [^\n]*\n)+)/u)?.[1];
-  assert.ok(step); assert.match(step, /if: runner\.os == 'Linux'/u); assert.match(step, /timeout-minutes: 7/u);
-});
-
-test("Linux builder binds manifest and config across classic and containerd identity views", async () => {
-  const result = await runNodeEval(String.raw`
-    import assert from "node:assert/strict";
-    import { readFileSync } from "node:fs";
-    import { validateLinuxNativeBuilderIdentity } from "./scripts/build-linux-native-lock.mjs";
-    const lock = JSON.parse(readFileSync("native/linux-toolchain.json", "utf8"));
-    const digest = lock.image.split("@")[1], foreign = "sha256:" + "0".repeat(64);
-    const manifest = { schemaVersion: 2, mediaType: "application/vnd.docker.distribution.manifest.v2+json", config: { digest: lock.configDigest } };
-    const image = { Id: digest, Architecture: "amd64", Os: "linux", RepoDigests: [lock.image], Descriptor: { digest } };
-    assert.equal(validateLinuxNativeBuilderIdentity(image, manifest, lock).daemonImageId, digest);
-    const classic = { ...image, Id: lock.configDigest }; delete classic.Descriptor;
-    assert.equal(validateLinuxNativeBuilderIdentity(classic, manifest, lock).daemonImageId, lock.configDigest);
-    for (const changed of [
-      { ...image, Id: foreign }, { ...image, RepoDigests: [lock.image.split("@")[0] + "@" + foreign] },
-      { ...image, Descriptor: { digest: foreign } }, { ...image, Architecture: "arm64" },
-    ]) assert.throws(() => validateLinuxNativeBuilderIdentity(changed, manifest, lock));
-    assert.throws(() => validateLinuxNativeBuilderIdentity(image, { ...manifest, config: { digest: foreign } }, lock));
-    assert.throws(() => validateLinuxNativeBuilderIdentity(image, { ...manifest, mediaType: "application/vnd.oci.image.index.v1+json" }, lock));
-  `);
-  assert.equal(result.code, 0, result.stderr);
-});
-
-test("Linux image admission rejects newer GLIBC before loading or package publication", async () => {
-  const result = await runNodeEval(String.raw`
-    import assert from "node:assert/strict";
-    import { validateLinuxNativeVersionNeeds } from "./scripts/package-native-lock.mjs";
-    const dynamic = "Shared library: [libc.so.6]";
-    assert.deepEqual(validateLinuxNativeVersionNeeds(dynamic, "Name: GLIBC_2.2.5\nName: GLIBC_2.28\nName: GLIBC_2.4"),
-      { family: "glibc", baseline: "2.28", highestRequired: "2.28", libraries: ["libc.so.6"] });
-    for (const versions of ["Name: GLIBC_2.33", "Name: GLIBC_2.28.1", "Name: GLIBC_3.0"])
-      assert.throws(() => validateLinuxNativeVersionNeeds(dynamic, versions), /exceeds the Node 22 GLIBC 2.28 baseline/u);
-    assert.throws(() => validateLinuxNativeVersionNeeds(dynamic, "Name: GLIBC_PRIVATE"), /Unknown native GLIBC requirement/u);
-    assert.throws(() => validateLinuxNativeVersionNeeds(dynamic, ""), /inspectable GLIBC/u);
-    assert.throws(() => validateLinuxNativeVersionNeeds(dynamic + "\nShared library: [libssl.so.3]", "Name: GLIBC_2.28"), /depend only on libc/u);
-  `);
-  assert.equal(result.code, 0, result.stderr);
-});
-
-test("Darwin image admission bounds native load commands and preserves the Node macOS baseline", async () => {
-  const result = await runNodeEval(String.raw`
-    import assert from "node:assert/strict";
-    import { validateDarwinNativeImage } from "./scripts/package-native-lock.mjs";
-    const version = (major, minor = 0, patch = 0) => major * 65536 + minor * 256 + patch;
-    const modern = (minimum = version(11), platform = 1) => {
-      const command = Buffer.alloc(24);
-      [0x32, 24, platform, minimum, version(26, 5), 0].forEach((value, index) => command.writeUInt32LE(value, index * 4));
-      return command;
-    };
-    const legacy = Buffer.alloc(16);
-    [0x24, 16, version(10, 15, 7), version(26, 5)].forEach((value, index) => legacy.writeUInt32LE(value, index * 4));
-    const image = (...commands) => {
-      const bytes = Buffer.alloc(32 + commands.reduce((size, command) => size + command.length, 0));
-      [0xfeedfacf, 0x01000007, 3, 8, commands.length, bytes.length - 32, 0, 0].forEach((value, index) => bytes.writeUInt32LE(value, index * 4));
-      let offset = 32; for (const command of commands) { command.copy(bytes, offset); offset += command.length; }
-      return bytes;
-    };
-    assert.deepEqual(validateDarwinNativeImage(image(modern())), { platform: "macos", baseline: "11.0", minimumOS: "11.0.0", sdk: "26.5.0" });
-    assert.equal(validateDarwinNativeImage(image(legacy)).minimumOS, "10.15.7");
-    const lib64 = image(modern()); lib64.writeUInt32LE(0x80000003, 8);
-    assert.equal(validateDarwinNativeImage(lib64).minimumOS, "11.0.0");
-    for (const minimum of [version(26), version(11, 1), version(11, 0, 1)])
-      assert.throws(() => validateDarwinNativeImage(image(modern(minimum))), /exceeds the Node 22 macOS 11 baseline/u);
-    assert.throws(() => validateDarwinNativeImage(image(modern(version(11), 2))), /target macOS/u);
-    assert.throws(() => validateDarwinNativeImage(image(legacy, modern())), /Conflicting/u);
-    for (const [offset, value] of [[0, 0xcafebabe], [4, 0x0100000c], [8, 8], [8, 0x01000003], [12, 2], [16, 129], [20, 65537], [36, 4], [52, 1], [44, 0], [48, 0]]) {
-      const bytes = image(modern()); bytes.writeUInt32LE(value, offset);
-      assert.throws(() => validateDarwinNativeImage(bytes));
-    }
-    assert.throws(() => validateDarwinNativeImage(image(modern()).subarray(0, 40)), /truncated/u);
-    const unknown = Buffer.alloc(8); unknown.writeUInt32LE(0x99); unknown.writeUInt32LE(8, 4);
-    assert.throws(() => validateDarwinNativeImage(image(unknown)), /Missing macOS deployment/u);
-    const extra = Buffer.concat([image(modern()), Buffer.alloc(8)]); extra.writeUInt32LE(32, 20);
-    assert.throws(() => validateDarwinNativeImage(extra), /Unclassified/u);
-  `);
-  assert.equal(result.code, 0, result.stderr);
-});
-
-test("Windows N-API SDK qualification pins only public x64 build inputs", () => {
-  const sdk = JSON.parse(readFileSync(join(PROJECT_ROOT, "tests", "fixtures", "native-file-lock", "windows-node-sdk.json"), "utf8"));
-  assert.equal(sdk.source, "https://nodejs.org/dist/");
-  assert.equal(sdk.arch, "x64");
-  assert.equal(sdk.napi, 8);
-  assert.deepEqual(Object.keys(sdk.versions), ["22.19.0", "26.8.1"]);
-  for (const version of Object.keys(sdk.versions)) {
-    const release = sdk.versions[version];
-    assert.equal(release.headers.file, `node-v${version}-headers.tar.gz`);
-    assert.equal(release.importLibrary.file, "win-x64/node.lib");
-    for (const input of [release.headers, release.importLibrary]) assert.match(input.sha256, /^[a-f0-9]{64}$/u);
-  }
-  const workflow = readFileSync(join(PROJECT_ROOT, ".github", "workflows", "native-lock-qualification.yml"), "utf8");
-  const windows = workflow.match(/      - name: Compile and load public Windows N-API smoke fixture\n((?:        [^\n]*\n)+)/u)?.[1];
-  assert.ok(windows);
-  assert.match(windows, /^        if: runner\.os == 'Windows'$/mu);
-  assert.match(windows, /^        shell: pwsh$/mu);
-  assert.match(windows, /Get-FileHash \$file -Algorithm SHA256.*-ne \$asset\.sha256/u);
-  assert.ok(windows.indexOf("SDK digest mismatch") >= 0 && windows.indexOf("SDK digest mismatch") < windows.indexOf("cl.exe"), "Check pinned SDK bytes before compilation");
-  assert.match(windows, /\/std:c11.*\/DNAPI_VERSION=8/u);
-  assert.match(windows, /windows-napi-compile-exit-code\.txt/u);
-  assert.match(windows, /windows-napi-load-exit-code\.txt/u);
-  const handles = workflow.match(/      - name: Qualify Windows environment-owned HANDLE fixture\n((?:        [^\n]*\n)+)/u)?.[1];
-  assert.ok(handles);
-  assert.match(handles, /^        if: runner\.os == 'Windows'$/mu);
-  assert.match(handles, /^        shell: pwsh$/mu);
-  assert.match(handles, /advapi32\.lib/u);
-  assert.match(handles, /\/DOWNED_LEASE_SUPPRESS_TEARDOWN=1/u);
-  assert.match(handles, /\$status -ne 1.*expected failure/u);
-  assert.match(handles, /\/DOWNED_LEASE_CLOSE_FAILURE_WITNESS=1/u);
-  assert.match(handles, /\/DOWNED_LEASE_FORGET_CLOSE_ERROR=1/u);
-  assert.match(handles, /owned-close-failure-exit-code\.txt/u);
-  assert.match(handles, /\$status -ne 1.*Repeated release preserves unconfirmed native retirement.*expected failure' \}\n          exit 0\n$/u,
-    "Only verified negative-control failure may end with success instead of the runner's LASTEXITCODE suffix");
-  assert.ok(workflow.indexOf("Compile and load public Windows N-API smoke fixture") < workflow.indexOf("Qualify Windows environment-owned HANDLE fixture"));
 });
 
 test("CI native progress stays finite, body-free and separate from native completion", async () => {
@@ -681,11 +421,12 @@ test("CI shards cover every domain file exactly once without widening deadlines"
     (match) => Number(match[1])), [0, 1]);
   for (const os of ["ubuntu-latest", "windows-latest", "macos-26-intel"]) {
     const count = os === "windows-latest" ? 4 : 8;
-    const matrix = new RegExp(`- os: ${os}\\s+suite: integration\\s+integrationShard: (\\d+)\\s+integrationCount: (\\d+)\\s+shardName: ", integration (\\d+)/(\\d+)"`, "g");
-    assert.deepEqual(Array.from(validateWorkflowSource.matchAll(matrix), match => match.slice(1).map(Number)),
-      Array.from({ length: count }, (_, index) => [index, count, index + 1, count]),
-      `${os} integration matrix must cover each exact native bucket once with its matching label`);
-    for (let index = 0; index < count; index++) assert.deepEqual(list(`${index}/${count}`, "integration"), ["tests/integration.test.ts"]);
+    const matrix = new RegExp(`- os: ${os}\\s+suite: integration\\s+integrationShard: (\\d+)\\s+integrationCount: (\\d+)\\s+shardName: ", integration ([^"\\n]+)"`, "g");
+    const expected = Array.from({ length: count }, (_, index) => [String(index), String(count), `${index + 1}/${count}`]);
+    if (os === "macos-26-intel") expected.splice(6, 1, ["6", "16", "7/8 (1/2)"], ["14", "16", "7/8 (2/2)"]);
+    const configured = Array.from(validateWorkflowSource.matchAll(matrix), match => match.slice(1));
+    assert.deepEqual(configured, expected, `${os} integration matrix must cover each exact native bucket once with its matching label`);
+    for (const [index, total] of configured) assert.deepEqual(list(`${index}/${total}`, "integration"), ["tests/integration.test.ts"]);
   }
   assert.match(validateWorkflowSource, /timeout-minutes: 30/);
   assert.match(validateWorkflowSource, /matrix\.os == 'macos-26-intel' && matrix\.suite == 'domains' && matrix\.shard == 0/);
@@ -694,7 +435,7 @@ test("CI shards cover every domain file exactly once without widening deadlines"
   assert.match(validateWorkflowSource, /run: node scripts\/run-ci-tests\.mjs integration \$\{\{ matrix\.integrationShard \}\}\/\$\{\{ matrix\.integrationCount \}\}/);
   assert.match(readFileSync(runner, "utf8"), /\? 4 : 1/);
   for (const args of [["domains", "2"], ["unknown", "0"], ["process", "0", "extra"], ["integration", "4"],
-    ["integration", "8/8"], ["integration", "4/4"], ["integration", "0/6"], ["integration", "00/8"]])
+    ["integration", "8/8"], ["integration", "4/4"], ["integration", "0/6"], ["integration", "00/8"], ["integration", "16/16"]])
     assert.throws(() => execFileSync(process.execPath, [runner, ...args], { stdio: "pipe" }));
 });
 
@@ -726,7 +467,7 @@ test("CI runner forwards the exact shard to its native child without inherited f
       await writeFile(join(root, "scripts", script), readFileSync(join(PROJECT_ROOT, "scripts", script)));
     await writeFile(join(root, "tests", "fixtures", "canonical-tmpdir.ts"), "export {};\n");
     await writeFile(join(root, "tests", "process-shutdown.test.ts"), "export {};\n");
-    for (const [argument, expected] of [["0", "0/4"], ["0/4", "0/4"], ["7/8", "7/8"]] as const) {
+    for (const [argument, expected] of [["0", "0/4"], ["0/4", "0/4"], ["7/8", "7/8"], ["14/16", "14/16"]] as const) {
       await writeFile(join(root, "tests", "integration.test.ts"), [
         'import assert from "node:assert/strict"; import test from "node:test";',
         'test("native-shard-body", () => {',
@@ -794,7 +535,12 @@ test("Integration CI name shards are exhaustive, disjoint and use actual registr
     assert.deepEqual([...partitions.get(8)![index]!, ...partitions.get(8)![index + 4]!].sort(), [...original].sort(),
       "Each Linux/macOS eight-way pair refines one original bucket without omissions or duplicates");
   }
-  for (const value of ["", "4/4", "8/8", "-1/4", "01/4", "00/8", "0/0", "0/5", "0/6", "0/16", "0/4x", " 0/4"]) {
+  const split = [list("6/16"), list("14/16")];
+  assert.ok(split.every(bucket => bucket.length > 0));
+  assert.deepEqual(split.flat().sort(), [...partitions.get(8)![6]!].sort(), "The Intel split preserves every original registration exactly once");
+  assert.ok(split[0]!.every(name => !split[1]!.includes(name)), "The split buckets cannot overlap");
+  t.diagnostic(`Intel 7/8 split: ${split.map(bucket => bucket.length).join(", ")}`);
+  for (const value of ["", "4/4", "8/8", "-1/4", "01/4", "00/8", "0/0", "0/5", "0/6", "16/16", "06/16", "0/4x", " 0/4"]) {
     assert.throws(() => createIntegrationShardSelector(value), /Integration shard/);
   }
   assert.ok(all.every(createIntegrationShardSelector()));
@@ -808,8 +554,6 @@ async function createNativeBuildFixture() {
   for (const path of ["scripts", ".git", "node_modules/typescript/bin", "skills", "lib"])
     await mkdir(join(root, path), { recursive: true });
   await writeFile(join(root, "scripts/build-dist.mjs"), readFileSync(join(PROJECT_ROOT, "scripts/build-dist.mjs")));
-  await writeFile(join(root, "scripts/package-native-lock.mjs"), readFileSync(join(PROJECT_ROOT, "scripts/package-native-lock.mjs")));
-  await cp(join(PROJECT_ROOT, "native"), join(root, "native"), { recursive: true, filter: () => true });
   await writeFile(join(root, "package.json"), '{"type":"module"}');
   await writeFile(join(root, ".git/HEAD"), "ab".repeat(20) + "\n");
   await writeFile(join(root, "skills/probe.md"), "fixture asset\n");
@@ -840,32 +584,6 @@ function readNativeBuildRecords(stdout: string): Record<string, unknown>[] {
   return stdout.split(/\r?\n/u).filter(line => line.startsWith("::notice title=CI native build::"))
     .map(line => JSON.parse(line.slice("::notice title=CI native build::".length)) as Record<string, unknown>);
 }
-
-test("Mapped native package rebuild observes actual holder lifetime and retains publication outcomes", { timeout: 110000, skip: process.arch !== "x64" }, async () => {
-  const root = await mkdtemp(join(tmpdir(), "pt-mapped-build-evidence-")), output = join(root, "evidence");
-  try {
-    const result = spawnSync(process.execPath, [join(PROJECT_ROOT, "scripts/probe-native-package-update.mjs"), "--out", output], {
-      cwd: PROJECT_ROOT, encoding: "utf8", timeout: 100000,
-    });
-    assert.equal(result.error, undefined); assert.equal(result.signal, null); assert.equal(result.status, 0, result.stderr);
-    const report = JSON.parse(readFileSync(join(output, "report.json"), "utf8"));
-    assert.equal(report.node, process.version); assert.equal(report.compiler, "byte-copy-stand-in");
-    assert.equal(report.checks.length, 6); assert.equal(report.cleanup.timedOut, false);
-    assert.deepEqual(report.holderExit, { code: 0, signal: null });
-    assert.ok(report.builds.every((build: { code: number; signal: string | null }) => build.code === 0 && build.signal === null));
-    for (const phase of ["held", "released"]) {
-      const observation = report.observations.find((value: { phase?: string }) => value.phase === phase);
-      assert.equal(observation.imageSha256, report.imageSha256); assert.equal(observation.mappedImages.length, 1);
-    }
-    const workflow = readFileSync(join(PROJECT_ROOT, ".github/workflows/native-lock-qualification.yml"), "utf8");
-    for (const trigger of ["scripts/probe-native-package-update.mjs", "scripts/build-dist.mjs", "lib/locks.ts", "dist/lib/locks.js"])
-      assert.ok(workflow.includes(`      - "${trigger}"`));
-    assert.match(workflow, /node scripts\/probe-native-package-update\.mjs --out/u);
-    assert.match(workflow, /mapped-native-update-exit-code\.txt/u);
-    const probe = readFileSync(join(PROJECT_ROOT, "scripts/probe-native-package-update.mjs"), "utf8");
-    assert.doesNotMatch(probe, /execFile|npm |https?:|fetch\(|cc |cl\.exe|docker|process\.env\.PI_CODING_AGENT_DIR/u, "Publication observation cannot install/compile native code or resolve configured storage");
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
 
 test("CI build checkpoints retain native compiler outcomes and rollback-safe publication", { timeout: 20000 }, async () => {
   const root = await createNativeBuildFixture();
@@ -905,18 +623,6 @@ test("CI build checkpoints retain native compiler outcomes and rollback-safe pub
     assert.notEqual(readNativeBuildRecords(checked.stdout)[0]!.build, records[0]!.build, "Another build cannot borrow the original invocation identity");
     assert.equal(readFileSync(join(root, "dist/skills/nested λ#/percent %.md"), "utf8"), "nested Unicode asset\n");
     const originalDist = readFileSync(join(root, "dist/index.js"));
-    const catalogPath = join(root, "native/catalog.json"), catalogBytes = readFileSync(catalogPath), catalog = JSON.parse(catalogBytes.toString());
-    const nativeFiles = ["catalog.json", ...Object.keys(catalog.targets).flatMap(target => [
-      `prebuilds/${target}/manifest.json`, `prebuilds/${target}/${catalog.targets[target].binarySha256}.node`,
-    ])];
-    const originalNative = nativeFiles.map(path => readFileSync(join(root, "native", path)));
-    await writeFile(catalogPath, JSON.stringify({ ...catalog, version: 2 }));
-    originalNative[0] = readFileSync(catalogPath);
-    const invalid = run(); assert.equal(invalid.status, 1); assert.match(invalid.stderr, /Unsupported native distribution catalog/u);
-    assert.deepEqual(readNativeBuildRecords(invalid.stdout).map(r => r.phase), ["build-entered"], "Invalid package bytes cannot start a compiler or publication");
-    assert.deepEqual(readFileSync(join(root, "dist/index.js")), originalDist);
-    nativeFiles.forEach((path, index) => assert.deepEqual(readFileSync(join(root, "native", path)), originalNative[index]));
-    await writeFile(catalogPath, catalogBytes);
     const failed = run("true", [], "7"); assert.equal(failed.status, 1); assert.equal(failed.signal, null);
     const failure = readNativeBuildRecords(failed.stdout);
     assert.equal(failure.find(r => r.phase === "compiler-node-exiting")!.code, 7);
@@ -1187,7 +893,7 @@ test("Node eval readiness bounds startup separately from execution and actual dr
   assert.ok(performance.now() - started < 3000, "Extra startup allowance cannot conceal post-ready retained handles or marker renewal");
   const integration = readFileSync(join(PROJECT_ROOT, "tests", "integration.test.ts"), "utf8");
   const start = integration.indexOf('test(`Production follower SDK first-send refuses foreign native carrier before ownership');
-  const end = integration.indexOf('test(`Production follower question root keeps physical ACK', start);
+  const end = integration.indexOf('test("Source composition root wires Artifact Delivery', start);
   assert.ok(start >= 0 && end > start);
   const follower = integration.slice(start, end);
   assert.match(follower, /timeoutMs: 20000,\s*readiness: \{ stdoutPrefix: "follower-carrier-phase:import-complete:", startupTimeoutMs: 20000 \}/u,
@@ -1634,14 +1340,14 @@ test("Weakened live-rebind cleanup protection stays confined to its own origin",
   // temporary-tab, retirement, adoption and custody consumers must not reach them.
   const users = (pattern: RegExp) => readdirSync(join(PROJECT_ROOT, "lib")).filter(name => name.endsWith(".ts") &&
     pattern.test(readFileSync(join(PROJECT_ROOT, "lib", name), "utf8"))).sort();
-  assert.deepEqual(users(/\bisWorkspaceLiveRebindCleanupTargetProtected\b/), ["routing.ts", "threads.ts"]);
-  assert.deepEqual(users(/\bissueLiveRebindThreadCleanup\b/), ["routing.ts", "thread-reconciler.ts"]);
+  assert.deepEqual(users(/\bisWorkspaceLiveRebindCleanupTargetProtected\b/), ["thread-live-rebind.ts", "threads.ts"]);
+  assert.deepEqual(users(/\bissueLiveRebindThreadCleanup\b/), ["thread-live-rebind.ts", "thread-reconciler.ts"]);
   // Raw source: the quote-stripping helper is not apostrophe-safe for prose comments in large modules.
-  const routing = readFileSync(join(PROJECT_ROOT, "lib", "routing.ts"), "utf8");
-  const start = routing.indexOf("async function inspectLiveRebindRecipient(");
-  const end = routing.indexOf("const observeLiveRebindLeaderWork", start);
+  const owner = readFileSync(join(PROJECT_ROOT, "lib", "thread-live-rebind.ts"), "utf8");
+  const start = owner.indexOf("async function inspectLiveRebindRecipient(");
+  const end = owner.indexOf("const observeLiveRebindLeaderWork", start);
   assert.ok(start > 0 && end > start, "The live-rebind recipient owner remains a single locatable function");
-  const outside = routing.slice(0, start) + routing.slice(end);
+  const outside = owner.slice(0, start) + owner.slice(end);
   assert.doesNotMatch(outside, /\b(isWorkspaceLiveRebindCleanupTargetProtected|issueLiveRebindThreadCleanup)\b/,
     "Only the live-rebind recipient owner consumes the weakened protection or its executor");
 });

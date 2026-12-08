@@ -76,7 +76,6 @@ export function captureTelegramWorkspaceJournalProtectionSources(input) {
                 kind: "available",
                 scope,
                 entries: snapshot.entries,
-                ...(snapshot.exists === undefined ? {} : { exists: snapshot.exists }),
             };
         }
         catch {
@@ -145,18 +144,8 @@ export function resolveTelegramWorkspaceAcceptedWorkProtection(input) {
             unknown = true;
             continue;
         }
-        if (input.requireBindingProvenance &&
-            source.scope.kind === "binding" &&
-            source.exists === false) {
-            unknown = true;
-            continue;
-        }
         if (source.scope.kind === "binding" && source.entries.length > 0) {
             return "protected";
-        }
-        if (input.requireBindingProvenance && source.entries.length > 0) {
-            unknown = true;
-            continue;
         }
         for (const entry of source.entries) {
             const target = getJournalUpdateTarget(entry.update);
@@ -289,7 +278,6 @@ export function captureTelegramWorkspaceExternalProtection(input) {
             localAcceptedTargets: local.targets,
             journalSources: journals.sources,
             sourcesComplete: journals.complete && local.complete,
-            requireBindingProvenance: input.requireBindingProvenance,
         });
     }
     catch {
@@ -379,10 +367,9 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
             ...(snapshot ? { sharedSourceReads: snapshot.reads } : {}),
         });
     };
-    const captureOne = function (binding, options) {
+    const captureOne = function (binding) {
         return captureTelegramWorkspaceExternalProtection({
             binding,
-            requireBindingProvenance: options?.requireBindingProvenance,
             getLiveOwnerProtection(candidate) {
                 if (deps
                     .listFollowers()

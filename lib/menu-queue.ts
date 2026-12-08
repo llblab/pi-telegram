@@ -792,7 +792,7 @@ function createQueueMenuCallbackHandler<
     const messageId = query.message?.message_id;
     if (!data || typeof chatId !== "number" || typeof messageId !== "number")
       return false;
-    if (data === "menu:queue" || data === "status:queue") {
+    if (data === "menu:queue") {
       const state = deps.getStoredModelMenuState(messageId, chatId);
       if (!state) {
         await deps.answerCallbackQuery(query.id, "Interactive message expired");

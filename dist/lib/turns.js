@@ -99,11 +99,11 @@ function appendTelegramVoiceContext(prompt, entries) {
         .join("\n")}`;
 }
 // --- Voice Policy And Tagging ---
+const TELEGRAM_FOLDED_HISTORY_HEADER = "Earlier Telegram messages arrived after an aborted turn. Treat them as prior user messages, in order:";
 export function buildTelegramTurnPrompt(options) {
     let prompt = options.telegramPrefix;
     if ((options.historyTurns?.length ?? 0) > 0) {
-        prompt +=
-            "\n\nEarlier Telegram messages arrived after an aborted turn. Treat them as prior user messages, in order:";
+        prompt += `\n\n${TELEGRAM_FOLDED_HISTORY_HEADER}`;
         for (const [index, turn] of (options.historyTurns ?? []).entries()) {
             prompt += `\n\n${index + 1}. ${turn.historyText}`;
         }
@@ -187,6 +187,18 @@ function buildEditedTelegramPromptText(options) {
         attachmentFiles,
     };
 }
+/** Messages already folded into this prompt, read back from its own history block. */
+function readTelegramFoldedHistory(turn) {
+    const block = turn.content[0];
+    if (block?.type !== "text")
+        return "";
+    const opening = `\n\n${TELEGRAM_FOLDED_HISTORY_HEADER}\n\n1. `;
+    const start = block.text.indexOf(opening);
+    const end = block.text.lastIndexOf("\n\nCurrent Telegram message:");
+    return start === -1 || end <= start
+        ? ""
+        : block.text.slice(start + opening.length, end);
+}
 export function updateTelegramPromptTurnText(options) {
     let attachmentFiles = [];
     const nextContent = options.turn.content.map((block, index) => {
@@ -206,7 +218,12 @@ export function updateTelegramPromptTurnText(options) {
     return {
         ...options.turn,
         content: nextContent,
-        historyText: formatTelegramHistoryText(options.rawText, attachmentFiles),
+        historyText: [
+            readTelegramFoldedHistory(options.turn),
+            formatTelegramHistoryText(options.rawText, attachmentFiles),
+        ]
+            .filter(Boolean)
+            .join("\n\n"),
         statusSummary: formatTelegramTurnStatusSummary(options.statusText ?? options.rawText, attachmentFiles),
     };
 }
@@ -251,15 +268,17 @@ export function createTelegramPromptTurnRuntimePreparer(deps) {
     return async (messages, ctx) => {
         const rawText = extractTelegramMessagesText(messages);
         const firstMessage = messages[0];
-        if (firstMessage)
-            deps.assertExecutionCurrent?.(firstMessage);
+        const assertCurrent = firstMessage && deps.assertExecutionCurrent
+            ? () => deps.assertExecutionCurrent?.(firstMessage)
+            : undefined;
+        assertCurrent?.();
         const replyFiles = firstMessage?.reply_to_message
             ? await downloadTelegramMessageFiles([firstMessage.reply_to_message], { downloadFile: deps.downloadFile })
             : [];
         if (firstMessage)
             deps.assertExecutionCurrent?.(firstMessage);
         const processedReply = deps.processAttachments && replyFiles.length > 0
-            ? await deps.processAttachments(replyFiles, "", ctx)
+            ? await deps.processAttachments(replyFiles, "", ctx, assertCurrent)
             : undefined;
         if (firstMessage)
             deps.assertExecutionCurrent?.(firstMessage);
@@ -285,19 +304,23 @@ export function createTelegramPromptTurnRuntimePreparer(deps) {
         if (firstMessage)
             deps.assertExecutionCurrent?.(firstMessage);
         const processed = deps.processAttachments
-            ? await deps.processAttachments(files, rawText, ctx)
+            ? await deps.processAttachments(files, rawText, ctx, assertCurrent)
             : { rawText, promptFiles: files };
         if (firstMessage)
             deps.assertExecutionCurrent?.(firstMessage);
         const sourceBlocks = [];
         let promptRawText = processed.rawText;
         const forwardedFilePaths = new Set();
-        const getForwardFiles = (entry) => (processed.promptFiles ?? files).filter((file) => {
-            if (!entry.fileNames.has(file.fileName))
-                return false;
-            forwardedFilePaths.add(file.path);
-            return true;
-        });
+        const getForwardFiles = (entry) => {
+            const sourcePaths = new Set(files.filter((file) => entry.fileNames.has(file.fileName)).map((file) => file.path));
+            return (processed.promptFiles ?? files).filter((file) => {
+                if (!entry.fileNames.has(file.fileName) &&
+                    !sourcePaths.has(file.derivedFromPath ?? file.path))
+                    return false;
+                forwardedFilePaths.add(file.path);
+                return true;
+            });
+        };
         if (forwardEntries.length === 1 && messages.length === 1) {
             const [forward] = forwardEntries;
             sourceBlocks.push(buildTelegramForwardContextBlock({
@@ -416,7 +439,8 @@ function collectTelegramTurnAdmissionReceipts(messages, historyTurns, admissionS
 }
 async function prepareTelegramPromptTurn(options) {
     const images = [];
-    for (const file of options.files) {
+    const derivedImages = options.promptFiles?.filter((file) => file.isImage && file.derivedFromPath) ?? [];
+    for (const file of [...options.files, ...derivedImages]) {
         if (!file.isImage)
             continue;
         const mediaType = file.mimeType || options.inferImageMimeType(file.path);
@@ -477,7 +501,13 @@ function buildPreparedTelegramPromptTurn(options, images) {
         laneOrder: options.queueOrder,
         queuedAttachments: [],
         content,
-        historyText: appendTelegramSourceContext(formatTelegramHistoryText(options.rawText, options.displayFiles ?? options.promptFiles ?? options.files, options.handlerOutputs), options.sourceContext),
+        // Folded messages stay part of this turn's history, so a later fold keeps them.
+        historyText: [
+            ...(options.historyTurns ?? []).map((turn) => turn.historyText),
+            appendTelegramSourceContext(formatTelegramHistoryText(options.rawText, options.displayFiles ?? options.promptFiles ?? options.files, options.handlerOutputs), options.sourceContext),
+        ]
+            .filter(Boolean)
+            .join("\n\n"),
         statusSummary: formatTelegramTurnStatusSummary(options.statusText ?? options.rawText, options.displayFiles ?? options.promptFiles ?? options.files, options.handlerOutputs),
         ...(admissionReceipts.length > 0 ? { admissionReceipts } : {}),
         // Voice tagging (used for preview suppression and prompt guidance)

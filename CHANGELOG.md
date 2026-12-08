@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+## 0.63.0: Runtime Overhaul and Simplification
+
+- `Runtime architecture`: Separate routing, Thread bindings, journal handling and Live Rebind into explicit internal factories. Remove retired input-custody, private Attachment publication and test-only modes; journal formats, queue custody and retries stay unchanged. Unsupported snapshots stay untouched; old publication envelopes are refused before issuance. Explicit Connect treats unfinished legacy Workspace Restore transfers as damaged state. Architecture docs describe the current contracts.
+- `Locking`: Replace the opt-in native lock and its cutover tooling with one directory guard; the extension ships no C code. If you ran the native-lock preparation in 0.59.3–0.62.x, stop all Pi processes and delete `<agent-dir>/telegram-kernel-cutover` and `<agent-dir>/tmp/pi-telegram/runtime/state.json.transaction` before connecting.
+- `Threaded Mode`: Upgrade instances sharing a bot together: IPC v4 rejects v3 before provisioning. Guarded API calls require the original live registration; refusal text alone cannot authorize a retry. Companion typing follows the same authority. Directory Snake and Title require support on both peers. Resetting a manual name restores the live directory suffix and updates only the owner's newest connection notice; an unconfirmed reset retains the manual name.
+- `Abort history`: Repeated `/abort` folding preserves earlier prompt text, including after an edit, so settling its receipt no longer silently drops that text from the next prompt.
+- `Commands`: Use one definition for built-in reservation, dispatch and discovery. `/quit` is last among commands in the `/` catalogue, stays out of the native bot menu and still requires owner confirmation. Old `status:` buttons expire; current `menu:` buttons still open the same screens.
+- `Agent tools`: Expose channel-post editing and listing as `telegram_channel_post_update` and `telegram_channel_post_list`; old names remain callable but are no longer declared to the model.
+- `Video notes`: Receive round videos as MP4 without FFmpeg. Optional extraction attaches a first-frame PNG and, when there is audio, a WAV under the MP4 basename without replacing retained files. The frame also reaches the model as an image. Existing audio handlers put a transcript in `[outputs]` only; extraction failure never discards the original.
+- `Agent guidance`: Show bridge, turn and media guidance in bracketed Markdown without exposing handler commands, paths or credentials. Distinguish declared transcription from generic audio processing and preserve explicitly unavailable capabilities across sessions; guidance never authorizes setup. Update the development `telegram-bot` reference and lookup index to Bot API 10.5.
+
 ## 0.62.1: Follow-up Reply Delivery Hotfix
 
 - `Reply delivery`: When Pi starts a follow-up in the same run, the bridge now sends the completed Telegram answer instead of replacing it with the next answer. The first reply keeps its prompt, files and voice settings. The follow-up uses the current companion target without quoting the old prompt, even if the first answer was empty.

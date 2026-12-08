@@ -256,7 +256,7 @@ test("Connection notices name known causes and one recovery action without raw d
     [Object.assign(new Error("raw denied"), { status: 403 }), "Telegram access denied. Check /telegram-status --debug."],
     [Object.assign(new Error("raw host"), { code: "ENOTFOUND" }), "Telegram network unavailable. Retry /telegram-connect."],
     ["Telegram Workspace slot reservation is unavailable.", "No Telegram slot available. Check /telegram-status --debug."],
-    [{ code: "incompatible-protocol" }, "Telegram instances are incompatible. Update them together."],
+    [{ code: "incompatible-protocol" }, "Telegram instances are incompatible —  update them together."],
     ["Unsupported journal version 42", "Telegram state version unsupported. Use a compatible runtime."],
     ["Telegram bridge is active in another Pi instance (private path); follower registration failed: secret", "Telegram leader is active but unavailable. Check /telegram-status --debug."],
     ["Telegram unfinished Thread creation does not match this session binding.", "Telegram Thread creation is unresolved. Check /telegram-status --debug."],
@@ -314,7 +314,7 @@ test("Connection Restore causes survive incidental context while explicit transp
     [{ status: 401 }, "Telegram token rejected. Run /telegram-setup."],
     [{ status: 403 }, "Telegram access denied. Check /telegram-status --debug."],
     [{ code: "ECONNREFUSED" }, "Telegram network unavailable. Retry /telegram-connect."],
-    [{ code: "incompatible-protocol" }, "Telegram instances are incompatible. Update them together."],
+    [{ code: "incompatible-protocol" }, "Telegram instances are incompatible —  update them together."],
   ] as const) assert.equal(formatTelegramConnectionFailure(Object.assign(new Error(detail), metadata)), notice);
 });
 
@@ -951,7 +951,6 @@ test("Status lines expose polling and inbound-worker progress separately", () =>
       generation: 3,
       currentUpdateId: 9,
       blockedReason: "execution",
-      blockedInputCustody: { updateId: 9, kind: "running-outcome-unknown" },
       journalEntryCount: 4,
       journalSerializedBytes: 2048,
       oldestAdmittedAtMs: 500,
@@ -1032,8 +1031,6 @@ test("Status lines expose polling and inbound-worker progress separately", () =>
   );
   assert.equal(diagnostic.includes("- operator action:"), false);
   assert.ok(diagnostic.includes("- blocked reason: execution"));
-  assert.ok(diagnostic.includes(
-    "- blocked input custody: update=9, kind=running-outcome-unknown"));
   assert.ok(
     diagnostic.includes(
       "- last successful response: 1970-01-01T00:00:01.500Z (updates=2)",

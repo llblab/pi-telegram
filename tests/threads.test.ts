@@ -66,7 +66,7 @@ import {
   type TelegramApiCallOptions,
 } from "../lib/telegram-api.ts";
 
-import { legacyWorkspaceRestoreFixture, withWorkspaceRelocationFixture, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
+import { withWorkspaceRelocationFixture, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
 import { createTelegramUpdateJournalStore, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalBindingRuntime, createTelegramJournalSourceSerialization, createTelegramUpdateJournalReferenceRegistry, isTelegramThreadCleanupJournalNamespaceClear } from "../lib/journal.ts";
 
 for (const fault of ["none", "path", "profile", "loaded-path-aba", "provider", "caught-loss", "data-only", "selected-profile"] as const)
@@ -373,33 +373,6 @@ test("Consolidated Workspace decoder preserves Live Rebind history and its bindi
   });
 });
 
-test("Consolidated Workspace never projects or overwrites legacy transfer authority", async () => {
-  const oldWorkspace = legacyWorkspaceRestoreFixture();
-  await withConsolidatedWorkspaceFixture(async f => {
-    const refusal = /Unresolved legacy Workspace Restore evidence/u;
-    f.owner.acquire({ cwd: "/repo" });
-    const publish = f.storage.capturePublication()!;
-    publish(() => ({ value: f.workspace, result: true }));
-    const warm = openConsolidatedTopicStore(f);
-    await warm.load();
-    const cleanBytes = await readFile(f.rootPath, "utf8");
-    assert.throws(() => publish(() => ({ value: oldWorkspace, result: true })), refusal);
-    assert.equal(await readFile(f.rootPath, "utf8"), cleanBytes);
-    // Model an old writer outside the supported offline boundary; this bypasses the current Workspace publisher.
-    mutateTelegramRuntimeStateSection(f.rootPath, "default", "workspace", () => ({ value: oldWorkspace, result: true }), { isCurrent: () => true });
-    const bytes = await readFile(f.rootPath, "utf8"), inode = (await stat(f.rootPath)).ino;
-    assert.throws(() => f.storage.read(), refusal);
-    await assert.rejects(warm.refresh!(), refusal);
-    let observed = false, mutated = false;
-    assert.throws(() => warm.observeWorkspaceSnapshot(() => { observed = true; }), refusal);
-    assert.throws(() => publish(() => { mutated = true; return { value: f.workspace, result: true }; }), refusal);
-    assert.equal(observed, false, "Legacy evidence cannot be projected into a guarded observer");
-    assert.equal(mutated, false, "Legacy evidence cannot enter a reducer or be overwritten by a warm snapshot");
-    assert.equal(await readFile(f.rootPath, "utf8"), bytes);
-    assert.equal((await stat(f.rootPath)).ino, inode);
-  });
-});
-
 for (const damage of ["primitive", "version", "clock", "unknown-top", "unknown-thread", "invalid-binding", "foreign-restore", "missing-owner", "section-removal"] as const) {
   test(`Consolidated Workspace rejects lossy or foreign publication (${damage})`, async () => {
     await withConsolidatedWorkspaceFixture(async f => {
@@ -660,7 +633,7 @@ for (const [damage, mutate] of Object.entries(invalidLiveRebinding)) {
   });
 }
 
-for (const conflict of ["empty", "capacity", "clock", "live-id", "live-binding", "legacy-id", "legacy-binding", "live-in-legacy"] as const) {
+for (const conflict of ["empty", "capacity", "clock", "live-id", "live-binding", "retired-operations"] as const) {
   test(`Live rebinding snapshot enforces bounded and disjoint operation namespaces (${conflict})`, async () => {
     await withLiveRebindSnapshot("leader", async (f, live, wire) => {
       const section = wire.workspaceRestore as Record<string, unknown>;
@@ -670,36 +643,21 @@ for (const conflict of ["empty", "capacity", "clock", "live-id", "live-binding",
       if (conflict === "clock") section.revision = 0;
       if (conflict === "live-id") section.liveRebindings = [live, live];
       if (conflict === "live-binding") section.liveRebindings = [live, other];
-      if (conflict === "live-in-legacy") { section.operations = [live]; delete section.liveRebindings; }
-      if (conflict.startsWith("legacy-")) section.operations = [{ request: conflict === "legacy-id" ? live.request : other.request,
-        operatorUserId: live.operatorUserId, executor: live.executor, revision: 0, createdAtMs: 1000,
-        updatedAtMs: 1000, committedAtMs: 1000, phase: "relocated" }];
+      if (conflict === "retired-operations") { section.operations = [live]; delete section.liveRebindings; }
       const bytes = JSON.stringify(wire); await writeFile(f.path, bytes);
-      assert.throws(() => parseTelegramWorkspaceStateSection(wire, "default"),
-        conflict.startsWith("legacy-") || conflict === "live-in-legacy"
-          ? /Unresolved legacy Workspace Restore evidence/u
-          : /Workspace (?:Restore|live rebinding) evidence/u);
+      assert.throws(() => parseTelegramWorkspaceStateSection(wire, "default"), /Workspace (?:Restore|live rebinding) evidence/u);
       assert.equal(await readFile(f.path, "utf8"), bytes);
     });
   });
 }
 
-test("Live rebinding terminal metadata does not conflict with another live attempt or rewrite legacy facts", async () => {
-  await withLiveRebindSnapshot("leader", async (f, live, wire) => {
+test("Live rebinding terminal metadata does not conflict with another live attempt", async () => {
+  await withLiveRebindSnapshot("leader", async (_f, live, wire) => {
     const finished = { ...structuredClone(live), phase: "finished", cleanup: "unknown" };
     finished.request.operationId = "finished";
     const section = wire.workspaceRestore as Record<string, unknown>;
     section.liveRebindings = [live, finished];
     assert.doesNotThrow(() => parseTelegramWorkspaceStateSection(wire, "default"));
-    section.liveRebindings = [finished];
-    const legacy = { request: live.request, operatorUserId: live.operatorUserId, executor: live.executor,
-      revision: 0, createdAtMs: 1000, updatedAtMs: 1000, committedAtMs: 1000, phase: "relocated" };
-    section.operations = [legacy];
-    section.revision = Number(section.revision) + 1;
-    const bytes = JSON.stringify(wire); await writeFile(f.path, bytes);
-    assert.throws(() => f.open().listLiveRebindings(), /Unresolved legacy Workspace Restore evidence/u);
-    assert.throws(() => parseTelegramWorkspaceStateSection(wire, "default"), /Unresolved legacy Workspace Restore evidence/u);
-    assert.equal(await readFile(f.path, "utf8"), bytes);
   });
 });
 
@@ -2017,50 +1975,6 @@ for (const conflict of ["legacy", "inactive", "binding-drift", "owner-drift", "d
   });
 }
 
-for (const evidence of ["relocated", "recipient-issued", "malformed"] as const) {
-  test(`Standalone Workspace refuses retained legacy operations without reading or changing them (${evidence})`, async () => {
-    await fixture(async ({ store, threads, auth, path }) => {
-      const legacy = legacyWorkspaceRestoreFixture(evidence);
-      const wire = evidence === "malformed"
-        ? { ...legacy, workspaceRestore: { ...legacy.workspaceRestore, operations: { unknownEffect: true } } }
-        : legacy;
-      await writeFile(path, JSON.stringify(wire));
-      const before = await readFile(path, "utf8");
-      const inode = (await stat(path)).ino;
-      const refusal = /Unresolved legacy Workspace Restore evidence/u;
-      const cold = createTelegramTopicTargetStore({ path });
-      await assert.rejects(cold.load(), refusal);
-      await assert.rejects(threads.refresh!(), refusal);
-      assert.throws(() => store.listLiveRebindings(), refusal);
-      assert.throws(() => store.reserveTemporaryThread({ journalBindingKey: "cold", updateId: 1 }, "a".repeat(32), auth), refusal);
-      assert.equal(await readFile(path, "utf8"), before);
-      assert.equal((await stat(path)).ino, inode);
-    });
-  });
-}
-
-test("Terminal-looking legacy Restore is still refused, never settled or removed", async () => {
-  const legacy = legacyWorkspaceRestoreFixture("ready");
-  const terminal = { ...legacy.workspaceRestore.operations[0],
-    routing: { settlements: [{ journalBindingKey: "cold", updateIds: [100, 101], kind: "completed" }], cleanup: "not-issued" } };
-  const evidence = { ...legacy, workspaceRestore: { ...legacy.workspaceRestore, operations: [terminal] } };
-  await withConsolidatedWorkspaceFixture(async f => {
-    f.owner.acquire({ cwd: "/repo" });
-    const publish = f.storage.capturePublication()!;
-    assert.deepEqual(publish(() => ({ value: f.workspace, result: true })), { committed: true, result: true });
-    const warm = openConsolidatedTopicStore(f);
-    await warm.load();
-    mutateTelegramRuntimeStateSection(f.rootPath, "default", "workspace",
-      () => ({ value: evidence, result: true }), { isCurrent: () => true });
-    const before = await readFile(f.rootPath, "utf8");
-    const refusal = /Unresolved legacy Workspace Restore evidence/u;
-    assert.throws(() => f.storage.read(), refusal);
-    await assert.rejects(warm.refresh!(), refusal);
-    assert.throws(() => publish(() => assert.fail("A current publisher cannot consume old terminal evidence")), refusal);
-    assert.equal(await readFile(f.rootPath, "utf8"), before);
-  });
-});
-
 for (const fault of ["malformed", "duplicate", "slot-mismatch", "unknown-field", "unknown-version", "invalid-revision", "missing-revision", "invalid-json", "missing", "removed"] as const) {
   test(`Workspace relocation evidence cannot be silently overwritten (${fault})`, async () => {
     await withWorkspaceRelocationFixture("leader", async (store, path) => {
@@ -3343,7 +3257,7 @@ test("Workspace retirement intents persist an exact binding and protect it until
   }
 });
 
-test("Workspace suffix exposure persists after multiplicity, stale upserts, and sibling retirement", async () => {
+test("Workspace suffix evidence is retained on its binding but no longer generated or spread", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-workspace-display-"));
   const path = join(dir, "state.json");
   try {
@@ -3354,24 +3268,31 @@ test("Workspace suffix exposure persists after multiplicity, stale upserts, and 
     assert.ok(second);
     const firstBinding = { ...first, target: { chatId: 7, threadId: 41 },
       slot: "A", threadName: "Anchor", updatedAtMs: 1 };
-    store.upsertWorkspaceBinding(firstBinding);
-    assert.equal(store.getWorkspaceBinding("/repo")?.showSlotSuffix, undefined);
-    store.upsertWorkspaceBinding({ ...second, target: { chatId: 7, threadId: 42 },
-      slot: "C", threadName: "Cedar", updatedAtMs: 2 });
-    assert.ok(store.listWorkspaceBindings().every((binding) => binding.showSlotSuffix));
-    store.upsertWorkspaceBinding(firstBinding);
-    assert.equal(store.getWorkspaceBinding("/repo")?.showSlotSuffix, true);
+    const secondBinding = { ...second, target: { chatId: 7, threadId: 42 },
+      slot: "C", threadName: "Cedar", updatedAtMs: 2 };
+    assert.ok(store.upsertWorkspaceBinding(firstBinding));
+    assert.ok(store.upsertWorkspaceBinding(secondBinding));
     await store.persist();
     const snapshot = JSON.parse(await readFile(path, "utf8"));
-    snapshot.workspaceBindings = snapshot.workspaceBindings.filter(
-      (binding: { bindingKey: string }) => binding.bindingKey === first.bindingKey,
-    );
-    await writeFile(path, JSON.stringify(snapshot));
+    assert.ok(snapshot.workspaceBindings.every((binding: object) => !("showSlotSuffix" in binding)));
+    const historical = snapshot.workspaceBindings.find((binding: { bindingKey: string }) => binding.bindingKey === first.bindingKey);
+    Object.assign(historical, { showSlotSuffix: true, manualThreadName: "Navigator", displayTitle: "Navigator" });
+    const retainedBytes = JSON.stringify(snapshot);
+    await writeFile(path, retainedBytes);
+
     const reopened = createTelegramTopicTargetStore({ path });
     await reopened.load();
-    assert.equal(reopened.listWorkspaceBindings().length, 1);
-    assert.equal(reopened.getWorkspaceBinding("/repo")?.showSlotSuffix, true);
-    assert.equal(reopened.getWorkspaceBinding("/repo")?.threadName, "Anchor");
+    assert.equal(await readFile(path, "utf8"), retainedBytes);
+    assert.equal(reopened.getWorkspaceBinding("/repo", second.instanceSlot)?.showSlotSuffix, undefined);
+    assert.ok(reopened.upsertWorkspaceBinding(firstBinding));
+    assert.ok(reopened.upsertWorkspaceBinding(secondBinding));
+    await reopened.persist();
+    const cold = createTelegramTopicTargetStore({ path });
+    await cold.load();
+    assert.deepEqual(cold.getWorkspaceBinding("/repo", first.instanceSlot), {
+      ...firstBinding, showSlotSuffix: true, manualThreadName: "Navigator", displayTitle: "Navigator",
+    });
+    assert.deepEqual(cold.getWorkspaceBinding("/repo", second.instanceSlot), secondBinding);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -4110,7 +4031,6 @@ test("Workspace claims migrate legacy cwd and concurrent manual bindings", () =>
   assert.equal(followerIdentity?.instanceSlot, "b");
   assert.deepEqual(store.getWorkspaceBinding("/repo", "b"), {
     ...followerIdentity,
-    showSlotSuffix: true,
     target: { chatId: 7, threadId: 42 },
     threadName: "Cedar",
     slot: "C",
@@ -8410,24 +8330,6 @@ test("Forward-completed groups resolve a multi-input tab alongside cancelled gro
   });
 });
 
-test("Legacy transfer evidence blocks Forward and Cancel on a retained temporary input", async () => {
-  await fixture(async ({ store, request, auth, path }) => {
-    const entry = store.acknowledgeTemporaryThread(store.reserveTemporaryThread(temporarySource, temporaryToken, auth)!.entry, request.target, auth)!;
-    const input = { journalBindingKey: temporarySource.journalBindingKey, updateIds: [temporarySource.updateId] };
-    const wire = JSON.parse(await readFile(path, "utf8"));
-    wire.workspaceRestore.operations = legacyWorkspaceRestoreFixture("relocated").workspaceRestore.operations;
-    const before = JSON.stringify(wire);
-    await writeFile(path, before);
-    const refusal = /Unresolved legacy Workspace Restore evidence/u;
-    assert.throws(() => store.recordTemporaryThreadForwardIssued(entry, input, auth), refusal);
-    assert.throws(() => store.recordTemporaryThreadInputCompletion(entry, input, auth), refusal);
-    assert.throws(() => store.recordTemporaryThreadInputCancellation(entry, input, auth, updateId => ({
-      journalBindingKey: input.journalBindingKey, updateId, operatorAuthorityId: "telegram-owner:7",
-    })), refusal);
-    assert.equal(await readFile(path, "utf8"), before);
-  });
-});
-
 test("A durable Forward issuance fact is one-time and blocks cancellation and Restore of its group", async () => {
   await fixture(async ({ store, open, request, auth, path }) => {
     let entry = store.acknowledgeTemporaryThread(store.reserveTemporaryThread(temporarySource, temporaryToken, auth)!.entry, request.target, auth)!;
@@ -8928,23 +8830,6 @@ for (const scenario of ["temporary", "bound", "creating", "stale-frame", "owner-
     });
   });
 }
-
-test("New-world forgetting refuses retained legacy transfer evidence without changing other state", async () => {
-  await fixture(async ({ store, threads, auth, path }) => {
-    const temporary = store.reserveTemporaryThread({ journalBindingKey: "cold", updateId: 1 }, "a".repeat(32), auth)!.entry;
-    const legacy = legacyWorkspaceRestoreFixture("relocated");
-    const wire = JSON.parse(await readFile(path, "utf8"));
-    wire.workspaceRestore.operations = legacy.workspaceRestore.operations;
-    assert.deepEqual(wire.workspaceRestore.temporaryThreads, [temporary]);
-    const before = JSON.stringify(wire);
-    await writeFile(path, before);
-    const successor = { ...auth, executor: { instanceId: "successor", leaderEpoch: "new" } };
-    const bindings = threads.listWorkspaceBindings();
-    assert.throws(() => store.forgetPreviousWorld(successor), /Unresolved legacy Workspace Restore evidence/u);
-    assert.deepEqual(threads.listWorkspaceBindings(), bindings);
-    assert.equal(await readFile(path, "utf8"), before);
-  });
-});
 
 test("New-world forgetting removes only this operator's previous-instance state atomically", async () => {
   await fixture(async ({ store, request, auth }) => {

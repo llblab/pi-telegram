@@ -4,6 +4,8 @@
  * Zones: telegram, pi agent, shared utils
  */
 
+import * as ThreadLiveRebind from "../lib/thread-live-rebind.ts";
+import * as ThreadReroute from "../lib/thread-reroute.ts";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import fs, { readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -46,7 +48,7 @@ import * as Queue from "../lib/queue.ts";
 import * as Routing from "../lib/routing.ts";
 import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDurableAdmissionRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
-import { legacyWorkspaceRestoreFixture, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
+import { withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
 import { acceptedForeignUpdateSettlement } from "./fixtures/shared.ts";
 
 /** Wraps a journal so completing update 100 injects the named removal fault and reports each attempt. */
@@ -435,7 +437,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
           }
           assert.deepEqual(f.threads.listPendingCleanups(), []); return;
         }
-        const coordinator = Routing.createTelegramLiveRebindCoordinator({ request: f.request, messages: f.request.source.updateIds.map(id => originals.get(id)),
+        const coordinator = ThreadLiveRebind.createTelegramLiveRebindCoordinator({ request: f.request, messages: f.request.source.updateIds.map(id => originals.get(id)),
           authority: { ...f.auth, isCurrent: () => current }, restoreStore: f.store, threadStore: f.threads,
           getRecipient: () => ({ ...recipient("follower"), generation, bindingKey: recipientKey }), follower });
         const first = await coordinator.advance(); await worker.waitForDrain(); const second = await coordinator.advance(); const third = await coordinator.advance();
@@ -491,17 +493,17 @@ for (const fault of ["normal", "cancel", "source-key", "group", "unbound", "cold
         isCurrent: () => scope.current };
       try {
         if (["source-key", "group", "unbound", "cold"].includes(fault)) {
-          assert.equal(Routing.prepareTelegramLiveLeaderOriginal(input), undefined); return;
+          assert.equal(ThreadLiveRebind.prepareTelegramLiveLeaderOriginal(input), undefined); return;
         }
         const before = journal.read();
-        const prepared = Routing.prepareTelegramLiveLeaderOriginal(input); assert.ok(prepared);
+        const prepared = ThreadLiveRebind.prepareTelegramLiveLeaderOriginal(input); assert.ok(prepared);
         assert.equal(prepared.confirmSaved(), true); assert.equal(worker.getState().preparedInputCount, updates.length);
-        assert.equal(Routing.prepareTelegramLiveLeaderOriginal(input), undefined, "Overlapping selected originals cannot get another preparation");
+        assert.equal(ThreadLiveRebind.prepareTelegramLiveLeaderOriginal(input), undefined, "Overlapping selected originals cannot get another preparation");
         assert.equal(worker.prepareLiveInput!("ctx", [900]), undefined, "The same owner slot cannot prepare a second fresh input");
         if (fault === "cancel") {
           assert.equal(prepared.cancel(), true); assert.deepEqual(journal.read(), before);
           assert.equal(prepared.beginRelease(() => true), false);
-          const next = Routing.prepareTelegramLiveLeaderOriginal(input); assert.ok(next); assert.equal(next.cancel(), true); return;
+          const next = ThreadLiveRebind.prepareTelegramLiveLeaderOriginal(input); assert.ok(next); assert.equal(next.cancel(), true); return;
         }
         if (fault === "authority") scope.authority = false;
         if (fault === "context") scope.context = false;
@@ -521,7 +523,7 @@ for (const fault of ["normal", "cancel", "source-key", "group", "unbound", "cold
         assert.equal(prepared.beginRelease(() => false), false, "Canonical/local target must be confirmed by routing");
         assert.equal(prepared.beginRelease(permitted), true);
         assert.equal(prepared.beginRelease(() => true), false, "One preparation permits one continuation, not replay");
-        assert.equal(Routing.prepareTelegramLiveLeaderOriginal(input), undefined, "A released original cannot acquire another grant before queue publication");
+        assert.equal(ThreadLiveRebind.prepareTelegramLiveLeaderOriginal(input), undefined, "A released original cannot acquire another grant before queue publication");
         worker.signal(); await worker.waitForDrain(); assert.deepEqual(executed, f.request.source.updateIds, "Worker never reexecutes the deferred originals");
         assert.deepEqual(journal.read(), before, "Preparation/release writes no copy or completion proof");
         const receipt = { receiptId: "live-original", queueKind: "prompt" as const, sourceUpdateIds: f.request.source.updateIds,
@@ -649,7 +651,7 @@ for (const role of ["leader", "follower"] as const) {
             updates[0]!.message.text = "routed projection";
           }
           if (role === "follower") { await admission.onSessionStart(ctx); await recipientWorker.waitForDrain(); await receiver.start(); }
-          const coordinator = Routing.createTelegramLiveRebindCoordinator({ request: f.request, messages,
+          const coordinator = ThreadLiveRebind.createTelegramLiveRebindCoordinator({ request: f.request, messages,
             authority: { ...f.auth, isCurrent: () => sourceCurrent }, restoreStore: store, threadStore: f.threads,
             getRecipient: () => ({ ...recipient(role), generation: recipientGeneration, bindingKey: role === "leader" ? f.request.source.journalBindingKey : recipientKey }),
             leader: { apply: (_intent, mode) => localApply(mode), isApplied: () => {
@@ -772,7 +774,7 @@ for (const fault of ["single", "group", "held-report", "generic", "partial", "no
         } };
         if (fault === "ambiguous-port") Object.assign(leader, { continue: async () => { assert.fail("Ambiguous branch must refuse"); } });
         if (fault === "missing-port") Reflect.deleteProperty(leader, "complete");
-        const coordinator = Routing.createTelegramLiveRebindCoordinator({ request: f.request, messages, restoreStore: { ...f.store,
+        const coordinator = ThreadLiveRebind.createTelegramLiveRebindCoordinator({ request: f.request, messages, restoreStore: { ...f.store,
           async commitLiveRebind(...args) { commits++; return f.store.commitLiveRebind(...args); } }, threadStore: { ...f.threads,
           withWorkspaceRestoreSnapshot(...args) {
             if (observing && fault === "observation-error") throw new Error("Canonical observation unavailable");
@@ -883,7 +885,7 @@ for (const fault of ["group", "single", "all-source", "reply-lost", "prelaunch-r
           ...(fault === "all-source" ? {} : { message_thread_id: f.request.target.threadId }), text: `selected ${update_id}` } })));
         worker.signal(); await worker.waitForDrain();
         const messages = f.request.source.updateIds.map(id => originals.get(id)!);
-        const coordinator = Routing.createTelegramLiveRebindCoordinator({ request: f.request, messages, restoreStore: f.store, threadStore: f.threads,
+        const coordinator = ThreadLiveRebind.createTelegramLiveRebindCoordinator({ request: f.request, messages, restoreStore: f.store, threadStore: f.threads,
           authority: { ...f.auth, isCurrent: () => sourceCurrent },
           getRecipient: () => ({ ...recipient("leader"), bindingKey: f.request.source.journalBindingKey }),
           ...(fault.startsWith("prelaunch-") ? { async cleanupBeforeRelease(intent: Threads.TelegramWorkspaceLiveRebindIntent) {
@@ -4596,7 +4598,7 @@ test("Routing answers bare and unknown slash text with the command catalogue ins
   assert.equal(replies.length, 2);
   assert.match(replies[0]!, /^reply:<b>📚 Commands:<\/b>/u);
   assert.match(replies[0]!, /\/status — /u);
-  assert.doesNotMatch(replies[0]!, /\/quit/u);
+  for (const reply of replies) assert.match(reply, /🚪 \/quit — Quit this Pi instance/u);
   assert.match(replies[1]!, /^reply:<b>❓ Unknown command \/nope\.<\/b>/u);
   assert.deepEqual(
     telegramQueueStore.getQueuedItems().map((item) => "content" in item ? (item.content[0] as { text?: string } | undefined)?.text : undefined),
@@ -6988,7 +6990,7 @@ test(`Routing wizard reaches native edit and final admission through guarded tra
 
 test("All command age policy requires a valid source timestamp and excludes bound threads", () => {
   const now = 10_000_000;
-  const date = (now - Routing.TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS) / 1000;
+  const date = (now - ThreadReroute.TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS) / 1000;
   assert.equal(Routing.isTelegramAllTabCommandExpired({ date }, now), true);
   assert.equal(Routing.isTelegramAllTabCommandExpired({ date }, now - 1), false);
   assert.equal(Routing.isTelegramAllTabCommandExpired({ date, message_thread_id: 42 }, now), false);
@@ -7018,7 +7020,7 @@ for (const scenario of ["expired-empty", "expired-restored", "classic", "bound"]
       await threadStore.persist();
       const update = { update_id: 123, message: {
         message_id: 12,
-        date: (now - Routing.TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS) / 1000,
+        date: (now - ThreadReroute.TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS) / 1000,
         ...(scenario === "bound" ? { message_thread_id: 42 } : {}),
         chat: { id: 100, type: "private" as const }, from: { id: 7, is_bot: false }, text: "/start",
       } };
@@ -9345,13 +9347,13 @@ test("Previous-process routing controls all answer one expired choice without ef
   for (const [index, data] of ["reroute:1:42", "reroutenew:1:42", "rerouterestore:1", "reroutecancel:1"].entries()) {
     await harness.routeRuntime.handleUpdate({ callback_query: { id: `old-${index}`, from: { id: 7, is_bot: false },
       message: { message_id: 99, message_thread_id: 55, chat: { id: 7, type: "private" } }, data } }, { cwd: "/repo" });
-    assert.equal(harness.events.filter(event => event.startsWith("answer:")).at(-1), `answer:${Routing.TELEGRAM_ROUTING_CHOICE_EXPIRED}`, data);
+    assert.equal(harness.events.filter(event => event.startsWith("answer:")).at(-1), `answer:${ThreadReroute.TELEGRAM_ROUTING_CHOICE_EXPIRED}`, data);
   }
-  assert.equal(Routing.TELEGRAM_ROUTING_CHOICE_EXPIRED, "Routing choice expired");
+  assert.equal(ThreadReroute.TELEGRAM_ROUTING_CHOICE_EXPIRED, "Routing choice expired");
   assert.deepEqual(calls, []); assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
 });
 
-for (const fault of ["none", "legacy-evidence", "transport-lost", "delete-false", "delete-throws", "retained-source", "census-unavailable", "census-throws", "census-authority-loss"] as const) {
+for (const fault of ["none", "transport-lost", "delete-false", "delete-throws", "retained-source", "census-unavailable", "census-throws", "census-authority-loss"] as const) {
   test(`New-world restart forgets previous live/temporary state and deletes only disposable tabs once (${fault})`, async () => {
     await fixture(async ({ store, open, threads, path, request, auth }) => {
       const successor = { executor: { instanceId: "successor", leaderEpoch: "new" }, operatorUserId: 7, isCurrent: () => true };
@@ -9360,12 +9362,9 @@ for (const fault of ["none", "legacy-evidence", "transport-lost", "delete-false"
         return threadId === undefined ? reserved : store.acknowledgeTemporaryThread(reserved, { chatId: 7, threadId }, owner)!;
       };
       temporary(300, 55);
-      const legacy = fault === "legacy-evidence";
-      if (!legacy) {
-        temporary(301, request.target.threadId);
-        const relocation = { ...request, source: { journalBindingKey: "cold", updateIds: [301] } };
-        assert.ok(await store.commitLiveRebind(relocation, recipient("leader"), auth));
-      }
+      temporary(301, request.target.threadId);
+      const relocation = { ...request, source: { journalBindingKey: "cold", updateIds: [301] } };
+      assert.ok(await store.commitLiveRebind(relocation, recipient("leader"), auth));
       temporary(302, undefined);
       const current = temporary(303, 57, successor);
       const coldThreads = Threads.createTelegramTopicTargetStore({ path }); await coldThreads.load();
@@ -9387,20 +9386,13 @@ for (const fault of ["none", "legacy-evidence", "transport-lost", "delete-false"
           return (fault !== "delete-false") as TResponse;
         } });
       const bindingsBefore = coldThreads.listWorkspaceBindings();
-      if (legacy) {
-        const wire = JSON.parse(await readFile(path, "utf8"));
-        wire.workspaceRestore.operations = legacyWorkspaceRestoreFixture("relocated").workspaceRestore.operations;
-        await writeFile(path, JSON.stringify(wire));
-      }
       const input = { ctx, journalBindingKey: "cold", signal: new AbortController().signal, isCurrent: () => true };
       const before = await readFile(path, "utf8");
       const result = await harness.routeRuntime.forgetPreviousWorld(input, () => fault === "transport-lost" ? undefined : () => true);
-      if (fault === "transport-lost" || legacy) {
+      if (fault === "transport-lost") {
         assert.deepEqual(result, { forgotten: 0, deleted: 0 }); assert.deepEqual(calls, []);
-        if (!legacy) {
-          assert.equal(cold.listLiveRebindings().length, 1);
-          assert.equal(cold.listTemporaryThreads().length, 3);
-        }
+        assert.equal(cold.listLiveRebindings().length, 1);
+        assert.equal(cold.listTemporaryThreads().length, 3);
         assert.equal(await readFile(path, "utf8"), before);
         return;
       }
@@ -13305,7 +13297,7 @@ test(`Native new confirmation preserves exact durable source before its gateway 
 }
 
 for (const threaded of [false, true]) for (const choice of ["yes", "no"] as const) {
-test(`Native hidden quit handles busy instances only after exact source removal (Thread=${threaded}, ${choice})`, async () => {
+test(`Native quit handles busy instances only after exact source removal (Thread=${threaded}, ${choice})`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-native-quit-"));
   const ctx = { cwd: "/repo" }, target = { chatId: 7, ...(threaded ? { threadId: 70 } : {}) };
   const options = { path: join(dir, "journal.json"), botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "quit-fixture" }) };

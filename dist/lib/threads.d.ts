@@ -136,7 +136,7 @@ export interface TelegramWorkspaceThreadBinding {
     journalSources?: TelegramWorkspaceJournalSource[];
     /** True only when the historical journal-key set is proven complete. */
     journalBindingsComplete?: true;
-    /** Sticky once this directory has multiple retained bindings. */
+    /** Retained legacy display evidence; never inferred from sibling bindings. */
     showSlotSuffix?: boolean;
     /** First continuously proven no-owner transition; absent means active or unproven. */
     inactiveSinceMs?: number;
@@ -703,8 +703,6 @@ export declare function isTelegramTemporaryThreadFullyResolved(entry: TelegramTe
 export declare function isTelegramTemporaryThreadForwardResolved(entry: TelegramTemporaryThreadEntry): boolean;
 /** Canonical issuance is distinct from cleanup completion, source disposition and peer dispatch readiness. */
 export declare function isTelegramLiveRebindInputAuthorized(value: TelegramWorkspaceLiveRebindIntent): boolean;
-/** Detect retained legacy authority before canonical decoding or deciding whether damage permits a reset. */
-export declare function assertNoLegacyWorkspaceRestoreOperations(value: unknown): void;
 /** The unified section accepts only lossless current-format Workspace evidence, never tolerant legacy repair. */
 export declare function parseTelegramWorkspaceStateSection(value: unknown, profile: string): TelegramTopicTargetFile | undefined;
 export declare function resolveTelegramWorkspaceProvisionRecoveryPath(statePath: string, profileName?: string, layout?: "consolidated"): string;

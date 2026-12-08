@@ -80,6 +80,49 @@ Built-in placeholders for media/file handlers:
 
 If a top-level one-step media handler template has no `{file}` placeholder, the downloaded file path is appended as the last command arg as a one-step handler convenience. Composition steps are plain command templates and do not receive implicit file-path args; include `{file}` explicitly where needed.
 
+### Video Notes And MP4 Preprocessing
+
+Telegram video notes (round videos) enter the same download and prompt path as other MP4 files. With no handler configured, the original is available under `[attachments]`; FFmpeg is not required to receive it.
+
+To extract the first decoded frame and audio locally, install FFmpeg and merge this entry into the `inboundHandlers` array in your existing `telegram.json`. Put it before other handlers that would claim the same MP4 files. Keep the rest of the configuration, including profiles and credentials. Use FFmpeg from `PATH` or set the entry's `defaults.ffmpeg` to an absolute path (escape backslashes in JSON on Windows). The entry applies to all `video/mp4` attachments, not only video notes, and executes without a shell on Windows, macOS, and Linux.
+
+```json
+{
+  "inboundHandlers": [
+    {
+      "mime": "video/mp4",
+      "output": "video-parts",
+      "defaults": { "ffmpeg": "ffmpeg" },
+      "timeout": 30000,
+      "template": [
+        "{ffmpeg} -hide_banner -loglevel error -nostdin -y -i {file} -map 0:v:0 -frames:v 1 -pix_fmt rgb24 -c:v png -threads:v 1 -update 1 {frame}",
+        "{ffmpeg} -hide_banner -loglevel error -nostdin -y -i {file} -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le {audio}"
+      ]
+    }
+  ]
+}
+```
+
+The opt-in `output: "video-parts"` mode supplies two invocation-specific output path placeholders: `{frame}` for a non-interlaced RGB8 PNG and `{audio}` for a PCM WAV. The example runs the two extraction steps independently so a silent video still produces its frame. Output paths printed to stdout are not imported. The bridge checks these exact files (8 MiB for PNG with at most 32 MiB of decoded scanlines, 16 MiB for WAV); it keeps each valid result and leaves the original MP4 available even if neither extraction succeeds. The published PNG and WAV use the source's basename, changing only the extension (for example, `video-bot-123.mp4`, `video-bot-123.png`, `video-bot-123.wav`). If a derived name already exists, both new parts take the next free numbered stem, such as `video-bot-123-2`, without replacing earlier attachments. A frame from the current input is included as an image as well as a local attachment. For QR codes, center the code before recording; the handler does not inspect later frames.
+
+The generated WAV enters the existing inbound audio pipeline once, with `type: "audio"` and `mime: "audio/wav"`: for example, use an existing `audio/*` STT handler or a registered provider that accepts WAV. A handler matching only `type: "voice"` does not match it. When audio preprocessing returns text, it appears only in `[outputs]`, not as a separate attachment. `[attachments]` retains the source MP4 and the PNG and WAV that were successfully extracted. These files follow the normal attachment scratch lifetime. FFmpeg never needs a cloud service; an explicitly configured STT handler or provider may use one.
+
+## Agent Setup Guidance
+
+At the start of agent work, a connected Pi session projects a short Markdown description of the current media handler setup: the `[tg-media]` block followed by a list. It reports command-handler counts, whether MP4 extraction is configured, and whether there is a registered transcription provider or an audio rule that explicitly declares `purpose: "transcription"`. It does not expose command templates, credentials, paths, or raw setup flags. These statuses select Markdown guidance rather than becoming metadata in the prompt. A declaration means configured, not verified or executed; use the attachments and outputs actually carried by the turn.
+
+```json
+{
+  "handlerSetup": {
+    "videoParts": null
+  }
+}
+```
+
+This optional block is shared across bot profiles. Track `handlerSetup.videoParts` and `handlerSetup.transcription` independently: omit a field if still unreviewed, and set it to `null` only after a conclusive check found no suitable local implementation. A current matching MP4 rule, declared transcription rule, or registered transcription provider takes precedence over the corresponding negative observation. Remove a negative marker to make that capability eligible for review again, or ask the agent to recheck it explicitly. An audio-matching rule is described as preprocessing, not assumed to be STT.
+
+The summary itself never authorizes setup. On an explicit operator request, the agent can review existing local tools and apply targeted edits using the `telegram-bridge` configuration reference. It does not install dependencies, enable cloud services, or change bot credentials based on the summary. Guest turns do not get a fresh handler summary.
+
 ## Ordered Fallbacks
 
 A handler list is ordered. For each downloaded file, matching media/file handlers run in list order and stop after the first successful handler. A composed handler counts as one handler for fallback purposes: if any step fails, the next matching handler is tried.

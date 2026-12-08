@@ -490,13 +490,6 @@ export interface TelegramArtifactTransport {
         messageId?: number;
     }>;
 }
-export interface TelegramAttachmentPublicationTransport {
-    readonly assertCurrent: () => void;
-    readonly publish: (body: TelegramSendMessageBody, assertAuthority: () => void) => Promise<Readonly<{
-        messageId: number;
-        botId: number;
-    }>>;
-}
 export interface TelegramBridgeApiRuntime extends Pick<TelegramApiClient, "call" | "callMultipart" | "callArtifactBytes" | "reserveArtifact"> {
     /** Original local direct publisher; unavailable follower provenance never enables common question coordination. */
     captureQuestionAuthority?: () => (() => void) | undefined;
@@ -504,11 +497,6 @@ export interface TelegramBridgeApiRuntime extends Pick<TelegramApiClient, "call"
         chatId: number;
         threadId?: number;
     }) => TelegramArtifactTransport | undefined;
-    /** Private follower question publication only; production composition leaves this unavailable. */
-    captureAttachmentPublication?: (target: {
-        chatId: number;
-        threadId?: number;
-    }) => TelegramAttachmentPublicationTransport | undefined;
     downloadFile: (fileId: string, suggestedName: string, source?: TelegramAttachmentSource) => Promise<string>;
     deleteWebhook: (signal?: AbortSignal) => Promise<boolean>;
     getUpdates: (body: Record<string, unknown>, signal?: AbortSignal, assertAuthority?: () => void) => Promise<TelegramUpdate[]>;
@@ -516,9 +504,7 @@ export interface TelegramBridgeApiRuntime extends Pick<TelegramApiClient, "call"
         command: string;
         description: string;
     }[], options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<boolean>;
-    sendChatAction: (chatId: number, action: string, options?: {
-        message_thread_id?: number;
-    }) => Promise<boolean>;
+    sendChatAction: (chatId: number, action: string, options?: Pick<TelegramTypingActionOptions, "message_thread_id" | "assertAuthority">) => Promise<boolean>;
     sendTypingAction: (chatId: number, options?: TelegramTypingActionOptions) => Promise<unknown>;
     sendRecordVoiceAction: (chatId: number, options?: {
         message_thread_id?: number;

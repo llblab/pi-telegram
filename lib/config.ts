@@ -200,6 +200,11 @@ export interface TelegramConfig {
   inboundHandlers?: TelegramInboundHandlerConfig[];
   attachmentHandlers?: TelegramInboundHandlerConfig[];
   outboundHandlers?: TelegramOutboundHandlerConfig[];
+  /** Media setup observations shared by all profiles; absence leaves a capability unreviewed. */
+  handlerSetup?: {
+    videoParts?: null;
+    transcription?: null;
+  };
   /** Opt-in exact group destinations, separate from pairing and private Thread settings. */
   groupReplies?: TelegramGroupDestination[];
   /** Independent opt-in for new messages not tied to inbound updates. */

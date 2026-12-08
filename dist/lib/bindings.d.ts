@@ -105,10 +105,10 @@ export declare function createTelegramGenerativeAppBoundButtonActionInvoker<TQue
     agentDir: string;
     /** @internal Native callback-worker ownership only; no disposition or successor permission. */
     callbackWorkerDrain?: true;
-    /** @internal App-only predecessor; bound mode preserves legacy unbound prompts without fabricating lineage. */
-    callbackSuccessor?: true | "bound";
+    /** @internal Only an originally bound callback can supply an app predecessor. */
+    callbackSuccessor?: "bound";
     /** @internal Qualified mode joins issued native origins without requiring provenance for legacy execution. */
-    callbackDispatch?: true | "qualified";
+    callbackDispatch?: "qualified";
     onOwnerObserved?: GenerativeApps.GenerativeAppRuntimeOptions["onOwnerObserved"];
     assertExecutionCurrent: (query: TQuery) => void;
     getExecutionFence: (query: TQuery) => GenerativeApps.GenerativeAppExecutionFence | undefined;

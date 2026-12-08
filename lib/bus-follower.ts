@@ -34,27 +34,24 @@ import {
   createUnauthorizedBusAck,
   rejectTelegramBusRequest,
   getTelegramBusProtocolCompatibility,
+  getTelegramBusRegistrationCompatibility,
   getTelegramBusSocketPath,
   hasTelegramBusCapability,
   hasTelegramBusSteerQueueHandoffCapability,
   isTelegramBusEnvelopeAuthorized,
-  isSameTelegramBusFollowerRegistration,
   parseTelegramBusEnvelope,
   resolveTelegramBusSocketPath,
   sendTelegramBusLocalEnvelope,
-  TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT,
+  getTelegramBusDisplayModeCapability,
+  isTelegramBusGuardedCall,
   TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
   TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE,
   TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE,
   TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION,
   TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
-  TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION,
   TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
   TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
-  TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT,
-  parseTelegramBusAttachmentPublicationReceipt,
   TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT,
-  TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE,
   TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
   TELEGRAM_BUS_HELD_COMMAND_CAPABILITIES,
   getTelegramBusHeldCommandCapabilities,
@@ -66,7 +63,6 @@ import {
   type TelegramBusEnvelope,
   type TelegramBusFollowerQueueHandoffOffer,
   type TelegramBusForwardOwnership,
-  type TelegramBusInstanceRegistration,
   type TelegramBusLiveRebindApplyObservation,
   type TelegramBusLiveRebindCommandObservation,
   type TelegramBusLiveRebindSaveObservation,
@@ -185,17 +181,7 @@ function isTelegramFollowerSessionHandoffFresh(
   return handoff.pid === pid && nowMs - handoff.createdAtMs <= ttlMs;
 }
 
-export interface TelegramAttachmentPublicationRegistration {
-  readonly registration: Readonly<TelegramBusInstanceRegistration>;
-  readonly registrationIncarnation: string;
-  readonly leaderSocketPath: string;
-  readonly leaderProtocol: Readonly<TelegramBusProtocolIdentity>;
-  readonly assertCurrent: () => void;
-}
-
 export interface TelegramBusFollowerRegistrationRuntime<TContext> {
-  /** Private acknowledged registration evidence; not publication, receiver readiness or a source grant. */
-  captureAttachmentPublicationRegistration?: () => TelegramAttachmentPublicationRegistration | undefined;
   registerWithLeader: (
     ctx: TContext,
     leader: { busSocketPath?: string; busSecret?: string },
@@ -339,8 +325,7 @@ export interface TelegramBusFollowerDurableAdmissionPort<TContext> {
           | "leader.forwardCallback"
           | "leader.forwardReaction"
           | "leader.forwardMessage"
-          | "leader.forwardEditedMessage"
-          | "leader.wakeInputCustody";
+          | "leader.forwardEditedMessage";
       }
     >,
     ctx: TContext,
@@ -393,7 +378,6 @@ export interface TelegramBusFollowerApiCallerDeps {
   /** Private publication negotiation only; absent metadata cannot opt in an older peer. */
   getLocalProtocol?: () => TelegramBusProtocolIdentity | undefined;
   getLeaderProtocol?: () => TelegramBusProtocolIdentity | undefined;
-  captureAttachmentPublicationRegistration?: () => TelegramAttachmentPublicationRegistration | undefined;
   socketPath: TelegramBusSocketPathSource;
   instanceId: string;
   createRequestId: () => string;
@@ -678,17 +662,7 @@ export interface TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext> {
   /** Live preparation names the current journal, not the stable forwarding/profile identity. */
   getLiveRebindJournalBindingKey?: () => string | undefined;
   durableAdmission: TelegramBusFollowerDurableAdmissionPort<TContext>;
-  sourceReferenceAdmission?: TelegramBusFollowerDurableAdmissionPort<TContext>;
-  isSourceReferenceAdmissionEnabled?: () => boolean;
-  hasAuthenticatedSourceReferenceTransport?: () => boolean;
   getContext: () => TContext | undefined;
-  handleInputCustodyHandoff?: (
-    envelope: Extract<
-      TelegramBusEnvelope,
-      { kind: "leader.offerInputCustodyHandoff" }
-    >,
-    ctx: TContext,
-  ) => Promise<unknown> | unknown;
   handleQueueHandoff?: (
     envelope: Extract<
       TelegramBusEnvelope,
@@ -1997,8 +1971,7 @@ export function createTelegramBusFollowerApiCaller(
       generation: deps.getRegistrationGeneration, wait: deps.waitForRegistrationGeneration, capture: deps.capturePublicationRegistration };
     const assertion = localOptions?.assertAuthority;
     let assertOriginal: (() => void) | undefined, wireAuth: string | undefined, wireProtocol: TelegramBusProtocolIdentity | undefined, wireApiIncarnation: string | undefined;
-    let assertAttachment: (() => void) | undefined, attachmentScope: TelegramAttachmentPublicationRegistration | undefined;
-    const assertCurrent = () => assertTelegramApiCallAuthority(() => { assertion?.(); assertOriginal?.(); assertAttachment?.(); }, false);
+    const assertCurrent = () => assertTelegramApiCallAuthority(() => { assertion?.(); assertOriginal?.(); }, false);
     assertCurrent();
     // Match IPC's JSON semantics once, before awaits; send and refusal metadata share this identity.
     const requestArgs = JSON.parse(JSON.stringify(args)) as unknown[];
@@ -2006,49 +1979,22 @@ export function createTelegramBusFollowerApiCaller(
       ? requestArgs[0] : method;
     timing.apiMethod = apiMethod;
     const artifact = method === "sendArtifactDocument";
-    const attachment = method === "call" && apiMethod === "sendMessage" && getTelegramAttachmentControlId(isRecord(requestArgs[1]) ? requestArgs[1].reply_markup : undefined);
-    if (attachment) {
-      const readLocal = deps.getLocalProtocol, readLeader = deps.getLeaderProtocol, readGeneration = deps.getRegistrationGeneration, readAuth = deps.getAuthSecret,
-        capture = deps.captureAttachmentPublicationRegistration;
-      assertTelegramApiCallAuthority(() => { attachmentScope = capture?.(); }, false);
-      const scope = attachmentScope, assertRegistration = scope?.assertCurrent;
-      let local: TelegramBusProtocolIdentity | undefined, leader: TelegramBusProtocolIdentity | undefined, generation: string | undefined, auth: string | undefined;
-      const endpoint = resolveTelegramBusSocketPath(deps.socketPath), instanceId = deps.instanceId, body = requestArgs[1];
-      assertTelegramApiCallAuthority(() => { local = structuredClone(readLocal?.()); leader = structuredClone(readLeader?.()); generation = readGeneration(); auth = readAuth?.(); }, false);
-      let live = true, checking = false;
-      const bound = () => live && deps.instanceId === instanceId && deps.getLocalProtocol === readLocal && deps.getLeaderProtocol === readLeader && deps.getRegistrationGeneration === readGeneration &&
-        deps.getAuthSecret === readAuth && deps.captureAttachmentPublicationRegistration === capture && scope?.assertCurrent === assertRegistration;
-      assertAttachment = () => {
-        if (checking) { live = false; throw new Error("Attachment publication peer is unavailable."); }
-        checking = true;
-        try {
-          if (!bound() || !scope || !assertRegistration || requestArgs.length !== 2 || !isRecord(body) || !generation || !auth || !readLocal || !readLeader || !local || !leader)
-            throw new Error("Attachment publication peer is unavailable.");
-          assertRegistration.call(scope);
-          if (!hasTelegramBusCapability(local, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION) ||
-            !hasTelegramBusCapability(leader, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION) || !getTelegramBusProtocolCompatibility({ local, remote: leader }).compatible ||
-            scope.registration.instanceId !== instanceId || scope.registration.registrationGeneration !== generation || scope.leaderSocketPath !== endpoint ||
-            scope.registration.target?.chatId !== body.chat_id || scope.registration.target?.threadId !== body.message_thread_id ||
-            !/^[a-f0-9]{48}$/u.test(scope.registrationIncarnation) || !isDeepStrictEqual(scope.registration.protocol, local) || !isDeepStrictEqual(scope.leaderProtocol, leader) ||
-            deps.instanceId !== instanceId || readGeneration() !== generation || readAuth?.() !== auth || resolveTelegramBusSocketPath(deps.socketPath) !== endpoint ||
-            !isDeepStrictEqual(readLocal(), local) || !isDeepStrictEqual(readLeader(), leader) || !bound()) throw new Error("Attachment publication peer is unavailable.");
-          assertRegistration.call(scope);
-          if (!bound()) throw new Error("Attachment publication peer is unavailable.");
-        } catch (error) { live = false; throw error; }
-        finally { checking = false; }
-      };
-      assertCurrent();
-    }
-    const fixedGeneration = artifact || attachment ? deps.getRegistrationGeneration() : undefined;
-    if ((artifact || attachment) && !fixedGeneration) throw new TelegramApiAuthorityError(false);
-    const scoped = !!assertion && !artifact && !attachment;
+    const body = method === "call" || method === "callMultipart" ? requestArgs[1] : requestArgs[0];
+    if (apiMethod === "sendMessage" && getTelegramAttachmentControlId(isRecord(body) ? body.reply_markup : undefined))
+      throw new TelegramApiAuthorityError(false);
+    const fixedGeneration = artifact ? deps.getRegistrationGeneration() : undefined;
+    if (artifact && !fixedGeneration) throw new TelegramApiAuthorityError(false);
+    const guardedCall = isTelegramBusGuardedCall(method, requestArgs,
+      apiMethod === "sendMessage" && !!getTelegramTextInputControlId(isRecord(body) ? body.reply_markup : undefined));
+    if (guardedCall && !assertion) throw new TelegramApiAuthorityError(false);
+    const scoped = !!assertion && !artifact;
     const bound = () => deps.socketPath === ports.endpoint && deps.instanceId === ports.instanceId && deps.getAuthSecret === ports.auth &&
       deps.getRegistrationGeneration === ports.generation && deps.waitForRegistrationGeneration === ports.wait && deps.capturePublicationRegistration === ports.capture;
     if (scoped && !bound()) throw new TelegramApiAuthorityError(false);
     const readyGeneration = scoped ? ports.generation() : undefined;
     let native = scoped && readyGeneration ? ports.capture?.() : undefined;
     // An already-ready attempt captures its native lifetime before any await can replace equal fields.
-    const registration = artifact || attachment ? { generation: fixedGeneration!, remainingTimeoutMs: timeoutMs } : readyGeneration
+    const registration = artifact ? { generation: fixedGeneration!, remainingTimeoutMs: timeoutMs } : readyGeneration
       ? { generation: readyGeneration, remainingTimeoutMs: timeoutMs }
       : await resolveTelegramBusFollowerRegistration(scoped ? { getRegistrationGeneration: ports.generation, waitForRegistrationGeneration: ports.wait, getNowMs } : deps, timeoutMs);
     if (scoped) {
@@ -2071,20 +2017,18 @@ export function createTelegramBusFollowerApiCaller(
         finally { checking = false; }
       };
       wireAuth = auth;
-      const options = isRecord(requestArgs[2]) ? requestArgs[2] : undefined;
-      if (method === "call" && requestArgs.length === 3 && options?.maxAttempts === 1 && options.retrySafety === "non-idempotent" &&
-        !getTelegramTextInputControlId(isRecord(requestArgs[1]) ? requestArgs[1].reply_markup : undefined) &&
-        hasTelegramBusCapability(deps.getLocalProtocol?.(), TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY) &&
-        hasTelegramBusCapability(deps.getLeaderProtocol?.(), TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY)) {
-        const authority = captureAuthority(), original = assertOriginal;
-        if (!authority) throw new TelegramApiAuthorityError(false);
-        assertTelegramApiCallAuthority(() => { wireProtocol = structuredClone(deps.getLeaderProtocol!()); }, false);
-        const registered = hasTelegramBusCapability(deps.getLocalProtocol?.(), TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY) &&
-          hasTelegramBusCapability(wireProtocol, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY);
-        const registrationAuthority = registered ? captureAuthority("registration") : undefined;
-        if (registered && !registrationAuthority) throw new TelegramApiAuthorityError(false);
-        if (registered) wireApiIncarnation = native?.apiIncarnation;
-        assertOriginal = () => { original(); authority(); registrationAuthority?.(); original(); };
+      if (guardedCall) {
+        const original = assertOriginal, incarnation = native?.apiIncarnation;
+        const registrationAuthority = captureAuthority("registration");
+        if (!registrationAuthority || !incarnation || !/^[a-f0-9]{48}$/u.test(incarnation)) throw new TelegramApiAuthorityError(false);
+        wireApiIncarnation = incarnation;
+        assertTelegramApiCallAuthority(() => { wireProtocol = structuredClone(deps.getLeaderProtocol?.()); }, false);
+        if (!wireProtocol) throw new TelegramApiAuthorityError(false);
+        assertOriginal = () => {
+          original(); registrationAuthority();
+          if (native?.apiIncarnation !== incarnation) throw new TelegramApiAuthorityError(false);
+          original();
+        };
         assertTelegramApiCallAuthority(assertOriginal, false);
       }
     }
@@ -2105,18 +2049,15 @@ export function createTelegramBusFollowerApiCaller(
           instanceId: deps.instanceId,
           registrationGeneration: registration.generation,
           ...(wireApiIncarnation ? { apiRegistrationIncarnation: wireApiIncarnation } : {}),
-          ...(attachmentScope ? { attachmentRegistrationIncarnation: attachmentScope.registrationIncarnation } : {}),
           method,
           args: requestArgs,
           sentAtMs: getNowMs(),
         },
-        assertion || attachment ? assertCurrent : undefined,
-        artifact || attachment ? () => { ipcIssued = true; } : undefined,
+        assertion ? assertCurrent : undefined,
+        artifact ? () => { ipcIssued = true; } : undefined,
       );
     } catch (error) {
       if (artifact) throw new TelegramBusArtifactIpcError(ipcIssued, error);
-      if (attachment && (ipcIssued || error instanceof TelegramBusLocalAuthorityError && error.requestIssued))
-        throw new TelegramApiCommitUnknownError("sendMessage", error);
       if (error instanceof TelegramBusLocalAuthorityError) throw new TelegramApiAuthorityError(error.requestIssued);
       if (!isTelegramApiMethodRetrySafe(apiMethod)) {
         throw new TelegramApiCommitUnknownError(apiMethod, error);
@@ -2138,22 +2079,6 @@ export function createTelegramBusFollowerApiCaller(
         throw new TelegramApiCommitUnknownError(method, new Error("Artifact acknowledgement is unconfirmed."));
       assertTelegramApiCallAuthority(assertion, true);
       return result;
-    }
-    if (attachment) {
-      try {
-        assertCurrent();
-        if (response?.kind !== "bus.ack" || response.requestId !== requestId) throw new Error("Attachment acknowledgement is unconfirmed.");
-        if (response.ok) {
-          const result = response.result, body = requestArgs[1];
-          if (!isRecord(result) || !isRecord(body)) throw new Error("Attachment publication result is unavailable.");
-          const receipt = parseTelegramBusAttachmentPublicationReceipt(result[TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT]);
-          if (!receipt || receipt.requestId !== requestId || receipt.nonce !== attachment || receipt.instanceId !== deps.instanceId ||
-            receipt.registrationGeneration !== registration.generation || receipt.registrationIncarnation !== attachmentScope?.registrationIncarnation || receipt.messageId !== result.message_id || receipt.target.chatId !== body.chat_id ||
-            receipt.target.threadId !== body.message_thread_id || !isDeepStrictEqual(response.protocol, deps.getLeaderProtocol?.()))
-            throw new Error("Attachment publication receipt is unconfirmed.");
-          return response.result;
-        }
-      } catch (error) { throw new TelegramApiCommitUnknownError("sendMessage", error); }
     }
     if (response?.kind !== "bus.ack" || response.requestId !== requestId || wireProtocol && !isDeepStrictEqual(response.protocol, wireProtocol)) {
       const error = new Error("Telegram bus API acknowledgement is unconfirmed.");
@@ -2184,7 +2109,9 @@ export function createTelegramBusFollowerApiCaller(
     const refusedMethod = response.error?.code === "follower-api-not-allowed" &&
       response.error.method === apiMethod
       ? apiMethod : undefined;
-    if (refusedMethod || message === TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE) {
+    if (guardedCall && !refusedMethod && (response.error?.code === "follower-api-not-allowed" || message === TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE))
+      throw new TelegramApiCommitUnknownError(apiMethod, new Error("Follower API refusal did not identify the original method."));
+    if (refusedMethod || !guardedCall && message === TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE) {
       const body =
         (method === "call" || method === "callMultipart") && isRecord(requestArgs[1])
           ? requestArgs[1]
@@ -3106,7 +3033,6 @@ export function createTelegramBusFollowerRegistrationRuntime<
       }
     | undefined;
   let activeContext: TContext | undefined;
-  let attachmentRegistration: TelegramAttachmentPublicationRegistration | undefined;
   let lastKnownTarget: TelegramTarget | undefined;
   let lastKnownSlot: string | undefined;
   let lastKnownThreadName: string | undefined;
@@ -3370,10 +3296,6 @@ export function createTelegramBusFollowerRegistrationRuntime<
   };
   return {
     probeRegistration,
-    captureAttachmentPublicationRegistration() {
-      try { attachmentRegistration?.assertCurrent(); return attachmentRegistration; }
-      catch { return undefined; }
-    },
     registerWithLeader: async (ctx, leader, options) => {
       const assertCaller = options?.assertAuthority, connectionSource = options?.connectionReadiness, startReceiving = deps.startReceiving;
       const remainingMs = connectionSource?.remainingMs, wait = connectionSource?.wait;
@@ -3391,12 +3313,6 @@ export function createTelegramBusFollowerRegistrationRuntime<
         return !callerLost;
       };
       if (!isCallerCurrent()) return false;
-      attachmentRegistration = undefined;
-      const readers = { state: deps.registrationState, profile: deps.getProfileKey, session: deps.getSessionId, generation: deps.getSessionGeneration,
-        birth: deps.getProcessBirthId, pid: pidProvider, endpoint: deps.getFollowerBusSocketPath, leaderEndpoint: deps.getLeaderSocketPath,
-        auth: deps.getLeaderAuthSecret, active: deps.isContextActive, protocol: deps.protocolIdentity,
-        target: deps.registrationState?.getTarget, slot: deps.registrationState?.getSlot, ackSession: deps.registrationState?.getSessionId,
-        ackGeneration: deps.registrationState?.getGeneration, peer: deps.registrationState?.getLeaderProtocol, set: deps.registrationState?.setRegistered };
       if (deps.isContextActive?.(ctx) === false) return false;
       const sessionGeneration = deps.getSessionGeneration?.();
       const sessionId = deps.getSessionId?.(ctx);
@@ -3461,7 +3377,6 @@ export function createTelegramBusFollowerRegistrationRuntime<
         leader.busSocketPath ??
         deps.getLeaderSocketPath?.() ??
         getTelegramBusSocketPath();
-      const attachmentLeaderSocketPath = resolveTelegramBusSocketPath(leaderSocketPath);
       const assertReceiving = () => {
         if (deps.startReceiving !== startReceiving) callerLost = true;
         if (!isCurrentRequest()) throw new TelegramFollowerRegistrationCancelledError();
@@ -3488,6 +3403,7 @@ export function createTelegramBusFollowerRegistrationRuntime<
         : leader?.busSecret;
       deps.setActiveAuthSecret?.(activeAuthSecret);
       const registrationGeneration = deps.createRequestId();
+      const localProtocol = structuredClone(deps.protocolIdentity);
       const registrationEnvelope: Extract<TelegramBusEnvelope, { kind: "follower.register" | "follower.restoreWorkspace" }> = {
         kind: registrationOptions?.restoreWorkspace
           ? "follower.restoreWorkspace"
@@ -3524,12 +3440,10 @@ export function createTelegramBusFollowerRegistrationRuntime<
           busSocketPath:
             deps.getFollowerBusSocketPath?.() ?? deps.followerBusSocketPath,
           registrationGeneration,
-          protocol: deps.protocolIdentity,
+          protocol: localProtocol,
           connectedAtMs: getNowMs(),
         },
       };
-      const issued = structuredClone(registrationEnvelope.registration);
-      const localProtocol = structuredClone(issued.protocol), leaderEndpoint = leader.busSocketPath, leaderSecret = leader.busSecret;
       let response: TelegramBusEnvelope | undefined;
       try {
         response = await sendTelegramBusLocalEnvelope({
@@ -3573,8 +3487,8 @@ export function createTelegramBusFollowerRegistrationRuntime<
         await failRegistration();
         throw new Error("Telegram follower registration acknowledgement is unconfirmed.");
       }
-      const compatibility = getTelegramBusProtocolCompatibility({
-        local: deps.protocolIdentity,
+      const compatibility = getTelegramBusRegistrationCompatibility({
+        local: localProtocol,
         remote: response.protocol,
       });
       // An identity-less error ACK is a rejection/transport failure, not evidence of an incompatible leader.
@@ -3617,10 +3531,8 @@ export function createTelegramBusFollowerRegistrationRuntime<
       if (response?.kind === "bus.ack" && response.ok) {
         const registrationResult = parseRegistrationResult(response.result);
         if (!isCurrentRequest()) { await abandonOwnedRequest(); return false; }
-        const lifetime = deps.registrationState?.setRegistered(true, registrationResult.target, {
+        deps.registrationState?.setRegistered(true, registrationResult.target, {
           ...registrationResult,
-          apiRegistrationIncarnation: hasTelegramBusCapability(localProtocol, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY) &&
-            hasTelegramBusCapability(response.protocol, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY) ? registrationResult.apiRegistrationIncarnation : undefined,
           generation: registrationGeneration,
           sessionId,
           ...(response.protocol ? { leaderProtocol: response.protocol } : {}),
@@ -3631,53 +3543,6 @@ export function createTelegramBusFollowerRegistrationRuntime<
         activeLeaderSocketPath = leaderSocketPath;
         activeRegistrationGeneration = registrationGeneration;
         activeContext = ctx;
-        const recipient = structuredClone({ ...issued, target: registrationResult.target, slot: registrationResult.slot, threadName: registrationResult.threadName });
-        const peerProtocol = response.protocol ? structuredClone(response.protocol) : undefined, secret = activeAuthSecret;
-        if (lifetime && response.requestId === registrationGeneration && registrationResult.registrationIncarnation && secret &&
-          [recipient.instanceId, recipient.profileKey, recipient.sessionId, recipient.processBirthId, recipient.cwd, recipient.busSocketPath].every(value => typeof value === "string" && !!value.trim()) &&
-          Number.isSafeInteger(recipient.pid) && recipient.pid! > 0 && Number.isSafeInteger(recipient.sessionGeneration) && recipient.sessionGeneration! >= 0 &&
-          recipient.target && (recipient.target.threadId === undefined || /^[A-Z]$/u.test(recipient.slot ?? "")) &&
-          hasTelegramBusCapability(localProtocol, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION) &&
-          hasTelegramBusCapability(peerProtocol, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION)) {
-          if (recipient.target) Object.freeze(recipient.target);
-          if (recipient.protocol) { Object.freeze(recipient.protocol.capabilities); Object.freeze(recipient.protocol); }
-          Object.freeze(recipient);
-          Object.freeze(peerProtocol!.capabilities); Object.freeze(peerProtocol);
-          let lost = false, checking = false;
-          const portsCurrent = () => deps.registrationState === readers.state && deps.getProfileKey === readers.profile && deps.getSessionId === readers.session &&
-            deps.getSessionGeneration === readers.generation && deps.getProcessBirthId === readers.birth && deps.getPid === readers.pid &&
-            deps.getFollowerBusSocketPath === readers.endpoint && deps.getLeaderSocketPath === readers.leaderEndpoint &&
-            deps.getLeaderAuthSecret === readers.auth && deps.isContextActive === readers.active && deps.protocolIdentity === readers.protocol &&
-            readers.state?.getTarget === readers.target && readers.state?.getSlot === readers.slot && readers.state?.getSessionId === readers.ackSession &&
-            readers.state?.getGeneration === readers.ackGeneration && readers.state?.getLeaderProtocol === readers.peer && readers.state?.setRegistered === readers.set;
-          const assertCurrent = () => {
-            if (lost || checking) { lost = true; throw new Error("Attachment publication registration is unavailable."); }
-            checking = true;
-            const currentContext = activeContext;
-            try {
-              if (!portsCurrent() || !lifetime.isCurrent() || registrationAttempt !== attempt || !activeContext ||
-                !isLeaderSessionCurrent(leaderSocketPath, registrationGeneration) || activeAuthSecret !== secret ||
-                leader.busSocketPath !== leaderEndpoint || leader.busSecret !== leaderSecret ||
-                (leader.busSocketPath ?? readers.leaderEndpoint?.() ?? getTelegramBusSocketPath()) !== leaderSocketPath ||
-                (readers.auth ? readers.auth(leader) : leader.busSecret) !== secret ||
-                readers.active?.(activeContext) === false ||
-                !isSameTelegramBusFollowerRegistration({ ...recipient, instanceId: deps.instanceId, cwd: activeContext.cwd,
-                  profileKey: readers.profile?.(activeContext) ?? (activeContext.cwd ? `cwd:${activeContext.cwd}` : undefined),
-                  sessionId: readers.session?.(activeContext), sessionGeneration: readers.generation?.(), pid: getPid(), processBirthId: readers.birth?.(),
-                  busSocketPath: readers.endpoint?.() ?? deps.followerBusSocketPath, protocol: deps.protocolIdentity,
-                  target: readers.state?.getTarget(), slot: readers.state?.getSlot(), registrationGeneration: readers.state?.getGeneration() }, recipient) ||
-                readers.state?.getSessionId(recipient.sessionId) !== recipient.sessionId || !isDeepStrictEqual(readers.state?.getTarget(), recipient.target) ||
-                !isDeepStrictEqual(readers.state?.getLeaderProtocol(), peerProtocol) ||
-                !isDeepStrictEqual(deps.protocolIdentity, localProtocol) || !portsCurrent() || !lifetime.isCurrent() ||
-                registrationAttempt !== attempt || activeContext !== currentContext || deps.instanceId !== recipient.instanceId ||
-                activeLeaderSocketPath !== leaderSocketPath || activeRegistrationGeneration !== registrationGeneration || activeAuthSecret !== secret || lost)
-                throw new Error("Attachment publication registration is unavailable.");
-            } catch (error) { lost = true; throw error; }
-            finally { checking = false; }
-          };
-          attachmentRegistration = Object.freeze({ registration: recipient, registrationIncarnation: registrationResult.registrationIncarnation,
-            leaderSocketPath: attachmentLeaderSocketPath, leaderProtocol: peerProtocol!, assertCurrent });
-        }
         if (!isCurrentRequest()) { await abandonOwnedRequest(); return false; }
         try {
           await deps.onRegistered?.(ctx);
@@ -3733,10 +3598,7 @@ export function createTelegramBusFollowerRegistrationRuntime<
       ) {
         throw new Error("Telegram follower is not registered with the leader.");
       }
-      const requiredCapability =
-        mode === "directory-snake" || mode === "directory-title"
-          ? TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT
-          : TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE;
+      const requiredCapability = getTelegramBusDisplayModeCapability(mode);
       if (
         !hasTelegramBusCapability(deps.protocolIdentity, requiredCapability) ||
         !hasTelegramBusCapability(
@@ -4665,10 +4527,6 @@ export function createTelegramBusFollowerDurableAdmissionRuntime<
           "Telegram follower durable admission requires delivery identity.",
         );
       }
-      if (envelope.kind === "leader.wakeInputCustody")
-        throw new Error(
-          "Telegram follower custody wake cannot use executable-copy admission.",
-        );
       const expected = createTelegramBusFollowerDeliveryIdentity({
         kind: envelope.kind,
         recipientBindingKey: delivery.recipientBindingKey,
@@ -4747,8 +4605,6 @@ export function createTelegramBusForwardedUpdateReceiverRuntime<TContext>(
           envelope.kind !== "leader.forwardReaction" &&
           envelope.kind !== "leader.forwardMessage" &&
           envelope.kind !== "leader.forwardEditedMessage" &&
-          envelope.kind !== "leader.wakeInputCustody" &&
-          envelope.kind !== "leader.offerInputCustodyHandoff" &&
           envelope.kind !== "leader.prepareLiveRebind" &&
           envelope.kind !== "leader.applyLiveRebind" &&
           envelope.kind !== "leader.settleLiveRebind" &&
@@ -4872,16 +4728,7 @@ export function createTelegramBusForwardedUpdateReceiverRuntime<TContext>(
         }
       }
       if (
-        envelope.kind === "leader.offerInputCustodyHandoff" &&
-        envelope.recipientBindingKey !== deps.getRecipientBindingKey()
-      )
-        return rejectTelegramBusRequest(
-          envelope.requestId,
-          "Mismatched Telegram follower handoff recipient identity.",
-        );
-      if (
         envelope.kind !== "leader.offerQueueHandoff" &&
-        envelope.kind !== "leader.offerInputCustodyHandoff" &&
         (!envelope.delivery ||
           envelope.delivery.recipientBindingKey !==
             deps.getRecipientBindingKey())
@@ -4899,46 +4746,8 @@ export function createTelegramBusForwardedUpdateReceiverRuntime<TContext>(
         );
       }
       try {
-        if (envelope.kind === "leader.offerInputCustodyHandoff") {
-          if (!(deps.isSourceReferenceAdmissionEnabled?.() ?? false))
-            throw new Error(
-              "Telegram input custody handoff capability is not enabled.",
-            );
-          if (!deps.hasAuthenticatedSourceReferenceTransport?.())
-            throw new Error(
-              "Telegram input custody handoff requires authenticated transport.",
-            );
-          if (!deps.handleInputCustodyHandoff)
-            throw new Error(
-              "Telegram input custody handoff acceptance is unavailable.",
-            );
-          const result = await deps.handleInputCustodyHandoff(envelope, ctx);
-          return {
-            kind: "bus.ack",
-            requestId: envelope.requestId,
-            ok: true,
-            result,
-          };
-        }
         if (envelope.kind !== "leader.offerQueueHandoff") {
-          const sourceReferenceEnabled =
-            envelope.kind === "leader.wakeInputCustody" ||
-            (deps.isSourceReferenceAdmissionEnabled?.() ?? false);
-          if (
-            sourceReferenceEnabled &&
-            !deps.hasAuthenticatedSourceReferenceTransport?.()
-          )
-            throw new Error(
-              "Telegram follower source-reference admission requires authenticated transport.",
-            );
-          const admission = sourceReferenceEnabled
-            ? deps.sourceReferenceAdmission
-            : deps.durableAdmission;
-          if (!admission)
-            throw new Error(
-              "Telegram follower source-reference admission is enabled without a wake authority.",
-            );
-          const receipt = await admission.admit(envelope, ctx);
+          const receipt = await deps.durableAdmission.admit(envelope, ctx);
           return {
             kind: "bus.ack",
             requestId: envelope.requestId,

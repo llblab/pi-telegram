@@ -121,11 +121,18 @@ jobs:
             integrationShard: 5
             integrationCount: 8
             shardName: ", integration 6/8"
+          # Refine only the Intel bucket that exhausted the job budget. The next hash bit
+          # splits the original tests without changing any case deadline or other bucket.
           - os: macos-26-intel
             suite: integration
             integrationShard: 6
-            integrationCount: 8
-            shardName: ", integration 7/8"
+            integrationCount: 16
+            shardName: ", integration 7/8 (1/2)"
+          - os: macos-26-intel
+            suite: integration
+            integrationShard: 14
+            integrationCount: 16
+            shardName: ", integration 7/8 (2/2)"
           - os: macos-26-intel
             suite: integration
             integrationShard: 7

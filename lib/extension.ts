@@ -51,6 +51,7 @@ import * as TelegramApi from "./telegram-api.ts";
 import * as TextGroups from "./text-groups.ts";
 import * as ThreadCleanupManager from "./thread-cleanup-manager.ts";
 import * as ThreadDisplay from "./thread-display.ts";
+import * as ThreadLiveRebind from "./thread-live-rebind.ts";
 import * as ThreadNaming from "./thread-naming.ts";
 import * as ThreadReconciler from "./thread-reconciler.ts";
 import * as Threads from "./threads.ts";
@@ -125,8 +126,7 @@ export default function (
   } = busProcessRuntime;
   const getTelegramBotId = Config.createTelegramConfigBotIdGetter(configStore);
   const getActiveProfileKey = Config.createTelegramActiveProfileKeyGetter(configStore);
-  const stateAccess = Locks.createTelegramRuntimeStateAccess(Paths.resolveAgentDir());
-  const stateTransaction = stateAccess.transact;
+  const stateTransaction: Locks.TelegramRuntimeStateTransaction = Locks.withTelegramRuntimeStateTransaction;
   const workspaceAdmissionRuntime =
     WorkspaceAdmission.createTelegramWorkspaceAdmissionRuntimeBinding({
       getProfileName: configStore.getActiveProfileName,
@@ -278,8 +278,6 @@ export default function (
     key: Locks.createTelegramLockKeyResolver(configStore),
     statePath: Paths.resolveTelegramStatePath(),
     stateTransaction,
-    assertStateAuthority: stateAccess.assertAuthority,
-    assertWorkspaceCanActivate: Threads.assertNoLegacyWorkspaceRestoreOperations,
     instanceId: telegramInstanceId,
     busSecret: telegramBusAuthSecret,
     staleHeartbeatMs: Locks.TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS,
@@ -475,14 +473,6 @@ export default function (
     captureOrdinaryBindingOwner: GenerativeApps.captureGenerativeAppCallbackOwner,
     questionAppOrigin: "independent",
     ordinaryCallbackDispatch: "qualified",
-    ordinaryReadOnlyParent: true,
-    ordinaryFeedbackParent: true,
-    ordinaryRichFeedbackParent: true,
-    ordinaryQueuedFeedbackParent: true,
-    ordinaryDeferredFeedbackParent: true,
-    ordinaryDeferredSdkTail: true,
-    ordinaryQuestionParent: true,
-    ordinaryRetainedQuestionParent: true,
   });
   const planGenerativeAppOutput = Outbound.createTelegramOutboundReplyPlanner(
     buttonActionStore,
@@ -1634,7 +1624,7 @@ export default function (
     inboundHandlerRuntime,
     threadStore,
     runWorkspaceOperation: telegramWorkspaceOperationRuntime.run,
-    liveRebindCleanupSchedule: Routing.TELEGRAM_LIVE_REBIND_CLEANUP_SCHEDULE,
+    liveRebindCleanupSchedule: ThreadLiveRebind.TELEGRAM_LIVE_REBIND_CLEANUP_SCHEDULE,
     liveRebindCommandCompletionTimeoutMs: 8_000,
     updateStatus,
     isContextActive: telegramSessionContextStore.isCurrent,
@@ -2497,7 +2487,6 @@ export default function (
         },
         assertCurrent,
         stateTransaction,
-        Threads.assertNoLegacyWorkspaceRestoreOperations,
       );
     },
     transportMonitor: telegramThreadCapabilityMonitor,

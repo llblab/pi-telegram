@@ -1,6 +1,6 @@
 {
   "name": "@llblab/pi-telegram",
-  "version": "0.62.1",
+  "version": "0.63.0",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -44,7 +44,6 @@
     "index.ts",
     "api/",
     "lib/",
-    "native/",
     "dist/",
     "README.md",
     "AGENTS.md",

@@ -52,9 +52,8 @@ import { TelegramApiCommitUnknownError, TelegramApiAuthorityError } from "../lib
 import { createTelegramBusMessageOwnershipRuntime } from "../lib/ownership.ts";
 import { createTelegramBusAwareApiRuntime, createTelegramButtonSelectionAuthorityCapture, createTelegramQuestionAuthorityCapture } from "../lib/bus-api.ts";
 import { createTelegramBusLeaderApiProxy, createTelegramBusLeaderEnvelopeHandler } from "../lib/bus-leader.ts";
-import { createTelegramFollowerApiCallAuthorizer, createTelegramBusFollowerRegistry, createTelegramBusProtocolIdentity, createTelegramBusLocalServer, TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION,
-  TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT } from "../lib/bus.ts";
-import { createTelegramBusFollowerApiCaller, createTelegramBusFollowerRegistrationRuntime, createTelegramBusFollowerRegistrationState } from "../lib/bus-follower.ts";
+import { createTelegramBusFollowerRegistry, createTelegramBusProtocolIdentity, TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION } from "../lib/bus.ts";
+import { createTelegramBusFollowerRegistrationState } from "../lib/bus-follower.ts";
 import { createTelegramApiClient, createTelegramBridgeApiRuntime, setTelegramApiHttpsFetchForTesting } from "../lib/telegram-api.ts";
 
 const target = { chatId: 42, threadId: 7 };
@@ -4829,60 +4828,6 @@ test(`Input-only publication uncertainty preserves issuance provenance (SDK=${sd
 });
 }
 
-for (const threaded of [false, true])
-for (const outcome of ["known", "missing-hook", "origin-profile-lost", "native-profile-lost", "bot-lost", "mode-lost", "callable-lost", "duplicate", "unknown-send", "rejected", "pre-issue-refused", "bad-receipt", "follower"] as const)
-test(`Attachment direct publication owns native receipt before receiver opening (Thread=${threaded}, ${outcome})`, async () => {
-  const destination = { chatId: 42, ...(threaded ? { threadId: 7 } : {}) };
-  let profile = "default", originProfile = "default", bot: number | undefined = 777, requests = 0, direct = outcome !== "follower";
-  const ownership = createTelegramBusMessageOwnershipRuntime({ instanceId: "attachment-local", getProfileKey: () => originProfile, listFollowers: () => [] });
-  if (outcome === "duplicate") ownership.recordLocal({ chatId: 42, messageId: 501, target: destination });
-  const previousFetch = globalThis.fetch, bodies: Record<string, unknown>[] = [];
-  let changeCallable = () => {};
-  globalThis.fetch = async (_url, init) => {
-    requests++; bodies.push(JSON.parse(String(init?.body)));
-    if (outcome === "unknown-send") throw new Error("Connection lost after issuance");
-    if (outcome === "rejected") return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: fixture rejected" }), { status: 400 });
-    if (outcome === "origin-profile-lost") originProfile = "other";
-    if (outcome === "native-profile-lost") profile = "other";
-    if (outcome === "bot-lost") bot = 778;
-    if (outcome === "mode-lost") direct = false;
-    if (outcome === "callable-lost") changeCallable();
-    return new Response(JSON.stringify({ ok: true, result: { message_id: outcome === "bad-receipt" ? 0 : 501 } }));
-  };
-  const restoreHttps = setTelegramApiHttpsFetchForTesting(globalThis.fetch);
-  const native = createTelegramBridgeApiRuntime({ client: createTelegramApiClient(() => "123:attachment-publication"), tempDir: "/tmp",
-    maxFileSizeBytes: 1, tempFileMaxAgeMs: 1, recordRuntimeEvent() {} });
-  const api = createTelegramBusAwareApiRuntime({ directRuntime: native, ownsDirect: () => true,
-    async callFollowerApi() { assert.fail("Attachment publication cannot silently use follower IPC"); } });
-  const send = api.sendMessage;
-  if (outcome === "pre-issue-refused") api.sendMessage = (body, options) => { bot = undefined; return send.call(api, body, options); };
-  const deps = { generation: "attachment-publication", getProfileName: () => profile, getAttachmentReceiverBotId: () => bot,
-    getTargetPolicyView: () => ({ canDeliver: true, ownsDirect: direct, allowedChatId: 42,
-      ...(!direct ? { followerTarget: destination } : threaded ? { leaderTarget: destination } : {}) }),
-    getActiveTurnTarget: () => undefined, api, recordOwnership() { assert.fail("Attachment publication cannot upgrade ordinary ownership"); },
-    ...(outcome !== "missing-hook" ? { captureInputPublication: ownership.captureLocalPublication } : {}) };
-  changeCallable = () => { deps.getAttachmentReceiverBotId = () => 777; };
-  const runtime = createTelegramBridgeDeliveryRuntime(deps);
-  try {
-    const result = await runtime.openAttachmentQuestion!(attachmentQuestion());
-    if (outcome === "known") {
-      assert.ok(result.ok); const original = ownership.store.getOriginal(42, 501)!;
-      assert.equal(original.record.instanceId, "attachment-local"); assert.equal(original.record.profileKey, "default");
-      assert.deepEqual(original.record.target, destination); assert.ok(Object.isFrozen(original.record));
-      const guard = runtime.captureAttachmentReceiver!({ requestId: result.handle.id, messageId: 501, operatorId: 42,
-        botId: 777, profile: "default", target: destination }); assert.ok(guard); guard.assertCurrent();
-      assert.equal((bodies[0]!.reply_markup as TelegramInlineKeyboardMarkup).inline_keyboard[0]![0]!.callback_data, `tgattach:${result.handle.id}:cancel`);
-      assert.equal(bodies[0]!.message_thread_id, destination.threadId);
-    } else {
-      assert.ok(!result.ok);
-      assert.equal(result.reason, outcome === "missing-hook" || outcome === "rejected" || outcome === "pre-issue-refused" ? "transport-failed"
-        : outcome === "follower" ? "runtime-unavailable" : "commit-unknown");
-      assert.equal(ownership.store.getOriginal(42, 501), undefined);
-    }
-    assert.equal(requests, outcome === "missing-hook" || outcome === "follower" || outcome === "pre-issue-refused" ? 0 : 1, "Unknown native issuance never retries");
-  } finally { runtime.shutdown(); restoreHttps(); globalThis.fetch = previousFetch; }
-});
-
 for (const kind of ["confirmation", "choice", "text"] as const)
 test(`Non-Attachment question rejects an Attachment publication-shaped transport result (${kind})`, async () => {
   const { runtime } = confirmationHarness({ async sendChunk() { return { messageId: 501, assertCurrent() {} } as unknown as number; } });
@@ -4892,111 +4837,30 @@ test(`Non-Attachment question rejects an Attachment publication-shaped transport
   } finally { runtime.shutdown(); }
 });
 
-for (const threaded of [false, true])
-for (const fault of ["known", "known-long-endpoint", "missing-transport", "missing-pinner", "bare-pinner", "origin-lost", "scope-lost", "bot-mismatch", "unknown", "ordinary-ack", "duplicate", "capture-lost", "waiting-stop", "waiting-rebind", "waiting-reentry"] as const)
-test(`Attachment consumer pins native follower publication before exposing exact receiver (Thread=${threaded}, ${fault})`, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pt-attach-consumer-")), socketPath = join(dir, ...(fault === "known-long-endpoint" ? ["long-context-".repeat(12)] : []), "bus.sock"), destination = { chatId: 42, ...(threaded ? { threadId: 7 } : {}) };
-  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "consumer", capabilities: [TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION, TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION] });
-  const registry = createTelegramBusFollowerRegistry(), state = createTelegramBusFollowerRegistrationState(); let sequence = 0, sends = 0, originProfile = "default", bot = 777, nonce = "", pins = 0;
-  const leaderOwnership = createTelegramBusMessageOwnershipRuntime({ instanceId: "leader", getProfileKey: () => "default", listFollowers: registry.list });
-  const consumerOwnership = createTelegramBusMessageOwnershipRuntime({ instanceId: "consumer", getProfileKey: () => originProfile, listFollowers: () => [] });
-  if (fault === "duplicate") consumerOwnership.recordLocal({ chatId: 42, messageId: 501, target: destination });
-  const registration = createTelegramBusFollowerRegistrationRuntime({ instanceId: "consumer", registrationState: state, protocolIdentity: protocol,
-    createRequestId: () => `registration:${++sequence}`, getProfileKey: () => "manual:attachment", getSessionId: () => "session", getSessionGeneration: () => 1,
-    getPid: () => 101, getProcessBirthId: () => "birth", followerBusSocketPath: join(dir, "receiver.sock"), getLeaderAuthSecret: () => "secret", heartbeatMs: 60_000 });
-  const previousFetch = globalThis.fetch;
-  let loseCapture = () => {}, reenter = false, receiverReentry = () => {};
-  globalThis.fetch = async (_url, init) => {
-    const body = JSON.parse(String(init?.body)); assert.equal(body.chat_id, 42); assert.equal(body.message_thread_id, destination.threadId); sends++;
-    nonce = body.reply_markup.inline_keyboard[0][0].callback_data.split(":")[1];
-    if (fault === "unknown") throw new Error("lost HTTP receipt");
-    if (fault === "origin-lost") originProfile = "replacement";
-    if (fault === "scope-lost") registration.stop();
-    if (fault === "bot-mismatch") bot = 778;
-    if (fault === "capture-lost") loseCapture();
-    return new Response(JSON.stringify({ ok: true, result: { message_id: 501 } }));
-  };
-  const restore = setTelegramApiHttpsFetchForTesting(globalThis.fetch);
-  const native = createTelegramBridgeApiRuntime({ client: createTelegramApiClient(() => "123:consumer"), tempDir: dir, maxFileSizeBytes: 1, tempFileMaxAgeMs: 1, recordRuntimeEvent() {} });
-  const proxy = createTelegramBusLeaderApiProxy({ call: native.call, callMultipart: native.callMultipart, downloadFile: native.downloadFile });
-  const handler = createTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry, protocolIdentity: protocol, authSecret: "secret", getCurrentLeaderEpoch: () => 1,
-    getTelegramProfile: () => "default", getAllowedUserId: () => 42, provisionFollowerTarget: () => ({ ...destination, ...(threaded ? { slot: "A" } : {}) }),
-    authorizeFollowerApiCall: createTelegramFollowerApiCallAuthorizer({ isMessageOwned: leaderOwnership.isOwnedByFollower }),
-    getAttachmentReceiverBotId: () => 777, captureInputPublication: leaderOwnership.captureFollowerPublication,
-    callApi: proxy, recordFollowerMessageOwnership() { assert.fail("Protected origin cannot use ordinary ownership"); } });
-  const server = createTelegramBusLocalServer({ socketPath, async handleEnvelope(envelope) {
-    const response = await handler(envelope);
-    if (fault === "ordinary-ack" && envelope.kind === "follower.callApi" && response?.kind === "bus.ack" && response.result)
-      delete (response.result as Record<string, unknown>)[TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT];
-    return response;
-  } });
-  const caller = createTelegramBusFollowerApiCaller({ socketPath, instanceId: "consumer", createRequestId: () => `api:${++sequence}`,
-    getAuthSecret: () => "secret", getRegistrationGeneration: state.getGeneration, getLocalProtocol: () => protocol, getLeaderProtocol: state.getLeaderProtocol,
-    captureAttachmentPublicationRegistration: registration.captureAttachmentPublicationRegistration });
-  const busDeps = { directRuntime: native, ownsDirect: () => false, callFollowerApi: caller,
-    ...(fault === "missing-transport" ? {} : { captureAttachmentPublicationRegistration: registration.captureAttachmentPublicationRegistration }) };
-  const api = createTelegramBusAwareApiRuntime(busDeps);
-  const capture = api.captureAttachmentPublication!;
-  let publication: ReturnType<typeof capture>;
-  api.captureAttachmentPublication = target => { publication = capture.call(api, target); return publication; };
-  // Cleanup projection is outside this publication proof; it never issues a second HTTP operation.
-  api.editMessageText = async () => "edited"; api.deleteMessage = async () => {};
-  api.sendMessage = async () => { assert.fail("Follower Attachment cannot fall back to generic sendMessage"); };
-  loseCapture = () => { busDeps.captureAttachmentPublicationRegistration = () => registration.captureAttachmentPublicationRegistration?.(); };
-  const runtime = createTelegramBridgeDeliveryRuntime({ generation: "consumer", getProfileName: () => "default", getAttachmentReceiverBotId: () => {
-    if (reenter) { try { receiverReentry(); } catch {} } return bot; },
-    getTargetPolicyView: () => ({ canDeliver: true, ownsDirect: false, allowedChatId: 42, followerTarget: destination }), getActiveTurnTarget: () => undefined,
-    api, recordOwnership() { assert.fail("Consumer cannot upgrade ordinary provenance"); },
-    ...(fault === "missing-pinner" ? {} : { captureInputPublication: fault === "bare-pinner" ? () => (_id: number) => assert.fail("Bare origin is not a scope") : (target: typeof destination) => {
-      const native = consumerOwnership.captureLocalPublication(target);
-      return Object.freeze(Object.assign((messageId: number) => {
-        const identity = { requestId: nonce, messageId, operatorId: 42, botId: 777, profile: "default", target: destination };
-        assert.equal(runtime.captureAttachmentReceiver!(identity), undefined, "No receiver before native consumer pin");
-        native(messageId); pins++;
-        assert.equal(runtime.captureAttachmentReceiver!(identity), undefined, "Pin is not itself receiver exposure");
-      }, { assertCurrent: native.assertCurrent }));
-    } }) });
-  try {
-    await server.start(); assert.equal(await registration.registerWithLeader({ cwd: "/repo" }, { busSocketPath: socketPath }), true);
-    const result = await runtime.openAttachmentQuestion!(attachmentQuestion());
-    if (["known", "known-long-endpoint", "waiting-stop", "waiting-rebind", "waiting-reentry"].includes(fault)) {
-      assert.ok(result.ok); assert.ok(leaderOwnership.store.getOriginal(42, 501)); assert.ok(consumerOwnership.store.getOriginal(42, 501));
-      assert.equal(consumerOwnership.store.getOriginal(42, 501)!.record.instanceId, "consumer"); assert.equal(pins, 1);
-      const identity = { requestId: result.handle.id, messageId: 501, operatorId: 42, botId: 777, profile: "default", target: destination };
-      const receiver = runtime.captureAttachmentReceiver!(identity); assert.ok(receiver); receiver.assertCurrent();
-      if (fault === "known" || fault === "known-long-endpoint") await assert.rejects(publication!.publish({ chat_id: 42, text: "Repeat", ...((threaded) ? { message_thread_id: 7 } : {}),
-        reply_markup: { inline_keyboard: [[{ text: "Cancel", callback_data: `tgattach:${nonce}:cancel` }]] } }, () => {}),
-        error => error instanceof TelegramApiAuthorityError && !error.requestIssued);
-      if (fault !== "known" && fault !== "known-long-endpoint") {
-        let settled = false; void result.handle.result.then(() => { settled = true; });
-        if (fault === "waiting-reentry") { receiverReentry = receiver.assertCurrent; reenter = true; }
-        else if (fault === "waiting-stop") registration.stop();
-        else state.setRegistered(true, destination, { generation: state.getGeneration(), sessionId: "session", leaderProtocol: protocol, ...(threaded ? { slot: "A" } : {}) });
-        assert.throws(receiver.assertCurrent); assert.equal(runtime.captureAttachmentReceiver!(identity), undefined);
-        await Promise.resolve(); assert.equal(settled, false, "Receiver scope observation does not settle the question");
-      }
-    } else { assert.ok(!result.ok); assert.equal(consumerOwnership.store.getOriginal(42, 501), undefined); assert.equal(pins, 0);
-      assert.equal(result.reason, fault === "missing-transport" ? "runtime-unavailable" : ["missing-pinner", "bare-pinner"].includes(fault) ? "transport-failed" : "commit-unknown"); }
-    assert.equal(sends, ["missing-transport", "missing-pinner", "bare-pinner"].includes(fault) ? 0 : 1);
-  } finally { runtime.shutdown(); registration.stop(); await server.stop(); restore(); globalThis.fetch = previousFetch; await rm(dir, { recursive: true, force: true }); }
-});
 
-test("Attachment direct publisher remains closed in production-shaped defaults and cannot use generic sendView", async () => {
+for (const direct of [true, false]) for (const threaded of [true, false])
+test(`Bridge Delivery never publishes an Attachment request (direct=${direct}, Thread=${threaded})`, async () => {
   let requests = 0;
-  const runtime = createTelegramBridgeDeliveryRuntime({ generation: "attachment-closed", getProfileName: () => "default",
-    getTargetPolicyView: () => ({ canDeliver: true, ownsDirect: true, allowedChatId: 42 }), getActiveTurnTarget: () => undefined,
+  const target = { chatId: 42, ...(threaded ? { threadId: 7 } : {}) };
+  const deps = { generation: "attachment-closed", getProfileName: () => "default",
+    get getAttachmentReceiverBotId() { return assert.fail("Retired bridge readiness is not read"); },
+    getTargetPolicyView: () => ({ canDeliver: true, ownsDirect: direct, allowedChatId: 42,
+      ...(direct ? { leaderTarget: target } : { followerTarget: target }) }), getActiveTurnTarget: () => undefined,
     recordOwnership() {},
-    get captureInputPublication() { return assert.fail("No private publication owner without receiver readiness"); },
+    get captureInputPublication() { return assert.fail("Attachment cannot pin an origin"); },
     api: {
-      get captureAttachmentPublication() { return assert.fail("No peer publication capture without receiver readiness"); },
-      async sendMessage() { requests++; return { message_id: 501 }; }, async editMessageText() { return "edited"; },
+      get captureAttachmentPublication() { return assert.fail("Attachment cannot acquire a peer transport"); },
+      async sendMessage() { requests++; return { message_id: 501 }; }, async editMessageText() { return "edited" as const; },
       async deleteMessage() {}, async sendChatAction() { return true; },
     },
-  });
+  };
+  const runtime = createTelegramBridgeDeliveryRuntime(deps);
   try {
-    const scope = { kind: "instance" } as const;
-    const opened = await runtime.openAttachmentQuestion!(attachmentQuestion()); assert.ok(!opened.ok); assert.equal(opened.reason, "runtime-unavailable");
-    const sent = await runtime.sendView({ text: "Unowned question", replyMarkup: { inline_keyboard: [[{ text: "Cancel", callback_data: `tgattach:${"a".repeat(32)}:cancel` }]] } }, { scope });
+    const scope = { kind: "instance" } as const, nonce = "a".repeat(32);
+    const opened = await runtime.openAttachmentQuestion!(attachmentQuestion());
+    assert.ok(!opened.ok); assert.equal(opened.reason, "runtime-unavailable");
+    assert.equal(runtime.captureAttachmentReceiver!({ requestId: nonce, messageId: 501, operatorId: 42, botId: 777, profile: "default", target }), undefined);
+    const sent = await runtime.sendView({ text: "Unowned question", replyMarkup: { inline_keyboard: [[{ text: "Cancel", callback_data: `tgattach:${nonce}:cancel` }]] } }, { scope });
     assert.ok(!sent.ok); assert.equal(requests, 0);
     assert.ok((await runtime.sendView({ text: "Ordinary view" }, { scope })).ok);
     assert.equal(requests, 1);

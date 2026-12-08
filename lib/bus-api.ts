@@ -11,16 +11,12 @@ import {
   hasTelegramBusCapability,
   type TelegramBusProtocolIdentity,
   parseTelegramBusSelectedMenuTextEffect,
-  parseTelegramBusAttachmentPublicationReceipt,
-  TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT,
   stripTelegramBusApiMetadata,
   type TelegramBusSelectedMenuDeliveryObservation,
   type TelegramBusSelectedMenuTextEffect,
 } from "./bus.ts";
 import type { TelegramAttachmentSource } from "./media.ts";
 import type { TelegramButtonPublicationObserver, TelegramButtonPublicationEditor } from "./outbound-buttons.ts";
-import type { TelegramAttachmentPublicationRegistration } from "./bus-follower.ts";
-import { getTelegramAttachmentControlId } from "./delivery.ts";
 import type {
   TelegramAnswerGuestQueryOptions,
   TelegramApiCallOptions,
@@ -69,7 +65,6 @@ export interface TelegramBusAwareApiRuntimeDeps {
   getFollowerProtocol?: () => TelegramBusProtocolIdentity | undefined;
   artifactProtocol?: TelegramBusProtocolIdentity;
   /** Private native registration owner, deliberately unbound by production assembly. */
-  captureAttachmentPublicationRegistration?: () => TelegramAttachmentPublicationRegistration | undefined;
 }
 
 /** Capture the original session and direct/follower identity for one agent selection view. */
@@ -519,52 +514,6 @@ export function createTelegramBusAwareApiRuntime(
   };
   return {
     captureQuestionAuthority,
-    captureAttachmentPublication(rawTarget) {
-      const target = Object.freeze({ ...rawTarget }), role = deps.ownsDirect, capture = deps.captureAttachmentPublicationRegistration, send = deps.callFollowerApi;
-      let scope: TelegramAttachmentPublicationRegistration | undefined;
-      try { if (role() !== false) return undefined; scope = capture?.(); } catch { return undefined; }
-      if (!scope) return undefined;
-      const retained = scope, guard = scope.assertCurrent;
-      let lost = false, checking = false, used = false;
-      const bound = () => !lost && deps.ownsDirect === role && deps.captureAttachmentPublicationRegistration === capture && deps.callFollowerApi === send && retained.assertCurrent === guard;
-      const assertCurrent = () => {
-        if (checking) { lost = true; throw new TelegramApiAuthorityError(false); }
-        checking = true;
-        try {
-          if (!bound() || role() !== false || retained.registration.target?.chatId !== target.chatId || retained.registration.target?.threadId !== target.threadId)
-            throw new TelegramApiAuthorityError(false);
-          guard.call(retained);
-          if (!bound() || role() !== false) throw new TelegramApiAuthorityError(false);
-        } catch (error) { lost = true; throw error; }
-        finally { checking = false; }
-      };
-      try { assertCurrent(); } catch { return undefined; }
-      return Object.freeze({ assertCurrent, async publish(rawBody: TelegramSendMessageBody, assertQuestion: () => void) {
-        const body = structuredClone(rawBody), nonce = getTelegramAttachmentControlId(body.reply_markup);
-        assertTelegramApiCallAuthority(assertCurrent, false);
-        if (used || !nonce || body.chat_id !== target.chatId || body.message_thread_id !== target.threadId || typeof body.text !== "string" ||
-          Object.keys(body).some(key => !["chat_id", "message_thread_id", "text", "parse_mode", "reply_markup"].includes(key))) throw new TelegramApiAuthorityError(false);
-        used = true;
-        let invoked = false, returned = false;
-        const assertAuthority = () => { assertCurrent(); assertQuestion(); assertCurrent(); };
-        try {
-          assertTelegramApiCallAuthority(assertAuthority, false);
-          invoked = true;
-          // Exactly two wire arguments: native broker options are reconstructed there, never serialized here.
-          const result = await send("call", ["sendMessage", body], { assertAuthority }); returned = true;
-          assertTelegramApiCallAuthority(assertAuthority, true);
-          const record = asRecord(result), receipt = parseTelegramBusAttachmentPublicationReceipt(record[TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT]);
-          if (!receipt || receipt.nonce !== nonce || receipt.instanceId !== retained.registration.instanceId || receipt.registrationGeneration !== retained.registration.registrationGeneration ||
-            receipt.registrationIncarnation !== retained.registrationIncarnation || receipt.target.chatId !== target.chatId || receipt.target.threadId !== target.threadId || receipt.messageId !== record.message_id)
-            throw new TelegramApiCommitUnknownError("sendMessage", new Error("Attachment publication receipt is unavailable."));
-          return Object.freeze({ messageId: receipt.messageId, botId: receipt.botId });
-        } catch (error) {
-          if (!isTelegramApiCommitUnknownError(error) && (returned || invoked && !(error instanceof TelegramApiAuthorityError && !error.requestIssued) && !isTelegramApiRequestRejected(error, "sendMessage")))
-            throw new TelegramApiCommitUnknownError("sendMessage", error);
-          throw error;
-        }
-      } });
-    },
     captureArtifactTransport(rawTarget) {
       const target = { ...rawTarget }, direct = deps.ownsDirect(), nativeSend = deps.directRuntime.callArtifactBytes,
         reserveArtifact = deps.directRuntime.reserveArtifact, followerSend = deps.callFollowerApi;
@@ -696,11 +645,7 @@ export function createTelegramBusAwareApiRuntime(
         .callFollowerApi("call", ["setMyCommands", { commands }])
         .then(asBoolean);
     },
-    sendChatAction(
-      chatId: number,
-      action: string,
-      options?: { message_thread_id?: number },
-    ): Promise<boolean> {
+    sendChatAction(chatId, action, options) {
       return deps.ownsDirect()
         ? deps.directRuntime.sendChatAction(chatId, action, options)
         : sendTelegramFollowerChatAction(deps, chatId, action, options);

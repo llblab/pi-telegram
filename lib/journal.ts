@@ -77,8 +77,6 @@ const TELEGRAM_UPDATE_JOURNAL_MAX_BYTES = 32 * 1024 * 1024;
 const TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH = 128;
 export const TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH = 256;
 const TELEGRAM_UPDATE_JOURNAL_INPUT_BINDING_MAX_LENGTH = 256;
-const TELEGRAM_UPDATE_JOURNAL_INPUT_PROJECTION_HEADROOM_BYTES = 4 * 1024;
-const TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES = 64;
 const TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_ID_MAX_LENGTH = 128;
 const TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_TOKEN_MIN_LENGTH = 32;
 const TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_TOKEN_MAX_LENGTH = 256;
@@ -425,139 +423,6 @@ export interface TelegramUpdateJournalFailure {
 export type TelegramUpdateJournalOperatorDispositionAction =
   "retry" | "discard";
 
-export interface TelegramUpdateJournalLegacyCustodyEvidence {
-  updateId: number;
-  state: "retry-wait" | "failed";
-  attemptCount: number;
-  failedAtMs: number;
-  failureClass: string;
-  summary: string;
-  nextRetryAtMs?: number;
-  terminalAtMs?: number;
-  terminalReason?: string;
-  terminalFailureId?: string;
-  evidenceSha256: string;
-}
-
-export interface TelegramUpdateJournalLegacyCustodyCandidate {
-  updateId: number;
-  state: "retry-wait" | "failed";
-  attemptCount: number;
-  failureClass: string;
-  evidenceSha256: string;
-}
-
-function listTelegramUpdateJournalLegacyCustodyCandidates(
-  snapshot: Pick<TelegramUpdateJournalSnapshot, "entries">,
-): TelegramUpdateJournalLegacyCustodyCandidate[] {
-  return snapshot.entries
-    .flatMap((entry) => {
-      const evidence = createTelegramUpdateJournalLegacyCustodyEvidence(entry);
-      return evidence
-        ? [
-            {
-              updateId: evidence.updateId,
-              state: evidence.state,
-              attemptCount: evidence.attemptCount,
-              failureClass: evidence.failureClass,
-              evidenceSha256: evidence.evidenceSha256,
-            },
-          ]
-        : [];
-    })
-    .sort((left, right) => left.updateId - right.updateId);
-}
-
-export interface TelegramUpdateJournalLegacyCustodyDispositionAuthority {
-  version: 1;
-  dispositionId: string;
-  updateId: number;
-  evidenceSha256: string;
-  action: "requeue-v3" | "discard";
-  operatorAuthorityId: string;
-  authorizedAtMs: number;
-}
-
-export function createTelegramUpdateJournalLegacyCustodyEvidence(
-  entry: TelegramUpdateJournalEntry,
-): TelegramUpdateJournalLegacyCustodyEvidence | undefined {
-  if (
-    (entry.state !== "retry-wait" && entry.state !== "failed") ||
-    !entry.failure ||
-    entry.inputClaim ||
-    entry.inputProvenance
-  )
-    return undefined;
-  const base = {
-    updateId: entry.updateId,
-    state: entry.state,
-    attemptCount: entry.failure.attemptCount,
-    failedAtMs: entry.failure.failedAtMs,
-    failureClass: entry.failure.failureClass,
-    summary: entry.failure.summary,
-    ...(entry.nextRetryAtMs === undefined
-      ? {}
-      : { nextRetryAtMs: entry.nextRetryAtMs }),
-    ...(entry.terminalAtMs === undefined
-      ? {}
-      : { terminalAtMs: entry.terminalAtMs }),
-    ...(entry.terminalReason === undefined
-      ? {}
-      : { terminalReason: entry.terminalReason }),
-    ...(entry.terminalFailureId === undefined
-      ? {}
-      : { terminalFailureId: entry.terminalFailureId }),
-  };
-  return {
-    ...base,
-    evidenceSha256: createHash("sha256")
-      .update(JSON.stringify(base))
-      .digest("hex"),
-  };
-}
-
-export function normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority(
-  value: unknown,
-  expected: TelegramUpdateJournalLegacyCustodyEvidence,
-): TelegramUpdateJournalLegacyCustodyDispositionAuthority | undefined {
-  if (!isRecord(value)) return undefined;
-  const keys = [
-    "version",
-    "dispositionId",
-    "updateId",
-    "evidenceSha256",
-    "action",
-    "operatorAuthorityId",
-    "authorizedAtMs",
-  ];
-  if (
-    Object.keys(value).some((key) => !keys.includes(key)) ||
-    value.version !== 1 ||
-    !isBoundedString(
-      value.dispositionId,
-      TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH,
-    ) ||
-    value.updateId !== expected.updateId ||
-    value.evidenceSha256 !== expected.evidenceSha256 ||
-    (value.action !== "requeue-v3" && value.action !== "discard") ||
-    !isBoundedString(
-      value.operatorAuthorityId,
-      TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH,
-    ) ||
-    !isSafeNonNegativeInteger(value.authorizedAtMs)
-  )
-    return undefined;
-  return {
-    version: 1,
-    dispositionId: value.dispositionId,
-    updateId: expected.updateId,
-    evidenceSha256: expected.evidenceSha256,
-    action: value.action,
-    operatorAuthorityId: value.operatorAuthorityId,
-    authorizedAtMs: value.authorizedAtMs,
-  };
-}
-
 export interface TelegramUpdateJournalTerminalOperatorDisposition {
   failureId: string;
   updateId: number;
@@ -870,13 +735,6 @@ export interface TelegramUpdateJournalOperatorDispositionInput {
   action: TelegramUpdateJournalOperatorDispositionAction;
 }
 
-export interface TelegramUpdateJournalLegacyCustodyDispositionResult {
-  disposition: TelegramUpdateJournalLegacyCustodyDisposition;
-  duplicate: boolean;
-  entryCount: number;
-  serializedBytes: number;
-}
-
 export interface TelegramUpdateJournalOperatorDispositionResult {
   disposition: TelegramUpdateJournalTerminalOperatorDisposition;
   duplicate: boolean;
@@ -1057,13 +915,6 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
   applyOperatorDisposition(
     input: TelegramUpdateJournalOperatorDispositionInput,
   ): TelegramUpdateJournalOperatorDispositionResult;
-  /** Explicit operator-only exact v1 retry disposal; no execution, custody recovery or schema upgrade. */
-  discardRetryWait(
-    input: TelegramUpdateJournalPendingAbandonmentInput,
-  ): TelegramUpdateJournalOperatorDispositionResult;
-  applyLegacyCustodyDisposition(
-    authority: TelegramUpdateJournalLegacyCustodyDispositionAuthority,
-  ): TelegramUpdateJournalLegacyCustodyDispositionResult;
   offerQueuedHandoff(
     input: TelegramUpdateJournalQueueHandoffInput,
   ): TelegramUpdateJournalQueueHandoffOfferResult;
@@ -1140,10 +991,6 @@ export interface TelegramUpdateJournalStoreOptions {
   ) => TelegramProcessLiveness;
   /** Optional outer writer fence. Must authorize before source serialization/journal locking and must not perform journal I/O. */
   withWriterAdmission?: <T>(operation: () => T) => T;
-  /** Explicit operator authority for quarantined legacy retry/failure disposition. Production omission disables mutation. */
-  authorizeLegacyCustodyDisposition?: (
-    authority: TelegramUpdateJournalLegacyCustodyDispositionAuthority,
-  ) => boolean;
   /** Lock-only synchronous serialization, not source authorization or schema selection. Use the same config resource as admission hooks. */
   withSourceSerialization?: <T>(operation: () => T) => T;
   /** Opt-in strict consumption. Caller binds all gates to the same config resource and excludes other writers. */
@@ -1178,174 +1025,6 @@ export interface TelegramInputJournalSourceReference {
   tokenSha256: string;
   updateId: number;
 }
-
-export interface TelegramInputJournalReceipt extends TelegramInputJournalSourceReference {
-  owner: TelegramUpdateJournalQueueOwner;
-}
-
-export interface TelegramInputJournalReleaseResult {
-  released: boolean;
-  entryCount: number;
-  serializedBytes: number;
-}
-
-export interface TelegramInputJournalRecoveryInput {
-  receipt: TelegramInputJournalReceipt;
-  recoveryOwner: TelegramUpdateJournalQueueOwnerIdentity;
-}
-
-export interface TelegramInputJournalRecoveryResult {
-  status: "owner-alive" | "owner-unverifiable" | "unclaimed" | "recovered";
-  entryCount: number;
-  serializedBytes: number;
-}
-
-export interface TelegramInputJournalHandoffOfferInput {
-  receipt: TelegramInputJournalReceipt;
-  recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
-  handoffToken: string;
-}
-
-export interface TelegramInputJournalHandoffAcceptInput {
-  source: TelegramInputJournalSourceReference;
-  recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
-  handoffId: string;
-}
-
-export interface TelegramInputJournalHandoffCancelInput {
-  receipt: TelegramInputJournalReceipt;
-  recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
-  handoffId: string;
-}
-
-export interface TelegramInputJournalQueueInput {
-  queueKind: TelegramUpdateJournalQueueKind;
-  receiptId: string;
-  receipts: readonly TelegramInputJournalReceipt[];
-}
-
-export interface TelegramInputJournalQueueResult {
-  queued: boolean;
-  queueReceipt: TelegramUpdateJournalQueuedCompletion;
-  entryCount: number;
-  serializedBytes: number;
-}
-
-export interface TelegramInputJournalHandoffOfferResult {
-  source: TelegramInputJournalSourceReference;
-  handoff: TelegramUpdateJournalInputHandoff;
-  previousOwner: TelegramUpdateJournalQueueOwner;
-  duplicate: boolean;
-  entryCount: number;
-  serializedBytes: number;
-}
-
-export interface TelegramInputJournalHandoffAcceptResult {
-  handoffId: string;
-  previousOwner?: TelegramUpdateJournalQueueOwner;
-  receipt: TelegramInputJournalReceipt;
-  duplicate: boolean;
-  entryCount: number;
-  serializedBytes: number;
-}
-
-export interface TelegramInputJournalHandoffCancelResult {
-  handoffId: string;
-  previousOwner: TelegramUpdateJournalQueueOwner;
-  cancelled: boolean;
-  entryCount: number;
-  serializedBytes: number;
-}
-
-/** Native exact completion is exposed only by literal-v4 construction, never preparation/observation handles. */
-export type TelegramInputJournalStore<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> =
-  TelegramInputJournalStoreBase<V> & (V extends 4
-    ? Pick<TelegramUpdateJournalStore<V>, "completeQueuedExact" | "inspectSourceCompletion">
-    : {});
-
-interface TelegramInputJournalStoreBase<V extends TelegramUpdateJournalFile["version"]> {
-  /** V4-only immutable source evidence; every success requires current ready authority. */
-  pinPrivateTextReplyDestination(input: {
-    receipt: TelegramInputJournalReceipt;
-    expectedSource: TelegramUpdateJournalEntryDigest;
-    destination: TelegramJournalPrivateTextReplyDestination;
-    assertAuthority: () => void;
-  }): { pinned: boolean };
-  read: TelegramUpdateJournalStore<V>["read"];
-  appendBatch: TelegramUpdateJournalStore["appendBatch"];
-  listLegacyCustodyCandidates(): TelegramUpdateJournalLegacyCustodyCandidate[];
-  applyLegacyCustodyDisposition: TelegramUpdateJournalStore["applyLegacyCustodyDisposition"];
-  /** Removes vetoed input only; an absent ID inside the retained cursor is a no-op, not completion evidence. */
-  removeExcluded(
-    updateIds: readonly number[],
-  ): TelegramUpdateJournalRemoveResult;
-  acquireInput(input: {
-    updateId: number;
-    recipientBindingKey: string;
-    executionUpdate?: TelegramJournaledUpdate;
-  }): { acquired: boolean; receipt: TelegramInputJournalReceipt };
-  /** Returns this process's exact ready authority to the same unclaimed input. */
-  releaseInput(
-    receipt: TelegramInputJournalReceipt,
-  ): TelegramInputJournalReleaseResult;
-  /** Releases exact ready authority only after process-birth liveness proves its owner dead. */
-  recoverReadyInput(
-    input: TelegramInputJournalRecoveryInput,
-  ): TelegramInputJournalRecoveryResult;
-  /** Freezes exact ready donor authority around one persisted recipient offer. */
-  offerInputHandoff(
-    input: TelegramInputJournalHandoffOfferInput,
-  ): TelegramInputJournalHandoffOfferResult;
-  /** Replaces the offered donor with one exact ready recipient acquisition. */
-  acceptInputHandoff(
-    input: TelegramInputJournalHandoffAcceptInput,
-  ): TelegramInputJournalHandoffAcceptResult;
-  /** Unfreezes only the exact unaccepted donor offer. */
-  cancelInputHandoff(
-    input: TelegramInputJournalHandoffCancelInput,
-  ): TelegramInputJournalHandoffCancelResult;
-  /** Atomically replaces exact running raw acquisitions with one grouped Pi queue receipt. */
-  queueInputs(
-    input: TelegramInputJournalQueueInput,
-  ): TelegramInputJournalQueueResult;
-  completeQueued: TelegramUpdateJournalStore["completeQueued"];
-  discardQueued: TelegramUpdateJournalStore["discardQueued"];
-  recoverDeadQueueOwner: TelegramUpdateJournalStore["recoverDeadQueueOwner"];
-  offerQueuedHandoff: TelegramUpdateJournalStore["offerQueuedHandoff"];
-  acceptQueuedHandoff: TelegramUpdateJournalStore["acceptQueuedHandoff"];
-  cancelQueuedHandoff: TelegramUpdateJournalStore["cancelQueuedHandoff"];
-  /** One durable start transition, not proof that an external effect ran. Publication errors may be commit-unknown. */
-  startInput(
-    receipt: TelegramInputJournalReceipt,
-  ): { started: false } | { started: true; update: TelegramJournaledUpdate };
-  completeInput(
-    receipt: TelegramInputJournalReceipt,
-  ): TelegramUpdateJournalRemoveResult;
-}
-
-export interface TelegramInputJournalContext {
-  owner: TelegramUpdateJournalQueueOwnerIdentity;
-  recipientBindingKey: string;
-}
-
-export type TelegramInputJournalStoreOptions = Omit<
-  TelegramUpdateJournalStoreOptions,
-  "withPairedAdmission"
-> &
-  Required<
-    Pick<
-      TelegramUpdateJournalStoreOptions,
-      | "sourceAccess"
-      | "withSourceSerialization"
-      | "withPairingAdmission"
-      | "queueRuntimeIdentity"
-    >
-  > & {
-    /** Explicit storage selection only; never migrates an existing family. */
-    storageVersion?: 3;
-    /** Bound originating profile/token/session/recipient context, not transport role; undefined revokes acquisition/start/transfer. */
-    getInputContext: () => TelegramInputJournalContext | undefined;
-  };
 
 interface ReadTelegramUpdateJournalResult {
   file: TelegramUpdateJournalFile;
@@ -1622,29 +1301,6 @@ function isTelegramInputHandoffId(value: unknown): value is string {
   );
 }
 
-function createTelegramInputHandoffId(input: {
-  handoffToken: string;
-  journalBindingKey: string;
-  updateId: number;
-  donorOwner: TelegramUpdateJournalQueueOwner;
-  recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
-  recipientBindingKey: string;
-}): string {
-  return `input-handoff-${createHash("sha256")
-    .update(
-      JSON.stringify({
-        version: 1,
-        token: input.handoffToken,
-        source: input.journalBindingKey,
-        updateId: input.updateId,
-        donorOwner: input.donorOwner,
-        recipientOwner: input.recipientOwner,
-        recipientBindingKey: input.recipientBindingKey,
-      }),
-    )
-    .digest("hex")
-    .slice(0, 32)}`;
-}
 
 function validateJournalHandoff(
   value: unknown,
@@ -4599,7 +4255,6 @@ export interface TelegramUpdateJournalRuntimeBinding {
   journal: TelegramUpdateJournalStore;
   readForProtection?: () => {
     entries: readonly TelegramUpdateJournalEntry[];
-    exists: boolean;
   };
 }
 
@@ -4705,7 +4360,6 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(
         });
         return {
           entries: evidence.kind === "present" ? evidence.file.entries : [],
-          exists: evidence.kind === "present",
         };
       },
       journal: completionJournal
@@ -4842,57 +4496,6 @@ export function withTelegramResolvedUpdateJournalReference<T>(input: {
     { referenceClass: input.referenceClass, recoveryKey: binding.recoveryKey },
     () => input.operation(binding),
   );
-}
-
-type PrivateReplyJournal = Pick<TelegramInputJournalStore<4>, "read" | "acquireInput" | "pinPrivateTextReplyDestination">;
-
-interface PrivateTextReplySelection {
-  purpose: "private-text-reply-first-ready";
-  source: TelegramInputJournalSourceReference;
-  expectedPendingSource: TelegramUpdateJournalEntryDigest;
-  destination: TelegramJournalPrivateTextReplyDestination;
-  assertOriginal: () => void;
-}
-
-interface PrivateTextReplyPreparationScope {
-  readonly journal: PrivateReplyJournal;
-  readonly sourceIdentity: Readonly<Omit<TelegramInputJournalSourceReference, "updateId">>;
-  assertCurrent(): void;
-  selectPrivateTextReplyContext(journal: PrivateReplyJournal, selection: PrivateTextReplySelection): {
-    readonly context: TelegramInputJournalContext; assertCurrent(): void;
-  };
-}
-
-export interface TelegramPrivateTextReplyPreparationSource {
-  withScope<T>(updateId: number, operation: (scope: PrivateTextReplyPreparationScope) => T): T;
-}
-
-export interface TelegramPrivateTextReplyAcceptanceCandidate {
-  destination: TelegramJournalPrivateTextReplyDestination;
-  message: unknown;
-}
-
-export type TelegramPrivateTextReplyReceiverSelector = (
-  candidate: TelegramPrivateTextReplyAcceptanceCandidate, assertSource: () => void,
-) => Readonly<{ assertCurrent(): void }> | undefined;
-
-export interface TelegramV4InputCandidate {
-  readonly profile: string;
-  readonly botIdentity: Readonly<TelegramUpdateJournalBotIdentity>;
-  readonly sessionId: string;
-  readonly owner: Readonly<TelegramUpdateJournalQueueOwnerIdentity>;
-  readonly source: Readonly<TelegramInputJournalSourceReference>;
-  readonly expectedSource: Readonly<TelegramUpdateJournalEntryDigest>;
-  readonly entry: TelegramUpdateJournalEntry;
-}
-
-export type TelegramOrdinaryV4InputCandidate = TelegramV4InputCandidate;
-export type TelegramOrdinaryV4SelectionGuard = (candidate: TelegramOrdinaryV4InputCandidate) => void;
-
-function isPrivateFirstPreparationEntry(entry: TelegramUpdateJournalEntry): boolean {
-  return entry.state === "pending" && entry.preApprovalExcluded === false &&
-    !entry.inputClaim && !entry.inputProvenance && !entry.privateTextReply &&
-    !entry.queueOwner && !entry.queueHandoff && !entry.queueKind && !entry.queueReceiptId;
 }
 
 function validateQueuedReceiptObservation(
@@ -5399,13 +5002,6 @@ export function createTelegramJournalSourceSerialization(
     withTelegramFileTransaction(getTransactionPath(), operation);
 }
 
-export function createTelegramUpdateJournalStore(
-  options: TelegramUpdateJournalStoreOptions,
-): TelegramUpdateJournalStore {
-  // The core strictly validates the selected persisted version before every read.
-  return createJournalStoreCore(options).journal as TelegramUpdateJournalStore;
-}
-
 /** Exact unhanded queued receipt member: requested id, queue kind and owner identity. */
 function isExactQueuedReceiptEntry(
   entry: TelegramUpdateJournalEntry,
@@ -5423,101 +5019,68 @@ function isExactQueuedReceiptEntry(
   );
 }
 
-type OrdinaryAppendTicket = {
-  active: boolean;
-  poisoned: boolean;
-  captured?: ReadonlyMap<number, TelegramUpdateJournalEntryDigest>;
-  returned?: TelegramUpdateJournalAppendResult;
-};
+type TelegramJournalRunMutation = <T>(
+  operation: (read: () => ReadTelegramUpdateJournalResult) => T,
+) => T;
 
-function ordinaryV4EntryDigest(entry: TelegramUpdateJournalEntry, path: string): TelegramUpdateJournalEntryDigest {
-  return createTelegramUpdateJournalEntryDigest(validateJournalEntry(entry, path, 4));
+/** Store-owned scope, strict reads and the single publisher shared by the receipt, disposition and routing operations. */
+interface TelegramJournalOperationContext {
+  readonly path: string;
+  readonly profile: string;
+  readonly version:
+    | typeof TELEGRAM_UPDATE_JOURNAL_VERSION
+    | typeof TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION;
+  readonly expectedIdentity: TelegramUpdateJournalBotIdentity;
+  readonly maxBytes: number;
+  readonly maxEntries: number;
+  readonly sourceAccess: TelegramUpdateJournalStoreOptions["sourceAccess"];
+  readonly queueRuntimeIdentity: TelegramUpdateJournalStoreOptions["queueRuntimeIdentity"];
+  readonly getNowMs: () => number;
+  readonly getQueueProcessLiveness: typeof getTelegramProcessLiveness;
+  readonly onPublicationBoundary: TelegramUpdateJournalStoreOptions["onPublicationBoundary"];
+  readonly runMutation: TelegramJournalRunMutation;
+  /** Serialized like `runMutation` but outside the optional writer admission. */
+  readonly runMutationCore: TelegramJournalRunMutation;
+  readonly readCurrentStrict: (
+    allowReconciliation?: boolean,
+  ) => ReadTelegramUpdateJournalResult;
+  readonly publishMutation: (
+    current: ReadTelegramUpdateJournalResult,
+    entries: TelegramUpdateJournalEntry[],
+    contentChanged: boolean,
+    operatorDispositions?: TelegramUpdateJournalFile["operatorDispositions"],
+    acceptedThroughUpdateId?: number,
+    publicationBoundary?: TelegramUpdateJournalStoreOptions["onPublicationBoundary"],
+    sourceCompletions?: TelegramUpdateJournalFile["sourceCompletions"],
+  ) => { file: TelegramUpdateJournalFile; serializedBytes: number };
 }
 
-function createJournalStoreCore(
-  options: TelegramUpdateJournalStoreOptions,
-  getInputContext?: TelegramInputJournalStoreOptions["getInputContext"],
-  storageVersion: 3 | 4 = TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION,
-  observationVersion?: 4,
-  privateFirstPreparation?: () => { updateId: number; expectedPendingSource: TelegramUpdateJournalEntryDigest },
-  ordinaryAppendScope?: <T>(operation: () => T) => T,
-  inputAdmission?: () => { phase: "acquire" | "start" | "complete" | "accept"; updateId: number; expectedSource: TelegramUpdateJournalEntryDigest },
-  ordinaryQueue?: () => readonly TelegramUpdateJournalEntryDigest[],
-): { journal: TelegramUpdateJournalStore<TelegramUpdateJournalFile["version"]>; input?: TelegramInputJournalStore<TelegramUpdateJournalFile["version"]>;
-  completeInputAcknowledged?: (receipt: TelegramInputJournalReceipt) => ReturnType<TelegramInputJournalStore<4>["completeInput"]>;
-  getInputCompletionPublication?: () => Readonly<{ receipt: Readonly<TelegramInputJournalReceipt>; source: Readonly<TelegramUpdateJournalEntryDigest>; assertPublished(): void }> | undefined;
-  appendAcknowledged?: (updates: readonly TelegramJournaledUpdate[], cursor: number) => {
-    result: TelegramUpdateJournalAppendResult; captured: ReadonlyMap<number, TelegramUpdateJournalEntryDigest>;
-  } } {
-  const path = options.path;
-  const profile = options.profileName ?? TELEGRAM_DEFAULT_PROFILE_NAME;
-  if (!path) throw new Error("Telegram update journal path is required.");
-  if (!profile) throw new Error("Telegram update journal profile is required.");
-  const expectedIdentity = validateBotIdentity(options.botIdentity, path);
-  const queueRuntimeIdentity = options.queueRuntimeIdentity;
-  if (
-    queueRuntimeIdentity !== undefined &&
-    (!isBoundedString(
-      queueRuntimeIdentity.instanceId,
-      TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH,
-    ) ||
-      !isSafePositiveInteger(queueRuntimeIdentity.processId) ||
-      !isBoundedString(
-        queueRuntimeIdentity.processBirthId,
-        TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH,
-      ))
-  ) {
-    throw new Error(
-      "Telegram update journal queue process identity is invalid.",
-    );
-  }
-  const maxEntries = normalizeCapacityLimit(
-    options.maxEntries,
-    TELEGRAM_UPDATE_JOURNAL_MAX_ENTRIES,
-    "entry limit",
-  );
-  const maxBytes = normalizeCapacityLimit(
-    options.maxBytes,
-    TELEGRAM_UPDATE_JOURNAL_MAX_BYTES,
-    "byte limit",
-  );
-  const getNowMs = options.getNowMs ?? Date.now;
-  const onPublicationBoundary = options.onPublicationBoundary;
-  type InputCompletionTicket = { active: boolean; poisoned: boolean; returned?: ReturnType<TelegramInputJournalStore<4>["completeInput"]>;
-    receipt?: Readonly<TelegramInputJournalReceipt>; source?: Readonly<TelegramUpdateJournalEntryDigest> };
-  let completionInFlight: InputCompletionTicket | undefined, lastCompletion: InputCompletionTicket | undefined;
-  const workspaceAdmission = options.workspaceAdmission;
-  const withSourceSerialization = options.withSourceSerialization;
-  const sourceAccess = options.sourceAccess && {
-    directory: options.sourceAccess.directory,
-    limits: { ...options.sourceAccess.limits },
-  };
-  if (sourceAccess && !withSourceSerialization) {
-    throw new Error(
-      "Telegram journal source access requires source serialization.",
-    );
-  }
-  const withPairingAdmission = options.withPairingAdmission;
-  const withPairedAdmission = options.withPairedAdmission;
-  if (withPairingAdmission && withPairedAdmission) {
-    throw new Error("Telegram journal admission modes are mutually exclusive.");
-  }
-  if (observationVersion && (!sourceAccess || !withSourceSerialization || getInputContext))
-    throw new Error("Private source observation requires strict read-only construction.");
-  const version = observationVersion ?? (getInputContext
-    ? storageVersion
-    : withPairingAdmission
-      ? TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION
-      : TELEGRAM_UPDATE_JOURNAL_VERSION);
-  const notifyRecovery = (event: TelegramUpdateJournalRecoveryEvent): void => {
-    try {
-      options.onRecovery?.(event);
-    } catch {
-      // Recovery diagnostics must not break recovered journal authority.
-    }
-  };
-  const getQueueProcessLiveness =
-    options.getQueueProcessLiveness ?? getTelegramProcessLiveness;
+function createTelegramJournalQueueReceiptOperations(
+  context: TelegramJournalOperationContext,
+): Pick<
+  TelegramUpdateJournalStore<TelegramUpdateJournalFile["version"]>,
+  | "markQueued"
+  | "offerQueuedHandoff"
+  | "acceptQueuedHandoff"
+  | "cancelQueuedHandoff"
+  | "completeQueued"
+  | "completeQueuedExact"
+  | "discardQueued"
+  | "recoverDeadQueueOwner"
+  | "inspectQueuedReceipt"
+> {
+  const {
+    path,
+    queueRuntimeIdentity,
+    runMutation,
+    sourceAccess,
+    version,
+    publishMutation,
+    onPublicationBoundary,
+    getNowMs,
+    getQueueProcessLiveness,
+    runMutationCore,
+  } = context;
   const validateQueueHandoffInput = (
     input: TelegramUpdateJournalQueueHandoffInput,
     operation: "offer" | "accept" | "cancel",
@@ -5591,7 +5154,6 @@ function createJournalStoreCore(
       }),
     };
   };
-
   const getExactQueuedReceiptEntries = (
     current: ReadTelegramUpdateJournalResult,
     input: Pick<
@@ -5620,6 +5182,1906 @@ function createJournalStoreCore(
     }
     return receiptEntries;
   };
+  const completeQueued = (
+    receipts: readonly TelegramUpdateJournalQueuedCompletion[],
+    completionInput?: readonly TelegramUpdateJournalSourceCompletion[],
+    exact = false,
+  ): TelegramUpdateJournalRemoveResult =>
+    runMutation((readCurrent) => {
+      if (exact && !sourceAccess)
+        throw createJournalError(
+          "invalid",
+          path,
+          "source completion requires an exact source handle",
+        );
+      const completions = exact
+        ? validateJournalSourceCompletions(completionInput, path, version)
+        : undefined;
+      if (!Array.isArray(receipts) || receipts.length === 0)
+        throw createJournalError(
+          "invalid",
+          path,
+          "received no queued receipts to complete",
+        );
+      const current = readCurrent();
+      const receiptIds = new Set<string>(),
+        requestedUpdateIds = new Set<number>();
+      const queueGroups = new Map<string, TelegramUpdateJournalEntry[]>();
+      for (const entry of current.file.entries) {
+        if (!entry.queueReceiptId) continue;
+        const group = queueGroups.get(entry.queueReceiptId) ?? [];
+        group.push(entry);
+        queueGroups.set(entry.queueReceiptId, group);
+      }
+      for (const receipt of receipts) {
+        if (
+          (receipt.queueKind !== "prompt" && receipt.queueKind !== "control") ||
+          !isNonEmptyString(receipt.receiptId) ||
+          receiptIds.has(receipt.receiptId) ||
+          !Array.isArray(receipt.sourceUpdateIds) ||
+          receipt.sourceUpdateIds.length === 0
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received an invalid queued completion receipt",
+          );
+        }
+        receiptIds.add(receipt.receiptId);
+        const queueOwner = validateJournalQueueOwner(receipt.queueOwner, path);
+        if (
+          queueRuntimeIdentity &&
+          (queueOwner.instanceId !== queueRuntimeIdentity.instanceId ||
+            queueOwner.processId !== queueRuntimeIdentity.processId ||
+            queueOwner.processBirthId !== queueRuntimeIdentity.processBirthId)
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot complete foreign queue receipt ${receipt.receiptId}`,
+          );
+        }
+        const sourceUpdateIds = new Set<number>();
+        for (const updateId of receipt.sourceUpdateIds) {
+          if (
+            !isSafeNonNegativeInteger(updateId) ||
+            sourceUpdateIds.has(updateId) ||
+            requestedUpdateIds.has(updateId)
+          ) {
+            throw createJournalError(
+              "invalid",
+              path,
+              "received overlapping queued completion update ids",
+            );
+          }
+          sourceUpdateIds.add(updateId);
+          requestedUpdateIds.add(updateId);
+        }
+        const persistedReceiptEntries = queueGroups.get(receipt.receiptId) ?? [];
+        if (
+          persistedReceiptEntries.length !== sourceUpdateIds.size ||
+          persistedReceiptEntries.some(
+            (entry) =>
+              !sourceUpdateIds.has(entry.updateId) ||
+              entry.state !== "queued" ||
+              entry.queueKind !== receipt.queueKind ||
+              !entry.queueOwner ||
+              entry.queueHandoff !== undefined ||
+              !areTelegramUpdateJournalQueueOwnersEqual(
+                entry.queueOwner,
+                queueOwner,
+              ),
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot complete stale or foreign queue receipt ${receipt.receiptId}`,
+          );
+        }
+      }
+      const removedEntries = current.file.entries.filter((entry) =>
+        requestedUpdateIds.has(entry.updateId),
+      );
+      const removedUpdateIds = removedEntries.map((entry) => entry.updateId);
+      if (removedUpdateIds.length !== requestedUpdateIds.size)
+        throw createJournalError(
+          "conflict",
+          path,
+          "queued completion did not resolve every source update",
+        );
+      if (completions) {
+        const sources = new Map(
+          removedEntries.map((entry) => [
+            entry.updateId,
+            createTelegramUpdateJournalEntryDigest(entry).sourceSha256,
+          ]),
+        );
+        if (
+          completions.some(
+            (completion) =>
+              sources.get(completion.updateId) !== completion.sourceSha256,
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "queued completion source changed or belongs to another receipt",
+          );
+        }
+      }
+      const sourceCompletions = completions
+        ? [...(current.file.sourceCompletions ?? []), ...completions].sort(
+            (a, b) => a.updateId - b.updateId,
+          )
+        : current.file.sourceCompletions;
+      if (sourceCompletions?.length)
+        validateJournalSourceCompletions(sourceCompletions, path, version);
+      const published = publishMutation(
+        current,
+        current.file.entries.filter(
+          (entry) => !requestedUpdateIds.has(entry.updateId),
+        ),
+        true,
+        current.file.operatorDispositions,
+        current.file.acceptedThroughUpdateId,
+        onPublicationBoundary,
+        sourceCompletions,
+      );
+      return {
+        removedUpdateIds,
+        entryCount: published.file.entries.length,
+        serializedBytes: published.serializedBytes,
+        ...(completions
+          ? {
+              sourceCompletions: completions.map((completion) => ({
+                ...completion,
+              })),
+            }
+          : {}),
+      };
+    });
+  return {
+    markQueued(receipt) {
+      return runMutation((readCurrent) => {
+        if (
+          (receipt.queueKind !== "prompt" && receipt.queueKind !== "control") ||
+          !isNonEmptyString(receipt.receiptId) ||
+          !Array.isArray(receipt.sourceUpdateIds) ||
+          receipt.sourceUpdateIds.length === 0
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received an invalid queue receipt",
+          );
+        }
+        const requestedOwner = validateJournalQueueOwnerIdentity(
+          receipt.owner,
+          path,
+        );
+        if (
+          queueRuntimeIdentity &&
+          (requestedOwner.instanceId !== queueRuntimeIdentity.instanceId ||
+            requestedOwner.processId !== queueRuntimeIdentity.processId ||
+            requestedOwner.processBirthId !==
+              queueRuntimeIdentity.processBirthId)
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "cannot acquire a queue receipt for another runtime process generation",
+          );
+        }
+        const requestedIds = new Set<number>();
+        for (const updateId of receipt.sourceUpdateIds) {
+          if (
+            !isSafeNonNegativeInteger(updateId) ||
+            requestedIds.has(updateId)
+          ) {
+            throw createJournalError(
+              "invalid",
+              path,
+              "received invalid or duplicate queue receipt update ids",
+            );
+          }
+          requestedIds.add(updateId);
+        }
+        const current = readCurrent();
+        const existingReceiptEntries: TelegramUpdateJournalEntry[] = [];
+        const entriesById = new Map<number, TelegramUpdateJournalEntry>();
+        for (const entry of current.file.entries) {
+          entriesById.set(entry.updateId, entry);
+          if (entry.queueReceiptId === receipt.receiptId) {
+            existingReceiptEntries.push(entry);
+          }
+        }
+        const existingReceiptIds = new Set(
+          existingReceiptEntries.map((entry) => entry.updateId),
+        );
+        if (
+          existingReceiptIds.size > 0 &&
+          (existingReceiptIds.size !== requestedIds.size ||
+            [...existingReceiptIds].some(
+              (updateId) => !requestedIds.has(updateId),
+            ))
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `has a conflicting queue receipt ${receipt.receiptId}`,
+          );
+        }
+        let queueOwner = existingReceiptEntries[0]?.queueOwner;
+        if (existingReceiptEntries.length === 0) {
+          const acquiredAtMs = getNowMs();
+          if (!isSafeNonNegativeInteger(acquiredAtMs)) {
+            throw createJournalError(
+              "invalid",
+              path,
+              "received an invalid queue acquisition timestamp",
+            );
+          }
+          queueOwner = {
+            ...requestedOwner,
+            acquisitionId: randomUUID(),
+            acquiredAtMs,
+          };
+        }
+        const queuedUpdateIds: number[] = [];
+        const duplicateUpdateIds: number[] = [];
+        for (const updateId of receipt.sourceUpdateIds) {
+          const entry = entriesById.get(updateId);
+          if (!entry) {
+            throw createJournalError(
+              "conflict",
+              path,
+              `cannot queue missing update ${updateId}`,
+            );
+          }
+          if (entry.preApprovalExcluded) {
+            throw createJournalError(
+              "pairing-evidence",
+              path,
+              `cannot queue excluded update ${updateId}`,
+            );
+          }
+          if (entry.state === "queued") {
+            if (
+              entry.queueKind !== receipt.queueKind ||
+              entry.queueReceiptId !== receipt.receiptId
+            ) {
+              throw createJournalError(
+                "conflict",
+                path,
+                `update ${updateId} belongs to another queue receipt`,
+              );
+            }
+            duplicateUpdateIds.push(updateId);
+            continue;
+          }
+          if (entry.state === "failed") {
+            throw createJournalError(
+              "conflict",
+              path,
+              `cannot queue failed update ${updateId}`,
+            );
+          }
+          entriesById.set(updateId, {
+            updateId: entry.updateId,
+            update: entry.update,
+            admittedAtMs: entry.admittedAtMs,
+            ...(entry.preApprovalExcluded !== undefined
+              ? { preApprovalExcluded: entry.preApprovalExcluded }
+              : {}),
+            ...(entry.routingInput
+              ? { routingInput: { ...entry.routingInput } }
+              : {}),
+            ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
+            state: "queued",
+            queueKind: receipt.queueKind,
+            queueReceiptId: receipt.receiptId,
+            queueOwner: cloneJournalQueueOwner(queueOwner!),
+          });
+          queuedUpdateIds.push(updateId);
+        }
+        const contentChanged = queuedUpdateIds.length > 0;
+        const published = publishMutation(
+          current,
+          contentChanged
+            ? current.file.entries.map((entry) =>
+                entriesById.get(entry.updateId)!,
+              )
+            : current.file.entries,
+          contentChanged,
+        );
+        return {
+          queuedUpdateIds,
+          duplicateUpdateIds,
+          ...(queueOwner
+            ? { queueOwner: cloneJournalQueueOwner(queueOwner) }
+            : {}),
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    offerQueuedHandoff(input) {
+      return runMutation((readCurrent) => {
+        const { expectedOwner, recipientOwner, requestedIds, handoffId } =
+          validateQueueHandoffInput(input, "offer");
+        if (
+          isTelegramUpdateJournalQueueOwnerProcess(
+            expectedOwner,
+            recipientOwner,
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot hand queue receipt ${input.receiptId} to the same runtime process`,
+          );
+        }
+        const current = readCurrent();
+        const receiptEntries = getExactQueuedReceiptEntries(
+          current,
+          input,
+          requestedIds,
+        );
+        if (
+          receiptEntries.some(
+            (entry) =>
+              !entry.queueOwner ||
+              !areTelegramUpdateJournalQueueOwnersEqual(
+                entry.queueOwner,
+                expectedOwner,
+              ),
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot offer stale queue receipt ${input.receiptId}`,
+          );
+        }
+        const existingHandoff = receiptEntries[0]?.queueHandoff;
+        if (existingHandoff) {
+          if (
+            existingHandoff.handoffId !== handoffId ||
+            !isDeepStrictEqual(existingHandoff.recipientOwner, recipientOwner)
+          ) {
+            throw createJournalError(
+              "conflict",
+              path,
+              `queue receipt ${input.receiptId} already has another handoff offer`,
+            );
+          }
+          return {
+            handoff: cloneJournalQueueHandoff(existingHandoff),
+            previousOwner: cloneJournalQueueOwner(expectedOwner),
+            offeredUpdateIds: [...requestedIds].sort((a, b) => a - b),
+            duplicate: true,
+            entryCount: current.file.entries.length,
+            serializedBytes: current.serializedBytes,
+          };
+        }
+        const offeredAtMs = getNowMs();
+        if (!isSafeNonNegativeInteger(offeredAtMs)) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received an invalid queue handoff offer timestamp",
+          );
+        }
+        const handoff: TelegramUpdateJournalQueueHandoff = {
+          handoffId,
+          offeredAtMs,
+          recipientOwner,
+        };
+        const published = publishMutation(
+          current,
+          current.file.entries.map((entry) =>
+            requestedIds.has(entry.updateId)
+              ? { ...entry, queueHandoff: cloneJournalQueueHandoff(handoff) }
+              : entry,
+          ),
+          true,
+        );
+        return {
+          handoff: cloneJournalQueueHandoff(handoff),
+          previousOwner: cloneJournalQueueOwner(expectedOwner),
+          offeredUpdateIds: [...requestedIds].sort((a, b) => a - b),
+          duplicate: false,
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    acceptQueuedHandoff(input) {
+      return runMutation((readCurrent) => {
+        const { expectedOwner, recipientOwner, requestedIds, handoffId } =
+          validateQueueHandoffInput(input, "accept");
+        const current = readCurrent();
+        const receiptEntries = getExactQueuedReceiptEntries(
+          current,
+          input,
+          requestedIds,
+        );
+        const existingOwner = receiptEntries[0]?.queueOwner;
+        if (
+          existingOwner &&
+          existingOwner.handoffId === handoffId &&
+          isTelegramUpdateJournalQueueOwnerProcess(
+            existingOwner,
+            recipientOwner,
+          )
+        ) {
+          if (
+            receiptEntries.some(
+              (entry) =>
+                !entry.queueOwner ||
+                !areTelegramUpdateJournalQueueOwnersEqual(
+                  entry.queueOwner,
+                  existingOwner,
+                ) ||
+                entry.queueHandoff !== undefined,
+            )
+          ) {
+            throw createJournalError(
+              "conflict",
+              path,
+              `queue receipt ${input.receiptId} has inconsistent accepted handoff authority`,
+            );
+          }
+          return {
+            handoffId,
+            queueOwner: cloneJournalQueueOwner(existingOwner),
+            acceptedUpdateIds: [...requestedIds].sort((a, b) => a - b),
+            duplicate: true,
+            entryCount: current.file.entries.length,
+            serializedBytes: current.serializedBytes,
+          };
+        }
+        if (
+          receiptEntries.some(
+            (entry) =>
+              !entry.queueOwner ||
+              !areTelegramUpdateJournalQueueOwnersEqual(
+                entry.queueOwner,
+                expectedOwner,
+              ) ||
+              entry.queueHandoff?.handoffId !== handoffId ||
+              !isDeepStrictEqual(
+                entry.queueHandoff.recipientOwner,
+                recipientOwner,
+              ),
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot accept stale or unauthenticated queue handoff ${input.receiptId}`,
+          );
+        }
+        const acquiredAtMs = getNowMs();
+        if (!isSafeNonNegativeInteger(acquiredAtMs)) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received an invalid queue handoff acquisition timestamp",
+          );
+        }
+        const queueOwner: TelegramUpdateJournalQueueOwner = {
+          ...recipientOwner,
+          acquisitionId: randomUUID(),
+          acquiredAtMs,
+          handoffId,
+        };
+        const published = publishMutation(
+          current,
+          current.file.entries.map((entry) =>
+            requestedIds.has(entry.updateId)
+              ? {
+                  updateId: entry.updateId,
+                  update: entry.update,
+                  admittedAtMs: entry.admittedAtMs,
+                  ...(entry.preApprovalExcluded !== undefined
+                    ? { preApprovalExcluded: entry.preApprovalExcluded }
+                    : {}),
+                  ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
+                  state: "queued" as const,
+                  queueKind: input.queueKind,
+                  queueReceiptId: input.receiptId,
+                  queueOwner: cloneJournalQueueOwner(queueOwner),
+                  ...(entry.inputProvenance
+                    ? {
+                        inputProvenance: structuredClone(entry.inputProvenance),
+                      }
+                    : {}),
+                }
+              : entry,
+          ),
+          true,
+        );
+        return {
+          handoffId,
+          previousOwner: cloneJournalQueueOwner(expectedOwner),
+          queueOwner: cloneJournalQueueOwner(queueOwner),
+          acceptedUpdateIds: [...requestedIds].sort((a, b) => a - b),
+          duplicate: false,
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    cancelQueuedHandoff(input) {
+      return runMutation((readCurrent) => {
+        const { expectedOwner, recipientOwner, requestedIds, handoffId } =
+          validateQueueHandoffInput(input, "cancel");
+        const current = readCurrent();
+        const receiptEntries = getExactQueuedReceiptEntries(
+          current,
+          input,
+          requestedIds,
+        );
+        if (
+          receiptEntries.some(
+            (entry) =>
+              !entry.queueOwner ||
+              !areTelegramUpdateJournalQueueOwnersEqual(
+                entry.queueOwner,
+                expectedOwner,
+              ),
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot cancel stale queue handoff ${input.receiptId}`,
+          );
+        }
+        const existingHandoff = receiptEntries[0]?.queueHandoff;
+        if (!existingHandoff) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot cancel missing queue handoff offer ${input.receiptId}`,
+          );
+        }
+        if (
+          existingHandoff.handoffId !== handoffId ||
+          !isDeepStrictEqual(existingHandoff.recipientOwner, recipientOwner)
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot cancel another queue handoff offer ${input.receiptId}`,
+          );
+        }
+        const published = publishMutation(
+          current,
+          current.file.entries.map((entry) => {
+            if (!requestedIds.has(entry.updateId)) return entry;
+            const { queueHandoff: _queueHandoff, ...retained } = entry;
+            return retained;
+          }),
+          true,
+        );
+        return {
+          handoffId,
+          previousOwner: cloneJournalQueueOwner(expectedOwner),
+          cancelledUpdateIds: [...requestedIds].sort((a, b) => a - b),
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    completeQueued(receipts) {
+      return completeQueued(receipts);
+    },
+    completeQueuedExact(receipts, completions) {
+      return completeQueued(receipts, completions, true);
+    },
+    discardQueued(input) {
+      return runMutation((readCurrent) => {
+        if (
+          (input.queueKind !== "prompt" && input.queueKind !== "control") ||
+          !isNonEmptyString(input.receiptId) ||
+          !Array.isArray(input.sourceUpdateIds) ||
+          input.sourceUpdateIds.length === 0
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received an invalid queue discard",
+          );
+        }
+        const expectedOwner = validateJournalQueueOwner(
+          input.expectedOwner,
+          path,
+        );
+        if (
+          queueRuntimeIdentity &&
+          (expectedOwner.instanceId !== queueRuntimeIdentity.instanceId ||
+            expectedOwner.processId !== queueRuntimeIdentity.processId ||
+            expectedOwner.processBirthId !==
+              queueRuntimeIdentity.processBirthId)
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot discard foreign queue receipt ${input.receiptId}`,
+          );
+        }
+        const requestedIds = new Set<number>();
+        for (const updateId of input.sourceUpdateIds) {
+          if (
+            !isSafeNonNegativeInteger(updateId) ||
+            requestedIds.has(updateId)
+          ) {
+            throw createJournalError(
+              "invalid",
+              path,
+              "received invalid queue discard update ids",
+            );
+          }
+          requestedIds.add(updateId);
+        }
+        const current = readCurrent();
+        const receiptEntries = current.file.entries.filter(
+          (entry) => entry.queueReceiptId === input.receiptId,
+        );
+        if (
+          receiptEntries.length !== requestedIds.size ||
+          receiptEntries.some(
+            (entry) =>
+              !isExactQueuedReceiptEntry(
+                entry,
+                requestedIds,
+                input.queueKind,
+                expectedOwner,
+              ),
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot discard stale queue receipt ${input.receiptId}`,
+          );
+        }
+        const removedUpdateIds = [...requestedIds].sort((a, b) => a - b);
+        const published = publishMutation(
+          current,
+          current.file.entries.filter(
+            (entry) => !requestedIds.has(entry.updateId),
+          ),
+          true,
+        );
+        return {
+          previousOwner: cloneJournalQueueOwner(expectedOwner),
+          removedUpdateIds,
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    recoverDeadQueueOwner(input) {
+      return runMutation((readCurrent) => {
+        if (!getQueueProcessLiveness) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "cannot recover queue authority without a process-liveness proof",
+          );
+        }
+        const deadOwner = validateJournalQueueOwner(input.deadOwner, path);
+        let ownerLiveness: TelegramProcessLiveness;
+        try {
+          ownerLiveness = getQueueProcessLiveness({
+            processId: deadOwner.processId,
+            processBirthId: deadOwner.processBirthId,
+          });
+        } catch (error) {
+          throw createJournalError(
+            "io",
+            path,
+            "could not prove queued owner liveness",
+            error,
+          );
+        }
+        const recoveryOwner = validateJournalQueueOwnerIdentity(
+          input.recoveryOwner,
+          path,
+        );
+        if (
+          queueRuntimeIdentity &&
+          (recoveryOwner.instanceId !== queueRuntimeIdentity.instanceId ||
+            recoveryOwner.processId !== queueRuntimeIdentity.processId ||
+            recoveryOwner.processBirthId !==
+              queueRuntimeIdentity.processBirthId)
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot recover queue receipt ${input.receiptId} for another runtime`,
+          );
+        }
+        const requestedIds = new Set<number>();
+        for (const updateId of input.sourceUpdateIds) {
+          if (
+            !isSafeNonNegativeInteger(updateId) ||
+            requestedIds.has(updateId)
+          ) {
+            throw createJournalError(
+              "invalid",
+              path,
+              "received invalid queue recovery update ids",
+            );
+          }
+          requestedIds.add(updateId);
+        }
+        const current = readCurrent();
+        const receiptEntries = current.file.entries.filter(
+          (entry) => entry.queueReceiptId === input.receiptId,
+        );
+        if (
+          (input.queueKind !== "prompt" && input.queueKind !== "control") ||
+          !isNonEmptyString(input.receiptId) ||
+          requestedIds.size === 0 ||
+          receiptEntries.length !== requestedIds.size ||
+          receiptEntries.some(
+            (entry) =>
+              !isExactQueuedReceiptEntry(
+                entry,
+                requestedIds,
+                input.queueKind,
+                deadOwner,
+              ),
+          )
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot recover stale queue receipt ${input.receiptId}`,
+          );
+        }
+        if (ownerLiveness !== "dead") {
+          return {
+            status:
+              ownerLiveness === "alive"
+                ? ("owner-alive" as const)
+                : ("owner-unverifiable" as const),
+            previousOwner: cloneJournalQueueOwner(deadOwner),
+            recoveredUpdateIds: [] as [],
+            entryCount: current.file.entries.length,
+            serializedBytes: current.serializedBytes,
+          };
+        }
+        const recoveredUpdateIds = [...requestedIds].sort((a, b) => a - b);
+        const published = publishMutation(
+          current,
+          current.file.entries.filter(
+            (entry) => !requestedIds.has(entry.updateId),
+          ),
+          true,
+        );
+        return {
+          status: "recovered" as const,
+          previousOwner: cloneJournalQueueOwner(deadOwner),
+          recoveredUpdateIds,
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    inspectQueuedReceipt(expected) {
+      return runMutationCore((readCurrent) => {
+        if (
+          !sourceAccess ||
+          !isTelegramUpdateJournalLegacyFamilyVersion(version)
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "queue receipt observation requires an exact legacy v1 source handle",
+          );
+        }
+        const queueOwner = validateQueuedReceiptObservation(expected, path);
+        const current = readCurrent();
+        return inspectJournalQueuedReceipt(
+          current.file,
+          { ...expected, queueOwner },
+          path,
+        );
+      });
+    },
+  };
+}
+
+function createTelegramJournalDispositionOperations(
+  context: TelegramJournalOperationContext,
+): Pick<
+  TelegramUpdateJournalStore<TelegramUpdateJournalFile["version"]>,
+  | "markExecutionFailure"
+  | "applyOperatorDisposition"
+  | "inspectAbandonedPending"
+  | "inspectPendingRetention"
+  | "abandonPending"
+> {
+  const {
+    runMutation,
+    path,
+    publishMutation,
+    getNowMs,
+    version,
+    sourceAccess,
+    readCurrentStrict,
+    profile,
+    expectedIdentity,
+    maxBytes,
+    onPublicationBoundary,
+  } = context;
+
+  return {
+    markExecutionFailure(input) {
+      return runMutation((readCurrent) => {
+        if (
+          !isSafeNonNegativeInteger(input.updateId) ||
+          !isSafeNonNegativeInteger(input.expectedAttemptCount) ||
+          !isSafeNonNegativeInteger(input.failedAtMs) ||
+          !isBoundedString(
+            input.failureClass,
+            TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH,
+          ) ||
+          !isBoundedString(
+            input.summary,
+            TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH,
+          ) ||
+          (input.disposition !== "retry-wait" && input.disposition !== "failed")
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received invalid execution failure metadata",
+          );
+        }
+        if (
+          input.disposition === "retry-wait" &&
+          (!isSafeNonNegativeInteger(input.nextRetryAtMs) ||
+            input.nextRetryAtMs < input.failedAtMs ||
+            input.terminalReason !== undefined)
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received invalid retry-wait disposition",
+          );
+        }
+        if (
+          input.disposition === "failed" &&
+          (!isBoundedString(
+            input.terminalReason,
+            TELEGRAM_UPDATE_JOURNAL_TERMINAL_REASON_MAX_LENGTH,
+          ) ||
+            input.nextRetryAtMs !== undefined)
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received invalid terminal failure disposition",
+          );
+        }
+        const current = readCurrent();
+        const entry = current.file.entries.find(
+          (candidate) => candidate.updateId === input.updateId,
+        );
+        if (!entry) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot fail missing update ${input.updateId}`,
+          );
+        }
+        if (entry.state !== "pending" && entry.state !== "retry-wait") {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot fail ${entry.state} update ${input.updateId}`,
+          );
+        }
+        const previousAttemptCount = entry.failure?.attemptCount ?? 0;
+        if (previousAttemptCount !== input.expectedAttemptCount) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `update ${input.updateId} execution attempt changed`,
+          );
+        }
+        const failure: TelegramUpdateJournalFailure = {
+          attemptCount: previousAttemptCount + 1,
+          failedAtMs: input.failedAtMs,
+          failureClass: input.failureClass,
+          summary: input.summary,
+        };
+        const terminalFailureId =
+          input.disposition === "failed"
+            ? createTelegramUpdateTerminalFailureId({
+                updateId: entry.updateId,
+                attemptCount: failure.attemptCount,
+                failedAtMs: failure.failedAtMs,
+                failureClass: failure.failureClass,
+                terminalAtMs: input.failedAtMs,
+                terminalReason: input.terminalReason!,
+              })
+            : undefined;
+        const nextEntry: TelegramUpdateJournalEntry = {
+          updateId: entry.updateId,
+          update: entry.update,
+          admittedAtMs: entry.admittedAtMs,
+          ...(entry.routingInput
+            ? { routingInput: { ...entry.routingInput } }
+            : {}),
+          ...(entry.preApprovalExcluded !== undefined
+            ? { preApprovalExcluded: entry.preApprovalExcluded }
+            : {}),
+          ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
+          state: input.disposition,
+          failure,
+          ...(input.disposition === "retry-wait"
+            ? { nextRetryAtMs: input.nextRetryAtMs! }
+            : {
+                terminalAtMs: input.failedAtMs,
+                terminalReason: input.terminalReason!,
+                terminalFailureId: terminalFailureId!,
+              }),
+        };
+        const published = publishMutation(
+          current,
+          current.file.entries.map((candidate) =>
+            candidate.updateId === input.updateId ? nextEntry : candidate,
+          ),
+          true,
+        );
+        return {
+          entry: cloneEntry(nextEntry),
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    applyOperatorDisposition(input) {
+      return runMutation((readCurrent) => {
+        if (
+          !isSafeNonNegativeInteger(input.updateId) ||
+          !isBoundedString(
+            input.failureId,
+            TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH,
+          ) ||
+          (input.action !== "retry" && input.action !== "discard")
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received an invalid operator disposition",
+          );
+        }
+        const current = readCurrent();
+        const existingDisposition = current.file.operatorDispositions?.find(
+          (candidate) => candidate.failureId === input.failureId,
+        );
+        if (existingDisposition) {
+          if ("dispositionKind" in existingDisposition)
+            throw createJournalError(
+              "conflict",
+              path,
+              `terminal failure ${input.failureId} collides with legacy custody authority`,
+            );
+          if (
+            existingDisposition.updateId !== input.updateId ||
+            existingDisposition.action !== input.action
+          ) {
+            throw createJournalError(
+              "conflict",
+              path,
+              `terminal failure ${input.failureId} already has another operator disposition`,
+            );
+          }
+          return {
+            disposition: { ...existingDisposition },
+            duplicate: true,
+            entryCount: current.file.entries.length,
+            serializedBytes: current.serializedBytes,
+          };
+        }
+        const entry = current.file.entries.find(
+          (candidate) => candidate.updateId === input.updateId,
+        );
+        if (
+          entry?.state !== "failed" ||
+          !entry.failure ||
+          entry.terminalAtMs === undefined ||
+          !entry.terminalReason ||
+          entry.terminalFailureId !== input.failureId
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            `cannot apply a stale disposition to terminal failure ${input.failureId}`,
+          );
+        }
+        const nowMs = getNowMs();
+        if (!isSafeNonNegativeInteger(nowMs)) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "received an invalid operator disposition timestamp",
+          );
+        }
+        const disposition: TelegramUpdateJournalOperatorDisposition = {
+          failureId: entry.terminalFailureId,
+          updateId: entry.updateId,
+          action: input.action,
+          committedAtMs: Math.max(nowMs, entry.terminalAtMs),
+          attemptCount: entry.failure.attemptCount,
+          failureClass: entry.failure.failureClass,
+          terminalAtMs: entry.terminalAtMs,
+          terminalReason: entry.terminalReason,
+        };
+        const nextEntries =
+          input.action === "retry"
+            ? current.file.entries.map((candidate) =>
+                candidate.updateId === entry.updateId
+                  ? {
+                      updateId: entry.updateId,
+                      update: entry.update,
+                      admittedAtMs: entry.admittedAtMs,
+                      ...(entry.preApprovalExcluded !== undefined
+                        ? { preApprovalExcluded: entry.preApprovalExcluded }
+                        : {}),
+                      ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
+                      state: "retry-wait" as const,
+                      failure: entry.failure,
+                      nextRetryAtMs: disposition.committedAtMs,
+                    }
+                  : candidate,
+              )
+            : current.file.entries.filter(
+                (candidate) => candidate.updateId !== entry.updateId,
+              );
+        const published = publishMutation(current, nextEntries, true, [
+          ...(current.file.operatorDispositions ?? []),
+          disposition,
+        ]);
+        return {
+          disposition: { ...disposition },
+          duplicate: false,
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+    inspectAbandonedPending(updateId) {
+      return runMutation((readCurrent) => {
+        if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
+          throw createJournalError(
+            "unsupported-version",
+            path,
+            "abandonment inspection requires the legacy v1 source",
+          );
+        }
+        if (!isSafeNonNegativeInteger(updateId))
+          throw createJournalError(
+            "invalid",
+            path,
+            "invalid abandonment update id",
+          );
+        // Inspection never repairs or quarantines source evidence.
+        const current = sourceAccess ? readCurrent() : readCurrentStrict(false);
+        const matches = (current.file.operatorDispositions ?? []).filter(
+          (item) => item.updateId === updateId,
+        );
+        const disposition = matches[0];
+        if (
+          matches.length !== 1 ||
+          !disposition ||
+          !("dispositionKind" in disposition) ||
+          disposition.dispositionKind !== "legacy-custody" ||
+          disposition.action !== "discard" ||
+          disposition.failureId !== `abandon-${disposition.evidenceSha256}` ||
+          current.file.entries.some((entry) => entry.updateId === updateId)
+        )
+          return undefined;
+        const journalBindingKey = createTelegramUpdateJournalBindingKey({
+          path,
+          profileName: profile,
+          botIdentity: expectedIdentity,
+        });
+        const retainedPath = join(
+          `${path}.retained`,
+          `${disposition.failureId}.json`,
+        );
+        let stat;
+        try {
+          stat = lstatSync(retainedPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT")
+            throw createJournalError(
+              "conflict",
+              retainedPath,
+              "committed abandonment lost its retained input",
+            );
+          throw error;
+        }
+        if (
+          !stat.isFile() ||
+          stat.isSymbolicLink() ||
+          stat.size > maxBytes + 4096
+        ) {
+          throw createJournalError(
+            "invalid",
+            retainedPath,
+            "retained input is not a bounded regular file",
+          );
+        }
+        const parsed: unknown = JSON.parse(readFileSync(retainedPath, "utf8"));
+        if (!isRecord(parsed))
+          throw createJournalError(
+            "invalid",
+            retainedPath,
+            "retained input is not an evidence record",
+          );
+        const entry = validateJournalEntry(parsed.entry, retainedPath, version);
+        const reference = createPendingRetentionReference({
+          path,
+          journalBindingKey,
+          entry,
+          maxBytes,
+        });
+        const retained = reference.read();
+        if (
+          entry.updateId !== updateId ||
+          reference.retainedPath !== retainedPath ||
+          !isDeepStrictEqual(retained?.requestedDisposition, disposition)
+        ) {
+          throw createJournalError(
+            "conflict",
+            retainedPath,
+            "retained input does not match committed abandonment",
+          );
+        }
+        const originalTarget = projectCommittedAbandonmentTarget(entry, disposition.operatorAuthorityId);
+        return {
+          journalBindingKey,
+          updateId,
+          retainedPath,
+          operatorAuthorityId: disposition.operatorAuthorityId,
+          ...(originalTarget ? { originalTarget } : {}),
+        };
+      });
+    },
+    inspectPendingRetention(entry) {
+      return runMutation(() => {
+        if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
+          throw createJournalError(
+            "unsupported-version",
+            path,
+            "pending retention requires the legacy v1 source",
+          );
+        }
+        const expected = validateJournalEntry(entry, path, version);
+        if (expected.state !== "pending")
+          throw createJournalError(
+            "conflict",
+            path,
+            "retention inspection requires a pending source",
+          );
+        const journalBindingKey = createTelegramUpdateJournalBindingKey({
+          path,
+          profileName: profile,
+          botIdentity: expectedIdentity,
+        });
+        const reference = createPendingRetentionReference({
+          path,
+          journalBindingKey,
+          entry: expected,
+          maxBytes,
+        });
+        const retained = reference.read();
+        return retained
+          ? {
+              journalBindingKey,
+              retainedPath: reference.retainedPath,
+              requestedDisposition: retained.requestedDisposition,
+            }
+          : undefined;
+      });
+    },
+    abandonPending(input) {
+      return runMutation((readCurrent) => {
+        if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
+          throw createJournalError(
+            "unsupported-version",
+            path,
+            "pending abandonment requires the legacy v1 source",
+          );
+        }
+        const journalBindingKey = createTelegramUpdateJournalBindingKey({
+          path,
+          profileName: profile,
+          botIdentity: expectedIdentity,
+        });
+        if (input.journalBindingKey !== journalBindingKey) {
+          throw createJournalError(
+            "identity-mismatch",
+            path,
+            "pending abandonment belongs to another source",
+          );
+        }
+        if (
+          !isBoundedString(
+            input.operatorAuthorityId,
+            TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH,
+          ) ||
+          !input.operatorAuthorityId.trim() ||
+          typeof input.isCurrent !== "function"
+        ) {
+          throw createJournalError(
+            "invalid",
+            path,
+            "pending abandonment requires explicit operator authority",
+          );
+        }
+        const assertCurrent = () => {
+          if (!input.isCurrent())
+            throw createJournalError(
+              "conflict",
+              path,
+              "pending abandonment lost authority",
+            );
+        };
+        assertCurrent();
+        const expected = validateJournalEntry(input.entry, path, version);
+        if (
+          expected.state !== "pending" ||
+          expected.inputClaim ||
+          expected.inputProvenance ||
+          expected.queueOwner ||
+          expected.queueHandoff ||
+          expected.queueReceiptId ||
+          expected.failure
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "only an exact unclaimed pending source may be abandoned",
+          );
+        }
+        // Never repair/quarantine source evidence while deciding an operator cancellation.
+        const readStrict = sourceAccess
+          ? readCurrent
+          : () => readCurrentStrict(false);
+        const current = readStrict();
+        const {
+          evidenceSha256,
+          failureId,
+          retainedPath,
+          read: readRetention,
+        } = createPendingRetentionReference({
+          path,
+          journalBindingKey,
+          entry: expected,
+          maxBytes,
+        });
+        const existing = current.file.operatorDispositions?.find(
+          (item) =>
+            item.failureId === failureId || item.updateId === expected.updateId,
+        );
+        const currentEntry = current.file.entries.find(
+          (entry) => entry.updateId === expected.updateId,
+        );
+        const assertRetention = (
+          retained: TelegramUpdateJournalRetainedInput | undefined,
+          disposition: TelegramUpdateJournalLegacyCustodyDisposition,
+        ): void => {
+          if (
+            !retained ||
+            !isDeepStrictEqual(retained.requestedDisposition, disposition)
+          ) {
+            throw createJournalError(
+              "conflict",
+              retainedPath,
+              "retained input does not match abandonment evidence",
+            );
+          }
+        };
+        if (existing) {
+          if (
+            currentEntry ||
+            !("dispositionKind" in existing) ||
+            existing.dispositionKind !== "legacy-custody" ||
+            existing.failureId !== failureId ||
+            existing.action !== "discard" ||
+            existing.evidenceSha256 !== evidenceSha256
+          ) {
+            throw createJournalError(
+              "conflict",
+              path,
+              "pending source already has another disposition",
+            );
+          }
+          assertRetention(readRetention(), existing);
+          assertCurrent();
+          return {
+            disposition: existing,
+            retainedPath,
+            duplicate: true,
+            entryCount: current.file.entries.length,
+            serializedBytes: current.serializedBytes,
+          };
+        }
+        if (!currentEntry || !isDeepStrictEqual(currentEntry, expected)) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "pending source changed before abandonment",
+          );
+        }
+        const nowMs = getNowMs();
+        if (!isSafeNonNegativeInteger(nowMs))
+          throw createJournalError(
+            "invalid",
+            path,
+            "invalid abandonment timestamp",
+          );
+        const retained = readRetention();
+        let disposition: TelegramUpdateJournalLegacyCustodyDisposition;
+        if (retained) {
+          disposition = retained.requestedDisposition;
+        } else {
+          // Reuse the existing legacy discard tombstone so older v1 readers also refuse replay.
+          // This is an operator disposition, not a fabricated execution failure or completion.
+          disposition = {
+            dispositionKind: "legacy-custody",
+            failureId,
+            updateId: expected.updateId,
+            action: "discard",
+            committedAtMs: nowMs,
+            evidenceSha256,
+            operatorAuthorityId: input.operatorAuthorityId,
+            authorizedAtMs: nowMs,
+          };
+          const copy: TelegramUpdateJournalRetainedInput = {
+            version: 1,
+            kind: "pending-input-retention",
+            journalBindingKey,
+            entry: expected,
+            requestedDisposition: disposition,
+          };
+          writeJournalFile(
+            retainedPath,
+            `${JSON.stringify(copy)}\n`,
+            (boundary, target) => {
+              onPublicationBoundary?.(boundary, target);
+              assertCurrent();
+            },
+          );
+        }
+        assertCurrent();
+        assertRetention(readRetention(), disposition);
+        const committed = (snapshot: ReadTelegramUpdateJournalResult) =>
+          !snapshot.file.entries.some(
+            (entry) => entry.updateId === expected.updateId,
+          ) &&
+          snapshot.file.operatorDispositions?.some((item) =>
+            isDeepStrictEqual(item, disposition),
+          );
+        try {
+          const published = publishMutation(
+            current,
+            current.file.entries.filter(
+              (entry) => entry.updateId !== expected.updateId,
+            ),
+            true,
+            [...(current.file.operatorDispositions ?? []), disposition],
+            current.file.acceptedThroughUpdateId,
+            (boundary, target) => {
+              onPublicationBoundary?.(boundary, target);
+              assertCurrent();
+            },
+          );
+          return {
+            disposition,
+            retainedPath,
+            duplicate: false,
+            entryCount: published.file.entries.length,
+            serializedBytes: published.serializedBytes,
+          };
+        } catch (error) {
+          // A segment may be durable even if later snapshot compaction failed.
+          // Only exact read-back can turn that unknown acknowledgement into success.
+          let observed: ReadTelegramUpdateJournalResult;
+          try {
+            observed = readStrict();
+          } catch {
+            throw error;
+          }
+          if (!committed(observed)) throw error;
+          assertRetention(readRetention(), disposition);
+          return {
+            disposition,
+            retainedPath,
+            duplicate: false,
+            entryCount: observed.file.entries.length,
+            serializedBytes: observed.serializedBytes,
+          };
+        }
+      });
+    },
+  };
+}
+
+/** Private-v1 chooser input lifetime: arm, select and the fixed-deadline donor discard. */
+function createTelegramJournalRoutingInputs(
+  context: TelegramJournalOperationContext,
+): NonNullable<TelegramUpdateJournalStore["routingInputs"]> {
+  const {
+    runMutation,
+    version,
+    path,
+    profile,
+    expectedIdentity,
+    maxEntries,
+    sourceAccess,
+    readCurrentStrict,
+    getNowMs,
+    maxBytes,
+    publishMutation,
+    onPublicationBoundary,
+  } = context;
+  const mutateRoutingInputs = (
+    input: TelegramRoutingInputAuthority,
+    select: boolean,
+    publishedAtMs?: number,
+    chooser?: TelegramUpdateJournalRoutingChooser,
+  ) =>
+    runMutation((readCurrent) => {
+      if (!isTelegramUpdateJournalLegacyFamilyVersion(version))
+        throw createJournalError(
+          "unsupported-version",
+          path,
+          "routing input lifetime requires a private v1 source",
+        );
+      const binding = createTelegramUpdateJournalBindingKey({
+        path,
+        profileName: profile,
+        botIdentity: expectedIdentity,
+      });
+      if (
+        input.journalBindingKey !== binding ||
+        !isSafePositiveInteger(input.operatorUserId) ||
+        typeof input.isCurrent !== "function" ||
+        !Array.isArray(input.entries) ||
+        !input.entries.length ||
+        input.entries.length > maxEntries
+      ) {
+        throw createJournalError(
+          "invalid",
+          path,
+          "invalid routing input lifetime authority",
+        );
+      }
+      const assertCurrent = () => {
+        if (!input.isCurrent())
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing input lifetime authority ended",
+          );
+      };
+      assertCurrent();
+      const expected = input.entries.map((entry) =>
+        validateJournalEntry(entry, path, version),
+      );
+      if (
+        new Set(expected.map((entry) => entry.updateId)).size !==
+        expected.length
+      )
+        throw createJournalError(
+          "invalid",
+          path,
+          "duplicate routing input sources",
+        );
+      const current = sourceAccess ? readCurrent() : readCurrentStrict(false);
+      const nowMs = select ? getNowMs() : publishedAtMs;
+      if (
+        !isSafeNonNegativeInteger(nowMs) ||
+        !Number.isSafeInteger(nowMs + TELEGRAM_ROUTING_INPUT_TTL_MS) ||
+        (!select && nowMs > getNowMs())
+      )
+        throw createJournalError(
+          "invalid",
+          path,
+          "invalid routing input lifetime clock",
+        );
+      let issued = false;
+      const changed = new Map<number, TelegramUpdateJournalEntry>();
+      const result = expected.map((original) => {
+        const entry = current.file.entries.find(
+          (value) => value.updateId === original.updateId,
+        );
+        if (
+          !entry ||
+          entry.state !== "pending" ||
+          original.state !== "pending" ||
+          entry.inputClaim ||
+          entry.inputProvenance ||
+          entry.queueOwner
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing input source is not unclaimed pending work",
+          );
+        }
+        const withoutLifetime = (value: TelegramUpdateJournalEntry) => {
+          const copy = cloneEntry(value);
+          delete copy.routingInput;
+          return copy;
+        };
+        if (
+          !isDeepStrictEqual(entry, original) &&
+          (!isDeepStrictEqual(
+            withoutLifetime(entry),
+            withoutLifetime(original),
+          ) ||
+            (original.routingInput &&
+              !isDeepStrictEqual(original.routingInput, entry.routingInput)))
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing input source changed",
+          );
+        }
+        const lifetime = entry.routingInput;
+        if (lifetime && lifetime.operatorUserId !== input.operatorUserId)
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing input belongs to another operator",
+          );
+        if (
+          createPendingRetentionReference({
+            path,
+            journalBindingKey: binding,
+            entry,
+            maxBytes,
+          }).read()
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing input has protected retention",
+          );
+        }
+        if (select) {
+          if (
+            !lifetime ||
+            (lifetime.phase === "waiting" && nowMs >= lifetime.expiresAtMs)
+          )
+            throw createJournalError(
+              "conflict",
+              path,
+              "routing input choice expired or was not armed",
+            );
+          if (lifetime.phase === "selected") return cloneEntry(entry);
+          issued = true;
+          const selected = {
+            ...cloneEntry(entry),
+            routingInput: { ...lifetime, phase: "selected" as const },
+          };
+          changed.set(entry.updateId, selected);
+          return cloneEntry(selected);
+        }
+        if (lifetime) {
+          if (lifetime.phase !== "waiting")
+            throw createJournalError(
+              "conflict",
+              path,
+              "selected routing input cannot renew its choice",
+            );
+          return cloneEntry(entry);
+        }
+        if (nowMs < entry.admittedAtMs)
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing input publication predates admission",
+          );
+        issued = true;
+        const armed = {
+          ...cloneEntry(entry),
+          routingInput: {
+            operatorUserId: input.operatorUserId,
+            publishedAtMs: nowMs,
+            expiresAtMs: nowMs + TELEGRAM_ROUTING_INPUT_TTL_MS,
+            phase: "waiting" as const,
+            ...(chooser ? { chooser: { ...chooser } } : {}),
+          },
+        };
+        changed.set(entry.updateId, armed);
+        return cloneEntry(armed);
+      });
+      assertCurrent();
+      if (
+        select &&
+        issued &&
+        result.some((entry) => !changed.has(entry.updateId))
+      )
+        throw createJournalError(
+          "conflict",
+          path,
+          "routing input selection has mixed prior phases",
+        );
+      if (changed.size)
+        publishMutation(
+          current,
+          current.file.entries.map(
+            (entry) => changed.get(entry.updateId) ?? entry,
+          ),
+          true,
+          current.file.operatorDispositions,
+          current.file.acceptedThroughUpdateId,
+          (boundary, target) => {
+            onPublicationBoundary?.(boundary, target);
+            assertCurrent();
+          },
+        );
+      assertCurrent();
+      return { issued, entries: result };
+    });
+  return {
+    arm(input) {
+      if (
+        input.chooser !== undefined &&
+        !isTelegramUpdateJournalRoutingChooser(input.chooser)
+      )
+        throw createJournalError(
+          "invalid",
+          path,
+          "invalid routing input chooser location",
+        );
+      return mutateRoutingInputs(
+        input,
+        false,
+        input.publishedAtMs,
+        input.chooser,
+      ).entries;
+    },
+    select(input) {
+      return mutateRoutingInputs(input, true);
+    },
+    inspectExpiry(updateId) {
+      return runMutation((readCurrent) => {
+        if (!isSafeNonNegativeInteger(updateId))
+          throw createJournalError(
+            "invalid",
+            path,
+            "invalid routing expiry update ID",
+          );
+        return inspectRoutingInputExpiry(
+          readCurrent().file,
+          createTelegramUpdateJournalBindingKey({
+            path,
+            profileName: profile,
+            botIdentity: expectedIdentity,
+          }),
+          updateId,
+        );
+      });
+    },
+    inspectGroupExpiry(updateIds) {
+      return runMutation((readCurrent) =>
+        inspectRoutingGroupExpiry(
+          readCurrent().file,
+          createTelegramUpdateJournalBindingKey({
+            path,
+            profileName: profile,
+            botIdentity: expectedIdentity,
+          }),
+          updateIds,
+        ),
+      );
+    },
+    expire(input) {
+      return runMutation((readCurrent) => {
+        const original = validateJournalEntry(input.entry, path, version),
+          lifetime = original.routingInput;
+        const binding = createTelegramUpdateJournalBindingKey({
+          path,
+          profileName: profile,
+          botIdentity: expectedIdentity,
+        });
+        if (
+          !lifetime ||
+          original.state !== "pending" ||
+          original.inputClaim ||
+          original.inputProvenance ||
+          original.queueOwner ||
+          original.queueReceiptId ||
+          original.queueHandoff ||
+          original.failure ||
+          input.journalBindingKey !== binding ||
+          lifetime.operatorUserId !== input.operatorUserId ||
+          !isSafePositiveInteger(input.operatorUserId) ||
+          typeof input.isCurrent !== "function"
+        ) {
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing expiry requires an exact unclaimed chooser source",
+          );
+        }
+        const assertCurrent = () => {
+          const now = getNowMs();
+          if (
+            !isSafeNonNegativeInteger(now) ||
+            now < lifetime.expiresAtMs ||
+            !input.isCurrent()
+          )
+            throw createJournalError(
+              "conflict",
+              path,
+              "routing source has not expired under current authority",
+            );
+        };
+        assertCurrent();
+        const current = sourceAccess
+          ? readCurrent()
+          : readCurrentStrict(false);
+        const evidenceSha256 = createHash("sha256")
+          .update(JSON.stringify(original))
+          .digest("hex");
+        const failureId = `routing-expiry:${evidenceSha256}`;
+        const existing = current.file.operatorDispositions?.find(
+          (value) => value.updateId === original.updateId,
+        );
+        const entry = current.file.entries.find(
+          (value) => value.updateId === original.updateId,
+        );
+        if (existing) {
+          if (
+            entry ||
+            !("dispositionKind" in existing) ||
+            existing.dispositionKind !== "legacy-custody" ||
+            existing.action !== "discard" ||
+            existing.failureId !== failureId ||
+            existing.evidenceSha256 !== evidenceSha256 ||
+            existing.operatorAuthorityId !==
+              `telegram-owner:${input.operatorUserId}`
+          )
+            throw createJournalError(
+              "conflict",
+              path,
+              "routing source has contradictory expiry evidence",
+            );
+          assertCurrent();
+          return {
+            disposition: existing,
+            duplicate: true,
+            entryCount: current.file.entries.length,
+            serializedBytes: current.serializedBytes,
+          };
+        }
+        if (!entry || !isDeepStrictEqual(entry, original))
+          throw createJournalError(
+            "conflict",
+            path,
+            "routing source changed before expiry",
+          );
+        // A discard tombstone prevents old readers and delayed reports from replaying; no prompt-body archive is written.
+        const now = getNowMs();
+        const disposition: TelegramUpdateJournalLegacyCustodyDisposition = {
+          dispositionKind: "legacy-custody",
+          failureId,
+          updateId: original.updateId,
+          action: "discard",
+          committedAtMs: now,
+          authorizedAtMs: now,
+          evidenceSha256,
+          operatorAuthorityId: `telegram-owner:${input.operatorUserId}`,
+        };
+        const published = publishMutation(
+          current,
+          current.file.entries.filter(
+            (value) => value.updateId !== original.updateId,
+          ),
+          true,
+          [...(current.file.operatorDispositions ?? []), disposition],
+          current.file.acceptedThroughUpdateId,
+          (boundary, target) => {
+            onPublicationBoundary?.(boundary, target);
+            assertCurrent();
+          },
+        );
+        assertCurrent();
+        return {
+          disposition,
+          duplicate: false,
+          entryCount: published.file.entries.length,
+          serializedBytes: published.serializedBytes,
+        };
+      });
+    },
+  };
+}
+
+export function createTelegramUpdateJournalStore(
+  options: TelegramUpdateJournalStoreOptions,
+): TelegramUpdateJournalStore {
+  const path = options.path;
+  const profile = options.profileName ?? TELEGRAM_DEFAULT_PROFILE_NAME;
+  if (!path) throw new Error("Telegram update journal path is required.");
+  if (!profile) throw new Error("Telegram update journal profile is required.");
+  const expectedIdentity = validateBotIdentity(options.botIdentity, path);
+  const queueRuntimeIdentity = options.queueRuntimeIdentity;
+  if (
+    queueRuntimeIdentity !== undefined &&
+    (!isBoundedString(
+      queueRuntimeIdentity.instanceId,
+      TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH,
+    ) ||
+      !isSafePositiveInteger(queueRuntimeIdentity.processId) ||
+      !isBoundedString(
+        queueRuntimeIdentity.processBirthId,
+        TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH,
+      ))
+  ) {
+    throw new Error(
+      "Telegram update journal queue process identity is invalid.",
+    );
+  }
+  const maxEntries = normalizeCapacityLimit(
+    options.maxEntries,
+    TELEGRAM_UPDATE_JOURNAL_MAX_ENTRIES,
+    "entry limit",
+  );
+  const maxBytes = normalizeCapacityLimit(
+    options.maxBytes,
+    TELEGRAM_UPDATE_JOURNAL_MAX_BYTES,
+    "byte limit",
+  );
+  const getNowMs = options.getNowMs ?? Date.now;
+  const onPublicationBoundary = options.onPublicationBoundary;
+  const workspaceAdmission = options.workspaceAdmission;
+  const withSourceSerialization = options.withSourceSerialization;
+  const sourceAccess = options.sourceAccess && {
+    directory: options.sourceAccess.directory,
+    limits: { ...options.sourceAccess.limits },
+  };
+  if (sourceAccess && !withSourceSerialization) {
+    throw new Error(
+      "Telegram journal source access requires source serialization.",
+    );
+  }
+  const withPairingAdmission = options.withPairingAdmission;
+  const withPairedAdmission = options.withPairedAdmission;
+  if (withPairingAdmission && withPairedAdmission) {
+    throw new Error("Telegram journal admission modes are mutually exclusive.");
+  }
+  const version = withPairingAdmission
+    ? TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION
+    : TELEGRAM_UPDATE_JOURNAL_VERSION;
+  const notifyRecovery = (event: TelegramUpdateJournalRecoveryEvent): void => {
+    try {
+      options.onRecovery?.(event);
+    } catch {
+      // Recovery diagnostics must not break recovered journal authority.
+    }
+  };
+  const getQueueProcessLiveness =
+    options.getQueueProcessLiveness ?? getTelegramProcessLiveness;
+
 
   const assertCapacity = (
     file: TelegramUpdateJournalFile,
@@ -6164,551 +7626,11 @@ function createJournalStoreCore(
     }
   };
 
-  type InputHeadroomState = {
-    file: TelegramUpdateJournalFile;
-    projectionSlack: number;
-  };
-  const inputHeadroomText = "\0".repeat(
-    TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH,
-  );
-  const inputBindingHeadroomText = "\0".repeat(
-    TELEGRAM_UPDATE_JOURNAL_INPUT_BINDING_MAX_LENGTH,
-  );
-  const inputHandoffHeadroomText = "\0".repeat(
-    TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_ID_MAX_LENGTH,
-  );
-  const getFileWork = (file: TelegramUpdateJournalFile): number =>
-    file.entries.length +
-    (file.operatorDispositions?.length ?? 0) +
-    (file.sourceCompletions?.length ?? 0);
-  const advanceInputHeadroomState = (
-    state: InputHeadroomState,
-    entries: TelegramUpdateJournalEntry[],
-    projectionSlack: number,
-  ): InputHeadroomState => {
-    const revision = (state.file.revision ?? 0) + 1;
-    if (!isSafePositiveInteger(revision))
-      throw createJournalError(
-        "capacity",
-        path,
-        "exhausted input custody revisions",
-      );
-    return { file: { ...state.file, revision, entries }, projectionSlack };
-  };
-  const replaceInputHeadroomEntry = (
-    file: TelegramUpdateJournalFile,
-    updateId: number,
-    replacement?: TelegramUpdateJournalEntry,
-  ): TelegramUpdateJournalEntry[] =>
-    file.entries.flatMap((entry) =>
-      entry.updateId === updateId
-        ? replacement
-          ? [replacement]
-          : []
-        : [entry],
-    );
-  const createInputHeadroomClaim = (
-    entry: TelegramUpdateJournalEntry,
-    phase: TelegramUpdateJournalInputClaim["phase"],
-  ): TelegramUpdateJournalInputClaim => ({
-    phase,
-    owner: {
-      instanceId: inputHeadroomText,
-      processId: Number.MAX_SAFE_INTEGER,
-      processBirthId: inputHeadroomText,
-      sessionGeneration: Number.MAX_SAFE_INTEGER,
-      acquisitionId: inputHeadroomText,
-      acquiredAtMs: Number.MAX_SAFE_INTEGER,
-      handoffId: inputHandoffHeadroomText,
-    },
-    recipientBindingKey: inputBindingHeadroomText,
-    executionUpdate: structuredClone(entry.update),
-  });
-  const largestInputHeadroomEntry = (
-    entries: TelegramUpdateJournalEntry[],
-    project: (entry: TelegramUpdateJournalEntry) => TelegramUpdateJournalEntry,
-  ) =>
-    entries.reduce<
-      { entry: TelegramUpdateJournalEntry; bytes: number } | undefined
-    >((selected, entry) => {
-      const bytes = Buffer.byteLength(JSON.stringify(project(entry), null, 2));
-      return !selected || bytes > selected.bytes ? { entry, bytes } : selected;
-    }, undefined)?.entry;
-  const smallestInputHeadroomEntry = (entries: TelegramUpdateJournalEntry[]) =>
-    entries.reduce<
-      { entry: TelegramUpdateJournalEntry; bytes: number } | undefined
-    >((selected, entry) => {
-      const bytes = Buffer.byteLength(JSON.stringify(entry, null, 2));
-      return !selected || bytes < selected.bytes ? { entry, bytes } : selected;
-    }, undefined)?.entry;
-  const createInputHeadroomTransitionPlan = (
-    file: TelegramUpdateJournalFile,
-    entry: TelegramUpdateJournalEntry,
-  ): InputHeadroomState[] => {
-    const initial: InputHeadroomState = { file, projectionSlack: 0 };
-    if (entry.inputClaim?.phase === "running")
-      return [
-        advanceInputHeadroomState(
-          initial,
-          replaceInputHeadroomEntry(file, entry.updateId),
-          TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-        ),
-      ];
-    if (
-      entry.state === "pending" &&
-      entry.inputClaim?.phase === "ready" &&
-      entry.inputClaim.handoff
-    ) {
-      const acceptedClaim = {
-        ...entry.inputClaim,
-        owner: {
-          ...entry.inputClaim.handoff.recipientOwner,
-          acquisitionId: inputHeadroomText,
-          acquiredAtMs: Number.MAX_SAFE_INTEGER,
-          handoffId: inputHandoffHeadroomText,
-        },
-      };
-      delete acceptedClaim.handoff;
-      const acceptedEntry = { ...entry, inputClaim: acceptedClaim };
-      const acceptedState = advanceInputHeadroomState(
-        initial,
-        replaceInputHeadroomEntry(file, entry.updateId, acceptedEntry),
-        TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-      );
-      return [
-        acceptedState,
-        ...createInputHeadroomTransitionPlan(acceptedState.file, acceptedEntry),
-      ];
-    }
-    if (entry.state === "pending" && entry.inputClaim?.phase === "ready") {
-      const runningEntry = {
-        ...entry,
-        inputClaim: { ...entry.inputClaim, phase: "running" as const },
-      };
-      const runningState = advanceInputHeadroomState(
-        initial,
-        replaceInputHeadroomEntry(file, entry.updateId, runningEntry),
-        TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-      );
-      return [
-        runningState,
-        advanceInputHeadroomState(
-          runningState,
-          replaceInputHeadroomEntry(runningState.file, entry.updateId),
-          TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-        ),
-      ];
-    }
-    if (
-      entry.state === "pending" &&
-      entry.preApprovalExcluded === false &&
-      !entry.inputClaim
-    ) {
-      const readyEntry = {
-        ...entry,
-        inputClaim: createInputHeadroomClaim(entry, "ready"),
-      };
-      const readyState = advanceInputHeadroomState(
-        initial,
-        replaceInputHeadroomEntry(file, entry.updateId, readyEntry),
-        TELEGRAM_UPDATE_JOURNAL_INPUT_PROJECTION_HEADROOM_BYTES,
-      );
-      const runningEntry = {
-        ...readyEntry,
-        inputClaim: { ...readyEntry.inputClaim, phase: "running" as const },
-      };
-      const runningState = advanceInputHeadroomState(
-        readyState,
-        replaceInputHeadroomEntry(
-          readyState.file,
-          entry.updateId,
-          runningEntry,
-        ),
-        TELEGRAM_UPDATE_JOURNAL_INPUT_PROJECTION_HEADROOM_BYTES,
-      );
-      return [
-        readyState,
-        runningState,
-        advanceInputHeadroomState(
-          runningState,
-          replaceInputHeadroomEntry(runningState.file, entry.updateId),
-          TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-        ),
-      ];
-    }
-    return entry.preApprovalExcluded === true
-      ? [
-          advanceInputHeadroomState(
-            initial,
-            replaceInputHeadroomEntry(file, entry.updateId),
-            TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-          ),
-        ]
-      : [];
-  };
-  const createInputHeadroomCancelPlan = (
-    file: TelegramUpdateJournalFile,
-    entry: TelegramUpdateJournalEntry,
-  ): InputHeadroomState[] => {
-    if (!entry.inputClaim?.handoff) return [];
-    const claim = structuredClone(entry.inputClaim);
-    delete claim.handoff;
-    const cancelledEntry = { ...entry, inputClaim: claim };
-    const initial: InputHeadroomState = { file, projectionSlack: 0 };
-    const cancelledState = advanceInputHeadroomState(
-      initial,
-      replaceInputHeadroomEntry(file, entry.updateId, cancelledEntry),
-      TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-    );
-    return [
-      cancelledState,
-      ...createInputHeadroomTransitionPlan(cancelledState.file, cancelledEntry),
-    ];
-  };
-  const createInputHeadroomReleasePlan = (
-    file: TelegramUpdateJournalFile,
-    entry: TelegramUpdateJournalEntry,
-    allowOffered = false,
-  ): InputHeadroomState[] => {
-    if (entry.inputClaim?.handoff && !allowOffered) return [];
-    const normal = createInputHeadroomTransitionPlan(file, entry);
-    const readyState =
-      entry.inputClaim?.phase === "ready"
-        ? { file, projectionSlack: 0 }
-        : normal[0];
-    if (!readyState) return [];
-    const readyEntry = readyState.file.entries.find(
-      (candidate) => candidate.updateId === entry.updateId,
-    );
-    if (readyEntry?.inputClaim?.phase !== "ready") return [];
-    const releasedEntry = cloneEntry(readyEntry);
-    delete releasedEntry.inputClaim;
-    const releasedState = advanceInputHeadroomState(
-      readyState,
-      replaceInputHeadroomEntry(readyState.file, entry.updateId, releasedEntry),
-      TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-    );
-    const reacquisition = createInputHeadroomTransitionPlan(
-      releasedState.file,
-      releasedEntry,
-    );
-    return [
-      ...(readyState.file === file ? [] : [readyState]),
-      releasedState,
-      ...reacquisition,
-    ];
-  };
-  const createInputHeadroomQueueCompletionPlan = (
-    file: TelegramUpdateJournalFile,
-    entries: TelegramUpdateJournalEntry[],
-  ): InputHeadroomState[] => {
-    if (
-      entries.length === 0 ||
-      entries.some((entry) => entry.state !== "queued" || entry.queueHandoff)
-    )
-      return [];
-    const requestedIds = new Set(entries.map((entry) => entry.updateId));
-    const initial: InputHeadroomState = { file, projectionSlack: 0 };
-    return [
-      advanceInputHeadroomState(
-        initial,
-        file.entries.filter((entry) => !requestedIds.has(entry.updateId)),
-        TELEGRAM_UPDATE_JOURNAL_INPUT_TRANSITION_HEADROOM_BYTES,
-      ),
-    ];
-  };
-  const getInputHeadroomTransitionPlans = (
-    file: TelegramUpdateJournalFile,
-    updateId: number | readonly number[] | "all",
-  ): InputHeadroomState[][] => {
-    if (updateId !== "all") {
-      const requestedIds = new Set<number>(
-        typeof updateId === "number" ? [updateId] : [...updateId],
-      );
-      const requestedEntries = file.entries.filter((entry) =>
-        requestedIds.has(entry.updateId),
-      );
-      const queuedReceiptId = requestedEntries[0]?.queueReceiptId;
-      if (
-        requestedEntries.length === requestedIds.size &&
-        queuedReceiptId &&
-        requestedEntries.every(
-          (entry) =>
-            entry.state === "queued" &&
-            entry.queueReceiptId === queuedReceiptId,
-        ) &&
-        file.entries.filter((entry) => entry.queueReceiptId === queuedReceiptId)
-          .length === requestedIds.size
-      ) {
-        const completion = createInputHeadroomQueueCompletionPlan(
-          file,
-          requestedEntries,
-        );
-        return completion.length > 0 ? [completion] : [];
-      }
-      if (typeof updateId !== "number") return [];
-      const entry = requestedEntries[0];
-      const plan = entry ? createInputHeadroomTransitionPlan(file, entry) : [];
-      const cancel = entry ? createInputHeadroomCancelPlan(file, entry) : [];
-      const recover = entry?.inputClaim?.handoff
-        ? createInputHeadroomReleasePlan(file, entry, true)
-        : [];
-      return [plan, cancel, recover].filter(
-        (candidate) => candidate.length > 0,
-      );
-    }
-    const running = smallestInputHeadroomEntry(
-      file.entries.filter((entry) => entry.inputClaim?.phase === "running"),
-    );
-    const offered = largestInputHeadroomEntry(
-      file.entries.filter(
-        (entry) =>
-          entry.state === "pending" &&
-          entry.inputClaim?.phase === "ready" &&
-          entry.inputClaim.handoff,
-      ),
-      (entry) => ({
-        ...entry,
-        inputClaim: {
-          ...entry.inputClaim!,
-          owner: {
-            ...entry.inputClaim!.handoff!.recipientOwner,
-            acquisitionId: inputHeadroomText,
-            acquiredAtMs: Number.MAX_SAFE_INTEGER,
-            handoffId: inputHandoffHeadroomText,
-          },
-          handoff: undefined,
-        },
-      }),
-    );
-    const ready = largestInputHeadroomEntry(
-      file.entries.filter(
-        (entry) =>
-          entry.state === "pending" &&
-          entry.inputClaim?.phase === "ready" &&
-          !entry.inputClaim.handoff,
-      ),
-      (entry) => ({
-        ...entry,
-        inputClaim: { ...entry.inputClaim!, phase: "running" as const },
-      }),
-    );
-    const unclaimed = largestInputHeadroomEntry(
-      file.entries.filter(
-        (entry) =>
-          entry.state === "pending" &&
-          entry.preApprovalExcluded === false &&
-          !entry.inputClaim,
-      ),
-      (entry) => ({
-        ...entry,
-        inputClaim: createInputHeadroomClaim(entry, "running"),
-      }),
-    );
-    const excluded = smallestInputHeadroomEntry(
-      file.entries.filter((entry) => entry.preApprovalExcluded === true),
-    );
-    const representatives = [
-      running,
-      offered,
-      ready,
-      unclaimed,
-      excluded,
-    ].filter(
-      (entry): entry is TelegramUpdateJournalEntry => entry !== undefined,
-    );
-    const plans = representatives.map((entry) =>
-      createInputHeadroomTransitionPlan(file, entry),
-    );
-    if (offered) {
-      plans.push(createInputHeadroomCancelPlan(file, offered));
-      plans.push(createInputHeadroomReleasePlan(file, offered, true));
-    }
-    for (const entry of [ready, unclaimed]) {
-      if (entry) plans.push(createInputHeadroomReleasePlan(file, entry));
-    }
-    const queuedReceipts = new Map<string, TelegramUpdateJournalEntry[]>();
-    for (const entry of file.entries) {
-      if (
-        entry.state !== "queued" ||
-        !entry.queueReceiptId ||
-        entry.queueHandoff
-      )
-        continue;
-      const grouped = queuedReceipts.get(entry.queueReceiptId) ?? [];
-      grouped.push(entry);
-      queuedReceipts.set(entry.queueReceiptId, grouped);
-    }
-    for (const entries of queuedReceipts.values()) {
-      const completion = createInputHeadroomQueueCompletionPlan(file, entries);
-      if (completion.length > 0) plans.push(completion);
-    }
-    return plans;
-  };
-  const createInputHeadroomSegment = (
-    previous: TelegramUpdateJournalFile,
-    next: TelegramUpdateJournalFile,
-  ): TelegramUpdateJournalSegment => {
-    const previousEntries = new Map(
-      previous.entries.map((entry) => [entry.updateId, entry]),
-    );
-    const nextEntries = new Map(
-      next.entries.map((entry) => [entry.updateId, entry]),
-    );
-    return {
-      version,
-      revision: next.revision!,
-      previousRevision: next.revision! - 1,
-      profile: next.profile,
-      botIdentity: next.botIdentity,
-      upsertedEntries: next.entries.filter(
-        (entry) =>
-          !previousEntries.has(entry.updateId) ||
-          !isDeepStrictEqual(previousEntries.get(entry.updateId), entry),
-      ),
-      removedUpdateIds: previous.entries
-        .filter((entry) => !nextEntries.has(entry.updateId))
-        .map((entry) => entry.updateId),
-      ...(next.acceptedThroughUpdateId !== undefined
-        ? { acceptedThroughUpdateId: next.acceptedThroughUpdateId }
-        : {}),
-    };
-  };
-  const assertInputHeadroomCapacity = (
-    file: TelegramUpdateJournalFile,
-    extraBytes: number,
-  ): number => {
-    const bytes = assertCapacity(file);
-    if (bytes > maxBytes - extraBytes) {
-      throw createJournalError(
-        "capacity",
-        path,
-        "does not retain logical input transition headroom",
-      );
-    }
-    return bytes + extraBytes;
-  };
-  const assertInputProgressHeadroom = (
-    current: ReadTelegramUpdateJournalResult,
-    publishedFile: TelegramUpdateJournalFile,
-    updateId: number | readonly number[] | "all",
-    publishedSegment?: TelegramUpdateJournalSegment,
-  ): void => {
-    const plans = getInputHeadroomTransitionPlans(publishedFile, updateId);
-    if (plans.length === 0) return;
-    const sourceSegments = current.source?.segments ?? [];
-    let baseRetainedCount = sourceSegments.length;
-    let baseRetainedBytes = sourceSegments.reduce(
-      (sum, segment) => sum + segment.bytes,
-      0,
-    );
-    let baseRetainedWork = sourceSegments.reduce(
-      (sum, segment) => sum + segment.work,
-      0,
-    );
-    const publishedBytes = assertInputHeadroomCapacity(publishedFile, 0);
-    let baseAccounting =
-      current.source?.evidence.kind === "present"
-        ? { ...current.source.evidence.accounting }
-        : { files: 1, bytes: publishedBytes, work: getFileWork(publishedFile) };
-    if (publishedSegment) {
-      const segmentWork =
-        publishedSegment.upsertedEntries.length +
-        publishedSegment.removedUpdateIds.length +
-        (publishedSegment.operatorDispositions?.length ?? 0) +
-        (publishedSegment.sourceCompletions?.length ?? 0);
-      const segmentBytes = Buffer.byteLength(
-        `${JSON.stringify(publishedSegment, null, 2)}\n`,
-      );
-      baseRetainedCount += 1;
-      baseRetainedBytes += segmentBytes;
-      baseRetainedWork += segmentWork;
-      const segmentFirst = {
-        files: baseAccounting.files + 1,
-        bytes: baseAccounting.bytes + segmentBytes,
-        work: baseAccounting.work + segmentWork + getFileWork(publishedFile),
-      };
-      const compactResidue = {
-        files: 1 + baseRetainedCount,
-        bytes: publishedBytes + baseRetainedBytes,
-        work: getFileWork(publishedFile) + baseRetainedWork,
-      };
-      baseAccounting = {
-        files: Math.max(segmentFirst.files, compactResidue.files),
-        bytes: Math.max(segmentFirst.bytes, compactResidue.bytes),
-        work: Math.max(segmentFirst.work, compactResidue.work),
-      };
-    }
-    for (const transitions of plans) {
-      let retainedCount = baseRetainedCount;
-      let retainedBytes = baseRetainedBytes;
-      let retainedWork = baseRetainedWork;
-      let accounting = { ...baseAccounting };
-      let state: InputHeadroomState = {
-        file: publishedFile,
-        projectionSlack: 0,
-      };
-      for (const next of transitions) {
-        const segment = createInputHeadroomSegment(state.file, next.file);
-        const segmentCollections = [
-          segment.upsertedEntries.length,
-          segment.removedUpdateIds.length,
-          segment.operatorDispositions?.length ?? 0,
-          next.file.entries.length,
-          next.file.operatorDispositions?.length ?? 0,
-        ];
-        const segmentWork =
-          segmentCollections[0]! +
-          segmentCollections[1]! +
-          segmentCollections[2]!;
-        const segmentBytes =
-          Buffer.byteLength(`${JSON.stringify(segment, null, 2)}\n`) +
-          next.projectionSlack;
-        const nextBytes = assertInputHeadroomCapacity(
-          next.file,
-          next.projectionSlack,
-        );
-        const segmentFirst = {
-          files: accounting.files + 1,
-          bytes: accounting.bytes + segmentBytes,
-          work: accounting.work + segmentWork + getFileWork(next.file),
-        };
-        assertSourceResources(
-          segmentFirst.files,
-          segmentFirst.bytes,
-          segmentFirst.work,
-          segmentCollections,
-        );
-        retainedCount += 1;
-        retainedBytes += segmentBytes;
-        retainedWork += segmentWork;
-        const compactResidue = {
-          files: 1 + retainedCount,
-          bytes: nextBytes + retainedBytes,
-          work: getFileWork(next.file) + retainedWork,
-        };
-        assertSourceResources(
-          compactResidue.files,
-          compactResidue.bytes,
-          compactResidue.work,
-          segmentCollections,
-        );
-        accounting = {
-          files: Math.max(segmentFirst.files, compactResidue.files),
-          bytes: Math.max(segmentFirst.bytes, compactResidue.bytes),
-          work: Math.max(segmentFirst.work, compactResidue.work),
-        };
-        state = next;
-      }
-    }
-  };
-
   const publishSourceSegment = (
     current: ReadTelegramUpdateJournalResult,
     file: TelegramUpdateJournalFile,
     segment: TelegramUpdateJournalSegment,
     publicationBoundary: TelegramUpdateJournalStoreOptions["onPublicationBoundary"],
-    forceCompact: boolean,
   ): { file: TelegramUpdateJournalFile; serializedBytes: number } => {
     const source = current.source!;
     if (source.evidence.kind !== "present")
@@ -6746,7 +7668,6 @@ function createJournalStoreCore(
       (item) => Number(item.name.slice(0, 16)) > source.snapshotRevision,
     );
     const compact =
-      forceCompact ||
       unapplied.length + 1 >=
         TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_COUNT ||
       unapplied.reduce((sum, item) => sum + item.bytes, segmentBytes) >=
@@ -6803,12 +7724,6 @@ function createJournalStoreCore(
     operatorDispositions = current.file.operatorDispositions,
     acceptedThroughUpdateId = current.file.acceptedThroughUpdateId,
     publicationBoundary = onPublicationBoundary,
-    inputHeadroom:
-      number | readonly number[] | "all" | false = journalHasCustodyFields(
-      version,
-    )
-      ? "all"
-      : false,
     sourceCompletions = current.file.sourceCompletions,
   ): { file: TelegramUpdateJournalFile; serializedBytes: number } => {
     const botIdentity = current.source
@@ -6844,10 +7759,6 @@ function createJournalStoreCore(
     const previousEntries = new Map(
       current.file.entries.map((entry) => [entry.updateId, entry]),
     );
-    if (version === TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION) {
-      for (const entry of entries)
-        assertPrivateTextReplyContinuity(previousEntries.get(entry.updateId), entry, path);
-    }
     if (withPairingAdmission || current.source)
       parseJournalFile(file, path, version);
     const serialized = serializeJournalFile(file);
@@ -6877,8 +7788,6 @@ function createJournalStoreCore(
           collections,
         );
       }
-      if (inputHeadroom !== false)
-        assertInputProgressHeadroom(current, file, inputHeadroom);
       writeJournalFile(path, serialized, publicationBoundary);
       return { file, serializedBytes };
     }
@@ -6940,20 +7849,11 @@ function createJournalStoreCore(
           path,
           "exhausted source revisions",
         );
-      const revisedFile = { ...file, revision };
-      if (inputHeadroom !== false)
-        assertInputProgressHeadroom(
-          current,
-          revisedFile,
-          inputHeadroom,
-          segment,
-        );
       return publishSourceSegment(
         current,
         file,
         segment,
         publicationBoundary,
-        journalHasCustodyFields(version),
       );
     }
     publishTelegramUpdateJournalSegmentUnlocked(
@@ -7157,7 +8057,6 @@ function createJournalStoreCore(
               assertCurrent();
             }
           : onPublicationBoundary,
-        false,
         sourceCompletions,
       );
       assertCurrent();
@@ -7173,382 +8072,30 @@ function createJournalStoreCore(
             }
           : {}),
       };
-    });
-  const completeQueued = (
-    receipts: readonly TelegramUpdateJournalQueuedCompletion[],
-    completionInput?: readonly TelegramUpdateJournalSourceCompletion[],
-    exact = false,
-  ): TelegramUpdateJournalRemoveResult =>
-    runMutation((readCurrent) => {
-      if (exact && !sourceAccess)
-        throw createJournalError(
-          "invalid",
-          path,
-          "source completion requires an exact source handle",
-        );
-      const completions = exact
-        ? validateJournalSourceCompletions(completionInput, path, version)
-        : undefined;
-      if (!Array.isArray(receipts) || receipts.length === 0)
-        throw createJournalError(
-          "invalid",
-          path,
-          "received no queued receipts to complete",
-        );
-      const current = readCurrent();
-      const receiptIds = new Set<string>(),
-        requestedUpdateIds = new Set<number>();
-      const queueGroups = new Map<string, TelegramUpdateJournalEntry[]>();
-      for (const entry of current.file.entries) {
-        if (!entry.queueReceiptId) continue;
-        const group = queueGroups.get(entry.queueReceiptId) ?? [];
-        group.push(entry);
-        queueGroups.set(entry.queueReceiptId, group);
-      }
-      for (const receipt of receipts) {
-        if (
-          (receipt.queueKind !== "prompt" && receipt.queueKind !== "control") ||
-          !isNonEmptyString(receipt.receiptId) ||
-          receiptIds.has(receipt.receiptId) ||
-          !Array.isArray(receipt.sourceUpdateIds) ||
-          receipt.sourceUpdateIds.length === 0
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid queued completion receipt",
-          );
-        }
-        receiptIds.add(receipt.receiptId);
-        const queueOwner = validateJournalQueueOwner(receipt.queueOwner, path);
-        if (
-          queueRuntimeIdentity &&
-          (queueOwner.instanceId !== queueRuntimeIdentity.instanceId ||
-            queueOwner.processId !== queueRuntimeIdentity.processId ||
-            queueOwner.processBirthId !== queueRuntimeIdentity.processBirthId)
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot complete foreign queue receipt ${receipt.receiptId}`,
-          );
-        }
-        const sourceUpdateIds = new Set<number>();
-        for (const updateId of receipt.sourceUpdateIds) {
-          if (
-            !isSafeNonNegativeInteger(updateId) ||
-            sourceUpdateIds.has(updateId) ||
-            requestedUpdateIds.has(updateId)
-          ) {
-            throw createJournalError(
-              "invalid",
-              path,
-              "received overlapping queued completion update ids",
-            );
-          }
-          sourceUpdateIds.add(updateId);
-          requestedUpdateIds.add(updateId);
-        }
-        const persistedReceiptEntries = queueGroups.get(receipt.receiptId) ?? [];
-        if (
-          persistedReceiptEntries.length !== sourceUpdateIds.size ||
-          persistedReceiptEntries.some(
-            (entry) =>
-              !sourceUpdateIds.has(entry.updateId) ||
-              entry.state !== "queued" ||
-              entry.queueKind !== receipt.queueKind ||
-              !entry.queueOwner ||
-              entry.queueHandoff !== undefined ||
-              !areTelegramUpdateJournalQueueOwnersEqual(
-                entry.queueOwner,
-                queueOwner,
-              ),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot complete stale or foreign queue receipt ${receipt.receiptId}`,
-          );
-        }
-      }
-      const removedEntries = current.file.entries.filter((entry) =>
-        requestedUpdateIds.has(entry.updateId),
-      );
-      const removedUpdateIds = removedEntries.map((entry) => entry.updateId);
-      if (removedUpdateIds.length !== requestedUpdateIds.size)
-        throw createJournalError(
-          "conflict",
-          path,
-          "queued completion did not resolve every source update",
-        );
-      if (completions) {
-        // Claims/provenance carry no purpose flag; the durable latch is structural private evidence.
-        if (version === TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION && removedEntries.some(entry => entry.privateTextReply))
-          throw createJournalError("conflict", path, "ordinary queued completion cannot remove private Text Input evidence");
-        const sources = new Map(
-          removedEntries.map((entry) => [
-            entry.updateId,
-            createTelegramUpdateJournalEntryDigest(entry).sourceSha256,
-          ]),
-        );
-        if (
-          completions.some(
-            (completion) =>
-              sources.get(completion.updateId) !== completion.sourceSha256,
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "queued completion source changed or belongs to another receipt",
-          );
-        }
-      }
-      const sourceCompletions = completions
-        ? [...(current.file.sourceCompletions ?? []), ...completions].sort(
-            (a, b) => a.updateId - b.updateId,
-          )
-        : current.file.sourceCompletions;
-      if (sourceCompletions?.length)
-        validateJournalSourceCompletions(sourceCompletions, path, version);
-      const published = publishMutation(
-        current,
-        current.file.entries.filter(
-          (entry) => !requestedUpdateIds.has(entry.updateId),
-        ),
-        true,
-        current.file.operatorDispositions,
-        current.file.acceptedThroughUpdateId,
-        onPublicationBoundary,
-        exact ? false : undefined,
-        sourceCompletions,
-      );
-      return {
-        removedUpdateIds,
-        entryCount: published.file.entries.length,
-        serializedBytes: published.serializedBytes,
-        ...(completions
-          ? {
-              sourceCompletions: completions.map((completion) => ({
-                ...completion,
-              })),
-            }
-          : {}),
-      };
-    });
-  const mutateRoutingInputs = (
-    input: TelegramRoutingInputAuthority,
-    select: boolean,
-    publishedAtMs?: number,
-    chooser?: TelegramUpdateJournalRoutingChooser,
-  ) =>
-    runMutation((readCurrent) => {
-      if (!isTelegramUpdateJournalLegacyFamilyVersion(version))
-        throw createJournalError(
-          "unsupported-version",
-          path,
-          "routing input lifetime requires a private v1 source",
-        );
-      const binding = createTelegramUpdateJournalBindingKey({
-        path,
-        profileName: profile,
-        botIdentity: expectedIdentity,
-      });
-      if (
-        input.journalBindingKey !== binding ||
-        !isSafePositiveInteger(input.operatorUserId) ||
-        typeof input.isCurrent !== "function" ||
-        !Array.isArray(input.entries) ||
-        !input.entries.length ||
-        input.entries.length > maxEntries
-      ) {
-        throw createJournalError(
-          "invalid",
-          path,
-          "invalid routing input lifetime authority",
-        );
-      }
-      const assertCurrent = () => {
-        if (!input.isCurrent())
-          throw createJournalError(
-            "conflict",
-            path,
-            "routing input lifetime authority ended",
-          );
-      };
-      assertCurrent();
-      const expected = input.entries.map((entry) =>
-        validateJournalEntry(entry, path, version),
-      );
-      if (
-        new Set(expected.map((entry) => entry.updateId)).size !==
-        expected.length
-      )
-        throw createJournalError(
-          "invalid",
-          path,
-          "duplicate routing input sources",
-        );
-      const current = sourceAccess ? readCurrent() : readCurrentStrict(false);
-      const nowMs = select ? getNowMs() : publishedAtMs;
-      if (
-        !isSafeNonNegativeInteger(nowMs) ||
-        !Number.isSafeInteger(nowMs + TELEGRAM_ROUTING_INPUT_TTL_MS) ||
-        (!select && nowMs > getNowMs())
-      )
-        throw createJournalError(
-          "invalid",
-          path,
-          "invalid routing input lifetime clock",
-        );
-      let issued = false;
-      const changed = new Map<number, TelegramUpdateJournalEntry>();
-      const result = expected.map((original) => {
-        const entry = current.file.entries.find(
-          (value) => value.updateId === original.updateId,
-        );
-        if (
-          !entry ||
-          entry.state !== "pending" ||
-          original.state !== "pending" ||
-          entry.inputClaim ||
-          entry.inputProvenance ||
-          entry.queueOwner
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "routing input source is not unclaimed pending work",
-          );
-        }
-        const withoutLifetime = (value: TelegramUpdateJournalEntry) => {
-          const copy = cloneEntry(value);
-          delete copy.routingInput;
-          return copy;
-        };
-        if (
-          !isDeepStrictEqual(entry, original) &&
-          (!isDeepStrictEqual(
-            withoutLifetime(entry),
-            withoutLifetime(original),
-          ) ||
-            (original.routingInput &&
-              !isDeepStrictEqual(original.routingInput, entry.routingInput)))
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "routing input source changed",
-          );
-        }
-        const lifetime = entry.routingInput;
-        if (lifetime && lifetime.operatorUserId !== input.operatorUserId)
-          throw createJournalError(
-            "conflict",
-            path,
-            "routing input belongs to another operator",
-          );
-        if (
-          createPendingRetentionReference({
-            path,
-            journalBindingKey: binding,
-            entry,
-            maxBytes,
-          }).read()
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "routing input has protected retention",
-          );
-        }
-        if (select) {
-          if (
-            !lifetime ||
-            (lifetime.phase === "waiting" && nowMs >= lifetime.expiresAtMs)
-          )
-            throw createJournalError(
-              "conflict",
-              path,
-              "routing input choice expired or was not armed",
-            );
-          if (lifetime.phase === "selected") return cloneEntry(entry);
-          issued = true;
-          const selected = {
-            ...cloneEntry(entry),
-            routingInput: { ...lifetime, phase: "selected" as const },
-          };
-          changed.set(entry.updateId, selected);
-          return cloneEntry(selected);
-        }
-        if (lifetime) {
-          if (lifetime.phase !== "waiting")
-            throw createJournalError(
-              "conflict",
-              path,
-              "selected routing input cannot renew its choice",
-            );
-          return cloneEntry(entry);
-        }
-        if (nowMs < entry.admittedAtMs)
-          throw createJournalError(
-            "conflict",
-            path,
-            "routing input publication predates admission",
-          );
-        issued = true;
-        const armed = {
-          ...cloneEntry(entry),
-          routingInput: {
-            operatorUserId: input.operatorUserId,
-            publishedAtMs: nowMs,
-            expiresAtMs: nowMs + TELEGRAM_ROUTING_INPUT_TTL_MS,
-            phase: "waiting" as const,
-            ...(chooser ? { chooser: { ...chooser } } : {}),
-          },
-        };
-        changed.set(entry.updateId, armed);
-        return cloneEntry(armed);
-      });
-      assertCurrent();
-      if (
-        select &&
-        issued &&
-        result.some((entry) => !changed.has(entry.updateId))
-      )
-        throw createJournalError(
-          "conflict",
-          path,
-          "routing input selection has mixed prior phases",
-        );
-      if (changed.size)
-        publishMutation(
-          current,
-          current.file.entries.map(
-            (entry) => changed.get(entry.updateId) ?? entry,
-          ),
-          true,
-          current.file.operatorDispositions,
-          current.file.acceptedThroughUpdateId,
-          (boundary, target) => {
-            onPublicationBoundary?.(boundary, target);
-            assertCurrent();
-          },
-        );
-      assertCurrent();
-      return { issued, entries: result };
     });
   const projectRead = (current: ReadTelegramUpdateJournalResult) => ({
     ...cloneFile(current.file),
     exists: current.exists,
     serializedBytes: current.serializedBytes,
   });
-  const tickets = new WeakSet<OrdinaryAppendTicket>();
-  let appendInFlight: OrdinaryAppendTicket | undefined;
-  const journal: Omit<TelegramUpdateJournalStore<TelegramUpdateJournalFile["version"]>, "appendBatch"> & {
-    appendBatch<TUpdate extends TelegramUpdateJournalInput>(updates: readonly TUpdate[], cursor?: number, ticket?: OrdinaryAppendTicket): TelegramUpdateJournalAppendResult;
-  } = {
+  const operations: TelegramJournalOperationContext = {
+    path,
+    profile,
+    version,
+    expectedIdentity,
+    maxBytes,
+    maxEntries,
+    sourceAccess,
+    queueRuntimeIdentity,
+    getNowMs,
+    getQueueProcessLiveness,
+    onPublicationBoundary,
+    runMutation,
+    runMutationCore,
+    readCurrentStrict,
+    publishMutation,
+  };
+  const journal: TelegramUpdateJournalStore<TelegramUpdateJournalFile["version"]> = {
     read() {
       // Atomic publication makes a repair-free read safe without serialization, so idle
       // status and polling cursor reads create no guards. Any read that needs reconciliation,
@@ -7568,9 +8115,7 @@ function createJournalStoreCore(
         ? projectRead(current)
         : runMutation((readCurrent) => projectRead(readCurrent()));
     },
-    appendBatch(updates, requestedAcceptedThroughUpdateId, ticket) {
-      if (ticket && (!tickets.has(ticket) || !ticket.active || ticket.poisoned))
-        throw new Error("Ordinary v4 append ticket is unavailable.");
+    appendBatch(updates, requestedAcceptedThroughUpdateId) {
       const canonicalUpdates = updates.map((update) =>
         normalizeIncomingJournaledUpdate(update, path),
       );
@@ -7721,15 +8266,6 @@ function createJournalStoreCore(
             current.file.operatorDispositions,
             acceptedThroughUpdateId,
           );
-          if (ticket) {
-            if (!ticket.active || ticket.poisoned || ticket.captured) {
-              ticket.poisoned = true;
-              throw new Error("Ordinary v4 append capture is conflicting or expired.");
-            }
-            const added = new Set(addedUpdateIds);
-            ticket.captured = new Map(published.file.entries.filter((entry) => added.has(entry.updateId))
-              .map((entry) => [entry.updateId, ordinaryV4EntryDigest(entry, path)]));
-          }
           const result = {
             nonExcludedUpdateIds: normalizedUpdates.flatMap((update) => {
               const entry = entriesById.get(update.update_id);
@@ -7742,23 +8278,15 @@ function createJournalStoreCore(
             entryCount: published.file.entries.length,
             serializedBytes: published.serializedBytes,
           };
-          if (ticket) ticket.returned = result;
           return result;
         });
-      const appendWithEvidence = (preApprovalExcluded?: boolean) => {
-        if (ticket && (!tickets.has(ticket) || !ticket.active || ticket.poisoned || ticket.captured)) {
-          ticket.poisoned = true;
-          throw new Error("Ordinary v4 append capture is conflicting or expired.");
-        }
-        return transactionalAppendWithEvidence(preApprovalExcluded);
-      };
       // Sender admission is the outer config authority; journal serialization nests inside it.
       const serializedAppend = (preApprovalExcluded?: boolean) =>
         withSourceSerialization
           ? withSourceSerialization(() =>
-              appendWithEvidence(preApprovalExcluded),
+              transactionalAppendWithEvidence(preApprovalExcluded),
             )
-          : appendWithEvidence(preApprovalExcluded);
+          : transactionalAppendWithEvidence(preApprovalExcluded);
       const append = () => {
         if (withPairedAdmission) {
           const result = withPairedAdmission(normalizedUpdates, () =>
@@ -7797,1430 +8325,6 @@ function createJournalStoreCore(
         ? options.withWriterAdmission(admittedAppend)
         : admittedAppend();
     },
-    markQueued(receipt) {
-      return runMutation((readCurrent) => {
-        if (
-          (receipt.queueKind !== "prompt" && receipt.queueKind !== "control") ||
-          !isNonEmptyString(receipt.receiptId) ||
-          !Array.isArray(receipt.sourceUpdateIds) ||
-          receipt.sourceUpdateIds.length === 0
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid queue receipt",
-          );
-        }
-        const requestedOwner = validateJournalQueueOwnerIdentity(
-          receipt.owner,
-          path,
-        );
-        if (
-          queueRuntimeIdentity &&
-          (requestedOwner.instanceId !== queueRuntimeIdentity.instanceId ||
-            requestedOwner.processId !== queueRuntimeIdentity.processId ||
-            requestedOwner.processBirthId !==
-              queueRuntimeIdentity.processBirthId)
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "cannot acquire a queue receipt for another runtime process generation",
-          );
-        }
-        const requestedIds = new Set<number>();
-        for (const updateId of receipt.sourceUpdateIds) {
-          if (
-            !isSafeNonNegativeInteger(updateId) ||
-            requestedIds.has(updateId)
-          ) {
-            throw createJournalError(
-              "invalid",
-              path,
-              "received invalid or duplicate queue receipt update ids",
-            );
-          }
-          requestedIds.add(updateId);
-        }
-        const current = readCurrent();
-        const existingReceiptEntries: TelegramUpdateJournalEntry[] = [];
-        const entriesById = new Map<number, TelegramUpdateJournalEntry>();
-        for (const entry of current.file.entries) {
-          entriesById.set(entry.updateId, entry);
-          if (entry.queueReceiptId === receipt.receiptId) {
-            existingReceiptEntries.push(entry);
-          }
-        }
-        const existingReceiptIds = new Set(
-          existingReceiptEntries.map((entry) => entry.updateId),
-        );
-        if (
-          existingReceiptIds.size > 0 &&
-          (existingReceiptIds.size !== requestedIds.size ||
-            [...existingReceiptIds].some(
-              (updateId) => !requestedIds.has(updateId),
-            ))
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `has a conflicting queue receipt ${receipt.receiptId}`,
-          );
-        }
-        let queueOwner = existingReceiptEntries[0]?.queueOwner;
-        if (existingReceiptEntries.length === 0) {
-          const acquiredAtMs = getNowMs();
-          if (!isSafeNonNegativeInteger(acquiredAtMs)) {
-            throw createJournalError(
-              "invalid",
-              path,
-              "received an invalid queue acquisition timestamp",
-            );
-          }
-          queueOwner = {
-            ...requestedOwner,
-            acquisitionId: randomUUID(),
-            acquiredAtMs,
-          };
-        }
-        const queuedUpdateIds: number[] = [];
-        const duplicateUpdateIds: number[] = [];
-        for (const updateId of receipt.sourceUpdateIds) {
-          const entry = entriesById.get(updateId);
-          if (!entry) {
-            throw createJournalError(
-              "conflict",
-              path,
-              `cannot queue missing update ${updateId}`,
-            );
-          }
-          if (entry.preApprovalExcluded) {
-            throw createJournalError(
-              "pairing-evidence",
-              path,
-              `cannot queue excluded update ${updateId}`,
-            );
-          }
-          if (entry.state === "queued") {
-            if (
-              entry.queueKind !== receipt.queueKind ||
-              entry.queueReceiptId !== receipt.receiptId
-            ) {
-              throw createJournalError(
-                "conflict",
-                path,
-                `update ${updateId} belongs to another queue receipt`,
-              );
-            }
-            duplicateUpdateIds.push(updateId);
-            continue;
-          }
-          if (entry.state === "failed") {
-            throw createJournalError(
-              "conflict",
-              path,
-              `cannot queue failed update ${updateId}`,
-            );
-          }
-          entriesById.set(updateId, {
-            updateId: entry.updateId,
-            update: entry.update,
-            admittedAtMs: entry.admittedAtMs,
-            ...(entry.preApprovalExcluded !== undefined
-              ? { preApprovalExcluded: entry.preApprovalExcluded }
-              : {}),
-            ...(entry.routingInput
-              ? { routingInput: { ...entry.routingInput } }
-              : {}),
-            ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
-            state: "queued",
-            queueKind: receipt.queueKind,
-            queueReceiptId: receipt.receiptId,
-            queueOwner: cloneJournalQueueOwner(queueOwner!),
-          });
-          queuedUpdateIds.push(updateId);
-        }
-        const contentChanged = queuedUpdateIds.length > 0;
-        const published = publishMutation(
-          current,
-          contentChanged
-            ? current.file.entries.map((entry) =>
-                entriesById.get(entry.updateId)!,
-              )
-            : current.file.entries,
-          contentChanged,
-        );
-        return {
-          queuedUpdateIds,
-          duplicateUpdateIds,
-          ...(queueOwner
-            ? { queueOwner: cloneJournalQueueOwner(queueOwner) }
-            : {}),
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    markExecutionFailure(input) {
-      return runMutation((readCurrent) => {
-        if (
-          !isSafeNonNegativeInteger(input.updateId) ||
-          !isSafeNonNegativeInteger(input.expectedAttemptCount) ||
-          !isSafeNonNegativeInteger(input.failedAtMs) ||
-          !isBoundedString(
-            input.failureClass,
-            TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH,
-          ) ||
-          !isBoundedString(
-            input.summary,
-            TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH,
-          ) ||
-          (input.disposition !== "retry-wait" && input.disposition !== "failed")
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received invalid execution failure metadata",
-          );
-        }
-        if (
-          input.disposition === "retry-wait" &&
-          (!isSafeNonNegativeInteger(input.nextRetryAtMs) ||
-            input.nextRetryAtMs < input.failedAtMs ||
-            input.terminalReason !== undefined)
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received invalid retry-wait disposition",
-          );
-        }
-        if (
-          input.disposition === "failed" &&
-          (!isBoundedString(
-            input.terminalReason,
-            TELEGRAM_UPDATE_JOURNAL_TERMINAL_REASON_MAX_LENGTH,
-          ) ||
-            input.nextRetryAtMs !== undefined)
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received invalid terminal failure disposition",
-          );
-        }
-        const current = readCurrent();
-        const entry = current.file.entries.find(
-          (candidate) => candidate.updateId === input.updateId,
-        );
-        if (!entry) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot fail missing update ${input.updateId}`,
-          );
-        }
-        if (entry.state !== "pending" && entry.state !== "retry-wait") {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot fail ${entry.state} update ${input.updateId}`,
-          );
-        }
-        const previousAttemptCount = entry.failure?.attemptCount ?? 0;
-        if (previousAttemptCount !== input.expectedAttemptCount) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `update ${input.updateId} execution attempt changed`,
-          );
-        }
-        const failure: TelegramUpdateJournalFailure = {
-          attemptCount: previousAttemptCount + 1,
-          failedAtMs: input.failedAtMs,
-          failureClass: input.failureClass,
-          summary: input.summary,
-        };
-        const terminalFailureId =
-          input.disposition === "failed"
-            ? createTelegramUpdateTerminalFailureId({
-                updateId: entry.updateId,
-                attemptCount: failure.attemptCount,
-                failedAtMs: failure.failedAtMs,
-                failureClass: failure.failureClass,
-                terminalAtMs: input.failedAtMs,
-                terminalReason: input.terminalReason!,
-              })
-            : undefined;
-        const nextEntry: TelegramUpdateJournalEntry = {
-          updateId: entry.updateId,
-          update: entry.update,
-          admittedAtMs: entry.admittedAtMs,
-          ...(entry.routingInput
-            ? { routingInput: { ...entry.routingInput } }
-            : {}),
-          ...(entry.preApprovalExcluded !== undefined
-            ? { preApprovalExcluded: entry.preApprovalExcluded }
-            : {}),
-          ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
-          state: input.disposition,
-          failure,
-          ...(input.disposition === "retry-wait"
-            ? { nextRetryAtMs: input.nextRetryAtMs! }
-            : {
-                terminalAtMs: input.failedAtMs,
-                terminalReason: input.terminalReason!,
-                terminalFailureId: terminalFailureId!,
-              }),
-        };
-        const published = publishMutation(
-          current,
-          current.file.entries.map((candidate) =>
-            candidate.updateId === input.updateId ? nextEntry : candidate,
-          ),
-          true,
-        );
-        return {
-          entry: cloneEntry(nextEntry),
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    applyOperatorDisposition(input) {
-      return runMutation((readCurrent) => {
-        if (
-          !isSafeNonNegativeInteger(input.updateId) ||
-          !isBoundedString(
-            input.failureId,
-            TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH,
-          ) ||
-          (input.action !== "retry" && input.action !== "discard")
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid operator disposition",
-          );
-        }
-        const current = readCurrent();
-        const existingDisposition = current.file.operatorDispositions?.find(
-          (candidate) => candidate.failureId === input.failureId,
-        );
-        if (existingDisposition) {
-          if ("dispositionKind" in existingDisposition)
-            throw createJournalError(
-              "conflict",
-              path,
-              `terminal failure ${input.failureId} collides with legacy custody authority`,
-            );
-          if (
-            existingDisposition.updateId !== input.updateId ||
-            existingDisposition.action !== input.action
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              `terminal failure ${input.failureId} already has another operator disposition`,
-            );
-          }
-          return {
-            disposition: { ...existingDisposition },
-            duplicate: true,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        const entry = current.file.entries.find(
-          (candidate) => candidate.updateId === input.updateId,
-        );
-        if (
-          entry?.state !== "failed" ||
-          !entry.failure ||
-          entry.terminalAtMs === undefined ||
-          !entry.terminalReason ||
-          entry.terminalFailureId !== input.failureId
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot apply a stale disposition to terminal failure ${input.failureId}`,
-          );
-        }
-        const nowMs = getNowMs();
-        if (!isSafeNonNegativeInteger(nowMs)) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid operator disposition timestamp",
-          );
-        }
-        const disposition: TelegramUpdateJournalOperatorDisposition = {
-          failureId: entry.terminalFailureId,
-          updateId: entry.updateId,
-          action: input.action,
-          committedAtMs: Math.max(nowMs, entry.terminalAtMs),
-          attemptCount: entry.failure.attemptCount,
-          failureClass: entry.failure.failureClass,
-          terminalAtMs: entry.terminalAtMs,
-          terminalReason: entry.terminalReason,
-        };
-        const nextEntries =
-          input.action === "retry"
-            ? current.file.entries.map((candidate) =>
-                candidate.updateId === entry.updateId
-                  ? {
-                      updateId: entry.updateId,
-                      update: entry.update,
-                      admittedAtMs: entry.admittedAtMs,
-                      ...(entry.preApprovalExcluded !== undefined
-                        ? { preApprovalExcluded: entry.preApprovalExcluded }
-                        : {}),
-                      ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
-                      state: "retry-wait" as const,
-                      failure: entry.failure,
-                      nextRetryAtMs: disposition.committedAtMs,
-                    }
-                  : candidate,
-              )
-            : current.file.entries.filter(
-                (candidate) => candidate.updateId !== entry.updateId,
-              );
-        const published = publishMutation(current, nextEntries, true, [
-          ...(current.file.operatorDispositions ?? []),
-          disposition,
-        ]);
-        return {
-          disposition: { ...disposition },
-          duplicate: false,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    discardRetryWait(input) {
-      return runMutation((readCurrent) => {
-        if (version !== TELEGRAM_UPDATE_JOURNAL_VERSION)
-          throw createJournalError("unsupported-version", path, "operator retry discard requires the legacy v1 source");
-        const journalBindingKey = createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity: expectedIdentity });
-        const operatorAuthorityId = input.operatorAuthorityId, isCurrent = input.isCurrent;
-        if (input.journalBindingKey !== journalBindingKey ||
-            !isBoundedString(operatorAuthorityId, TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH) || !operatorAuthorityId.trim() || typeof isCurrent !== "function")
-          throw createJournalError("conflict", path, "operator retry discard lacks exact source authority");
-        const expected = validateJournalEntry(input.entry, path, version);
-        if (expected.state !== "retry-wait" || !expected.failure || expected.inputClaim || expected.inputProvenance ||
-            expected.queueOwner || expected.queueHandoff || expected.queueReceiptId || expected.queueKind || expected.routingInput)
-          throw createJournalError("conflict", path, "operator retry discard requires an exact unclaimed failed input");
-        const assertCurrent = () => {
-          if (!isCurrent()) throw createJournalError("conflict", path, "operator retry discard lost authority");
-        };
-        assertCurrent();
-        // The existing terminal-discard audit is readable by v1 peers; do not invent a failed execution attempt.
-        const failureId = `operator-discard-${createHash("sha256").update(JSON.stringify({ journalBindingKey, entry: expected, operatorAuthorityId })).digest("hex")}`;
-        const current = sourceAccess ? readCurrent() : readCurrentStrict(false);
-        const existing = current.file.operatorDispositions?.find(value => value.failureId === failureId);
-        const entry = current.file.entries.find(value => value.updateId === expected.updateId);
-        if (existing) {
-          if (entry || "dispositionKind" in existing || existing.updateId !== expected.updateId || existing.action !== "discard" ||
-              existing.attemptCount !== expected.failure.attemptCount || existing.failureClass !== expected.failure.failureClass ||
-              existing.terminalReason !== `operator-discard:${operatorAuthorityId}`)
-            throw createJournalError("conflict", path, "operator retry discard has conflicting retained evidence");
-          assertCurrent();
-          return { disposition: { ...existing }, duplicate: true, entryCount: current.file.entries.length, serializedBytes: current.serializedBytes };
-        }
-        if (!entry || !isDeepStrictEqual(entry, expected) || current.file.operatorDispositions?.some(value => value.updateId === expected.updateId))
-          throw createJournalError("conflict", path, "operator retry source changed before discard");
-        const nowMs = getNowMs();
-        if (!isSafeNonNegativeInteger(nowMs)) throw createJournalError("invalid", path, "invalid operator discard timestamp");
-        const disposition: TelegramUpdateJournalTerminalOperatorDisposition = {
-          failureId, updateId: expected.updateId, action: "discard", committedAtMs: nowMs,
-          attemptCount: expected.failure.attemptCount, failureClass: expected.failure.failureClass,
-          terminalAtMs: nowMs, terminalReason: `operator-discard:${operatorAuthorityId}`,
-        };
-        assertCurrent();
-        const published = publishMutation(current, current.file.entries.filter(value => value.updateId !== expected.updateId), true,
-          [...(current.file.operatorDispositions ?? []), disposition], current.file.acceptedThroughUpdateId,
-          (boundary, target) => { onPublicationBoundary?.(boundary, target); assertCurrent(); });
-        return { disposition, duplicate: false, entryCount: published.file.entries.length, serializedBytes: published.serializedBytes };
-      });
-    },
-    applyLegacyCustodyDisposition(authority) {
-      return runMutation((readCurrent) => {
-        const current = readCurrent();
-        if (!journalHasCustodyFields(current.file.version))
-          throw createJournalError(
-            "conflict",
-            path,
-            "legacy custody disposition requires a custody journal",
-          );
-        const existing = current.file.operatorDispositions?.find(
-          (candidate) => candidate.failureId === authority.dispositionId,
-        );
-        if (existing) {
-          if (
-            !("dispositionKind" in existing) ||
-            existing.dispositionKind !== "legacy-custody"
-          )
-            throw createJournalError(
-              "conflict",
-              path,
-              `legacy custody disposition ${authority.dispositionId} already has another authority`,
-            );
-          const normalizedDuplicate =
-            normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority(
-              authority,
-              {
-                updateId: existing.updateId,
-                state: "retry-wait",
-                attemptCount: 1,
-                failedAtMs: 0,
-                failureClass: "retained-audit",
-                summary: "retained-audit",
-                evidenceSha256: existing.evidenceSha256,
-              },
-            );
-          if (
-            !normalizedDuplicate ||
-            existing.action !== normalizedDuplicate.action ||
-            existing.operatorAuthorityId !==
-              normalizedDuplicate.operatorAuthorityId ||
-            existing.authorizedAtMs !== normalizedDuplicate.authorizedAtMs
-          )
-            throw createJournalError(
-              "conflict",
-              path,
-              `legacy custody disposition ${authority.dispositionId} already has another authority`,
-            );
-          let authorized = false;
-          try {
-            authorized =
-              options.authorizeLegacyCustodyDisposition?.(
-                normalizedDuplicate,
-              ) === true;
-          } catch {
-            authorized = false;
-          }
-          if (!authorized)
-            throw createJournalError(
-              "conflict",
-              path,
-              "legacy custody disposition is unauthorized",
-            );
-          return {
-            disposition: { ...existing },
-            duplicate: true,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        const entry = current.file.entries.find(
-          (candidate) => candidate.updateId === authority.updateId,
-        );
-        const evidence =
-          entry && createTelegramUpdateJournalLegacyCustodyEvidence(entry);
-        if (!evidence)
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot dispose non-quarantined update ${authority.updateId}`,
-          );
-        const normalized =
-          normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority(
-            authority,
-            evidence,
-          );
-        if (!normalized)
-          throw createJournalError(
-            "conflict",
-            path,
-            `legacy custody evidence changed for update ${authority.updateId}`,
-          );
-        let authorized = false;
-        try {
-          authorized =
-            options.authorizeLegacyCustodyDisposition?.(normalized) === true;
-        } catch {
-          authorized = false;
-        }
-        if (!authorized)
-          throw createJournalError(
-            "conflict",
-            path,
-            "legacy custody disposition is unauthorized",
-          );
-        const nowMs = getNowMs();
-        if (!isSafeNonNegativeInteger(nowMs))
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid legacy custody disposition timestamp",
-          );
-        const disposition: TelegramUpdateJournalLegacyCustodyDisposition = {
-          dispositionKind: "legacy-custody",
-          failureId: normalized.dispositionId,
-          updateId: normalized.updateId,
-          action: normalized.action,
-          committedAtMs: Math.max(nowMs, normalized.authorizedAtMs),
-          evidenceSha256: normalized.evidenceSha256,
-          operatorAuthorityId: normalized.operatorAuthorityId,
-          authorizedAtMs: normalized.authorizedAtMs,
-        };
-        const nextEntries =
-          normalized.action === "discard"
-            ? current.file.entries.filter(
-                (candidate) => candidate.updateId !== entry.updateId,
-              )
-            : current.file.entries.map((candidate) =>
-                candidate.updateId === entry.updateId
-                  ? {
-                      updateId: entry.updateId,
-                      update: entry.update,
-                      admittedAtMs: entry.admittedAtMs,
-                      ...(entry.preApprovalExcluded === undefined
-                        ? {}
-                        : { preApprovalExcluded: entry.preApprovalExcluded }),
-                      ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
-                      state: "pending" as const,
-                    }
-                  : candidate,
-              );
-        const published = publishMutation(current, nextEntries, true, [
-          ...(current.file.operatorDispositions ?? []),
-          disposition,
-        ]);
-        return {
-          disposition: { ...disposition },
-          duplicate: false,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    offerQueuedHandoff(input) {
-      return runMutation((readCurrent) => {
-        const { expectedOwner, recipientOwner, requestedIds, handoffId } =
-          validateQueueHandoffInput(input, "offer");
-        if (
-          isTelegramUpdateJournalQueueOwnerProcess(
-            expectedOwner,
-            recipientOwner,
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot hand queue receipt ${input.receiptId} to the same runtime process`,
-          );
-        }
-        const current = readCurrent();
-        const receiptEntries = getExactQueuedReceiptEntries(
-          current,
-          input,
-          requestedIds,
-        );
-        if (
-          receiptEntries.some(
-            (entry) =>
-              !entry.queueOwner ||
-              !areTelegramUpdateJournalQueueOwnersEqual(
-                entry.queueOwner,
-                expectedOwner,
-              ),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot offer stale queue receipt ${input.receiptId}`,
-          );
-        }
-        const existingHandoff = receiptEntries[0]?.queueHandoff;
-        if (existingHandoff) {
-          if (
-            existingHandoff.handoffId !== handoffId ||
-            !isDeepStrictEqual(existingHandoff.recipientOwner, recipientOwner)
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              `queue receipt ${input.receiptId} already has another handoff offer`,
-            );
-          }
-          return {
-            handoff: cloneJournalQueueHandoff(existingHandoff),
-            previousOwner: cloneJournalQueueOwner(expectedOwner),
-            offeredUpdateIds: [...requestedIds].sort((a, b) => a - b),
-            duplicate: true,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        const offeredAtMs = getNowMs();
-        if (!isSafeNonNegativeInteger(offeredAtMs)) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid queue handoff offer timestamp",
-          );
-        }
-        const handoff: TelegramUpdateJournalQueueHandoff = {
-          handoffId,
-          offeredAtMs,
-          recipientOwner,
-        };
-        const published = publishMutation(
-          current,
-          current.file.entries.map((entry) =>
-            requestedIds.has(entry.updateId)
-              ? { ...entry, queueHandoff: cloneJournalQueueHandoff(handoff) }
-              : entry,
-          ),
-          true,
-        );
-        return {
-          handoff: cloneJournalQueueHandoff(handoff),
-          previousOwner: cloneJournalQueueOwner(expectedOwner),
-          offeredUpdateIds: [...requestedIds].sort((a, b) => a - b),
-          duplicate: false,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    acceptQueuedHandoff(input) {
-      return runMutation((readCurrent) => {
-        const { expectedOwner, recipientOwner, requestedIds, handoffId } =
-          validateQueueHandoffInput(input, "accept");
-        const current = readCurrent();
-        const receiptEntries = getExactQueuedReceiptEntries(
-          current,
-          input,
-          requestedIds,
-        );
-        const existingOwner = receiptEntries[0]?.queueOwner;
-        if (
-          existingOwner &&
-          existingOwner.handoffId === handoffId &&
-          isTelegramUpdateJournalQueueOwnerProcess(
-            existingOwner,
-            recipientOwner,
-          )
-        ) {
-          if (
-            receiptEntries.some(
-              (entry) =>
-                !entry.queueOwner ||
-                !areTelegramUpdateJournalQueueOwnersEqual(
-                  entry.queueOwner,
-                  existingOwner,
-                ) ||
-                entry.queueHandoff !== undefined,
-            )
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              `queue receipt ${input.receiptId} has inconsistent accepted handoff authority`,
-            );
-          }
-          return {
-            handoffId,
-            queueOwner: cloneJournalQueueOwner(existingOwner),
-            acceptedUpdateIds: [...requestedIds].sort((a, b) => a - b),
-            duplicate: true,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        if (
-          receiptEntries.some(
-            (entry) =>
-              !entry.queueOwner ||
-              !areTelegramUpdateJournalQueueOwnersEqual(
-                entry.queueOwner,
-                expectedOwner,
-              ) ||
-              entry.queueHandoff?.handoffId !== handoffId ||
-              !isDeepStrictEqual(
-                entry.queueHandoff.recipientOwner,
-                recipientOwner,
-              ),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot accept stale or unauthenticated queue handoff ${input.receiptId}`,
-          );
-        }
-        const acquiredAtMs = getNowMs();
-        if (!isSafeNonNegativeInteger(acquiredAtMs)) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid queue handoff acquisition timestamp",
-          );
-        }
-        const queueOwner: TelegramUpdateJournalQueueOwner = {
-          ...recipientOwner,
-          acquisitionId: randomUUID(),
-          acquiredAtMs,
-          handoffId,
-        };
-        const published = publishMutation(
-          current,
-          current.file.entries.map((entry) =>
-            requestedIds.has(entry.updateId)
-              ? {
-                  updateId: entry.updateId,
-                  update: entry.update,
-                  admittedAtMs: entry.admittedAtMs,
-                  ...(entry.preApprovalExcluded !== undefined
-                    ? { preApprovalExcluded: entry.preApprovalExcluded }
-                    : {}),
-                  ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
-                  state: "queued" as const,
-                  queueKind: input.queueKind,
-                  queueReceiptId: input.receiptId,
-                  queueOwner: cloneJournalQueueOwner(queueOwner),
-                  ...(entry.inputProvenance
-                    ? {
-                        inputProvenance: structuredClone(entry.inputProvenance),
-                      }
-                    : {}),
-                }
-              : entry,
-          ),
-          true,
-        );
-        return {
-          handoffId,
-          previousOwner: cloneJournalQueueOwner(expectedOwner),
-          queueOwner: cloneJournalQueueOwner(queueOwner),
-          acceptedUpdateIds: [...requestedIds].sort((a, b) => a - b),
-          duplicate: false,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    cancelQueuedHandoff(input) {
-      return runMutation((readCurrent) => {
-        const { expectedOwner, recipientOwner, requestedIds, handoffId } =
-          validateQueueHandoffInput(input, "cancel");
-        const current = readCurrent();
-        const receiptEntries = getExactQueuedReceiptEntries(
-          current,
-          input,
-          requestedIds,
-        );
-        if (
-          receiptEntries.some(
-            (entry) =>
-              !entry.queueOwner ||
-              !areTelegramUpdateJournalQueueOwnersEqual(
-                entry.queueOwner,
-                expectedOwner,
-              ),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot cancel stale queue handoff ${input.receiptId}`,
-          );
-        }
-        const existingHandoff = receiptEntries[0]?.queueHandoff;
-        if (!existingHandoff) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot cancel missing queue handoff offer ${input.receiptId}`,
-          );
-        }
-        if (
-          existingHandoff.handoffId !== handoffId ||
-          !isDeepStrictEqual(existingHandoff.recipientOwner, recipientOwner)
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot cancel another queue handoff offer ${input.receiptId}`,
-          );
-        }
-        const published = publishMutation(
-          current,
-          current.file.entries.map((entry) => {
-            if (!requestedIds.has(entry.updateId)) return entry;
-            const { queueHandoff: _queueHandoff, ...retained } = entry;
-            return retained;
-          }),
-          true,
-        );
-        return {
-          handoffId,
-          previousOwner: cloneJournalQueueOwner(expectedOwner),
-          cancelledUpdateIds: [...requestedIds].sort((a, b) => a - b),
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    completeQueued(receipts) {
-      return completeQueued(receipts);
-    },
-    completeQueuedExact(receipts, completions) {
-      return completeQueued(receipts, completions, true);
-    },
-    discardQueued(input) {
-      return runMutation((readCurrent) => {
-        if (
-          (input.queueKind !== "prompt" && input.queueKind !== "control") ||
-          !isNonEmptyString(input.receiptId) ||
-          !Array.isArray(input.sourceUpdateIds) ||
-          input.sourceUpdateIds.length === 0
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid queue discard",
-          );
-        }
-        const expectedOwner = validateJournalQueueOwner(
-          input.expectedOwner,
-          path,
-        );
-        if (
-          queueRuntimeIdentity &&
-          (expectedOwner.instanceId !== queueRuntimeIdentity.instanceId ||
-            expectedOwner.processId !== queueRuntimeIdentity.processId ||
-            expectedOwner.processBirthId !==
-              queueRuntimeIdentity.processBirthId)
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot discard foreign queue receipt ${input.receiptId}`,
-          );
-        }
-        const requestedIds = new Set<number>();
-        for (const updateId of input.sourceUpdateIds) {
-          if (
-            !isSafeNonNegativeInteger(updateId) ||
-            requestedIds.has(updateId)
-          ) {
-            throw createJournalError(
-              "invalid",
-              path,
-              "received invalid queue discard update ids",
-            );
-          }
-          requestedIds.add(updateId);
-        }
-        const current = readCurrent();
-        const receiptEntries = current.file.entries.filter(
-          (entry) => entry.queueReceiptId === input.receiptId,
-        );
-        if (
-          receiptEntries.length !== requestedIds.size ||
-          receiptEntries.some(
-            (entry) =>
-              !isExactQueuedReceiptEntry(
-                entry,
-                requestedIds,
-                input.queueKind,
-                expectedOwner,
-              ),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot discard stale queue receipt ${input.receiptId}`,
-          );
-        }
-        const removedUpdateIds = [...requestedIds].sort((a, b) => a - b);
-        const published = publishMutation(
-          current,
-          current.file.entries.filter(
-            (entry) => !requestedIds.has(entry.updateId),
-          ),
-          true,
-        );
-        return {
-          previousOwner: cloneJournalQueueOwner(expectedOwner),
-          removedUpdateIds,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    recoverDeadQueueOwner(input) {
-      return runMutation((readCurrent) => {
-        if (!getQueueProcessLiveness) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "cannot recover queue authority without a process-liveness proof",
-          );
-        }
-        const deadOwner = validateJournalQueueOwner(input.deadOwner, path);
-        let ownerLiveness: TelegramProcessLiveness;
-        try {
-          ownerLiveness = getQueueProcessLiveness({
-            processId: deadOwner.processId,
-            processBirthId: deadOwner.processBirthId,
-          });
-        } catch (error) {
-          throw createJournalError(
-            "io",
-            path,
-            "could not prove queued owner liveness",
-            error,
-          );
-        }
-        const recoveryOwner = validateJournalQueueOwnerIdentity(
-          input.recoveryOwner,
-          path,
-        );
-        if (
-          queueRuntimeIdentity &&
-          (recoveryOwner.instanceId !== queueRuntimeIdentity.instanceId ||
-            recoveryOwner.processId !== queueRuntimeIdentity.processId ||
-            recoveryOwner.processBirthId !==
-              queueRuntimeIdentity.processBirthId)
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot recover queue receipt ${input.receiptId} for another runtime`,
-          );
-        }
-        const requestedIds = new Set<number>();
-        for (const updateId of input.sourceUpdateIds) {
-          if (
-            !isSafeNonNegativeInteger(updateId) ||
-            requestedIds.has(updateId)
-          ) {
-            throw createJournalError(
-              "invalid",
-              path,
-              "received invalid queue recovery update ids",
-            );
-          }
-          requestedIds.add(updateId);
-        }
-        const current = readCurrent();
-        const receiptEntries = current.file.entries.filter(
-          (entry) => entry.queueReceiptId === input.receiptId,
-        );
-        if (
-          (input.queueKind !== "prompt" && input.queueKind !== "control") ||
-          !isNonEmptyString(input.receiptId) ||
-          requestedIds.size === 0 ||
-          receiptEntries.length !== requestedIds.size ||
-          receiptEntries.some(
-            (entry) =>
-              !isExactQueuedReceiptEntry(
-                entry,
-                requestedIds,
-                input.queueKind,
-                deadOwner,
-              ),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            `cannot recover stale queue receipt ${input.receiptId}`,
-          );
-        }
-        if (ownerLiveness !== "dead") {
-          return {
-            status:
-              ownerLiveness === "alive"
-                ? ("owner-alive" as const)
-                : ("owner-unverifiable" as const),
-            previousOwner: cloneJournalQueueOwner(deadOwner),
-            recoveredUpdateIds: [] as [],
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        const recoveredUpdateIds = [...requestedIds].sort((a, b) => a - b);
-        const published = publishMutation(
-          current,
-          current.file.entries.filter(
-            (entry) => !requestedIds.has(entry.updateId),
-          ),
-          true,
-        );
-        return {
-          status: "recovered" as const,
-          previousOwner: cloneJournalQueueOwner(deadOwner),
-          recoveredUpdateIds,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    inspectAbandonedPending(updateId) {
-      return runMutation((readCurrent) => {
-        if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
-          throw createJournalError(
-            "unsupported-version",
-            path,
-            "abandonment inspection requires the legacy v1 source",
-          );
-        }
-        if (!isSafeNonNegativeInteger(updateId))
-          throw createJournalError(
-            "invalid",
-            path,
-            "invalid abandonment update id",
-          );
-        // Inspection never repairs or quarantines source evidence.
-        const current = sourceAccess ? readCurrent() : readCurrentStrict(false);
-        const matches = (current.file.operatorDispositions ?? []).filter(
-          (item) => item.updateId === updateId,
-        );
-        const disposition = matches[0];
-        if (
-          matches.length !== 1 ||
-          !disposition ||
-          !("dispositionKind" in disposition) ||
-          disposition.dispositionKind !== "legacy-custody" ||
-          disposition.action !== "discard" ||
-          disposition.failureId !== `abandon-${disposition.evidenceSha256}` ||
-          current.file.entries.some((entry) => entry.updateId === updateId)
-        )
-          return undefined;
-        const journalBindingKey = createTelegramUpdateJournalBindingKey({
-          path,
-          profileName: profile,
-          botIdentity: expectedIdentity,
-        });
-        const retainedPath = join(
-          `${path}.retained`,
-          `${disposition.failureId}.json`,
-        );
-        let stat;
-        try {
-          stat = lstatSync(retainedPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT")
-            throw createJournalError(
-              "conflict",
-              retainedPath,
-              "committed abandonment lost its retained input",
-            );
-          throw error;
-        }
-        if (
-          !stat.isFile() ||
-          stat.isSymbolicLink() ||
-          stat.size > maxBytes + 4096
-        ) {
-          throw createJournalError(
-            "invalid",
-            retainedPath,
-            "retained input is not a bounded regular file",
-          );
-        }
-        const parsed: unknown = JSON.parse(readFileSync(retainedPath, "utf8"));
-        if (!isRecord(parsed))
-          throw createJournalError(
-            "invalid",
-            retainedPath,
-            "retained input is not an evidence record",
-          );
-        const entry = validateJournalEntry(parsed.entry, retainedPath, version);
-        const reference = createPendingRetentionReference({
-          path,
-          journalBindingKey,
-          entry,
-          maxBytes,
-        });
-        const retained = reference.read();
-        if (
-          entry.updateId !== updateId ||
-          reference.retainedPath !== retainedPath ||
-          !isDeepStrictEqual(retained?.requestedDisposition, disposition)
-        ) {
-          throw createJournalError(
-            "conflict",
-            retainedPath,
-            "retained input does not match committed abandonment",
-          );
-        }
-        const originalTarget = projectCommittedAbandonmentTarget(entry, disposition.operatorAuthorityId);
-        return {
-          journalBindingKey,
-          updateId,
-          retainedPath,
-          operatorAuthorityId: disposition.operatorAuthorityId,
-          ...(originalTarget ? { originalTarget } : {}),
-        };
-      });
-    },
-    inspectPendingRetention(entry) {
-      return runMutation(() => {
-        if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
-          throw createJournalError(
-            "unsupported-version",
-            path,
-            "pending retention requires the legacy v1 source",
-          );
-        }
-        const expected = validateJournalEntry(entry, path, version);
-        if (expected.state !== "pending")
-          throw createJournalError(
-            "conflict",
-            path,
-            "retention inspection requires a pending source",
-          );
-        const journalBindingKey = createTelegramUpdateJournalBindingKey({
-          path,
-          profileName: profile,
-          botIdentity: expectedIdentity,
-        });
-        const reference = createPendingRetentionReference({
-          path,
-          journalBindingKey,
-          entry: expected,
-          maxBytes,
-        });
-        const retained = reference.read();
-        return retained
-          ? {
-              journalBindingKey,
-              retainedPath: reference.retainedPath,
-              requestedDisposition: retained.requestedDisposition,
-            }
-          : undefined;
-      });
-    },
-    abandonPending(input) {
-      return runMutation((readCurrent) => {
-        if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
-          throw createJournalError(
-            "unsupported-version",
-            path,
-            "pending abandonment requires the legacy v1 source",
-          );
-        }
-        const journalBindingKey = createTelegramUpdateJournalBindingKey({
-          path,
-          profileName: profile,
-          botIdentity: expectedIdentity,
-        });
-        if (input.journalBindingKey !== journalBindingKey) {
-          throw createJournalError(
-            "identity-mismatch",
-            path,
-            "pending abandonment belongs to another source",
-          );
-        }
-        if (
-          !isBoundedString(
-            input.operatorAuthorityId,
-            TELEGRAM_UPDATE_JOURNAL_FAILURE_ID_MAX_LENGTH,
-          ) ||
-          !input.operatorAuthorityId.trim() ||
-          typeof input.isCurrent !== "function"
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "pending abandonment requires explicit operator authority",
-          );
-        }
-        const assertCurrent = () => {
-          if (!input.isCurrent())
-            throw createJournalError(
-              "conflict",
-              path,
-              "pending abandonment lost authority",
-            );
-        };
-        assertCurrent();
-        const expected = validateJournalEntry(input.entry, path, version);
-        if (
-          expected.state !== "pending" ||
-          expected.inputClaim ||
-          expected.inputProvenance ||
-          expected.queueOwner ||
-          expected.queueHandoff ||
-          expected.queueReceiptId ||
-          expected.failure
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "only an exact unclaimed pending source may be abandoned",
-          );
-        }
-        // Never repair/quarantine source evidence while deciding an operator cancellation.
-        const readStrict = sourceAccess
-          ? readCurrent
-          : () => readCurrentStrict(false);
-        const current = readStrict();
-        const {
-          evidenceSha256,
-          failureId,
-          retainedPath,
-          read: readRetention,
-        } = createPendingRetentionReference({
-          path,
-          journalBindingKey,
-          entry: expected,
-          maxBytes,
-        });
-        const existing = current.file.operatorDispositions?.find(
-          (item) =>
-            item.failureId === failureId || item.updateId === expected.updateId,
-        );
-        const currentEntry = current.file.entries.find(
-          (entry) => entry.updateId === expected.updateId,
-        );
-        const assertRetention = (
-          retained: TelegramUpdateJournalRetainedInput | undefined,
-          disposition: TelegramUpdateJournalLegacyCustodyDisposition,
-        ): void => {
-          if (
-            !retained ||
-            !isDeepStrictEqual(retained.requestedDisposition, disposition)
-          ) {
-            throw createJournalError(
-              "conflict",
-              retainedPath,
-              "retained input does not match abandonment evidence",
-            );
-          }
-        };
-        if (existing) {
-          if (
-            currentEntry ||
-            !("dispositionKind" in existing) ||
-            existing.dispositionKind !== "legacy-custody" ||
-            existing.failureId !== failureId ||
-            existing.action !== "discard" ||
-            existing.evidenceSha256 !== evidenceSha256
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              "pending source already has another disposition",
-            );
-          }
-          assertRetention(readRetention(), existing);
-          assertCurrent();
-          return {
-            disposition: existing,
-            retainedPath,
-            duplicate: true,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        if (!currentEntry || !isDeepStrictEqual(currentEntry, expected)) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "pending source changed before abandonment",
-          );
-        }
-        const nowMs = getNowMs();
-        if (!isSafeNonNegativeInteger(nowMs))
-          throw createJournalError(
-            "invalid",
-            path,
-            "invalid abandonment timestamp",
-          );
-        const retained = readRetention();
-        let disposition: TelegramUpdateJournalLegacyCustodyDisposition;
-        if (retained) {
-          disposition = retained.requestedDisposition;
-        } else {
-          // Reuse the existing legacy discard tombstone so older v1 readers also refuse replay.
-          // This is an operator disposition, not a fabricated execution failure or completion.
-          disposition = {
-            dispositionKind: "legacy-custody",
-            failureId,
-            updateId: expected.updateId,
-            action: "discard",
-            committedAtMs: nowMs,
-            evidenceSha256,
-            operatorAuthorityId: input.operatorAuthorityId,
-            authorizedAtMs: nowMs,
-          };
-          const copy: TelegramUpdateJournalRetainedInput = {
-            version: 1,
-            kind: "pending-input-retention",
-            journalBindingKey,
-            entry: expected,
-            requestedDisposition: disposition,
-          };
-          writeJournalFile(
-            retainedPath,
-            `${JSON.stringify(copy)}\n`,
-            (boundary, target) => {
-              onPublicationBoundary?.(boundary, target);
-              assertCurrent();
-            },
-          );
-        }
-        assertCurrent();
-        assertRetention(readRetention(), disposition);
-        const committed = (snapshot: ReadTelegramUpdateJournalResult) =>
-          !snapshot.file.entries.some(
-            (entry) => entry.updateId === expected.updateId,
-          ) &&
-          snapshot.file.operatorDispositions?.some((item) =>
-            isDeepStrictEqual(item, disposition),
-          );
-        try {
-          const published = publishMutation(
-            current,
-            current.file.entries.filter(
-              (entry) => entry.updateId !== expected.updateId,
-            ),
-            true,
-            [...(current.file.operatorDispositions ?? []), disposition],
-            current.file.acceptedThroughUpdateId,
-            (boundary, target) => {
-              onPublicationBoundary?.(boundary, target);
-              assertCurrent();
-            },
-          );
-          return {
-            disposition,
-            retainedPath,
-            duplicate: false,
-            entryCount: published.file.entries.length,
-            serializedBytes: published.serializedBytes,
-          };
-        } catch (error) {
-          // A segment may be durable even if later snapshot compaction failed.
-          // Only exact read-back can turn that unknown acknowledgement into success.
-          let observed: ReadTelegramUpdateJournalResult;
-          try {
-            observed = readStrict();
-          } catch {
-            throw error;
-          }
-          if (!committed(observed)) throw error;
-          assertRetention(readRetention(), disposition);
-          return {
-            disposition,
-            retainedPath,
-            duplicate: false,
-            entryCount: observed.file.entries.length,
-            serializedBytes: observed.serializedBytes,
-          };
-        }
-      });
-    },
     removeCompleted(updateIds) {
       return removeCompleted(updateIds);
     },
@@ -9232,27 +8336,6 @@ function createJournalStoreCore(
         completions,
         isCurrent,
       );
-    },
-    inspectQueuedReceipt(expected) {
-      return runMutationCore((readCurrent) => {
-        if (
-          !sourceAccess ||
-          !isTelegramUpdateJournalLegacyFamilyVersion(version)
-        ) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "queue receipt observation requires an exact legacy v1 source handle",
-          );
-        }
-        const queueOwner = validateQueuedReceiptObservation(expected, path);
-        const current = readCurrent();
-        return inspectJournalQueuedReceipt(
-          current.file,
-          { ...expected, queueOwner },
-          path,
-        );
-      });
     },
     inspectSourceCompletion(expected) {
       return runMutation((readCurrent) => {
@@ -9267,1517 +8350,11 @@ function createJournalStoreCore(
         return inspectJournalSourceCompletion(current.file, completion, path);
       });
     },
+    ...createTelegramJournalQueueReceiptOperations(operations),
+    ...createTelegramJournalDispositionOperations(operations),
   };
   if (isTelegramUpdateJournalLegacyFamilyVersion(version))
-    journal.routingInputs = {
-      arm(input) {
-        if (
-          input.chooser !== undefined &&
-          !isTelegramUpdateJournalRoutingChooser(input.chooser)
-        )
-          throw createJournalError(
-            "invalid",
-            path,
-            "invalid routing input chooser location",
-          );
-        return mutateRoutingInputs(
-          input,
-          false,
-          input.publishedAtMs,
-          input.chooser,
-        ).entries;
-      },
-      select(input) {
-        return mutateRoutingInputs(input, true);
-      },
-      inspectExpiry(updateId) {
-        return runMutation((readCurrent) => {
-          if (!isSafeNonNegativeInteger(updateId))
-            throw createJournalError(
-              "invalid",
-              path,
-              "invalid routing expiry update ID",
-            );
-          return inspectRoutingInputExpiry(
-            readCurrent().file,
-            createTelegramUpdateJournalBindingKey({
-              path,
-              profileName: profile,
-              botIdentity: expectedIdentity,
-            }),
-            updateId,
-          );
-        });
-      },
-      inspectGroupExpiry(updateIds) {
-        return runMutation((readCurrent) =>
-          inspectRoutingGroupExpiry(
-            readCurrent().file,
-            createTelegramUpdateJournalBindingKey({
-              path,
-              profileName: profile,
-              botIdentity: expectedIdentity,
-            }),
-            updateIds,
-          ),
-        );
-      },
-      expire(input) {
-        return runMutation((readCurrent) => {
-          const original = validateJournalEntry(input.entry, path, version),
-            lifetime = original.routingInput;
-          const binding = createTelegramUpdateJournalBindingKey({
-            path,
-            profileName: profile,
-            botIdentity: expectedIdentity,
-          });
-          if (
-            !lifetime ||
-            original.state !== "pending" ||
-            original.inputClaim ||
-            original.inputProvenance ||
-            original.queueOwner ||
-            original.queueReceiptId ||
-            original.queueHandoff ||
-            original.failure ||
-            input.journalBindingKey !== binding ||
-            lifetime.operatorUserId !== input.operatorUserId ||
-            !isSafePositiveInteger(input.operatorUserId) ||
-            typeof input.isCurrent !== "function"
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              "routing expiry requires an exact unclaimed chooser source",
-            );
-          }
-          const assertCurrent = () => {
-            const now = getNowMs();
-            if (
-              !isSafeNonNegativeInteger(now) ||
-              now < lifetime.expiresAtMs ||
-              !input.isCurrent()
-            )
-              throw createJournalError(
-                "conflict",
-                path,
-                "routing source has not expired under current authority",
-              );
-          };
-          assertCurrent();
-          const current = sourceAccess
-            ? readCurrent()
-            : readCurrentStrict(false);
-          const evidenceSha256 = createHash("sha256")
-            .update(JSON.stringify(original))
-            .digest("hex");
-          const failureId = `routing-expiry:${evidenceSha256}`;
-          const existing = current.file.operatorDispositions?.find(
-            (value) => value.updateId === original.updateId,
-          );
-          const entry = current.file.entries.find(
-            (value) => value.updateId === original.updateId,
-          );
-          if (existing) {
-            if (
-              entry ||
-              !("dispositionKind" in existing) ||
-              existing.dispositionKind !== "legacy-custody" ||
-              existing.action !== "discard" ||
-              existing.failureId !== failureId ||
-              existing.evidenceSha256 !== evidenceSha256 ||
-              existing.operatorAuthorityId !==
-                `telegram-owner:${input.operatorUserId}`
-            )
-              throw createJournalError(
-                "conflict",
-                path,
-                "routing source has contradictory expiry evidence",
-              );
-            assertCurrent();
-            return {
-              disposition: existing,
-              duplicate: true,
-              entryCount: current.file.entries.length,
-              serializedBytes: current.serializedBytes,
-            };
-          }
-          if (!entry || !isDeepStrictEqual(entry, original))
-            throw createJournalError(
-              "conflict",
-              path,
-              "routing source changed before expiry",
-            );
-          // A discard tombstone prevents old readers and delayed reports from replaying; no prompt-body archive is written.
-          const now = getNowMs();
-          const disposition: TelegramUpdateJournalLegacyCustodyDisposition = {
-            dispositionKind: "legacy-custody",
-            failureId,
-            updateId: original.updateId,
-            action: "discard",
-            committedAtMs: now,
-            authorizedAtMs: now,
-            evidenceSha256,
-            operatorAuthorityId: `telegram-owner:${input.operatorUserId}`,
-          };
-          const published = publishMutation(
-            current,
-            current.file.entries.filter(
-              (value) => value.updateId !== original.updateId,
-            ),
-            true,
-            [...(current.file.operatorDispositions ?? []), disposition],
-            current.file.acceptedThroughUpdateId,
-            (boundary, target) => {
-              onPublicationBoundary?.(boundary, target);
-              assertCurrent();
-            },
-          );
-          assertCurrent();
-          return {
-            disposition,
-            duplicate: false,
-            entryCount: published.file.entries.length,
-            serializedBytes: published.serializedBytes,
-          };
-        });
-      },
-    };
-  if (!getInputContext) return { journal };
-  // Strict source acquisition already requires this exact stored receipt scope.
-  const bindingKey = createTelegramUpdateJournalBindingKey({
-    path,
-    profileName: profile,
-    botIdentity: expectedIdentity,
-  });
-  const createInputSourceReference = (
-    updateId: number,
-  ): TelegramInputJournalSourceReference => ({
-    journalBindingKey: bindingKey,
-    tokenSha256: expectedIdentity.tokenSha256,
-    updateId,
-  });
-  const createInputReceipt = (
-    updateId: number,
-    owner: TelegramUpdateJournalQueueOwner,
-  ): TelegramInputJournalReceipt => ({
-    ...createInputSourceReference(updateId),
-    owner: cloneJournalQueueOwner(owner),
-  });
-  const assertInputProcess = (
-    identity: TelegramUpdateJournalQueueOwnerIdentity,
-  ): void => {
-    if (
-      !queueRuntimeIdentity ||
-      identity.instanceId !== queueRuntimeIdentity.instanceId ||
-      identity.processId !== queueRuntimeIdentity.processId ||
-      identity.processBirthId !== queueRuntimeIdentity.processBirthId
-    ) {
-      throw createJournalError(
-        "conflict",
-        path,
-        "input custody belongs to another runtime",
-      );
-    }
-  };
-  const inputOwnerMatchesIdentity = (
-    owner: TelegramUpdateJournalQueueOwner,
-    identity: TelegramUpdateJournalQueueOwnerIdentity,
-  ): boolean =>
-    isTelegramUpdateJournalQueueOwnerProcess(owner, identity) &&
-    owner.sessionGeneration === identity.sessionGeneration;
-  const currentInputContext = (): TelegramInputJournalContext => {
-    const observed = getInputContext();
-    if (observed === undefined)
-      throw createJournalError(
-        "conflict",
-        path,
-        "input execution context is unavailable",
-      );
-    const owner = validateJournalQueueOwnerIdentity(observed.owner, path);
-    const recipientBindingKey = observed.recipientBindingKey;
-    if (
-      !isBoundedString(
-        recipientBindingKey,
-        TELEGRAM_UPDATE_JOURNAL_INPUT_BINDING_MAX_LENGTH,
-      ) ||
-      !recipientBindingKey.trim()
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        "input execution binding is invalid",
-      );
-    }
-    assertInputProcess(owner);
-    return { owner, recipientBindingKey };
-  };
-  const runInputAdmission = <T>(kind: string, operation: () => T): T =>
-    workspaceAdmission
-      ? runWithTelegramWorkspaceAdmissions({
-          ledger: workspaceAdmission,
-          operationId: `input:${randomUUID()}`,
-          operationKind: `journal.input.${kind}`,
-          scopes: [{ kind: "profile" }],
-          operation,
-        })
-      : operation();
-  const runInputMutation = <T>(
-    kind: string,
-    operation: (read: typeof readCurrent) => T,
-  ): T => runInputAdmission(kind, () => runMutation(operation));
-  const publishInputMutation = (
-    current: ReadTelegramUpdateJournalResult,
-    entries: TelegramUpdateJournalEntry[],
-    updateId: number | readonly number[],
-    context: TelegramInputJournalContext,
-    assertAuthority?: () => void,
-  ) => {
-    assertAuthority?.();
-    const published = publishMutation(
-      current,
-      entries,
-      true,
-      current.file.operatorDispositions,
-      current.file.acceptedThroughUpdateId,
-      (boundary, publicationPath) => {
-        onPublicationBoundary?.(boundary, publicationPath);
-        if (!isDeepStrictEqual(currentInputContext(), context)) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "input execution context changed before publication",
-          );
-        }
-        assertAuthority?.();
-        if (assertAuthority && !isDeepStrictEqual(currentInputContext(), context))
-          throw createJournalError("conflict", path, "input execution context changed during authority assertion");
-      },
-      updateId,
-    );
-    if (assertAuthority) {
-      if (!isDeepStrictEqual(currentInputContext(), context))
-        throw createJournalError("conflict", path, "input execution context changed after publication");
-      assertAuthority();
-      if (!isDeepStrictEqual(currentInputContext(), context))
-        throw createJournalError("conflict", path, "input execution context changed during post-publication assertion");
-    }
-    return published;
-  };
-  const publishInputSettlement = (
-    current: ReadTelegramUpdateJournalResult,
-    entries: TelegramUpdateJournalEntry[],
-    contentChanged: boolean,
-  ) =>
-    publishMutation(
-      current,
-      entries,
-      contentChanged,
-      current.file.operatorDispositions,
-      current.file.acceptedThroughUpdateId,
-      onPublicationBoundary,
-      false,
-    );
-  const normalizeInputSourceReference = (
-    value: TelegramInputJournalSourceReference,
-    operation: string,
-  ): TelegramInputJournalSourceReference => {
-    if (
-      !isRecord(value) ||
-      !hasOnlyKeys(value, ["journalBindingKey", "tokenSha256", "updateId"])
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        `received invalid input handoff ${operation} source`,
-      );
-    }
-    const journalBindingKey = value.journalBindingKey;
-    const updateId = value.updateId;
-    if (
-      journalBindingKey !== bindingKey ||
-      value.tokenSha256 !== expectedIdentity.tokenSha256 ||
-      !isSafeNonNegativeInteger(updateId)
-    ) {
-      throw createJournalError(
-        "conflict",
-        path,
-        "input receipt does not match its source identity",
-      );
-    }
-    return {
-      journalBindingKey,
-      tokenSha256: expectedIdentity.tokenSha256,
-      updateId,
-    };
-  };
-  const normalizeInputReceipt = (
-    value: TelegramInputJournalReceipt,
-    requireCurrentProcess = true,
-  ): TelegramInputJournalReceipt => {
-    if (
-      !isRecord(value) ||
-      !hasOnlyKeys(value, [
-        "journalBindingKey",
-        "tokenSha256",
-        "updateId",
-        "owner",
-      ])
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        "received an invalid input receipt",
-      );
-    }
-    const source = normalizeInputSourceReference(
-      {
-        journalBindingKey: value.journalBindingKey,
-        tokenSha256: value.tokenSha256,
-        updateId: value.updateId,
-      },
-      "receipt",
-    );
-    const owner = validateJournalQueueOwner(value.owner, path);
-    if (requireCurrentProcess) assertInputProcess(owner);
-    return { ...source, owner };
-  };
-  const normalizeInputHandoffOffer = (
-    value: TelegramInputJournalHandoffOfferInput,
-  ) => {
-    if (
-      !isRecord(value) ||
-      !hasOnlyKeys(value, ["receipt", "recipientOwner", "handoffToken"]) ||
-      !isBoundedString(
-        value.handoffToken,
-        TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_TOKEN_MAX_LENGTH,
-      ) ||
-      value.handoffToken.length <
-        TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_TOKEN_MIN_LENGTH
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        "received invalid input handoff offer",
-      );
-    }
-    const receipt = normalizeInputReceipt(
-      value.receipt as TelegramInputJournalReceipt,
-    );
-    const recipientOwner = validateJournalQueueOwnerIdentity(
-      value.recipientOwner,
-      path,
-    );
-    if (
-      isTelegramUpdateJournalQueueOwnerProcess(receipt.owner, recipientOwner)
-    ) {
-      throw createJournalError(
-        "conflict",
-        path,
-        "cannot transfer input custody to the same runtime process",
-      );
-    }
-    return { receipt, recipientOwner, handoffToken: value.handoffToken };
-  };
-  const normalizeInputHandoffId = (
-    value: unknown,
-    operation: "accept" | "cancel",
-  ) => {
-    if (!isTelegramInputHandoffId(value)) {
-      throw createJournalError(
-        "invalid",
-        path,
-        `received invalid input handoff ${operation}`,
-      );
-    }
-    return value;
-  };
-  const normalizeInputHandoffAccept = (
-    value: TelegramInputJournalHandoffAcceptInput,
-  ) => {
-    if (
-      !isRecord(value) ||
-      !hasOnlyKeys(value, ["source", "recipientOwner", "handoffId"])
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        "received invalid input handoff accept",
-      );
-    }
-    const source = normalizeInputSourceReference(
-      value.source as TelegramInputJournalSourceReference,
-      "accept",
-    );
-    const recipientOwner = validateJournalQueueOwnerIdentity(
-      value.recipientOwner,
-      path,
-    );
-    assertInputProcess(recipientOwner);
-    return {
-      source,
-      recipientOwner,
-      handoffId: normalizeInputHandoffId(value.handoffId, "accept"),
-    };
-  };
-  const normalizeInputHandoffCancel = (
-    value: TelegramInputJournalHandoffCancelInput,
-  ) => {
-    if (
-      !isRecord(value) ||
-      !hasOnlyKeys(value, ["receipt", "recipientOwner", "handoffId"])
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        "received invalid input handoff cancel",
-      );
-    }
-    return {
-      receipt: normalizeInputReceipt(
-        value.receipt as TelegramInputJournalReceipt,
-      ),
-      recipientOwner: validateJournalQueueOwnerIdentity(
-        value.recipientOwner,
-        path,
-      ),
-      handoffId: normalizeInputHandoffId(value.handoffId, "cancel"),
-    };
-  };
-  const normalizeInputQueue = (value: TelegramInputJournalQueueInput) => {
-    if (
-      !isRecord(value) ||
-      !hasOnlyKeys(value, ["queueKind", "receiptId", "receipts"]) ||
-      (value.queueKind !== "prompt" && value.queueKind !== "control") ||
-      !isBoundedString(
-        value.receiptId,
-        TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH,
-      ) ||
-      !value.receiptId.trim() ||
-      !Array.isArray(value.receipts) ||
-      value.receipts.length === 0
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        "received invalid input queue transition",
-      );
-    }
-    const receipts = value.receipts
-      .map((receipt) =>
-        normalizeInputReceipt(receipt as TelegramInputJournalReceipt),
-      )
-      .sort((left, right) => left.updateId - right.updateId);
-    if (
-      receipts.some(
-        (receipt, index) =>
-          index > 0 && receipt.updateId === receipts[index - 1]!.updateId,
-      )
-    ) {
-      throw createJournalError(
-        "invalid",
-        path,
-        "received duplicate input queue transition receipts",
-      );
-    }
-    return { queueKind: value.queueKind, receiptId: value.receiptId, receipts };
-  };
-  const ownedInput = (
-    current: ReadTelegramUpdateJournalResult,
-    receipt: TelegramInputJournalReceipt,
-  ): TelegramUpdateJournalEntry => {
-    const entry = current.file.entries.find(
-      (candidate) => candidate.updateId === receipt.updateId,
-    );
-    if (
-      !entry?.inputClaim ||
-      entry.state !== "pending" ||
-      !areTelegramUpdateJournalQueueOwnersEqual(
-        entry.inputClaim.owner,
-        receipt.owner,
-      )
-    ) {
-      throw createJournalError(
-        "conflict",
-        path,
-        "input receipt lost its exact acquisition or phase",
-      );
-    }
-    return entry;
-  };
-  // Handoff offer/cancel require an idle ready donor claim owned by this exact context and binding.
-  const readReadyDonorInput = (
-    current: Parameters<typeof ownedInput>[0],
-    receipt: Parameters<typeof ownedInput>[1],
-  ) => {
-    const context = currentInputContext();
-    const entry = ownedInput(current, receipt);
-    const claim = entry.inputClaim!;
-    if (
-      claim.phase !== "ready" ||
-      !inputOwnerMatchesIdentity(receipt.owner, context.owner) ||
-      claim.recipientBindingKey !== context.recipientBindingKey
-    ) {
-      throw createJournalError(
-        "conflict",
-        path,
-        "input handoff donor authority is stale or running",
-      );
-    }
-    return { context, current, entry, claim };
-  };
-  const getReadyInputRelease = (
-    current: ReadTelegramUpdateJournalResult,
-    receipt: TelegramInputJournalReceipt,
-    allowOffered = false,
-  ): {
-    entry: TelegramUpdateJournalEntry;
-    unclaimed: boolean;
-  } => {
-    const entry = current.file.entries.find(
-      (candidate) => candidate.updateId === receipt.updateId,
-    );
-    if (
-      !entry ||
-      entry.state !== "pending" ||
-      entry.preApprovalExcluded !== false
-    ) {
-      throw createJournalError(
-        "conflict",
-        path,
-        "input is unavailable for ready-claim release",
-      );
-    }
-    if (!entry.inputClaim) return { entry, unclaimed: true };
-    if (
-      !areTelegramUpdateJournalQueueOwnersEqual(
-        entry.inputClaim.owner,
-        receipt.owner,
-      ) ||
-      entry.inputClaim.phase !== "ready" ||
-      (!allowOffered && entry.inputClaim.handoff !== undefined)
-    ) {
-      throw createJournalError(
-        "conflict",
-        path,
-        "cannot release stale, running, or offered input authority",
-      );
-    }
-    return { entry, unclaimed: false };
-  };
-  const publishReadyInputRelease = (
-    current: ReadTelegramUpdateJournalResult,
-    entry: TelegramUpdateJournalEntry,
-  ) => {
-    const released = cloneEntry(entry);
-    delete released.inputClaim;
-    return publishMutation(
-      current,
-      current.file.entries.map((candidate) =>
-        candidate.updateId === entry.updateId ? released : candidate,
-      ),
-      true,
-      current.file.operatorDispositions,
-      current.file.acceptedThroughUpdateId,
-      onPublicationBoundary,
-      entry.updateId,
-    );
-  };
-  const input: TelegramInputJournalStore<TelegramUpdateJournalFile["version"]> = {
-    pinPrivateTextReplyDestination(value) {
-      if (version !== TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION)
-        throw createJournalError("unsupported-version", path, "requires explicit private Text Input storage v4");
-      if (!privateReplyRecord(value, ["receipt", "expectedSource", "destination", "assertAuthority"]) ||
-        typeof value.assertAuthority !== "function" ||
-        !privateReplyRecord(value.receipt, ["journalBindingKey", "tokenSha256", "updateId", "owner"]) ||
-        !privateReplyRecord(value.receipt.owner, ["instanceId", "processId", "processBirthId", "sessionGeneration",
-          "acquisitionId", "acquiredAtMs"], ["handoffId"]))
-        throw createJournalError("invalid", path, "requires a synchronous private Text Input authority assertion and exact receipt");
-      const callerGuard = value.assertAuthority;
-      const receipt = normalizeInputReceipt(value.receipt);
-      const evidence = validatePrivateTextReply({
-        source: createInputSourceReference(receipt.updateId),
-        expectedSource: value.expectedSource,
-        destination: value.destination,
-      }, path, receipt.updateId);
-      if (evidence.destination.profile !== profile ||
-        evidence.destination.botIdentity.tokenSha256 !== expectedIdentity.tokenSha256 ||
-        (expectedIdentity.botId !== undefined && evidence.destination.botIdentity.botId !== expectedIdentity.botId) ||
-        evidence.destination.receiver.instanceId === queueRuntimeIdentity!.instanceId)
-        throw createJournalError("conflict", path, "private Text Input destination identity does not match its foreign source scope");
-      const assertAuthority = () => {
-        if (callerGuard() !== undefined)
-          throw createJournalError("invalid", path, "private Text Input authority assertion must be synchronous and return void");
-      };
-      return runInputMutation("pin-private-text-reply", read => {
-        assertAuthority();
-        const context = currentInputContext();
-        const current = read();
-        const ready = readReadyDonorInput(current, receipt);
-        if (!isDeepStrictEqual(context, ready.context) || ready.claim.handoff ||
-          ready.entry.preApprovalExcluded !== false || ready.entry.state !== "pending" ||
-          (current.file.botIdentity.botId !== undefined &&
-            current.file.botIdentity.botId !== evidence.destination.botIdentity.botId))
-          throw createJournalError("conflict", path, "private Text Input pin lost ready source authority");
-        assertAuthority();
-        if (ready.entry.privateTextReply) {
-          const beforePin = cloneEntry(ready.entry);
-          delete beforePin.privateTextReply;
-          if (!isDeepStrictEqual(ready.entry.privateTextReply, evidence) ||
-            !isDeepStrictEqual(createTelegramUpdateJournalEntryDigest(beforePin), evidence.expectedSource))
-            throw createJournalError("conflict", path, "private Text Input destination or original ready authority changed");
-          if (!isDeepStrictEqual(currentInputContext(), context))
-            throw createJournalError("conflict", path, "private Text Input pin context changed");
-          assertAuthority();
-          if (!isDeepStrictEqual(currentInputContext(), context))
-            throw createJournalError("conflict", path, "private Text Input pin context changed during authority assertion");
-          return { pinned: false };
-        }
-        if (!isDeepStrictEqual(createTelegramUpdateJournalEntryDigest(ready.entry), evidence.expectedSource))
-          throw createJournalError("conflict", path, "private Text Input source digest changed before pin");
-        publishInputMutation(current, current.file.entries.map(entry => entry.updateId === receipt.updateId
-          ? { ...entry, privateTextReply: evidence } : entry), receipt.updateId, context, assertAuthority);
-        return { pinned: true };
-      });
-    },
-    read: journal.read,
-    appendBatch: journal.appendBatch,
-    listLegacyCustodyCandidates() {
-      const sourceAccess = options.sourceAccess!;
-      const evidence = readTelegramUpdateJournalSource({
-        directory: sourceAccess.directory,
-        path,
-        profile,
-        botIdentity: expectedIdentity,
-        limits: sourceAccess.limits,
-        version,
-      });
-      return evidence.kind === "present"
-        ? listTelegramUpdateJournalLegacyCustodyCandidates(evidence.file)
-        : [];
-    },
-    applyLegacyCustodyDisposition(value) {
-      return runInputAdmission("legacy-custody-disposition", () =>
-        journal.applyLegacyCustodyDisposition(value),
-      );
-    },
-    completeQueued(receipts) {
-      return runInputAdmission("complete-queued", () =>
-        journal.completeQueued(receipts),
-      );
-    },
-    discardQueued(value) {
-      return runInputAdmission("discard-queued", () =>
-        journal.discardQueued(value),
-      );
-    },
-    recoverDeadQueueOwner(value) {
-      return runInputAdmission("recover-queued", () =>
-        journal.recoverDeadQueueOwner(value),
-      );
-    },
-    offerQueuedHandoff(value) {
-      return runInputAdmission("offer-queued-handoff", () =>
-        journal.offerQueuedHandoff(value),
-      );
-    },
-    acceptQueuedHandoff(value) {
-      return runInputAdmission("accept-queued-handoff", () =>
-        journal.acceptQueuedHandoff(value),
-      );
-    },
-    cancelQueuedHandoff(value) {
-      return runInputAdmission("cancel-queued-handoff", () =>
-        journal.cancelQueuedHandoff(value),
-      );
-    },
-    removeExcluded(updateIds) {
-      const requestedIds = new Set<number>();
-      for (const updateId of updateIds) {
-        if (!isSafeNonNegativeInteger(updateId)) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid exclusion removal update id",
-          );
-        }
-        requestedIds.add(updateId);
-      }
-      return runInputMutation("remove-excluded", (read) => {
-        const current = read();
-        if (
-          !current.exists ||
-          [...requestedIds].some(
-            (id) => id > (current.file.acceptedThroughUpdateId ?? -1),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "exclusion removal lacks retained source admission evidence",
-          );
-        }
-        const selected = current.file.entries.filter((entry) =>
-          requestedIds.has(entry.updateId),
-        );
-        if (selected.some((entry) => entry.preApprovalExcluded !== true)) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "cannot remove input without immutable exclusion evidence",
-          );
-        }
-        // Strict v3 decoding already excludes raw claims and queued authority on vetoed entries.
-        const removedUpdateIds = selected.map((entry) => entry.updateId);
-        const published = publishInputSettlement(
-          current,
-          current.file.entries.filter(
-            (entry) => !requestedIds.has(entry.updateId),
-          ),
-          removedUpdateIds.length > 0,
-        );
-        return {
-          removedUpdateIds,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    releaseInput(value) {
-      const receipt = normalizeInputReceipt(value);
-      return runInputMutation("release", (read) => {
-        const current = read();
-        const release = getReadyInputRelease(current, receipt);
-        if (release.unclaimed)
-          return {
-            released: false,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        const published = publishReadyInputRelease(current, release.entry);
-        return {
-          released: true,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    recoverReadyInput(value) {
-      if (
-        !isRecord(value) ||
-        !hasOnlyKeys(value, ["receipt", "recoveryOwner"])
-      ) {
-        throw createJournalError(
-          "invalid",
-          path,
-          "received invalid ready-input recovery authority",
-        );
-      }
-      const receipt = normalizeInputReceipt(
-        value.receipt as TelegramInputJournalReceipt,
-        false,
-      );
-      const recoveryOwner = validateJournalQueueOwnerIdentity(
-        value.recoveryOwner,
-        path,
-      );
-      assertInputProcess(recoveryOwner);
-      return runInputMutation("recover-ready", (read) => {
-        const current = read();
-        const release = getReadyInputRelease(current, receipt, true);
-        if (release.unclaimed)
-          return {
-            status: "unclaimed" as const,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        let liveness: TelegramProcessLiveness;
-        try {
-          liveness = getQueueProcessLiveness({
-            processId: receipt.owner.processId,
-            processBirthId: receipt.owner.processBirthId,
-          });
-        } catch (error) {
-          throw createJournalError(
-            "io",
-            path,
-            "could not prove ready input owner liveness",
-            error,
-          );
-        }
-        if (liveness !== "dead")
-          return {
-            status:
-              liveness === "alive"
-                ? ("owner-alive" as const)
-                : ("owner-unverifiable" as const),
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        const published = publishReadyInputRelease(current, release.entry);
-        return {
-          status: "recovered" as const,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    offerInputHandoff(value) {
-      const { receipt, recipientOwner, handoffToken } =
-        normalizeInputHandoffOffer(value);
-      return runInputMutation("offer", (read) => {
-        const { context, current, claim } = readReadyDonorInput(
-          read(),
-          receipt,
-        );
-        if (claim.handoff) {
-          if (
-            !isDeepStrictEqual(claim.handoff.recipientOwner, recipientOwner)
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              "input already has another handoff offer",
-            );
-          }
-          return {
-            source: createInputSourceReference(receipt.updateId),
-            handoff: cloneJournalQueueHandoff(claim.handoff),
-            previousOwner: cloneJournalQueueOwner(receipt.owner),
-            duplicate: true,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        const handoffId = createTelegramInputHandoffId({
-          handoffToken,
-          journalBindingKey: bindingKey,
-          updateId: receipt.updateId,
-          donorOwner: receipt.owner,
-          recipientOwner,
-          recipientBindingKey: claim.recipientBindingKey,
-        });
-        const offeredAtMs = getNowMs();
-        if (!isSafeNonNegativeInteger(offeredAtMs)) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid input handoff offer timestamp",
-          );
-        }
-        const handoff: TelegramUpdateJournalInputHandoff = {
-          handoffId,
-          offeredAtMs,
-          recipientOwner: { ...recipientOwner },
-        };
-        const offeredClaim = { ...claim, handoff };
-        const published = publishInputMutation(
-          current,
-          current.file.entries.map((candidate) =>
-            candidate.updateId === receipt.updateId
-              ? { ...candidate, inputClaim: offeredClaim }
-              : candidate,
-          ),
-          receipt.updateId,
-          context,
-        );
-        return {
-          source: createInputSourceReference(receipt.updateId),
-          handoff: cloneJournalQueueHandoff(handoff),
-          previousOwner: cloneJournalQueueOwner(receipt.owner),
-          duplicate: false,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    acceptInputHandoff(value) {
-      const { source, recipientOwner, handoffId } =
-        normalizeInputHandoffAccept(value);
-      return runInputMutation("accept", (read) => {
-        const context = currentInputContext();
-        const current = read();
-        const entry = current.file.entries.find(
-          (candidate) => candidate.updateId === source.updateId,
-        );
-        const claim = entry?.inputClaim;
-        const acceptance = inputAdmission?.();
-        if (acceptance && (acceptance.phase !== "accept" || acceptance.updateId !== source.updateId || !entry ||
-          !isDeepStrictEqual(createTelegramUpdateJournalEntryDigest(entry), acceptance.expectedSource)))
-          throw createJournalError("conflict", path, "private input acceptance source changed under serialization");
-        const assertAcceptance = acceptance ? () => {
-          const observed = inputAdmission!();
-          if (!isDeepStrictEqual(observed, acceptance)) throw createJournalError("conflict", path, "private input acceptance authority changed");
-        } : undefined;
-        if (
-          !entry ||
-          entry.state !== "pending" ||
-          entry.preApprovalExcluded !== false ||
-          !claim ||
-          !isDeepStrictEqual(context.owner, recipientOwner) ||
-          context.recipientBindingKey !== claim.recipientBindingKey
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "input handoff recipient authority is unavailable or changed",
-          );
-        }
-        if (
-          claim.owner.handoffId === handoffId &&
-          inputOwnerMatchesIdentity(claim.owner, recipientOwner)
-        ) {
-          return {
-            handoffId,
-            receipt: createInputReceipt(source.updateId, claim.owner),
-            duplicate: true,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        if (
-          claim.phase !== "ready" ||
-          claim.handoff?.handoffId !== handoffId ||
-          !isDeepStrictEqual(claim.handoff.recipientOwner, recipientOwner)
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "cannot accept stale or unauthenticated input handoff",
-          );
-        }
-        const acquiredAtMs = getNowMs();
-        if (!isSafeNonNegativeInteger(acquiredAtMs)) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid input handoff acquisition timestamp",
-          );
-        }
-        const previousOwner = cloneJournalQueueOwner(claim.owner);
-        const owner: TelegramUpdateJournalQueueOwner = {
-          ...recipientOwner,
-          acquisitionId: randomUUID(),
-          acquiredAtMs,
-          handoffId,
-        };
-        const acceptedClaim = structuredClone(claim);
-        acceptedClaim.owner = owner;
-        delete acceptedClaim.handoff;
-        const publishedEntries = current.file.entries.map((candidate) =>
-          candidate.updateId === source.updateId
-            ? { ...candidate, inputClaim: acceptedClaim }
-            : candidate,
-        );
-        const published = publishInputMutation(
-          current,
-          publishedEntries,
-          source.updateId,
-          context,
-          assertAcceptance,
-        );
-        return {
-          handoffId,
-          previousOwner,
-          receipt: createInputReceipt(source.updateId, owner),
-          duplicate: false,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    cancelInputHandoff(value) {
-      const { receipt, recipientOwner, handoffId } =
-        normalizeInputHandoffCancel(value);
-      return runInputMutation("cancel", (read) => {
-        const { context, current, claim } = readReadyDonorInput(
-          read(),
-          receipt,
-        );
-        if (!claim.handoff)
-          return {
-            handoffId,
-            previousOwner: cloneJournalQueueOwner(receipt.owner),
-            cancelled: false,
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        if (
-          claim.handoff.handoffId !== handoffId ||
-          !isDeepStrictEqual(claim.handoff.recipientOwner, recipientOwner)
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "cannot cancel another input handoff offer",
-          );
-        }
-        const cancelledClaim = structuredClone(claim);
-        delete cancelledClaim.handoff;
-        const publishedEntries = current.file.entries.map((candidate) =>
-          candidate.updateId === receipt.updateId
-            ? { ...candidate, inputClaim: cancelledClaim }
-            : candidate,
-        );
-        const published = publishInputMutation(
-          current,
-          publishedEntries,
-          receipt.updateId,
-          context,
-        );
-        return {
-          handoffId,
-          previousOwner: cloneJournalQueueOwner(receipt.owner),
-          cancelled: true,
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    queueInputs(value) {
-      const { queueKind, receiptId, receipts } = normalizeInputQueue(value);
-      return runInputMutation("queue", (read) => {
-        const context = currentInputContext();
-        if (
-          receipts.some(
-            (receipt) =>
-              !inputOwnerMatchesIdentity(receipt.owner, context.owner),
-          )
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "input queue transition belongs to another session",
-          );
-        }
-        const current = read();
-        if (ordinaryQueue) {
-          const expected = ordinaryQueue();
-          if (expected.length !== receipts.length || receipts.some(receipt => {
-            const row = current.file.entries.find(entry => entry.updateId === receipt.updateId);
-            const source = expected.find(entry => entry.updateId === receipt.updateId);
-            return !row || !source || row.privateTextReply !== undefined || row.inputClaim?.executionUpdate !== undefined ||
-              !isDeepStrictEqual(ordinaryV4EntryDigest(row, path), source);
-          })) throw createJournalError("conflict", path, "ordinary queue serialized running source changed");
-        }
-        const receiptsById = new Map(
-          receipts.map((receipt) => [receipt.updateId, receipt]),
-        );
-        const requestedIds = receipts.map((receipt) => receipt.updateId);
-        const existingReceiptEntries = current.file.entries.filter(
-          (entry) => entry.queueReceiptId === receiptId,
-        );
-        if (existingReceiptEntries.length > 0) {
-          const queueOwner = existingReceiptEntries[0]?.queueOwner;
-          if (
-            existingReceiptEntries.length !== receipts.length ||
-            !queueOwner ||
-            !inputOwnerMatchesIdentity(queueOwner, context.owner) ||
-            existingReceiptEntries.some((entry) => {
-              const receipt = receiptsById.get(entry.updateId);
-              return (
-                !receipt ||
-                entry.state !== "queued" ||
-                entry.queueKind !== queueKind ||
-                entry.queueHandoff !== undefined ||
-                !entry.inputProvenance ||
-                !areTelegramUpdateJournalQueueOwnersEqual(
-                  entry.inputProvenance.owner,
-                  receipt.owner,
-                ) ||
-                entry.inputProvenance.recipientBindingKey !==
-                  context.recipientBindingKey
-              );
-            })
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              "input queue transition conflicts with queued authority",
-            );
-          }
-          return {
-            queued: false,
-            queueReceipt: {
-              queueKind,
-              receiptId,
-              sourceUpdateIds: requestedIds,
-              queueOwner: cloneJournalQueueOwner(queueOwner),
-            },
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        for (const receipt of receipts) {
-          const entry = current.file.entries.find(
-            (candidate) => candidate.updateId === receipt.updateId,
-          );
-          if (
-            !entry ||
-            entry.state !== "pending" ||
-            entry.preApprovalExcluded !== false ||
-            !entry.inputClaim ||
-            entry.inputClaim.phase !== "running" ||
-            entry.inputClaim.handoff ||
-            !areTelegramUpdateJournalQueueOwnersEqual(
-              entry.inputClaim.owner,
-              receipt.owner,
-            ) ||
-            entry.inputClaim.recipientBindingKey !== context.recipientBindingKey
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              "input queue transition lost exact running authority",
-            );
-          }
-        }
-        const acquiredAtMs = getNowMs();
-        if (!isSafeNonNegativeInteger(acquiredAtMs)) {
-          throw createJournalError(
-            "invalid",
-            path,
-            "received an invalid input queue acquisition timestamp",
-          );
-        }
-        const queueOwner: TelegramUpdateJournalQueueOwner = {
-          ...context.owner,
-          acquisitionId: randomUUID(),
-          acquiredAtMs,
-        };
-        const queuedEntries = current.file.entries.map((entry) => {
-          const receipt = receiptsById.get(entry.updateId);
-          if (!receipt) return entry;
-          const claim = entry.inputClaim!;
-          return {
-            updateId: entry.updateId,
-            update: entry.update,
-            admittedAtMs: entry.admittedAtMs,
-            preApprovalExcluded: false,
-            ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
-            state: "queued" as const,
-            queueKind,
-            queueReceiptId: receiptId,
-            queueOwner: cloneJournalQueueOwner(queueOwner),
-            inputProvenance: {
-              owner: cloneJournalQueueOwner(claim.owner),
-              recipientBindingKey: claim.recipientBindingKey,
-              ...(claim.executionUpdate
-                ? { executionUpdate: structuredClone(claim.executionUpdate) }
-                : {}),
-            },
-          };
-        });
-        const published = publishInputMutation(
-          current,
-          queuedEntries,
-          requestedIds,
-          context,
-        );
-        return {
-          queued: true,
-          queueReceipt: {
-            queueKind,
-            receiptId,
-            sourceUpdateIds: requestedIds,
-            queueOwner: cloneJournalQueueOwner(queueOwner),
-          },
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    acquireInput(value) {
-      const updateId = value.updateId;
-      const recipientBindingKey = value.recipientBindingKey;
-      const executionUpdate =
-        value.executionUpdate === undefined
-          ? undefined
-          : normalizeIncomingJournaledUpdate(value.executionUpdate, path);
-      if (
-        !isSafeNonNegativeInteger(updateId) ||
-        !isBoundedString(
-          recipientBindingKey,
-          TELEGRAM_UPDATE_JOURNAL_INPUT_BINDING_MAX_LENGTH,
-        ) ||
-        !recipientBindingKey.trim() ||
-        (executionUpdate && executionUpdate.update_id !== updateId)
-      ) {
-        throw createJournalError(
-          "invalid",
-          path,
-          "received invalid input acquisition identity",
-        );
-      }
-      return runInputMutation("acquire", (read) => {
-        const context = currentInputContext();
-        const identity = context.owner;
-        if (recipientBindingKey !== context.recipientBindingKey) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "input acquisition targets another execution binding",
-          );
-        }
-        const current = read();
-        const entry = current.file.entries.find(
-          (candidate) => candidate.updateId === updateId,
-        );
-        if (
-          !entry ||
-          entry.state !== "pending" ||
-          entry.preApprovalExcluded !== false
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "input is not eligible for acquisition",
-          );
-        }
-        if (privateFirstPreparation) {
-          const selected = privateFirstPreparation();
-          if (selected.updateId !== updateId || executionUpdate !== undefined ||
-            !isPrivateFirstPreparationEntry(entry) ||
-            !isDeepStrictEqual(createTelegramUpdateJournalEntryDigest(entry), selected.expectedPendingSource))
-            throw createJournalError("conflict", path, "private first preparation serialized source changed");
-        }
-        if (inputAdmission) {
-          const selected = inputAdmission();
-          if (selected.phase !== "acquire" || selected.updateId !== updateId || executionUpdate !== undefined ||
-            !isPrivateFirstPreparationEntry(entry) ||
-            !isDeepStrictEqual(ordinaryV4EntryDigest(entry, path), selected.expectedSource))
-            throw createJournalError("conflict", path, "ordinary admission serialized pending source changed");
-        }
-        const projected = executionUpdate ?? entry.update;
-        const existing = entry.inputClaim;
-        if (existing) {
-          if (
-            !isTelegramUpdateJournalQueueOwnerProcess(
-              existing.owner,
-              identity,
-            ) ||
-            existing.owner.sessionGeneration !== identity.sessionGeneration ||
-            existing.recipientBindingKey !== recipientBindingKey ||
-            !isDeepStrictEqual(
-              existing.executionUpdate ?? entry.update,
-              projected,
-            )
-          ) {
-            throw createJournalError(
-              "conflict",
-              path,
-              "input already has another owner or execution projection",
-            );
-          }
-          return {
-            acquired: false,
-            receipt: createInputReceipt(updateId, existing.owner),
-          };
-        }
-        const claim: TelegramUpdateJournalInputClaim = {
-          phase: "ready",
-          recipientBindingKey,
-          owner: {
-            ...identity,
-            acquisitionId: randomUUID(),
-            acquiredAtMs: getNowMs(),
-          },
-          ...(!isDeepStrictEqual(projected, entry.update)
-            ? { executionUpdate: projected }
-            : {}),
-        };
-        const claimedEntries = current.file.entries.map((candidate) =>
-          candidate.updateId === updateId
-            ? { ...candidate, inputClaim: claim }
-            : candidate,
-        );
-        const reservedEntry = {
-          ...entry,
-          inputClaim: createInputHeadroomClaim(entry, "ready"),
-        };
-        const reservedEntries = replaceInputHeadroomEntry(
-          current.file,
-          updateId,
-          reservedEntry,
-        );
-        const actualBytes = Buffer.byteLength(
-          serializeJournalFile({ ...current.file, entries: claimedEntries }),
-        );
-        const reservedBytes =
-          Buffer.byteLength(
-            serializeJournalFile({ ...current.file, entries: reservedEntries }),
-          ) + TELEGRAM_UPDATE_JOURNAL_INPUT_PROJECTION_HEADROOM_BYTES;
-        if (actualBytes > reservedBytes) {
-          throw createJournalError(
-            "capacity",
-            path,
-            "execution projection exceeds reserved input headroom",
-          );
-        }
-        publishInputMutation(current, claimedEntries, updateId, context,
-          privateFirstPreparation ? () => { privateFirstPreparation(); } : undefined);
-        return {
-          acquired: true,
-          receipt: createInputReceipt(updateId, claim.owner),
-        };
-      });
-    },
-    startInput(value) {
-      const receipt = normalizeInputReceipt(value);
-      return runInputMutation("start", (read) => {
-        const context = currentInputContext();
-        const current = read();
-        const entry = ownedInput(current, receipt);
-        const claim = entry.inputClaim!;
-        if (inputAdmission) {
-          const selected = inputAdmission();
-          if (selected.phase !== "start" || selected.updateId !== receipt.updateId || claim.phase !== "ready" ||
-            !isDeepStrictEqual(ordinaryV4EntryDigest(entry, path), selected.expectedSource))
-            throw createJournalError("conflict", path, "ordinary admission serialized READY source changed");
-        }
-        if (
-          context.owner.sessionGeneration !== receipt.owner.sessionGeneration ||
-          context.recipientBindingKey !== claim.recipientBindingKey
-        ) {
-          throw createJournalError(
-            "conflict",
-            path,
-            "input belongs to another execution session or binding",
-          );
-        }
-        if (claim.phase === "running") return { started: false as const };
-        if (claim.handoff)
-          throw createJournalError(
-            "conflict",
-            path,
-            "input handoff freezes donor execution",
-          );
-        publishInputMutation(
-          current,
-          current.file.entries.map((candidate) =>
-            candidate.updateId === receipt.updateId
-              ? {
-                  ...candidate,
-                  inputClaim: { ...claim, phase: "running" as const },
-                }
-              : candidate,
-          ),
-          receipt.updateId,
-          context,
-        );
-        return {
-          started: true as const,
-          update: structuredClone(claim.executionUpdate ?? entry.update),
-        };
-      });
-    },
-    completeInput(value) {
-      const receipt = normalizeInputReceipt(value);
-      return runInputMutation("complete", (read) => {
-        const current = read();
-        const selected = inputAdmission?.();
-        const existing = current.file.entries.find(entry => entry.updateId === receipt.updateId);
-        if (selected && (selected.phase !== "complete" || selected.updateId !== receipt.updateId || !existing ||
-          !isDeepStrictEqual(ordinaryV4EntryDigest(existing, path), selected.expectedSource)))
-          throw createJournalError("conflict", path, "private completion serialized source changed");
-        const exists = existing !== undefined;
-        if (
-          !exists &&
-          current.exists &&
-          receipt.updateId <= (current.file.acceptedThroughUpdateId ?? -1)
-        ) {
-          return {
-            removedUpdateIds: [],
-            entryCount: current.file.entries.length,
-            serializedBytes: current.serializedBytes,
-          };
-        }
-        const entry = ownedInput(current, receipt);
-        if (entry.inputClaim!.phase !== "running")
-          throw createJournalError("conflict", path, "input has not started");
-        const published = publishInputSettlement(
-          current,
-          current.file.entries.filter(
-            (candidate) => candidate.updateId !== receipt.updateId,
-          ),
-          true,
-        );
-        const result = {
-          removedUpdateIds: [receipt.updateId],
-          entryCount: published.file.entries.length,
-          serializedBytes: published.serializedBytes,
-        };
-        if (completionInFlight?.active && selected?.phase === "complete") {
-          completionInFlight.receipt = Object.freeze({ ...receipt, owner: Object.freeze({ ...receipt.owner }) });
-          completionInFlight.source = Object.freeze({ ...selected.expectedSource });
-          completionInFlight.returned = result;
-        }
-        return result;
-      });
-    },
-  };
-  if (version === TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION) {
-    const completionPorts: Pick<TelegramUpdateJournalStore<4>, "completeQueuedExact" | "inspectSourceCompletion"> = {
-      completeQueuedExact(receipts, completions) {
-        return runInputAdmission("complete-queued-exact", () => journal.completeQueuedExact(receipts, completions));
-      },
-      inspectSourceCompletion(expected) {
-        return runInputAdmission("inspect-source-completion", () => journal.inspectSourceCompletion(expected));
-      },
-    };
-    Object.assign(input, completionPorts);
-  }
-  const nativeAppend = journal.appendBatch.bind(journal);
-  const appendAcknowledged = (updates: readonly TelegramJournaledUpdate[], cursor: number) => {
-    if (appendInFlight) {
-      appendInFlight.poisoned = true;
-      throw new Error("Ordinary v4 append cannot reenter.");
-    }
-    if (version !== 4 || !getInputContext || !ordinaryAppendScope)
-      throw new Error("Ordinary v4 append requires its retained source scope.");
-    const ticket: OrdinaryAppendTicket = { active: true, poisoned: false };
-    tickets.add(ticket);
-    appendInFlight = ticket;
-    try {
-      const result = ordinaryAppendScope(() => {
-        try { return nativeAppend(updates, cursor, ticket); }
-        finally { ticket.active = false; }
-      });
-      // No synchronous capture authority survives inspection of a supplied return value.
-      ticket.active = false;
-      if (result !== null && (typeof result === "object" || typeof result === "function") &&
-        typeof (result as { then?: unknown }).then === "function")
-        throw new Error("Ordinary v4 append must return synchronously.");
-      if (ticket.poisoned || !ticket.captured || result !== ticket.returned)
-        throw new Error("Ordinary v4 append was not acknowledged.");
-      return { result, captured: ticket.captured };
-    } finally {
-      ticket.active = false;
-      tickets.delete(ticket);
-      appendInFlight = undefined;
-    }
-  };
-  const nativeComplete = input.completeInput.bind(input);
-  const completeInputAcknowledged = (receipt: TelegramInputJournalReceipt) => {
-    if (completionInFlight) { completionInFlight.poisoned = true; throw new Error("Private input completion cannot reenter."); }
-    if (version !== 4 || !inputAdmission) throw new Error("Private input completion requires a retained native scope.");
-    const ticket: InputCompletionTicket = { active: true, poisoned: false }; completionInFlight = lastCompletion = ticket;
-    try {
-      const result = nativeComplete(receipt); ticket.active = false;
-      if (result !== null && (typeof result === "object" || typeof result === "function") && typeof (result as { then?: unknown }).then === "function") {
-        ticket.poisoned = true; throw new Error("Private input completion must return synchronously.");
-      }
-      if (ticket.poisoned || !ticket.returned || result !== ticket.returned) throw new Error("Private input completion was not acknowledged.");
-      return result;
-    } finally { ticket.active = false; completionInFlight = undefined; }
-  };
-  const getInputCompletionPublication = () => {
-    const ticket = lastCompletion;
-    if (!ticket || ticket.active || ticket.poisoned || !ticket.returned || !ticket.receipt || !ticket.source ||
-      !isDeepStrictEqual(ticket.returned.removedUpdateIds, [ticket.receipt.updateId])) return undefined;
-    return Object.freeze({ receipt: ticket.receipt, source: ticket.source, assertPublished() {
-      if (ticket.active || ticket.poisoned || !ticket.returned) throw new Error("Private input publication history is unavailable.");
-    } });
-  };
-  return { journal, input, appendAcknowledged, completeInputAcknowledged, getInputCompletionPublication };
+    journal.routingInputs = createTelegramJournalRoutingInputs(operations);
+  // All reads validate the selected v1/v2 version before admitting entries.
+  return journal as TelegramUpdateJournalStore;
 }

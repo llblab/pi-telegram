@@ -61,7 +61,7 @@ export function formatTelegramConnectionFailure(error: unknown): string {
     code === "incompatible-protocol" ||
     /protocol.*(?:incompatible|mismatch)|incompatible.*protocol/i.test(message)
   ) {
-    return "Telegram instances are incompatible. Update them together.";
+    return "Telegram instances are incompatible —  update them together.";
   }
   if (
     /unsupported.*(?:journal|version)|(?:journal|version).*unsupported/i.test(
@@ -284,7 +284,6 @@ export interface TelegramBridgeInboundWorkerState {
   phaseStartedAtMs?: number;
   currentUpdateId?: number;
   blockedReason?: string;
-  blockedInputCustody?: { updateId: number; kind: string };
   journalEntryCount: number;
   journalSerializedBytes: number;
   oldestAdmittedAtMs?: number;
@@ -1625,11 +1624,6 @@ function buildTelegramInboundWorkerDiagnosticLines(
       : []),
     ...(worker.blockedReason
       ? [`- blocked reason: ${worker.blockedReason}`]
-      : []),
-    ...(worker.blockedInputCustody
-      ? [
-          `- blocked input custody: update=${worker.blockedInputCustody.updateId}, kind=${worker.blockedInputCustody.kind}`,
-        ]
       : []),
     ...(worker.lastCompletedUpdateId !== undefined
       ? [

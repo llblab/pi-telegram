@@ -1,7 +1,7 @@
 /**
  * Telegram singleton lock helpers
  * Zones: telegram ownership, filesystem, transport authority
- * Owns filesystem authority, private kernel admission, atomic runtime-section publication and Telegram bridge ownership semantics
+ * Owns filesystem authority, atomic runtime-section publication and Telegram bridge ownership semantics
  */
 import { renameSync } from "node:fs";
 import { type TelegramAutomaticStartup, type TelegramFollowerRegistrationOptions, type TelegramFollowerRegistrationResult } from "./polling.ts";
@@ -117,9 +117,6 @@ interface TelegramLockRuntimeOptions {
     /** Consolidated version-2 state envelope; exclusive with `locksPath`. */
     statePath?: string;
     stateTransaction?: TelegramRuntimeStateTransaction;
-    assertStateAuthority?: (path: string) => void;
-    /** A retired Workspace format may block transport even when the shared envelope is valid. */
-    assertWorkspaceCanActivate?: (workspace: unknown) => void;
     statePublication?: Pick<TelegramRuntimeStatePublicationOptions, "onPublicationBoundary" | "publishRename">;
     /** Read-only ownership file of releases that used another directory; a live fresh owner there blocks acquisition. */
     legacyLocksPath?: string;
@@ -192,45 +189,7 @@ export declare class TelegramFileTransactionGuardError extends Error {
         phase?: "acquire" | "release";
     });
 }
-/**
- * Close one legacy admission pathname during authorized cold maintenance.
- * Drain predecessor processes and exclude relaunch first; this marker only closes future entry.
- * An explicit directory conversion adds one marker to a supported damaged guard without replacing its pathname or bytes.
- */
-export declare function installTelegramLegacyTransactionBarrier(path: string, isMaintenanceCurrent: () => boolean, options?: {
-    allowDamagedDirectory?: true;
-}): "installed" | "already-installed";
-/** Private per-resource port; callers own immutable anchor placement and backend admission.
- * Kernel exclusion grants no reset, old-writer closure or authority to select cutover mode. */
-export interface TelegramFileTransactionKernel {
-    readonly anchorPath: string;
-    readonly signal?: AbortSignal;
-    tryAcquire(anchorPath: string): object | undefined;
-    release(lease: object): boolean;
-}
-export interface TelegramFileTransactionKernelBackend extends Readonly<Pick<TelegramFileTransactionKernel, "tryAcquire" | "release">> {
-    readonly backendKind: string;
-    readonly napi: 8;
-}
-export declare class TelegramKernelBackendError extends Error {
-    readonly code = "kernel-backend-refused";
-    readonly reason: "unsupported-host" | "invalid-distribution" | "load-failed";
-    constructor(reason: TelegramKernelBackendError["reason"], options?: ErrorOptions);
-}
-/** Explicit private admission only. No default caller, resource creation, recovery, downloads or native compilation. */
-export declare function loadTelegramFileTransactionKernelBackend(): TelegramFileTransactionKernelBackend;
-export declare class TelegramFileTransactionKernelError extends Error {
-    readonly code = "kernel-transaction-refused";
-    readonly resource: string;
-    readonly reason: "busy" | "invalid-port" | "acquire-failed" | "release-unconfirmed";
-    readonly phase: "acquire" | "release";
-    constructor(resource: string, reason: TelegramFileTransactionKernelError["reason"], phase: TelegramFileTransactionKernelError["phase"], options?: ErrorOptions);
-}
 export interface TelegramFileTransactionOptions {
-    /** Dormant until an admitted backend is supplied; no default loader or recovery activation. */
-    kernel?: TelegramFileTransactionKernel;
-    /** Explicit cutover selection, established independently of the marker. Missing proof never falls back to legacy. */
-    requireLegacyBarrier?: true;
     recoveryRename?: typeof renameSync;
     publishRename?: typeof renameSync;
     /** Observation leases may contend but must not acquire abandoned-owner recovery authority. */
@@ -242,20 +201,6 @@ export declare function withTelegramFileTransaction<T>(transactionPath: string, 
 type TelegramRuntimeStateTransactionOptions = Pick<TelegramFileTransactionOptions, "recoverAbandoned">;
 export type TelegramRuntimeStateTransaction = <T>(path: string, operation: () => T, options?: TelegramRuntimeStateTransactionOptions) => T;
 export declare function withTelegramRuntimeStateTransaction<T>(path: string, operation: () => T, options?: TelegramRuntimeStateTransactionOptions): T;
-/** Cold-maintenance and transaction port for the one shared runtime envelope, never for arbitrary journal paths. */
-export declare function createTelegramRuntimeStateCutover(agentDir: string): {
-    runFor: TelegramRuntimeStateTransaction;
-    assertAuthority: (path: string) => void;
-    install(isMaintenanceCurrent: () => boolean): void;
-    run<T>(operation: () => T, options?: TelegramRuntimeStateTransactionOptions): T;
-};
-/** Keep one lazily captured cutover owner across the extension's envelope consumers and transport observations. */
-export declare function createTelegramRuntimeStateAccess(agentDir: string): {
-    transact: TelegramRuntimeStateTransaction;
-    assertAuthority: (path: string) => void;
-};
-/** Defensive refusal of a live recorded PID, not a complete census or proof that the operator drained writers. */
-export declare function prepareTelegramRuntimeStateColdCutover(agentDir: string): void;
 export type TelegramRuntimeStateSection = "transport" | "workspace" | "admission" | "runtime";
 type TelegramRuntimeStateProfile = Partial<Record<TelegramRuntimeStateSection, unknown>>;
 interface TelegramRuntimeStateFile {
@@ -272,14 +217,12 @@ export declare class TelegramRuntimeStateError extends Error {
 }
 /** Strict, observational envelope read; section owners validate their own payloads. Legacy state is never adopted here. */
 export declare function readTelegramRuntimeState(path: string, observeDecoded?: (value: unknown) => void): TelegramRuntimeStateFile;
-/** Caller must have stopped every writer; the guarded read also refuses a still-live recorded transport PID. */
-export declare function inspectStoppedTelegramRuntimeState(agentDir: string, inspectProfile: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void): void;
 /**
  * Operator-approved optimistic recovery before leader acquisition: when the shared envelope, any transport section or a
  * caller-validated section is damaged, publish a fresh empty envelope instead of refusing. All profiles lose runtime
  * continuity. Filesystem access errors are not damage and still throw. Returns whether a reset was published.
  */
-export declare function resetDamagedTelegramRuntimeState(path: string, validateProfile?: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void, assertCurrent?: () => void, transact?: TelegramRuntimeStateTransaction, assertWorkspaceCanActivate?: (workspace: unknown) => void): boolean;
+export declare function resetDamagedTelegramRuntimeState(path: string, validateProfile?: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void, assertCurrent?: () => void, transact?: TelegramRuntimeStateTransaction): boolean;
 /** Pure section reducer: receives the stored section and its profile, returns the next section and result. */
 export type TelegramRuntimeStateSectionReducer<T> = (current: unknown, observed: Readonly<TelegramRuntimeStateProfile>) => TelegramRuntimeStateMutation<T>;
 export interface TelegramRuntimeStateMutation<T> {
@@ -288,7 +231,6 @@ export interface TelegramRuntimeStateMutation<T> {
 }
 interface TelegramRuntimeStatePublicationOptions {
     stateTransaction?: TelegramRuntimeStateTransaction;
-    assertWorkspaceCanActivate?: (workspace: unknown) => void;
     /** Exact domain authority, recaptured by the caller before invoking this synchronous transaction. */
     isCurrent: () => boolean;
     onPublicationBoundary?: (boundary: "before-write" | "after-write-before-rename" | "after-rename") => void;

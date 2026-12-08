@@ -190,10 +190,6 @@ export interface TelegramBridgeInboundWorkerState {
     phaseStartedAtMs?: number;
     currentUpdateId?: number;
     blockedReason?: string;
-    blockedInputCustody?: {
-        updateId: number;
-        kind: string;
-    };
     journalEntryCount: number;
     journalSerializedBytes: number;
     oldestAdmittedAtMs?: number;

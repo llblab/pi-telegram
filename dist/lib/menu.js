@@ -15,7 +15,7 @@ export async function handleTelegramMenuCallbackEntry(callbackQueryId, data, sta
         await deps.answerCallbackQuery(callbackQueryId);
         return;
     }
-    if (!state) {
+    if (!state || data.startsWith("status:")) {
         await deps.answerCallbackQuery(callbackQueryId, "Interactive message expired");
         return;
     }

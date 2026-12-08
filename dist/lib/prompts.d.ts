@@ -3,9 +3,10 @@
  * Zones: pi agent prompts, telegram guidance
  * Owns stable Telegram guidance, turn-scoped context, and compatibility fallback hooks
  */
+import type { TelegramConfig } from "./config.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult } from "./pi.ts";
-export declare const TELEGRAM_CONNECTED_CONTEXT_MESSAGE = "Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.";
-export declare const TELEGRAM_DISCONNECTED_CONTEXT_MESSAGE = "Telegram session disconnected. Do not use Telegram delivery, actions, or Telegram-specific reply features unless the user reconnects it.";
+export declare const TELEGRAM_CONNECTED_CONTEXT_MESSAGE = "[tg-bridge] Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.";
+export declare const TELEGRAM_DISCONNECTED_CONTEXT_MESSAGE = "[tg-bridge] Telegram session disconnected. Do not use Telegram delivery, actions, or Telegram-specific reply features unless the user reconnects it.";
 export declare const TELEGRAM_ATTACH_PROMPT_SNIPPET = "Queue files for the active Telegram reply; outside Telegram turns, send files directly to Telegram.";
 export declare const TELEGRAM_ATTACH_PROMPT_GUIDELINES: readonly ["When handling a [telegram] message and the user asked for a file or generated artifact, call telegram_attach with the local path instead of only mentioning the path in text.", "When a local/TUI user explicitly asks to send a generated file to Telegram, telegram_attach can deliver it to the paired/default Telegram chat even without an active Telegram turn.", "For an explicit thread target, provide chat_id plus thread_id; registered multi-instance followers default to their assigned thread target."];
 export declare const TELEGRAM_MESSAGE_PROMPT_SNIPPET = "Send direct Telegram Markdown text when the user explicitly asks for Telegram delivery to a concrete chat, channel, or live Pi Thread outside the normal reply flow.";
@@ -46,17 +47,19 @@ export declare function buildTelegramBridgeSystemPrompt(options: {
     systemPrompt?: TelegramSystemPrompt | null;
     telegramPrefix?: string;
     localSystemPromptSuffix: string;
-    telegramTurnSystemPromptSuffix: string;
+    telegramTurnSystemPromptSuffix?: string;
 }): TelegramBeforeAgentStartResult;
 export declare function createTelegramBeforeAgentStartHook(options?: {
     telegramPrefix?: string;
     localSystemPromptSuffix?: string;
     telegramTurnSystemPromptSuffix?: string;
 }): TelegramBeforeAgentStartHook;
+type TelegramHandlerPromptContext = Pick<TelegramConfig, "inboundHandlers" | "attachmentHandlers" | "outboundHandlers" | "handlerSetup">;
 export interface TelegramProactivePromptHookDeps<TContext> {
     baseHook?: TelegramBeforeAgentStartHook;
     reconcileAvailability?: () => void;
     isAvailable: (ctx: TContext) => boolean;
+    getHandlerContext?: (ctx: TContext) => TelegramHandlerPromptContext | undefined;
 }
 export declare function createTelegramProactiveBeforeAgentStartHook<TContext>(deps: TelegramProactivePromptHookDeps<TContext>): (event: TelegramBeforeAgentStartEvent, ctx: TContext) => Promise<TelegramProactiveBeforeAgentStartResult | undefined>;
 export {};

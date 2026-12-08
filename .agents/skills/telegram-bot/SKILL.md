@@ -1,294 +1,185 @@
 ---
 name: telegram-bot
-description: Local Telegram Bot API reference lookup for bot transport, updates, forum topics, Rich and Ephemeral Messages, Communities, media/files, callbacks, reactions, and Bot API method capability checks.
+description: Local Telegram Bot API lookup for bot settings, transport, updates, private Threads, Rich and Ephemeral Messages, HTML widgets, Communities, media, callbacks, and method compatibility.
 metadata:
-  version: 1.2.1
+  version: 1.3.0
 ---
 
 # Telegram Bot API Reference Skill
 
-Use this skill when implementation or review depends on Telegram Bot API details: update shapes, method parameters, response objects, forum topic/thread support, Rich Messages, files/media, callback queries, reactions, or Bot API error semantics.
+Use this skill when implementation or review depends on Telegram Bot API update shapes, method parameters, response objects, and documented capability limits.
 
-The local reference is `api.md` in this skill directory. Treat it as vendored reference material: search it, cite the relevant anchor or section in reasoning, but do not reshape it for prose style. Never read the complete file directly or load broad sequential chunks into model context; use this skill's indexes, exact-symbol search, anchors, and the smallest relevant line range.
-
-The authoritative upstream surfaces are the full [Bot API reference](https://core.telegram.org/bots/api) and the complete [Bot API changelog](https://core.telegram.org/bots/api-changelog). Keep `api.md` structurally aligned with the full reference—recent release entries followed by API sections, object tables, and methods—and cross-check every freshness update against the changelog. Do not replace the established full-reference structure with a changelog-only excerpt.
+The local reference is [`api.md`](./api.md), a Markdown mirror of the official [Bot API reference](https://core.telegram.org/bots/api) through Bot API 10.5. The official [changelog](https://core.telegram.org/bots/api-changelog) also includes releases no longer shown in the reference's recent changes. Preserve the mirror's upstream order and technical content. Never load the full file into context; combine the line, symbol, anchor, and task indexes below.
 
 ## Lookup Protocol
 
-Use the reference through multiple indexing dimensions. Do not rely on only one navigation mode.
+1. Start with the narrowest task or line band. Search for the exact method, object, or error under `api.md` and read only its relevant table and notes.
+2. Verify both sides when needed: the incoming `Update` or callback shape, then the outgoing method, parameters, and result. A type's existence does not make the feature available in every chat or client.
+3. Cite the exact anchor or symbol used. Treat documented restrictions and unverified client behavior separately.
+4. Check the newest matching changelog entry before applying prior knowledge. An older introduction describes what was added then, not necessarily what is still required today.
+5. Keep detailed API tables in the mirror rather than copying them into product documentation.
 
-1. Start with the task-shaped index below to choose a likely region. Do not begin by reading `api.md` itself.
-2. Use line ranges when the region is known. Line references use an `L` prefix (`L434`, `L1770`) to make them visually distinct from anchors, ids, and limits. When calling `read`, drop the prefix: `L434` means `offset: 434`.
-3. Use substring search for exact fields, methods, and error text. Prefer exact symbols with `rg`, for example `rg "message_thread_id|sendChatAction|ForumTopic" .agents/skills/telegram-bot/api.md`.
-4. Use anchors as a semantic cross-check. Bot API method/type names usually map to Markdown anchors by lowercasing the name: `sendRichMessageDraft` -> `#sendrichmessagedraft`, `MessageReactionUpdated` -> `#messagereactionupdated`.
-5. Read only the relevant section around the match. If a section is large, read the first lines for the field table, then search inside the section for the exact field.
-6. Verify both sides of a feature:
-   - Inbound shape: `Update`, `Message`, `CallbackQuery`, reaction/update object, etc.
-   - Outbound capability: send/edit/delete/answer method parameters and return type.
-7. Distinguish documented capability from live-client behavior. If the reference says a parameter exists but client UX is uncertain, mark it as a live/manual verification item.
-8. Keep project docs concise. Link to this skill/reference for capability evidence; do not duplicate large Bot API tables in operator docs.
+For exact section starts, search `rg -n '^#### (Message|CallbackQuery|setMySettings)$' .agents/skills/telegram-bot/api.md`, substituting the names needed. For fields, search the unescaped symbol and its Markdown form (e.g. `rg -nF -e 'message_thread_id' -e 'message\_thread\_id' .agents/skills/telegram-bot/api.md`). For an at-a-glance range, `L436-L564` means read from line 436 with a limit of 129.
 
 ## Reading By Line Range
 
-`api.md` is large vendored reference material. Use these line bands to jump directly to useful blocks:
+| Range | Reference region |
+| --- | --- |
+| `L1-L152` | Recent changes: Bot API 10.5, 10.4, 10.3, and 10.2 |
+| `L154-L309` | Authorization, requests, local server limits, `Update`, polling, and webhooks |
+| `L311-L434` | `BotFullInfo`, `User`, `Chat`, and `ChatFullInfo` |
+| `L436-L679` | `Message`, replies, quotes, and `EphemeralMessageParameters` |
+| `L846-L882` | `VideoNote`, adjacent media types, and `Widget` |
+| `L1198-L1463` | Subscription, generation-stop, Community/Thread-related service objects, and `WriteAccessAllowed` |
+| `L1558-L1571` | `PaidMessagesWaived` and `TonWalletTransfer` |
+| `L1694-L1886` | File metadata, keyboards, disabled buttons, and callbacks |
+| `L1888-L1963` | Widget query variants, wallet card payloads, and shared widget queries |
+| `L1982-L2043` | Communities and chat administrator rights |
+| `L2264-L2389` | `AreaPosition`, TON wallet/NFT objects, and chat share themes |
+| `L2522-L2557` | Message reactions and `ForumTopic` |
+| `L3074-L3309` | Business objects, `SentGuestMessage`, `InputMedia*`, and `InputFile` |
+| `L3479-L4286` | `getMe`, ordinary send methods, widget sends, drafts, typing, and reaction writes |
+| `L4288-L4752` | File downloads, moderation, chat management, themes, and forum methods |
+| `L4754-L4857` | Callback, widget, and guest answers, bot metadata, and `setMySettings` |
+| `L4859-L5331` | Command/name/profile management, verification, gifts, and prepared inline messages |
+| `L5333-L5603` | Message/widget/ephemeral editing and message/reaction deletion |
+| `L5605-L5826` | Stickers |
+| `L5828-L6256` | Rich formatting, limits, media, send, and draft methods |
+| `L6258-L7151` | Rich Text, Rich Blocks, and input unions |
+| `L7153-L7730` | Inline mode, `InputMessageContent`, and inline widget payloads |
+| `L7732-L8122` | Payments and Telegram Stars |
+| `L8124-L8298` | Telegram Passport |
+| `L8300-L8383` | Games |
 
-- `L1-L167` — Recent Bot API changelog entries for 10.3, 10.2, 10.1, and 10.0.
-- `L168-L325` — Authorization, request formats, updates, polling, and webhooks.
-- `L326-L685` — Core types: `User`, `Chat`, `ChatFullInfo`, `Message`, replies, and `EphemeralMessageParameters`.
-- `L1175-L1405` — Subscription, generation-stopped, Community, checklist, and forum-topic service-update objects.
-- `L1655-L1889` — `File`, keyboards, callbacks, disabled buttons, force replies, and `Community`.
-- `L1918-L2035` — Administrator rights and members, including welcome-message permission.
-- `L2265-L2342` — Reactions and `ForumTopic`.
-- `L2925-L3115` — `InputMedia*` variants and `InputFile`.
-- `L3265-L4028` — Main send methods, ephemeral parameters, drafts, chat actions, and reactions.
-- `L4029-L4490` — File download, chat management, and forum topic lifecycle.
-- `L4491-L5019` — Callback/guest answers, bot metadata, gifts/business/story/web app/prepared inline methods.
-- `L5020-L5269` — Updating/deleting regular and ephemeral messages and reaction deletion.
-- `L5270-L5496` — Stickers.
-- `L5497-L6806` — Rich Message formatting, buttons/documents/expandable quotations, send/draft methods, `RichText*`, `RichBlock*`, and `InputRichBlock*`.
-- `L6807-L7354` — Inline mode and `InputMessageContent` variants.
-- `L7355-L7746` — Payments and stars.
-- `L7747-L7922` — Telegram Passport.
-- `L7923-L8011` — Games.
+## Freshness-First Index
 
-For exact section boundaries, run:
+| Release | Where | Follow the changed symbols |
+| --- | --- | --- |
+| 10.5 | `L1-L20` | `setMySettings`, `BotFullInfo` from `getMe`, `callback_query_mode`, `has_topic_sidebar`, `WriteAccessAllowed.inviter`, `blocks` in expandable Rich quotations |
+| 10.4 | `L22-L76` | HTML widgets and their query/update routes; callback-only ephemeral replies; Rich quotes; TON wallet cards, chat share themes, `AreaPosition`, gift/verification methods, private topic links, and paid-message waiver |
+| 10.3 | `L78-L113` | Rich buttons/documents/expandable quotes, consolidated ephemeral parameters, disabled and forced reply controls, generation-stop updates, and Community joins |
+| 10.2 | `L115-L152` | Outgoing Rich media, initial Ephemeral Messages/Communities, subscriptions, and Mini App origin hardening |
+| 10.1 and earlier | [Complete changelog](https://core.telegram.org/bots/api-changelog) | Look up the original release there; use local current tables for today's wire contract |
 
-```bash
-rg -n "^(###|####) " .agents/skills/telegram-bot/api.md
-```
-
-## Freshness-First Lens
-
-The highest-value use of this skill is not generic Telegram bot knowledge. Models often already know older Bot API concepts. The local `api.md` is most valuable for **new or recently changed Bot API surface** that may be absent, stale, or hallucinated in model training data.
-
-Before relying on prior knowledge, check the freshness layer when work touches newly evolving areas such as Rich Messages, guest mode, managed bots, forum/thread behavior, reactions, drafts, business/gift/story APIs, paid media, or new update fields.
-
-### Freshness protocol
-
-1. Read the recent changelog first: `L1-L167` (`offset: 1, limit: 167`).
-2. Extract the exact new symbols mentioned there: method names, class names, fields, parameters.
-3. Search each symbol in the full reference before designing code: `rg -n "EphemeralMessageParameters|MessageGenerationStopped|DisabledButton|InputRichBlock|CommunityChatJoined|sendRichMessageDraft|message_thread_id" .agents/skills/telegram-bot/api.md`.
-4. Compare old intuition against the local reference. If they differ, trust `api.md` and note the delta.
-5. When adding support for a fresh symbol, verify all three surfaces when applicable:
-   - Changelog mention: what changed and in which Bot API version.
-   - Type/method definition: exact field/parameter shape.
-   - Runtime route: which `Update` or method response can carry it.
-6. Treat unobserved client behavior as live-gated even when the Bot API surface is documented.
-7. When a lookup reveals a concrete reference error, verify the exact upstream method/type and changelog, then correct the local section and affected line indexes. A current changelog header alone does not prove the method tables are current; keep fixes scoped to verified discrepancies.
-
-### Recent-surface index
-
-- `L1-L37` — Bot API 10.3: Rich Message buttons/documents/expandable quotations, consolidated ephemeral parameters, disabled/force-reply controls, generation-stop updates, and community joins.
-- `L38-L74` — Bot API 10.2: outgoing Rich Message blocks/media, Ephemeral Messages, Communities, subscription updates, and Mini App origin hardening.
-- `L75-L109` — Bot API 10.1: initial Rich Messages, join request queries, and poll media links.
-- `L110-L167` — Bot API 10.0: guest mode, reaction deletion, poll media, live photos, managed bots, and empty drafts.
-
-Use this lens when a task asks “does Telegram support X now?”, “why is this update field unknown?”, “can we use this new method?”, or when a capability sounds newer than common bot knowledge.
+To qualify a new feature, read its changelog entry, exact field/type/method, and whichever update or result carries it. Record any documented production restriction. Do not equate older SDK types, generated client support, or UI appearance with the present API contract.
 
 ## Task-Oriented Lookup Recipes
 
-Use these recipes when the user asks a product/runtime question rather than naming an exact Bot API symbol.
+### Preserve private and forum topic routing
 
-### Preserve forum topic/thread routing
+1. Search `message_thread_id` or `is_topic_message`; read `#message` and `#forumtopic`, plus relevant service messages and send methods.
+2. Check `#setmysettings` for the private topic and sidebar settings, and `#botfullinfo` for the fields `getMe` returns. The private chat topic-link form in 10.4 opens only for the user who owns that topic.
+3. If a secondary update omits thread metadata, use stored ownership only when independently established; do not guess a thread from the chat ID.
 
-1. Search: `rg -n "message_thread_id|is_topic_message|ForumTopic" .agents/skills/telegram-bot/api.md`.
-2. Read `Message`: `L434-L645` (`offset: 434, limit: 212`).
-3. Read forum topic service objects at `L1362-L1405` and `ForumTopic` at `L2333`.
-4. Read relevant outbound methods: `sendMessage` at `L3282`, media sends at `L3554-L3791`, drafts/actions around `L3958`, Rich sends/drafts at `L5890-L5922`.
-5. Treat missing thread metadata on secondary update types as a reason to use stored message ownership rather than inventing fields.
+### Route callbacks and settings
 
-### Route callbacks from inline buttons
+1. Read `#callbackquery`, `#inlinekeyboardmarkup`, and `#answercallbackquery`. `#setmysettings` documents how to set `callback_query_mode`; `getMe` does not report it. Use the actual `CallbackQuery` fields to route the event.
+2. Since 10.5, a setting can cause `inline_message_id` to arrive instead of `message` even when the bot originally sent the message. Do not infer inline-mode origin from that field alone. Cross-check target ownership before edit, delete, or resume.
+3. Rich Message buttons also produce callbacks; do not require `reply_markup` to establish source. Use `#inputrichblockbuttons` for Rich block row/button limits. Verification of client presentation is separate.
 
-1. Read inline keyboard/button types: `L1770-L1846`.
-2. Read `CallbackQuery`: `L1847-L1871`.
-3. Read `answerCallbackQuery` at `L4491`.
-4. Cross-check whether callback `message` has enough chat/thread metadata; if not, join with local message ownership.
-5. Rich Message buttons also use `CallbackQuery.data`; do not require `message.reply_markup` as proof that a callback is valid. For in-body rows, look up `RichMessageButton` and `InputRichBlockButtons` by symbol: a native Rich row contains 1–8 buttons. Keep bridge JSON/CML wrappers and placement policy with the bridge Skill, not this API reference.
+### Handle widgets without confusing them with callbacks
+
+1. Read `#widget`, `#message`, `#externalreplyinfo`, and `#update`. Distinguish `#widgetquery` from `#sharedwidgetquery`; their identity and routing fields are not interchangeable with `CallbackQuery`.
+2. Compare `#sendwidget`, `#sendsharedwidget`, `#answerwidgetquery`, `#editmessagewidgetdata`, and `#editsharedwidgetdata`. Private message data and shared public data have different update paths.
+3. Check `#widgetquerytype` and its data/signature/transaction variants, plus `#widgetquerywallet` for the wallet payload. Treat wallet fields as data, not as permission to act on a wallet.
+4. Keep production restrictions explicit: `sendWidget` is documented for private chats, protected from forwarding; inline input classes are defined, but production sending via an inline answer is not enabled by that definition. Confirm current documentation per method rather than assuming these boundaries extend to another method.
 
 ### Handle reactions safely
 
-1. Read reaction types and updates: `L2265-L2332`.
-2. Search: `rg -n "message_reaction|allowed_updates|deleteMessageReaction|setMessageReaction" .agents/skills/telegram-bot/api.md`.
-3. Read `getUpdates` allowed updates at `L257-L273`.
-4. Read reaction methods at `L3988-L4007` and around `L5249`.
-5. Check admin/allowed-update requirements before assuming reactions arrive.
+1. Read `#messagereactionupdated`, `#messagereactioncountupdated`, and `#getupdates` for `allowed_updates`.
+2. Compare `#setmessagereaction` and `#deletemessagereaction`. Confirm rights, explicit subscription, update delay, and bot-origin behavior independently.
 
-### Send or download files/media
+### Send or download files and media
 
-1. Read upload/download contracts at `InputFile` `L3093-L3102` and `getFile` `L4029-L4041`.
-2. Read local Bot API server limits: `L198-L214`.
-3. Read the concrete send methods: photos `L3554`, documents `L3634`, voice `L3720`, albums `L3791`, stickers from `L5270`.
-4. For inbound attachments, map `Message` media fields to `File`/`getFile` before modeling download behavior.
+1. Read `#inputfile`, `#file`, `#getfile`, and `#using-a-local-bot-api-server`. Cloud and local server limits differ; upload and download limits are separate.
+2. For an incoming round video, use `#message` → `#videonote` → `#getfile`. Check `#sendvideonote` separately from ordinary video and albums.
+3. Cross-check `#sendphoto`, `#senddocument`, `#sendvoice`, `#sendmediagroup`, or the particular method. Lookup `InputMedia*` for the method's own accepted variants.
 
-### Use Rich Messages and drafts
+### Use Rich Messages, quotes, and drafts
 
-1. Read Rich Message overview and formatting examples: `L5497-L5640`.
-2. Read `RichMessage`, `InputRichMessage`, media references, and send/draft methods: `L5859-L5922`.
-3. Read incoming `RichText`/`RichBlock` unions around `L5941-L6538` and outgoing `InputRichBlock*` at `L6539-L6806`.
-4. Search for the exact primitive: `rg -n "RichMessageButton|RichTextButton|InputRichBlockButtons|InputRichBlockDocument|InputRichBlockExpandableBlockQuotation|InputRichBlockThinking|InputRichMessageMedia" .agents/skills/telegram-bot/api.md`.
-5. Mark client rendering/draft UX as live verification unless already observed.
+1. Start at `#rich-messages`, then the Markdown or HTML examples and limits. Read `#richmessage`, `#inputrichmessagemedia`, `#sendrichmessage`, and `#sendrichmessagedraft` as appropriate.
+2. Choose the exact incoming `RichText`/`RichBlock` or outgoing `InputRichBlock*` variant; the namespaces differ. For expandable quotations use the 10.5 `blocks` field, not the retired `text` field.
+3. Check `#textquote` and `#replyparameters` for `rich_texts` and `quote_rich_texts`. If the question is about client presentation, treat live rendering as unverified unless observed.
 
 ### Use Ephemeral Messages safely
 
-1. Read the 10.3 delta at `L13-L25` and the original 10.2 surface at `L49-L60`.
-2. Read `Message.receiver_user` / `ephemeral_message_id` around `L434-L645`, `ReplyParameters` at `L646`, and `EphemeralMessageParameters` at `L663`.
-3. Verify `ephemeral_message_parameters` on each concrete send method; the 10.3 object replaces the former top-level `receiver_user_id` and `callback_query_id` parameters.
-4. Read ephemeral edit methods at `L5137-L5195` and deletion at `L5239`.
-5. Treat `message_id: 0` plus `ephemeral_message_id` as a distinct ownership identity; never route edit/delete through ordinary message-id ownership.
+1. Read 10.4 and 10.3, then `#ephemeralmessageparameters`, `#message`, and `#replyparameters`.
+2. 10.4 made callback-only ephemeral replies possible outside channel direct messages. Verify when `receiver_user_id` or `chat_id` may be omitted on the exact sending method instead of assuming they are always optional.
+3. Treat `message_id: 0` plus `ephemeral_message_id` as distinct from ordinary message ownership. Verify editing and deletion only against `editEphemeralMessage*` and `#deleteephemeralmessage`.
 
-### Handle generation-stop updates and draft controls
+### Handle generation-stop and reply-markup controls
 
-1. Read the 10.3 delta at `L31-L36`.
-2. Read `Update.stopped_message_generation` around `L221-L256` and `MessageGenerationStopped` at `L1185-L1193`.
-3. Verify `can_stop` and `keep_on_stop` independently on `sendMessageDraft` at `L3958` and `sendRichMessageDraft` at `L5910`.
-4. Treat the stop update as user intent for the exact generation identified by the payload; do not infer cancellation of unrelated work.
+1. For stopping, read `#update`, `#messagegenerationstopped`, `#sendmessagedraft`, and `#sendrichmessagedraft`. Verify `can_stop` and `keep_on_stop` independently. Bind a stop update to the original generation, not all work in the chat.
+2. For buttons, read `#replykeyboardmarkup`, `#inlinekeyboardmarkup`, `#inlinekeyboardbutton`, and `#disabledbutton`. Check where `force_reply` or `disabled` is documented. Treat actual client behavior as a live check.
 
-### Use Bot API reply-markup controls
+### Observe Communities, wallet cards, and chat share themes
 
-1. Read the 10.3 delta at `L27-L29`.
-2. Read `ReplyKeyboardMarkup` at `L1676`, `InlineKeyboardMarkup` at `L1770`, `InlineKeyboardButton` at `L1779`, and `DisabledButton` at `L1843`.
-3. Verify whether `force_reply` belongs on the selected markup and whether `disabled` is used instead of an actionable button field.
-4. Treat visual behavior and client support as live verification.
-
-### Observe Communities without changing routing policy
-
-1. Read the 10.2 Community delta at `L61-L67` and the 10.3 join delta at `L34`.
-2. Read `ChatFullInfo.community` around `L382-L433`, service messages at `L1342-L1365`, and `Community` at `L1880-L1889`.
-3. Check all three service fields: `community_chat_added`, `community_chat_removed`, and `community_chat_joined`.
-4. Treat community updates as observations until a product-level routing policy exists; a Community is not automatically a forum/thread target or a replacement for private-chat Threaded Mode.
+1. For Communities, read `#chatfullinfo`, `#community`, `#communitychatadded`, `#communitychatremoved`, and `#communitychatjoined`. A Community update does not establish a forum target or tracked transport owner.
+2. For themes and TON, use `#chatfullinfo`, `#tonwalletcard`, `#chatsharetheme`, `#getchatsharethemebackdrops`, and `#tonwallettransfer`. Use `#areaposition` for the renamed position object. Check the exact context (message or full chat), not just the type.
+3. For paid-message waiver or owner invitations, inspect `#paidmessageswaived`, `#writeaccessallowed`, and `#message`. These service updates are observations of specific events, not generalized sending or approval authority.
 
 ### Answer guest or inline queries
 
-1. Read guest message fields on `Message`: `L434-L645`, then search `guest_query_id`.
-2. Read `SentGuestMessage` at `L2891`.
-3. Read `answerGuestQuery` at `L4507-L4518`.
-4. For inline mode, read `L6807-L7299` and search `InputMessageContent`.
+1. Search `guest_query_id` in `#message`, then use `#sentguestmessage` and `#answerguestquery` for the result/answer pair.
+2. For inline mode, inspect `#inline-mode`, `#inputmessagecontent`, and the selected `Input*MessageContent` variant. Widget input types exist even when their production inline transport is unavailable.
 
 ## Cross-Cutting Field Matrix
 
-| Field/capability | Read first | Then verify on methods |
+| Field or capability | Establish first | Then verify |
 | --- | --- | --- |
-| `message_thread_id` | `Message` `L434-L645`, `ForumTopic` `L2333` | `sendMessage`, media sends, `sendMediaGroup`, `sendMessageDraft`, `sendChatAction`, Rich sends/drafts |
-| `reply_parameters` | `ReplyParameters` `L646-L662` | Send/copy/forward methods that attach replies |
-| `reply_markup` | Keyboard markups `L1676-L1778`, `InlineKeyboardButton` / `DisabledButton` `L1779-L1846` | Send/edit methods and callback routing |
-| `rich_message` | `Message` `L434-L645`, `RichMessage` `L5859-L5867` | `sendRichMessage`, `sendRichMessageDraft`, `editMessageText` |
-| Rich outgoing blocks/media | `InputRichMessage` / `InputRichMessageMedia` `L5868-L5889`, `InputRichBlock*` `L6539-L6806` | `sendRichMessage`, `sendRichMessageDraft`, `editMessageText` |
-| Ephemeral identity | `Message` around `L434`, `ReplyParameters` `L646`, `EphemeralMessageParameters` `L663` | Supported send methods, `sendRichMessage`, `editEphemeralMessage*`, `deleteEphemeralMessage` |
-| Draft stopping | `Update` `L221-L256`, `MessageGenerationStopped` `L1185-L1193` | `sendMessageDraft`, `sendRichMessageDraft` |
-| Community membership | `ChatFullInfo` `L382-L433`, service objects `L1342-L1365`, `Community` `L1880-L1889` | Added, removed, and joined observations |
-| `guest_query_id` | `Message` `L434-L645`, `SentGuestMessage` `L2891` | `answerGuestQuery` |
-| `allowed_updates` | `getUpdates` `L257-L273`, `setWebhook` `L274-L305` | Reaction/chat-member/subscription update assumptions |
-| File id/path | `File` around `L1655`, `InputFile` `L3093-L3102` | `getFile`, concrete send methods, local Bot API server limits |
-| Reactions | `ReactionType*` / `MessageReaction*` `L2265-L2332` | `setMessageReaction`, `deleteMessageReaction`, `deleteAllMessageReactions` |
+| `message_thread_id`, `has_topic_sidebar` | `Message`, `ForumTopic`, `setMySettings`, `BotFullInfo` | Threaded support on send, edit, draft, media, and typing methods |
+| `callback_query_mode`, `inline_message_id` | `setMySettings` for configuration; `CallbackQuery` for the observed shape | Route with proven message ownership and `answerCallbackQuery` |
+| `reply_parameters`, `quote_rich_texts` | `ReplyParameters`, `TextQuote` | Quoting, reply anchors, send and copy methods |
+| `widget_query`, `shared_widget_query` | `Update`, `WidgetQuery`, `SharedWidgetQuery` | Widget answer and the corresponding private/shared edit |
+| `rich_message`, `blocks` | `Message`, `RichMessage`, the concrete Rich block | Send, edit, draft, and incoming versus input representation |
+| `ephemeral_message_id`, `receiver_user_id`, `callback_query_id` | `EphemeralMessageParameters`, `ReplyParameters`, `Message` | Exact send and `editEphemeralMessage*` methods, `deleteEphemeralMessage` |
+| `stopped_message_generation` | `Update`, `MessageGenerationStopped` | Draft methods and exact generation correlation |
+| `community_*`, `share_theme`, `ton_wallet_card` | `ChatFullInfo`, message service fields | Appropriate object and fetch/update availability |
+| `guest_query_id` | `Message`, `SentGuestMessage` | `answerGuestQuery` |
+| `allowed_updates` | `Update`, `getUpdates`, `setWebhook` | Explicit opt-in and rights per update type |
+| `file_id`, `file_path` | `File`, `InputFile`, relevant media object | `getFile`, send method, and server limits |
 
 ## Risk And Live-Verification Index
 
-Treat these as high-friction zones where the reference is necessary but may not be sufficient:
-
-- Polling/webhook exclusivity: `getUpdates` cannot run while a webhook is set.
-- `allowed_updates`: reactions and chat-member style updates often require explicit opt-in and sometimes admin rights.
-- Forum topics: documented `message_thread_id` support does not prove every update shape carries thread context.
-- Deleted/stale topics: classify errors narrowly and keep live smoke coverage for actual Telegram error text.
-- Rich drafts and blocks: Bot API method/type existence does not settle per-client rendering, editing, stopping, or media-composition UX.
-- Ephemeral messages: ordinary `message_id` ownership does not substitute for receiver-scoped `ephemeral_message_id` ownership.
-- Communities: added, removed, and joined service signals do not define bridge routing, authorization, or leader-election policy.
-- Disabled and forced-reply markup: documented fields do not prove uniform rendering or interaction behavior across Telegram clients.
-- File transport: cloud Bot API and local Bot API server have materially different upload/download limits.
-- Callback/reaction routing: if an update lacks target metadata, prefer durable sent-message ownership over guessing.
+- Polling/webhook exclusivity: a configured webhook blocks `getUpdates`; transport and update subscription are different checks.
+- Reactions and membership: some fields require explicit `allowed_updates` and rights. Verify undelivered updates before blaming runtime routing.
+- Threaded chats: `message_thread_id`, private bot topics, and forum operations do not share identical support on every method or update.
+- Settings and callbacks: the bot can request `inline_message_id` without ordinary message shape even for its own sends. Bind by the observed fields, not by a guessed sender mode.
+- Widgets: distinguish private from shared query/edit routes, and documented types from production send/forward/inline support.
+- Rich drafts, Ephemeral Messages, and markup: a documented field does not prove client rendering, delivery, or old-client support. Keep the ephemeral namespace separate.
+- Media: local server and cloud limits differ, and a `file_id` does not prove the bot can download all bytes.
 
 ## Search Synonym Index
 
-- Topic/forum/thread: `ForumTopic`, `message_thread_id`, `is_topic_message`, `createForumTopic`.
-- Button/menu/callback: `InlineKeyboardMarkup`, `InlineKeyboardButton`, `CallbackQuery`, `answerCallbackQuery`, `callback_data`.
-- Attachment/file/download/upload: `InputFile`, `File`, `getFile`, `file_id`, `file_path`, `sendDocument`, `sendPhoto`.
-- Draft/streaming preview: `sendMessageDraft`, `sendRichMessageDraft`, `RichBlockThinking`, `InputRichBlockThinking`.
-- Rich Markdown/native rendering: `RichMessage`, `InputRichMessage`, `InputRichMessageMedia`, `RichText`, `RichBlock`, `InputRichBlock`, `sendRichMessage`.
-- Ephemeral/private-to-user group response: `receiver_user`, `ephemeral_message_id`, `EphemeralMessageParameters`, `ephemeral_message_parameters`, `editEphemeralMessage`, `deleteEphemeralMessage`.
-- Generation controls: `can_stop`, `keep_on_stop`, `MessageGenerationStopped`, `stopped_message_generation`.
-- Welcome-message administration: `can_send_welcome_messages`, `ChatAdministratorRights`, `ChatMemberAdministrator`, `promoteChatMember`.
-- Gift metadata: `UniqueGiftInfo`, `text`, `entities`, `is_private`.
-- Rich buttons/documents: `RichMessageButton`, `RichTextButton`, `RichBlockButtons`, `InputRichBlockButtons`, `RichBlockDocument`, `InputRichBlockDocument`.
-- Community: `Community`, `community`, `community_chat_added`, `community_chat_removed`.
-- Subscription: `BotSubscriptionUpdated`, `subscription`.
-- Reaction/emoji shortcut: `ReactionType`, `MessageReactionUpdated`, `setMessageReaction`, `deleteMessageReaction`.
-- Guest/inline response: `guest_message`, `guest_query_id`, `answerGuestQuery`, `InlineQuery`, `InputMessageContent`.
+- Bot settings / privacy / topics / callback mode: `setMySettings`, `BotFullInfo`, `callback_query_mode`, `has_topic_sidebar`, `inline_query_placeholder`.
+- Topic / forum / thread: `ForumTopic`, `message_thread_id`, `is_topic_message`, `createForumTopic`.
+- Buttons / menus / callback: `InlineKeyboardMarkup`, `CallbackQuery`, `DisabledButton`, `InputRichBlockButtons`.
+- Widget / embedded HTML / shared widget: `Widget`, `WidgetQuery`, `SharedWidgetQuery`, `answerWidgetQuery`, `editMessageWidgetData`, `editSharedWidgetData`.
+- File / media / round video: `InputFile`, `File`, `getFile`, `VideoNote`, `sendVideoNote`.
+- Streaming / drafts / stop: `sendMessageDraft`, `sendRichMessageDraft`, `can_stop`, `MessageGenerationStopped`.
+- Rich content / expandable quote: `RichMessage`, `InputRichMessageMedia`, `RichBlockExpandableBlockQuotation`, `InputRichBlockExpandableBlockQuotation`, `quote_rich_texts`.
+- Ephemeral reply / private reply / callback-only: `receiver_user_id`, `callback_query_id`, `ephemeral_message_parameters`, `ephemeral_message_id`, `deleteEphemeralMessage`.
+- Wallet / NFT / theme / share: `TonWalletCard`, `TonWalletTransfer`, `TonNft`, `AreaPosition`, `ChatShareTheme`, `getChatShareThemeBackdrops`.
+- Private invitation / waived Stars: `WriteAccessAllowed`, `inviter`, `PaidMessagesWaived`.
+- Community / service update: `Community`, `CommunityChatAdded`, `CommunityChatRemoved`, `CommunityChatJoined`.
+- Subscription / reactions / inline: `BotSubscriptionUpdated`, `MessageReactionUpdated`, `deleteMessageReaction`, `answerGuestQuery`, `InputMessageContent`.
 
-## Anchor And Topic Index
+## Anchor Index
 
-### Transport And Request Basics
+- Transport: `#authorizing-your-bot`, `#making-requests`, `#using-a-local-bot-api-server`, `#getting-updates`, `#update`, `#getupdates`, `#setwebhook`, `#deletewebhook`.
+- Chat and bot identity: `#botfullinfo`, `#user`, `#chat`, `#chatfullinfo`, `#getme`, `#setmysettings`, `#message`, `#forumtopic`, `#createforumtopic`.
+- Media and files: `#videonote`, `#file`, `#inputfile`, `#getfile`, `#senddocument`, `#sendvoice`, `#sendvideonote`, `#sendmediagroup`.
+- Rich: `#rich-messages`, `#rich-markdown-style`, `#rich-html-style`, `#richmessage`, `#inputrichmessage`, `#inputrichmessagemedia`, `#sendrichmessage`, `#sendrichmessagedraft`, `#richblockexpandableblockquotation`, `#inputrichblockexpandableblockquotation`.
+- Widget: `#widget`, `#widgetquery`, `#sharedwidgetquery`, `#widgetquerytype`, `#widgetquerywallet`, `#sendwidget`, `#sendsharedwidget`, `#answerwidgetquery`, `#editmessagewidgetdata`, `#editsharedwidgetdata`, `#inputwidgetmessagecontent`, `#inputsharedwidgetmessagecontent`.
+- Replies, edits, and action status: `#replyparameters`, `#textquote`, `#ephemeralmessageparameters`, `#editephemeralmessagetext`, `#editephemeralmessagemedia`, `#deleteephemeralmessage`, `#sendchataction`, `#messagegenerationstopped`.
+- Callbacks and inline: `#callbackquery`, `#answercallbackquery`, `#inlinekeyboardmarkup`, `#replykeyboardmarkup`, `#disabledbutton`, `#inlinequery`, `#answerguestquery`.
+- Communities, wallets, and themes: `#community`, `#communitychatadded`, `#communitychatremoved`, `#communitychatjoined`, `#tonwalletcard`, `#tonwallettransfer`, `#areaposition`, `#chatsharetheme`, `#getchatsharethemebackdrops`.
+- Errors: `#responseparameters` for migration and retry details; search for the exact error text before generalizing.
 
-- `#authorizing-your-bot` — Bot token basics.
-- `#making-requests` — HTTP methods, JSON/form/multipart request formats, response envelope.
-- `#using-a-local-bot-api-server` — Local server behavior, larger upload/download limits, local file paths.
+## Reference Maintenance
 
-### Updates And Routing
-
-- `#getting-updates` — Long polling vs webhooks.
-- `#update` — Top-level inbound update union.
-- `#getupdates` — Long polling method and `allowed_updates`.
-- `#setwebhook` / `#deletewebhook` — Webhook setup and removal.
-- `#message` — Main message object; check `message_thread_id`, `is_topic_message`, media, `rich_message`, guest, receiver, ephemeral, and community service fields.
-- `#botsubscriptionupdated` — User payment subscription update payload.
-- `#callbackquery` — Button callback payload and callback message metadata.
-- `#messagereactionupdated` / `#messagereactioncountupdated` — Reaction updates and their available routing fields.
-- `#messagegenerationstopped` — User-stopped generation update payload.
-
-### Chats, Forums, Communities, And Thread Targets
-
-- `#chat` / `#chatfullinfo` — Chat shape, including forum and community fields.
-- `#community`, `#communitychatadded`, `#communitychatremoved`, `#communitychatjoined` — Community identity and membership service objects.
-- `#forumtopic` — Forum topic response object.
-- `#createforumtopic` — Topic provisioning and returned `message_thread_id`.
-- `#editforumtopic`, `#closeforumtopic`, `#reopenforumtopic`, `#deleteforumtopic`, `#unpinallforumtopicmessages` — Topic lifecycle.
-- Search `message_thread_id` — Thread target support across send, edit, media, draft, and action methods.
-
-### Sending, Editing, Drafts, And Chat Actions
-
-- `#sendmessage` — Text messages and thread targeting.
-- `#editmessagetext` — Editing text/rich messages.
-- `#editephemeralmessagetext`, `#editephemeralmessagemedia`, `#editephemeralmessagecaption`, `#editephemeralmessagereplymarkup` — Receiver-scoped ephemeral edits.
-- `#deletemessage` / `#deletemessages` — Ordinary deletion semantics.
-- `#deleteephemeralmessage` — Ephemeral deletion semantics.
-- `#sendchataction` — Typing/upload action support, including thread targeting.
-- `#sendmessagedraft` — Plain draft behavior.
-- `#sendrichmessage` / `#sendrichmessagedraft` — Native Rich Message send/streaming draft APIs; drafts expose `can_stop` and `keep_on_stop`.
-- `#ephemeralmessageparameters` — Receiver/callback target and replacement behavior for supported sends.
-
-### Rich Messages
-
-- [Rich Messages](https://core.telegram.org/bots/features#rich-messages) — Upstream feature overview; use the local 10.1–10.3 changelog and type sections for exact Bot API shape.
-- `#richmessage` / `#inputrichmessage` / `#inputrichmessagecontent` — Rich message payload objects.
-- `#inputrichmessagemedia` — Media referenced from Rich Markdown/HTML.
-- `#richblock` / `#richtext` — Incoming rich block/text unions.
-- `#richmessagebutton` / `#richtextbutton` — Rich Message button payloads.
-- `#richblockbuttons` / `#inputrichblockbuttons` — Incoming and outgoing button blocks.
-- `#richblockdocument` / `#inputrichblockdocument` — Incoming and outgoing document blocks.
-- `#richblockexpandableblockquotation` / `#inputrichblockexpandableblockquotation` — Expandable quotation blocks.
-- `#inputrichblock` / `#inputrichblocklistitem` — Outgoing explicit block unions and list items.
-- Search `InputRichBlockThinking`, `InputRichBlockMathematicalExpression`, `InputRichBlockPreformatted`, `InputRichBlockTable`, `InputRichBlockDetails` for outgoing rendering primitives.
-
-### Files, Media, And Albums
-
-- `#inputfile` — Upload contract.
-- `#getfile` — File download metadata.
-- `#sendphoto`, `#senddocument`, `#sendvoice`, `#sendaudio`, `#sendvideo`, `#sendanimation`, `#sendsticker` — Common media sends.
-- `#sendmediagroup` — Album/grouped media behavior.
-- Search `InputMedia` for per-media payload variants, including `InputMediaVoiceNote`.
-
-### Buttons, Inline Mode, Guest Replies
-
-- `#inlinekeyboardmarkup` / `#inlinekeyboardbutton` / `#disabledbutton` — Inline button markup, actions, and disabled state.
-- `#replykeyboardmarkup` — Reply keyboard markup, including `force_reply`.
-- `#answercallbackquery` — Callback acknowledgement.
-- `#inlinequery`, `#answerinlinequery`, `#inputmessagecontent` — Inline mode.
-- `#answerguestquery` / `#sentguestmessage` — Guest message replies.
-
-### Errors And Edge Semantics
-
-- `#responseparameters` — Retry/migration hints in failed responses.
-- Search exact Telegram error text when modeling stale topic, deleted message, migration, or permission behavior.
-- Prefer narrow error classification in code; broad string matching should be justified and covered by tests.
+Refresh from the official reference page's documentation body, not the navigation or changelog alone. Retain the recent entries and full API order, all field/method tables, notes, anchors, and literal examples. Omit page chrome, the promotional intro/footer, and decorative images; keep emoji as characters. Cross-check the newest entries with the official changelog. Recompute the line bands from the finished Markdown, ignoring headings inside fenced examples, and verify that the local anchors still resolve.
 
 ## Output Expectations
 
-When this skill informs a code or documentation change, summarize the Bot API evidence in one sentence and name the anchor or symbol used. Example: `Bot API evidence: sendChatAction accepts message_thread_id, so chat actions can preserve forum targets.`
+When this skill informs a change, state the key Bot API evidence and name the anchor or symbol. Distinguish documentation from live Telegram verification.
