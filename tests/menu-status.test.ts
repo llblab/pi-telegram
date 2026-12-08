@@ -80,7 +80,7 @@ test("Status callback routing updates target menus and guards thinking controls"
   assert.equal(
     await handleTelegramStatusMenuCallbackAction(
       "q1",
-      "status:model",
+      "menu:model",
       reasoningModel,
       deps,
     ),

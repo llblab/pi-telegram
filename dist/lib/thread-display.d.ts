@@ -62,10 +62,12 @@ export declare function createTelegramThreadDisplaySettingsRuntime(deps: {
 };
 /** Caller owns triggering and reporting; no timer or background retry is created. */
 export declare function createTelegramThreadDisplayReconciler(deps: TelegramThreadDisplayReconcilerDeps): {
-    reconcile(bindingKey?: string): Promise<{
+    captureUnconfirmedTitle: (binding: TelegramWorkspaceThreadBinding) => (() => boolean);
+    clearUnconfirmedTitles(): void;
+    reconcile: (bindingKey?: string) => Promise<{
         changed: number;
     }>;
-    reconcileLive(): Promise<{
+    reconcileLive: () => Promise<{
         changed: number;
     }>;
 };

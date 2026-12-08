@@ -10,12 +10,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [phase, shard, mode, ...extra] = process.argv.slice(2);
 const integrationShard = /^[0-3]$/u.test(shard ?? "") ? `${shard}/4` : shard;
-const integrationMatch = /^([0-7])\/([48])$/u.exec(integrationShard ?? "");
+const integrationMatch = /^(0|[1-9]\d?)\/(4|8|16)$/u.exec(integrationShard ?? "");
 if (!(["domains"].includes(phase) && ["all", "0", "1"].includes(shard) ||
       phase === "process" && ["0", "1"].includes(shard) ||
       phase === "integration" && integrationMatch && Number(integrationMatch[1]) < Number(integrationMatch[2])) ||
     (mode !== undefined && mode !== "--list") || extra.length) {
-  throw new Error("Usage: run-ci-tests.mjs <domains all|0|1 | process 0|1 | integration 0|1|2|3|index/4|index/8> [--list]");
+  throw new Error("Usage: run-ci-tests.mjs <domains all|0|1 | process 0|1 | integration 0|1|2|3|index/4|index/8|index/16> [--list]");
 }
 const root = fileURLToPath(new URL("..", import.meta.url));
 const entries = readdirSync(join(root, "tests"), { withFileTypes: true }).filter(entry => entry.name.endsWith(".test.ts"));

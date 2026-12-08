@@ -243,8 +243,6 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
     recordFollowerMessageOwnership?: TelegramBusFollowerMessageOwnershipRecorder;
     captureInputPublication?: (follower: TelegramBusFollowerView, target: TelegramTarget) => (messageId: number) => void;
     getTextInputReceiverBotId?: (follower: Readonly<TelegramBusFollowerView>, target: Readonly<TelegramTarget>) => number | undefined;
-    /** Private broker opt-in only; no production readiness or peer capability is advertised. */
-    getAttachmentReceiverBotId?: (follower: Readonly<TelegramBusFollowerView>, target: Readonly<TelegramTarget>) => number | undefined;
     resolveAgentTarget?: (follower: TelegramBusFollowerView, selector: Extract<TelegramBusEnvelope, {
         kind: "follower.resolveAgentTarget";
     }>["selector"]) => Promise<TelegramTarget | undefined> | TelegramTarget | undefined;

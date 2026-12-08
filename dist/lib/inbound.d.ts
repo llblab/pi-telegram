@@ -9,7 +9,11 @@ export interface TelegramInboundHandlerConfig {
     match?: string | string[];
     mime?: string | string[];
     type?: string | string[];
+    /** Optional author-declared purpose for the read-only agent summary. */
+    purpose?: "transcription";
     template?: string | TelegramInboundCommandTemplateConfig[];
+    /** Opt-in PNG and WAV outputs for video/mp4 inputs. */
+    output?: "stdout" | "video-parts";
     /** Falsy skips this handler so selection continues with the next match. */
     when?: CommandTemplateObjectConfig["when"];
     args?: string[];
@@ -25,6 +29,13 @@ export interface TelegramInboundHandlerFile {
     kind?: string;
     isImage?: boolean;
 }
+interface TelegramInboundVideoPart extends TelegramInboundHandlerFile {
+    fileName: string;
+    mimeType: string;
+    kind: "photo" | "audio";
+    isImage: boolean;
+    derivedFromPath: string;
+}
 export interface TelegramInboundHandlerOutput {
     file: TelegramInboundHandlerFile;
     output: string;
@@ -32,7 +43,7 @@ export interface TelegramInboundHandlerOutput {
 }
 export interface TelegramInboundHandlerProcessResult<TFile extends TelegramInboundHandlerFile = TelegramInboundHandlerFile> {
     rawText: string;
-    promptFiles: TFile[];
+    promptFiles: (TFile | TelegramInboundVideoPart)[];
     handlerOutputs: string[];
     handledFiles: TelegramInboundHandlerOutput[];
 }
@@ -57,7 +68,7 @@ export interface TelegramInboundHandlerRuntimeDeps<TContext> {
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
 export interface TelegramInboundHandlerRuntime<TContext> {
-    process: <TFile extends TelegramInboundHandlerFile>(files: TFile[], rawText: string, ctx: TContext) => Promise<TelegramInboundHandlerProcessResult<TFile>>;
+    process: <TFile extends TelegramInboundHandlerFile>(files: TFile[], rawText: string, ctx: TContext, assertCurrent?: () => void) => Promise<TelegramInboundHandlerProcessResult<TFile>>;
 }
 export type TelegramInboundProgrammaticHandlerResult = string | {
     text: string;
@@ -81,6 +92,7 @@ interface InboundHandlerInvocation {
 export declare function registerTelegramInboundHandler(kind: string, handler: TelegramInboundProgrammaticHandler): () => void;
 export declare function clearTelegramInboundHandlers(): void;
 export declare function telegramInboundHandlerMatchesFile(handler: TelegramInboundHandlerConfig, file: TelegramInboundHandlerFile): boolean;
+export declare function telegramInboundHandlerCanMatchAudio(handler: TelegramInboundHandlerConfig): boolean;
 export declare function buildTelegramInboundHandlerInvocation(handler: CommandTemplateConfig, file: TelegramInboundHandlerFile, cwd: string, appendFileIfMissing?: boolean): InboundHandlerInvocation;
 export declare function processTelegramInboundHandlers<TFile extends TelegramInboundHandlerFile>(options: {
     files: TFile[];
@@ -89,6 +101,7 @@ export declare function processTelegramInboundHandlers<TFile extends TelegramInb
     cwd: string;
     execCommand: TelegramInboundHandlerRuntimeDeps<unknown>["execCommand"];
     recordRuntimeEvent?: TelegramInboundHandlerRuntimeDeps<unknown>["recordRuntimeEvent"];
+    assertCurrent?: () => void;
 }): Promise<TelegramInboundHandlerProcessResult<TFile>>;
 export declare function createTelegramInboundHandlerRuntime<TContext>(deps: TelegramInboundHandlerRuntimeDeps<TContext>): TelegramInboundHandlerRuntime<TContext>;
 export {};

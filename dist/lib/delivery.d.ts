@@ -626,6 +626,7 @@ export interface TelegramDeliveryTransportOptions {
 }
 /** @internal */
 export interface TelegramDeliveryRuntimeDeps extends TelegramDeliveryTargetResolverDeps {
+    getActiveTurnIdentity?: () => object | undefined;
     /** Private SDK-only head/tail checkpoint; production/agent coordination is not wired by this option. */
     questionHeadTail?: true;
     /** Private synchronous SDK-only admission scope; production composition remains unbound. */
@@ -652,7 +653,7 @@ export interface TelegramDeliveryRuntimeDeps extends TelegramDeliveryTargetResol
     sendChunk: (target: TelegramDeliveryTarget, chunk: TelegramDeliveryRenderedChunk, options: TelegramDeliveryTransportOptions) => Promise<number>;
     editChunk: (target: TelegramDeliveryTarget, messageId: number, chunk: TelegramDeliveryRenderedChunk, options: TelegramDeliveryTransportOptions) => Promise<void>;
     deleteMessage: (target: TelegramDeliveryTarget, messageId: number) => Promise<void>;
-    sendChatAction: (target: TelegramDeliveryTarget, action: TelegramDeliveryChatAction) => Promise<void>;
+    sendChatAction: (target: TelegramDeliveryTarget, action: TelegramDeliveryChatAction, assertCurrent: () => void) => Promise<void>;
     recordFailure?: (operation: "send" | "edit" | "delete" | "chat-action", error: unknown, target?: TelegramDeliveryTarget) => void;
 }
 /** @internal */
@@ -663,8 +664,6 @@ export interface TelegramBridgeDeliveryRuntimeDeps {
     captureQuestionAuthority?: TelegramDeliveryRuntimeDeps["captureQuestionAuthority"];
     generation: string;
     getProfileName?: () => string | undefined;
-    /** Private opt-in only; production leaves this unbound until the full Attachment privacy path is proved. */
-    getAttachmentReceiverBotId?: (target: Readonly<TelegramDeliveryTarget>) => number | undefined;
     /** Missing/older receivers stay unavailable; a valid ID requires current local and peer collection/disposition readiness. */
     getTextInputReceiverBotId?: (target: Readonly<TelegramDeliveryTarget>) => number | undefined;
     captureDrain?: () => (() => void) | undefined;
@@ -681,7 +680,7 @@ export interface TelegramBridgeDeliveryRuntimeDeps {
         captureDirectAuthority(): (() => void) | undefined;
         call(method: "getChat" | "sendMessage", body: Record<string, unknown>, options: TelegramApiCallOptions): Promise<unknown>;
     };
-    api: Pick<TelegramBridgeApiRuntime, "sendMessage" | "editMessageText" | "deleteMessage" | "sendChatAction" | "captureArtifactTransport" | "captureAttachmentPublication">;
+    api: Pick<TelegramBridgeApiRuntime, "sendMessage" | "editMessageText" | "deleteMessage" | "sendChatAction" | "captureArtifactTransport">;
     recordOwnership: (input: {
         chatId: number;
         messageId: number;

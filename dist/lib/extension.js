@@ -50,6 +50,7 @@ import * as TelegramApi from "./telegram-api.js";
 import * as TextGroups from "./text-groups.js";
 import * as ThreadCleanupManager from "./thread-cleanup-manager.js";
 import * as ThreadDisplay from "./thread-display.js";
+import * as ThreadLiveRebind from "./thread-live-rebind.js";
 import * as ThreadNaming from "./thread-naming.js";
 import * as ThreadReconciler from "./thread-reconciler.js";
 import * as Threads from "./threads.js";
@@ -99,8 +100,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
     const { instanceId: telegramInstanceId, processId: telegramProcessId, processBirthId: telegramQueueProcessBirthId, manualFollowerOwnerId: telegramManualFollowerOwnerId, getLeaderSocketPath: getTelegramBusSocketPath, getFollowerSocketPath: getTelegramBusFollowerSocketPath, } = busProcessRuntime;
     const getTelegramBotId = Config.createTelegramConfigBotIdGetter(configStore);
     const getActiveProfileKey = Config.createTelegramActiveProfileKeyGetter(configStore);
-    const stateAccess = Locks.createTelegramRuntimeStateAccess(Paths.resolveAgentDir());
-    const stateTransaction = stateAccess.transact;
+    const stateTransaction = Locks.withTelegramRuntimeStateTransaction;
     const workspaceAdmissionRuntime = WorkspaceAdmission.createTelegramWorkspaceAdmissionRuntimeBinding({
         getProfileName: configStore.getActiveProfileName,
         getBotToken: configStore.getBotToken,
@@ -215,8 +215,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         key: Locks.createTelegramLockKeyResolver(configStore),
         statePath: Paths.resolveTelegramStatePath(),
         stateTransaction,
-        assertStateAuthority: stateAccess.assertAuthority,
-        assertWorkspaceCanActivate: Threads.assertNoLegacyWorkspaceRestoreOperations,
         instanceId: telegramInstanceId,
         busSecret: telegramBusAuthSecret,
         staleHeartbeatMs: Locks.TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS,
@@ -383,14 +381,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         captureOrdinaryBindingOwner: GenerativeApps.captureGenerativeAppCallbackOwner,
         questionAppOrigin: "independent",
         ordinaryCallbackDispatch: "qualified",
-        ordinaryReadOnlyParent: true,
-        ordinaryFeedbackParent: true,
-        ordinaryRichFeedbackParent: true,
-        ordinaryQueuedFeedbackParent: true,
-        ordinaryDeferredFeedbackParent: true,
-        ordinaryDeferredSdkTail: true,
-        ordinaryQuestionParent: true,
-        ordinaryRetainedQuestionParent: true,
     });
     const planGenerativeAppOutput = Outbound.createTelegramOutboundReplyPlanner(buttonActionStore, configControls.getAssistantRenderingMode, true, true);
     const telegramQueueStore = Queue.createTelegramTransportStampedQueueStore(rawTelegramQueueStore, telegramTransportStampRuntime.getStamp);
@@ -1357,7 +1347,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         inboundHandlerRuntime,
         threadStore,
         runWorkspaceOperation: telegramWorkspaceOperationRuntime.run,
-        liveRebindCleanupSchedule: Routing.TELEGRAM_LIVE_REBIND_CLEANUP_SCHEDULE,
+        liveRebindCleanupSchedule: ThreadLiveRebind.TELEGRAM_LIVE_REBIND_CLEANUP_SCHEDULE,
         liveRebindCommandCompletionTimeoutMs: 8_000,
         updateStatus,
         isContextActive: telegramSessionContextStore.isCurrent,
@@ -2074,7 +2064,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             return Locks.resetDamagedTelegramRuntimeState(Paths.resolveTelegramStatePath(), function (profile, sections) {
                 Threads.parseTelegramWorkspaceStateSection(sections.workspace, profile);
                 WorkspaceAdmission.assertTelegramConsolidatedAdmissionSection(sections.admission, profile);
-            }, assertCurrent, stateTransaction, Threads.assertNoLegacyWorkspaceRestoreOperations);
+            }, assertCurrent, stateTransaction);
         },
         transportMonitor: telegramThreadCapabilityMonitor,
         hasBotToken: configStore.hasBotToken,

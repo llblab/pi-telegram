@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createTelegramConfigStore, type TelegramConfig } from "../lib/config.ts";
 
 import {
   buildTelegramBridgeSystemPrompt,
@@ -183,11 +184,11 @@ test("Prompt helpers keep local prompts on compact safety guidance only", () => 
 test("Connection context messages are concise and explicit", () => {
   assert.equal(
     TELEGRAM_CONNECTED_CONTEXT_MESSAGE,
-    "Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.",
+    "[tg-bridge] Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.",
   );
   assert.equal(
     TELEGRAM_DISCONNECTED_CONTEXT_MESSAGE,
-    "Telegram session disconnected. Do not use Telegram delivery, actions, or Telegram-specific reply features unless the user reconnects it.",
+    "[tg-bridge] Telegram session disconnected. Do not use Telegram delivery, actions, or Telegram-specific reply features unless the user reconnects it.",
   );
 });
 
@@ -409,22 +410,102 @@ test("Prompt sections carry the connected bridge guidance without forcing a syst
   assert.equal(getSections(localEvent).other, "keep");
   const localSection = getSections(localEvent).telegram;
   assert.equal(localSection.startsWith(TELEGRAM_CONNECTED_CONTEXT_MESSAGE), true);
-  assert.equal(localSection.includes("Telegram turn note"), false);
+  assert.doesNotMatch(localSection, /\[tg-turn\]/);
   assert.equal(localSection, localSection.trim());
 
   const telegramEvent = createSectionsEvent("  [telegram] hello");
   const telegramResult = await hook(telegramEvent, "ctx");
   assert.deepEqual(telegramResult, { message: { customType: "telegram-turn", display: false,
-    content: "Telegram turn note: Follow the applicable bundled Telegram Skills in routing order; load only missing instructions.\n- The current user message came from Telegram." } });
+    content: "[tg-turn] The current user message came from Telegram. Follow the applicable bundled Telegram Skills in routing order; load only missing instructions." } });
   assert.equal(getSections(telegramEvent).telegram, localSection);
 
   const customEvent = createSectionsEvent("[telegram] stale", {}, { messageType: "custom" });
   assert.equal(await hook(customEvent, "ctx"), undefined);
   assert.equal(getSections(customEvent).telegram, localSection);
+  for (const tag of ["[tg-bridge]", "[tg-media]", "[tg-turn]"]) {
+    assert.equal(await hook(createSectionsEvent(`${tag} text from a local prompt`), "ctx"), undefined);
+  }
 
   // Native placement changes, but legacy callers retain the same instruction text.
   const forced = createTelegramBeforeAgentStartHook()(createBeforeAgentStartEvent("[telegram] hello", ""));
   assert.equal(forced.systemPrompt, `\n\n${localSection}\n\n${telegramResult!.message!.content}`);
+});
+
+test("Media guidance reads saved observations across sessions without granting setup authority", async (t) => {
+  const { mkdtemp, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const agentDir = await mkdtemp(join(tmpdir(), "telegram-media-guidance-"));
+  t.after(() => rm(agentDir, { recursive: true, force: true }));
+  const configPath = join(agentDir, "telegram.json");
+  const save = async (handlerSetup: TelegramConfig["handlerSetup"]) => {
+    await writeFile(configPath, JSON.stringify({
+      handlerSetup,
+      profiles: { default: { botToken: "TOKEN-MUST-NOT-BE-INJECTED" } },
+      outboundHandlers: [{ type: "voice", template: "COMMAND-MUST-NOT-BE-INJECTED" }],
+    }), { mode: 0o600 });
+  };
+  const makeHook = async () => {
+    const store = createTelegramConfigStore({ agentDir, configPath });
+    await store.load();
+    return createTelegramProactiveBeforeAgentStartHook({
+      isAvailable: () => true,
+      getHandlerContext: store.get,
+    });
+  };
+  await save({});
+  const first = await makeHook();
+  const event = createSectionsEvent("[telegram] hello");
+  const result = await first(event, "ctx");
+  assert.equal(result?.systemPrompt, undefined);
+  const section = getSections(event).telegram;
+  assert.match(section, /^\[tg-bridge\] [^\n]+\n\n\[tg-media\]\n- Command handlers:/);
+  assert.match(section, /Unreviewed: MP4 frame and audio extraction; incoming transcription/);
+  assert.match(section, /summary does not authorize checks or changes/);
+  assert.doesNotMatch(section, /MUST-NOT-BE-INJECTED|handlerSetup|videoParts/);
+  assert.doesNotMatch(result?.message?.content as string, /Unreviewed|setup/);
+
+  await save({ videoParts: null, transcription: null });
+  const next = await makeHook();
+  await next(event, "ctx");
+  assert.match(getSections(event).telegram, /local extraction was checked[\s\S]*Transcription: setup was checked/);
+  assert.doesNotMatch(getSections(event).telegram, /Unreviewed:/);
+});
+
+test("Media guidance distinguishes generic audio processing, negative evidence and declared transcription", async () => {
+  let transcription: null | undefined;
+  let purpose: "transcription" | undefined;
+  let mime = "audio/flac";
+  const hook = createTelegramProactiveBeforeAgentStartHook({
+    isAvailable: () => true,
+    getHandlerContext: () => ({
+      handlerSetup: { videoParts: null, transcription },
+      inboundHandlers: [{ mime: "video/mp4", output: "video-parts", template: "DO-NOT-INJECT-VIDEO-COMMAND" }],
+      attachmentHandlers: [{ mime, template: "DO-NOT-INJECT-AUDIO-COMMAND", purpose }],
+    }),
+  });
+  const event = createSectionsEvent("local prompt");
+  assert.equal(await hook(event, "ctx"), undefined);
+  const section = getSections(event).telegram;
+  assert.match(section, /2 inbound, 0 outbound/);
+  assert.match(section, /an MP4 first-frame and audio handler is configured/);
+  assert.match(section, /Unreviewed: incoming transcription/);
+  assert.match(section, /does not by itself establish transcription/);
+  assert.doesNotMatch(section, /DO-NOT-INJECT|could not be configured/);
+  transcription = null;
+  await hook(event, "ctx");
+  assert.match(getSections(event).telegram, /Transcription: setup was checked/);
+  assert.doesNotMatch(getSections(event).telegram, /Unreviewed:/);
+  purpose = "transcription";
+  for (const selector of ["audio/flac", "audio/L16;*"]) {
+    mime = selector;
+    await hook(event, "ctx");
+    assert.match(getSections(event).telegram, /an inbound rule declares that it transcribes audio/);
+    assert.doesNotMatch(getSections(event).telegram, /Transcription: setup was checked/);
+  }
+  const forced = await hook(createBeforeAgentStartEvent("[telegram] hello", ["base", "other-extension"]), "ctx");
+  assert.deepEqual((forced?.systemPrompt as string[]).slice(0, 2), ["base", "other-extension"]);
+  assert.match((forced?.systemPrompt as string[]).at(-1)!, /\[tg-bridge\] [^\n]+\n\n\[tg-media\]\n- [\s\S]+\n\n\[tg-turn\] /);
 });
 
 test("Prompt sections drop stale Telegram guidance when the bridge is unavailable", async () => {
@@ -618,7 +699,11 @@ for (const initiallyAvailable of [false, true]) test(`Real Pi runtime keeps Tele
   const requests: import("@earendil-works/pi-ai").Message[][] = [], errors: string[] = [];
   let available = initiallyAvailable, forced: string | undefined, enabled = false, removeSearch = false;
   let session: import("@earendil-works/pi-coding-agent").AgentSession | undefined;
-  const hook = createTelegramProactiveBeforeAgentStartHook({ isAvailable: () => available });
+  let handlerSetup: TelegramConfig["handlerSetup"];
+  const hook = createTelegramProactiveBeforeAgentStartHook({
+    isAvailable: () => available,
+    getHandlerContext: () => ({ handlerSetup }),
+  });
   try {
     const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null,
       modelsStorePath: join(dir, "models-cache.json"), allowModelNetwork: false, refreshOnCreate: false });
@@ -696,6 +781,13 @@ for (const initiallyAvailable of [false, true]) test(`Real Pi runtime keeps Tele
     assert.equal(turnNotes().length, 1);
     await session.sendCustomMessage({ customType: "fixture-completion", content: "[telegram] quoted completion", display: false }, { triggerTurn: true });
     assert.equal(turnNotes().length, 1, "A custom start cannot acquire Telegram user-turn instructions");
+    handlerSetup = { videoParts: null };
+    await session.prompt("Observe checked media setup");
+    const mediaPatch = requests.at(-1)!.slice(1).reverse().find(
+      message => message.role === "system" && Object.hasOwn(message.sections ?? {}, "telegram"),
+    );
+    assert.match(JSON.stringify(mediaPatch), /local extraction was checked/);
+    assert.doesNotMatch(JSON.stringify(mediaPatch), /handlerSetup|videoParts/);
     removeSearch = true;
     await session.prompt("Observe removal of the previously declared tool");
     assert.ok(requests.at(-1)!.slice(1).some(message => message.role === "system" && message.toolsRemoved?.some(tool => tool.name === "web_search")),

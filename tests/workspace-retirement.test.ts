@@ -195,11 +195,7 @@ for (const scope of ["binding", "shared", "discovered"] as const) for (const ava
           return references.withReference({ referenceClass: "workspace-retirement", recoveryKey: reader.recoveryKey! }, operation);
         },
       });
-      const legacy = capture(binding).acceptedWork;
-      const strict = capture(binding, { requireBindingProvenance: true }).acceptedWork;
-      assert.equal(legacy, availability === "unreadable" || availability === "empty-incomplete" ? "unknown" : availability === "queued" && scope === "binding" ? "protected" : "clear");
-      assert.equal(strict, availability === "empty" ? "clear" : availability === "queued" && scope === "binding" ? "protected" : "unknown",
-        "a foreign original message target is not execution-target evidence");
+      assert.equal(capture(binding).acceptedWork, availability === "unreadable" || availability === "empty-incomplete" ? "unknown" : availability === "queued" && scope === "binding" ? "protected" : "clear");
       assert.deepEqual(references.list(), []);
       assert.deepEqual(await bytes(), before, "protection cannot settle, prune, repair or rewrite the source family");
     } finally { await rm(directory, { recursive: true, force: true }); }

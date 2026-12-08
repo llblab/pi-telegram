@@ -999,6 +999,18 @@ test("Menu helpers route callback entry states before action handlers", async ()
   ]);
 });
 
+test("Retired status navigation expires even with a live menu", async () => {
+  for (const action of ["model", "settings", "thinking", "queue"]) {
+    const answers: unknown[] = [];
+    const unexpected = async () => assert.fail("Expired controls must not navigate");
+    await handleTelegramMenuCallbackEntry("tap", `status:${action}`, createMenuState(2), {
+      handleStatusAction: unexpected, handleThinkingAction: unexpected, handleModelAction: unexpected,
+      answerCallbackQuery: async (id, message) => { answers.push([id, message]); },
+    });
+    assert.deepEqual(answers, [["tap", "Interactive message expired"]]);
+  }
+});
+
 test("Menu helpers route stored callback queries through matching action handlers", async () => {
   const events: string[] = [];
   const state = createMenuState(2);

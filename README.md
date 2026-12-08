@@ -63,7 +63,7 @@ The connected Pi instance owns Telegram polling. Use `/telegram-connect <profile
 
 If a follower connects while its original leader's Thread mode or local IPC endpoint is still becoming ready, `/telegram-connect` uses one eight-second readiness budget without another command. Connection waiting is allowed only before native registration issuance; an issued request keeps its independent ACK timeout. Only acknowledged registration grants follower delivery; a timeout or changed session/profile/owner ends that attempt without takeover. Positive Classic mode keeps explicit takeover. See [Runtime Self-Healing](./docs/architecture.md#runtime-self-healing-high-priority-planned) for scope and acceptance limits.
 
-`/telegram-connect` can reset a damaged shared `state.json` once it can safely acquire the state transaction. This forgets every profile's runtime continuity without touching `telegram.json`, Pi history or Telegram tabs. Detectable unfinished [legacy Workspace Restore transfers](./docs/multi-instance-bus.md#legacy-workspace-restore-retirement-preflight) block the reset. If the legacy state guard itself is damaged, follow the [one-time offline preparation](./docs/architecture.md#cold-cutover-for-a-damaged-transaction-guard) on a supported host, then reconnect normally. Do not delete guard files or repeat Connect against incomplete preparation. Permission errors still stop connection.
+`/telegram-connect` can reset a damaged shared `state.json` once it can safely acquire the state transaction. This forgets every profile's runtime continuity without touching `telegram.json`, Pi history or Telegram tabs. If a transaction guard itself is reported unverifiable, stop every Pi process and follow the [manual guard repair](./docs/architecture.md#transaction-guard). Permission errors still stop connection.
 
 If Thread creation was interrupted, an explicit `/telegram-connect` can reset that unfinished attempt and try a fresh connection without clearing queued prompts or taking over a live leader. A lost Telegram response may leave an extra tab behind; known tabs are reused rather than blindly recreated. Both peers need connection-recovery support. See [Connection Recovery](./docs/architecture.md#explicit-connection-recovery).
 
@@ -179,12 +179,12 @@ Use these in the bot DM.
 | `/new` | Start a new Pi session in the current classic chat or Thread after confirming the bridge is idle |
 | `/compact` | Confirm and run session compaction when safe |
 | `/next` | Dispatch the next queued turn, aborting first if needed |
-| `/continue` | Enqueue a priority continuation prompt |
+| `/continue` | Enqueue a continuation in the Control lane, ahead of Steer, Priority, and Normal |
 | `/abort` | Abort the active run while preserving the queue |
 | `/stop` | Abort the active run and clear waiting Telegram turns |
 | `/` | Send a lone slash to list every public command, including shortcuts, companion commands and prompt templates |
 
-Hidden emergency command `/quit` opens an owner-only confirmation to cancel active work and request orderly exit of this Pi instance when its terminal is unavailable. It is not listed in the bot menu; normal shutdown clears waiting queue work, but does not delete Pi history or force-kill other processes. See the [command contract](./docs/public-api.md#user-facing-api) for limits and on-quit behavior.
+The `/` catalogue lists `/quit` as its last command, before any prompt templates. This emergency command opens an owner-only confirmation to cancel active work and request orderly exit of this Pi instance when its terminal is unavailable. It is not listed in the bot menu; normal shutdown clears waiting queue work, but does not delete Pi history or force-kill other processes. See the [command contract](./docs/public-api.md#user-facing-api) for limits and on-quit behavior.
 
 Hidden compatibility shortcuts: `/help`, `/status`, `/model`, `/thinking`, `/queue`, and `/settings` jump into the same menu system.
 
@@ -256,13 +256,15 @@ Inbound files land under `<agent-dir>/tmp/pi-telegram` and default to a 50 MiB l
 
 ### Voice And Media
 
-Voice notes, audio, images, PDFs, and other media can pass through configured inbound handlers, programmatic handlers, or registered STT providers. Outbound voice can use configured `outboundHandlers` or registered TTS providers; `pi-telegram` owns reply policy and Telegram transport, while providers own synthesis. Configure provider-neutral local/API pipelines and ordered fallbacks through [`telegram.json` command templates](./docs/voice.md#choose-an-integration-path). The default `manual` reply mode still supports intentional voice delivery through explicit `telegram_voice` actions; `mirror` and `always` add automatic voice policy. Explicit actions prefer positional `{text}`, `{text|lang}`, or `{text|lang|rate}` cells and use JSON for multiline content, named fields, or escaping.
+Voice notes, audio, images, PDFs, and other media can pass through configured inbound handlers, programmatic handlers, or registered STT providers. Round videos arrive as MP4 attachments; the [opt-in FFmpeg recipe](./docs/inbound.md#video-notes-and-mp4-preprocessing) adds a first frame and sends extracted audio through the existing audio pipeline. Outbound voice can use configured `outboundHandlers` or registered TTS providers; `pi-telegram` owns reply policy and Telegram transport, while providers own synthesis. Configure provider-neutral local/API pipelines and ordered fallbacks through [`telegram.json` command templates](./docs/voice.md#choose-an-integration-path). The default `manual` reply mode still supports intentional voice delivery through explicit `telegram_voice` actions; `mirror` and `always` add automatic voice policy. Explicit actions prefer positional `{text}`, `{text|lang}`, or `{text|lang|rate}` cells and use JSON for multiline content, named fields, or escaping.
 
 ### Buttons And Callbacks
 
 Assistant replies can include native prompt buttons between paragraphs or in a footer. Clicking a button queues its prompt or invokes its owning extension action. See the [button syntax and examples](./docs/public-api.md#tools-and-assistant-authored-actions).
 
 ### Threaded Mode And Multi-Instance Bus
+
+Upgrade all instances sharing the same bot together. Peers with different IPC protocol versions cannot register with each other; no journal conversion is required for IPC v4.
 
 Classic private DM mode is the base product mode. When Telegram private-chat Threaded Mode is available, the bridge enables a local leader/follower bus automatically:
 

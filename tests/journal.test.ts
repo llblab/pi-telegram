@@ -35,8 +35,6 @@ import { createTelegramJournalSourceSerialization,
   createTelegramUpdateJournalEntryDigest,
   createTelegramUpdateJournalBindingRuntime,
   TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX,
-  createTelegramUpdateJournalLegacyCustodyEvidence,
-  normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority,
   createTelegramUpdateJournalBotIdentity,
   createTelegramUpdateQueueHandoffToken,
   discoverTelegramFollowerJournalPaths,
@@ -57,8 +55,6 @@ import { createTelegramJournalSourceSerialization,
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_BYTES,
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_COUNT,
   createTelegramUpdateJournalStore,
-  type TelegramInputJournalStoreOptions,
-  type TelegramUpdateJournalQueueOwnerIdentity,
   getTelegramUpdateJournalAdmissionScopes,
   TelegramUpdateJournalError,
   type TelegramJournaledUpdate,
@@ -74,31 +70,6 @@ import {
 const workerPath = fileURLToPath(
   new URL("./fixtures/journal-worker.ts", import.meta.url),
 );
-
-test("Legacy custody disposition authority binds immutable quarantined failure evidence", () => {
-  const entry = { updateId: 7, update: { update_id: 7 }, admittedAtMs: 100,
-    state: "retry-wait" as const, failure: { attemptCount: 2, failedAtMs: 200,
-      failureClass: "transport", summary: "retry later" }, nextRetryAtMs: 300 };
-  const evidence = createTelegramUpdateJournalLegacyCustodyEvidence(entry);
-  assert.ok(evidence);
-  assert.match(evidence.evidenceSha256, /^[a-f0-9]{64}$/u);
-  assert.notEqual(createTelegramUpdateJournalLegacyCustodyEvidence({ ...entry,
-    failure: { ...entry.failure, summary: "changed" } })?.evidenceSha256,
-  evidence.evidenceSha256);
-  const authority = { version: 1 as const, dispositionId: "legacy-disposition:1",
-    updateId: 7, evidenceSha256: evidence.evidenceSha256, action: "requeue-v3" as const,
-    operatorAuthorityId: "operator:1", authorizedAtMs: 400 };
-  assert.deepEqual(normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority(authority,
-    evidence), authority);
-  assert.equal(normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority({ ...authority,
-    updateId: 8 }, evidence), undefined);
-  assert.equal(normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority({ ...authority,
-    action: "retry" }, evidence), undefined);
-  assert.equal(normalizeTelegramUpdateJournalLegacyCustodyDispositionAuthority({ ...authority,
-    target: { chatId: 1 } }, evidence), undefined);
-  assert.equal(createTelegramUpdateJournalLegacyCustodyEvidence({ ...entry,
-    inputClaim: { phase: "running" } } as never), undefined);
-});
 
 test("Follower journal discovery is profile-exact, segment-aware, and fail-closed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-journal-discovery-"));
@@ -126,34 +97,24 @@ test("Follower journal discovery is profile-exact, segment-aware, and fail-close
   }
 });
 
-async function withInputCustodyFixture(
-  run: (fixture: {
-    path: string; dir: string; options: TelegramInputJournalStoreOptions;
-    setOwner: (owner: TelegramUpdateJournalQueueOwnerIdentity | undefined) => void;
-    setBinding: (binding: string) => void;
-    setHook: (hook: TelegramUpdateJournalStoreOptions["onPublicationBoundary"]) => void;
-    ledger: ReturnType<typeof createTelegramWorkspaceAdmissionLedger>;
-    config: ReturnType<typeof createTelegramConfigStore>;
-  }) => Promise<void>,
+async function withJournalAdmissionFixture(
+  run: (fixture: { path: string; options: TelegramUpdateJournalStoreOptions }) => Promise<void>,
 ): Promise<void> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-input-custody-")));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-journal-admission-")));
   const path = join(dir, "inbox.work.json");
-  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "123:synthetic-input-custody" });
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "123:synthetic-admission" });
   const configPath = join(dir, "telegram.json");
   try {
-    await writeFile(configPath, JSON.stringify({ profiles: { work: { botToken: "123:synthetic-input-custody", allowedUserId: 7 } } }));
+    await writeFile(configPath, JSON.stringify({ profiles: { work: { botToken: "123:synthetic-admission", allowedUserId: 7 } } }));
     const config = createTelegramConfigStore({ agentDir: dir, configPath });
     const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
     await config.load(); config.activateProfile("work");
     const runtime = { instanceId: "owner", processId: process.pid, processBirthId: `${process.pid}:fixture-birth` };
-    let owner: TelegramUpdateJournalQueueOwnerIdentity | undefined = { ...runtime, sessionGeneration: 1 };
-    let recipientBindingKey = "workspace:owner";
     let held = false;
-    let hook: TelegramUpdateJournalStoreOptions["onPublicationBoundary"];
     const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "workspace-admission.json"),
       profileKey: "fixture:work", owner: { processId: runtime.processId, processBirthId: runtime.processBirthId },
       getProcessLiveness: () => "alive" });
-    const options: TelegramInputJournalStoreOptions = {
+    await run({ path, options: {
       path, profileName: "work", botIdentity, queueRuntimeIdentity: runtime, workspaceAdmission: ledger,
       sourceAccess: { directory: dir, limits: { maxFiles: 1000, maxBytes: 10_000_000, maxEntries: 100, maxWork: 100_000 } },
       withSourceSerialization(operation) {
@@ -166,25 +127,17 @@ async function withInputCustodyFixture(
           held = true; try { return publish(excluded); } finally { held = false; }
         });
       },
-      getInputContext() {
-        assert.equal(held, true);
-        assert.ok(ledger.read().leases.some(lease => lease.scope.kind === "profile"));
-        return owner ? { owner, recipientBindingKey } : undefined;
-      },
-      onPublicationBoundary(boundary, target) {
+      onPublicationBoundary() {
         assert.equal(held, true);
         assert.ok(ledger.read().leases.length > 0);
-        hook?.(boundary, target);
       },
-    };
-    await run({ path, dir, options, ledger, config, setOwner: value => { owner = value; },
-      setBinding: value => { recipientBindingKey = value; }, setHook: value => { hook = value; } });
+    } });
     assert.deepEqual(ledger.read().leases, []);
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
 test("Legacy journal mutations honor the optional outer writer admission fence", async () => {
-  await withInputCustodyFixture(async ({ options, path }) => {
+  await withJournalAdmissionFixture(async ({ options, path }) => {
     const { onPublicationBoundary: _boundary, ...base } = options;
     let allowed = false;
     let admissions = 0;
@@ -264,7 +217,8 @@ test("Journal reference registry bounds and exactly releases process-local lease
   assert.deepEqual(registry.list(), []);
 });
 
-test("Custody v3 decodes input claims without granting legacy consumers access", async () => {
+for (const version of [3, 4] as const)
+test(`Custody v${version} decodes input claims without granting the ordinary store access`, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-custody-codec-")));
   const path = join(dir, "inbox.work.json");
   const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-custody-codec" });
@@ -274,8 +228,8 @@ test("Custody v3 decodes input claims without granting legacy consumers access",
     preApprovalExcluded: false, admittedAtMs: 90, state: "pending",
     inputClaim: { phase: "ready", owner, recipientBindingKey: "workspace:receiver",
       executionUpdate: { update_id: 42, message: { text: "routed", message_thread_id: 9 } } } };
-  const file = { version: 3, profile: "work", botIdentity, acceptedThroughUpdateId: 42, entries: [entry] };
-  const input = { directory: dir, path, profile: "work", botIdentity, version: 3 as const,
+  const file = { version, profile: "work", botIdentity, acceptedThroughUpdateId: 42, entries: [entry] };
+  const input = { directory: dir, path, profile: "work", botIdentity, version,
     limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } };
   const validHandoff = { handoffId: `input-handoff-${"a".repeat(32)}`, offeredAtMs: 100,
     recipientOwner: { instanceId: "recipient", processId: 43, processBirthId: "birth-43", sessionGeneration: 2 } };
@@ -300,6 +254,7 @@ test("Custody v3 decodes input claims without granting legacy consumers access",
         const store = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity,
           ...(paired ? { withPairingAdmission: <T>(publish: (excluded: boolean) => T) => publish(false) } : {}) });
         assert.throws(() => store.read(), (error) => isJournalError(error, "unsupported-version"));
+        assert.throws(() => store.appendBatch([{ update_id: 43 }], 43), (error) => isJournalError(error, "unsupported-version"));
         assert.throws(() => store.removeCompleted([42]), (error) => isJournalError(error, "unsupported-version"));
       }
       assert.deepEqual(await readFile(path), before);
@@ -329,7 +284,7 @@ test("Custody v3 decodes input claims without granting legacy consumers access",
       assert.deepEqual(queuedEvidence.file.entries[0]!.inputProvenance, validProvenance);
       assert.equal(queuedEvidence.file.entries[0]!.inputClaim, undefined);
     }
-    const invalid: Array<[string, (value: typeof file) => void]> = [
+    const invalid: Array<[string, (value: Omit<typeof file, "version"> & { version: 1 | 2 | 3 | 4 }) => void]> = [
       ["missing cursor", value => Reflect.deleteProperty(value, "acceptedThroughUpdateId")],
       ["missing veto", value => Reflect.deleteProperty(value.entries[0]!, "preApprovalExcluded")],
       ["excluded claim", value => value.entries[0]!.preApprovalExcluded = true],
@@ -1728,49 +1683,51 @@ test(`Committed orphan origin remains a strict read-only source fact (${artifact
   });
 });
 
-for (const liveSource of [false, true]) for (const scenario of ["discard", "repeat", "payload-changed", "failure-changed", "foreign-source", "lost-authority", "pending", "queued", "publication-loss", "foreign-repeat"] as const)
-test(`Exact operator retry discard preserves native authority (${liveSource}/${scenario})`, async () => {
+for (const version of [1, 3, 4] as const) for (const artifact of ["snapshot", "segment"] as const)
+test(`Retained operator disposition decodes without granting retry authority (${version}/${artifact})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    let current = true, armed = false;
-    const store = createStore(path, {
-      ...(liveSource ? { sourceAccess: { directory: dir, limits: sourceLimits },
-        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) } : {}),
-      onPublicationBoundary(boundary) { if (armed && scenario === "publication-loss" && boundary === "before-write") current = false; },
-      onRecovery() { assert.fail("Operator disposal must never repair a source"); },
-    });
-    store.appendBatch([{ update_id: 1, message: { message_id: 10, message_thread_id: 99, text: "Original private command" } }]);
-    if (scenario === "queued") store.markQueued({ queueKind: "prompt", receiptId: "receipt", sourceUpdateIds: [1], owner: queueOwnerIdentity });
-    else if (scenario !== "pending") store.markExecutionFailure({ updateId: 1, expectedAttemptCount: 0, failedAtMs: 10,
-      failureClass: "execution-Error", summary: "Unknown prior effects", disposition: "retry-wait", nextRetryAtMs: 20 });
-    const before = store.read(), entry = structuredClone(before.entries[0]!);
-    if (scenario === "payload-changed") (entry.update.message as { text: string }).text = "Equal failure, foreign source body";
-    if (scenario === "failure-changed") entry.failure!.attemptCount++;
-    const input = { journalBindingKey: createTelegramUpdateJournalBindingKey({ path, profileName: "work", botIdentity: identity }) + (scenario === "foreign-source" ? "foreign" : ""),
-      entry, operatorAuthorityId: "fixture-explicit-owner-consent", isCurrent: () => current };
-    if (scenario === "lost-authority") current = false;
-    armed = true;
-    const success = scenario === "discard" || scenario === "repeat" || scenario === "foreign-repeat";
-    if (!success) {
-      assert.throws(() => store.discardRetryWait(input));
-      assert.deepEqual(store.read(), before, "Refusal cannot change source, failure, custody or audit");
-      return;
+    const base = { version, profile: "work", botIdentity: identity, acceptedThroughUpdateId: 1 };
+    const failure = { attemptCount: 2, failedAtMs: 20, failureClass: "execution-Error", summary: "Unknown prior effects" };
+    const original = { updateId: 1, update: { update_id: 1 }, state: "retry-wait", admittedAtMs: 10,
+      failure, nextRetryAtMs: 30, ...(version === 1 ? {} : { preApprovalExcluded: false }) };
+    const disposition = version === 1 ? {
+      failureId: `operator-discard-${"a".repeat(64)}`, updateId: 1, action: "discard", committedAtMs: 40,
+      attemptCount: failure.attemptCount, failureClass: failure.failureClass,
+      terminalAtMs: 40, terminalReason: "operator-discard:fixture-owner-consent",
+    } : {
+      dispositionKind: "legacy-custody", failureId: "legacy-disposition:1", updateId: 1, action: "discard",
+      committedAtMs: 40, evidenceSha256: "b".repeat(64), operatorAuthorityId: "fixture-owner-consent", authorizedAtMs: 39,
+    };
+    if (artifact === "snapshot") {
+      await writeFile(path, JSON.stringify({ ...base, entries: [], operatorDispositions: [disposition] }));
+    } else {
+      await writeFile(path, JSON.stringify({ ...base, entries: [original] }));
+      await mkdir(`${path}.segments`);
+      await writeFile(join(`${path}.segments`, "0000000000000001.json"), JSON.stringify({ ...base,
+        revision: 1, previousRevision: 0, upsertedEntries: [], removedUpdateIds: [1], operatorDispositions: [disposition],
+      }));
     }
-    const result = store.discardRetryWait(input);
-    assert.equal(result.duplicate, false); assert.equal(result.entryCount, 0);
-    assert.equal(result.disposition.attemptCount, entry.failure!.attemptCount, "Operator action is not a synthetic execution attempt");
-    assert.equal(result.disposition.failureClass, entry.failure!.failureClass);
-    assert.equal(result.disposition.action, "discard"); assert.match(result.disposition.terminalReason, /fixture-explicit-owner-consent/);
-    assert.deepEqual(store.read().entries, []);
-    assert.deepEqual(store.read().operatorDispositions, [result.disposition]);
-    const compiled = await import("../dist/lib/journal.js");
-    const reader = compiled.createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity: identity,
-      onRecovery() { assert.fail("Existing compiled v1 reader must not repair an operator audit"); } });
-    assert.deepEqual(reader.read().entries, []);
-    assert.deepEqual(reader.read().operatorDispositions, [result.disposition], "The existing v1 audit format needs no schema activation");
-    if (scenario === "repeat") {
-      const after = store.read(); assert.equal(store.discardRetryWait(input).duplicate, true); assert.deepEqual(store.read(), after);
+    const before = await readJournalFixtureTree(dir);
+    const observed = readTelegramUpdateJournalSource({ directory: dir, path, profile: "work", botIdentity: identity, version, limits: sourceLimits });
+    assert.equal(observed.kind, "present");
+    if (observed.kind !== "present") assert.fail("Missing retained disposition");
+    assert.deepEqual(observed.file.entries, []);
+    assert.deepEqual(observed.file.operatorDispositions, [disposition]);
+    const store = createStore(path, { onRecovery() { assert.fail("Retained operator evidence must not be repaired"); } });
+    if (version === 1) {
+      assert.deepEqual(store.read().operatorDispositions, [disposition]);
+      store.appendBatch([{ update_id: 1 }], 1);
+      assert.deepEqual(store.read().entries, []);
+    } else {
+      assert.throws(() => store.appendBatch([{ update_id: 2 }], 2), (error) => isJournalError(error, "unsupported-version"));
     }
-    if (scenario === "foreign-repeat") assert.throws(() => store.discardRetryWait({ ...input, operatorAuthorityId: "another-consent" }));
+    assert.deepEqual(await readJournalFixtureTree(dir), before);
+    if (version === 1) {
+      store.appendBatch([{ update_id: 2 }], 2);
+      const next = store.read();
+      assert.deepEqual(next.entries.map(entry => entry.updateId), [2]);
+      assert.deepEqual(next.operatorDispositions, [disposition]);
+    }
   });
 });
 
@@ -2541,8 +2498,8 @@ for (const liveSource of [false, true]) test(`Real journal namespace contention 
       assert.equal(child.status, 0, child.stderr);
       const result = JSON.parse(child.stdout);
       assert.ok(result.contentions > 0, "Actual failed acquisitions, not a pre-attempt marker");
-      assert.deepEqual(result.methods.sort(), ["read", "appendBatch", "abandonPending", "inspectAbandonedPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition", "discardRetryWait",
-        "applyLegacyCustodyDisposition", "offerQueuedHandoff", "acceptQueuedHandoff", "cancelQueuedHandoff", "completeQueued", "completeQueuedExact", "discardQueued", "recoverDeadQueueOwner", "removeCompleted", "removeCompletedExact", "inspectSourceCompletion", "inspectQueuedReceipt", "routingInputs.arm", "routingInputs.select", "routingInputs.expire", "routingInputs.inspectExpiry", "routingInputs.inspectGroupExpiry"].sort());
+      assert.deepEqual(result.methods.sort(), ["read", "appendBatch", "abandonPending", "inspectAbandonedPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
+        "offerQueuedHandoff", "acceptQueuedHandoff", "cancelQueuedHandoff", "completeQueued", "completeQueuedExact", "discardQueued", "recoverDeadQueueOwner", "removeCompleted", "removeCompletedExact", "inspectSourceCompletion", "inspectQueuedReceipt", "routingInputs.arm", "routingInputs.select", "routingInputs.expire", "routingInputs.inspectExpiry", "routingInputs.inspectGroupExpiry"].sort());
       assert.equal(fs.readFileSync(path, "utf8"), evidence);
       assert.equal(existsSync(`${path}.transaction`), false);
       assert.equal(existsSync(join(dir, "recovery")), false);
@@ -2850,15 +2807,14 @@ test("Workspace protection reads journal evidence without recovery, repair, or p
   try {
     const binding = resolveBinding()!;
     const read = binding.readForProtection!;
-    assert.deepEqual(read(), { entries: [], exists: false });
+    assert.deepEqual(read(), { entries: [] });
     assert.equal(existsSync(path), false);
     binding.journal.appendBatch([{ update_id: 1, message: { chat: { id: 7 }, message_thread_id: 42 } }]);
     const before = await readFile(path, "utf8");
     assert.equal(read().entries.length, 1);
-    assert.equal(read().exists, true);
     assert.equal(await readFile(path, "utf8"), before);
     binding.journal.removeCompleted([1]);
-    assert.deepEqual(read(), { entries: [], exists: true }, "present complete-empty evidence is not an absent family");
+    assert.deepEqual(read(), { entries: [] });
     await writeFile(path, "{");
     assert.throws(read);
     assert.equal(await readFile(path, "utf8"), "{");

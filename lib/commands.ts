@@ -16,6 +16,11 @@ import {
 } from "./config.ts";
 import type * as Delivery from "./delivery.ts";
 import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
+import {
+  extractFirstTelegramMessageText,
+  isTelegramForwardedMessage,
+  type TelegramMediaMessage,
+} from "./media.ts";
 import type * as Pi from "./pi.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "./pi.ts";
 import { getExtensionContextSessionId, isPiStaleContextError } from "./pi.ts";
@@ -544,60 +549,40 @@ export const TELEGRAM_COMPACTION_STARTED_MARKDOWN = `**${formatTelegramCommandEm
 export const TELEGRAM_COMPACTION_COMPLETED_MARKDOWN =
   "**✅ Compaction completed.**";
 
-function formatTelegramBotCommandDescription(
-  command: TelegramCommandEmojiName,
-  description: string,
-): string {
-  return `${formatTelegramCommandEmojiPrefix(command)}${description}`;
+// Keep reserved-name order independent of the curated native menu order. A command without
+// a description is reserved but unlisted (the help alias).
+function builtin<const N extends string>(name: N, description = "", menuOrder = 0) {
+  return { name, description, menuOrder };
 }
-
-const TELEGRAM_BUILTIN_BOT_COMMANDS: readonly TelegramBotCommandDefinition[] = [
-  {
-    command: "start",
-    description: formatTelegramBotCommandDescription(
-      "start",
-      "Open menu / Pair bridge",
-    ),
-  },
-  {
-    command: "compact",
-    description: formatTelegramBotCommandDescription(
-      "compact",
-      "Compact current session",
-    ),
-  },
-  {
-    command: "new",
-    description: formatTelegramBotCommandDescription(
-      "new",
-      "Start a new session",
-    ),
-  },
-  {
-    command: "continue",
-    description: formatTelegramBotCommandDescription(
-      "continue",
-      "Queue continue prompt",
-    ),
-  },
-  {
-    command: "next",
-    description: formatTelegramBotCommandDescription("next", "Force next turn"),
-  },
-  {
-    command: "abort",
-    description: formatTelegramBotCommandDescription("abort", "Abort Pi"),
-  },
-  {
-    command: "stop",
-    description: formatTelegramBotCommandDescription(
-      "stop",
-      "Abort Pi & Clear queue",
-    ),
-  },
+const BUILTIN_COMMANDS = [
+  builtin("stop", "Abort Pi & Clear queue", 7),
+  builtin("name", "Name this Thread"),
+  builtin("new", "Start a new session", 3),
+  builtin("quit", "Quit this Pi instance"),
+  builtin("abort", "Abort Pi", 6),
+  builtin("next", "Force next turn", 5),
+  builtin("continue", "Queue continue prompt", 4),
+  builtin("status", "Show status"),
+  builtin("queue", "Show queue"),
+  builtin("compact", "Compact current session", 2),
+  builtin("model", "Choose model"),
+  builtin("thinking", "Set thinking level"),
+  builtin("settings", "Open settings"),
+  builtin("help"),
+  builtin("start", "Open menu / Pair bridge", 1),
 ];
 
-export const TELEGRAM_BOT_COMMANDS = TELEGRAM_BUILTIN_BOT_COMMANDS;
+export type TelegramReservedCommandName = (typeof BUILTIN_COMMANDS)[number]["name"];
+export const TELEGRAM_RESERVED_COMMAND_NAMES: readonly TelegramReservedCommandName[] = BUILTIN_COMMANDS.map(({ name }) => name);
+const listedBuiltins = BUILTIN_COMMANDS.flatMap(({ name, description, menuOrder }) => {
+  if (!description || name === "help") return [];
+  const emoji = name === "settings" ? "⚙️" : TELEGRAM_COMMAND_EMOJI[name];
+  return [{ name, emoji, description, menuOrder }];
+});
+export const TELEGRAM_BOT_COMMANDS: readonly TelegramBotCommandDefinition[] = listedBuiltins
+  .filter(row => row.menuOrder > 0)
+  .sort((a, b) => a.menuOrder - b.menuOrder)
+  .map(({ name, emoji, description }) => ({ command: name, description: `${emoji} ${description}` }));
 
 function getVisibleTelegramExtensionBotCommands(): TelegramBotCommandDefinition[] {
   return getTelegramExtensionCommands()
@@ -1349,60 +1334,21 @@ export function registerTelegramBridgeCommands(
   });
 }
 
-export const TELEGRAM_RESERVED_COMMAND_NAMES = [
-  "stop",
-  "name",
-  "new",
-  "quit",
-  "abort",
-  "next",
-  "continue",
-  "status",
-  "queue",
-  "compact",
-  "model",
-  "thinking",
-  "settings",
-  "help",
-  "start",
-] as const;
-
-export type TelegramReservedCommandName =
-  (typeof TELEGRAM_RESERVED_COMMAND_NAMES)[number];
-
-const TELEGRAM_RESERVED_COMMAND_NAME_SET = new Set<string>(
-  TELEGRAM_RESERVED_COMMAND_NAMES,
-);
 
 export function isTelegramReservedCommandName(
   commandName: string | undefined,
 ): commandName is TelegramReservedCommandName {
   return (
     commandName !== undefined &&
-    TELEGRAM_RESERVED_COMMAND_NAME_SET.has(commandName)
+    builtinActions.has(commandName)
   );
 }
 
+type DirectCommandName = Exclude<TelegramReservedCommandName, "start" | "help">;
 export type TelegramCommandAction =
   | { kind: "ignore"; executionMode: "ignored" }
-  | { kind: "stop"; executionMode: "immediate" }
-  | { kind: "name"; executionMode: "immediate" }
-  | { kind: "new"; executionMode: "immediate" }
-  | { kind: "quit"; executionMode: "immediate" }
-  | { kind: "abort"; executionMode: "immediate" }
-  | { kind: "next"; executionMode: "immediate" }
-  | { kind: "continue"; executionMode: "immediate" }
-  | { kind: "queue"; executionMode: "immediate" }
-  | { kind: "compact"; executionMode: "immediate" }
-  | { kind: "status"; executionMode: "immediate" }
-  | { kind: "model"; executionMode: "immediate" }
-  | { kind: "thinking"; executionMode: "immediate" }
-  | { kind: "settings"; executionMode: "immediate" }
-  | {
-      kind: "help";
-      commandName: "help" | "start";
-      executionMode: "immediate";
-    };
+  | { [K in DirectCommandName]: { kind: K; executionMode: "immediate" } }[DirectCommandName]
+  | { kind: "help"; commandName: "help" | "start"; executionMode: "immediate" };
 
 export interface TelegramCommandActionDeps<TMessage, TContext> {
   handleStop: (message: TMessage, ctx: TContext) => Promise<void>;
@@ -2106,6 +2052,19 @@ function formatTelegramCompactionFailure(error: unknown): string {
   return `Compaction failed! ${sentence}`;
 }
 
+// Forwarded text belongs to the prompt, not to the operator's command surface.
+export function getTelegramOperatorCommandText(
+  messages: readonly TelegramMediaMessage[],
+): string {
+  return messages.some(isTelegramForwardedMessage) ? "" : extractFirstTelegramMessageText(messages);
+}
+
+export function parseTelegramOperatorCommand(
+  messages: readonly TelegramMediaMessage[],
+) {
+  return parseTelegramCommand(getTelegramOperatorCommandText(messages));
+}
+
 export function parseTelegramCommand(
   text: string,
 ): ParsedTelegramCommand | undefined {
@@ -2144,22 +2103,6 @@ export function classifyTelegramSlashDiscovery(
 
 const TELEGRAM_SLASH_CATALOGUE_DESCRIPTION_LIMIT = 100;
 const TELEGRAM_SLASH_CATALOGUE_HTML_LIMIT = 3800;
-// Public built-ins in catalogue order; `help` aliases `/start` and hidden `/quit` never appears.
-const TELEGRAM_SLASH_CATALOGUE_BUILTINS = [
-  "start", "status", "queue", "model", "thinking", "settings", "name",
-  "compact", "new", "continue", "next", "abort", "stop",
-] as const satisfies readonly TelegramReservedCommandName[];
-// Built-ins absent from the curated native bot menu still belong in the full catalogue.
-const TELEGRAM_SLASH_CATALOGUE_EXTRAS: Readonly<
-  Partial<Record<TelegramReservedCommandName, readonly [emoji: string, text: string]>>
-> = {
-  status: [TELEGRAM_COMMAND_EMOJI.status, "Show status"],
-  queue: [TELEGRAM_COMMAND_EMOJI.queue, "Show queue"],
-  model: [TELEGRAM_COMMAND_EMOJI.model, "Choose model"],
-  thinking: [TELEGRAM_COMMAND_EMOJI.thinking, "Set thinking level"],
-  settings: ["⚙️", "Open settings"],
-  name: [TELEGRAM_COMMAND_EMOJI.name, "Name this Thread"],
-};
 
 function truncateTelegramSlashDescription(text: string): string {
   return text.length <= TELEGRAM_SLASH_CATALOGUE_DESCRIPTION_LIMIT
@@ -2175,16 +2118,8 @@ export function buildTelegramSlashCatalogueHtml(input: {
   const heading = input.unknownName
     ? formatTelegramInformationHeading("❓", `Unknown command /${input.unknownName}.`)
     : formatTelegramInformationHeading("📚", "Commands:");
-  const builtIns = TELEGRAM_SLASH_CATALOGUE_BUILTINS.map((name) => {
-    const extra = TELEGRAM_SLASH_CATALOGUE_EXTRAS[name];
-    if (extra) return [name, `${escapeHtml(extra[0])} /${name} — ${escapeHtml(extra[1])}`] as const;
-    const menu = TELEGRAM_BOT_COMMANDS.find((command) => command.command === name);
-    const prefix = formatTelegramCommandEmojiPrefix(name as TelegramCommandEmojiName);
-    const text = menu?.description.startsWith(prefix)
-      ? menu.description.slice(prefix.length)
-      : (menu?.description ?? name);
-    return [name, `${escapeHtml(prefix.trim())} /${name} — ${escapeHtml(text)}`] as const;
-  });
+  const builtIns = listedBuiltins.map(({ name, emoji, description }) =>
+    [name, `${escapeHtml(emoji)} /${name} — ${escapeHtml(description)}`] as const);
   const companions = getTelegramExtensionCommands().map((command) => {
     const prefix = `${escapeHtml(command.emoji ?? "")} /${escapeHtml(command.name)}`.trim();
     return [command.name, command.description
@@ -2196,7 +2131,8 @@ export function buildTelegramSlashCatalogueHtml(input: {
   const menuNames = new Set(menu.map(command => command.command));
   const listed = menu.map(command => commands.get(command.command)!);
   const unlisted = [...commands].filter(([name]) => !menuNames.has(name))
-    .sort(([a], [b]) => a.localeCompare(b, "en")).map(([, line]) => line);
+    .sort(([a], [b]) => Number(a === "quit") - Number(b === "quit") || a.localeCompare(b, "en"))
+    .map(([, line]) => line);
   const templates = [...(input.promptTemplates ?? [])]
     .sort((a, b) => a.command.localeCompare(b.command, "en"))
     .map(template => `🧩 /${escapeHtml(template.command)}`);
@@ -2211,38 +2147,24 @@ export function buildTelegramSlashCatalogueHtml(input: {
   while (rendered.length > TELEGRAM_SLASH_CATALOGUE_HTML_LIMIT) {
     const largest = sections.reduce((a, b) => (b.length >= a.length ? b : a));
     if (largest.length <= 1) break;
-    largest.pop();
+    // Keep /quit at the end of the command block even when companion commands overflow.
+    largest.splice(largest === unlisted ? -2 : -1, 1);
     omitted += 1;
     rendered = `${render(sections)}\n\n<i>…and ${omitted} more.</i>`;
   }
   return rendered;
 }
 
-export const TELEGRAM_COMMAND_ACTIONS = {
-  stop: { kind: "stop", executionMode: "immediate" },
-  name: { kind: "name", executionMode: "immediate" },
-  new: { kind: "new", executionMode: "immediate" },
-  quit: { kind: "quit", executionMode: "immediate" },
-  abort: { kind: "abort", executionMode: "immediate" },
-  next: { kind: "next", executionMode: "immediate" },
-  continue: { kind: "continue", executionMode: "immediate" },
-  status: { kind: "status", executionMode: "immediate" },
-  queue: { kind: "queue", executionMode: "immediate" },
-  compact: { kind: "compact", executionMode: "immediate" },
-  model: { kind: "model", executionMode: "immediate" },
-  thinking: { kind: "thinking", executionMode: "immediate" },
-  settings: { kind: "settings", executionMode: "immediate" },
-  help: { kind: "help", commandName: "help", executionMode: "immediate" },
-  start: { kind: "help", commandName: "start", executionMode: "immediate" },
-} as const satisfies Record<TelegramReservedCommandName, TelegramCommandAction>;
+const builtinActions = new Map<string, TelegramCommandAction>(TELEGRAM_RESERVED_COMMAND_NAMES.map(name => [
+  name, name === "start" || name === "help"
+    ? { kind: "help", commandName: name, executionMode: "immediate" }
+    : { kind: name, executionMode: "immediate" },
+]));
 
 export function buildTelegramCommandAction(
   commandName: string | undefined,
 ): TelegramCommandAction {
-  if (!isTelegramReservedCommandName(commandName)) {
-    return { kind: "ignore", executionMode: "ignored" };
-  }
-  return TELEGRAM_COMMAND_ACTIONS[commandName];
+  return (commandName === undefined ? undefined : builtinActions.get(commandName)) ?? { kind: "ignore", executionMode: "ignored" };
 }
 
 function formatTelegramQueuedTurnCount(count: number): string {

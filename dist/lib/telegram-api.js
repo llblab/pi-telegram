@@ -1281,7 +1281,7 @@ export function createTelegramBridgeApiRuntime(deps) {
             ...(options?.message_thread_id !== undefined
                 ? { message_thread_id: options.message_thread_id }
                 : {}),
-        }),
+        }, options?.assertAuthority ? { assertAuthority: options.assertAuthority } : undefined),
         sendTypingAction: createTelegramChatActionSender((chatId, action, options) => {
             const isCancelled = options?.isCancelled;
             return callRecorded("sendChatAction", {

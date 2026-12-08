@@ -242,6 +242,30 @@ export function createTelegramThreadDisplaySettingsRuntime(deps) {
 /** Caller owns triggering and reporting; no timer or background retry is created. */
 export function createTelegramThreadDisplayReconciler(deps) {
     let tail = Promise.resolve();
+    const unconfirmed = new Map();
+    let repairGeneration = 0;
+    const pruneUnconfirmed = () => {
+        for (const [key, isCurrent] of unconfirmed)
+            if (!isCurrent())
+                unconfirmed.delete(key);
+    };
+    // An issued edit can outlive its policy; a cached title no longer proves convergence.
+    const captureUnconfirmedTitle = (binding) => {
+        const epoch = deps.getLeaderEpoch(), profile = deps.getProfileKey(), generation = repairGeneration;
+        const isOwnerCurrent = deps.captureBindingAuthority(binding);
+        const isCurrent = () => generation === repairGeneration && epoch !== undefined && deps.getLeaderEpoch() === epoch &&
+            deps.getProfileKey() === profile && isOwnerCurrent?.() === true &&
+            deps.store.listWorkspaceBindings().some(current => current.bindingKey === binding.bindingKey &&
+                current.sessionId === binding.sessionId && current.target.chatId === binding.target.chatId &&
+                current.target.threadId === binding.target.threadId);
+        return () => {
+            pruneUnconfirmed();
+            if (!isCurrent())
+                return false;
+            unconfirmed.set(binding.bindingKey, isCurrent);
+            return true;
+        };
+    };
     const apply = async (bindingKey, liveOnly = false) => {
         const epoch = deps.getLeaderEpoch();
         const profile = deps.getProfileKey();
@@ -255,6 +279,7 @@ export function createTelegramThreadDisplayReconciler(deps) {
             }
         };
         assertAuthority();
+        pruneUnconfirmed();
         const bindings = deps.store.listWorkspaceBindings();
         const liveBindingKeys = deps.captureLiveBindingKeys(bindings);
         const titles = resolveTelegramWorkspaceDisplayNames(bindings, mode, liveBindingKeys);
@@ -279,15 +304,21 @@ export function createTelegramThreadDisplayReconciler(deps) {
                     throw new Error("Telegram Thread display binding changed.");
                 }
             };
-            assertBinding(binding);
-            if ((binding.displayTitle ?? binding.threadName) === title)
+            const unconfirmedTitle = unconfirmed.get(binding.bindingKey);
+            const assertEdit = () => {
+                assertBinding(binding);
+                if (unconfirmedTitle && !unconfirmedTitle())
+                    throw new Error("Telegram Thread title repair lost its original binding.");
+            };
+            assertEdit();
+            if (!unconfirmedTitle && (binding.displayTitle ?? binding.threadName) === title)
                 continue;
             const acknowledged = await deps.callApi("editForumTopic", {
                 chat_id: binding.target.chatId,
                 message_thread_id: binding.target.threadId,
                 name: title,
-            }, { maxAttempts: 1 });
-            assertBinding(binding);
+            }, { maxAttempts: 1, ...(unconfirmedTitle ? { assertAuthority: assertEdit, retrySafety: "non-idempotent" } : {}) });
+            assertEdit();
             if (acknowledged !== true)
                 throw new Error("Telegram Thread display update was not acknowledged.");
             if (!deps.store.setWorkspaceDisplayTitle(binding, title)) {
@@ -295,6 +326,8 @@ export function createTelegramThreadDisplayReconciler(deps) {
             }
             await deps.store.persist();
             assertBinding({ ...binding, displayTitle: title });
+            if (unconfirmed.get(binding.bindingKey) === unconfirmedTitle)
+                unconfirmed.delete(binding.bindingKey);
             changed++;
         }
         // A prior acknowledged edit may still have dirty metadata after a failed persist.
@@ -310,6 +343,8 @@ export function createTelegramThreadDisplayReconciler(deps) {
         return run;
     };
     return {
+        captureUnconfirmedTitle,
+        clearUnconfirmedTitles() { repairGeneration++; unconfirmed.clear(); },
         reconcile: (bindingKey) => enqueue(bindingKey),
         // Automatic roster/mode projection must not enter retained slotless repair.
         reconcileLive: () => enqueue(undefined, true),

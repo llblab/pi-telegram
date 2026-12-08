@@ -369,3 +369,9 @@ export function getTelegramTopicTitleForThreadName(threadName, slot, template = 
         threadName,
     }, template, slot);
 }
+/** Keep a binding's retained name only while it still fits its slot. */
+export function getTelegramRestoredThreadName(record, slot) {
+    return record.threadName && isTelegramTopicThreadNameValidForSlot(record.threadName, slot)
+        ? record.threadName
+        : (chooseTelegramThreadName({ slot }) ?? "Pi");
+}

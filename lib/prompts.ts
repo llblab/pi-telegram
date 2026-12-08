@@ -4,21 +4,25 @@
  * Owns stable Telegram guidance, turn-scoped context, and compatibility fallback hooks
  */
 
+import type { TelegramConfig } from "./config.ts";
+import { telegramInboundHandlerCanMatchAudio, telegramInboundHandlerMatchesFile } from "./inbound.ts";
 import type { BeforeAgentStartEvent, BeforeAgentStartEventResult } from "./pi.ts";
 import { TELEGRAM_PREFIX } from "./turns.ts";
+import { hasTelegramVoiceTranscriptionProvider } from "./voice.ts";
 
 export const TELEGRAM_CONNECTED_CONTEXT_MESSAGE =
-  "Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.";
+  "[tg-bridge] Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.";
 export const TELEGRAM_DISCONNECTED_CONTEXT_MESSAGE =
-  "Telegram session disconnected. Do not use Telegram delivery, actions, or Telegram-specific reply features unless the user reconnects it.";
+  "[tg-bridge] Telegram session disconnected. Do not use Telegram delivery, actions, or Telegram-specific reply features unless the user reconnects it.";
 
 const LOCAL_SYSTEM_PROMPT_SUFFIX = `
 
 ${TELEGRAM_CONNECTED_CONTEXT_MESSAGE} For Telegram work, consult bundled Skills in routing order: \`telegram-bridge\` for the transport and turn protocol, \`show-me\` when a user needs a truthful visual explanation of work or behavior, \`generated-control-surface\` when contextual controls materially shorten feedback, then \`generative-apps\` when the interaction warrants a reusable deterministic app. Load a Skill only if its instructions are not already present in the current context. Do not use Telegram-specific features from unrelated local/TUI prompts.`;
 
+const TELEGRAM_TURN_ORIGIN = "The current user message came from Telegram.";
 const TELEGRAM_TURN_SYSTEM_PROMPT_SUFFIX = `
 
-Telegram turn note: Follow the applicable bundled Telegram Skills in routing order; load only missing instructions.`;
+[tg-turn] ${TELEGRAM_TURN_ORIGIN} Follow the applicable bundled Telegram Skills in routing order; load only missing instructions.`;
 
 export const TELEGRAM_ATTACH_PROMPT_SNIPPET =
   "Queue files for the active Telegram reply; outside Telegram turns, send files directly to Telegram.";
@@ -50,6 +54,8 @@ const TELEGRAM_TOOL_METADATA_LINES = Object.fromEntries(
 const TELEGRAM_MODEL_CONTEXT_TOOL_NAMES = new Set([
   "telegram_attach",
   "telegram_bind",
+  "telegram_channel_post_update",
+  "telegram_channel_post_list",
   "telegram_channel_post",
   "telegram_channel_posts",
   "telegram_message",
@@ -190,7 +196,7 @@ function overrideSystemPromptIfChanged(
 function buildTelegramTurnSuffix(options: {
   prompt?: string;
   telegramPrefix?: string;
-  telegramTurnSystemPromptSuffix: string;
+  telegramTurnSystemPromptSuffix?: string;
 }): string {
   const telegramPrefix = options.telegramPrefix ?? TELEGRAM_PREFIX;
   const telegramHead = telegramPrefix.endsWith("]")
@@ -200,9 +206,10 @@ function buildTelegramTurnSuffix(options: {
   const telegramTurn =
     trimmedPrompt.startsWith(`${telegramHead}]`) ||
     trimmedPrompt.startsWith(`${telegramHead}|`);
-  return telegramTurn
-    ? `${options.telegramTurnSystemPromptSuffix}\n- The current user message came from Telegram.`
-    : "";
+  if (!telegramTurn) return "";
+  return options.telegramTurnSystemPromptSuffix === undefined
+    ? TELEGRAM_TURN_SYSTEM_PROMPT_SUFFIX
+    : `${options.telegramTurnSystemPromptSuffix}\n- ${TELEGRAM_TURN_ORIGIN}`;
 }
 
 export function buildTelegramBridgeSystemPrompt(options: {
@@ -210,7 +217,7 @@ export function buildTelegramBridgeSystemPrompt(options: {
   systemPrompt?: TelegramSystemPrompt | null;
   telegramPrefix?: string;
   localSystemPromptSuffix: string;
-  telegramTurnSystemPromptSuffix: string;
+  telegramTurnSystemPromptSuffix?: string;
 }): TelegramBeforeAgentStartResult {
   const basePrompt = options.systemPrompt ?? "";
   const telegramSuffix = buildTelegramTurnSuffix(options);
@@ -235,9 +242,7 @@ export function createTelegramBeforeAgentStartHook(
       telegramPrefix: options.telegramPrefix,
       localSystemPromptSuffix:
         options.localSystemPromptSuffix ?? LOCAL_SYSTEM_PROMPT_SUFFIX,
-      telegramTurnSystemPromptSuffix:
-        options.telegramTurnSystemPromptSuffix ??
-        TELEGRAM_TURN_SYSTEM_PROMPT_SUFFIX,
+      telegramTurnSystemPromptSuffix: options.telegramTurnSystemPromptSuffix,
     });
 }
 
@@ -257,10 +262,59 @@ function stripTelegramToolMetadataFromSystemPrompt(
     : stripTelegramToolMetadataFromString(systemPrompt);
 }
 
+type TelegramHandlerPromptContext = Pick<TelegramConfig,
+  "inboundHandlers" | "attachmentHandlers" | "outboundHandlers" | "handlerSetup">;
+
+function buildTelegramHandlerGuidance(context: TelegramHandlerPromptContext): string {
+  const hasTemplate = (handler: { template?: unknown; when?: unknown }) =>
+    !!handler && handler.when !== false && (typeof handler.template === "string"
+      ? !!handler.template.trim()
+      : Array.isArray(handler.template) && handler.template.length > 0);
+  const inbound = [context.inboundHandlers, context.attachmentHandlers]
+    .flatMap((handlers) => Array.isArray(handlers) ? handlers.filter(hasTemplate) : []);
+  const outboundCount = Array.isArray(context.outboundHandlers) ? context.outboundHandlers.filter(hasTemplate).length : 0;
+  const videoParts = inbound.some((handler) => handler.output === "video-parts" &&
+    telegramInboundHandlerMatchesFile(handler, { path: "", kind: "video", mimeType: "video/mp4" }));
+  const transcriptionProvider = hasTelegramVoiceTranscriptionProvider();
+  const audioRules = inbound.filter(telegramInboundHandlerCanMatchAudio);
+  const transcriptionRule = audioRules.some((handler) => handler.purpose === "transcription");
+  const videoUnavailable = context.handlerSetup?.videoParts === null;
+  const transcriptionUnavailable = context.handlerSetup?.transcription === null;
+
+  const mediaGuidance = [
+    "[tg-media]",
+    `- Command handlers: ${inbound.length} inbound, ${outboundCount} outbound.`,
+    videoParts
+      ? "- Round videos: an MP4 first-frame and audio handler is configured. Use the files actually present."
+      : videoUnavailable
+        ? "- Round videos: local extraction was checked and could not be configured. Use the original MP4; do not retry setup unless the operator asks."
+        : "- Round videos: no first-frame and audio handler is configured. Expect the original MP4.",
+    transcriptionProvider
+      ? "- Transcription: a provider is registered. Use a transcript only when it appears in the input."
+      : transcriptionRule
+        ? "- Transcription: an inbound rule declares that it transcribes audio. Use a transcript only when it appears in the input."
+        : transcriptionUnavailable
+          ? "- Transcription: setup was checked and no suitable local implementation was found. Do not retry setup unless the operator asks."
+          : "- Transcription: no declared rule or registered provider was found; setup is unreviewed.",
+  ];
+  if (audioRules.length && !transcriptionRule && !transcriptionProvider) {
+    mediaGuidance.push("- Audio preprocessing is configured; it does not by itself establish transcription.");
+  }
+  const pending = [
+    !videoParts && !videoUnavailable ? "MP4 frame and audio extraction" : undefined,
+    !transcriptionProvider && !transcriptionRule && !transcriptionUnavailable ? "incoming transcription" : undefined,
+  ].filter(Boolean);
+  if (pending.length) {
+    mediaGuidance.push(`- Unreviewed: ${pending.join("; ")}. For an explicit operator request to set up media, use the configuration reference in the \`telegram-bridge\` Skill. This summary does not authorize checks or changes.`);
+  }
+  return mediaGuidance.join("\n");
+}
+
 export interface TelegramProactivePromptHookDeps<TContext> {
   baseHook?: TelegramBeforeAgentStartHook;
   reconcileAvailability?: () => void;
   isAvailable: (ctx: TContext) => boolean;
+  getHandlerContext?: (ctx: TContext) => TelegramHandlerPromptContext | undefined;
 }
 
 const TELEGRAM_TOOL_NAMES = ["telegram_attach", "telegram_message"];
@@ -270,6 +324,7 @@ const TELEGRAM_TOOL_NAMES = ["telegram_attach", "telegram_message"];
 function applyTelegramPromptSections(
   event: TelegramBeforeAgentStartEvent,
   available: boolean,
+  mediaGuidance?: string,
 ): boolean {
   const options = event.systemPromptOptions as
     | Partial<TelegramBeforeAgentStartEvent["systemPromptOptions"]>
@@ -277,7 +332,7 @@ function applyTelegramPromptSections(
   const sections = options?.sections;
   if (typeof sections !== "object" || sections === null || options?.forceSystemPrompt !== undefined) return false;
   if (available) {
-    sections.telegram = LOCAL_SYSTEM_PROMPT_SUFFIX.trim();
+    sections.telegram = [LOCAL_SYSTEM_PROMPT_SUFFIX.trim(), mediaGuidance].filter(Boolean).join("\n\n");
     return true;
   }
   delete sections.telegram;
@@ -298,12 +353,13 @@ export function createTelegramProactiveBeforeAgentStartHook<TContext>(
   return async (event, ctx) => {
     deps.reconcileAvailability?.();
     const available = deps.isAvailable(ctx);
-    // A caller-supplied baseHook owns its own prompt text, so it stays on the forced-prompt path.
-    if (!deps.baseHook && applyTelegramPromptSections(event, available)) {
-      const turnSuffix = available ? buildTelegramTurnSuffix({
-        prompt: event.messageType === "custom" ? undefined : event.prompt,
-        telegramTurnSystemPromptSuffix: TELEGRAM_TURN_SYSTEM_PROMPT_SUFFIX,
-      }).trim() : "";
+    const handlerContext = available ? deps.getHandlerContext?.(ctx) : undefined;
+    const guidance = handlerContext ? buildTelegramHandlerGuidance(handlerContext) : undefined;
+    const turnSuffix = available ? buildTelegramTurnSuffix({
+      prompt: event.messageType === "custom" ? undefined : event.prompt,
+    }).trim() : "";
+    // A caller-supplied baseHook owns its prompt text, so it stays on the compatibility path.
+    if (!deps.baseHook && applyTelegramPromptSections(event, available, guidance)) {
       return turnSuffix ? { message: { customType: "telegram-turn", content: turnSuffix, display: false } } : undefined;
     }
     if (!available) {
@@ -312,9 +368,14 @@ export function createTelegramProactiveBeforeAgentStartHook<TContext>(
         stripTelegramToolMetadataFromSystemPrompt(event.systemPrompt),
       );
     }
-    return overrideSystemPromptIfChanged(
-      event.systemPrompt,
-      baseHook(event).systemPrompt,
-    );
+    if (guidance && !deps.baseHook) {
+      const fallback = createTelegramBeforeAgentStartHook({
+        localSystemPromptSuffix: `${LOCAL_SYSTEM_PROMPT_SUFFIX}\n\n${guidance}`,
+      });
+      return overrideSystemPromptIfChanged(event.systemPrompt, fallback(event).systemPrompt);
+    }
+    const base = baseHook(event).systemPrompt;
+    const computed = !guidance ? base : Array.isArray(base) ? [...base, guidance] : `${base}\n\n${guidance}`;
+    return overrideSystemPromptIfChanged(event.systemPrompt, computed);
   };
 }

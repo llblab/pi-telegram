@@ -8,9 +8,6 @@ import { refuseUnavailableTelegramThinkingControls } from "./menu-thinking.js";
 import { editTelegramMenuMessage, formatStatusButtonLabel, sendTelegramMenuMessage, } from "./menu-model.js";
 import { getCanonicalModelId, } from "./model.js";
 import { getTelegramSectionMainMenuRows, } from "./sections.js";
-function isTelegramStatusMenuCallbackAction(data, action) {
-    return data === `menu:${action}` || data === `status:${action}`;
-}
 export async function openTelegramStatusMenu(deps) {
     const state = await deps.getModelMenuState();
     const messageId = await deps.sendStatusMenu(state, deps.buildStatusHtml(), deps.getActiveModel(), deps.getThinkingLevel(), deps.getQueueItemCount?.() ?? 0);
@@ -21,19 +18,19 @@ export async function openTelegramStatusMenu(deps) {
     deps.storeModelMenuState(state);
 }
 export async function handleTelegramStatusMenuCallbackAction(callbackQueryId, data, activeModel, deps) {
-    if (isTelegramStatusMenuCallbackAction(data, "model")) {
+    if (data === "menu:model") {
         await deps.updateModelMenuMessage();
         await deps.answerCallbackQuery(callbackQueryId);
         return true;
     }
-    if (isTelegramStatusMenuCallbackAction(data, "settings")) {
+    if (data === "menu:settings") {
         if (!deps.updateSettingsMenuMessage)
             return false;
         await deps.updateSettingsMenuMessage();
         await deps.answerCallbackQuery(callbackQueryId);
         return true;
     }
-    if (!isTelegramStatusMenuCallbackAction(data, "thinking"))
+    if (data !== "menu:thinking")
         return false;
     if (await refuseUnavailableTelegramThinkingControls(callbackQueryId, activeModel, deps))
         return true;

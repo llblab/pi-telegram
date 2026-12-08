@@ -4,10 +4,11 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { crc32 } from "node:zlib";
 
 import {
   buildTelegramPromptTurn,
@@ -25,6 +26,7 @@ import {
 } from "../lib/turns.ts";
 import { getTelegramVoiceReplyMode } from "../lib/voice.ts";
 import { downloadTelegramMessageFiles, type TelegramMediaMessage } from "../lib/media.ts";
+import { processTelegramInboundHandlers, type TelegramInboundHandlerConfig } from "../lib/inbound.ts";
 import type { PendingTelegramTurn } from "../lib/queue.ts";
 
 // Formatting tests finalize immediately; queue integration tests own delayed finalization.
@@ -37,6 +39,143 @@ function createTelegramPromptTurnRuntimeBuilder<
     const buildTurn = await prepareTurn(messages, ctx);
     return buildTurn(historyTurns);
   };
+}
+
+for (const scenario of ["speech", "silent", "repeat", "parallel", "packed", "bare", "no-converter", "invalid-outputs", "invalid-media", "revoked"] as const) {
+  test(`A configured video note builds one turn (${scenario})`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "video parts "));
+    t.after(() => rm(root, { force: true, recursive: true }));
+    const sourcePath = join(root, "video-note-7.mp4");
+    await writeFile(sourcePath, "original video");
+    const retained = scenario === "packed"
+      ? Array.from({ length: 128 }, (_, index) => `video-note-7${index ? `-${index + 1}` : ""}.png`)
+      : [];
+    await Promise.all(retained.map((name) => writeFile(join(root, name), "previously published")));
+    const docs = await readFile(new URL("../docs/inbound.md", import.meta.url), "utf8");
+    const example = docs.match(/^### Video Notes And MP4 Preprocessing\n[\s\S]*?```json\n([\s\S]*?)\n```/m)?.[1];
+    assert.ok(example, "Expected the operator's documented FFmpeg recipe");
+    const { inboundHandlers } = JSON.parse(example) as { inboundHandlers: TelegramInboundHandlerConfig[] };
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAF0lEQVR4nGP8y0AaYCFR/aiGUQ1DSAMAaAABO/WgKQIAAAAASUVORK5CYII=", "base64");
+    // Mono 16-bit PCM, 16 kHz, one sample.
+    const wav = Buffer.from("524946462600000057415645666d74201000000001000100803e0000007d00000200100064617461020000000000", "hex");
+    let transcriptions = 0;
+    let conversions = 0;
+    let current = true;
+    let audioReady = 0;
+    const parallel = Promise.withResolvers<void>();
+    const hasAudio = scenario === "speech" || scenario === "repeat" || scenario === "parallel" || scenario === "packed";
+    const hasFrame = hasAudio || scenario === "silent";
+    const samples = (sample: number) => {
+      const audio = Buffer.from(wav);
+      audio.writeInt16LE(sample, audio.length - 2);
+      return audio;
+    };
+    const build = createTelegramPromptTurnRuntimeBuilder<TelegramTurnMessage & TelegramMediaMessage, number>({
+      allocateQueueOrder: () => 1,
+      async downloadFile() { return sourcePath; },
+      assertExecutionCurrent() { if (!current) throw new Error("Execution revoked"); },
+      processAttachments: (files, rawText, sample, assertCurrent) => processTelegramInboundHandlers({
+        files,
+        rawText,
+        cwd: root,
+        assertCurrent,
+        handlers: scenario === "bare" ? undefined : [...inboundHandlers, { mime: "audio/*", template: "transcribe {file}" }],
+        async execCommand(command, args) {
+          const path = args.at(-1)!;
+          if (command === "transcribe") {
+            transcriptions++;
+            assert.deepEqual(await readFile(path), samples(sample));
+            return { code: 0, stdout: "Read the QR address without opening it.", stderr: "", killed: false };
+          }
+          assert.equal(command, "ffmpeg");
+          conversions++;
+          assert.ok(args.includes(sourcePath));
+          assert.notEqual(path, sourcePath);
+          if (scenario === "no-converter") throw new Error("ffmpeg unavailable");
+          if (scenario === "invalid-outputs") {
+            // Correct magic and outer length alone do not prove a usable file.
+            const incomplete = path.endsWith(".png")
+              ? Buffer.concat([png.subarray(0, 8), Buffer.alloc(8), png.subarray(-12)])
+              : Buffer.concat([wav.subarray(0, 12), Buffer.alloc(wav.length - 12)]);
+            await writeFile(path, incomplete);
+          } else if (scenario === "invalid-media") {
+            const image = path.endsWith(".png");
+            const broken = Buffer.from(image ? png : wav);
+            if (image) {
+              const type = broken.indexOf("IDAT");
+              const end = type + 4 + broken.readUInt32BE(type - 4);
+              broken.fill(0, type + 4, end);
+              broken.writeUInt32BE(crc32(broken.subarray(type, end)), end);
+            } else {
+              broken.writeUInt32LE(0, 24);
+            }
+            await writeFile(path, broken);
+          } else if (path.endsWith(".png")) {
+            await writeFile(path, png);
+            if (scenario === "revoked") current = false;
+          } else if (hasAudio) {
+            await writeFile(path, samples(sample));
+            if (scenario === "parallel") {
+              if (++audioReady === 2) parallel.resolve();
+              await parallel.promise;
+            }
+          }
+          return { code: 0, stdout: sourcePath, stderr: "", killed: false };
+        },
+      }),
+    });
+    const input = (sample: number) => build([
+      { message_id: 7 + sample, chat: { id: 20 }, message_thread_id: 11, video_note: { file_id: "clip" } },
+    ], [], sample);
+    const first = input(0);
+    if (scenario === "revoked") {
+      await assert.rejects(first, /Execution revoked/);
+      assert.equal(conversions, 1);
+      assert.equal(transcriptions, 0);
+      assert.deepEqual(await readdir(root), ["video-note-7.mp4"]);
+      return;
+    }
+
+    const readTurn = async (turn: PendingTelegramTurn, sample: number) => {
+      const prompt = turn.content.find((part) => part.type === "text")?.text ?? "";
+      const blocks = prompt.split("\n\n");
+      const attachmentLines = blocks.find((block) => block.startsWith("[attachments] "))?.split("\n");
+      assert.equal(attachmentLines?.[0], `[attachments] ${root}`);
+      const names = attachmentLines?.slice(1).map((line) => line.replace(/^- \//, "")) ?? [];
+      const stem = names[1]?.replace(/\.png$/, "") ?? "video-note-7";
+      assert.deepEqual(names, ["video-note-7.mp4", ...(hasFrame ? [`${stem}.png`] : []), ...(hasAudio ? [`${stem}.wav`] : [])]);
+      assert.deepEqual(turn.target, { chatId: 20, threadId: 11 });
+      assert.deepEqual(turn.content.filter((part) => part.type === "image"), hasFrame
+        ? [{ type: "image", mimeType: "image/png", data: png.toString("base64") }] : []);
+      assert.deepEqual(blocks.filter((block) => block.startsWith("[outputs]")),
+        hasAudio ? ["[outputs]\n- Read the QR address without opening it."] : []);
+      if (hasAudio) assert.deepEqual(await readFile(join(root, `${stem}.wav`)), samples(sample));
+      return { names, stem };
+    };
+
+    let published;
+    if (scenario === "parallel") {
+      const [a, b] = await Promise.all([first, input(1)]);
+      published = [await readTurn(a, 0), await readTurn(b, 1)];
+      assert.deepEqual(published.map(({ stem }) => stem).sort(), ["video-note-7", "video-note-7-2"]);
+    } else {
+      const original = await readTurn(await first, 0);
+      assert.equal(original.stem, scenario === "packed" ? "video-note-7-129" : "video-note-7");
+      published = [original];
+      if (scenario === "repeat") {
+        const repeated = await readTurn(await input(1), 1);
+        assert.equal(repeated.stem, "video-note-7-2");
+        assert.deepEqual(await readFile(join(root, "video-note-7.wav")), samples(0));
+        published.push(repeated);
+      }
+    }
+    assert.equal(await readFile(sourcePath, "utf8"), "original video");
+    assert.equal(conversions, scenario === "bare" ? 0 : published.length * 2);
+    assert.equal(transcriptions, hasAudio ? published.length : 0);
+    const publishedNames = published.flatMap(({ names }) => names);
+    assert.deepEqual((await readdir(root)).sort(), [...new Set([...retained, ...publishedNames])].sort());
+    for (const name of retained) assert.equal(await readFile(join(root, name), "utf8"), "previously published");
+  });
 }
 
 test("Turn helpers truncate queue summaries predictably", () => {
@@ -66,6 +205,34 @@ test("Turn helpers build prompt text with history and attachments", () => {
   assert.match(prompt, /1\. older message/);
   assert.match(prompt, /Current Telegram message:\ncurrent message/);
   assert.match(prompt, /\[attachments\] \/tmp\n- \/demo.png/);
+});
+
+test("Turn history keeps already folded messages through another fold and an edit", async () => {
+  const build = (id: number, rawText: string, historyTurns: PendingTelegramTurn[]) =>
+    buildTelegramPromptTurn({
+      telegramPrefix: "[telegram]",
+      messages: [{ chat: { id: 1 }, message_id: id }],
+      rawText,
+      files: [],
+      queueOrder: id,
+      historyTurns,
+      readBinaryFile: async () => new Uint8Array(),
+      inferImageMimeType: () => undefined,
+    });
+  const folded = await build(2, "bravo", [await build(1, "alpha", [])]);
+  const edited = updateTelegramPromptTurnText({
+    turn: folded,
+    telegramPrefix: "[telegram]",
+    rawText: "bravo edited",
+  });
+  for (const [history, current] of [[folded, "bravo"], [edited, "bravo edited"]] as const) {
+    const next = await build(3, "charlie", [history]);
+    assert.ok(
+      (next.content[0] as { type: "text"; text: string }).text.includes(
+        `1. alpha\n\n${current}\n\nCurrent Telegram message:\ncharlie`,
+      ),
+    );
+  }
 });
 
 test("Turn helpers keep attachment outputs with user content before reply context", () => {
@@ -1168,7 +1335,10 @@ test("Turn helpers preserve abort-history prompt context when queued turns are e
       "1. older Current Telegram message: quote\n\n" +
       "Current Telegram message:\nnew current",
   );
-  assert.equal(updated.historyText, "new current");
+  assert.equal(
+    updated.historyText,
+    "older Current Telegram message: quote\n\nnew current",
+  );
   assert.equal(updated.statusSummary, "new current");
 });
 
@@ -1273,7 +1443,7 @@ test("Turn helpers assemble prompt turns with text, ids, history, and image payl
   assert.equal(turn.statusSummary, "current message");
   assert.equal(
     turn.historyText,
-    "current message\n\n[attachments] /tmp\n- /demo.png\n- /report.txt",
+    "older message\n\ncurrent message\n\n[attachments] /tmp\n- /demo.png\n- /report.txt",
   );
   assert.equal(turn.content.length, 2);
   assert.equal(turn.content[0]?.type, "text");

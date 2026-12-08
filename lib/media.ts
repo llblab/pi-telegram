@@ -31,6 +31,10 @@ export interface TelegramVoice {
   mime_type?: string;
 }
 
+export interface TelegramVideoNote {
+  file_id: string;
+}
+
 export interface TelegramRichMessage {
   blocks?: unknown[];
 }
@@ -61,6 +65,7 @@ export interface TelegramReplyToMessage {
   photo?: TelegramPhotoSize[];
   document?: TelegramDocument;
   video?: TelegramVideo;
+  video_note?: TelegramVideoNote;
   audio?: TelegramAudio;
   voice?: TelegramVoice;
   animation?: TelegramAnimation;
@@ -88,6 +93,7 @@ export interface TelegramMediaMessage {
   photo?: TelegramPhotoSize[];
   document?: TelegramDocument;
   video?: TelegramVideo;
+  video_note?: TelegramVideoNote;
   audio?: TelegramAudio;
   voice?: TelegramVoice;
   animation?: TelegramAnimation;
@@ -223,6 +229,7 @@ export interface DownloadedTelegramMessageFile {
   isImage: boolean;
   mimeType?: string;
   kind?: TelegramAttachmentKind;
+  derivedFromPath?: string;
 }
 
 export interface DownloadTelegramMessageFilesDeps {
@@ -491,6 +498,7 @@ function hasTelegramMessagePromptContent(
     (Array.isArray(message.photo) && message.photo.length > 0) ||
     !!message.document ||
     !!message.video ||
+    !!message.video_note?.file_id ||
     !!message.audio ||
     !!message.voice ||
     !!message.animation ||
@@ -1227,6 +1235,15 @@ export function collectTelegramFileInfos(
           ? { userFileName: message.video.file_name }
           : {}),
         mimeType: message.video.mime_type,
+        kind: "video",
+        isImage: false,
+      });
+    }
+    if (typeof message.video_note?.file_id === "string" && message.video_note.file_id) {
+      files.push({
+        file_id: message.video_note.file_id,
+        fileName: `video-note-${message.message_id}.mp4`,
+        mimeType: "video/mp4",
         kind: "video",
         isImage: false,
       });

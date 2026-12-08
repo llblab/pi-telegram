@@ -232,8 +232,10 @@ test("Channel post mutation tool binds the tool call to one exact mutation", asy
   let tool: { execute: (id: string, params: { action: "edit"; operation_id: string;
     markdown: string }) => Promise<unknown> } | undefined;
   let observed: unknown;
+  const registered: { name: string; exposure?: string; execute: unknown }[] = [];
   registerTelegramChannelPostMutationTool({ registerTool(definition: unknown) {
     tool = definition as typeof tool;
+    registered.push(definition as (typeof registered)[number]);
   } } as unknown as ExtensionAPI, { async mutate(input) {
     if (input.markdown === "SECRET") throw new Error("transport leaked SECRET token");
     observed = input;
@@ -242,6 +244,9 @@ test("Channel post mutation tool binds the tool call to one exact mutation", asy
       channelId: -1001, messageId: 7 };
   } });
   assert.ok(tool);
+  assert.deepEqual(registered.map(({ name, exposure }) => [name, exposure]),
+    [["telegram_channel_post_update", undefined], ["telegram_channel_post", "deferred"]]);
+  assert.equal(registered[1]!.execute, registered[0]!.execute, "The legacy name keeps one mutation identity path");
   const result = await tool.execute("mutation-call", {
     action: "edit", operation_id: "post", markdown: "New",
   }) as { content: Array<{ type: "text"; text: string }> };

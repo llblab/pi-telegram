@@ -22,15 +22,18 @@ test(`Private read-only binding forwards exact original lineage only (${kind})`,
   await writeFile(script, 'export function init(){return {state:0,output:"ready"}} export function peek(){return {output:"next",viewMode:"edit"}}');
   const r = await GenerativeApps.installGenerativeApp({ agentDir, app: "counter", script }), a = GenerativeApps.getGenerativeAppCallbackBinding(r), owner = GenerativeApps.captureGenerativeAppCallbackOwner(a)!;
   let reads = 0, enabled = true, plans = 0, child: unknown;
-  const deps = { agentDir, callbackWorkerDrain: true as const, get callbackSuccessor(): true { reads++; return enabled as true; }, assertExecutionCurrent() {}, getExecutionFence() { return undefined; },
+  const deps = { agentDir, callbackWorkerDrain: true as const, get callbackSuccessor(): "bound" | undefined { reads++; return enabled ? "bound" : undefined; }, assertExecutionCurrent() {}, getExecutionFence() { return undefined; },
     planOutput(text: string, options?: Parameters<Parameters<typeof createTelegramGenerativeAppBoundButtonActionInvoker>[0]["planOutput"]>[1]) { plans++; child = options?.binding; return { markdown: text }; },
     async sendMarkdownReply() { assert.fail("No ordinary fallback"); }, async editInteractiveMessage() {}, recordRuntimeEvent() {} };
   try {
     const invoke = createTelegramGenerativeAppBoundButtonActionInvoker(deps); enabled = false;
     const binding = kind === "missing" ? undefined : kind === "copy" ? { ...a } : kind === "mismatch" ? { ...a, app: "foreign" } : a;
     const work = invoke({ text: "Peek", prompt: "counter::peek", ...(binding ? { binding } : {}) }, { message: { chat: { id: 42 }, message_id: 201 } });
-    if (kind !== "native") { await assert.rejects(work, /callback origin is unavailable/u); assert.equal(plans, 0); }
-    else { assert.equal(await work, "edit"); assert.equal(plans, 1); assert.ok(child); assert.equal(owner.captureReadOnlySuccessor!(child), GenerativeApps.captureGenerativeAppCallbackOwner(child)); }
+    if (kind === "copy" || kind === "mismatch") { await assert.rejects(work, /callback origin is unavailable/u); assert.equal(plans, 0); }
+    else {
+      assert.equal(await work, "edit"); assert.equal(plans, 1); assert.ok(child);
+      assert.equal(owner.captureReadOnlySuccessor!(child), kind === "native" ? GenerativeApps.captureGenerativeAppCallbackOwner(child) : undefined);
+    }
     assert.equal(reads, 1);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -72,15 +75,14 @@ test(`App Markdown editor pins its native port and execution instead of falling 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-for (const policy of [true, "bound"] as const)
-test(`Successor invocation pins the original native binding before provider replacement (${policy})`, async () => {
+test("Successor invocation pins the original native binding before provider replacement", async () => {
   const root = await mkdtemp(join(tmpdir(), "pt-pinned-successor-")), agentDir = join(root, "agent"), script = join(root, "counter.mjs");
   await writeFile(script, 'export function init(){return {state:0,output:"ready"}} export function peek(){return {output:"next",viewMode:"new"}}');
   const installed = await GenerativeApps.installGenerativeApp({ agentDir, app: "counter", script }), original = GenerativeApps.getGenerativeAppCallbackBinding(installed), owner = GenerativeApps.captureGenerativeAppCallbackOwner(original)!;
   const peer = GenerativeApps.getGenerativeAppCallbackBinding(await GenerativeApps.invokeGenerativeApp({ agentDir, app: "counter", method: "peek" })), peerOwner = GenerativeApps.captureGenerativeAppCallbackOwner(peer)!;
   const action = { text: "Peek", prompt: "counter::peek", binding: original };
   let child: unknown;
-  const invoke = createTelegramGenerativeAppBoundButtonActionInvoker({ agentDir, callbackWorkerDrain: true, callbackSuccessor: policy,
+  const invoke = createTelegramGenerativeAppBoundButtonActionInvoker({ agentDir, callbackWorkerDrain: true, callbackSuccessor: "bound",
     assertExecutionCurrent() {}, getLiveSurfaceRuntime() { action.binding = peer; return undefined; }, getExecutionFence() { return undefined; },
     planOutput(text, options) { child = options?.binding; return { markdown: text }; }, async sendMarkdownReply() {}, recordRuntimeEvent() {} });
   try {
@@ -90,13 +92,12 @@ test(`Successor invocation pins the original native binding before provider repl
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-for (const value of [false, null, 1, "true", {}])
+for (const value of [true, false, null, 1, "true", {}])
 test(`Private read-only binding rejects invalid successor policy (${JSON.stringify(value)})`, () => {
-  assert.throws(() => createTelegramGenerativeAppBoundButtonActionInvoker({ callbackWorkerDrain: true, callbackSuccessor: value } as never), /Callback successor requires true or bound and original worker drain/u);
+  assert.throws(() => createTelegramGenerativeAppBoundButtonActionInvoker({ callbackWorkerDrain: true, callbackSuccessor: value } as never), /Callback successor requires bound and original worker drain/u);
 });
 test("Private read-only binding requires original worker drain opt-in", () => {
-  assert.throws(() => createTelegramGenerativeAppBoundButtonActionInvoker({ callbackSuccessor: true } as never), /Callback successor requires true or bound and original worker drain/u);
-  assert.throws(() => createTelegramGenerativeAppBoundButtonActionInvoker({ callbackSuccessor: "bound" } as never), /Callback successor requires true or bound and original worker drain/u);
+  assert.throws(() => createTelegramGenerativeAppBoundButtonActionInvoker({ callbackSuccessor: "bound" } as never), /Callback successor requires bound and original worker drain/u);
 });
 
 for (const loss of [false, true])
@@ -1626,7 +1627,7 @@ test("Named profile connect completes old teardown before activating new identit
       message: {
         customType: "telegram-connection-state",
         content:
-          "Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.",
+          "[tg-bridge] Telegram session connected. Use Telegram features for Telegram-originated turns or explicit Telegram requests; connectivity alone is not user intent.",
         display: false,
       },
       options: { deliverAs: "nextTurn" },
@@ -2159,7 +2160,7 @@ test("Lifecycle binding routes native typing, previews, and normalized activity"
       onModelSelect: () => {},
     },
     configStore: {
-      get: () => ({}),
+      get: () => ({ handlerSetup: { videoParts: null } }),
       getOutboundHandlers: () => [],
       hasBotToken: () => true,
     },
@@ -2235,6 +2236,20 @@ test("Lifecycle binding routes native typing, previews, and normalized activity"
     updateStatus() {} });
   deps.onSteerTurnEnd = steerBinding.onTurnEnd;
   registerTelegramLifecycleRuntimeHooks(deps);
+
+  const beforeStart = getRequiredBindingHandler(harness.handlers, "before_agent_start");
+  const sections: Record<string, string> = {};
+  const beforeInput = (prompt: string) => beforeStart({
+    type: "before_agent_start", prompt, systemPrompt: "", systemPromptOptions: { sections },
+  }, steerContext);
+  await beforeInput("Local prompt");
+  assert.match(sections.telegram, /local extraction was checked/);
+  runtime.lifecycle.setDispatchPending(true);
+  steerStore.setQueuedItems([{ ...active, guestQueryId: "guest" }]);
+  await beforeInput("[telegram|guest:Fixture] pending");
+  assert.doesNotMatch(sections.telegram, /\[tg-media\]/);
+  steerStore.setQueuedItems([]);
+  runtime.lifecycle.clearDispatchPending();
 
   await getRequiredBindingHandler(harness.handlers, "agent_start")(
     { type: "agent_start" },

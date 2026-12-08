@@ -36,14 +36,12 @@ interface TelegramWorkspaceJournalReader {
             entries: readonly {
                 update: unknown;
             }[];
-            exists?: boolean;
         };
     };
     readForProtection?: () => {
         entries: readonly {
             update: unknown;
         }[];
-        exists?: boolean;
     };
 }
 export declare function captureTelegramWorkspaceJournalProtectionSources(input: {
@@ -76,8 +74,6 @@ export type TelegramWorkspaceJournalProtectionSource = {
     entries: readonly {
         update: unknown;
     }[];
-    /** Positive filesystem presence is distinct from a complete namespace with a missing historical family. */
-    exists?: boolean;
 } | {
     kind: "unknown";
     scope: {
@@ -100,8 +96,6 @@ export declare function resolveTelegramWorkspaceAcceptedWorkProtection(input: {
     }[];
     journalSources: readonly TelegramWorkspaceJournalProtectionSource[];
     sourcesComplete: boolean;
-    /** Relocation cannot infer execution ownership from the original Telegram message target. */
-    requireBindingProvenance?: boolean;
 }): TelegramWorkspaceProtectionState;
 export type TelegramWorkspaceJournalPruneResult = {
     kind: "committed";
@@ -127,7 +121,6 @@ export declare function pruneTelegramWorkspaceJournalEvidence(input: {
 }): Promise<TelegramWorkspaceJournalPruneResult>;
 export declare function captureTelegramWorkspaceExternalProtection(input: {
     binding: TelegramWorkspaceThreadBinding;
-    requireBindingProvenance?: boolean;
     getLiveOwnerProtection: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceProtectionState;
     getLocalAcceptedTargets: (binding: TelegramWorkspaceThreadBinding) => {
         targets: readonly TelegramTarget[];
@@ -160,9 +153,7 @@ interface TelegramWorkspaceProtectionObserverDeps {
     getDeliveryAuthorityProtection?: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceProtectionState;
 }
 export interface TelegramWorkspaceProtectionObserver {
-    capture: ((binding: TelegramWorkspaceThreadBinding, options?: {
-        requireBindingProvenance?: boolean;
-    }) => TelegramWorkspaceExternalProtectionEvidence) & {
+    capture: ((binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceExternalProtectionEvidence) & {
         withSnapshot?: <T>(capture: () => T) => T;
     };
     captureJournalSources: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceJournalProtectionCapture;

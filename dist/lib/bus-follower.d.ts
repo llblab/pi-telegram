@@ -8,7 +8,7 @@
 import type { TelegramPreparedHeldCommand } from "./commands.ts";
 import type { TelegramWorkspaceRestoreExecutor } from "./threads.ts";
 import type { TelegramLiveSourceCompletionReadiness, TelegramUpdateAdmissionLifecycleRuntime } from "./updates.ts";
-import { TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusEnvelope, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusInstanceRegistration, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
+import { TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusEnvelope, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import { type TelegramLockEntry, type TelegramLockState } from "./locks.ts";
 import * as Machine from "./machine.ts";
@@ -30,16 +30,7 @@ export interface TelegramFollowerSessionHandoff {
 }
 export declare function getTelegramFollowerSessionHandoff(): TelegramFollowerSessionHandoff | undefined;
 export declare function setTelegramFollowerSessionHandoff(handoff: TelegramFollowerSessionHandoff | undefined): void;
-export interface TelegramAttachmentPublicationRegistration {
-    readonly registration: Readonly<TelegramBusInstanceRegistration>;
-    readonly registrationIncarnation: string;
-    readonly leaderSocketPath: string;
-    readonly leaderProtocol: Readonly<TelegramBusProtocolIdentity>;
-    readonly assertCurrent: () => void;
-}
 export interface TelegramBusFollowerRegistrationRuntime<TContext> {
-    /** Private acknowledged registration evidence; not publication, receiver readiness or a source grant. */
-    captureAttachmentPublicationRegistration?: () => TelegramAttachmentPublicationRegistration | undefined;
     registerWithLeader: (ctx: TContext, leader: {
         busSocketPath?: string;
         busSecret?: string;
@@ -153,7 +144,7 @@ export interface TelegramBusFollowerDurableAdmissionResult {
 }
 export interface TelegramBusFollowerDurableAdmissionPort<TContext> {
     admit: (envelope: Extract<TelegramBusEnvelope, {
-        kind: "leader.forwardCallback" | "leader.forwardReaction" | "leader.forwardMessage" | "leader.forwardEditedMessage" | "leader.wakeInputCustody";
+        kind: "leader.forwardCallback" | "leader.forwardReaction" | "leader.forwardMessage" | "leader.forwardEditedMessage";
     }>, ctx: TContext) => Promise<TelegramBusFollowerDurableAdmissionResult>;
 }
 export interface TelegramBusFollowerClientRuntimeDeps<TMessage = unknown> {
@@ -189,7 +180,6 @@ export interface TelegramBusFollowerApiCallerDeps {
     /** Private publication negotiation only; absent metadata cannot opt in an older peer. */
     getLocalProtocol?: () => TelegramBusProtocolIdentity | undefined;
     getLeaderProtocol?: () => TelegramBusProtocolIdentity | undefined;
-    captureAttachmentPublicationRegistration?: () => TelegramAttachmentPublicationRegistration | undefined;
     socketPath: TelegramBusSocketPathSource;
     instanceId: string;
     createRequestId: () => string;
@@ -316,13 +306,7 @@ export interface TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext> {
     /** Live preparation names the current journal, not the stable forwarding/profile identity. */
     getLiveRebindJournalBindingKey?: () => string | undefined;
     durableAdmission: TelegramBusFollowerDurableAdmissionPort<TContext>;
-    sourceReferenceAdmission?: TelegramBusFollowerDurableAdmissionPort<TContext>;
-    isSourceReferenceAdmissionEnabled?: () => boolean;
-    hasAuthenticatedSourceReferenceTransport?: () => boolean;
     getContext: () => TContext | undefined;
-    handleInputCustodyHandoff?: (envelope: Extract<TelegramBusEnvelope, {
-        kind: "leader.offerInputCustodyHandoff";
-    }>, ctx: TContext) => Promise<unknown> | unknown;
     handleQueueHandoff?: (envelope: Extract<TelegramBusEnvelope, {
         kind: "leader.offerQueueHandoff";
     }>, ctx: TContext) => Promise<TelegramQueueHandoffStageResult> | TelegramQueueHandoffStageResult;

@@ -909,11 +909,6 @@ export interface TelegramArtifactTransport {
   }>;
 }
 
-export interface TelegramAttachmentPublicationTransport {
-  readonly assertCurrent: () => void;
-  readonly publish: (body: TelegramSendMessageBody, assertAuthority: () => void) => Promise<Readonly<{ messageId: number; botId: number }>>;
-}
-
 export interface TelegramBridgeApiRuntime extends Pick<
   TelegramApiClient,
   "call" | "callMultipart" | "callArtifactBytes" | "reserveArtifact"
@@ -921,8 +916,6 @@ export interface TelegramBridgeApiRuntime extends Pick<
   /** Original local direct publisher; unavailable follower provenance never enables common question coordination. */
   captureQuestionAuthority?: () => (() => void) | undefined;
   captureArtifactTransport?: (target: { chatId: number; threadId?: number }) => TelegramArtifactTransport | undefined;
-  /** Private follower question publication only; production composition leaves this unavailable. */
-  captureAttachmentPublication?: (target: { chatId: number; threadId?: number }) => TelegramAttachmentPublicationTransport | undefined;
   downloadFile: (
     fileId: string,
     suggestedName: string,
@@ -941,7 +934,7 @@ export interface TelegramBridgeApiRuntime extends Pick<
   sendChatAction: (
     chatId: number,
     action: string,
-    options?: { message_thread_id?: number },
+    options?: Pick<TelegramTypingActionOptions, "message_thread_id" | "assertAuthority">,
   ) => Promise<boolean>;
   sendTypingAction: (
     chatId: number,
@@ -2453,7 +2446,7 @@ export function createTelegramBridgeApiRuntime(
         ...(options?.message_thread_id !== undefined
           ? { message_thread_id: options.message_thread_id }
           : {}),
-      }),
+      }, options?.assertAuthority ? { assertAuthority: options.assertAuthority } : undefined),
     sendTypingAction: createTelegramChatActionSender(
       (chatId, action, options) => {
         const isCancelled = options?.isCancelled;

@@ -153,26 +153,10 @@ export interface TelegramButtonCallbackHandlerDeps<TContext = unknown> {
 }
 export declare function createTelegramButtonActionStore(options?: {
     ttlMs?: number;
-    /** Private native row-to-dispatch origin; no invocation, completion or consumed-edit grant. */
-    ordinaryCallbackDispatch?: true | "qualified";
-    /** Private one-row read-only transition with an unchanged complete original physical preimage. */
-    ordinaryReadOnlyParent?: true;
-    /** Private fully drained native HTML feedback projection, not legacy editor success. */
-    ordinaryFeedbackParent?: true;
-    /** Private whole Rich/keyboard projection through one original native text edit. */
-    ordinaryRichFeedbackParent?: true;
-    /** Private one queued original projection, fully drained by the native result ACK. */
-    ordinaryQueuedFeedbackParent?: true;
-    /** Private one native result ACK retained by its original still-running feedback editor. */
-    ordinaryDeferredFeedbackParent?: true;
-    /** Private one finite SDK admission while the original deferred editor still owns the result. */
-    ordinaryDeferredSdkTail?: true;
-    /** Original app origin at birth; independent mode keeps selection separate from SDK cohort eligibility. */
-    questionAppOrigin?: true | "independent";
-    /** Private one consumed read-only parent with a complete pure native question successor roster. */
-    ordinaryQuestionParent?: true;
-    /** Private one original retained group beside a fresh deferred read-only successor roster. */
-    ordinaryRetainedQuestionParent?: true;
+    /** Enable native row provenance. Invocation and parent membership still require their own proofs. */
+    ordinaryCallbackDispatch?: "qualified";
+    /** Original app origin at birth; selection stays independent of SDK cohort eligibility. */
+    questionAppOrigin?: "independent";
     captureSelectionAuthority?: () => (() => void) | undefined;
     recordFailure?: (error: unknown) => void;
     /** Original native question/publication membership, captured once at group birth. */

@@ -64,7 +64,6 @@ import {
   registerTelegramBridgeCommands,
   TELEGRAM_APP_MENU_INTRO_HTML,
   TELEGRAM_BOT_COMMANDS,
-  TELEGRAM_COMMAND_ACTIONS,
   TELEGRAM_COMMAND_EMOJI,
   TELEGRAM_RESERVED_COMMAND_NAMES,
 } from "../lib/commands.ts";
@@ -2043,9 +2042,18 @@ test("Command helpers build command actions", () => {
     commandName: "start",
     executionMode: "immediate",
   });
-  assert.deepEqual(Object.keys(TELEGRAM_COMMAND_ACTIONS), [
-    ...TELEGRAM_RESERVED_COMMAND_NAMES,
-  ]);
+  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "status", "queue", "compact", "model", "thinking", "settings", "help", "start"];
+  assert.deepEqual(TELEGRAM_RESERVED_COMMAND_NAMES, reserved);
+  for (const name of reserved) {
+    assert.equal(isTelegramReservedCommandName(name), true);
+    assert.deepEqual(buildTelegramCommandAction(name), name === "start" || name === "help"
+      ? { kind: "help", commandName: name, executionMode: "immediate" }
+      : { kind: name, executionMode: "immediate" });
+  }
+  for (const name of ["constructor", "__proto__", "toString"]) {
+    assert.equal(isTelegramReservedCommandName(name), false);
+    assert.deepEqual(buildTelegramCommandAction(name), { kind: "ignore", executionMode: "ignored" });
+  }
   assert.equal(isTelegramReservedCommandName("start"), true);
   assert.equal(isTelegramReservedCommandName("unknown"), false);
   assert.deepEqual(buildTelegramCommandAction("unknown"), {
@@ -6786,6 +6794,13 @@ test("Slash discovery classifies only bare slash and unrecognized bot-command to
 
 test("Slash catalogue separates the actual bot menu, alphabetic unlisted commands and templates", async () => {
   clearTelegramExtensionCommands();
+  assert.equal(buildTelegramSlashCatalogueHtml({}), [
+    "<b>📚 Commands:</b>", "", "🟢 /start — Open menu / Pair bridge", "🗜 /compact — Compact current session",
+    "🆕 /new — Start a new session", "▶️ /continue — Queue continue prompt", "⏩ /next — Force next turn",
+    "⏹️ /abort — Abort Pi", "🟥 /stop — Abort Pi &amp; Clear queue", "", "🤖 /model — Choose model",
+    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "⚙️ /settings — Open settings",
+    "📊 /status — Show status", "🧠 /thinking — Set thinking level", "🚪 /quit — Quit this Pi instance",
+  ].join("\n"));
   const disposers = [
     registerTelegramCommand({ name: "fresh", description: "Start <fresh>", handler: async () => {} }),
     registerTelegramCommand({ name: "listed", description: "Menu one", showInMenu: true, emoji: "🆕", handler: async () => {} }),
@@ -6794,9 +6809,8 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
   try {
     const html = buildTelegramSlashCatalogueHtml({ promptTemplates: [{ command: "triage" }, { command: "fix_tests" }] });
     assert.match(html, /^<b>📚 Commands:<\/b>/u);
-    for (const name of TELEGRAM_RESERVED_COMMAND_NAMES.filter((name) => name !== "quit" && name !== "help"))
+    for (const name of TELEGRAM_RESERVED_COMMAND_NAMES.filter((name) => name !== "help"))
       assert.match(html, new RegExp(`/${name} — `, "u"), `Public built-in ${name} is listed beyond the curated bot menu`);
-    assert.doesNotMatch(html, /\/quit/u, "Hidden quit stays out of the catalogue");
     assert.match(html, /\/fresh — Start &lt;fresh&gt;/u, "Menu-hidden companion commands are still public and escaped");
     assert.match(html, /🆕 \/listed — Menu one/u);
     const blocks = html.split("\n\n");
@@ -6805,8 +6819,8 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     let menuNames: string[] = [];
     await registerTelegramBotCommands({ setMyCommands: async commands => { menuNames = commands.map(command => command.command); } });
     assert.deepEqual(names(blocks[1]!), menuNames, "The first block exactly follows native menu membership and ordering");
-    assert.deepEqual(names(blocks[2]!), ["fresh", "menu_ignored", "model", "name", "queue", "settings", "status", "thinking"],
-      "showInMenu without a description does not qualify for the actual menu");
+    assert.deepEqual(names(blocks[2]!), ["fresh", "menu_ignored", "model", "name", "queue", "settings", "status", "thinking", "quit"],
+      "Quit closes the command block, including after unlisted companion commands");
     assert.deepEqual(names(blocks[3]!), ["fix_tests", "triage"]);
     const unknown = buildTelegramSlashCatalogueHtml({ unknownName: "nope" });
     assert.match(unknown, /^<b>❓ Unknown command \/nope\.<\/b>\n\n/u);
@@ -6815,6 +6829,12 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     });
     assert.ok(crowded.length <= 4096, "The catalogue always fits one Telegram message");
     assert.match(crowded, /<i>…and \d+ more\.<\/i>$/u);
+    for (let i = 0; i < 80; i++) disposers.push(registerTelegramCommand({
+      name: `zz_${i}`, description: "x".repeat(90), handler: async () => {},
+    }));
+    const overflow = buildTelegramSlashCatalogueHtml({ promptTemplates: [{ command: "triage" }] });
+    assert.ok(overflow.length <= 4096);
+    assert.match(overflow, /🚪 \/quit — Quit this Pi instance\n\n🧩 \/triage\n\n<i>…and \d+ more\.<\/i>$/u);
   } finally {
     for (const dispose of disposers) dispose();
     clearTelegramExtensionCommands();

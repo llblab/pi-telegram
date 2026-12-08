@@ -40,10 +40,10 @@ export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF: "queue-handoff-v1";
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
 export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_STEER: "queue-steer-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY: "explicit-connect-recovery-v1";
-export declare const TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE: "input-custody-reference-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME: "workspace-thread-rename-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE: "thread-display-mode-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT: "directory-display-format-v1";
+export declare function getTelegramBusDisplayModeCapability(mode: TelegramThreadDisplayMode): "thread-display-mode-v1" | "directory-display-format-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT: "workspace-follower-auto-connect-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT: "session-replacement-intent-v1";
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
@@ -195,6 +195,10 @@ export declare function getTelegramBusProtocolCompatibility(input: {
     local: TelegramBusProtocolIdentity;
     remote?: TelegramBusProtocolIdentity;
 }): TelegramBusProtocolCompatibility;
+export declare function getTelegramBusRegistrationCompatibility(input: {
+    local: TelegramBusProtocolIdentity;
+    remote?: TelegramBusProtocolIdentity;
+}): TelegramBusProtocolCompatibility;
 export declare function getTelegramBusSocketPath(agentDir?: string, platform?: NodeJS.Platform, profileName?: string, layout?: TelegramBusEndpointLayout): string;
 export declare function getTelegramBusFollowerSocketPath(instanceId: string, agentDir?: string, platform?: NodeJS.Platform, profileName?: string, layout?: TelegramBusEndpointLayout): string;
 export interface TelegramBusInstanceRegistration {
@@ -276,13 +280,8 @@ export interface TelegramBusFollowerDeliveryIdentity {
     deliveryId: string;
     sourceUpdateId: number;
     recipientBindingKey: string;
-    sourceRecoveryKey?: string;
-    sourceClaim?: {
-        acquisitionId: string;
-        handoffId: string;
-    };
 }
-type TelegramBusForeignUpdateFailureClass = "source-update-identity-missing" | "recipient-binding-missing" | "recipient-generation-missing" | "source-reference-missing" | "recipient-ownership-stale" | "transport-failed" | "acknowledgement-missing" | "acknowledgement-rejected" | "acknowledgement-mismatched" | "durable-receipt-missing" | "durable-receipt-mismatched";
+type TelegramBusForeignUpdateFailureClass = "source-update-identity-missing" | "recipient-binding-missing" | "recipient-generation-missing" | "recipient-ownership-stale" | "transport-failed" | "acknowledgement-missing" | "acknowledgement-rejected" | "acknowledgement-mismatched" | "durable-receipt-missing" | "durable-receipt-mismatched";
 export type TelegramBusForeignUpdateSettlement = {
     status: "accepted";
     delivery: TelegramBusFollowerDeliveryIdentity;
@@ -294,30 +293,9 @@ export type TelegramBusForeignUpdateSettlement = {
     sourceUpdateId?: number;
 };
 export declare function createTelegramBusFollowerDeliveryIdentity(input: {
-    kind: "leader.forwardCallback" | "leader.forwardReaction" | "leader.forwardMessage" | "leader.forwardEditedMessage" | "leader.wakeInputCustody";
+    kind: "leader.forwardCallback" | "leader.forwardReaction" | "leader.forwardMessage" | "leader.forwardEditedMessage";
     recipientBindingKey: string;
     sourceUpdateId: number;
-    sourceRecoveryKey?: string;
-    sourceClaim?: {
-        acquisitionId: string;
-        handoffId: string;
-    };
-}): TelegramBusFollowerDeliveryIdentity;
-export declare function canUseTelegramBusInputCustodyReference(input: {
-    local?: TelegramBusProtocolIdentity;
-    remote?: TelegramBusProtocolIdentity;
-}): boolean;
-export declare function createTelegramBusFollowerSourceReferenceDeliveryIdentity(input: {
-    kind: "leader.forwardCallback" | "leader.forwardReaction" | "leader.forwardMessage" | "leader.forwardEditedMessage" | "leader.wakeInputCustody";
-    recipientBindingKey: string;
-    sourceRecoveryKey: string;
-    source: {
-        updateId: number;
-        owner: {
-            acquisitionId: string;
-            handoffId?: string;
-        };
-    };
 }): TelegramBusFollowerDeliveryIdentity;
 export type TelegramBusEnvelope = ({
     kind: "follower.register";
@@ -404,27 +382,6 @@ export type TelegramBusEnvelope = ({
     recipientRegistrationGeneration: string;
     delivery: TelegramBusFollowerDeliveryIdentity;
     message: unknown;
-    sentAtMs: number;
-} | {
-    kind: "leader.offerInputCustodyHandoff";
-    requestId: string;
-    recipientInstanceId: string;
-    recipientRegistrationGeneration: string;
-    recipientBindingKey: string;
-    sourceRecoveryKey: string;
-    source: {
-        journalBindingKey: string;
-        tokenSha256: string;
-        updateId: number;
-    };
-    handoffId: string;
-    sentAtMs: number;
-} | {
-    kind: "leader.wakeInputCustody";
-    requestId: string;
-    recipientInstanceId: string;
-    recipientRegistrationGeneration: string;
-    delivery: TelegramBusFollowerDeliveryIdentity;
     sentAtMs: number;
 } | {
     kind: "leader.prepareLiveRebind";
@@ -518,8 +475,6 @@ export type TelegramBusEnvelope = ({
     registrationGeneration?: string;
     /** Ordinary API binding identity from the original acknowledged registry row. */
     apiRegistrationIncarnation?: string;
-    /** Private Attachment publication; fences the acknowledged recipient before HTTP. */
-    attachmentRegistrationIncarnation?: string;
     method: string;
     args: unknown[];
     sentAtMs: number;
@@ -640,19 +595,6 @@ interface TelegramBusForeignOwnedForwarderDeps<TMessage = unknown> {
     getForwardCommentBatchPosition?: (message: TMessage) => "comment" | "forward" | undefined;
     localProtocolIdentity?: TelegramBusProtocolIdentity;
     validateForwardOwnership?: (ownership: TelegramBusForwardOwnership) => boolean;
-    resolveInputCustodyReference?: (input: {
-        sourceUpdateId: number;
-        recipientBindingKey: string;
-    }) => {
-        sourceRecoveryKey: string;
-        source: {
-            updateId: number;
-            owner: {
-                acquisitionId: string;
-                handoffId?: string;
-            };
-        };
-    } | undefined;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
 export interface TelegramBusForwardOwnership {
@@ -729,26 +671,11 @@ export declare function rejectTelegramBusRequest(requestId: string, message: str
 export declare function createUnauthorizedBusAck(requestId: string): TelegramBusEnvelope;
 export declare function createTelegramBusLocalServer(deps: TelegramBusLocalServerDeps): TelegramBusLocalServer;
 export declare function sendTelegramBusLocalEnvelope(options: TelegramBusLocalClientOptions): Promise<TelegramBusEnvelope | undefined>;
+export declare function isTelegramBusGuardedCall(method: string, args: readonly unknown[], privateInput: boolean): boolean;
 /** Ordinary guarded call authority only; neither question membership nor Input receiver readiness. */
 export declare const TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY: "guarded-api-authority-v1";
 /** Existing registry incarnation, acknowledged independently of Artifact and matched by guarded API calls. */
 export declare const TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY: "api-registration-authority-v1";
-/** Private publication contract only; never add to production advertisement before input privacy readiness. */
-export declare const TELEGRAM_BUS_CAPABILITY_ATTACHMENT_PUBLICATION: "attachment-original-publication-v1";
-export declare const TELEGRAM_BUS_ATTACHMENT_PUBLICATION_RECEIPT: "__piTelegramAttachmentPublication";
-export interface TelegramBusAttachmentPublicationReceipt {
-    readonly version: 1;
-    readonly requestId: string;
-    readonly nonce: string;
-    readonly instanceId: string;
-    readonly registrationGeneration: string;
-    readonly registrationIncarnation: string;
-    readonly botId: number;
-    readonly messageId: number;
-    readonly target: Readonly<TelegramTarget>;
-}
-/** Private decoded-data evidence, not a receiver, source submission or business grant. */
-export declare function parseTelegramBusAttachmentPublicationReceipt(raw: unknown): Readonly<TelegramBusAttachmentPublicationReceipt> | undefined;
 export declare const TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT: "artifact-document-v1";
 export interface TelegramBusArtifactDocument {
     version: 1;

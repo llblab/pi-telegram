@@ -515,7 +515,7 @@ test("Forward ownership projects current protocol without caching it across regi
   const upgraded = Bus.createTelegramBusProtocolIdentity({
     runtimeBuild: "fixture-upgrade",
     capabilities: [Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
-      Bus.TELEGRAM_BUS_CAPABILITY_INPUT_CUSTODY_REFERENCE],
+      Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF],
   });
   registry.register({ ...registration, protocol: upgraded });
   const current = runtime.getForwardOwnership(7, 9)!;

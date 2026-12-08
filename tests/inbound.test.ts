@@ -14,6 +14,7 @@ import {
   clearTelegramInboundHandlers,
   processTelegramInboundHandlers,
   registerTelegramInboundHandler,
+  telegramInboundHandlerCanMatchAudio,
   telegramInboundHandlerMatchesFile,
 } from "../lib/inbound.ts";
 import {
@@ -46,6 +47,23 @@ test("Inbound handlers match MIME wildcards and Telegram file types", () => {
     false,
   );
   assert.equal(telegramInboundHandlerMatchesFile({}, voiceFile), true);
+});
+
+test("Inbound audio capability uses selectors rather than a fixed list of formats", () => {
+  for (const [selectors, expected] of [
+    [{ mime: "audio/flac" }, true],
+    [{ mime: "audio/L16;*" }, true],
+    [{ match: "*/opus" }, true],
+    [{ match: "*flac" }, true],
+    [{ type: "voice" }, true],
+    [{}, true],
+    [{ type: "photo", mime: "image/*" }, false],
+    [{ mime: "audiobook/*" }, false],
+    [{ mime: "*flac/archive" }, false],
+    [{ mime: "audio/*", output: "video-parts" }, false],
+  ] as const) {
+    assert.equal(telegramInboundHandlerCanMatchAudio(selectors), expected, JSON.stringify(selectors));
+  }
 });
 
 test("Inbound template handlers substitute paths without shell interpolation", async () => {
@@ -657,6 +675,27 @@ test("Inbound voice transcription providers handle voice files when no handler m
     dispose();
   }
 });
+
+for (const path of ["text", "audio", "STT provider"] as const) {
+  test(`Inbound ${path} stops fallback after execution authority is revoked`, async () => {
+    let current = true;
+    let calls = 0;
+    const register = path === "STT provider"
+      ? registerTelegramVoiceTranscriptionProvider
+      : (handler: () => Promise<string | undefined>) => registerTelegramInboundHandler(path, handler);
+    register(async () => { calls++; current = false; return undefined; });
+    register(async () => { calls++; return "must not run"; });
+
+    await assert.rejects(processTelegramInboundHandlers({
+      files: path === "text" ? [] : [{ path: "/tmp/derived-audio.wav", kind: "audio", mimeType: "audio/wav" }],
+      rawText: path === "text" ? "Video caption" : "",
+      cwd: "/tmp",
+      assertCurrent() { if (!current) throw new Error("Execution revoked"); },
+      async execCommand() { assert.fail("No configured handler"); },
+    }), /Execution revoked/);
+    assert.equal(calls, 1);
+  });
+}
 
 test("Inbound handlers take precedence over voice transcription providers", async () => {
   const dispose = registerTelegramVoiceTranscriptionProvider(

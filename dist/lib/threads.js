@@ -1286,7 +1286,6 @@ const WORKSPACE_SNAPSHOT_MAX_BYTES = 8 * WORKSPACE_RESTORE_MAX_BYTES;
 function parseWorkspaceRestore(value) {
     if (value === undefined)
         return undefined;
-    assertNoLegacyWorkspaceRestoreEntries(value);
     const temporary = restoreObject(value) ? value.temporaryThreads : undefined;
     const live = restoreObject(value) ? value.liveRebindings : undefined;
     if (!restoreObject(value) ||
@@ -1305,6 +1304,7 @@ function parseWorkspaceRestore(value) {
         !/^[a-f0-9]{64}$/u.test(value.tokenSha256) ||
         !restoreInteger(value.revision) ||
         !Array.isArray(value.operations) ||
+        value.operations.length !== 0 ||
         (temporary !== undefined &&
             (!Array.isArray(temporary) ||
                 temporary.length === 0 ||
@@ -1412,7 +1412,6 @@ function parseTopicTargetFile(value) {
         };
     }
     const file = value;
-    assertNoLegacyWorkspaceRestoreOperations(file);
     // The unpublished two-file draft is not migration or source-reconstruction authority.
     if ((file.workspaceRelocations !== undefined &&
         (!Array.isArray(file.workspaceRelocations) ||
@@ -1493,21 +1492,10 @@ function parseTopicTargetFile(value) {
             : [],
     };
 }
-function assertNoLegacyWorkspaceRestoreEntries(restore) {
-    if (restoreObject(restore) && Object.hasOwn(restore, "operations") &&
-        (!Array.isArray(restore.operations) || restore.operations.length !== 0))
-        throw new Error("Unresolved legacy Workspace Restore evidence; the runtime state was not reset or migrated.");
-}
-/** Detect retained legacy authority before canonical decoding or deciding whether damage permits a reset. */
-export function assertNoLegacyWorkspaceRestoreOperations(value) {
-    if (restoreObject(value))
-        assertNoLegacyWorkspaceRestoreEntries(value.workspaceRestore);
-}
 /** The unified section accepts only lossless current-format Workspace evidence, never tolerant legacy repair. */
 export function parseTelegramWorkspaceStateSection(value, profile) {
     if (value === undefined)
         return undefined;
-    assertNoLegacyWorkspaceRestoreOperations(value);
     if (!restoreObject(value) ||
         value.version !== 1 ||
         value.source !== "snapshot" ||
@@ -1693,6 +1681,987 @@ export function createTelegramWorkspaceRestoreResolver(deps) {
         return store;
     };
 }
+function createTelegramWorkspaceRestoreView(host, storageOptions) {
+    const path = host.getPath(), profile = host.activeProfile();
+    const now = storageOptions.getNowMs ?? Date.now;
+    const { profileName, tokenSha256, isCurrentScope, legacyPath, onPublicationBoundary, } = storageOptions;
+    if (host.consolidated && profileName !== profile)
+        throw new Error("Foreign Workspace Restore storage scope.");
+    const maxBytes = Math.min(storageOptions.maxBytes ?? WORKSPACE_RESTORE_MAX_BYTES, WORKSPACE_RESTORE_MAX_BYTES);
+    if (!restoreText(profileName) ||
+        !/^[a-f0-9]{64}$/u.test(tokenSha256) ||
+        !Number.isSafeInteger(maxBytes) ||
+        maxBytes <= 0)
+        throw new Error("Invalid Workspace Restore storage scope.");
+    const empty = {
+        version: 1,
+        profileName,
+        tokenSha256,
+        revision: 0,
+        operations: [],
+    };
+    let observed;
+    const currentScope = () => host.getPath() === path &&
+        (!host.consolidated || host.scopeMatches(path, profile)) &&
+        (isCurrentScope?.() ?? true) &&
+        (host.options.canPersist?.() ?? true);
+    const read = () => {
+        if (legacyPath) {
+            try {
+                lstatSync(legacyPath);
+                throw new Error("Unmigrated Workspace Restore file.");
+            }
+            catch (error) {
+                if (error.code !== "ENOENT")
+                    throw error;
+            }
+        }
+        const raw = host.readStoreSnapshot(path);
+        if (raw !== undefined && (!restoreObject(raw) || raw.version !== 1))
+            throw new Error("Invalid Workspace snapshot.");
+        const file = (raw ??
+            (host.consolidated
+                ? {
+                    version: 1,
+                    source: "snapshot",
+                    writtenAtMs: 0,
+                    bot: { threadMode: "unknown" },
+                    threads: [],
+                }
+                : { version: 1, records: [] }));
+        const state = parseTopicTargetFile(file).workspaceRestore;
+        if (state &&
+            (state.profileName !== profileName ||
+                state.tokenSha256 !== tokenSha256))
+            throw new Error("Invalid or foreign Workspace Restore evidence.");
+        if (observed) {
+            const reason = !state ? "missing-snapshot" :
+                state.revision < observed.revision ? "revision-regressed" :
+                    state.revision === observed.revision && !isDeepStrictEqual(state, observed) ? "same-revision-conflict" : undefined;
+            if (reason)
+                throw new TelegramWorkspaceRestoreEvidenceError(reason, observed.revision, state?.revision);
+        }
+        if (state && Buffer.byteLength(JSON.stringify(state)) > maxBytes)
+            throw new Error("Workspace Restore byte capacity reached.");
+        observed = structuredClone(state);
+        if (host.loadedScopeMatches(path))
+            host.observeWorkspaceRestore(state);
+        return { file, state: structuredClone(state ?? empty) };
+    };
+    const inspectTemporaryOwnership = (before, entry) => {
+        if (!["created", "orphan-cancelled"].includes(entry.phase) || !entry.target)
+            return { kind: "unknown" };
+        const file = parseTopicTargetFile(before.file);
+        // Normalization omissions never prove an unbound target.
+        for (const key of [
+            "threads",
+            "workspaceBindings",
+            "reservations",
+            "pendingProvisions",
+            "pendingCleanups",
+            "workspaceRetirements",
+        ]) {
+            const raw = before.file[key];
+            if ((key === "threads" && raw === undefined) ||
+                (raw !== undefined &&
+                    (!Array.isArray(raw) || raw.length !== (file[key]?.length ?? 0))))
+                throw new Error("Invalid temporary Thread target evidence.");
+        }
+        assertWorkspaceRestoreBindingProtection(file);
+        const target = entry.target;
+        const bindings = (file.workspaceBindings ?? []).filter((value) => targetMatches(value.target, target));
+        if (bindings.length === 1)
+            return { kind: "bound", binding: structuredClone(bindings[0]) };
+        if (bindings.length > 1 ||
+            file.threads.some((value) => targetMatches(value.target, target)) ||
+            file.reservations?.some((value) => targetMatches(value.target, target)) ||
+            // This exact created frame already proves a separately created routing tab (API ACK or authenticated
+            // implicit creation). An unlocated Workspace create is not its owner; keep that intent unresolved,
+            // but veto a concrete target collision. Generic unknown-target/Restore cleanup keeps its own guards.
+            file.pendingProvisions?.some((value) => value.target ? targetMatches(value.target, target) : entry.phase === "orphan-cancelled") ||
+            file.pendingCleanups?.some((value) => targetMatches(value.target, target)) ||
+            file.workspaceRetirements?.some((value) => targetMatches(value.binding.target, target)))
+            return { kind: "unknown" };
+        if (entry.phase === "orphan-cancelled") {
+            if ([...host.workspaceBindings.values(), ...host.records.values(), ...host.reservations, ...host.pendingCleanups].some(value => targetMatches(value.target, target)) || host.pendingProvisions.some(value => !value.target || targetMatches(value.target, target)) ||
+                host.workspaceRetirements.some(value => targetMatches(value.binding.target, target)))
+                return { kind: "unknown" };
+            if (before.state.liveRebindings?.some(value => targetMatches(value.request.target, target) ||
+                targetMatches(value.request.binding.target, target)))
+                return { kind: "unknown" };
+            for (const claim of host.workspaceClaims.values()) {
+                const matches = (file.workspaceBindings ?? []).filter(value => value.bindingKey === claim.identity.bindingKey);
+                if (matches.length !== 1 || ["cwd", "workspaceKey", "instanceSlot", "sessionId", "sessionKey", "slot"].some(key => matches[0][key] !== claim.identity[key]) || targetMatches(matches[0].target, target))
+                    return { kind: "unknown" };
+            }
+            return { kind: "unbound" };
+        }
+        return { kind: "temporary" };
+    };
+    const classifyTemporaryTarget = (before, entry) => entry.cleanupIssued
+        ? { kind: "unknown" }
+        : inspectTemporaryOwnership(before, entry);
+    const storage = {
+        read: () => read().state,
+        async relocate(input, isCurrent) {
+            if (!currentScope() || !isCurrent())
+                return false;
+            const intent = structuredClone(input);
+            if (!currentScope() ||
+                !isCurrent() ||
+                intent.revision !== 0 ||
+                !isWorkspaceLiveRebindIntent(intent) ||
+                intent.phase !== "rebound")
+                return false;
+            const state = read().state;
+            if (protectedLiveRebindOldTargets(state).some(old => targetMatches(old, intent.request.binding.target) || targetMatches(old, intent.request.target)))
+                return false;
+            if (pendingWorkspaceRelocationRequests(state).some((request) => workspaceRestoresConflict(request, intent.request)) ||
+                state.liveRebindings?.some((value) => value.request.operationId === intent.request.operationId))
+                return false;
+            if (state.revision === Number.MAX_SAFE_INTEGER)
+                throw new Error("Workspace Restore revision exhausted.");
+            const pendingLive = (state.liveRebindings ?? []).filter(retainLiveRebind);
+            if (pendingLive.length >= 26)
+                throw new Error("Workspace Restore operation capacity reached.");
+            const restore = {
+                ...state,
+                revision: state.revision + 1,
+                liveRebindings: [...pendingLive, intent],
+            };
+            const target = intent.request.target;
+            const temporary = state.temporaryThreads?.find((entry) => (entry.phase !== "orphan-cancelled" || entry.cleanupIssued) && !!entry.target && targetMatches(entry.target, target));
+            if (temporary &&
+                (temporary.cleanupIssued ||
+                    !isTemporaryThreadRestore(temporary, [intent])))
+                return false;
+            // Binding consumes the chooser frame, not its journal inputs or another recipient's custody.
+            const remaining = state.temporaryThreads?.filter((entry) => entry.phase === "orphan-cancelled" || !entry.target || !targetMatches(entry.target, target));
+            if (remaining?.length)
+                restore.temporaryThreads = remaining;
+            else
+                delete restore.temporaryThreads;
+            const request = intent.request;
+            return host.persistSnapshot({
+                kind: "live-rebind",
+                binding: request.binding,
+                owner: request.owner,
+                target: { ...request.binding.target },
+                nextTarget: { ...request.target },
+                restore,
+                maxBytes,
+                onPublicationBoundary,
+                isCurrent: () => currentScope() && isCurrent(),
+            });
+        },
+        update(expectedInput, nextInput, isCurrent) {
+            const expected = structuredClone(expectedInput), next = structuredClone(nextInput);
+            if (!currentScope() || !isCurrent())
+                return false;
+            if (expected.revision === Number.MAX_SAFE_INTEGER)
+                throw new Error("Workspace Restore revision exhausted.");
+            if (next.profileName !== profileName ||
+                next.tokenSha256 !== tokenSha256 ||
+                next.revision !== expected.revision + 1 ||
+                !parseWorkspaceRestore(next))
+                throw new Error("Invalid Workspace Restore publication.");
+            if (Buffer.byteLength(JSON.stringify(next)) > maxBytes)
+                throw new Error("Workspace Restore byte capacity reached.");
+            if (!host.workspaceIO)
+                mkdirSync(dirname(path), { recursive: true });
+            let committedBefore;
+            let committedAfter;
+            const committed = host.withStoreTransaction(path, () => {
+                const before = read();
+                if (!isDeepStrictEqual(before.state, expected) ||
+                    !currentScope() ||
+                    !isCurrent())
+                    return false;
+                for (const entry of next.temporaryThreads ?? []) {
+                    const prior = expected.temporaryThreads?.find((value) => value.token === entry.token);
+                    if (!prior &&
+                        entry.phase === "created" &&
+                        classifyTemporaryTarget(before, entry).kind !== "temporary")
+                        return false;
+                    if (!prior && entry.phase === "orphan-cancelled" &&
+                        classifyTemporaryTarget(before, entry).kind !== "unbound")
+                        return false;
+                    if (!entry.cleanupIssued) {
+                        if (prior?.cleanupIssued && (!isTelegramTemporaryThreadForwardResolved(prior) ||
+                            inspectTemporaryOwnership(before, prior).kind !== "temporary"))
+                            return false;
+                        continue;
+                    }
+                    if (!prior?.cleanupIssued &&
+                        (!prior ||
+                            classifyTemporaryTarget(before, prior).kind !== (prior.phase === "orphan-cancelled" ? "unbound" : "temporary")))
+                        return false;
+                }
+                assertWorkspaceRestoreBindingProtection(before.file);
+                const provisions = parseTopicTargetFile(before.file).pendingProvisions ?? [];
+                host.assertRestoreRecoveryProtection(path, provisioningProtectionIntents(before.state), provisions);
+                const after = { ...before.file, workspaceRestore: next };
+                // New temporary targets must be checked against the file they will be published into.
+                assertWorkspaceRestoreBindingProtection(parseTopicTargetFile(after));
+                const content = JSON.stringify(after);
+                if (Buffer.byteLength(content) > WORKSPACE_SNAPSHOT_MAX_BYTES)
+                    throw new Error("Workspace snapshot byte capacity reached.");
+                if (host.workspaceIO) {
+                    if (!host.workspaceFrame || !currentScope() || !isCurrent())
+                        return false;
+                    host.assertRestoreRecoveryProtection(path, [...provisioningProtectionIntents(before.state), ...provisioningProtectionIntents(next)], provisions);
+                    committedBefore = before;
+                    committedAfter = JSON.parse(content);
+                    host.workspaceFrame.value = committedAfter;
+                    return true;
+                }
+                const temporary = `${path}.${randomUUID()}.tmp`;
+                try {
+                    writeFileSync(temporary, content, {
+                        encoding: "utf8",
+                        flag: "wx",
+                        mode: 0o600,
+                    });
+                    onPublicationBoundary?.("after-write-before-rename");
+                    let published = false;
+                    const publish = () => {
+                        if (!currentScope() || !isCurrent())
+                            return;
+                        if (!isDeepStrictEqual(read().file, before.file))
+                            throw new Error("Workspace Restore evidence changed before publication.");
+                        host.assertRestoreRecoveryProtection(path, [...provisioningProtectionIntents(before.state), ...provisioningProtectionIntents(next)], provisions);
+                        if (!currentScope() || !isCurrent())
+                            return;
+                        replaceTelegramWorkspaceFile(temporary, path);
+                        observed = structuredClone(next);
+                        // A read-only Restore view must never bless a stale binding/owner projection.
+                        if (host.loadedPath === path &&
+                            isDeepStrictEqual(host.workspaceRestore, before.file.workspaceRestore))
+                            host.workspaceRestore = structuredClone(next);
+                        host.mutationRevision += 1;
+                        published = true;
+                        onPublicationBoundary?.("after-rename");
+                    };
+                    const owned = host.commitPersist
+                        ? host.commitPersist(publish)
+                        : (publish(), true);
+                    return owned && published;
+                }
+                finally {
+                    try {
+                        unlinkSync(temporary);
+                    }
+                    catch (error) {
+                        if (error.code !== "ENOENT")
+                            throw error;
+                    }
+                }
+            }, {
+                isCurrent: () => currentScope() && isCurrent(),
+                onPublicationBoundary: (boundary) => {
+                    if (boundary !== "before-write")
+                        onPublicationBoundary?.(boundary);
+                },
+            });
+            if (host.workspaceIO && committed && committedBefore && committedAfter) {
+                observed = structuredClone(next);
+                if (host.loadedScopeMatches(path) &&
+                    isDeepStrictEqual(host.workspaceRestore, committedBefore.file.workspaceRestore))
+                    host.workspaceRestore = structuredClone(next);
+                if (isDeepStrictEqual(host.observedWorkspaceSemantic, getTelegramStateSemanticSnapshot(committedBefore.file)))
+                    host.observedWorkspaceSemantic =
+                        getTelegramStateSemanticSnapshot(committedAfter);
+                host.mutationRevision += 1;
+            }
+            return committed;
+        },
+    };
+    const mutate = (authority, change) => {
+        if (!authority.isCurrent())
+            return undefined;
+        const executor = structuredClone(authority.executor);
+        const operator = authority.operatorUserId;
+        if (!isTelegramWorkspaceRestoreExecutor(executor) ||
+            !restoreInteger(operator))
+            return undefined;
+        const current = () => authority.isCurrent() &&
+            authority.operatorUserId === operator &&
+            isDeepStrictEqual(authority.executor, executor);
+        const before = storage.read();
+        const file = structuredClone(before);
+        const operation = change(file, executor, operator);
+        if (!operation || !current())
+            return undefined;
+        if (isDeepStrictEqual(file, before))
+            return structuredClone(operation);
+        if (file.revision === Number.MAX_SAFE_INTEGER)
+            throw new Error("Workspace Restore revision exhausted.");
+        file.revision += 1;
+        return storage.update(before, file, current)
+            ? structuredClone(operation)
+            : undefined;
+    };
+    const advanceTemporary = (expected, authority, change, adopt = false) => mutate(authority, (file, executor, operator) => {
+        const entry = file.temporaryThreads?.find((value) => isDeepStrictEqual(value, expected));
+        if (!entry ||
+            entry.phase === "orphan-cancelled" ||
+            entry.operatorUserId !== operator ||
+            (!adopt && !isDeepStrictEqual(entry.executor, executor)))
+            return undefined;
+        const changed = change(entry, file, executor);
+        if (!changed)
+            return undefined;
+        if (changed === "unchanged")
+            return entry;
+        if (entry.revision === Number.MAX_SAFE_INTEGER)
+            throw new Error("Workspace Restore operation revision exhausted.");
+        const at = now();
+        if (!restoreInteger(at))
+            throw new Error("Invalid Workspace Restore clock.");
+        entry.executor = executor;
+        entry.revision += 1;
+        entry.updatedAtMs = Math.max(at, entry.updatedAtMs);
+        return entry;
+    });
+    return {
+        listLiveRebindings: () => structuredClone(storage.read().liveRebindings ?? []),
+        async commitLiveRebind(requestInput, recipientInput, authority, options) {
+            const request = structuredClone(requestInput), recipient = structuredClone(recipientInput);
+            const executor = structuredClone(authority.executor), operatorUserId = authority.operatorUserId;
+            const current = () => currentScope() &&
+                authority.isCurrent() &&
+                authority.operatorUserId === operatorUserId &&
+                isDeepStrictEqual(authority.executor, executor);
+            const at = now();
+            const intent = {
+                kind: "live-rebind",
+                request,
+                recipient,
+                executor,
+                operatorUserId,
+                revision: 0,
+                createdAtMs: at,
+                updatedAtMs: at,
+                phase: "rebound",
+                ...(options?.holdInput ? { inputRelease: "held" } : {}),
+            };
+            if (!current() || !isWorkspaceLiveRebindIntent(intent))
+                return undefined;
+            const retained = () => {
+                if (!current())
+                    return undefined;
+                const value = storage
+                    .read()
+                    .liveRebindings?.find((value) => value.request.operationId === request.operationId);
+                return value &&
+                    isDeepStrictEqual(value.request, request) &&
+                    isDeepStrictEqual(value.recipient, recipient) &&
+                    isDeepStrictEqual(value.executor, executor) &&
+                    value.operatorUserId === operatorUserId &&
+                    (value.inputRelease !== undefined) === (options?.holdInput === true)
+                    ? structuredClone(value)
+                    : undefined;
+            };
+            const existing = retained();
+            if (existing)
+                return existing;
+            let failure;
+            try {
+                await storage.relocate(intent, current);
+            }
+            catch (error) {
+                failure = { error };
+            }
+            if (!current())
+                return undefined;
+            const committed = retained();
+            if (!committed && failure)
+                throw failure.error;
+            return committed;
+        },
+        advanceLiveRebind(expected, step, authority) {
+            return mutate(authority, (file, executor, operator) => {
+                const index = file.liveRebindings?.findIndex((value) => value.request.operationId === expected.request.operationId) ?? -1;
+                const entry = file.liveRebindings?.[index];
+                if (!entry ||
+                    !isDeepStrictEqual(entry, expected) ||
+                    entry.operatorUserId !== operator ||
+                    (entry.phase === "finished" && step !== "issue-input" && step !== "accept-input"))
+                    return undefined;
+                const issuing = step === "release" || step === "issue-cleanup" || step === "issue-input" || step === "accept-input" || step === "protect-old-target";
+                if ((issuing || step === "confirmed") &&
+                    !isDeepStrictEqual(entry.executor, executor))
+                    return undefined;
+                let next;
+                if (step === "issue-input" || step === "accept-input") {
+                    if (!["released", "finished"].includes(entry.phase) || entry.cleanup === "issued" || entry.inputRelease !== (step === "issue-input" ? "held" : "issued"))
+                        return undefined;
+                    next = { ...entry, inputRelease: step === "issue-input" ? "issued" : "accepted" };
+                }
+                else if (step === "protect-old-target") {
+                    if (entry.phase !== "released" || entry.cleanup !== undefined || entry.inputRelease !== "held")
+                        return undefined;
+                    next = { ...entry, phase: "finished", cleanup: "not-issued", oldTargetProtected: true };
+                }
+                else if (step === "release") {
+                    if (entry.phase !== "rebound")
+                        return undefined;
+                    next = { ...entry, phase: "released" };
+                }
+                else if (step === "issue-cleanup") {
+                    if (entry.phase !== "released" || entry.cleanup !== undefined)
+                        return undefined;
+                    next = { ...entry, cleanup: "issued" };
+                }
+                else {
+                    if ((step === "confirmed" || step === "unknown") &&
+                        (entry.phase !== "released" || entry.cleanup !== "issued"))
+                        return undefined;
+                    if (step === "not-issued" && entry.cleanup !== undefined)
+                        return undefined;
+                    next = { ...entry, phase: "finished", cleanup: step };
+                }
+                if (entry.revision === Number.MAX_SAFE_INTEGER)
+                    throw new Error("Workspace live rebinding revision exhausted.");
+                const at = now();
+                if (!restoreInteger(at))
+                    throw new Error("Invalid Workspace live rebinding clock.");
+                next.revision += 1;
+                next.updatedAtMs = Math.max(at, next.updatedAtMs);
+                if (!isWorkspaceLiveRebindIntent(next))
+                    return undefined;
+                file.liveRebindings[index] = next;
+                return next;
+            });
+        },
+        inspectTemporaryThreadTarget(expected, authority) {
+            const executor = structuredClone(authority.executor), operator = authority.operatorUserId;
+            const current = () => currentScope() &&
+                authority.isCurrent() &&
+                authority.operatorUserId === operator &&
+                isDeepStrictEqual(authority.executor, executor);
+            if (!isTelegramWorkspaceRestoreExecutor(executor) ||
+                !restoreInteger(operator) ||
+                !current())
+                return undefined;
+            return host.withStoreTransaction(path, () => {
+                if (!current())
+                    return undefined;
+                const before = read(), entry = before.state.temporaryThreads?.find((value) => isDeepStrictEqual(value, expected));
+                if (!entry || entry.operatorUserId !== operator || !current())
+                    return undefined;
+                const result = classifyTemporaryTarget(before, entry);
+                return current() ? result : undefined;
+            });
+        },
+        isTemporaryThreadCleanupCurrent(expected, authority) {
+            const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration;
+            const orphan = expected.phase === "orphan-cancelled";
+            if (orphan && (!expected.orphanCancellation || generation !== expected.orphanCancellation.sessionGeneration ||
+                executor.instanceId !== expected.orphanCancellation.executor.instanceId))
+                return false;
+            const current = () => currentScope() &&
+                authority.isCurrent() &&
+                authority.operatorUserId === operator &&
+                (!orphan || authority.sessionGeneration === generation) &&
+                isDeepStrictEqual(authority.executor, executor);
+            if (!expected.cleanupIssued ||
+                expected.operatorUserId !== operator ||
+                !isDeepStrictEqual(expected.executor, executor) ||
+                !isTelegramWorkspaceRestoreExecutor(executor) ||
+                !restoreInteger(operator) ||
+                !current())
+                return false;
+            return host.withStoreTransaction(path, () => {
+                if (!current())
+                    return false;
+                const before = read(), entry = before.state.temporaryThreads?.find((value) => isDeepStrictEqual(value, expected));
+                return (!!entry &&
+                    inspectTemporaryOwnership(before, entry).kind === (orphan ? "unbound" : "temporary") &&
+                    (!orphan || authority.sessionGeneration === generation) &&
+                    current());
+            });
+        },
+        listTemporaryThreads: () => structuredClone(storage.read().temporaryThreads ?? []),
+        reserveTemporaryThread(sourceInput, token, authority, groupInput) {
+            const source = structuredClone(sourceInput);
+            const group = groupInput
+                ? structuredClone(groupInput)
+                : {
+                    journalBindingKey: source.journalBindingKey,
+                    updateIds: [source.updateId],
+                };
+            if (!isTemporaryThreadInput(group) ||
+                group.journalBindingKey !== source.journalBindingKey ||
+                Math.min(...group.updateIds) !== source.updateId)
+                return undefined;
+            let reserved = false;
+            const entry = mutate(authority, (file, executor, operator) => {
+                const entries = file.temporaryThreads ?? [];
+                const existing = entries.find((value) => value.source.journalBindingKey === source.journalBindingKey &&
+                    value.source.updateId === source.updateId);
+                // A retained entry proves an earlier attempt; it is never a license for another creation.
+                if (existing)
+                    return existing.operatorUserId === operator
+                        ? existing
+                        : undefined;
+                const at = now();
+                if (!restoreInteger(at))
+                    throw new Error("Invalid Workspace Restore clock.");
+                const next = {
+                    source,
+                    inputs: [group],
+                    operatorUserId: operator,
+                    executor,
+                    token,
+                    phase: "creating",
+                    forwardProtocol: "one-shot-v1",
+                    revision: 0,
+                    createdAtMs: at,
+                    updatedAtMs: at,
+                };
+                if (!isTemporaryThreadEntry(next) ||
+                    entries.some((value) => value.token === token ||
+                        getTelegramTemporaryThreadInputs(value).some((input) => input.journalBindingKey === source.journalBindingKey &&
+                            input.updateIds.some((id) => group.updateIds.includes(id)))))
+                    return undefined;
+                if (entries.length >= TEMPORARY_THREAD_CAPACITY)
+                    throw new Error("Temporary Thread capacity reached.");
+                file.temporaryThreads = [...entries, next];
+                reserved = true;
+                return next;
+            });
+            return entry ? { reserved, entry } : undefined;
+        },
+        registerImplicitTemporaryThread(inputValue, targetInput, token, authority) {
+            const input = structuredClone(inputValue), target = {
+                chatId: targetInput.chatId,
+                threadId: targetInput.threadId,
+            };
+            if (!isTemporaryThreadInput(input) ||
+                !Number.isSafeInteger(target.threadId) ||
+                target.threadId <= 0)
+                return undefined;
+            return mutate(authority, (file, executor, operator) => {
+                const entries = file.temporaryThreads ?? [];
+                if (target.chatId !== operator ||
+                    entries.some((value) => value.token === token ||
+                        (value.target && targetMatches(value.target, target)) ||
+                        getTelegramTemporaryThreadInputs(value).some((other) => other.journalBindingKey === input.journalBindingKey &&
+                            other.updateIds.some((id) => input.updateIds.includes(id)))))
+                    return undefined;
+                const at = now();
+                if (!restoreInteger(at))
+                    throw new Error("Invalid Workspace Restore clock.");
+                const entry = {
+                    source: {
+                        journalBindingKey: input.journalBindingKey,
+                        updateId: input.updateIds[0],
+                    },
+                    inputs: [input],
+                    target,
+                    operatorUserId: operator,
+                    executor,
+                    token,
+                    phase: "created",
+                    forwardProtocol: "one-shot-v1",
+                    revision: 0,
+                    createdAtMs: at,
+                    updatedAtMs: at,
+                };
+                if (!isTemporaryThreadEntry(entry))
+                    return undefined;
+                if (entries.length >= TEMPORARY_THREAD_CAPACITY)
+                    throw new Error("Temporary Thread capacity reached.");
+                file.temporaryThreads = [...entries, entry];
+                return entry;
+            });
+        },
+        registerCancelledOrphanThread(inputValue, targetValue, token, authority, inspect, supersededValue) {
+            const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration, originalCurrent = authority.isCurrent;
+            let lost = false;
+            const owned = () => {
+                if (lost)
+                    return false;
+                if (authority.isCurrent !== originalCurrent || !originalCurrent() ||
+                    authority.operatorUserId !== operator || authority.sessionGeneration !== generation ||
+                    !isDeepStrictEqual(authority.executor, executor))
+                    lost = true;
+                return !lost;
+            };
+            const input = structuredClone(inputValue), target = structuredClone(targetValue), superseded = supersededValue === undefined ? undefined : structuredClone(supersededValue);
+            if (!owned() || !restoreInteger(generation) || !isTelegramWorkspaceRestoreExecutor(executor) ||
+                !restoreInteger(operator) || operator <= 0 || typeof inspect !== "function")
+                return undefined;
+            if (!isTemporaryThreadInput(input) || target.chatId !== operator ||
+                !Number.isSafeInteger(target.threadId) || target.threadId <= 0 || !/^[a-f0-9]{32}$/u.test(token))
+                return undefined;
+            if (superseded && (!isTemporaryThreadEntry(superseded) || superseded.phase !== "orphan-cancelled" ||
+                superseded.cleanupIssued || superseded.operatorUserId !== operator || !targetMatches(superseded.target, target) ||
+                superseded.token === token || superseded.executor.instanceId !== executor.instanceId ||
+                superseded.orphanCancellation.executor.instanceId !== executor.instanceId ||
+                superseded.orphanCancellation.sessionGeneration >= generation ||
+                getTelegramTemporaryThreadInputs(superseded).some(group => group.journalBindingKey === input.journalBindingKey &&
+                    group.updateIds.some(id => input.updateIds.includes(id)))))
+                return undefined;
+            const observe = () => inspectCancelledOrphanOriginals(input, target, operator, id => inspect(id, input.journalBindingKey), owned);
+            const previousOriginals = () => superseded && inspectCancelledOrphanOriginals(getTelegramTemporaryThreadInputs(superseded)[0], target, operator, id => inspect(id, superseded.source.journalBindingKey), owned);
+            const originals = observe();
+            if (!originals || superseded && (originals.some(value => superseded.orphanCancellation.originals.some(old => old.messageId === value.messageId)) ||
+                !isDeepStrictEqual(previousOriginals(), superseded.orphanCancellation.originals)) || !owned())
+                return undefined;
+            const at = now();
+            if (!restoreInteger(at))
+                throw new Error("Invalid Workspace Restore clock.");
+            const candidate = { source: { journalBindingKey: input.journalBindingKey, updateId: input.updateIds[0] },
+                inputs: [input], cancelledInputs: [input], target, operatorUserId: operator, executor, token,
+                phase: "orphan-cancelled", orphanCancellation: { executor, sessionGeneration: generation, originals },
+                revision: 0, createdAtMs: at, updatedAtMs: at };
+            if (!isTemporaryThreadEntry(candidate))
+                return undefined;
+            const current = () => {
+                if (!owned())
+                    return false;
+                if (!isDeepStrictEqual(observe(), originals) || superseded && !isDeepStrictEqual(previousOriginals(), superseded.orphanCancellation.originals) || !owned()) {
+                    lost = true;
+                    return false;
+                }
+                const snapshot = read(), entries = snapshot.state.temporaryThreads ?? [];
+                if (classifyTemporaryTarget(snapshot, candidate).kind !== "unbound" || superseded && !entries.some(value => isDeepStrictEqual(value, superseded) || isDeepStrictEqual(value, candidate)))
+                    lost = true;
+                return !lost;
+            };
+            const entry = mutate({ ...authority, isCurrent: current }, (file) => {
+                const entries = file.temporaryThreads ?? [], existing = entries.find(value => value.source.journalBindingKey === input.journalBindingKey && value.source.updateId === input.updateIds[0]);
+                if (existing)
+                    return isDeepStrictEqual({ ...candidate, revision: existing.revision,
+                        createdAtMs: existing.createdAtMs, updatedAtMs: existing.updatedAtMs }, existing) ? existing : undefined;
+                const previousIndex = superseded ? entries.findIndex(value => isDeepStrictEqual(value, superseded)) : -1;
+                if (superseded && previousIndex < 0)
+                    return undefined;
+                if (entries.some((value, index) => index !== previousIndex && (value.token === token || value.target && targetMatches(value.target, target) ||
+                    getTelegramTemporaryThreadInputs(value).some(other => other.journalBindingKey === input.journalBindingKey &&
+                        other.updateIds.some(id => input.updateIds.includes(id))))))
+                    return undefined;
+                if (previousIndex >= 0)
+                    entries.splice(previousIndex, 1, candidate);
+                else {
+                    if (entries.length >= TEMPORARY_THREAD_CAPACITY)
+                        throw new Error("Temporary Thread capacity reached.");
+                    file.temporaryThreads = [...entries, candidate];
+                }
+                return candidate;
+            });
+            return entry && current() ? entry : undefined;
+        },
+        acknowledgeTemporaryThread(expected, targetInput, authority) {
+            const target = {
+                chatId: targetInput.chatId,
+                threadId: targetInput.threadId,
+            };
+            return advanceTemporary(expected, authority, (entry, file) => {
+                if (entry.phase !== "creating" ||
+                    target.chatId !== entry.operatorUserId ||
+                    !Number.isSafeInteger(target.threadId) ||
+                    target.threadId <= 0 ||
+                    file.temporaryThreads.some((value) => !!value.target && targetMatches(value.target, target)))
+                    return false;
+                entry.phase = "created";
+                entry.target = target;
+                return true;
+            });
+        },
+        adoptTemporaryThread(expected, authority) {
+            return advanceTemporary(expected, authority, (entry, _file, executor) => !isDeepStrictEqual(entry.executor, executor), true);
+        },
+        recordTemporaryThreadInput(expected, inputValue, authority) {
+            const input = structuredClone(inputValue);
+            if (!isTemporaryThreadInput(input))
+                return undefined;
+            return advanceTemporary(expected, authority, (entry, file) => {
+                if (entry.phase !== "created" ||
+                    input.journalBindingKey !== entry.source.journalBindingKey)
+                    return false;
+                const inputs = getTelegramTemporaryThreadInputs(entry);
+                if (inputs.some((value) => isDeepStrictEqual(value, input)))
+                    return "unchanged";
+                if (entry.cleanupIssued ||
+                    inputs.some((value) => value.updateIds.some((id) => input.updateIds.includes(id))) ||
+                    file.temporaryThreads.some((value) => value !== entry &&
+                        getTelegramTemporaryThreadInputs(value).some((other) => other.journalBindingKey === input.journalBindingKey &&
+                            other.updateIds.some((id) => input.updateIds.includes(id)))))
+                    return false;
+                if (inputs.length >= TEMPORARY_THREAD_INPUT_CAPACITY)
+                    throw new Error("Temporary Thread input capacity reached.");
+                entry.inputs = [...inputs, input];
+                return true;
+            });
+        },
+        recordTemporaryThreadInputCancellation(expected, inputValue, authority, inspect) {
+            const input = structuredClone(inputValue);
+            if (!isTemporaryThreadInput(input) || typeof inspect !== "function")
+                return undefined;
+            const operatorUserId = authority.operatorUserId, executor = structuredClone(authority.executor);
+            const owned = () => authority.isCurrent() &&
+                authority.operatorUserId === operatorUserId &&
+                isDeepStrictEqual(authority.executor, executor);
+            // Every publication fence observes retained proof again; neither cached cancellation nor absence suffices.
+            const current = () => owned() &&
+                input.updateIds.every((updateId) => {
+                    const evidence = inspect(updateId);
+                    return (evidence?.journalBindingKey === input.journalBindingKey &&
+                        evidence.updateId === updateId &&
+                        evidence.operatorAuthorityId ===
+                            `telegram-owner:${operatorUserId}`);
+                }) &&
+                owned();
+            const recorded = advanceTemporary(expected, { ...authority, isCurrent: current }, (entry) => {
+                if (!isTemporaryThreadInputAdvanceable(entry, input))
+                    return false;
+                const cancelled = entry.cancelledInputs ?? [];
+                if (cancelled.some((candidate) => isDeepStrictEqual(candidate, input)))
+                    return "unchanged";
+                if (entry.completedInputs?.some((candidate) => isDeepStrictEqual(candidate, input)) ||
+                    entry.forwardedInputs?.some((candidate) => isDeepStrictEqual(candidate, input)))
+                    return false;
+                entry.cancelledInputs = [...cancelled, input];
+                return true;
+            });
+            return recorded && current() ? recorded : undefined;
+        },
+        recordTemporaryThreadInputExpiry(expected, inputValue, authority, inspect) {
+            const input = structuredClone(inputValue);
+            if (!isTemporaryThreadInput(input) || typeof inspect !== "function")
+                return undefined;
+            const operator = authority.operatorUserId, executor = structuredClone(authority.executor);
+            const bound = classifyTemporaryTarget(read(), expected).kind === "bound";
+            const current = () => authority.isCurrent() &&
+                authority.operatorUserId === operator &&
+                isDeepStrictEqual(authority.executor, executor) &&
+                input.updateIds.every((updateId) => {
+                    const evidence = inspect(updateId);
+                    return (evidence?.journalBindingKey === input.journalBindingKey &&
+                        evidence.updateId === updateId &&
+                        evidence.operatorAuthorityId === `telegram-owner:${operator}`);
+                }) &&
+                authority.isCurrent();
+            return advanceTemporary(expected, { ...authority, isCurrent: current }, (entry, file) => {
+                if (entry.phase !== "created" ||
+                    !getTelegramTemporaryThreadInputs(entry).some((value) => isDeepStrictEqual(value, input)) ||
+                    entry.completedInputs?.some((value) => isDeepStrictEqual(value, input)))
+                    return false;
+                const cancelled = entry.cancelledInputs ?? [];
+                if (cancelled.some((value) => isDeepStrictEqual(value, input)))
+                    return "unchanged";
+                // Once bound, this is no longer a disposable tab. Forget its temporary frame, not the binding or other journal sources.
+                if (bound) {
+                    file.temporaryThreads = file.temporaryThreads?.filter((value) => value !== entry);
+                    if (!file.temporaryThreads?.length)
+                        delete file.temporaryThreads;
+                    return true;
+                }
+                const forwarded = entry.forwardedInputs?.filter((value) => !isDeepStrictEqual(value, input));
+                if (forwarded?.length)
+                    entry.forwardedInputs = forwarded;
+                else
+                    delete entry.forwardedInputs;
+                entry.cancelledInputs = [...cancelled, input];
+                return true;
+            });
+        },
+        recordTemporaryThreadForwardIssued(expected, inputValue, authority) {
+            const input = structuredClone(inputValue);
+            if (!isTemporaryThreadInput(input))
+                return undefined;
+            return advanceTemporary(expected, authority, (entry) => {
+                if (!isTemporaryThreadInputAdvanceable(entry, input) ||
+                    [
+                        ...(entry.cancelledInputs ?? []),
+                        ...(entry.completedInputs ?? []),
+                        ...(entry.forwardedInputs ?? []),
+                    ].some((candidate) => isDeepStrictEqual(candidate, input)))
+                    return false;
+                entry.forwardedInputs = [...(entry.forwardedInputs ?? []), input];
+                return true;
+            });
+        },
+        recordTemporaryThreadInputCompletion(expected, inputValue, authority) {
+            const input = structuredClone(inputValue);
+            if (!isTemporaryThreadInput(input))
+                return undefined;
+            return advanceTemporary(expected, authority, (entry) => {
+                if (!isTemporaryThreadInputAdvanceable(entry, input) ||
+                    entry.cancelledInputs?.some((candidate) => isDeepStrictEqual(candidate, input)))
+                    return false;
+                const completed = entry.completedInputs ?? [];
+                if (completed.some((candidate) => isDeepStrictEqual(candidate, input)))
+                    return "unchanged";
+                entry.completedInputs = [...completed, input];
+                return true;
+            });
+        },
+        issueCancelledOrphanThreadCleanup(expectedValue, authority, inspect) {
+            const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration, originalCurrent = authority.isCurrent;
+            let lost = false;
+            const owned = () => {
+                if (lost)
+                    return false;
+                if (authority.isCurrent !== originalCurrent || !originalCurrent() || authority.operatorUserId !== operator ||
+                    authority.sessionGeneration !== generation || !isDeepStrictEqual(authority.executor, executor))
+                    lost = true;
+                return !lost;
+            };
+            if (!owned() || !isTelegramWorkspaceRestoreExecutor(executor) || !restoreInteger(operator))
+                return undefined;
+            const expected = structuredClone(expectedValue), origin = expected.orphanCancellation;
+            if (!isTemporaryThreadEntry(expected) || expected.phase !== "orphan-cancelled" || expected.cleanupIssued || !expected.target || !origin ||
+                !restoreInteger(generation) || generation !== origin.sessionGeneration || origin.executor.instanceId !== executor.instanceId ||
+                expected.operatorUserId !== operator || typeof inspect !== "function")
+                return undefined;
+            if (expected.revision === Number.MAX_SAFE_INTEGER)
+                throw new Error("Workspace Restore operation revision exhausted.");
+            const at = now();
+            if (!restoreInteger(at))
+                throw new Error("Invalid Workspace Restore clock.");
+            const issued = { ...expected, cleanupIssued: true, executor,
+                revision: expected.revision + 1, updatedAtMs: Math.max(at, expected.updatedAtMs) };
+            const current = () => {
+                if (!owned())
+                    return false;
+                const before = read(), retained = before.state.temporaryThreads?.find(value => value.token === expected.token);
+                if ((!isDeepStrictEqual(retained, expected) && !isDeepStrictEqual(retained, issued)) ||
+                    !isDeepStrictEqual(inspectCancelledOrphanOriginals(expected.inputs[0], expected.target, operator, inspect, owned), origin.originals) ||
+                    !owned() || inspectTemporaryOwnership(read(), expected).kind !== "unbound")
+                    lost = true;
+                return !lost && owned();
+            };
+            const entry = mutate({ ...authority, isCurrent: current }, (file) => {
+                const index = file.temporaryThreads?.findIndex(value => isDeepStrictEqual(value, expected)) ?? -1;
+                if (index < 0)
+                    return undefined;
+                file.temporaryThreads[index] = issued;
+                return issued;
+            });
+            return entry && current() ? { issued: true, entry } : undefined;
+        },
+        issueTemporaryThreadCleanup(expected, authority) {
+            const entry = advanceTemporary(expected, authority, (value) => {
+                if (value.phase !== "created" ||
+                    value.cleanupIssued ||
+                    !isTelegramTemporaryThreadFullyResolved(value))
+                    return false;
+                value.cleanupIssued = true;
+                return true;
+            });
+            if (!entry)
+                return undefined;
+            if (!isTelegramTemporaryThreadForwardResolved(entry))
+                return { issued: true, entry };
+            const issued = structuredClone(entry);
+            const originalAuthority = { ...authority, executor: structuredClone(authority.executor) };
+            let spent = false;
+            return { issued: true, entry, withdrawUnsent() {
+                    if (spent)
+                        return;
+                    spent = true;
+                    // This closure only exists for the acknowledged issuance, never for a cold or adopted frame.
+                    advanceTemporary(issued, originalAuthority, value => {
+                        delete value.cleanupIssued;
+                        return true;
+                    });
+                } };
+        },
+        retireCancelledOrphanThread(expectedValue, completionValue, authority) {
+            const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration, originalCurrent = authority.isCurrent;
+            const expected = structuredClone(expectedValue), completion = structuredClone(completionValue), origin = expected.orphanCancellation;
+            let lost = false;
+            const current = () => {
+                lost ||= authority.isCurrent !== originalCurrent || !originalCurrent() || authority.operatorUserId !== operator ||
+                    authority.sessionGeneration !== generation || !isDeepStrictEqual(authority.executor, executor);
+                return !lost;
+            };
+            if (expected.phase !== "orphan-cancelled" || !expected.cleanupIssued || !origin ||
+                completion.kind !== "confirmed" || !isDeepStrictEqual(completion.target, expected.target) ||
+                origin.sessionGeneration !== generation || origin.executor.instanceId !== executor.instanceId ||
+                !isDeepStrictEqual(expected.executor, executor) || expected.operatorUserId !== operator || !current())
+                return undefined;
+            return mutate({ ...authority, isCurrent: current }, file => {
+                const index = file.temporaryThreads?.findIndex(value => isDeepStrictEqual(value, expected)) ?? -1;
+                if (index < 0)
+                    return undefined;
+                file.temporaryThreads.splice(index, 1);
+                if (!file.temporaryThreads.length)
+                    delete file.temporaryThreads;
+                return expected;
+            });
+        },
+        retireTemporaryThread(expected, authority, completed) {
+            return mutate(authority, (file, executor, operator) => {
+                const entries = file.temporaryThreads ?? [];
+                const index = entries.findIndex((value) => isDeepStrictEqual(value, expected));
+                const entry = entries[index];
+                if (!entry ||
+                    entry.phase === "orphan-cancelled" ||
+                    entry.operatorUserId !== operator ||
+                    !isDeepStrictEqual(entry.executor, executor) ||
+                    (getTelegramTemporaryThreadInputs(entry).length > 1 &&
+                        !isTelegramTemporaryThreadFullyResolved(entry) &&
+                        !isTemporaryThreadReleasedByCompletion(entry, completed)))
+                    return undefined;
+                const remaining = entries.filter((_value, position) => position !== index);
+                if (remaining.length)
+                    file.temporaryThreads = remaining;
+                else
+                    delete file.temporaryThreads;
+                return entry;
+            });
+        },
+        forgetPreviousWorld(authority, preserveTemporaryTokens = []) {
+            if (!authority.isCurrent())
+                return undefined;
+            const executor = structuredClone(authority.executor), operator = authority.operatorUserId;
+            if (!isTelegramWorkspaceRestoreExecutor(executor) ||
+                !restoreInteger(operator))
+                return undefined;
+            const current = () => authority.isCurrent() &&
+                authority.operatorUserId === operator &&
+                isDeepStrictEqual(authority.executor, executor);
+            const previous = (value) => value.operatorUserId === operator &&
+                value.executor.instanceId !== executor.instanceId;
+            const before = storage.read();
+            const file = structuredClone(before);
+            const forgetTemporary = (value) => previous(value) && !preserveTemporaryTokens.includes(value.token) &&
+                !(value.phase === "orphan-cancelled" && value.cleanupIssued);
+            const forgetLive = (value) => previous(value);
+            const liveRebindings = (file.liveRebindings ?? []).filter(forgetLive);
+            const temporaryThreads = (file.temporaryThreads ?? []).filter(forgetTemporary);
+            const forgotten = {
+                temporaryThreads,
+                ...(liveRebindings.length ? { liveRebindings } : {}),
+            };
+            if (!current())
+                return undefined;
+            if (!temporaryThreads.length && !liveRebindings.length)
+                return forgotten;
+            const remainingLive = (file.liveRebindings ?? []).filter((value) => !forgetLive(value));
+            if (remainingLive.length)
+                file.liveRebindings = remainingLive;
+            else
+                delete file.liveRebindings;
+            const remaining = (file.temporaryThreads ?? []).filter((value) => !forgetTemporary(value));
+            if (remaining.length)
+                file.temporaryThreads = remaining;
+            else
+                delete file.temporaryThreads;
+            if (file.revision === Number.MAX_SAFE_INTEGER)
+                throw new Error("Workspace Restore revision exhausted.");
+            file.revision += 1;
+            return storage.update(before, file, current)
+                ? structuredClone(forgotten)
+                : undefined;
+        },
+    };
+}
 export function createTelegramTopicTargetStore(options) {
     if (options.consolidated && options.commitPersist)
         throw new Error("Workspace must select one publication backend.");
@@ -1773,21 +2742,6 @@ export function createTelegramTopicTargetStore(options) {
     let lastStatusSemantic;
     let lastStatusPath;
     let statusSnapshot = {};
-    const reconcileWorkspaceSuffixExposure = () => {
-        const directoryCounts = new Map();
-        const exposed = new Set();
-        for (const binding of workspaceBindings.values()) {
-            directoryCounts.set(binding.cwd, (directoryCounts.get(binding.cwd) ?? 0) + 1);
-            if (binding.showSlotSuffix)
-                exposed.add(binding.cwd);
-        }
-        for (const binding of workspaceBindings.values()) {
-            if ((directoryCounts.get(binding.cwd) ?? 0) > 1 ||
-                exposed.has(binding.cwd)) {
-                binding.showSlotSuffix = true;
-            }
-        }
-    };
     const rememberSlot = (slot, nowMs = getNowMs()) => {
         if (!slot || !/^[A-Z]$/.test(slot))
             return;
@@ -2141,7 +3095,6 @@ export function createTelegramTopicTargetStore(options) {
         sessionReplacement = file.sessionReplacement
             ? cloneSessionReplacementIntent(file.sessionReplacement)
             : undefined;
-        reconcileWorkspaceSuffixExposure();
         for (const record of records.values())
             rememberIdentity(record);
         const nowMs = getNowMs();
@@ -2771,6 +3724,66 @@ export function createTelegramTopicTargetStore(options) {
         markDirty();
         return true;
     };
+    const workspaceRestoreViewHost = {
+        getPath,
+        activeProfile,
+        consolidated,
+        scopeMatches,
+        options,
+        readStoreSnapshot,
+        loadedScopeMatches,
+        observeWorkspaceRestore,
+        get workspaceBindings() {
+            return workspaceBindings;
+        },
+        get records() {
+            return records;
+        },
+        get reservations() {
+            return reservations;
+        },
+        get pendingCleanups() {
+            return pendingCleanups;
+        },
+        get pendingProvisions() {
+            return pendingProvisions;
+        },
+        get workspaceRetirements() {
+            return workspaceRetirements;
+        },
+        get workspaceClaims() {
+            return workspaceClaims;
+        },
+        persistSnapshot,
+        workspaceIO,
+        withStoreTransaction,
+        assertRestoreRecoveryProtection,
+        get workspaceFrame() {
+            return workspaceFrame;
+        },
+        get loadedPath() {
+            return loadedPath;
+        },
+        get workspaceRestore() {
+            return workspaceRestore;
+        },
+        set workspaceRestore(value) {
+            workspaceRestore = value;
+        },
+        get mutationRevision() {
+            return mutationRevision;
+        },
+        set mutationRevision(value) {
+            mutationRevision = value;
+        },
+        commitPersist,
+        get observedWorkspaceSemantic() {
+            return observedWorkspaceSemantic;
+        },
+        set observedWorkspaceSemantic(value) {
+            observedWorkspaceSemantic = value;
+        },
+    };
     return {
         captureReadScope(expected) {
             const pathPort = options.path, profilePort = options.telegramProfile;
@@ -2990,985 +4003,7 @@ export function createTelegramTopicTargetStore(options) {
             };
         },
         workspaceRestore(storageOptions) {
-            const path = getPath(), profile = activeProfile();
-            const now = storageOptions.getNowMs ?? Date.now;
-            const { profileName, tokenSha256, isCurrentScope, legacyPath, onPublicationBoundary, } = storageOptions;
-            if (consolidated && profileName !== profile)
-                throw new Error("Foreign Workspace Restore storage scope.");
-            const maxBytes = Math.min(storageOptions.maxBytes ?? WORKSPACE_RESTORE_MAX_BYTES, WORKSPACE_RESTORE_MAX_BYTES);
-            if (!restoreText(profileName) ||
-                !/^[a-f0-9]{64}$/u.test(tokenSha256) ||
-                !Number.isSafeInteger(maxBytes) ||
-                maxBytes <= 0)
-                throw new Error("Invalid Workspace Restore storage scope.");
-            const empty = {
-                version: 1,
-                profileName,
-                tokenSha256,
-                revision: 0,
-                operations: [],
-            };
-            let observed;
-            const currentScope = () => getPath() === path &&
-                (!consolidated || scopeMatches(path, profile)) &&
-                (isCurrentScope?.() ?? true) &&
-                (options.canPersist?.() ?? true);
-            const read = () => {
-                if (legacyPath) {
-                    try {
-                        lstatSync(legacyPath);
-                        throw new Error("Unmigrated Workspace Restore file.");
-                    }
-                    catch (error) {
-                        if (error.code !== "ENOENT")
-                            throw error;
-                    }
-                }
-                const raw = readStoreSnapshot(path);
-                if (raw !== undefined && (!restoreObject(raw) || raw.version !== 1))
-                    throw new Error("Invalid Workspace snapshot.");
-                const file = (raw ??
-                    (consolidated
-                        ? {
-                            version: 1,
-                            source: "snapshot",
-                            writtenAtMs: 0,
-                            bot: { threadMode: "unknown" },
-                            threads: [],
-                        }
-                        : { version: 1, records: [] }));
-                const state = parseTopicTargetFile(file).workspaceRestore;
-                if (state &&
-                    (state.profileName !== profileName ||
-                        state.tokenSha256 !== tokenSha256))
-                    throw new Error("Invalid or foreign Workspace Restore evidence.");
-                if (observed) {
-                    const reason = !state ? "missing-snapshot" :
-                        state.revision < observed.revision ? "revision-regressed" :
-                            state.revision === observed.revision && !isDeepStrictEqual(state, observed) ? "same-revision-conflict" : undefined;
-                    if (reason)
-                        throw new TelegramWorkspaceRestoreEvidenceError(reason, observed.revision, state?.revision);
-                }
-                if (state && Buffer.byteLength(JSON.stringify(state)) > maxBytes)
-                    throw new Error("Workspace Restore byte capacity reached.");
-                observed = structuredClone(state);
-                if (loadedScopeMatches(path))
-                    observeWorkspaceRestore(state);
-                return { file, state: structuredClone(state ?? empty) };
-            };
-            const inspectTemporaryOwnership = (before, entry) => {
-                if (!["created", "orphan-cancelled"].includes(entry.phase) || !entry.target)
-                    return { kind: "unknown" };
-                const file = parseTopicTargetFile(before.file);
-                // Normalization omissions never prove an unbound target.
-                for (const key of [
-                    "threads",
-                    "workspaceBindings",
-                    "reservations",
-                    "pendingProvisions",
-                    "pendingCleanups",
-                    "workspaceRetirements",
-                ]) {
-                    const raw = before.file[key];
-                    if ((key === "threads" && raw === undefined) ||
-                        (raw !== undefined &&
-                            (!Array.isArray(raw) || raw.length !== (file[key]?.length ?? 0))))
-                        throw new Error("Invalid temporary Thread target evidence.");
-                }
-                assertWorkspaceRestoreBindingProtection(file);
-                const target = entry.target;
-                const bindings = (file.workspaceBindings ?? []).filter((value) => targetMatches(value.target, target));
-                if (bindings.length === 1)
-                    return { kind: "bound", binding: structuredClone(bindings[0]) };
-                if (bindings.length > 1 ||
-                    file.threads.some((value) => targetMatches(value.target, target)) ||
-                    file.reservations?.some((value) => targetMatches(value.target, target)) ||
-                    // This exact created frame already proves a separately created routing tab (API ACK or authenticated
-                    // implicit creation). An unlocated Workspace create is not its owner; keep that intent unresolved,
-                    // but veto a concrete target collision. Generic unknown-target/Restore cleanup keeps its own guards.
-                    file.pendingProvisions?.some((value) => value.target ? targetMatches(value.target, target) : entry.phase === "orphan-cancelled") ||
-                    file.pendingCleanups?.some((value) => targetMatches(value.target, target)) ||
-                    file.workspaceRetirements?.some((value) => targetMatches(value.binding.target, target)))
-                    return { kind: "unknown" };
-                if (entry.phase === "orphan-cancelled") {
-                    if ([...workspaceBindings.values(), ...records.values(), ...reservations, ...pendingCleanups].some(value => targetMatches(value.target, target)) || pendingProvisions.some(value => !value.target || targetMatches(value.target, target)) ||
-                        workspaceRetirements.some(value => targetMatches(value.binding.target, target)))
-                        return { kind: "unknown" };
-                    if (before.state.liveRebindings?.some(value => targetMatches(value.request.target, target) ||
-                        targetMatches(value.request.binding.target, target)))
-                        return { kind: "unknown" };
-                    for (const claim of workspaceClaims.values()) {
-                        const matches = (file.workspaceBindings ?? []).filter(value => value.bindingKey === claim.identity.bindingKey);
-                        if (matches.length !== 1 || ["cwd", "workspaceKey", "instanceSlot", "sessionId", "sessionKey", "slot"].some(key => matches[0][key] !== claim.identity[key]) || targetMatches(matches[0].target, target))
-                            return { kind: "unknown" };
-                    }
-                    return { kind: "unbound" };
-                }
-                return { kind: "temporary" };
-            };
-            const classifyTemporaryTarget = (before, entry) => entry.cleanupIssued
-                ? { kind: "unknown" }
-                : inspectTemporaryOwnership(before, entry);
-            const storage = {
-                read: () => read().state,
-                async relocate(input, isCurrent) {
-                    if (!currentScope() || !isCurrent())
-                        return false;
-                    const intent = structuredClone(input);
-                    if (!currentScope() ||
-                        !isCurrent() ||
-                        intent.revision !== 0 ||
-                        !isWorkspaceLiveRebindIntent(intent) ||
-                        intent.phase !== "rebound")
-                        return false;
-                    const state = read().state;
-                    if (protectedLiveRebindOldTargets(state).some(old => targetMatches(old, intent.request.binding.target) || targetMatches(old, intent.request.target)))
-                        return false;
-                    if (pendingWorkspaceRelocationRequests(state).some((request) => workspaceRestoresConflict(request, intent.request)) ||
-                        state.liveRebindings?.some((value) => value.request.operationId === intent.request.operationId))
-                        return false;
-                    if (state.revision === Number.MAX_SAFE_INTEGER)
-                        throw new Error("Workspace Restore revision exhausted.");
-                    const pendingLive = (state.liveRebindings ?? []).filter(retainLiveRebind);
-                    if (pendingLive.length >= 26)
-                        throw new Error("Workspace Restore operation capacity reached.");
-                    const restore = {
-                        ...state,
-                        revision: state.revision + 1,
-                        liveRebindings: [...pendingLive, intent],
-                    };
-                    const target = intent.request.target;
-                    const temporary = state.temporaryThreads?.find((entry) => (entry.phase !== "orphan-cancelled" || entry.cleanupIssued) && !!entry.target && targetMatches(entry.target, target));
-                    if (temporary &&
-                        (temporary.cleanupIssued ||
-                            !isTemporaryThreadRestore(temporary, [intent])))
-                        return false;
-                    // Binding consumes the chooser frame, not its journal inputs or another recipient's custody.
-                    const remaining = state.temporaryThreads?.filter((entry) => entry.phase === "orphan-cancelled" || !entry.target || !targetMatches(entry.target, target));
-                    if (remaining?.length)
-                        restore.temporaryThreads = remaining;
-                    else
-                        delete restore.temporaryThreads;
-                    const request = intent.request;
-                    return persistSnapshot({
-                        kind: "live-rebind",
-                        binding: request.binding,
-                        owner: request.owner,
-                        target: { ...request.binding.target },
-                        nextTarget: { ...request.target },
-                        restore,
-                        maxBytes,
-                        onPublicationBoundary,
-                        isCurrent: () => currentScope() && isCurrent(),
-                    });
-                },
-                update(expectedInput, nextInput, isCurrent) {
-                    const expected = structuredClone(expectedInput), next = structuredClone(nextInput);
-                    if (!currentScope() || !isCurrent())
-                        return false;
-                    if (expected.revision === Number.MAX_SAFE_INTEGER)
-                        throw new Error("Workspace Restore revision exhausted.");
-                    if (next.profileName !== profileName ||
-                        next.tokenSha256 !== tokenSha256 ||
-                        next.revision !== expected.revision + 1 ||
-                        !parseWorkspaceRestore(next))
-                        throw new Error("Invalid Workspace Restore publication.");
-                    if (Buffer.byteLength(JSON.stringify(next)) > maxBytes)
-                        throw new Error("Workspace Restore byte capacity reached.");
-                    if (!workspaceIO)
-                        mkdirSync(dirname(path), { recursive: true });
-                    let committedBefore;
-                    let committedAfter;
-                    const committed = withStoreTransaction(path, () => {
-                        const before = read();
-                        if (!isDeepStrictEqual(before.state, expected) ||
-                            !currentScope() ||
-                            !isCurrent())
-                            return false;
-                        for (const entry of next.temporaryThreads ?? []) {
-                            const prior = expected.temporaryThreads?.find((value) => value.token === entry.token);
-                            if (!prior &&
-                                entry.phase === "created" &&
-                                classifyTemporaryTarget(before, entry).kind !== "temporary")
-                                return false;
-                            if (!prior && entry.phase === "orphan-cancelled" &&
-                                classifyTemporaryTarget(before, entry).kind !== "unbound")
-                                return false;
-                            if (!entry.cleanupIssued) {
-                                if (prior?.cleanupIssued && (!isTelegramTemporaryThreadForwardResolved(prior) ||
-                                    inspectTemporaryOwnership(before, prior).kind !== "temporary"))
-                                    return false;
-                                continue;
-                            }
-                            if (!prior?.cleanupIssued &&
-                                (!prior ||
-                                    classifyTemporaryTarget(before, prior).kind !== (prior.phase === "orphan-cancelled" ? "unbound" : "temporary")))
-                                return false;
-                        }
-                        assertWorkspaceRestoreBindingProtection(before.file);
-                        const provisions = parseTopicTargetFile(before.file).pendingProvisions ?? [];
-                        assertRestoreRecoveryProtection(path, provisioningProtectionIntents(before.state), provisions);
-                        const after = { ...before.file, workspaceRestore: next };
-                        // New temporary targets must be checked against the file they will be published into.
-                        assertWorkspaceRestoreBindingProtection(parseTopicTargetFile(after));
-                        const content = JSON.stringify(after);
-                        if (Buffer.byteLength(content) > WORKSPACE_SNAPSHOT_MAX_BYTES)
-                            throw new Error("Workspace snapshot byte capacity reached.");
-                        if (workspaceIO) {
-                            if (!workspaceFrame || !currentScope() || !isCurrent())
-                                return false;
-                            assertRestoreRecoveryProtection(path, [...provisioningProtectionIntents(before.state), ...provisioningProtectionIntents(next)], provisions);
-                            committedBefore = before;
-                            committedAfter = JSON.parse(content);
-                            workspaceFrame.value = committedAfter;
-                            return true;
-                        }
-                        const temporary = `${path}.${randomUUID()}.tmp`;
-                        try {
-                            writeFileSync(temporary, content, {
-                                encoding: "utf8",
-                                flag: "wx",
-                                mode: 0o600,
-                            });
-                            onPublicationBoundary?.("after-write-before-rename");
-                            let published = false;
-                            const publish = () => {
-                                if (!currentScope() || !isCurrent())
-                                    return;
-                                if (!isDeepStrictEqual(read().file, before.file))
-                                    throw new Error("Workspace Restore evidence changed before publication.");
-                                assertRestoreRecoveryProtection(path, [...provisioningProtectionIntents(before.state), ...provisioningProtectionIntents(next)], provisions);
-                                if (!currentScope() || !isCurrent())
-                                    return;
-                                replaceTelegramWorkspaceFile(temporary, path);
-                                observed = structuredClone(next);
-                                // A read-only Restore view must never bless a stale binding/owner projection.
-                                if (loadedPath === path &&
-                                    isDeepStrictEqual(workspaceRestore, before.file.workspaceRestore))
-                                    workspaceRestore = structuredClone(next);
-                                mutationRevision += 1;
-                                published = true;
-                                onPublicationBoundary?.("after-rename");
-                            };
-                            const owned = commitPersist
-                                ? commitPersist(publish)
-                                : (publish(), true);
-                            return owned && published;
-                        }
-                        finally {
-                            try {
-                                unlinkSync(temporary);
-                            }
-                            catch (error) {
-                                if (error.code !== "ENOENT")
-                                    throw error;
-                            }
-                        }
-                    }, {
-                        isCurrent: () => currentScope() && isCurrent(),
-                        onPublicationBoundary: (boundary) => {
-                            if (boundary !== "before-write")
-                                onPublicationBoundary?.(boundary);
-                        },
-                    });
-                    if (workspaceIO && committed && committedBefore && committedAfter) {
-                        observed = structuredClone(next);
-                        if (loadedScopeMatches(path) &&
-                            isDeepStrictEqual(workspaceRestore, committedBefore.file.workspaceRestore))
-                            workspaceRestore = structuredClone(next);
-                        if (isDeepStrictEqual(observedWorkspaceSemantic, getTelegramStateSemanticSnapshot(committedBefore.file)))
-                            observedWorkspaceSemantic =
-                                getTelegramStateSemanticSnapshot(committedAfter);
-                        mutationRevision += 1;
-                    }
-                    return committed;
-                },
-            };
-            const mutate = (authority, change) => {
-                if (!authority.isCurrent())
-                    return undefined;
-                const executor = structuredClone(authority.executor);
-                const operator = authority.operatorUserId;
-                if (!isTelegramWorkspaceRestoreExecutor(executor) ||
-                    !restoreInteger(operator))
-                    return undefined;
-                const current = () => authority.isCurrent() &&
-                    authority.operatorUserId === operator &&
-                    isDeepStrictEqual(authority.executor, executor);
-                const before = storage.read();
-                const file = structuredClone(before);
-                const operation = change(file, executor, operator);
-                if (!operation || !current())
-                    return undefined;
-                if (isDeepStrictEqual(file, before))
-                    return structuredClone(operation);
-                if (file.revision === Number.MAX_SAFE_INTEGER)
-                    throw new Error("Workspace Restore revision exhausted.");
-                file.revision += 1;
-                return storage.update(before, file, current)
-                    ? structuredClone(operation)
-                    : undefined;
-            };
-            const advanceTemporary = (expected, authority, change, adopt = false) => mutate(authority, (file, executor, operator) => {
-                const entry = file.temporaryThreads?.find((value) => isDeepStrictEqual(value, expected));
-                if (!entry ||
-                    entry.phase === "orphan-cancelled" ||
-                    entry.operatorUserId !== operator ||
-                    (!adopt && !isDeepStrictEqual(entry.executor, executor)))
-                    return undefined;
-                const changed = change(entry, file, executor);
-                if (!changed)
-                    return undefined;
-                if (changed === "unchanged")
-                    return entry;
-                if (entry.revision === Number.MAX_SAFE_INTEGER)
-                    throw new Error("Workspace Restore operation revision exhausted.");
-                const at = now();
-                if (!restoreInteger(at))
-                    throw new Error("Invalid Workspace Restore clock.");
-                entry.executor = executor;
-                entry.revision += 1;
-                entry.updatedAtMs = Math.max(at, entry.updatedAtMs);
-                return entry;
-            });
-            return {
-                listLiveRebindings: () => structuredClone(storage.read().liveRebindings ?? []),
-                async commitLiveRebind(requestInput, recipientInput, authority, options) {
-                    const request = structuredClone(requestInput), recipient = structuredClone(recipientInput);
-                    const executor = structuredClone(authority.executor), operatorUserId = authority.operatorUserId;
-                    const current = () => currentScope() &&
-                        authority.isCurrent() &&
-                        authority.operatorUserId === operatorUserId &&
-                        isDeepStrictEqual(authority.executor, executor);
-                    const at = now();
-                    const intent = {
-                        kind: "live-rebind",
-                        request,
-                        recipient,
-                        executor,
-                        operatorUserId,
-                        revision: 0,
-                        createdAtMs: at,
-                        updatedAtMs: at,
-                        phase: "rebound",
-                        ...(options?.holdInput ? { inputRelease: "held" } : {}),
-                    };
-                    if (!current() || !isWorkspaceLiveRebindIntent(intent))
-                        return undefined;
-                    const retained = () => {
-                        if (!current())
-                            return undefined;
-                        const value = storage
-                            .read()
-                            .liveRebindings?.find((value) => value.request.operationId === request.operationId);
-                        return value &&
-                            isDeepStrictEqual(value.request, request) &&
-                            isDeepStrictEqual(value.recipient, recipient) &&
-                            isDeepStrictEqual(value.executor, executor) &&
-                            value.operatorUserId === operatorUserId &&
-                            (value.inputRelease !== undefined) === (options?.holdInput === true)
-                            ? structuredClone(value)
-                            : undefined;
-                    };
-                    const existing = retained();
-                    if (existing)
-                        return existing;
-                    let failure;
-                    try {
-                        await storage.relocate(intent, current);
-                    }
-                    catch (error) {
-                        failure = { error };
-                    }
-                    if (!current())
-                        return undefined;
-                    const committed = retained();
-                    if (!committed && failure)
-                        throw failure.error;
-                    return committed;
-                },
-                advanceLiveRebind(expected, step, authority) {
-                    return mutate(authority, (file, executor, operator) => {
-                        const index = file.liveRebindings?.findIndex((value) => value.request.operationId === expected.request.operationId) ?? -1;
-                        const entry = file.liveRebindings?.[index];
-                        if (!entry ||
-                            !isDeepStrictEqual(entry, expected) ||
-                            entry.operatorUserId !== operator ||
-                            (entry.phase === "finished" && step !== "issue-input" && step !== "accept-input"))
-                            return undefined;
-                        const issuing = step === "release" || step === "issue-cleanup" || step === "issue-input" || step === "accept-input" || step === "protect-old-target";
-                        if ((issuing || step === "confirmed") &&
-                            !isDeepStrictEqual(entry.executor, executor))
-                            return undefined;
-                        let next;
-                        if (step === "issue-input" || step === "accept-input") {
-                            if (!["released", "finished"].includes(entry.phase) || entry.cleanup === "issued" || entry.inputRelease !== (step === "issue-input" ? "held" : "issued"))
-                                return undefined;
-                            next = { ...entry, inputRelease: step === "issue-input" ? "issued" : "accepted" };
-                        }
-                        else if (step === "protect-old-target") {
-                            if (entry.phase !== "released" || entry.cleanup !== undefined || entry.inputRelease !== "held")
-                                return undefined;
-                            next = { ...entry, phase: "finished", cleanup: "not-issued", oldTargetProtected: true };
-                        }
-                        else if (step === "release") {
-                            if (entry.phase !== "rebound")
-                                return undefined;
-                            next = { ...entry, phase: "released" };
-                        }
-                        else if (step === "issue-cleanup") {
-                            if (entry.phase !== "released" || entry.cleanup !== undefined)
-                                return undefined;
-                            next = { ...entry, cleanup: "issued" };
-                        }
-                        else {
-                            if ((step === "confirmed" || step === "unknown") &&
-                                (entry.phase !== "released" || entry.cleanup !== "issued"))
-                                return undefined;
-                            if (step === "not-issued" && entry.cleanup !== undefined)
-                                return undefined;
-                            next = { ...entry, phase: "finished", cleanup: step };
-                        }
-                        if (entry.revision === Number.MAX_SAFE_INTEGER)
-                            throw new Error("Workspace live rebinding revision exhausted.");
-                        const at = now();
-                        if (!restoreInteger(at))
-                            throw new Error("Invalid Workspace live rebinding clock.");
-                        next.revision += 1;
-                        next.updatedAtMs = Math.max(at, next.updatedAtMs);
-                        if (!isWorkspaceLiveRebindIntent(next))
-                            return undefined;
-                        file.liveRebindings[index] = next;
-                        return next;
-                    });
-                },
-                inspectTemporaryThreadTarget(expected, authority) {
-                    const executor = structuredClone(authority.executor), operator = authority.operatorUserId;
-                    const current = () => currentScope() &&
-                        authority.isCurrent() &&
-                        authority.operatorUserId === operator &&
-                        isDeepStrictEqual(authority.executor, executor);
-                    if (!isTelegramWorkspaceRestoreExecutor(executor) ||
-                        !restoreInteger(operator) ||
-                        !current())
-                        return undefined;
-                    return withStoreTransaction(path, () => {
-                        if (!current())
-                            return undefined;
-                        const before = read(), entry = before.state.temporaryThreads?.find((value) => isDeepStrictEqual(value, expected));
-                        if (!entry || entry.operatorUserId !== operator || !current())
-                            return undefined;
-                        const result = classifyTemporaryTarget(before, entry);
-                        return current() ? result : undefined;
-                    });
-                },
-                isTemporaryThreadCleanupCurrent(expected, authority) {
-                    const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration;
-                    const orphan = expected.phase === "orphan-cancelled";
-                    if (orphan && (!expected.orphanCancellation || generation !== expected.orphanCancellation.sessionGeneration ||
-                        executor.instanceId !== expected.orphanCancellation.executor.instanceId))
-                        return false;
-                    const current = () => currentScope() &&
-                        authority.isCurrent() &&
-                        authority.operatorUserId === operator &&
-                        (!orphan || authority.sessionGeneration === generation) &&
-                        isDeepStrictEqual(authority.executor, executor);
-                    if (!expected.cleanupIssued ||
-                        expected.operatorUserId !== operator ||
-                        !isDeepStrictEqual(expected.executor, executor) ||
-                        !isTelegramWorkspaceRestoreExecutor(executor) ||
-                        !restoreInteger(operator) ||
-                        !current())
-                        return false;
-                    return withStoreTransaction(path, () => {
-                        if (!current())
-                            return false;
-                        const before = read(), entry = before.state.temporaryThreads?.find((value) => isDeepStrictEqual(value, expected));
-                        return (!!entry &&
-                            inspectTemporaryOwnership(before, entry).kind === (orphan ? "unbound" : "temporary") &&
-                            (!orphan || authority.sessionGeneration === generation) &&
-                            current());
-                    });
-                },
-                listTemporaryThreads: () => structuredClone(storage.read().temporaryThreads ?? []),
-                reserveTemporaryThread(sourceInput, token, authority, groupInput) {
-                    const source = structuredClone(sourceInput);
-                    const group = groupInput
-                        ? structuredClone(groupInput)
-                        : {
-                            journalBindingKey: source.journalBindingKey,
-                            updateIds: [source.updateId],
-                        };
-                    if (!isTemporaryThreadInput(group) ||
-                        group.journalBindingKey !== source.journalBindingKey ||
-                        Math.min(...group.updateIds) !== source.updateId)
-                        return undefined;
-                    let reserved = false;
-                    const entry = mutate(authority, (file, executor, operator) => {
-                        const entries = file.temporaryThreads ?? [];
-                        const existing = entries.find((value) => value.source.journalBindingKey === source.journalBindingKey &&
-                            value.source.updateId === source.updateId);
-                        // A retained entry proves an earlier attempt; it is never a license for another creation.
-                        if (existing)
-                            return existing.operatorUserId === operator
-                                ? existing
-                                : undefined;
-                        const at = now();
-                        if (!restoreInteger(at))
-                            throw new Error("Invalid Workspace Restore clock.");
-                        const next = {
-                            source,
-                            inputs: [group],
-                            operatorUserId: operator,
-                            executor,
-                            token,
-                            phase: "creating",
-                            forwardProtocol: "one-shot-v1",
-                            revision: 0,
-                            createdAtMs: at,
-                            updatedAtMs: at,
-                        };
-                        if (!isTemporaryThreadEntry(next) ||
-                            entries.some((value) => value.token === token ||
-                                getTelegramTemporaryThreadInputs(value).some((input) => input.journalBindingKey === source.journalBindingKey &&
-                                    input.updateIds.some((id) => group.updateIds.includes(id)))))
-                            return undefined;
-                        if (entries.length >= TEMPORARY_THREAD_CAPACITY)
-                            throw new Error("Temporary Thread capacity reached.");
-                        file.temporaryThreads = [...entries, next];
-                        reserved = true;
-                        return next;
-                    });
-                    return entry ? { reserved, entry } : undefined;
-                },
-                registerImplicitTemporaryThread(inputValue, targetInput, token, authority) {
-                    const input = structuredClone(inputValue), target = {
-                        chatId: targetInput.chatId,
-                        threadId: targetInput.threadId,
-                    };
-                    if (!isTemporaryThreadInput(input) ||
-                        !Number.isSafeInteger(target.threadId) ||
-                        target.threadId <= 0)
-                        return undefined;
-                    return mutate(authority, (file, executor, operator) => {
-                        const entries = file.temporaryThreads ?? [];
-                        if (target.chatId !== operator ||
-                            entries.some((value) => value.token === token ||
-                                (value.target && targetMatches(value.target, target)) ||
-                                getTelegramTemporaryThreadInputs(value).some((other) => other.journalBindingKey === input.journalBindingKey &&
-                                    other.updateIds.some((id) => input.updateIds.includes(id)))))
-                            return undefined;
-                        const at = now();
-                        if (!restoreInteger(at))
-                            throw new Error("Invalid Workspace Restore clock.");
-                        const entry = {
-                            source: {
-                                journalBindingKey: input.journalBindingKey,
-                                updateId: input.updateIds[0],
-                            },
-                            inputs: [input],
-                            target,
-                            operatorUserId: operator,
-                            executor,
-                            token,
-                            phase: "created",
-                            forwardProtocol: "one-shot-v1",
-                            revision: 0,
-                            createdAtMs: at,
-                            updatedAtMs: at,
-                        };
-                        if (!isTemporaryThreadEntry(entry))
-                            return undefined;
-                        if (entries.length >= TEMPORARY_THREAD_CAPACITY)
-                            throw new Error("Temporary Thread capacity reached.");
-                        file.temporaryThreads = [...entries, entry];
-                        return entry;
-                    });
-                },
-                registerCancelledOrphanThread(inputValue, targetValue, token, authority, inspect, supersededValue) {
-                    const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration, originalCurrent = authority.isCurrent;
-                    let lost = false;
-                    const owned = () => {
-                        if (lost)
-                            return false;
-                        if (authority.isCurrent !== originalCurrent || !originalCurrent() ||
-                            authority.operatorUserId !== operator || authority.sessionGeneration !== generation ||
-                            !isDeepStrictEqual(authority.executor, executor))
-                            lost = true;
-                        return !lost;
-                    };
-                    const input = structuredClone(inputValue), target = structuredClone(targetValue), superseded = supersededValue === undefined ? undefined : structuredClone(supersededValue);
-                    if (!owned() || !restoreInteger(generation) || !isTelegramWorkspaceRestoreExecutor(executor) ||
-                        !restoreInteger(operator) || operator <= 0 || typeof inspect !== "function")
-                        return undefined;
-                    if (!isTemporaryThreadInput(input) || target.chatId !== operator ||
-                        !Number.isSafeInteger(target.threadId) || target.threadId <= 0 || !/^[a-f0-9]{32}$/u.test(token))
-                        return undefined;
-                    if (superseded && (!isTemporaryThreadEntry(superseded) || superseded.phase !== "orphan-cancelled" ||
-                        superseded.cleanupIssued || superseded.operatorUserId !== operator || !targetMatches(superseded.target, target) ||
-                        superseded.token === token || superseded.executor.instanceId !== executor.instanceId ||
-                        superseded.orphanCancellation.executor.instanceId !== executor.instanceId ||
-                        superseded.orphanCancellation.sessionGeneration >= generation ||
-                        getTelegramTemporaryThreadInputs(superseded).some(group => group.journalBindingKey === input.journalBindingKey &&
-                            group.updateIds.some(id => input.updateIds.includes(id)))))
-                        return undefined;
-                    const observe = () => inspectCancelledOrphanOriginals(input, target, operator, id => inspect(id, input.journalBindingKey), owned);
-                    const previousOriginals = () => superseded && inspectCancelledOrphanOriginals(getTelegramTemporaryThreadInputs(superseded)[0], target, operator, id => inspect(id, superseded.source.journalBindingKey), owned);
-                    const originals = observe();
-                    if (!originals || superseded && (originals.some(value => superseded.orphanCancellation.originals.some(old => old.messageId === value.messageId)) ||
-                        !isDeepStrictEqual(previousOriginals(), superseded.orphanCancellation.originals)) || !owned())
-                        return undefined;
-                    const at = now();
-                    if (!restoreInteger(at))
-                        throw new Error("Invalid Workspace Restore clock.");
-                    const candidate = { source: { journalBindingKey: input.journalBindingKey, updateId: input.updateIds[0] },
-                        inputs: [input], cancelledInputs: [input], target, operatorUserId: operator, executor, token,
-                        phase: "orphan-cancelled", orphanCancellation: { executor, sessionGeneration: generation, originals },
-                        revision: 0, createdAtMs: at, updatedAtMs: at };
-                    if (!isTemporaryThreadEntry(candidate))
-                        return undefined;
-                    const current = () => {
-                        if (!owned())
-                            return false;
-                        if (!isDeepStrictEqual(observe(), originals) || superseded && !isDeepStrictEqual(previousOriginals(), superseded.orphanCancellation.originals) || !owned()) {
-                            lost = true;
-                            return false;
-                        }
-                        const snapshot = read(), entries = snapshot.state.temporaryThreads ?? [];
-                        if (classifyTemporaryTarget(snapshot, candidate).kind !== "unbound" || superseded && !entries.some(value => isDeepStrictEqual(value, superseded) || isDeepStrictEqual(value, candidate)))
-                            lost = true;
-                        return !lost;
-                    };
-                    const entry = mutate({ ...authority, isCurrent: current }, (file) => {
-                        const entries = file.temporaryThreads ?? [], existing = entries.find(value => value.source.journalBindingKey === input.journalBindingKey && value.source.updateId === input.updateIds[0]);
-                        if (existing)
-                            return isDeepStrictEqual({ ...candidate, revision: existing.revision,
-                                createdAtMs: existing.createdAtMs, updatedAtMs: existing.updatedAtMs }, existing) ? existing : undefined;
-                        const previousIndex = superseded ? entries.findIndex(value => isDeepStrictEqual(value, superseded)) : -1;
-                        if (superseded && previousIndex < 0)
-                            return undefined;
-                        if (entries.some((value, index) => index !== previousIndex && (value.token === token || value.target && targetMatches(value.target, target) ||
-                            getTelegramTemporaryThreadInputs(value).some(other => other.journalBindingKey === input.journalBindingKey &&
-                                other.updateIds.some(id => input.updateIds.includes(id))))))
-                            return undefined;
-                        if (previousIndex >= 0)
-                            entries.splice(previousIndex, 1, candidate);
-                        else {
-                            if (entries.length >= TEMPORARY_THREAD_CAPACITY)
-                                throw new Error("Temporary Thread capacity reached.");
-                            file.temporaryThreads = [...entries, candidate];
-                        }
-                        return candidate;
-                    });
-                    return entry && current() ? entry : undefined;
-                },
-                acknowledgeTemporaryThread(expected, targetInput, authority) {
-                    const target = {
-                        chatId: targetInput.chatId,
-                        threadId: targetInput.threadId,
-                    };
-                    return advanceTemporary(expected, authority, (entry, file) => {
-                        if (entry.phase !== "creating" ||
-                            target.chatId !== entry.operatorUserId ||
-                            !Number.isSafeInteger(target.threadId) ||
-                            target.threadId <= 0 ||
-                            file.temporaryThreads.some((value) => !!value.target && targetMatches(value.target, target)))
-                            return false;
-                        entry.phase = "created";
-                        entry.target = target;
-                        return true;
-                    });
-                },
-                adoptTemporaryThread(expected, authority) {
-                    return advanceTemporary(expected, authority, (entry, _file, executor) => !isDeepStrictEqual(entry.executor, executor), true);
-                },
-                recordTemporaryThreadInput(expected, inputValue, authority) {
-                    const input = structuredClone(inputValue);
-                    if (!isTemporaryThreadInput(input))
-                        return undefined;
-                    return advanceTemporary(expected, authority, (entry, file) => {
-                        if (entry.phase !== "created" ||
-                            input.journalBindingKey !== entry.source.journalBindingKey)
-                            return false;
-                        const inputs = getTelegramTemporaryThreadInputs(entry);
-                        if (inputs.some((value) => isDeepStrictEqual(value, input)))
-                            return "unchanged";
-                        if (entry.cleanupIssued ||
-                            inputs.some((value) => value.updateIds.some((id) => input.updateIds.includes(id))) ||
-                            file.temporaryThreads.some((value) => value !== entry &&
-                                getTelegramTemporaryThreadInputs(value).some((other) => other.journalBindingKey === input.journalBindingKey &&
-                                    other.updateIds.some((id) => input.updateIds.includes(id)))))
-                            return false;
-                        if (inputs.length >= TEMPORARY_THREAD_INPUT_CAPACITY)
-                            throw new Error("Temporary Thread input capacity reached.");
-                        entry.inputs = [...inputs, input];
-                        return true;
-                    });
-                },
-                recordTemporaryThreadInputCancellation(expected, inputValue, authority, inspect) {
-                    const input = structuredClone(inputValue);
-                    if (!isTemporaryThreadInput(input) || typeof inspect !== "function")
-                        return undefined;
-                    const operatorUserId = authority.operatorUserId, executor = structuredClone(authority.executor);
-                    const owned = () => authority.isCurrent() &&
-                        authority.operatorUserId === operatorUserId &&
-                        isDeepStrictEqual(authority.executor, executor);
-                    // Every publication fence observes retained proof again; neither cached cancellation nor absence suffices.
-                    const current = () => owned() &&
-                        input.updateIds.every((updateId) => {
-                            const evidence = inspect(updateId);
-                            return (evidence?.journalBindingKey === input.journalBindingKey &&
-                                evidence.updateId === updateId &&
-                                evidence.operatorAuthorityId ===
-                                    `telegram-owner:${operatorUserId}`);
-                        }) &&
-                        owned();
-                    const recorded = advanceTemporary(expected, { ...authority, isCurrent: current }, (entry) => {
-                        if (!isTemporaryThreadInputAdvanceable(entry, input))
-                            return false;
-                        const cancelled = entry.cancelledInputs ?? [];
-                        if (cancelled.some((candidate) => isDeepStrictEqual(candidate, input)))
-                            return "unchanged";
-                        if (entry.completedInputs?.some((candidate) => isDeepStrictEqual(candidate, input)) ||
-                            entry.forwardedInputs?.some((candidate) => isDeepStrictEqual(candidate, input)))
-                            return false;
-                        entry.cancelledInputs = [...cancelled, input];
-                        return true;
-                    });
-                    return recorded && current() ? recorded : undefined;
-                },
-                recordTemporaryThreadInputExpiry(expected, inputValue, authority, inspect) {
-                    const input = structuredClone(inputValue);
-                    if (!isTemporaryThreadInput(input) || typeof inspect !== "function")
-                        return undefined;
-                    const operator = authority.operatorUserId, executor = structuredClone(authority.executor);
-                    const bound = classifyTemporaryTarget(read(), expected).kind === "bound";
-                    const current = () => authority.isCurrent() &&
-                        authority.operatorUserId === operator &&
-                        isDeepStrictEqual(authority.executor, executor) &&
-                        input.updateIds.every((updateId) => {
-                            const evidence = inspect(updateId);
-                            return (evidence?.journalBindingKey === input.journalBindingKey &&
-                                evidence.updateId === updateId &&
-                                evidence.operatorAuthorityId === `telegram-owner:${operator}`);
-                        }) &&
-                        authority.isCurrent();
-                    return advanceTemporary(expected, { ...authority, isCurrent: current }, (entry, file) => {
-                        if (entry.phase !== "created" ||
-                            !getTelegramTemporaryThreadInputs(entry).some((value) => isDeepStrictEqual(value, input)) ||
-                            entry.completedInputs?.some((value) => isDeepStrictEqual(value, input)))
-                            return false;
-                        const cancelled = entry.cancelledInputs ?? [];
-                        if (cancelled.some((value) => isDeepStrictEqual(value, input)))
-                            return "unchanged";
-                        // Once bound, this is no longer a disposable tab. Forget its temporary frame, not the binding or other journal sources.
-                        if (bound) {
-                            file.temporaryThreads = file.temporaryThreads?.filter((value) => value !== entry);
-                            if (!file.temporaryThreads?.length)
-                                delete file.temporaryThreads;
-                            return true;
-                        }
-                        const forwarded = entry.forwardedInputs?.filter((value) => !isDeepStrictEqual(value, input));
-                        if (forwarded?.length)
-                            entry.forwardedInputs = forwarded;
-                        else
-                            delete entry.forwardedInputs;
-                        entry.cancelledInputs = [...cancelled, input];
-                        return true;
-                    });
-                },
-                recordTemporaryThreadForwardIssued(expected, inputValue, authority) {
-                    const input = structuredClone(inputValue);
-                    if (!isTemporaryThreadInput(input))
-                        return undefined;
-                    return advanceTemporary(expected, authority, (entry) => {
-                        if (!isTemporaryThreadInputAdvanceable(entry, input) ||
-                            [
-                                ...(entry.cancelledInputs ?? []),
-                                ...(entry.completedInputs ?? []),
-                                ...(entry.forwardedInputs ?? []),
-                            ].some((candidate) => isDeepStrictEqual(candidate, input)))
-                            return false;
-                        entry.forwardedInputs = [...(entry.forwardedInputs ?? []), input];
-                        return true;
-                    });
-                },
-                recordTemporaryThreadInputCompletion(expected, inputValue, authority) {
-                    const input = structuredClone(inputValue);
-                    if (!isTemporaryThreadInput(input))
-                        return undefined;
-                    return advanceTemporary(expected, authority, (entry) => {
-                        if (!isTemporaryThreadInputAdvanceable(entry, input) ||
-                            entry.cancelledInputs?.some((candidate) => isDeepStrictEqual(candidate, input)))
-                            return false;
-                        const completed = entry.completedInputs ?? [];
-                        if (completed.some((candidate) => isDeepStrictEqual(candidate, input)))
-                            return "unchanged";
-                        entry.completedInputs = [...completed, input];
-                        return true;
-                    });
-                },
-                issueCancelledOrphanThreadCleanup(expectedValue, authority, inspect) {
-                    const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration, originalCurrent = authority.isCurrent;
-                    let lost = false;
-                    const owned = () => {
-                        if (lost)
-                            return false;
-                        if (authority.isCurrent !== originalCurrent || !originalCurrent() || authority.operatorUserId !== operator ||
-                            authority.sessionGeneration !== generation || !isDeepStrictEqual(authority.executor, executor))
-                            lost = true;
-                        return !lost;
-                    };
-                    if (!owned() || !isTelegramWorkspaceRestoreExecutor(executor) || !restoreInteger(operator))
-                        return undefined;
-                    const expected = structuredClone(expectedValue), origin = expected.orphanCancellation;
-                    if (!isTemporaryThreadEntry(expected) || expected.phase !== "orphan-cancelled" || expected.cleanupIssued || !expected.target || !origin ||
-                        !restoreInteger(generation) || generation !== origin.sessionGeneration || origin.executor.instanceId !== executor.instanceId ||
-                        expected.operatorUserId !== operator || typeof inspect !== "function")
-                        return undefined;
-                    if (expected.revision === Number.MAX_SAFE_INTEGER)
-                        throw new Error("Workspace Restore operation revision exhausted.");
-                    const at = now();
-                    if (!restoreInteger(at))
-                        throw new Error("Invalid Workspace Restore clock.");
-                    const issued = { ...expected, cleanupIssued: true, executor,
-                        revision: expected.revision + 1, updatedAtMs: Math.max(at, expected.updatedAtMs) };
-                    const current = () => {
-                        if (!owned())
-                            return false;
-                        const before = read(), retained = before.state.temporaryThreads?.find(value => value.token === expected.token);
-                        if ((!isDeepStrictEqual(retained, expected) && !isDeepStrictEqual(retained, issued)) ||
-                            !isDeepStrictEqual(inspectCancelledOrphanOriginals(expected.inputs[0], expected.target, operator, inspect, owned), origin.originals) ||
-                            !owned() || inspectTemporaryOwnership(read(), expected).kind !== "unbound")
-                            lost = true;
-                        return !lost && owned();
-                    };
-                    const entry = mutate({ ...authority, isCurrent: current }, (file) => {
-                        const index = file.temporaryThreads?.findIndex(value => isDeepStrictEqual(value, expected)) ?? -1;
-                        if (index < 0)
-                            return undefined;
-                        file.temporaryThreads[index] = issued;
-                        return issued;
-                    });
-                    return entry && current() ? { issued: true, entry } : undefined;
-                },
-                issueTemporaryThreadCleanup(expected, authority) {
-                    const entry = advanceTemporary(expected, authority, (value) => {
-                        if (value.phase !== "created" ||
-                            value.cleanupIssued ||
-                            !isTelegramTemporaryThreadFullyResolved(value))
-                            return false;
-                        value.cleanupIssued = true;
-                        return true;
-                    });
-                    if (!entry)
-                        return undefined;
-                    if (!isTelegramTemporaryThreadForwardResolved(entry))
-                        return { issued: true, entry };
-                    const issued = structuredClone(entry);
-                    const originalAuthority = { ...authority, executor: structuredClone(authority.executor) };
-                    let spent = false;
-                    return { issued: true, entry, withdrawUnsent() {
-                            if (spent)
-                                return;
-                            spent = true;
-                            // This closure only exists for the acknowledged issuance, never for a cold or adopted frame.
-                            advanceTemporary(issued, originalAuthority, value => {
-                                delete value.cleanupIssued;
-                                return true;
-                            });
-                        } };
-                },
-                retireCancelledOrphanThread(expectedValue, completionValue, authority) {
-                    const executor = structuredClone(authority.executor), operator = authority.operatorUserId, generation = authority.sessionGeneration, originalCurrent = authority.isCurrent;
-                    const expected = structuredClone(expectedValue), completion = structuredClone(completionValue), origin = expected.orphanCancellation;
-                    let lost = false;
-                    const current = () => {
-                        lost ||= authority.isCurrent !== originalCurrent || !originalCurrent() || authority.operatorUserId !== operator ||
-                            authority.sessionGeneration !== generation || !isDeepStrictEqual(authority.executor, executor);
-                        return !lost;
-                    };
-                    if (expected.phase !== "orphan-cancelled" || !expected.cleanupIssued || !origin ||
-                        completion.kind !== "confirmed" || !isDeepStrictEqual(completion.target, expected.target) ||
-                        origin.sessionGeneration !== generation || origin.executor.instanceId !== executor.instanceId ||
-                        !isDeepStrictEqual(expected.executor, executor) || expected.operatorUserId !== operator || !current())
-                        return undefined;
-                    return mutate({ ...authority, isCurrent: current }, file => {
-                        const index = file.temporaryThreads?.findIndex(value => isDeepStrictEqual(value, expected)) ?? -1;
-                        if (index < 0)
-                            return undefined;
-                        file.temporaryThreads.splice(index, 1);
-                        if (!file.temporaryThreads.length)
-                            delete file.temporaryThreads;
-                        return expected;
-                    });
-                },
-                retireTemporaryThread(expected, authority, completed) {
-                    return mutate(authority, (file, executor, operator) => {
-                        const entries = file.temporaryThreads ?? [];
-                        const index = entries.findIndex((value) => isDeepStrictEqual(value, expected));
-                        const entry = entries[index];
-                        if (!entry ||
-                            entry.phase === "orphan-cancelled" ||
-                            entry.operatorUserId !== operator ||
-                            !isDeepStrictEqual(entry.executor, executor) ||
-                            (getTelegramTemporaryThreadInputs(entry).length > 1 &&
-                                !isTelegramTemporaryThreadFullyResolved(entry) &&
-                                !isTemporaryThreadReleasedByCompletion(entry, completed)))
-                            return undefined;
-                        const remaining = entries.filter((_value, position) => position !== index);
-                        if (remaining.length)
-                            file.temporaryThreads = remaining;
-                        else
-                            delete file.temporaryThreads;
-                        return entry;
-                    });
-                },
-                forgetPreviousWorld(authority, preserveTemporaryTokens = []) {
-                    if (!authority.isCurrent())
-                        return undefined;
-                    const executor = structuredClone(authority.executor), operator = authority.operatorUserId;
-                    if (!isTelegramWorkspaceRestoreExecutor(executor) ||
-                        !restoreInteger(operator))
-                        return undefined;
-                    const current = () => authority.isCurrent() &&
-                        authority.operatorUserId === operator &&
-                        isDeepStrictEqual(authority.executor, executor);
-                    const previous = (value) => value.operatorUserId === operator &&
-                        value.executor.instanceId !== executor.instanceId;
-                    const before = storage.read();
-                    const file = structuredClone(before);
-                    const forgetTemporary = (value) => previous(value) && !preserveTemporaryTokens.includes(value.token) &&
-                        !(value.phase === "orphan-cancelled" && value.cleanupIssued);
-                    const forgetLive = (value) => previous(value);
-                    const liveRebindings = (file.liveRebindings ?? []).filter(forgetLive);
-                    const temporaryThreads = (file.temporaryThreads ?? []).filter(forgetTemporary);
-                    const forgotten = {
-                        temporaryThreads,
-                        ...(liveRebindings.length ? { liveRebindings } : {}),
-                    };
-                    if (!current())
-                        return undefined;
-                    if (!temporaryThreads.length && !liveRebindings.length)
-                        return forgotten;
-                    const remainingLive = (file.liveRebindings ?? []).filter((value) => !forgetLive(value));
-                    if (remainingLive.length)
-                        file.liveRebindings = remainingLive;
-                    else
-                        delete file.liveRebindings;
-                    const remaining = (file.temporaryThreads ?? []).filter((value) => !forgetTemporary(value));
-                    if (remaining.length)
-                        file.temporaryThreads = remaining;
-                    else
-                        delete file.temporaryThreads;
-                    if (file.revision === Number.MAX_SAFE_INTEGER)
-                        throw new Error("Workspace Restore revision exhausted.");
-                    file.revision += 1;
-                    return storage.update(before, file, current)
-                        ? structuredClone(forgotten)
-                        : undefined;
-                },
-            };
+            return createTelegramWorkspaceRestoreView(workspaceRestoreViewHost, storageOptions);
         },
         list() {
             return Array.from(records.values()).map(cloneRecord);
@@ -4989,7 +5024,6 @@ export function createTelegramTopicTargetStore(options) {
                         ...(legacyRecord.slot ? { slot: legacyRecord.slot } : {}),
                         updatedAtMs: getNowMs(),
                     });
-                    reconcileWorkspaceSuffixExposure();
                     markDirty();
                 }
                 return claimed;
@@ -5116,7 +5150,6 @@ export function createTelegramTopicTargetStore(options) {
                 }
             }
             workspaceBindings.set(nextMapKey, next);
-            reconcileWorkspaceSuffixExposure();
             if (claim)
                 workspaceClaims.delete(nextMapKey);
             markDirty();
