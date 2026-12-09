@@ -15,6 +15,8 @@ export type TelegramProcessLiveness = "alive" | "dead" | "unverifiable";
 interface TelegramProcessLivenessOptions extends TelegramProcessBirthIdentityOptions {
     isProcessAlive?: (pid: number) => boolean;
 }
+/** Host-scoped process birth; Linux also scopes start ticks to the original boot and PID namespace. */
+export declare function readTelegramTransportProcessWitness(pid: number): string | undefined;
 export declare function getTelegramProcessBirthIdentity(pid: number, fallbackGeneration: number | string, options?: TelegramProcessBirthIdentityOptions): string;
 export declare function getTelegramProcessLiveness(owner: {
     processId: number;

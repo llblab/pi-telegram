@@ -122,6 +122,7 @@ interface TelegramLockRuntimeOptions {
     legacyLocksPath?: string;
     pid?: number;
     isProcessAlive?: (pid: number) => boolean;
+    readProcessWitness?: (pid: number) => string | undefined;
     instanceId?: string;
     busSocketPath?: string;
     busSecret?: string;
@@ -252,6 +253,12 @@ export declare function writeLocks(path: string, locks: Record<string, unknown>)
 export declare function parseTelegramLockEntry(value: unknown): TelegramLockEntry | undefined;
 /** Exact owner identity (pid, cwd, instance, leader epoch, runtime generation); absent entries never match. */
 export declare function isSameTelegramLockOwner(current: TelegramLockEntry | undefined, expected: TelegramLockEntry | undefined): boolean;
+/** Offline only: the operator must exclude every live poller before retiring an exact pre-witness owner. */
+export declare function retireTelegramOfflineLegacyTransportOwner(path: string, profile: string, expected: {
+    pid: number;
+    instanceId: string;
+    leaderEpoch: string;
+}): boolean;
 export declare function createTelegramLockRuntime<TContext extends TelegramLockContext>(options?: TelegramLockRuntimeOptions): TelegramLockRuntime<TContext>;
 export declare function createTelegramLockOwnershipGuard<TContext extends TelegramLockContext>(lock: TelegramLockRuntime<TContext>): TelegramLockOwnershipGuard<TContext>;
 export declare function createTelegramDirectDeliveryOwnershipChecker<TContext extends TelegramLockContext>(deps: {

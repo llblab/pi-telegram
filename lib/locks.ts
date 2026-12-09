@@ -35,7 +35,7 @@ import {
   createTelegramEventLoopLagMonitor,
   recordTelegramSyncBlock,
 } from "./loop-lag.ts";
-import { isProcessAlive } from "./process-identity.ts";
+import { isProcessAlive, readTelegramTransportProcessWitness } from "./process-identity.ts";
 import { TelegramFollowerRegistrationCancelledError, type TelegramAutomaticStartup, type TelegramFollowerRegistrationOptions, type TelegramFollowerRegistrationResult } from "./polling.ts";
 import { isWireRecord as runtimeStateRecord } from "./wire.ts";
 import { delayTelegramBusTransportRetry, TELEGRAM_BUS_REGISTRATION_RETRY } from "./bus-transport.ts";
@@ -212,6 +212,7 @@ interface TelegramLockRuntimeOptions {
   legacyLocksPath?: string;
   pid?: number;
   isProcessAlive?: (pid: number) => boolean;
+  readProcessWitness?: (pid: number) => string | undefined;
   instanceId?: string;
   busSocketPath?: string;
   busSecret?: string;
@@ -1453,13 +1454,24 @@ function formatTelegramFollowerRegistrationFailure(message: string): string {
   return message;
 }
 
+// Existing peers and v2 state readers treat the epoch as opaque. Only an exact versioned witness carries death evidence.
+const TRANSPORT_WITNESS_PATTERN = /^([0-9a-f]{32}):(?:([0-9a-f-]{36}):(\d+):(\d+)|(darwin|win32):([0-9a-f]+))$/u;
+const TRANSPORT_EPOCH_PATTERN = /^birth-v1\/(.*?)\/[0-9a-f-]{36}$/u;
+
+function provesTransportProcessReplacement(expected: RegExpExecArray, observed: RegExpExecArray): boolean {
+  if (observed[1] !== expected[1] || observed[5] !== expected[5]) return false;
+  if (expected[5]) return observed[6] !== expected[6];
+  return observed[2] !== expected[2] || observed[3] === expected[3] && observed[4] !== expected[4];
+}
+
 function getLockState(
   lock: TelegramLockEntry | undefined,
   pid: number,
-  isAlive: (pid: number) => boolean,
+  isAlive: (lock: TelegramLockEntry) => boolean,
   options: { nowMs?: number; staleHeartbeatMs?: number } = {},
 ): TelegramLockState {
   if (!lock) return { kind: "inactive" };
+  if (!isAlive(lock)) return { kind: "stale", lock };
   if (lock.pid === pid) return { kind: "active-here", lock };
   if (
     typeof lock.heartbeatMs === "number" &&
@@ -1469,8 +1481,7 @@ function getLockState(
   ) {
     return { kind: "stale", lock };
   }
-  if (isAlive(lock.pid)) return { kind: "active-elsewhere", lock };
-  return { kind: "stale", lock };
+  return { kind: "active-elsewhere", lock };
 }
 
 function ownsLockContext(
@@ -1604,6 +1615,20 @@ function assertTelegramStateTransport(value: unknown): void {
     );
 }
 
+/** Offline only: the operator must exclude every live poller before retiring an exact pre-witness owner. */
+export function retireTelegramOfflineLegacyTransportOwner(
+  path: string, profile: string, expected: { pid: number; instanceId: string; leaderEpoch: string },
+): boolean {
+  return mutateTelegramRuntimeStateSection(path, profile, "transport", raw => {
+    assertTelegramStateTransport(raw);
+    const owner = parseTelegramLockEntry(raw);
+    if (!owner || !expected.instanceId || !expected.leaderEpoch ||
+      owner.pid !== expected.pid || owner.instanceId !== expected.instanceId || owner.leaderEpoch !== expected.leaderEpoch ||
+      expected.leaderEpoch.startsWith("birth-")) return { value: raw, result: false };
+    return { value: owner.journalPath ? { journalPath: owner.journalPath } : undefined, result: true };
+  }, { isCurrent: () => true });
+}
+
 export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
   options: TelegramLockRuntimeOptions = {},
 ): TelegramLockRuntime<TContext> {
@@ -1617,6 +1642,21 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
   const locksPath = options.locksPath ?? getOwnersPath();
   const pid = options.pid ?? process.pid;
   const isAlive = options.isProcessAlive ?? isProcessAlive;
+  const readWitness = options.readProcessWitness ?? readTelegramTransportProcessWitness;
+  const hasProcessWitness = !!statePath && (options.readProcessWitness !== undefined || pid === process.pid);
+  const readOwnerWitness = (lock: TelegramLockEntry): RegExpExecArray | null => {
+    const epoch = hasProcessWitness && typeof lock.leaderEpoch === "string" && TRANSPORT_EPOCH_PATTERN.exec(lock.leaderEpoch);
+    return epoch ? TRANSPORT_WITNESS_PATTERN.exec(epoch[1]!) : null;
+  };
+  const hasPid = (lock: TelegramLockEntry): boolean => lock.pid === pid || isAlive(lock.pid);
+  const fastProcessWitness = process.platform === "linux" || options.readProcessWitness !== undefined;
+  const hasDifferentBirth = (lock: TelegramLockEntry): boolean => {
+    const expected = readOwnerWitness(lock);
+    if (!expected) return false;
+    const observed = TRANSPORT_WITNESS_PATTERN.exec(readWitness(lock.pid) ?? "");
+    return observed !== null && provesTransportProcessReplacement(expected, observed);
+  };
+  const isOwnerAlive = (lock: TelegramLockEntry): boolean => hasPid(lock) && !(fastProcessWitness && hasDifferentBirth(lock));
   const getNowMs = options.getNowMs ?? Date.now;
   const runtimeGeneration =
     options.runtimeGeneration ?? allocateTelegramLockRuntimeGeneration();
@@ -1700,7 +1740,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
       const legacy = parseTelegramLockEntry(raw);
       if (
         !legacy ||
-        getLockState(legacy, -1, isAlive, stateOptions()).kind !==
+        getLockState(legacy, -1, lock => isAlive(lock.pid), stateOptions()).kind !==
           "active-elsewhere"
       )
         return undefined;
@@ -1758,8 +1798,15 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
     });
   };
   return {
-    acquire: (ctx, acquireOptions = {}) =>
-      transactOwners<TelegramLockAcquireResult>((locks) => {
+    acquire: (ctx, acquireOptions = {}) => {
+      // Probe macOS/Windows outside the write guard; only an exact owner CAS may spend this evidence.
+      const observedProfile = resolveEffectiveKey();
+      const observed = fastProcessWitness || !hasProcessWitness ? undefined : readLock();
+      const replacedProcess = observed && hasPid(observed) && hasDifferentBirth(observed) ? observed : undefined;
+      const ownWitness = hasProcessWitness && options.instanceId && !options.mintLeaderEpoch ? readWitness(pid) : undefined;
+      const mintLeaderEpoch = options.mintLeaderEpoch ?? (() => ownWitness && TRANSPORT_WITNESS_PATTERN.test(ownWitness)
+        ? `birth-v1/${ownWitness}/${randomUUID()}` : randomUUID());
+      return transactOwners<TelegramLockAcquireResult>((locks) => {
         const effectiveKey = resolveEffectiveKey();
         const legacy = readLegacyOwner(effectiveKey);
         if (legacy)
@@ -1768,9 +1815,11 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
             changed: false,
           };
         const current = parseTelegramLockEntry(locks[effectiveKey]);
+        const ownerAlive = (lock: TelegramLockEntry) => isOwnerAlive(lock) &&
+          !(effectiveKey === observedProfile && hasSameLockOwner(lock, replacedProcess));
         if (acquireOptions.automaticResume) {
           const expected = acquireOptions.expectedOwner;
-          if (current && (!hasSameLockOwner(current, expected) || isAlive(current.pid)))
+          if (current && (!hasSameLockOwner(current, expected) || ownerAlive(current)))
             return { result: { ok: false, lock: current } as const, changed: false };
           if (!current && expected)
             return { result: { ok: false, lock: expected } as const, changed: false };
@@ -1778,7 +1827,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
         const observedState = getLockState(
           current,
           pid,
-          isAlive,
+          ownerAlive,
           stateOptions(),
         );
         const state: TelegramLockState =
@@ -1853,7 +1902,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
           instanceId: options.instanceId,
           busSocketPath: options.busSocketPath,
           busSecret: options.busSecret,
-          mintLeaderEpoch: options.mintLeaderEpoch,
+          mintLeaderEpoch,
           runtimeGeneration,
         });
         locks[effectiveKey] = lock;
@@ -1868,7 +1917,8 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
           } as const,
           changed: true,
         };
-      }),
+      });
+    },
     release: () => {
       // Withdraw local send authority even if the durable release fails.
       deliveryRevoked = true;
@@ -1877,7 +1927,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
         const state = getLockState(
           parseTelegramLockEntry(locks[effectiveKey]),
           pid,
-          isAlive,
+          isOwnerAlive,
           stateOptions(),
         );
         const changed =
@@ -1896,7 +1946,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
         return { result: state, changed };
       });
     },
-    getState: () => getLockState(readLock(), pid, isAlive, stateOptions()),
+    getState: () => getLockState(readLock(), pid, isOwnerAlive, stateOptions()),
     getStorageScope: () => statePath ? { path: statePath, profile: resolveEffectiveKey() } : undefined,
     captureFollowerRegistrationScope(owner) {
       const expected = { ...owner }, profile = resolveEffectiveKey();
@@ -1921,7 +1971,7 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
     getJournalPath: () =>
       readTelegramLockJournalPath(readOwners()[resolveEffectiveKey()]),
     getStatusLabel: () =>
-      formatLockState(getLockState(readLock(), pid, isAlive, stateOptions())),
+      formatLockState(getLockState(readLock(), pid, isOwnerAlive, stateOptions())),
     getOwnedLeaderEpoch: () => {
       if (deliveryRevoked) return undefined;
       const effectiveKey = resolveEffectiveKey();

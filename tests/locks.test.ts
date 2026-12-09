@@ -40,6 +40,7 @@ import {
   createTelegramLockRuntime,
   readLocks,
   readTelegramRuntimeState,
+  retireTelegramOfflineLegacyTransportOwner,
   resetDamagedTelegramRuntimeState,
   mutateTelegramRuntimeStateSection,
   type TelegramRuntimeStateSection,
@@ -615,6 +616,89 @@ test("Consolidated transport lifecycle preserves custody, other sections and oth
     assert.equal(successor.getJournalPath(), "/sessions/owner/inbox.json#1");
     assert.equal(journalCreations, 1, "Ownership transfer never creates a second polling journal");
     assert.deepEqual(readdirSync(temp.dir).sort(), ["runtime", "state.json"]);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+for (const mode of ["live", "reused-pid", "reboot", "other-namespace", "other-host", "unreadable", "legacy", "darwin", "win32", "other-platform"] as const)
+test(`Transport birth evidence gates first-leader recovery (${mode})`, async () => {
+  const temp = createTempLockPath(), statePath = join(temp.dir, "state.json");
+  const witness = (ticks: number, boot = 1, namespace = 10, host = "a") =>
+    `${host.repeat(32)}:00000000-0000-0000-0000-00000000000${boot}:${namespace}:${ticks}`;
+  const platform = mode === "darwin" || mode === "win32" ? mode : mode === "other-platform" ? "darwin" : undefined;
+  const platformWitness = (target: string, birth: number) => `${"a".repeat(32)}:${target}:${String(birth).padStart(target === "darwin" ? 32 : 1, "0")}`;
+  const previous = createTelegramLockRuntime({ statePath, pid: 99, instanceId: "previous", isProcessAlive: () => true,
+    readProcessWitness: () => mode === "legacy" ? undefined : platform ? platformWitness(platform, 200) : witness(200), createJournalPath: () => "/original/inbox.json" });
+  let starts = 0;
+  const observed = mode === "reused-pid" ? witness(250) : mode === "reboot" ? witness(200, 2, 20)
+    : mode === "other-namespace" ? witness(250, 1, 20) : mode === "other-host" ? witness(250, 2, 20, "b")
+    : mode === "unreadable" ? undefined : platform ? platformWitness(mode === "other-platform" ? "win32" : platform, 250) : witness(200);
+  const lock = createTelegramLockRuntime({ statePath, pid: 10, instanceId: "successor", isProcessAlive: () => true,
+    readProcessWitness: pid => pid === 10 ? witness(300) : observed });
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true,
+    registerFollowerWithOwner: () => "readiness-expired", startPolling: () => { starts++; },
+    stopPolling: async () => {}, updateStatus: () => {} });
+  try {
+    assert.equal(previous.acquire({ cwd: "/old" }).ok, true);
+    mutateTelegramRuntimeStateSection(statePath, "default", "workspace", () => ({ value: { retain: true }, result: undefined }), { isCurrent: () => true });
+    const before = readTelegramRuntimeState(statePath).profiles.default!;
+    const recovered = mode === "reused-pid" || mode === "reboot" || mode === "darwin" || mode === "win32";
+    assert.equal((await runtime.start({ cwd: "/new" })).ok, recovered);
+    assert.equal(starts, Number(recovered));
+    const after = readTelegramRuntimeState(statePath).profiles.default!;
+    assert.deepEqual(after.workspace, before.workspace);
+    assert.equal(lock.getJournalPath(), "/original/inbox.json");
+    if (recovered) {
+      assert.equal(previous.owns(), false);
+      assert.equal(lock.owns(), true);
+      const leaderEpoch = lock.getOwnedLeaderEpoch();
+      assert.equal(typeof leaderEpoch, "string");
+      assert.equal(retireTelegramOfflineLegacyTransportOwner(statePath, "default", { pid: 10, instanceId: "successor", leaderEpoch: String(leaderEpoch) }), false);
+    } else assert.deepEqual(after.transport, before.transport);
+  } finally { await runtime.stop(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Native process birth blocks a live owner and admits a reused PID", {
+  skip: !["linux", "darwin", "win32"].includes(process.platform),
+}, async () => {
+  const temp = createTempLockPath(), statePath = join(temp.dir, "state.json");
+  const previous = createTelegramLockRuntime({ statePath, instanceId: "native-owner", createJournalPath: () => "/original/inbox.json" });
+  try {
+    assert.equal(previous.acquire({ cwd: "native-leader" }).ok, true);
+    assert.match(String(previous.getOwnedLeaderEpoch()), /^birth-v1\//u);
+    const child = await runNodeEval(`
+      import assert from "node:assert/strict";
+      import { createTelegramLockRuntime, mutateTelegramRuntimeStateSection } from ${JSON.stringify(new URL("../lib/locks.ts", import.meta.url).href)};
+      const statePath = ${JSON.stringify(statePath)};
+      const lock = createTelegramLockRuntime({ statePath, instanceId: "native-contender" });
+      assert.equal(lock.acquire({ cwd: "native-contender" }).ok, false, "Matching real process birth must prevent takeover even without a socket");
+      mutateTelegramRuntimeStateSection(statePath, "default", "transport", owner => {
+        const epoch = owner.leaderEpoch.replace(/:([0-9a-f])(?=[0-9a-f]*\\/)/u, (_match, digit) => digit === "0" ? ":1" : ":0");
+        assert.notEqual(epoch, owner.leaderEpoch);
+        return { value: { ...owner, leaderEpoch: epoch }, result: undefined };
+      }, { isCurrent: () => true });
+      const acquired = lock.acquire({ cwd: "native-contender" });
+      assert.equal(acquired.ok, true, "Same live PID with a different recorded birth must not block first Connect");
+      assert.equal(acquired.replacedStale, true);
+      assert.equal(lock.getJournalPath(), "/original/inbox.json");
+    `, { timeoutMs: 15_000 });
+    assert.equal(child.code, 0, child.stderr);
+    assert.equal(previous.owns(), false);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Offline legacy retirement spends only the exact captured transport owner", () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  const owner = { pid: 99, instanceId: "previous", leaderEpoch: "old-epoch" };
+  try {
+    mutateTelegramRuntimeStateSection(path, "default", "transport", () => ({ value: { ...owner, journalPath: "/old/inbox.json" }, result: undefined }), { isCurrent: () => true });
+    mutateTelegramRuntimeStateSection(path, "default", "workspace", () => ({ value: { retained: true }, result: undefined }), { isCurrent: () => true });
+    mutateTelegramRuntimeStateSection(path, "sibling", "transport", () => ({ value: { pid: 100 }, result: undefined }), { isCurrent: () => true });
+    const before = readTelegramRuntimeState(path);
+    assert.equal(retireTelegramOfflineLegacyTransportOwner(path, "default", { ...owner, leaderEpoch: "different" }), false);
+    assert.deepEqual(readTelegramRuntimeState(path), before);
+    assert.equal(retireTelegramOfflineLegacyTransportOwner(path, "default", owner), true);
+    assert.deepEqual(readTelegramRuntimeState(path).profiles, { ...before.profiles, default: { ...before.profiles.default, transport: { journalPath: "/old/inbox.json" } } });
+    assert.equal(retireTelegramOfflineLegacyTransportOwner(path, "default", owner), false);
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 

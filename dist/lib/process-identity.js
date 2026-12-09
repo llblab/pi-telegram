@@ -6,7 +6,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readlinkSync } from "node:fs";
 import { platform as getPlatform } from "node:os";
 export function isProcessAlive(pid) {
     if (!Number.isInteger(pid) || pid <= 0)
@@ -107,6 +107,69 @@ function getTelegramProcessBirthProof(pid, options = {}) {
         return proof;
     }
     return { status: "unverifiable" };
+}
+const transportHostProofs = new Map();
+let ownTransportWitness;
+function readTransportHost(platform) {
+    const cached = transportHostProofs.get(platform);
+    if (cached)
+        return cached;
+    const options = { encoding: "utf8", timeout: 2_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] };
+    const machine = platform === "linux" ? readFileSync("/etc/machine-id", "utf8").trim()
+        : platform === "darwin" ? /"IOPlatformUUID"\s*=\s*"([0-9a-f-]{36})"/iu.exec(execFileSync("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], options))?.[1]
+            : platform === "win32" ? /\bMachineGuid\s+REG_SZ\s+([0-9a-f-]{36})/iu.exec(execFileSync(`${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\reg.exe`, ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid", "/reg:64"], options))?.[1]
+                : undefined;
+    if (!machine || !/^[0-9a-f-]{32,36}$/iu.test(machine))
+        return undefined;
+    const host = createHash("sha256").update(`pi-telegram:transport:${platform}:${machine.toLowerCase()}`).digest("hex").slice(0, 32);
+    transportHostProofs.set(platform, host);
+    return host;
+}
+/** Host-scoped process birth; Linux also scopes start ticks to the original boot and PID namespace. */
+export function readTelegramTransportProcessWitness(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0)
+        return undefined;
+    if (pid === process.pid && ownTransportWitness)
+        return ownTransportWitness;
+    const platform = getPlatform();
+    const witness = readTransportProcessWitness(pid, platform);
+    if (pid === process.pid && witness)
+        ownTransportWitness = witness;
+    return witness;
+}
+function readTransportProcessWitness(pid, platform) {
+    try {
+        const host = readTransportHost(platform);
+        if (!host)
+            return undefined;
+        if (platform === "darwin") {
+            const start = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+                encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+            }).trim();
+            if (start)
+                return `${host}:darwin:${createHash("sha256").update(start).digest("hex").slice(0, 32)}`;
+        }
+        if (platform === "win32") {
+            const proof = getTelegramProcessBirthProof(pid);
+            if (proof.status === "proven")
+                return `${host}:win32:${proof.identity.split(":")[2]}`;
+        }
+        if (platform !== "linux")
+            return undefined;
+        const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+        const proof = getTelegramProcessBirthProof(pid);
+        const targetNamespace = readlinkSync(`/proc/${pid}/ns/pid`);
+        if (targetNamespace !== readlinkSync("/proc/self/ns/pid"))
+            return undefined;
+        const namespace = /^pid:\[(\d+)\]$/u.exec(targetNamespace)?.[1];
+        const confirmed = getTelegramProcessBirthProof(pid);
+        const ticks = proof.status === "proven" && confirmed.status === "proven" && proof.identity === confirmed.identity
+            ? /^\d+:start:(\d+)$/u.exec(proof.identity)?.[1] : undefined;
+        if (/^[0-9a-f-]{36}$/u.test(boot) && namespace && ticks)
+            return `${host}:${boot}:${namespace}:${ticks}`;
+    }
+    catch { /* Missing process metadata is not authority to replace a live PID. */ }
+    return undefined;
 }
 export function getTelegramProcessBirthIdentity(pid, fallbackGeneration, options = {}) {
     const proof = getTelegramProcessBirthProof(pid, options);
