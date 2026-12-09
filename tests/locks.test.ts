@@ -622,23 +622,27 @@ test("Consolidated transport lifecycle preserves custody, other sections and oth
 for (const mode of ["live", "reused-pid", "reboot", "other-namespace", "other-host", "unreadable", "legacy", "darwin", "win32", "other-platform"] as const)
 test(`Transport birth evidence gates first-leader recovery (${mode})`, async () => {
   const temp = createTempLockPath(), statePath = join(temp.dir, "state.json");
-  const witness = (ticks: number, boot = 1, namespace = 10, host = "a") =>
-    `${host.repeat(32)}:00000000-0000-0000-0000-00000000000${boot}:${namespace}:${ticks}`;
+  const witness = (ticks: number | string, boot = 1, namespace = 10, host = "a") =>
+    `${host.repeat(32)}:${Buffer.alloc(16, boot).toString("base64url")}:${namespace}:${ticks}`;
   const platform = mode === "darwin" || mode === "win32" ? mode : mode === "other-platform" ? "darwin" : undefined;
   const platformWitness = (target: string, birth: number) => `${"a".repeat(32)}:${target}:${String(birth).padStart(target === "darwin" ? 32 : 1, "0")}`;
   const previous = createTelegramLockRuntime({ statePath, pid: 99, instanceId: "previous", isProcessAlive: () => true,
-    readProcessWitness: () => mode === "legacy" ? undefined : platform ? platformWitness(platform, 200) : witness(200), createJournalPath: () => "/original/inbox.json" });
+    readProcessWitness: () => mode === "legacy" ? undefined : platform ? platformWitness(platform, 200) : witness("18446744073709551615", 1, 4_294_967_295),
+    createJournalPath: () => "/original/inbox.json" });
   let starts = 0;
-  const observed = mode === "reused-pid" ? witness(250) : mode === "reboot" ? witness(200, 2, 20)
+  const observed = mode === "reused-pid" ? witness(250, 1, 4_294_967_295) : mode === "reboot" ? witness(200, 2, 20)
     : mode === "other-namespace" ? witness(250, 1, 20) : mode === "other-host" ? witness(250, 2, 20, "b")
-    : mode === "unreadable" ? undefined : platform ? platformWitness(mode === "other-platform" ? "win32" : platform, 250) : witness(200);
+    : mode === "unreadable" ? undefined : platform ? platformWitness(mode === "other-platform" ? "win32" : platform, 250)
+    : witness("18446744073709551615", 1, 4_294_967_295);
   const lock = createTelegramLockRuntime({ statePath, pid: 10, instanceId: "successor", isProcessAlive: () => true,
     readProcessWitness: pid => pid === 10 ? witness(300) : observed });
   const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true,
     registerFollowerWithOwner: () => "readiness-expired", startPolling: () => { starts++; },
     stopPolling: async () => {}, updateStatus: () => {} });
   try {
-    assert.equal(previous.acquire({ cwd: "/old" }).ok, true);
+    const acquired = previous.acquire({ cwd: "/old" });
+    assert.ok(acquired.ok);
+    assert.ok(String(acquired.lock.leaderEpoch).length <= 128, "Even the widest native witness fits the selected-menu wire field");
     mutateTelegramRuntimeStateSection(statePath, "default", "workspace", () => ({ value: { retain: true }, result: undefined }), { isCurrent: () => true });
     const before = readTelegramRuntimeState(statePath).profiles.default!;
     const recovered = mode === "reused-pid" || mode === "reboot" || mode === "darwin" || mode === "win32";

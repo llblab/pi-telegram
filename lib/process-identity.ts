@@ -183,7 +183,10 @@ function readTransportProcessWitness(pid: number, platform: NodeJS.Platform): st
     const confirmed = getTelegramProcessBirthProof(pid);
     const ticks = proof.status === "proven" && confirmed.status === "proven" && proof.identity === confirmed.identity
       ? /^\d+:start:(\d+)$/u.exec(proof.identity)?.[1] : undefined;
-    if (/^[0-9a-f-]{36}$/u.test(boot) && namespace && ticks) return `${host}:${boot}:${namespace}:${ticks}`;
+    if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(boot) && namespace && ticks) {
+      const bootId = Buffer.from(boot.replace(/-/gu, ""), "hex").toString("base64url");
+      return `${host}:${bootId}:${namespace}:${ticks}`;
+    }
   } catch { /* Missing process metadata is not authority to replace a live PID. */ }
   return undefined;
 }

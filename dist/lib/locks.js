@@ -3,7 +3,7 @@
  * Zones: telegram ownership, filesystem, transport authority
  * Owns filesystem authority, atomic runtime-section publication and Telegram bridge ownership semantics
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -1016,9 +1016,17 @@ function formatTelegramFollowerRegistrationFailure(message) {
     }
     return message;
 }
-// Existing peers and v2 state readers treat the epoch as opaque. Only an exact versioned witness carries death evidence.
-const TRANSPORT_WITNESS_PATTERN = /^([0-9a-f]{32}):(?:([0-9a-f-]{36}):(\d+):(\d+)|(darwin|win32):([0-9a-f]+))$/u;
-const TRANSPORT_EPOCH_PATTERN = /^birth-v1\/(.*?)\/[0-9a-f-]{36}$/u;
+// Keep the opaque epoch within IPC v4's selected-menu field limit (128 characters, at most 119 here).
+const TRANSPORT_WITNESS_PATTERN = /^([0-9a-f]{32}):(?:([A-Za-z0-9_-]{22}):(\d{1,10}):(\d{1,20})|(darwin|win32):([0-9a-f]{1,32}))$/u;
+const TRANSPORT_EPOCH_PATTERN = /^birth-v1\/([^/]+)\/[A-Za-z0-9_-]{22}$/u;
+function parseTransportProcessWitness(value) {
+    const match = TRANSPORT_WITNESS_PATTERN.exec(value ?? "");
+    if (match?.[5] === "darwin" && match[6]?.length !== 32)
+        return null;
+    if (match?.[5] === "win32" && !/^\d{1,20}$/u.test(match[6]))
+        return null;
+    return match;
+}
 function provesTransportProcessReplacement(expected, observed) {
     if (observed[1] !== expected[1] || observed[5] !== expected[5])
         return false;
@@ -1149,7 +1157,7 @@ export function createTelegramLockRuntime(options = {}) {
     const hasProcessWitness = !!statePath && (options.readProcessWitness !== undefined || pid === process.pid);
     const readOwnerWitness = (lock) => {
         const epoch = hasProcessWitness && typeof lock.leaderEpoch === "string" && TRANSPORT_EPOCH_PATTERN.exec(lock.leaderEpoch);
-        return epoch ? TRANSPORT_WITNESS_PATTERN.exec(epoch[1]) : null;
+        return epoch ? parseTransportProcessWitness(epoch[1]) : null;
     };
     const hasPid = (lock) => lock.pid === pid || isAlive(lock.pid);
     const fastProcessWitness = process.platform === "linux" || options.readProcessWitness !== undefined;
@@ -1157,7 +1165,7 @@ export function createTelegramLockRuntime(options = {}) {
         const expected = readOwnerWitness(lock);
         if (!expected)
             return false;
-        const observed = TRANSPORT_WITNESS_PATTERN.exec(readWitness(lock.pid) ?? "");
+        const observed = parseTransportProcessWitness(readWitness(lock.pid));
         return observed !== null && provesTransportProcessReplacement(expected, observed);
     };
     const isOwnerAlive = (lock) => hasPid(lock) && !(fastProcessWitness && hasDifferentBirth(lock));
@@ -1293,8 +1301,8 @@ export function createTelegramLockRuntime(options = {}) {
             const observed = fastProcessWitness || !hasProcessWitness ? undefined : readLock();
             const replacedProcess = observed && hasPid(observed) && hasDifferentBirth(observed) ? observed : undefined;
             const ownWitness = hasProcessWitness && options.instanceId && !options.mintLeaderEpoch ? readWitness(pid) : undefined;
-            const mintLeaderEpoch = options.mintLeaderEpoch ?? (() => ownWitness && TRANSPORT_WITNESS_PATTERN.test(ownWitness)
-                ? `birth-v1/${ownWitness}/${randomUUID()}` : randomUUID());
+            const mintLeaderEpoch = options.mintLeaderEpoch ?? (() => parseTransportProcessWitness(ownWitness)
+                ? `birth-v1/${ownWitness}/${randomBytes(16).toString("base64url")}` : randomUUID());
             return transactOwners((locks) => {
                 const effectiveKey = resolveEffectiveKey();
                 const legacy = readLegacyOwner(effectiveKey);
