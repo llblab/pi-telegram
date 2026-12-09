@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { runNodeEval } from "./fixtures/node-eval.ts";
 import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBindingRuntime } from "../lib/journal.ts";
@@ -864,13 +864,7 @@ test("Consolidated transport acquisition has one cross-process winner in the sha
   const temp = createTempLockPath(), path = join(temp.dir, "state.json");
   try {
     mutateTelegramRuntimeStateSection(path, "default", "workspace", () => ({ value: { binding: 55 }, result: true }), { isCurrent: () => true });
-    const startPath = join(temp.dir, "start"), children = [0, 1].map(index => {
-      const readyPath = join(temp.dir, `ready-${index}`);
-      return { readyPath, child: spawnLockRaceChild({ locksPath: temp.path, statePath: path, key: "default", readyPath, startPath }) };
-    });
-    await waitForCondition(() => children.every(child => existsSync(child.readyPath)), 2000);
-    writeFileSync(startPath, "start");
-    const results = await Promise.all(children.map(child => child.child.result));
+    const results = await runLockRace(temp.path, ["default", "default"], path);
     assert.equal(results.filter(result => result.ok).length, 1);
     assert.deepEqual(readTelegramRuntimeState(path).profiles.default?.workspace, { binding: 55 });
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
@@ -889,45 +883,69 @@ async function waitForCondition(
   assert.fail("Timed out waiting for condition");
 }
 
-interface LockRaceChild {
-  result: Promise<{ ok: boolean; pid?: number }>;
-}
-
-function spawnLockRaceChild(input: {
-  locksPath: string;
-  statePath?: string;
-  key: string;
-  readyPath: string;
-  startPath: string;
-}): LockRaceChild {
+async function runLockRace(locksPath: string, keys: string[], statePath?: string): Promise<Array<{ ok: boolean; pid?: number }>> {
+  const root = dirname(locksPath), start = join(root, "start"), finish = join(root, "finish");
+  const readyPrefix = "lock-race-started ";
   const moduleUrl = new URL("../lib/locks.ts", import.meta.url).href;
-  const source = `
+  const signals = keys.map((_, index) => ({ ready: join(root, `ready-${index}`), acquired: join(root, `acquired-${index}`) }));
+  const children = keys.map((key, index) => runNodeEval(`
     import { existsSync, writeFileSync } from "node:fs";
     import { createTelegramLockRuntime } from ${JSON.stringify(moduleUrl)};
-    const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-    writeFileSync(process.env.READY_PATH, "ready");
-    while (!existsSync(process.env.START_PATH)) sleep(2);
+    const viaSharedState = !!process.env.STATE_PATH;
     const lock = createTelegramLockRuntime({
-      ...(process.env.STATE_PATH ? { statePath: process.env.STATE_PATH } : { locksPath: process.env.LOCKS_PATH }),
+      ...(viaSharedState ? { statePath: process.env.STATE_PATH } : { locksPath: process.env.LOCKS_PATH }),
       key: process.env.LOCK_KEY,
     });
+    const sleep = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+    writeFileSync(process.env.READY_PATH, "");
+    while (!existsSync(process.env.START_PATH)) {
+      if (existsSync(process.env.FINISH_PATH)) throw new Error("Lock race cancelled before acquisition");
+      sleep();
+    }
+    console.log(${JSON.stringify(readyPrefix)} + process.pid);
     const acquired = lock.acquire({ cwd: "/race" });
-    process.stdout.write(JSON.stringify({ ok: acquired.ok, pid: acquired.ok ? acquired.lock.pid : undefined }));
-    if (acquired.ok) sleep(300);
-  `;
-  const result = runNodeEval(source, {
+    console.log(JSON.stringify({ ok: acquired.ok, pid: acquired.ok ? acquired.lock.pid : undefined }));
+    writeFileSync(process.env.ACQUIRED_PATH, "");
+    // Keep successful owners live until every contender has exercised the real transaction.
+    while (!existsSync(process.env.FINISH_PATH)) sleep();
+  `, {
     env: {
-      LOCKS_PATH: input.locksPath,
-      STATE_PATH: input.statePath ?? "",
-      LOCK_KEY: input.key,
-      READY_PATH: input.readyPath,
-      START_PATH: input.startPath,
+      LOCKS_PATH: locksPath, STATE_PATH: statePath ?? "", LOCK_KEY: key,
+      READY_PATH: signals[index]!.ready, ACQUIRED_PATH: signals[index]!.acquired, START_PATH: start, FINISH_PATH: finish,
     },
-  }).then(({ code, stdout, stderr }) => {
-    if (code !== 0) throw new Error(`Lock race child exited ${code}: ${stderr}`);
-    return JSON.parse(stdout) as { ok: boolean; pid?: number };
-  });
-  return { result };
+    readiness: { stdoutPrefix: readyPrefix, startupTimeoutMs: 10_000 }, timeoutMs: 5_000,
+  }).then(({ code, signal, stdout, stderr }) => {
+    if (code !== 0 || signal) throw new Error(`Lock race child ${index} exited ${code ?? signal}: ${stderr}`);
+    return JSON.parse(stdout.trim().split(/\r?\n/u).at(-1)!) as { ok: boolean; pid?: number };
+  }));
+  const childrenDone = Promise.all(children);
+  async function awaitBarrier(stage: "ready" | "acquired", timeoutMs: number) {
+    const controller = new AbortController();
+    const deadline = performance.now() + timeoutMs;
+    const wait = async () => {
+      while (signals.some(markers => !existsSync(markers[stage]))) {
+        if (performance.now() >= deadline) {
+          const missing = signals.flatMap((markers, index) => existsSync(markers[stage]) ? [] : [index]);
+          assert.fail(`Lock race missing ${stage} checkpoint from child(ren): ${missing.join(", ")}`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 5));
+        if (controller.signal.aborted) return;
+      }
+    };
+    try { await Promise.race([wait(), childrenDone.then(() => assert.fail(`Lock race children exited before ${stage} barrier`))]); }
+    finally { controller.abort(); }
+  }
+  try {
+    await awaitBarrier("ready", 8_000);
+    writeFileSync(start, "");
+    await awaitBarrier("acquired", 4_000);
+    writeFileSync(finish, "");
+    return await childrenDone;
+  } finally {
+    // Never remove the fixture directory while a child can still use its gate or lock.
+    try { if (!existsSync(finish)) writeFileSync(finish, ""); }
+    finally { await Promise.allSettled(children); }
+  }
 }
 
 test("Polling journal pointer survives release and is inherited by every successor", () => {
@@ -1738,8 +1756,6 @@ test("Lock transaction releases recovered ownership when recovery cleanup fails"
 test("Lock transaction rollback retry restores peer-process recovery", async () => {
   const temp = createTempLockPath();
   const transactionPath = `${temp.path}.transaction`;
-  const readyPath = join(temp.dir, "ready-peer");
-  const startPath = join(temp.dir, "start-peer");
   let rollbackFailed = false;
   try {
     mkdirSync(transactionPath, { mode: 0o700 });
@@ -1776,15 +1792,8 @@ test("Lock transaction rollback retry restores peer-process recovery", async () 
     assert.deepEqual(readdirSync(transactionPath), [
       "owner.dead-main-before-rename-failure.json",
     ]);
-    const child = spawnLockRaceChild({
-      locksPath: temp.path,
-      key: TELEGRAM_LOCK_KEY,
-      readyPath,
-      startPath,
-    });
-    await waitForCondition(() => existsSync(readyPath), 2_000);
-    writeFileSync(startPath, "start");
-    assert.equal((await child.result).ok, true);
+    const [child] = await runLockRace(temp.path, [TELEGRAM_LOCK_KEY]);
+    assert.equal(child?.ok, true);
     assert.equal(existsSync(transactionPath), false);
   } finally {
     rmSync(temp.dir, { recursive: true, force: true });
@@ -2090,23 +2099,8 @@ test("Lock transaction fails closed on malformed registry content", () => {
 
 test("Lock transaction elects exactly one concurrent child process", async () => {
   const temp = createTempLockPath();
-  const startPath = join(temp.dir, "start");
-  const readyPaths = [join(temp.dir, "ready-a"), join(temp.dir, "ready-b")];
   try {
-    const children = readyPaths.map((readyPath) =>
-      spawnLockRaceChild({
-        locksPath: temp.path,
-        key: TELEGRAM_LOCK_KEY,
-        readyPath,
-        startPath,
-      }),
-    );
-    await waitForCondition(
-      () => readyPaths.every((readyPath) => existsSync(readyPath)),
-      2_000,
-    );
-    writeFileSync(startPath, "start");
-    const results = await Promise.all(children.map((child) => child.result));
+    const results = await runLockRace(temp.path, [TELEGRAM_LOCK_KEY, TELEGRAM_LOCK_KEY]);
     assert.equal(results.filter((result) => result.ok).length, 1);
     const persisted = readLocks(temp.path)[TELEGRAM_LOCK_KEY] as {
       pid: number;
@@ -2119,8 +2113,6 @@ test("Lock transaction elects exactly one concurrent child process", async () =>
 
 test("Concurrent stale-guard recovery elects exactly one child process", async () => {
   const temp = createTempLockPath();
-  const startPath = join(temp.dir, "start");
-  const readyPaths = [join(temp.dir, "ready-a"), join(temp.dir, "ready-b")];
   try {
     const transactionPath = `${temp.path}.transaction`;
     mkdirSync(transactionPath, { mode: 0o700 });
@@ -2133,20 +2125,7 @@ test("Concurrent stale-guard recovery elects exactly one child process", async (
       }),
       { mode: 0o600 },
     );
-    const children = readyPaths.map((readyPath) =>
-      spawnLockRaceChild({
-        locksPath: temp.path,
-        key: TELEGRAM_LOCK_KEY,
-        readyPath,
-        startPath,
-      }),
-    );
-    await waitForCondition(
-      () => readyPaths.every((readyPath) => existsSync(readyPath)),
-      2_000,
-    );
-    writeFileSync(startPath, "start");
-    const results = await Promise.all(children.map((child) => child.result));
+    const results = await runLockRace(temp.path, [TELEGRAM_LOCK_KEY, TELEGRAM_LOCK_KEY]);
     assert.equal(results.filter((result) => result.ok).length, 1);
     assert.equal(existsSync(`${temp.path}.transaction`), false);
     assert.equal(existsSync(`${temp.path}.transaction.recovery`), false);
@@ -2157,24 +2136,9 @@ test("Concurrent stale-guard recovery elects exactly one child process", async (
 
 test("Lock transaction preserves keys acquired by concurrent profiles", async () => {
   const temp = createTempLockPath();
-  const startPath = join(temp.dir, "start");
-  const readyPaths = [join(temp.dir, "ready-a"), join(temp.dir, "ready-b")];
   const keys = [TELEGRAM_LOCK_KEY, "work"];
   try {
-    const children = keys.map((key, index) =>
-      spawnLockRaceChild({
-        locksPath: temp.path,
-        key,
-        readyPath: readyPaths[index]!,
-        startPath,
-      }),
-    );
-    await waitForCondition(
-      () => readyPaths.every((readyPath) => existsSync(readyPath)),
-      2_000,
-    );
-    writeFileSync(startPath, "start");
-    const results = await Promise.all(children.map((child) => child.result));
+    const results = await runLockRace(temp.path, keys);
     assert.equal(
       results.every((result) => result.ok),
       true,
