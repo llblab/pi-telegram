@@ -623,6 +623,22 @@ All files containing routing, chat ids, thread ids, or process details use priva
 - One follower promotes itself.
 - Some updates may be delayed or skipped depending on offset persistence; dispatcher design must define this explicitly.
 
+### Offline legacy transport recovery
+
+Use this only for an owner from before process-birth evidence was recorded, after independently verifying that the original owner is gone. Stop **all** Pi instances and other pollers that share the bot before running either step and keep them stopped until the command finishes. A missing socket or an unresponsive process is not sufficient. From the built `pi-telegram` package, inspect the exact profile first (no write):
+
+```bash
+node scripts/recover-legacy-transport.mjs inspect <absolute-agent-dir> <profile>
+```
+
+Pass the inspected PID, instance ID and leader epoch exactly to the offline operation:
+
+```bash
+node scripts/recover-legacy-transport.mjs retire <absolute-agent-dir> <profile> --confirmed-offline <pid> <instance-id> <leader-epoch>
+```
+
+The operation refuses a mismatched or birth-aware owner. It clears only the matching profile's legacy transport owner, retaining its polling journal path and all Workspace, admission and runtime sections. It does not repair malformed state, touch sockets, change settings or start polling. Reopen Pi and run `/telegram-connect` normally after a confirmed retirement.
+
 ### Follower heartbeat is missed
 
 - Leader tolerates up to 15 seconds without a follower heartbeat before pruning it from the live registry, so short local event-loop or IPC stalls do not create false routing gaps. Follower heartbeat requests use a dedicated eight-second response deadline aligned with leader stale-liveness policy rather than the generic one-second local-RPC default; leader-to-follower Workspace Restore and live-rebind control requests share that window, so a follower busy with journal work or a slower Windows named pipe is not a lost recipient. The deadline also defers its final timeout through one socket poll phase: an acknowledgement already buffered while the Pi/TUI event loop was blocked wins, while a genuinely silent peer still fails in the same event-loop turn. Heartbeat pruning remains liveness bookkeeping. One leader generation owns at most one prune operation; stop makes late endpoint, policy, and cleanup settlement inert, while durable-profile mutation serialization prevents replacement registration from crossing confirmed-dead cleanup.

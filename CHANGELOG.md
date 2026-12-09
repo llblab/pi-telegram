@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.63.1: First Connection After PID Reuse Hotfix
+
+- `Leadership`: Linux, macOS and Windows can replace a transport owner whose recorded process birth no longer matches, even if its PID has been reused. A live or unverifiable owner is still protected. For legacy records without birth evidence, the offline recovery command retires only the exact old owner and preserves its journal and Thread bindings.
+
 ## 0.63.0: Runtime Overhaul and Simplification
 
 - `Runtime architecture`: Separate routing, Thread bindings, journal handling and Live Rebind into explicit internal factories. Remove retired input-custody, private Attachment publication and test-only modes; journal formats, queue custody and retries stay unchanged. Unsupported snapshots stay untouched; old publication envelopes are refused before issuance. Explicit Connect treats unfinished legacy Workspace Restore transfers as damaged state. Architecture docs describe the current contracts.

@@ -3,13 +3,13 @@
  * Zones: telegram ownership, filesystem, transport authority
  * Owns filesystem authority, atomic runtime-section publication and Telegram bridge ownership semantics
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isTelegramSessionPollingJournalPath, resolveTelegramOwnersPath, resolveTelegramSessionPollingJournalPath, resolveTelegramUpdateJournalPathForProfile, } from "./paths.js";
 import { createTelegramEventLoopLagMonitor, recordTelegramSyncBlock, } from "./loop-lag.js";
-import { isProcessAlive } from "./process-identity.js";
+import { isProcessAlive, readTelegramTransportProcessWitness } from "./process-identity.js";
 import { TelegramFollowerRegistrationCancelledError } from "./polling.js";
 import { isWireRecord as runtimeStateRecord } from "./wire.js";
 import { delayTelegramBusTransportRetry, TELEGRAM_BUS_REGISTRATION_RETRY } from "./bus-transport.js";
@@ -1016,9 +1016,29 @@ function formatTelegramFollowerRegistrationFailure(message) {
     }
     return message;
 }
+// Keep the opaque epoch within IPC v4's selected-menu field limit (128 characters, at most 119 here).
+const TRANSPORT_WITNESS_PATTERN = /^([0-9a-f]{32}):(?:([A-Za-z0-9_-]{22}):(\d{1,10}):(\d{1,20})|(darwin|win32):([0-9a-f]{1,32}))$/u;
+const TRANSPORT_EPOCH_PATTERN = /^birth-v1\/([^/]+)\/[A-Za-z0-9_-]{22}$/u;
+function parseTransportProcessWitness(value) {
+    const match = TRANSPORT_WITNESS_PATTERN.exec(value ?? "");
+    if (match?.[5] === "darwin" && match[6]?.length !== 32)
+        return null;
+    if (match?.[5] === "win32" && !/^\d{1,20}$/u.test(match[6]))
+        return null;
+    return match;
+}
+function provesTransportProcessReplacement(expected, observed) {
+    if (observed[1] !== expected[1] || observed[5] !== expected[5])
+        return false;
+    if (expected[5])
+        return observed[6] !== expected[6];
+    return observed[2] !== expected[2] || observed[3] === expected[3] && observed[4] !== expected[4];
+}
 function getLockState(lock, pid, isAlive, options = {}) {
     if (!lock)
         return { kind: "inactive" };
+    if (!isAlive(lock))
+        return { kind: "stale", lock };
     if (lock.pid === pid)
         return { kind: "active-here", lock };
     if (typeof lock.heartbeatMs === "number" &&
@@ -1027,9 +1047,7 @@ function getLockState(lock, pid, isAlive, options = {}) {
         options.nowMs - lock.heartbeatMs > options.staleHeartbeatMs) {
         return { kind: "stale", lock };
     }
-    if (isAlive(lock.pid))
-        return { kind: "active-elsewhere", lock };
-    return { kind: "stale", lock };
+    return { kind: "active-elsewhere", lock };
 }
 function ownsLockContext(lock, pid, ctx) {
     if (!lock || lock.pid !== pid)
@@ -1115,6 +1133,18 @@ function assertTelegramStateTransport(value) {
                 : !Number.isSafeInteger(value.leaderEpoch))))
         throw new TelegramRuntimeStateError("invalid", "Telegram state transport is malformed.");
 }
+/** Offline only: the operator must exclude every live poller before retiring an exact pre-witness owner. */
+export function retireTelegramOfflineLegacyTransportOwner(path, profile, expected) {
+    return mutateTelegramRuntimeStateSection(path, profile, "transport", raw => {
+        assertTelegramStateTransport(raw);
+        const owner = parseTelegramLockEntry(raw);
+        if (!owner || !expected.instanceId || !expected.leaderEpoch ||
+            owner.pid !== expected.pid || owner.instanceId !== expected.instanceId || owner.leaderEpoch !== expected.leaderEpoch ||
+            expected.leaderEpoch.startsWith("birth-"))
+            return { value: raw, result: false };
+        return { value: owner.journalPath ? { journalPath: owner.journalPath } : undefined, result: true };
+    }, { isCurrent: () => true });
+}
 export function createTelegramLockRuntime(options = {}) {
     const key = options.key ?? TELEGRAM_LOCK_KEY;
     if (options.statePath && options.locksPath)
@@ -1123,6 +1153,22 @@ export function createTelegramLockRuntime(options = {}) {
     const locksPath = options.locksPath ?? getOwnersPath();
     const pid = options.pid ?? process.pid;
     const isAlive = options.isProcessAlive ?? isProcessAlive;
+    const readWitness = options.readProcessWitness ?? readTelegramTransportProcessWitness;
+    const hasProcessWitness = !!statePath && (options.readProcessWitness !== undefined || pid === process.pid);
+    const readOwnerWitness = (lock) => {
+        const epoch = hasProcessWitness && typeof lock.leaderEpoch === "string" && TRANSPORT_EPOCH_PATTERN.exec(lock.leaderEpoch);
+        return epoch ? parseTransportProcessWitness(epoch[1]) : null;
+    };
+    const hasPid = (lock) => lock.pid === pid || isAlive(lock.pid);
+    const fastProcessWitness = process.platform === "linux" || options.readProcessWitness !== undefined;
+    const hasDifferentBirth = (lock) => {
+        const expected = readOwnerWitness(lock);
+        if (!expected)
+            return false;
+        const observed = parseTransportProcessWitness(readWitness(lock.pid));
+        return observed !== null && provesTransportProcessReplacement(expected, observed);
+    };
+    const isOwnerAlive = (lock) => hasPid(lock) && !(fastProcessWitness && hasDifferentBirth(lock));
     const getNowMs = options.getNowMs ?? Date.now;
     const runtimeGeneration = options.runtimeGeneration ?? allocateTelegramLockRuntimeGeneration();
     let ownedLockKey;
@@ -1194,7 +1240,7 @@ export function createTelegramLockRuntime(options = {}) {
             const raw = records[effectiveKey];
             const legacy = parseTelegramLockEntry(raw);
             if (!legacy ||
-                getLockState(legacy, -1, isAlive, stateOptions()).kind !==
+                getLockState(legacy, -1, lock => isAlive(lock.pid), stateOptions()).kind !==
                     "active-elsewhere")
                 return undefined;
             return {
@@ -1249,95 +1295,106 @@ export function createTelegramLockRuntime(options = {}) {
         });
     };
     return {
-        acquire: (ctx, acquireOptions = {}) => transactOwners((locks) => {
-            const effectiveKey = resolveEffectiveKey();
-            const legacy = readLegacyOwner(effectiveKey);
-            if (legacy)
-                return {
-                    result: { ok: false, lock: legacy },
-                    changed: false,
-                };
-            const current = parseTelegramLockEntry(locks[effectiveKey]);
-            if (acquireOptions.automaticResume) {
-                const expected = acquireOptions.expectedOwner;
-                if (current && (!hasSameLockOwner(current, expected) || isAlive(current.pid)))
-                    return { result: { ok: false, lock: current }, changed: false };
-                if (!current && expected)
-                    return { result: { ok: false, lock: expected }, changed: false };
-            }
-            const observedState = getLockState(current, pid, isAlive, stateOptions());
-            const state = observedState.kind === "active-elsewhere" &&
-                hasSameLockOwner(current, acquireOptions.unresponsiveOwner)
-                ? { kind: "stale", lock: observedState.lock }
-                : observedState;
-            const expectedOwned = adoptCompatibleOwnedLock(effectiveKey, current, ctx);
-            if (state.kind === "active-here" &&
-                hasSameLockOwner(current, expectedOwned) &&
-                !deliveryRevoked) {
-                return {
-                    result: {
-                        ok: true,
-                        lock: current,
-                        replacedStale: false,
-                    },
-                    changed: false,
-                };
-            }
-            if (acquireOptions.election && current) {
-                if (state.kind !== "stale" ||
-                    !hasSameLockOwner(current, acquireOptions.expectedOwner)) {
+        acquire: (ctx, acquireOptions = {}) => {
+            // Probe macOS/Windows outside the write guard; only an exact owner CAS may spend this evidence.
+            const observedProfile = resolveEffectiveKey();
+            const observed = fastProcessWitness || !hasProcessWitness ? undefined : readLock();
+            const replacedProcess = observed && hasPid(observed) && hasDifferentBirth(observed) ? observed : undefined;
+            const ownWitness = hasProcessWitness && options.instanceId && !options.mintLeaderEpoch ? readWitness(pid) : undefined;
+            const mintLeaderEpoch = options.mintLeaderEpoch ?? (() => parseTransportProcessWitness(ownWitness)
+                ? `birth-v1/${ownWitness}/${randomBytes(16).toString("base64url")}` : randomUUID());
+            return transactOwners((locks) => {
+                const effectiveKey = resolveEffectiveKey();
+                const legacy = readLegacyOwner(effectiveKey);
+                if (legacy)
                     return {
-                        result: { ok: false, lock: current },
+                        result: { ok: false, lock: legacy },
+                        changed: false,
+                    };
+                const current = parseTelegramLockEntry(locks[effectiveKey]);
+                const ownerAlive = (lock) => isOwnerAlive(lock) &&
+                    !(effectiveKey === observedProfile && hasSameLockOwner(lock, replacedProcess));
+                if (acquireOptions.automaticResume) {
+                    const expected = acquireOptions.expectedOwner;
+                    if (current && (!hasSameLockOwner(current, expected) || ownerAlive(current)))
+                        return { result: { ok: false, lock: current }, changed: false };
+                    if (!current && expected)
+                        return { result: { ok: false, lock: expected }, changed: false };
+                }
+                const observedState = getLockState(current, pid, ownerAlive, stateOptions());
+                const state = observedState.kind === "active-elsewhere" &&
+                    hasSameLockOwner(current, acquireOptions.unresponsiveOwner)
+                    ? { kind: "stale", lock: observedState.lock }
+                    : observedState;
+                const expectedOwned = adoptCompatibleOwnedLock(effectiveKey, current, ctx);
+                if (state.kind === "active-here" &&
+                    hasSameLockOwner(current, expectedOwned) &&
+                    !deliveryRevoked) {
+                    return {
+                        result: {
+                            ok: true,
+                            lock: current,
+                            replacedStale: false,
+                        },
                         changed: false,
                     };
                 }
-            }
-            const expectedReplacementMatches = hasSameLockOwner(state.kind === "active-here" || state.kind === "active-elsewhere"
-                ? state.lock
-                : undefined, acquireOptions.expectedOwner);
-            const canReplaceCurrent = state.kind === "active-elsewhere" ||
-                (state.kind === "active-here" &&
-                    canSupersedeSameProcessOwner(state.lock, pid, ctx, options.instanceId, runtimeGeneration));
-            if (!acquireOptions.election &&
-                (state.kind === "active-here" || state.kind === "active-elsewhere") &&
-                !(deliveryRevoked && hasSameLockOwner(current, expectedOwned)) &&
-                (!acquireOptions.force ||
-                    !expectedReplacementMatches ||
-                    !canReplaceCurrent)) {
+                if (acquireOptions.election && current) {
+                    if (state.kind !== "stale" ||
+                        !hasSameLockOwner(current, acquireOptions.expectedOwner)) {
+                        return {
+                            result: { ok: false, lock: current },
+                            changed: false,
+                        };
+                    }
+                }
+                const expectedReplacementMatches = hasSameLockOwner(state.kind === "active-here" || state.kind === "active-elsewhere"
+                    ? state.lock
+                    : undefined, acquireOptions.expectedOwner);
+                const canReplaceCurrent = state.kind === "active-elsewhere" ||
+                    (state.kind === "active-here" &&
+                        canSupersedeSameProcessOwner(state.lock, pid, ctx, options.instanceId, runtimeGeneration));
+                if (!acquireOptions.election &&
+                    (state.kind === "active-here" || state.kind === "active-elsewhere") &&
+                    !(deliveryRevoked && hasSameLockOwner(current, expectedOwned)) &&
+                    (!acquireOptions.force ||
+                        !expectedReplacementMatches ||
+                        !canReplaceCurrent)) {
+                    return {
+                        result: { ok: false, lock: state.lock },
+                        changed: false,
+                    };
+                }
+                const journalPath = readTelegramLockJournalPath(locks[effectiveKey]) ??
+                    options.createJournalPath?.(ctx);
+                const lock = createLockEntry(pid, ctx, {
+                    journalPath,
+                    instanceId: options.instanceId,
+                    busSocketPath: options.busSocketPath,
+                    busSecret: options.busSecret,
+                    mintLeaderEpoch,
+                    runtimeGeneration,
+                });
+                locks[effectiveKey] = lock;
+                ownedLockKey = effectiveKey;
+                ownedLock = lock;
+                deliveryRevoked = false;
                 return {
-                    result: { ok: false, lock: state.lock },
-                    changed: false,
+                    result: {
+                        ok: true,
+                        lock,
+                        replacedStale: state.kind === "stale",
+                    },
+                    changed: true,
                 };
-            }
-            const journalPath = readTelegramLockJournalPath(locks[effectiveKey]) ??
-                options.createJournalPath?.(ctx);
-            const lock = createLockEntry(pid, ctx, {
-                journalPath,
-                instanceId: options.instanceId,
-                busSocketPath: options.busSocketPath,
-                busSecret: options.busSecret,
-                mintLeaderEpoch: options.mintLeaderEpoch,
-                runtimeGeneration,
             });
-            locks[effectiveKey] = lock;
-            ownedLockKey = effectiveKey;
-            ownedLock = lock;
-            deliveryRevoked = false;
-            return {
-                result: {
-                    ok: true,
-                    lock,
-                    replacedStale: state.kind === "stale",
-                },
-                changed: true,
-            };
-        }),
+        },
         release: () => {
             // Withdraw local send authority even if the durable release fails.
             deliveryRevoked = true;
             return transactOwners((locks) => {
                 const effectiveKey = resolveEffectiveKey();
-                const state = getLockState(parseTelegramLockEntry(locks[effectiveKey]), pid, isAlive, stateOptions());
+                const state = getLockState(parseTelegramLockEntry(locks[effectiveKey]), pid, isOwnerAlive, stateOptions());
                 const changed = ownedLockKey === effectiveKey &&
                     hasSameLockOwner(parseTelegramLockEntry(locks[effectiveKey]), ownedLock);
                 if (changed) {
@@ -1352,7 +1409,7 @@ export function createTelegramLockRuntime(options = {}) {
                 return { result: state, changed };
             });
         },
-        getState: () => getLockState(readLock(), pid, isAlive, stateOptions()),
+        getState: () => getLockState(readLock(), pid, isOwnerAlive, stateOptions()),
         getStorageScope: () => statePath ? { path: statePath, profile: resolveEffectiveKey() } : undefined,
         captureFollowerRegistrationScope(owner) {
             const expected = { ...owner }, profile = resolveEffectiveKey();
@@ -1385,7 +1442,7 @@ export function createTelegramLockRuntime(options = {}) {
             return current;
         },
         getJournalPath: () => readTelegramLockJournalPath(readOwners()[resolveEffectiveKey()]),
-        getStatusLabel: () => formatLockState(getLockState(readLock(), pid, isAlive, stateOptions())),
+        getStatusLabel: () => formatLockState(getLockState(readLock(), pid, isOwnerAlive, stateOptions())),
         getOwnedLeaderEpoch: () => {
             if (deliveryRevoked)
                 return undefined;

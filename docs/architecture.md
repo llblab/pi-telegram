@@ -255,6 +255,8 @@ The contract above is the approved design, not current behavior: no writer, exec
 
 ### Runtime Ownership
 
+Transport epochs can record a machine-scoped process birth on Linux, macOS and Windows. Linux also scopes start ticks by boot and PID namespace. Acquisition may replace an exact owner with a proven different process birth or, on Linux, a proven old boot on the same machine. On macOS and Windows the native process probe runs before the transaction, where the original profile and owner are rechecked; ordinary status reads do not invoke it. Missing or incomparable evidence preserves the live-PID guard; a missing socket never proves death. Epochs stay opaque on the wire and the storage envelope is unchanged. For a retained owner from before birth evidence was recorded, use the [offline transport recovery](./multi-instance-bus.md#offline-legacy-transport-recovery) only after verifying no poller is live.
+
 #### Session Start, Ownership And Polling Lifecycle
 
 - Stale same-CWD transport continuity is not permission to provision a Thread for a new unbound session. Before acquiring or replacing it, locked startup asks the thread-aware owner for read-only eligibility: a remembered session or positively classic mode proceeds; unknown or unbound Thread history holds without consuming the stale owner record. The session ID is captured across that await, and after the capability probe a missing remembered binding refuses before bus leader startup. Explicit connect and a same-process session handoff keep their own authority.
