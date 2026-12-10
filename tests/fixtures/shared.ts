@@ -1,6 +1,7 @@
 /** Cross-suite test primitives: global fetch swap, bounded condition wait and the accepted foreign-settlement fixture. Zones: shared utils. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { basename, dirname } from "node:path";
 
 /** CI-only partition of complete integration test names; absent configuration preserves local execution. */
 export function createIntegrationShardSelector(specification?: string): (name: string) => boolean {
@@ -42,4 +43,65 @@ export function acceptedForeignUpdateSettlement(sourceUpdateId = 1) {
       recipientBindingKey: "test-recipient",
     },
   };
+}
+
+/** Read-only committed abandonment lookup through the canonical binding runtime. */
+export function createTestSourceAbandonmentInspector<TEvidence>(
+  journal: {
+    createTelegramUpdateJournalBotIdentity: (input: { botToken: string; botId?: number }) => unknown;
+    createTelegramUpdateJournalBindingKey: (input: { path: string; profileName?: string; botIdentity: never }) => string;
+    createTelegramUpdateJournalBindingRuntime: (deps: {
+      base: {
+        getProfileName: () => string | undefined;
+        getBotToken: () => string | undefined;
+        getBotId: () => number | undefined;
+        withSourceSerialization?: <T>(fn: () => T) => T;
+        onRecovery?: () => void;
+      };
+      getRuntimeDir: () => string;
+      getLeaderJournalPath: () => string;
+      getFollowerJournalPath: () => string;
+      getActiveFollowerBindingKey: () => string;
+      isFollowerRegistered: () => boolean;
+    }) => { inspectSourceAbandonment: (journalBindingKey: string, updateId: number) => TEvidence | undefined };
+  },
+  input: {
+    path: string;
+    botToken: string;
+    botId?: number;
+    profileName?: string;
+    runtimeDir?: string;
+    withSourceSerialization?: <T>(fn: () => T) => T;
+    onRecovery?: () => void;
+  },
+): (updateId: number, journalBindingKey?: string) => TEvidence | undefined {
+  const runtimeDir = input.runtimeDir ??
+    (basename(dirname(dirname(input.path))) === "sessions"
+      ? dirname(dirname(dirname(input.path)))
+      : dirname(input.path));
+  const botIdentity = journal.createTelegramUpdateJournalBotIdentity({
+    botToken: input.botToken,
+    botId: input.botId,
+  });
+  const defaultKey = journal.createTelegramUpdateJournalBindingKey({
+    path: input.path,
+    profileName: input.profileName,
+    botIdentity: botIdentity as never,
+  });
+  const runtime = journal.createTelegramUpdateJournalBindingRuntime({
+    base: {
+      getProfileName: () => input.profileName,
+      getBotToken: () => input.botToken,
+      getBotId: () => input.botId,
+      withSourceSerialization: input.withSourceSerialization,
+      onRecovery: input.onRecovery,
+    },
+    getRuntimeDir: () => runtimeDir,
+    getLeaderJournalPath: () => input.path,
+    getFollowerJournalPath: () => input.path,
+    getActiveFollowerBindingKey: () => "",
+    isFollowerRegistered: () => false,
+  });
+  return (updateId, journalBindingKey = defaultKey) =>
+    runtime.inspectSourceAbandonment(journalBindingKey, updateId);
 }

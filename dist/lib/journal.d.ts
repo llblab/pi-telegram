@@ -445,8 +445,6 @@ export interface TelegramRoutingInputJournal {
 export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> {
     routingInputs?: TelegramRoutingInputJournal;
     read(): TelegramUpdateJournalSnapshot<V>;
-    /** Read-only: the committed abandonment tombstone plus its matching private retention, or undefined. */
-    inspectAbandonedPending(updateId: number): TelegramUpdateJournalAbandonedPendingEvidence | undefined;
     /** Read-only protection evidence for this snapshot entry, never commit/execution authority. */
     inspectPendingRetention(entry: TelegramUpdateJournalEntry): TelegramUpdateJournalPendingRetentionEvidence | undefined;
     abandonPending(input: TelegramUpdateJournalPendingAbandonmentInput): TelegramUpdateJournalPendingAbandonmentResult;

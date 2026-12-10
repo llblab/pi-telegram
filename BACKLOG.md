@@ -15,7 +15,6 @@ _This file owns unresolved project work only. Completed behavior belongs in `CHA
 - [ ] **Phase C — Compress documentation to current contracts.** Remove historical incident/CI evidence and retired-protocol sections from `docs/architecture.md` and `docs/multi-instance-bus.md`; keep history in `CHANGELOG.md` and git. Prune BACKLOG attribution items that no longer map to live code.
   - [ ] Remaining: the SDK question-lifetime and Attachment sections of `architecture.md` (from 1.09 MB to about 370 KB) still carry long per-case prose. Condense them together with the re-landing of those kernels, keeping every rule that still binds.
 - [ ] **Phase D (last) — Lighten tests under the `Test economy` rule (AGENTS §7).** Remove history-shaped "not the old way" tests, literal-copy re-projections and near-duplicate scenario matrices; fold survivors into table-driven contract cases. Tests are 162k lines (1.3× `lib/`); target suites mirror the modules Phase A/B shrink.
-  - [ ] While lightening journal and routing suites, retire the test-only store `inspectAbandonedPending` in favour of the binding runtime's `inspectSourceAbandonment`; both prove the same committed abandonment.
 
 ## 0.63 — Release acceptance
 

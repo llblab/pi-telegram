@@ -891,10 +891,6 @@ export interface TelegramRoutingInputJournal {
 export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> {
   routingInputs?: TelegramRoutingInputJournal;
   read(): TelegramUpdateJournalSnapshot<V>;
-  /** Read-only: the committed abandonment tombstone plus its matching private retention, or undefined. */
-  inspectAbandonedPending(
-    updateId: number,
-  ): TelegramUpdateJournalAbandonedPendingEvidence | undefined;
   /** Read-only protection evidence for this snapshot entry, never commit/execution authority. */
   inspectPendingRetention(
     entry: TelegramUpdateJournalEntry,
@@ -6004,7 +6000,6 @@ function createTelegramJournalDispositionOperations(
   TelegramUpdateJournalStore<TelegramUpdateJournalFile["version"]>,
   | "markExecutionFailure"
   | "applyOperatorDisposition"
-  | "inspectAbandonedPending"
   | "inspectPendingRetention"
   | "abandonPending"
 > {
@@ -6257,105 +6252,6 @@ function createTelegramJournalDispositionOperations(
           duplicate: false,
           entryCount: published.file.entries.length,
           serializedBytes: published.serializedBytes,
-        };
-      });
-    },
-    inspectAbandonedPending(updateId) {
-      return runMutation((readCurrent) => {
-        if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
-          throw createJournalError(
-            "unsupported-version",
-            path,
-            "abandonment inspection requires the legacy v1 source",
-          );
-        }
-        if (!isSafeNonNegativeInteger(updateId))
-          throw createJournalError(
-            "invalid",
-            path,
-            "invalid abandonment update id",
-          );
-        // Inspection never repairs or quarantines source evidence.
-        const current = sourceAccess ? readCurrent() : readCurrentStrict(false);
-        const matches = (current.file.operatorDispositions ?? []).filter(
-          (item) => item.updateId === updateId,
-        );
-        const disposition = matches[0];
-        if (
-          matches.length !== 1 ||
-          !disposition ||
-          !("dispositionKind" in disposition) ||
-          disposition.dispositionKind !== "legacy-custody" ||
-          disposition.action !== "discard" ||
-          disposition.failureId !== `abandon-${disposition.evidenceSha256}` ||
-          current.file.entries.some((entry) => entry.updateId === updateId)
-        )
-          return undefined;
-        const journalBindingKey = createTelegramUpdateJournalBindingKey({
-          path,
-          profileName: profile,
-          botIdentity: expectedIdentity,
-        });
-        const retainedPath = join(
-          `${path}.retained`,
-          `${disposition.failureId}.json`,
-        );
-        let stat;
-        try {
-          stat = lstatSync(retainedPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT")
-            throw createJournalError(
-              "conflict",
-              retainedPath,
-              "committed abandonment lost its retained input",
-            );
-          throw error;
-        }
-        if (
-          !stat.isFile() ||
-          stat.isSymbolicLink() ||
-          stat.size > maxBytes + 4096
-        ) {
-          throw createJournalError(
-            "invalid",
-            retainedPath,
-            "retained input is not a bounded regular file",
-          );
-        }
-        const parsed: unknown = JSON.parse(readFileSync(retainedPath, "utf8"));
-        if (!isRecord(parsed))
-          throw createJournalError(
-            "invalid",
-            retainedPath,
-            "retained input is not an evidence record",
-          );
-        const entry = validateJournalEntry(parsed.entry, retainedPath, version);
-        const reference = createPendingRetentionReference({
-          path,
-          journalBindingKey,
-          entry,
-          maxBytes,
-        });
-        const retained = reference.read();
-        if (
-          entry.updateId !== updateId ||
-          reference.retainedPath !== retainedPath ||
-          !isDeepStrictEqual(retained?.requestedDisposition, disposition)
-        ) {
-          throw createJournalError(
-            "conflict",
-            retainedPath,
-            "retained input does not match committed abandonment",
-          );
-        }
-        const originalTarget = projectCommittedAbandonmentTarget(entry, disposition.operatorAuthorityId);
-        return {
-          journalBindingKey,
-          updateId,
-          retainedPath,
-          operatorAuthorityId: disposition.operatorAuthorityId,
-          ...(originalTarget ? { originalTarget } : {}),
         };
       });
     },

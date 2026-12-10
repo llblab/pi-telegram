@@ -49,7 +49,7 @@ import * as Routing from "../lib/routing.ts";
 import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDurableAdmissionRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
-import { acceptedForeignUpdateSettlement } from "./fixtures/shared.ts";
+import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
 
 /** Wraps a journal so completing update 100 injects the named removal fault and reports each attempt. */
 function injectCompletedRemovalFault<
@@ -7357,6 +7357,9 @@ test(`Native orphan last Cancel cleanup follows fresh admitted one-shot authorit
     const options = { path: pollingPath, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:orphan-cancel" }), withSourceSerialization: serialize };
     const bindingKey = Journal.createTelegramUpdateJournalBindingKey(options);
     const journal = Journal.createTelegramUpdateJournalStore(options);
+    const inspectAbandonment = createTestSourceAbandonmentInspector(Journal, {
+      path: pollingPath, profileName: "default", botToken: "123:orphan-cancel", withSourceSerialization: serialize,
+    });
     const workspace = threadStore.workspaceRestore({ profileName: "default", tokenSha256: options.botIdentity.tokenSha256,
       onPublicationBoundary(boundary) {
         const cleanup = ledger.read().leases.some(value => value.operationKind === "workspace.temporary-thread");
@@ -7394,7 +7397,7 @@ test(`Native orphan last Cancel cleanup follows fresh admitted one-shot authorit
       recordRuntimeEvent(_category, _error, details) {
         if (details?.phase === "orphan-cancel-cleanup-outcome") cleanupOutcomes.push(details.outcome);
       },
-      getWorkspaceRestoreStore: () => workspace, inspectRestoreSourceAbandonment: id => journal.inspectAbandonedPending(id),
+      getWorkspaceRestoreStore: () => workspace, inspectRestoreSourceAbandonment: id => inspectAbandonment(id),
       ...(readerMode !== "uncomposed" ? { captureOrphanIntentReaderCompatibility() { capturedReaders = true; return readerRegistry.captureOrphanIntentReaderCompatibility!(readerProtocol); },
         hasWorkspaceRestoreAuthority: () => readerMode !== "non-leader",
         captureOrphanCleanupReaderCompatibility() { return readerRegistry.captureOrphanIntentReaderCompatibility!(readerProtocol, "cleanup"); } } : {}),
@@ -7488,7 +7491,7 @@ test(`Native orphan last Cancel cleanup follows fresh admitted one-shot authorit
       if (["uncomposed", "changed", "non-leader"].includes(readerMode)) {
         assert.equal(harness.events.filter(event => event === "answer:Routing cancelled; tab cleanup unavailable").length, 1);
         assert.deepEqual(cleanupOutcomes, [], "A refused intent is reported once on the original tap, without a detached attempt");
-        assert.equal(journal.inspectAbandonedPending(102)?.updateId, 102);
+        assert.equal(inspectAbandonment(102)?.updateId, 102);
       }
       if (readerMode === "supported" || readerMode === "v1-only")
         assert.deepEqual(cleanupOutcomes, deferredReceipt || readerMode === "v1-only" ? ["retained"] : []);
@@ -7500,13 +7503,13 @@ test(`Native orphan last Cancel cleanup follows fresh admitted one-shot authorit
         if (!clearCleanupRefused) assert.equal(deletions[0]!.threadId, 99);
         if (readerMode === "unknown") {
           const originals = [101, 102].map(id => {
-            const proof = journal.inspectAbandonedPending(id)!;
+            const proof = inspectAbandonment(id)!;
             return { path: proof.retainedPath, bytes: fs.readFileSync(proof.retainedPath) };
           });
           journal.appendBatch([message(400, "/quit")]); worker.signal(); await worker.waitForDrain();
           nextUpdateId = 401;
           await click("reroutecancel:3", 202); await routeRuntime.waitForRestoreSettlement();
-          assert.equal(journal.inspectAbandonedPending(400)?.updateId, 400, "The fresh routing source can be cancelled without replaying cleanup");
+          assert.equal(inspectAbandonment(400)?.updateId, 400, "The fresh routing source can be cancelled without replaying cleanup");
           assert.equal(harness.events.filter(event => event === "answer:Routing cancelled; tab removal unconfirmed").length, 1);
           assert.deepEqual(cleanupOutcomes, ["unconfirmed"], "A new cancel cannot renew or relabel the issued cleanup outcome");
           for (const original of originals) assert.deepEqual(fs.readFileSync(original.path), original.bytes);
@@ -7533,13 +7536,13 @@ test(`Native orphan last Cancel cleanup follows fresh admitted one-shot authorit
             const readers = readerRegistry.captureOrphanIntentReaderCompatibility!(readerProtocol, "cleanup")!;
             await operations.run({ operationId: "issued-before-session", operationKind: "workspace.temporary-thread", scopes: [{ kind: "profile" }] }, async () => {
               assert.ok(workspace.issueCancelledOrphanThreadCleanup(original, { operatorUserId: 7, executor: original.executor,
-                sessionGeneration: 1, isCurrent: () => sessionGeneration === 1 && readers() }, id => journal.inspectAbandonedPending(id)!));
+                sessionGeneration: 1, isCurrent: () => sessionGeneration === 1 && readers() }, id => inspectAbandonment(id)!));
             });
           }
           if (readerMode !== "same-session-new") sessionGeneration = 2;
           journal.appendBatch([message(400, "fresh independent input")]); worker.signal(); await worker.waitForDrain();
           nextUpdateId = 401; await click("reroutecancel:3", 202); await routeRuntime.waitForRestoreSettlement();
-          assert.equal(journal.inspectAbandonedPending(400)?.updateId, 400, "New cancellation retains its own original");
+          assert.equal(inspectAbandonment(400)?.updateId, 400, "New cancellation retains its own original");
           assert.deepEqual(fs.readFileSync(original.orphanCancellation!.originals[0]!.retainedPath), originalBytes);
           if (renewBlocked) {
             const successor = workspace.listTemporaryThreads()[0]!;
@@ -7593,8 +7596,8 @@ test(`Native orphan last Cancel cleanup follows fresh admitted one-shot authorit
         "Missing origin/reader/leader admission refuses before namespace access; admitted cleanup still requires its census");
       assert.deepEqual(references.list(), []);
       if (heldOriginal) { const held = heldOriginal; fs.renameSync(held.held, held.path); heldOriginal = undefined; assert.deepEqual(fs.readFileSync(held.path), held.bytes); }
-      assert.equal(journal.inspectAbandonedPending(101)?.updateId, 101);
-      assert.equal(journal.inspectAbandonedPending(102)?.updateId, 102);
+      assert.equal(inspectAbandonment(101)?.updateId, 101);
+      assert.equal(inspectAbandonment(102)?.updateId, 102);
     } finally { sessionGeneration += 1; if (heldOriginal) fs.renameSync(heldOriginal.held, heldOriginal.path); await worker.stop(); }
   });
 });
@@ -7716,7 +7719,6 @@ test(`Session-journal orphan handoff consumes native historical proofs (${artifa
       await worker!.stop(); worker = undefined;
       // Historical observation must acquire its own physical family, never reuse stopped worker callables.
       first.journal.read = () => { assert.fail("Stopped source read callable was reused"); };
-      first.journal.inspectAbandonedPending = () => { assert.fail("Stopped source inspection callable was reused"); };
       generation = 2; pollingPath = Paths.resolveTelegramSessionPollingJournalPath("second", agentDir); binding = bindings.resolveLeader()!;
       lookups.length = 0;
       assert.notEqual(binding.recoveryKey, oldKey);
@@ -8075,12 +8077,14 @@ for (const scenario of ["expiry", "half-hour", "restore-menu", "cancel", "group-
       await threadStore.persist(); await threadStore.load();
       let now = 1000, active = true, currentBinding = "", fault = false, copies = 0, operator = 7, epoch = 1;
       const grouped = scenario === "group" || scenario === "group-half-hour" || scenario === "group-cancel";
-      const options = { path: `${path}.ttl`, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:ttl" }), getNowMs: () => now,
+      const ttlPath = join(dirname(path), "inbox.json");
+      const options = { path: ttlPath, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:ttl" }), getNowMs: () => now,
         onPublicationBoundary(point: string, target: string) {
-          const retention = target.startsWith(`${path}.ttl.retained`);
+          const retention = target.startsWith(`${ttlPath}.retained`);
           if (point === "before-write" && retention) copies++;
           if (fault && scenario === "expiry-fault" && point === "before-write" && !retention) throw new Error("fixture TTL expiry failed");
         } };
+      const inspectAbandonment = createTestSourceAbandonmentInspector(Journal, { path: ttlPath, botToken: "fixture:ttl" });
       const binding = Journal.createTelegramUpdateJournalBindingKey(options); currentBinding = binding;
       const journal = Journal.createTelegramUpdateJournalStore(options);
       const lifetimePort = journal.routingInputs!;
@@ -8231,7 +8235,7 @@ for (const scenario of ["expiry", "half-hour", "restore-menu", "cancel", "group-
           fault = false; worker.signal(); await worker.waitForDrain();
         }
         assert.equal(journal.read().entries.some(value => value.updateId === 123), false, JSON.stringify({ events: harness.events, state: worker.getState() }));
-        assert.equal(journal.inspectAbandonedPending(123), undefined);
+        assert.equal(inspectAbandonment(123), undefined);
         assert.equal(journal.routingInputs!.inspectExpiry(123)?.operatorAuthorityId, "telegram-owner:7");
         assert.equal(copies, 0, "TTL never archives prompt bodies");
         if (grouped) {
@@ -8345,14 +8349,18 @@ type AllCommandScenario = (typeof ALL_COMMAND_SCENARIOS)[keyof typeof ALL_COMMAN
   "visibility-local" | "visibility-follower-ipc-worker" | "visibility-follower-ipc-worker-lost-reply";
 
 function createAllCommandFixture(scenario: AllCommandScenario,
-  { threads, open, path }: Parameters<Parameters<typeof fixture>[0]>[0], journalPath = `${path}.all`, expiryClock?: () => number, commandText?: string) {
+  { threads, open, path }: Parameters<Parameters<typeof fixture>[0]>[0], journalPath = join(dirname(path), "inbox.json"), expiryClock?: () => number, commandText?: string) {
   const asFollower = scenario.includes("-follower"), realIpc = scenario.includes("-ipc"), drainRecipient = scenario.includes("-worker"), loseDeliveryReply = scenario.includes("-lost-reply");
   const options = { path: journalPath, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:all" }),
     ...(expiryClock ? { getNowMs: expiryClock } : {}) };
   const bindingKey = Journal.createTelegramUpdateJournalBindingKey(options);
+  const withSourceSerialization = Journal.createTelegramJournalSourceSerialization(() => join(dirname(path), "journals.transaction"));
   const resolve = Journal.createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => undefined,
     getBotToken: () => "fixture:all", getBotId: () => undefined, getJournalPath: () => options.path,
-    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dirname(path), "journals.transaction")) });
+    withSourceSerialization });
+  const inspectAbandonment = createTestSourceAbandonmentInspector(Journal, {
+    path: options.path, botToken: "fixture:all", withSourceSerialization,
+  });
   const journal = resolve()!.journal;
   if (expiryClock) journal.routingInputs = Journal.createTelegramUpdateJournalStore(options).routingInputs;
   const queuedCommand = scenario === "visibility-local" || scenario === "membership-media-group" || scenario === "membership-text-real-gate";
@@ -8496,7 +8504,7 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     },
     runWorkspaceOperation: queueOperations.run,
     inspectRestoreSourceAbandonment(updateId) {
-      const observed = resolve()!.journal.inspectAbandonedPending(updateId);
+      const observed = inspectAbandonment(updateId);
       if (scenario === "cancel-proof-missing") return undefined;
       if (scenario === "cancel-proof-foreign") return observed ? { ...observed, journalBindingKey: "foreign" } : undefined;
       if (scenario === "cancel-proof-authority-loss") temporaryAuthority = false;
@@ -8607,16 +8615,16 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     if (drainRecipient) assertFollowerExecution();
     else assert.deepEqual(recipientJournal.read().entries.map(entry => entry.updateId), [123], "accepted recipient custody survives the lost reply");
     assert.deepEqual([123, 150].map(id => journal.read().entries.find(entry => entry.updateId === id)?.state), ["pending", "pending"]);
-    assert.equal(journal.inspectAbandonedPending(150), undefined, "unknown Forward never cancels a sibling");
+    assert.equal(inspectAbandonment(150), undefined, "unknown Forward never cancels a sibling");
     assert.equal(harness.events.includes("status-menu"), false, "the leader never executes the follower's command");
     assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
     assert.equal(store.listTemporaryThreads().length, 1);
     assert.deepEqual(deletions(), []);
     await click(cancelOf(1), 502);
     await sleep(150); await harness.routeRuntime.waitForRestoreSettlement();
-    assert.ok(journal.inspectAbandonedPending(150), "an independent sibling stays cancellable at its original chooser");
+    assert.ok(inspectAbandonment(150), "an independent sibling stays cancellable at its original chooser");
     assert.equal(journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending", "the issued but unacknowledged source stays protected");
-    assert.equal(journal.inspectAbandonedPending(123), undefined);
+    assert.equal(inspectAbandonment(123), undefined);
     assert.equal(store.listTemporaryThreads().length, 1);
     assert.deepEqual(deletions(), [], "a cancelled sibling cannot dispose of an unresolved selected group or its tab");
     assert.deepEqual(admittedIds, [123], "no automatic replay or sibling delivery");
@@ -8631,7 +8639,7 @@ function createAllCommandFixture(scenario: AllCommandScenario,
   return {
     admittedIds, apiCalls, assertFollowerExecution, assertLostDeliveryProtection, bindingKey, cancelOf, choosers,
     click, completedHints, createHarness, createWorker, creations, deletions, drainRecipient, edits,
-    followerHarness, followerWorker, followerRegistry, forwardedIds, handOffQueuedInput, handOffFollowerQueuedInput, journal, liveTargets, loseDeliveryReply, open,
+    followerHarness, followerWorker, followerRegistry, forwardedIds, handOffQueuedInput, handOffFollowerQueuedInput, inspectAbandonment, journal, liveTargets, loseDeliveryReply, open,
     options, path, recipientJournal, resolve,
     routeOf, sleep, store, threads, typeInTab,
     set forwardFails(value: boolean) { forwardFails = value; },
@@ -8854,7 +8862,7 @@ for (const mode of ["warm", "cold", "created-after-guard", "unreadable"] as cons
         });
         assert.deepEqual(calls, [], "a pending source blocks both closing and deletion");
         assert.equal(f.journal.read().entries.find(value => value.updateId === 123)?.state, "pending");
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined);
+        assert.equal(f.inspectAbandonment(123), undefined);
         if (mode !== "unreadable") assert.equal(f.store.listTemporaryThreads().length, 1);
       } finally { await f.stop(); }
     });
@@ -8893,7 +8901,7 @@ for (const mode of ["message-gone", "tab-gone", "unparsed-absence", "forged-abse
           if (method === "deleteForumTopic") {
             attempts++;
             assert.equal(body.message_thread_id, 55);
-            assert.ok(f.journal.inspectAbandonedPending(123), "journal retention commits before any tab deletion");
+            assert.ok(f.inspectAbandonment(123), "journal retention commits before any tab deletion");
             if (absentError) throw absentError;
             if (mode === "forged-absence") throw Object.assign(new Error("Bad Request: message thread not found"), { status: 400 });
             if (mode === "unknown-delete") throw new Error("transport outcome unknown");
@@ -8909,12 +8917,12 @@ for (const mode of ["message-gone", "tab-gone", "unparsed-absence", "forged-abse
         f.worker.signal(); await f.worker.waitForDrain(); await f.harness.routeRuntime.waitForRestoreSettlement();
         if (mode === "journal-changed") {
           assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "queued");
-          assert.equal(f.journal.inspectAbandonedPending(123), undefined);
+          assert.equal(f.inspectAbandonment(123), undefined);
           assert.equal(attempts, 0);
           assert.equal(chooserDisposals, 0);
           return;
         }
-        const proof = f.journal.inspectAbandonedPending(123)!;
+        const proof = f.inspectAbandonment(123)!;
         assert.ok(proof, JSON.stringify(f.harness.events));
         assert.deepEqual(JSON.parse(readFileSync(proof.retainedPath, "utf8")).entry.update, original.update,
           "the retained original comes from the native journal, not the missing display copy");
@@ -8938,7 +8946,7 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
       let now = Date.now();
       const scenario = mode === "lost-forward" ? "forward-sibling-follower-ipc-lost-reply" :
         mode === "expiry-delete-unknown" ? "cleanup-delete-fails" : "cancel";
-      const f = createAllCommandFixture(scenario, frame, `${frame.path}.expiry`, () => Math.max(now, Date.now()));
+      const f = createAllCommandFixture(scenario, frame, undefined, () => Math.max(now, Date.now()));
       let metadataBlocked = mode === "metadata-permanent", metadataAttempts = 0, generation = 1;
       let expiryStore: Threads.TelegramWorkspaceRestore | undefined;
       const mockedCleanup = mode === "metadata-before" || mode === "metadata-permanent" || mode === "expiry-delete-unknown";
@@ -9041,7 +9049,7 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
         assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false,
           JSON.stringify({ mode, events: f.harness.events, state: f.worker.getState() }));
         assert.ok(f.journal.routingInputs!.inspectExpiry(123));
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined, "Expiry writes no private retention copy");
+        assert.equal(f.inspectAbandonment(123), undefined, "Expiry writes no private retention copy");
         assert.equal(f.completedHints.includes(123), false, "Expiry is not successful execution");
         if (mode === "multiple-choosers") {
           assert.ok(f.journal.routingInputs!.inspectExpiry(150));
@@ -9193,7 +9201,7 @@ for (const mode of ["new-world", "last-cancel"] as const) for (const fault of ["
           if (fault === "slow-cancel") { await tab.sleep(400); await tab.harness.routeRuntime.waitForRestoreSettlement(); }
           assert.equal(tab.deletions().length, cleans ? 1 : 0);
           assert.equal(tab.store.listTemporaryThreads().length, cleans ? 0 : 1);
-          assert.equal(tab.journal.inspectAbandonedPending(123)?.updateId, 123);
+          assert.equal(tab.inspectAbandonment(123)?.updateId, 123);
           const retention = Journal.inspectTelegramUpdateJournalRetention({ directory, path: pollingPath, profile: "default", botIdentity,
             limits: { maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 } });
           assert.equal(retention.retainedInputs.length, 1);
@@ -9229,7 +9237,7 @@ for (const mode of ["new-world", "last-cancel"] as const) for (const fault of ["
               await tab.sleep(1200); await tab.harness.routeRuntime.waitForRestoreSettlement();
               assert.equal(tab.deletions().length, 1, "An issued unknown deletion can never borrow another timer or drain hint");
             }
-            assert.equal(tab.journal.inspectAbandonedPending(123)?.updateId, 123);
+            assert.equal(tab.inspectAbandonment(123)?.updateId, 123);
             assert.deepEqual(JSON.parse(await readFile(retention.retainedInputs[0]!.path, "utf8")).entry, original);
           }
         } finally { await tab.stop(); }
@@ -9415,8 +9423,11 @@ for (const membership of ["live-rebind", "temporary"] as const) {
   for (const sourceKind of ["command", "voice", "unknown"] as const) {
     test(`Historical startup retains bound originals after Live Rebind metadata is forgotten (${membership}/${sourceKind})`, async () => {
       await fixture(async ({ store, open, path, request, auth }) => {
-        const options = { path: `${path}.membership-history`,
+        const options = { path: join(dirname(path), "inbox.json"),
           botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:membership-history" }) };
+        const inspectAbandonment = createTestSourceAbandonmentInspector(Journal, {
+          path: options.path, botToken: "fixture:membership-history",
+        });
         const journal = Journal.createTelegramUpdateJournalStore(options);
         const bindingKey = Journal.createTelegramUpdateJournalBindingKey(options);
         journal.appendBatch([{ update_id: 100, message: { message_id: 12, message_thread_id: 42,
@@ -9481,7 +9492,7 @@ for (const membership of ["live-rebind", "temporary"] as const) {
           assert.deepEqual(handled, [], "Forgetting plus a bound target never dispatches the unsupported original");
           assert.deepEqual(journal.read().entries, [original], "Retention no longer depends on forgotten membership");
           assert.equal(worker.getState().historicalClaimCount, 1);
-          assert.equal(journal.inspectAbandonedPending(100), undefined);
+          assert.equal(inspectAbandonment(100), undefined);
         } finally { await worker.stop(); }
       }, membership === "live-rebind" ? "leader" : "follower");
     });
@@ -9516,8 +9527,8 @@ test("Cold temporary command and sibling stay held when the new-world spend is n
       assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
       assert.deepEqual(f.deletions(), [], "classification is not the future cold-disposal grant");
       assert.deepEqual(f.journal.read().sourceCompletions ?? [], []);
-      assert.equal(f.journal.inspectAbandonedPending(123), undefined);
-      assert.equal(f.journal.inspectAbandonedPending(150), undefined);
+      assert.equal(f.inspectAbandonment(123), undefined);
+      assert.equal(f.inspectAbandonment(150), undefined);
     } finally { await f.stop(); }
   });
 });
@@ -9617,7 +9628,7 @@ test(`A known temporary chooser never falls back to unguarded dispatch when its 
       assert.equal(attempts, 0);
       assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending");
       assert.equal(readFileSync(frame.path, "utf8"), before, "unavailable evidence never grants issuance or legacy fallback");
-      assert.equal(f.journal.inspectAbandonedPending(123), undefined);
+      assert.equal(f.inspectAbandonment(123), undefined);
       assert.deepEqual(f.deletions(), []);
     } finally { await f.stop(); }
   });
@@ -9670,7 +9681,7 @@ for (const fault of ["command-before-source-write", "command-after-source-write"
         assert.equal(original?.state, fault === "command-after-source-write" ? undefined : "pending",
           "missing originals after commit never substitute for a source ACK");
         assert.equal(issued.completedInputs, undefined, "an unavailable source ACK cannot fabricate completion");
-        assert.equal(f.journal.inspectAbandonedPending(selected), undefined);
+        assert.equal(f.inspectAbandonment(selected), undefined);
         assert.deepEqual(f.deletions(), []);
         f.temporaryAuthority = true;
         await f.click(route, selected === 123 ? 501 : 502);
@@ -9685,8 +9696,8 @@ for (const fault of ["command-before-source-write", "command-after-source-write"
         }
         const other = selected === 123 ? 150 : 123;
         await f.click(f.cancelOf(other === 123 ? 0 : 1), other === 123 ? 501 : 502);
-        assert.ok(f.journal.inspectAbandonedPending(other), "the unissued sibling remains independently cancellable");
-        assert.equal(f.journal.inspectAbandonedPending(selected), undefined, "unknown issued input is never cancelled");
+        assert.ok(f.inspectAbandonment(other), "the unissued sibling remains independently cancellable");
+        assert.equal(f.inspectAbandonment(selected), undefined, "unknown issued input is never cancelled");
         await f.worker.stop();
         const coldThreads = Threads.createTelegramTopicTargetStore({ path: frame.path }); await coldThreads.load();
         const coldStore = f.open({ threadStore: coldThreads }), context: TestContext = { cwd: "/repo" };
@@ -9700,7 +9711,7 @@ for (const fault of ["command-before-source-write", "command-after-source-write"
         assert.deepEqual(cold.forwardedInputs, [group]);
         assert.equal(cold.completedInputs, undefined, "cold absence and held status remain nonterminal");
         assert.equal(readFileSync(frame.path, "utf8"), bytes, "startup and veto never reset/adopt the issued grant");
-        assert.equal(f.journal.inspectAbandonedPending(selected), undefined);
+        assert.equal(f.inspectAbandonment(selected), undefined);
         assert.deepEqual(f.deletions(), []);
         assert.equal(f.creations.length, 1, "no replacement tab is created");
       } finally { await f.stop(); }
@@ -9716,7 +9727,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
     assert.equal(f.store.listTemporaryThreads()[0]?.completedInputs, undefined, "admission is not Forward completion");
     await f.click(f.cancelOf(0), 501);
     await f.sleep(150); await f.harness.routeRuntime.waitForRestoreSettlement();
-    assert.ok(f.journal.inspectAbandonedPending(123));
+    assert.ok(f.inspectAbandonment(123));
     assert.equal(f.store.listTemporaryThreads().length, 1);
     assert.deepEqual(f.deletions(), [], "an independently queued prompt protects the tab despite sibling cancellation");
     await f.handOffQueuedInput(150);
@@ -9724,7 +9735,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
     await f.sleep(150); await f.harness.routeRuntime.waitForRestoreSettlement();
     assert.equal(f.deletions().length, 1, "positive ordinary receipt disposition permits delayed all-resolved cleanup");
     assert.deepEqual(f.store.listTemporaryThreads(), []);
-    assert.equal(f.journal.inspectAbandonedPending(150), undefined);
+    assert.equal(f.inspectAbandonment(150), undefined);
     assert.deepEqual(f.journal.read().entries, []);
     assert.equal(f.harness.events.includes("status-menu"), false, "the cancelled All command never executes");
     return;
@@ -9759,11 +9770,11 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
         f.assertFollowerExecution();
         assert.deepEqual(f.admittedIds, [123], "an uncertain Forward never issues a second delivery in the same runtime");
         assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending");
-        assert.ok(f.journal.inspectAbandonedPending(150));
+        assert.ok(f.inspectAbandonment(150));
         assert.ok(f.harness.events.includes("answer:Delivery unconfirmed; not resending"));
         await f.click(f.cancelOf(0), 501);
         await f.click(`rerouterestore:${f.choosers[0]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1]}`, 501);
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined, "uncertain issued work cannot be cancelled or rerouted as an unassigned source");
+        assert.equal(f.inspectAbandonment(123), undefined, "uncertain issued work cannot be cancelled or rerouted as an unassigned source");
         assert.deepEqual(f.store.listLiveRebindings(), [], "another Restore cannot borrow the uncertain Forward source");
         assert.deepEqual(f.admittedIds, [123]);
         assert.equal(f.deletions().length, 0);
@@ -9783,7 +9794,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
         await f.click(`reroutenew:${f.choosers[republished - 1]!.markup.match(/reroutemenu:([a-z0-9]+)/)![1]}:10`, 503);
         assert.deepEqual(f.store.listLiveRebindings(), [], "Restore cannot borrow the issued Forward source after restart");
         assert.equal(f.journal.read().entries.find(entry => entry.updateId === 123)?.state, "pending");
-        assert.equal(f.journal.inspectAbandonedPending(123), undefined);
+        assert.equal(f.inspectAbandonment(123), undefined);
         assert.deepEqual(f.admittedIds, [123]);
         assert.deepEqual(f.deletions(), []);
         assert.equal(f.store.listTemporaryThreads().length, 1);
@@ -9812,7 +9823,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
     assert.equal(f.deletions().length, 1, "the last resolution removes the tab once");
     assert.equal(f.deletions()[0]!.body.message_thread_id, 55);
     assert.deepEqual(f.store.listTemporaryThreads(), []);
-    assert.ok(f.journal.inspectAbandonedPending(150));
+    assert.ok(f.inspectAbandonment(150));
     return;
   }
   if (scenario === "forward-then-cancel" || scenario === "cancel-then-forward") {
@@ -9839,7 +9850,7 @@ async function assertForwardScenario(scenario: AllCommandScenario, f: AllCommand
     assert.equal(f.deletions().length, 1, "the last resolution removes the tab once");
     assert.equal(f.deletions()[0]!.body.message_thread_id, 55);
     assert.deepEqual(f.store.listTemporaryThreads(), []);
-    assert.ok(f.journal.inspectAbandonedPending(150), "the cancelled input stays privately retained");
+    assert.ok(f.inspectAbandonment(150), "the cancelled input stays privately retained");
     assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
     return;
   }
@@ -9871,7 +9882,7 @@ async function assertCancelScenario(scenario: AllCommandScenario, f: AllCommandF
     const order = scenario === "cancel-two-prompts" ? [[primary, 501, 123], [sibling, 502, 150]] as const : [[sibling, 502, 150], [primary, 501, 123]] as const;
     for (const [index, [action, chooserId, updateId]] of order.entries()) {
       await f.click(action, chooserId);
-      assert.ok(f.journal.inspectAbandonedPending(updateId));
+      assert.ok(f.inspectAbandonment(updateId));
       const removed = f.deletions();
       if (index === 0) {
         const mid = f.store.listTemporaryThreads()[0]!;
@@ -9894,12 +9905,12 @@ async function assertCancelScenario(scenario: AllCommandScenario, f: AllCommandF
       scenario === "cancel-marker-before" || scenario === "cancel-marker-after" || scenario === "cancel-marker-no-proof") {
     const cancel = f.cancelOf(0);
     await f.click(cancel);
-    assert.ok(f.journal.inspectAbandonedPending(123), "source cancellation remains committed regardless of marker faults");
+    assert.ok(f.inspectAbandonment(123), "source cancellation remains committed regardless of marker faults");
     assert.equal(f.store.listTemporaryThreads()[0]?.cancelledInputs?.length ?? 0, scenario === "cancel-marker-after" ? 1 : 0);
     assert.equal(f.store.listTemporaryThreads().length, 1);
     assert.deepEqual(f.deletions(), []);
     assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
-    const retained = readFileSync(f.journal.inspectAbandonedPending(123)!.retainedPath, "utf8");
+    const retained = readFileSync(f.inspectAbandonment(123)!.retainedPath, "utf8");
     if (f.cancellationFault) {
       f.cancellationFault = false;
       await f.click(cancel);
@@ -9909,7 +9920,7 @@ async function assertCancelScenario(scenario: AllCommandScenario, f: AllCommandF
       assert.deepEqual(f.deletions(), []);
     }
     assert.equal(f.journal.read().operatorDispositions?.filter(item => item.updateId === 123).length, 1);
-    assert.equal(readFileSync(f.journal.inspectAbandonedPending(123)!.retainedPath, "utf8"), retained);
+    assert.equal(readFileSync(f.inspectAbandonment(123)!.retainedPath, "utf8"), retained);
     return;
   }
   if (scenario === "cancel-with-prompt") return assertSiblingProtection(scenario, f);
@@ -9929,7 +9940,7 @@ async function assertCancelScenario(scenario: AllCommandScenario, f: AllCommandF
   if (scenario === "cancel-double") await f.click(cancel);
   const disposition = f.journal.read().operatorDispositions?.filter(item => item.updateId === 123) ?? [];
   assert.equal(disposition.length, 1, "the original is abandoned exactly once");
-  assert.ok(f.journal.inspectAbandonedPending(123), "the original is retained privately");
+  assert.ok(f.inspectAbandonment(123), "the original is retained privately");
   assert.equal(f.harness.events.includes("status-menu"), false, "a cancelled command never runs");
   assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
   const deletes = f.deletions();
@@ -9984,7 +9995,7 @@ for (const input of [
           assert.ok(before, "The exact source stays pending until the operator selects a route");
           assert.equal(before.routingInput?.phase, "waiting", "All supported chooser sources share the fixed routing lifetime");
           await f.click(root[2][0].callback_data);
-          const retained = f.journal.inspectAbandonedPending(123);
+          const retained = f.inspectAbandonment(123);
           assert.ok(retained, "The same Cancel privately retains commands and prompts");
           assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false);
           if (nativeTab) assert.deepEqual(f.deletions(), [], "A received target is not fabricated temporary deletion authority");
@@ -10090,7 +10101,7 @@ for (const proof of ["implicit", "manual", "string-flag", "foreign-creator", "hi
         assert.deepEqual(f.creations, [], "Observed native creation never issues another createForumTopic");
         assert.equal(f.store.listTemporaryThreads().length, proof === "implicit" ? 1 : 0);
         await f.click(f.cancelOf(0));
-        assert.ok(f.journal.inspectAbandonedPending(123));
+        assert.ok(f.inspectAbandonment(123));
         assert.equal(f.deletions().length, proof === "implicit" ? 1 : 0, "Only a fresh literal implicit creation may enter normal temporary cleanup");
         assert.deepEqual(f.store.listTemporaryThreads(), []);
       } finally { await f.stop(); }
@@ -10220,7 +10231,7 @@ test("A voice note sent from All opens a routing tab instead of the threaded-mod
       assert.deepEqual(f.store.listTemporaryThreads()[0]?.inputs, [{ journalBindingKey: f.bindingKey, updateIds: [121] }]);
       await f.click(f.cancelOf(0), 501);
       await f.harness.routeRuntime.waitForRestoreSettlement();
-      assert.ok(f.journal.inspectAbandonedPending(121), "Cancel retains the voice note privately");
+      assert.ok(f.inspectAbandonment(121), "Cancel retains the voice note privately");
       assert.equal(f.deletions().length, 1, "and removes its routing tab");
     } finally { await f.stop(); }
   });
@@ -10396,7 +10407,7 @@ test("An album sent from All opens one routing tab holding the whole album", asy
         "The tab owns the album as one creating input");
       await f.click(f.cancelOf(0), 501);
       await f.harness.routeRuntime.waitForRestoreSettlement();
-      assert.ok(f.journal.inspectAbandonedPending(121) && f.journal.inspectAbandonedPending(122), "Cancel retains both photos");
+      assert.ok(f.inspectAbandonment(121) && f.inspectAbandonment(122), "Cancel retains both photos");
       assert.equal(f.deletions().length, 1, "and removes the one routing tab");
     } finally { await f.stop(); }
   });
@@ -10525,7 +10536,7 @@ for (const input of ["text", "voice", "sticker", "album", "typed-command", "menu
         assert.deepEqual(f.store.listTemporaryThreads(), []);
         for (const id of sources) {
           assert.equal(f.journal.read().entries.some(entry => entry.updateId === id), false);
-          assert.ok(f.journal.inspectAbandonedPending(id), `source ${id} is retained privately, never sent to Pi`);
+          assert.ok(f.inspectAbandonment(id), `source ${id} is retained privately, never sent to Pi`);
         }
         assert.equal(f.harness.events.includes("status-menu"), false);
         // Only a menu-picked command arrives in All; it moved into the tab when the tab opened. Typed inputs live in the tab.
@@ -10569,7 +10580,7 @@ for (const consumed of ["forward", "expiry"] as const) {
     await fixture(async frame => {
       let now = Date.now();
       const f = consumed !== "expiry" ? createAllCommandFixture(consumed, frame)
-        : createAllCommandFixture("cancel", frame, `${frame.path}.expiry`, () => Math.max(now, Date.now()));
+        : createAllCommandFixture("cancel", frame, undefined, () => Math.max(now, Date.now()));
       const removedFromAll: Array<[number, number]> = [];
       f.harness = f.createHarness({ temporaryThreadCleanupDelayMs: 100,
         async deleteMessage(chatId: number, messageId: number) { removedFromAll.push([chatId, messageId]); } });
@@ -10692,7 +10703,7 @@ for (const proof of [
           assert.equal(f.store.listTemporaryThreads()[0]?.forwardedInputs?.length ?? 0, 0);
           assert.ok(f.harness.events.includes("answer:Source copy unavailable; not routing"), JSON.stringify(f.harness.events));
           await f.click(f.cancelOf(0));
-          assert.ok(f.journal.inspectAbandonedPending(123), "Fail-closed Reroute keeps the existing exact Cancel capability");
+          assert.ok(f.inspectAbandonment(123), "Fail-closed Reroute keeps the existing exact Cancel capability");
         }
       } finally { await f.stop(); }
     });
@@ -10724,7 +10735,7 @@ test("Temporary Reroute refuses an album with one unavailable original source", 
       assert.deepEqual(f.journal.read().entries.filter(entry => entry.updateId < 200)
         .map(entry => [entry.updateId, entry.routingInput?.phase]), [[121, "waiting"], [122, "waiting"]]);
       await f.click(f.cancelOf(0));
-      assert.ok(f.journal.inspectAbandonedPending(121) && f.journal.inspectAbandonedPending(122));
+      assert.ok(f.inspectAbandonment(121) && f.inspectAbandonment(122));
     } finally { await f.stop(); }
   });
 });
@@ -10997,7 +11008,7 @@ for (const archive of ["committed", "earlier-other-tab", "addressed-other-tab", 
         await f.click(route);
         assert.equal(deletionCount(), clears ? 1 : 0, "The old chooser cannot issue a second delete");
         assert.deepEqual(await readFile(old.retainedPath), copy, "Cleanup does not erase the archive");
-        if (archive !== "committed") assert.equal(archiveJournal.inspectAbandonedPending(1), undefined, "A different tab's cleanup does not certify cancellation");
+        if (archive !== "committed") assert.equal(createTestSourceAbandonmentInspector(Journal, { path: archivePath, botToken: "fixture:all" })(1), undefined, "A different tab's cleanup does not certify cancellation");
       } finally {
         try { await f.stop(); }
         finally {
@@ -11346,7 +11357,7 @@ for (const restart of ["revive", "expired"] as const) {
         await f.click(chooser.markup.match(/reroutecancel:[a-z0-9]+/)![0], 501);
         await f.sleep(quietMs + 200);
         assert.ok(f.harness.events.includes("delete-message:7:501"), "Cancel deletes the revived chooser");
-        assert.ok(f.journal.inspectAbandonedPending(123), "the revived source is retained privately");
+        assert.ok(f.inspectAbandonment(123), "the revived source is retained privately");
         assert.equal(f.deletions().length, 1, "and its temporary tab is removed after the quiet period");
       } finally { await f.stop(); }
     });
@@ -11444,7 +11455,7 @@ for (const fault of ["lost-delete-reply", "negative-delete-reply", "input-during
         assert.equal(calls.filter(method => method === "deleteForumTopic").length, 1);
         const retained = f.store.listTemporaryThreads()[0]!;
         assert.equal(retained.cleanupIssued, true, "skip/negative/lost result never withdraws an issued grant");
-        assert.ok(f.journal.inspectAbandonedPending(123), "private source disposition survives cleanup uncertainty");
+        assert.ok(f.inspectAbandonment(123), "private source disposition survives cleanup uncertainty");
         assert.equal(f.harness.events.includes("status-menu"), false, "abandonment does not execute the command");
         if (fault === "input-during-delete") assert.equal(f.journal.read().entries.find(entry => entry.updateId === 151)?.state, "pending");
         const cold = Threads.createTelegramTopicTargetStore({ path: frame.path }); await cold.load();
@@ -11507,7 +11518,7 @@ async function assertCleanupAndMembershipScenario(scenario: AllCommandScenario, 
     await f.sleep(scenario === "cleanup-census-unavailable" ? 100 : 300); await f.harness.routeRuntime.waitForRestoreSettlement();
     assert.deepEqual(f.deletions(), [], "stale census, authority or proof is never deletion authority");
     assert.equal(f.store.listTemporaryThreads().length, 1);
-    assert.ok(f.journal.inspectAbandonedPending(123), "the retained original survives every refused cleanup");
+    assert.ok(f.inspectAbandonment(123), "the retained original survives every refused cleanup");
     if (scenario === "cleanup-census-blocks") assert.equal(f.journal.read().entries.find(entry => entry.updateId === 150)?.state, "pending");
     f.temporaryAuthority = true; f.proofLost = false;
     await f.sleep(300); await f.harness.routeRuntime.waitForRestoreSettlement();
@@ -11581,7 +11592,7 @@ async function assertSiblingProtection(scenario: AllCommandScenario, f: AllComma
     "blocked deletion keeps canonical temporary-tab protection");
   assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false,
     "tab protection does not roll back acknowledged source completion or cancellation");
-  if (scenario === "cancel-with-prompt") assert.ok(f.journal.inspectAbandonedPending(123));
+  if (scenario === "cancel-with-prompt") assert.ok(f.inspectAbandonment(123));
   else assert.equal(f.harness.events.filter(event => event === "status-menu").length, 1, "the selected command still runs once");
   await f.click(action);
   assert.equal(f.deletions().length, removed.length,
