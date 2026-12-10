@@ -123,174 +123,118 @@ type RegisteredBridgeCommand = {
   getArgumentCompletions?: (argumentPrefix: string) => unknown;
 };
 
-for (const boundary of ["current", "entry", "response", "rebind", "adapter-failure", "unavailable"] as const) {
-  test(`Thread rename command binding captures guarded invocation (${boundary})`, async () => {
-    const binding = createTelegramThreadDisplayNameRenameBinding();
-    const target = { chatId: 7, threadId: 41 };
-    let current = boundary !== "entry", calls = 0, replacements = 0;
+for (const kind of ["rename", "reset"] as const) {
+  const createBinding = () =>
+    kind === "rename" ? createTelegramThreadDisplayNameRenameBinding() : createTelegramThreadDisplayNameResetBinding();
+  const invoke = (
+    binding: ReturnType<typeof createBinding>,
+    target: { chatId: number; threadId?: number },
+    options?: { assertAuthority?: () => void },
+  ) =>
+    kind === "rename"
+      ? (binding as ReturnType<typeof createTelegramThreadDisplayNameRenameBinding>).rename(target, "Azure", options)
+      : (binding as ReturnType<typeof createTelegramThreadDisplayNameResetBinding>).reset(target, options);
+  const expectedName = kind === "rename" ? "Azure" : "A";
+  const unavailableMessage = kind === "rename"
+    ? "Thread display naming is unavailable."
+    : "Thread display name reset is unavailable.";
+
+  for (const boundary of ["current", "entry", "response", "rebind", "adapter-failure", "unavailable"] as const) {
+    test(`Thread ${kind} command binding captures guarded invocation (${boundary})`, async () => {
+      const binding = createBinding();
+      const target = { chatId: 7, threadId: 41 };
+      let current = boundary !== "entry", calls = 0, replacements = 0;
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      const assertAuthority = () => { if (!current) throw new Error("Recipient authority lost."); };
+      const options = { assertAuthority };
+      const observed: unknown[] = [];
+      if (boundary !== "unavailable") {
+        (binding.bind as (...args: unknown[]) => void)(async (...args: unknown[]) => {
+          calls++;
+          observed.push(...args);
+          await held;
+          if (boundary === "adapter-failure") throw new Error("Issued result lost.");
+          const capturedOptions = args.at(-1) as { assertAuthority?: () => void } | undefined;
+          capturedOptions?.assertAuthority?.();
+          return { ok: true, threadName: expectedName };
+        });
+      }
+      const pending = invoke(binding, target, options);
+      target.chatId = 8; target.threadId = 99;
+      options.assertAuthority = () => { throw new Error("Replaced options must not be borrowed."); };
+      if (boundary === "rebind") {
+        (binding.bind as (...args: unknown[]) => void)(async () => {
+          replacements++; return { ok: true, threadName: "Replacement" };
+        });
+      }
+      if (boundary === "response") current = false;
+      release();
+      if (boundary === "current") assert.deepEqual(await pending, { ok: true, threadName: expectedName });
+      else if (boundary === "unavailable") assert.deepEqual(await pending, { ok: false, message: unavailableMessage });
+      else await assert.rejects(pending, boundary === "adapter-failure" ? /Issued result lost/
+        : boundary === "rebind" ? /binding.*changed/i : /Recipient authority lost/);
+      assert.equal(calls, boundary === "entry" || boundary === "unavailable" ? 0 : 1);
+      assert.equal(replacements, 0, `A replacement binding cannot repeat an issued ${kind}`);
+      if (calls) {
+        assert.deepEqual(observed[0], { chatId: 7, threadId: 41 });
+        if (kind === "rename") assert.equal(observed[1], "Azure");
+        const capturedOptions = observed.at(-1) as typeof options;
+        assert.notEqual(capturedOptions, options);
+        assert.equal(typeof capturedOptions.assertAuthority, "function");
+      }
+    });
+  }
+
+  test(`Thread ${kind} command binding refuses renewed adapter lifetime at an inner boundary`, async () => {
+    const binding = createBinding();
+    let issued = 0, published = 0;
+    const handler = async (...args: unknown[]) => {
+      issued++;
+      await Promise.resolve();
+      (binding.bind as (...a: unknown[]) => void)(handler);
+      (args.at(-1) as { assertAuthority?: () => void } | undefined)?.assertAuthority?.();
+      published++;
+      return { ok: true };
+    };
+    (binding.bind as (...a: unknown[]) => void)(handler);
+    await assert.rejects(invoke(binding, { chatId: 7, threadId: 41 }, { assertAuthority() {} }), /binding.*changed/i);
+    assert.equal(issued, 1);
+    assert.equal(published, 0, "An issued effect cannot publish through a renewed binding lifetime");
+  });
+
+  test(`Thread ${kind} command binding refuses late success without an inner adapter fence`, async () => {
+    const binding = createBinding();
+    let current = true, issued = 0;
+    (binding.bind as (...a: unknown[]) => void)(async () => {
+      issued++; await Promise.resolve(); current = false;
+      return { ok: true, threadName: expectedName };
+    });
+    await assert.rejects(invoke(binding, { chatId: 7, threadId: 41 }, {
+      assertAuthority() { if (!current) throw new Error("Recipient authority lost."); },
+    }), /Recipient authority lost/);
+    assert.equal(issued, 1);
+  });
+
+  test(`Thread ${kind} command binding preserves unguarded adapter shape and captures optional Thread`, async () => {
+    const binding = createBinding();
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
-    const assertAuthority = () => { if (!current) throw new Error("Recipient authority lost."); };
-    const options = { assertAuthority };
-    const observed: unknown[] = [];
-    if (boundary !== "unavailable") binding.bind(async (capturedTarget, name, capturedOptions) => {
-      calls++;
-      observed.push(capturedTarget, name, capturedOptions);
-      await held;
-      if (boundary === "adapter-failure") throw new Error("Issued result lost.");
-      capturedOptions?.assertAuthority?.();
-      return { ok: true, threadName: name };
+    const target = { chatId: 7, threadId: undefined as number | undefined };
+    let observed: unknown[] = [];
+    (binding.bind as (...a: unknown[]) => void)(async (...args: unknown[]) => {
+      observed = args; await held; return { ok: false, message: "ordinary refusal" };
     });
-    const pending = binding.rename(target, "Azure", options);
+    const pending = invoke(binding, target);
     target.chatId = 8; target.threadId = 99;
-    options.assertAuthority = () => { throw new Error("Replaced options must not be borrowed."); };
-    if (boundary === "rebind") binding.bind(async () => {
-      replacements++; return { ok: true, threadName: "Replacement" };
+    (binding.bind as (...a: unknown[]) => void)(async () => {
+      throw new Error(`Replacement must not replay an ordinary ${kind}.`);
     });
-    if (boundary === "response") current = false;
     release();
-    if (boundary === "current") assert.deepEqual(await pending, { ok: true, threadName: "Azure" });
-    else if (boundary === "unavailable") assert.deepEqual(await pending,
-      { ok: false, message: "Thread display naming is unavailable." });
-    else await assert.rejects(pending, boundary === "adapter-failure" ? /Issued result lost/
-      : boundary === "rebind" ? /binding.*changed/i : /Recipient authority lost/);
-    assert.equal(calls, boundary === "entry" || boundary === "unavailable" ? 0 : 1);
-    assert.equal(replacements, 0, "A replacement binding cannot repeat an issued rename");
-    if (calls) {
-      assert.deepEqual(observed[0], { chatId: 7, threadId: 41 });
-      assert.equal(observed[1], "Azure");
-      assert.notEqual(observed[2], options);
-      assert.equal(typeof (observed[2] as typeof options).assertAuthority, "function");
-    }
+    assert.deepEqual(await pending, { ok: false, message: "ordinary refusal" });
+    assert.deepEqual(observed, kind === "rename" ? [{ chatId: 7 }, "Azure"] : [{ chatId: 7 }]);
   });
 }
-
-test("Thread rename command binding refuses renewed adapter lifetime at an inner boundary", async () => {
-  const binding = createTelegramThreadDisplayNameRenameBinding();
-  let issued = 0, published = 0;
-  const rename: Parameters<typeof binding.bind>[0] = async (_target, _name, options) => {
-    issued++;
-    await Promise.resolve();
-    binding.bind(rename);
-    options?.assertAuthority?.();
-    published++;
-    return { ok: true };
-  };
-  binding.bind(rename);
-  await assert.rejects(binding.rename({ chatId: 7, threadId: 41 }, "Azure", { assertAuthority() {} }), /binding.*changed/i);
-  assert.equal(issued, 1);
-  assert.equal(published, 0, "An issued effect cannot publish through a renewed binding lifetime");
-});
-
-test("Thread rename command binding refuses late success without an inner adapter fence", async () => {
-  const binding = createTelegramThreadDisplayNameRenameBinding();
-  let current = true, issued = 0;
-  binding.bind(async () => { issued++; await Promise.resolve(); current = false;
-    return { ok: true, threadName: "Azure" }; });
-  await assert.rejects(binding.rename({ chatId: 7, threadId: 41 }, "Azure", {
-    assertAuthority() { if (!current) throw new Error("Recipient authority lost."); },
-  }), /Recipient authority lost/);
-  assert.equal(issued, 1);
-});
-
-test("Thread rename command binding preserves unguarded adapter shape and captures optional Thread", async () => {
-  const binding = createTelegramThreadDisplayNameRenameBinding();
-  let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
-  const target = { chatId: 7, threadId: undefined as number | undefined };
-  let observed: unknown[] = [];
-  binding.bind(async (...args) => { observed = args; await held; return { ok: false, message: "ordinary refusal" }; });
-  const pending = binding.rename(target, "Azure");
-  target.chatId = 8; target.threadId = 99;
-  binding.bind(async () => { throw new Error("Replacement must not replay an ordinary rename."); });
-  release();
-  assert.deepEqual(await pending, { ok: false, message: "ordinary refusal" });
-  assert.deepEqual(observed, [{ chatId: 7 }, "Azure"]);
-});
-
-for (const boundary of ["current", "entry", "response", "rebind", "adapter-failure", "unavailable"] as const) {
-  test(`Thread reset command binding captures guarded invocation (${boundary})`, async () => {
-    const binding = createTelegramThreadDisplayNameResetBinding();
-    const target = { chatId: 7, threadId: 41 };
-    let current = boundary !== "entry", calls = 0, replacements = 0;
-    let release!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    const assertAuthority = () => { if (!current) throw new Error("Recipient authority lost."); };
-    const options = { assertAuthority };
-    const observed: unknown[] = [];
-    if (boundary !== "unavailable") binding.bind(async (capturedTarget, capturedOptions) => {
-      calls++;
-      observed.push(capturedTarget, capturedOptions);
-      await held;
-      if (boundary === "adapter-failure") throw new Error("Issued reset result lost.");
-      capturedOptions?.assertAuthority?.();
-      return { ok: true, threadName: "A" };
-    });
-    const pending = binding.reset(target, options);
-    target.chatId = 8; target.threadId = 99;
-    options.assertAuthority = () => { throw new Error("Replaced options must not be borrowed."); };
-    if (boundary === "rebind") binding.bind(async () => {
-      replacements++; return { ok: true, threadName: "Replacement" };
-    });
-    if (boundary === "response") current = false;
-    release();
-    if (boundary === "current") assert.deepEqual(await pending, { ok: true, threadName: "A" });
-    else if (boundary === "unavailable") assert.deepEqual(await pending,
-      { ok: false, message: "Thread display name reset is unavailable." });
-    else await assert.rejects(pending, boundary === "adapter-failure" ? /Issued reset result lost/
-      : boundary === "rebind" ? /binding.*changed/i : /Recipient authority lost/);
-    assert.equal(calls, boundary === "entry" || boundary === "unavailable" ? 0 : 1);
-    assert.equal(replacements, 0, "A replacement binding cannot repeat an issued reset");
-    if (calls) {
-      assert.deepEqual(observed[0], { chatId: 7, threadId: 41 });
-      assert.notEqual(observed[1], options);
-      assert.equal(typeof (observed[1] as typeof options).assertAuthority, "function");
-    }
-  });
-}
-
-test("Thread reset command binding refuses renewed adapter lifetime at an inner boundary", async () => {
-  const binding = createTelegramThreadDisplayNameResetBinding();
-  let issued = 0, published = 0;
-  const reset: Parameters<typeof binding.bind>[0] = async (_target, options) => {
-    issued++;
-    await Promise.resolve();
-    binding.bind(reset);
-    options?.assertAuthority?.();
-    published++;
-    return { ok: true };
-  };
-  binding.bind(reset);
-  await assert.rejects(binding.reset({ chatId: 7, threadId: 41 }, { assertAuthority() {} }), /binding.*changed/i);
-  assert.equal(issued, 1);
-  assert.equal(published, 0, "An issued effect cannot publish through a renewed reset binding lifetime");
-});
-
-test("Thread reset command binding refuses late success without an inner adapter fence", async () => {
-  const binding = createTelegramThreadDisplayNameResetBinding();
-  let current = true, issued = 0;
-  binding.bind(async () => { issued++; await Promise.resolve(); current = false;
-    return { ok: true, threadName: "A" }; });
-  await assert.rejects(binding.reset({ chatId: 7, threadId: 41 }, {
-    assertAuthority() { if (!current) throw new Error("Recipient authority lost."); },
-  }), /Recipient authority lost/);
-  assert.equal(issued, 1);
-});
-
-test("Thread reset command binding preserves unguarded adapter shape and captures optional Thread", async () => {
-  const binding = createTelegramThreadDisplayNameResetBinding();
-  let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
-  const target = { chatId: 7, threadId: undefined as number | undefined };
-  let observed: unknown[] = [];
-  binding.bind(async (...args) => { observed = args; await held; return { ok: false, message: "ordinary refusal" }; });
-  const pending = binding.reset(target);
-  target.chatId = 8; target.threadId = 99;
-  binding.bind(async () => { throw new Error("Replacement must not replay an ordinary reset."); });
-  release();
-  assert.deepEqual(await pending, { ok: false, message: "ordinary refusal" });
-  assert.deepEqual(observed, [{ chatId: 7 }]);
-});
 
 function createCommandRegistrationApiHarness() {
   const commands = new Map<string, RegisteredBridgeCommand>();

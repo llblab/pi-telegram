@@ -3731,157 +3731,69 @@ test("Agent end falls back to text when voice handler throws in voice-received m
   ]);
 });
 
-test("Agent end does not intercept when explicit voice markup exists", async () => {
-  const events: unknown[] = [];
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyRequired: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "Hello with explicit voice" },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {
-      events.push("reset");
-    },
-    updateStatus: () => {
-      events.push("status");
-    },
-    clearPreview: async () => {
-      events.push("clear");
-    },
-    setPreviewPendingText: () => {
-      events.push("preview");
-    },
-    finalizeMarkdownPreview: async () => {
-      events.push("finalize");
-      return true;
-    },
-    sendMarkdownReply: async () => {
-      events.push("text");
-    },
-    sendTextReply: async () => {
-      events.push("fallback");
-    },
-    sendQueuedAttachments: async () => {
-      events.push("attachments");
-    },
-    planOutboundReply: () => ({
-      markdown: "",
-      voiceText: "Explicit voice text",
-    }),
-    sendOutboundReplyArtifacts: async (_turn, plan, options) => {
-      events.push(`voice:${plan.voiceText}:${options?.replyToPrompt}`);
-    },
-    dispatchNextQueuedTelegramTurn: () => {
-      events.push("dispatch");
-    },
+for (const scenario of [
+  "explicit-voice-markup",
+  "no-planner",
+  "text-and-voice",
+  "voice-replies",
+  "whitespace-only",
+  "undefined-plan-fallback",
+] as const) {
+  test(`Agent end voice-interception policy handles ${scenario}`, async () => {
+    const events: string[] = [];
+    const turn: PendingTelegramTurn = {
+      ...createQueueTestPromptTurn(),
+      ...(scenario === "voice-replies" || scenario === "whitespace-only" || scenario === "undefined-plan-fallback"
+        ? { voiceReplyPreferred: true }
+        : { voiceReplyRequired: true }),
+    };
+    const text = scenario === "whitespace-only" ? "   \n\t  "
+      : scenario === "undefined-plan-fallback" ? "Raw text fallback"
+      : scenario === "explicit-voice-markup" ? "Hello with explicit voice"
+      : "Hello world";
+    const planOutboundReply = scenario === "no-planner" || scenario === "whitespace-only" ? undefined
+      : scenario === "explicit-voice-markup" ? () => ({ markdown: "", voiceText: "Explicit voice text" })
+      : scenario === "text-and-voice" ? (raw: string) => ({ markdown: raw, voiceText: raw })
+      : scenario === "voice-replies" ? (raw: string) => ({ markdown: raw, voiceReplies: [{ text: raw, lang: "en" }] })
+      : () => undefined as any;
+    await handleTelegramAgentEndRuntime({
+      turn,
+      assistant: { text },
+      foldQueuedPromptsIntoHistory: false,
+      resetRuntimeState: () => { events.push("reset"); },
+      updateStatus: () => { events.push("status"); },
+      clearPreview: async () => { events.push("clear"); },
+      setPreviewPendingText: () => { events.push("preview"); },
+      finalizeMarkdownPreview: async (_chatId, _text, replyToMessageId) => {
+        events.push(`finalize:${replyToMessageId}`);
+        return true;
+      },
+      sendMarkdownReply: async () => { events.push("text"); },
+      sendTextReply: async () => { events.push("fallback"); },
+      sendQueuedAttachments: async () => { events.push("attachments"); },
+      ...(planOutboundReply ? { planOutboundReply } : {}),
+      sendOutboundReplyArtifacts: async (_turn, reply, options) => {
+        events.push(reply.voiceReplies
+          ? `voiceReplies:${reply.voiceReplies.length}:replyToPrompt=${options?.replyToPrompt}`
+          : `voice:${reply.voiceText}:replyToPrompt=${options?.replyToPrompt}`);
+      },
+      recordRuntimeEvent: () => {},
+      dispatchNextQueuedTelegramTurn: () => { events.push("dispatch"); },
+    });
+    if (scenario === "explicit-voice-markup") {
+      assert.deepEqual(events, ["reset", "status", "clear", "voice:Explicit voice text:replyToPrompt=true", "attachments", "dispatch"]);
+    } else if (scenario === "no-planner" || scenario === "whitespace-only") {
+      assert.equal(events.some(event => event.startsWith("voice")), false);
+    } else if (scenario === "text-and-voice") {
+      assert.ok(events.some(event => event.startsWith("finalize:")));
+      assert.ok(events.includes("voice:Hello world:replyToPrompt=false"));
+    } else if (scenario === "voice-replies") {
+      assert.ok(events.includes("voiceReplies:1:replyToPrompt=false"));
+    } else {
+      assert.ok(events.includes("voice:Raw text fallback:replyToPrompt=true"));
+    }
   });
-  assert.deepEqual(events, [
-    "reset",
-    "status",
-    "clear",
-    "voice:Explicit voice text:true",
-    "attachments",
-    "dispatch",
-  ]);
-});
-
-test("Agent end does not intercept without planOutboundReply", async () => {
-  let voiceArtifactsCalled = false;
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyRequired: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "Hello with raw markup" },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {},
-    updateStatus: () => {},
-    clearPreview: async () => {},
-    setPreviewPendingText: () => {},
-    finalizeMarkdownPreview: async () => true,
-    sendMarkdownReply: async () => {},
-    sendTextReply: async () => {},
-    sendQueuedAttachments: async () => {},
-    sendOutboundReplyArtifacts: async () => {
-      voiceArtifactsCalled = true;
-    },
-    recordRuntimeEvent: () => {},
-    dispatchNextQueuedTelegramTurn: () => {},
-  });
-  assert.equal(voiceArtifactsCalled, false);
-});
-
-test("Agent end sends text as reply and voice without reply when both exist", async () => {
-  const events: string[] = [];
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyRequired: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "Hello world" },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {},
-    updateStatus: () => {},
-    clearPreview: async () => {},
-    setPreviewPendingText: () => {},
-    finalizeMarkdownPreview: async (_chatId, _text, replyToMessageId) => {
-      events.push(`finalize:${replyToMessageId}`);
-      return true;
-    },
-    planOutboundReply: (text) => ({
-      markdown: text,
-      voiceText: text,
-    }),
-    sendMarkdownReply: async () => {},
-    sendTextReply: async () => {},
-    sendQueuedAttachments: async () => {},
-    sendOutboundReplyArtifacts: async (_turn, _reply, options) => {
-      events.push(`voice:replyToPrompt=${options?.replyToPrompt}`);
-    },
-    recordRuntimeEvent: () => {},
-    dispatchNextQueuedTelegramTurn: () => {},
-  });
-  assert.ok(events.some((e) => e.startsWith("finalize:")));
-  assert.ok(events.some((e) => e === "voice:replyToPrompt=false"));
-});
-
-test("Agent end does not intercept when planOutboundReply returns voiceReplies", async () => {
-  const events: string[] = [];
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyPreferred: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "Hello world" },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {},
-    updateStatus: () => {},
-    clearPreview: async () => {},
-    setPreviewPendingText: () => {},
-    finalizeMarkdownPreview: async () => true,
-    sendMarkdownReply: async () => {},
-    sendTextReply: async () => {},
-    sendQueuedAttachments: async () => {},
-    planOutboundReply: (text) => ({
-      markdown: text,
-      voiceReplies: [{ text, lang: "en" }],
-    }),
-    sendOutboundReplyArtifacts: async (_turn, reply, options) => {
-      events.push(
-        `voiceReplies:${reply.voiceReplies?.length}:replyToPrompt=${options?.replyToPrompt}`,
-      );
-    },
-    recordRuntimeEvent: () => {},
-    dispatchNextQueuedTelegramTurn: () => {},
-  });
-  assert.ok(events.some((e) => e.startsWith("voiceReplies:1")));
-  assert.ok(events.some((e) => e.includes("replyToPrompt=false")));
-});
+}
 
 for (const richAttachment of [false, true]) {
   test(`Queued ${richAttachment ? "Rich attachment" : "text"} final cannot await or mutate a successor's preview`, async () => {
@@ -4121,64 +4033,6 @@ test("Agent end skips voice artifact delivery for a text-only reply plan", async
   assert.equal(artifactDeliveries, 0);
   assert.deepEqual(textDeliveries, ["Plain text reply"]);
   assert.deepEqual(events, ["dispatch"]);
-});
-
-test("Agent end does not intercept when rawFinalText is whitespace only", async () => {
-  let voiceArtifactsCalled = false;
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyPreferred: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "   \n\t  " },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {},
-    updateStatus: () => {},
-    clearPreview: async () => {},
-    setPreviewPendingText: () => {},
-    finalizeMarkdownPreview: async () => true,
-    sendMarkdownReply: async () => {},
-    sendTextReply: async () => {},
-    sendQueuedAttachments: async () => {},
-    sendOutboundReplyArtifacts: async () => {
-      voiceArtifactsCalled = true;
-    },
-    recordRuntimeEvent: () => {},
-    dispatchNextQueuedTelegramTurn: () => {},
-  });
-  assert.equal(voiceArtifactsCalled, false);
-});
-
-test("Agent end uses rawFinalText when plannedReply is undefined", async () => {
-  const events: string[] = [];
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyPreferred: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "Raw text fallback" },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {},
-    updateStatus: () => {},
-    clearPreview: async () => {},
-    setPreviewPendingText: () => {},
-    finalizeMarkdownPreview: async () => true,
-    sendMarkdownReply: async () => {},
-    sendTextReply: async () => {},
-    sendQueuedAttachments: async () => {},
-    planOutboundReply: () => undefined as any,
-    sendOutboundReplyArtifacts: async (_turn, reply, options) => {
-      events.push(
-        `voice:${reply.voiceText}:replyToPrompt=${options?.replyToPrompt}`,
-      );
-    },
-    recordRuntimeEvent: () => {},
-    dispatchNextQueuedTelegramTurn: () => {},
-  });
-  assert.ok(events.some((e) => e.includes("voice:Raw text fallback")));
-  assert.ok(events.some((e) => e.includes("replyToPrompt=true")));
 });
 
 test("Agent end runtime ignores stale status after typing cleanup", async () => {
