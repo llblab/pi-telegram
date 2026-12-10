@@ -18,7 +18,6 @@ import type { TelegramRoutedMessage } from "./thread-live-rebind.ts";
 import * as ThreadReconciler from "./thread-reconciler.ts";
 import * as Threads from "./threads.ts";
 import * as Updates from "./updates.ts";
-export declare function getContextCwd(ctx: unknown): string | undefined;
 export declare function getLeaderTopicProfileKey(ctx: unknown, instanceId: string | undefined): string | undefined;
 export declare function isCurrentLeaderTopicRecord(record: Threads.TelegramTopicTargetRecord, profileKey: string | undefined, instanceId: string | undefined): boolean;
 export declare const TELEGRAM_UNBOUND_REROUTE_CALLBACK_PREFIX = "reroute:";
@@ -29,7 +28,6 @@ export declare function parseTelegramUnboundRerouteRestoreMenuCallbackData(data:
     root: boolean;
 } | undefined;
 export declare function getTelegramThreadRecordLabel(record: Threads.TelegramTopicTargetRecord, getDisplayTitle?: Threads.TelegramCurrentThreadAssembly["getDisplayTitle"]): string;
-export declare function isTelegramLiveThreadTarget(record: Threads.TelegramTopicTargetRecord, liveTargets: readonly Queue.TelegramQueueTarget[] | undefined): boolean;
 export declare function getTelegramRoutableThreadRecords(records: readonly Threads.TelegramTopicTargetRecord[], liveTargets: readonly Queue.TelegramQueueTarget[] | undefined): Threads.TelegramTopicTargetRecord[];
 /** Failure retains the source for recovery; Threaded Mode never emits a fallback answer into All. */
 export declare const TELEGRAM_THREADED_ROUTING_UNAVAILABLE_ERROR = "All is input-only in Threaded Mode; a routing Thread could not be prepared.";

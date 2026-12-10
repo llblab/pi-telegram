@@ -272,7 +272,6 @@ export interface TelegramBridgeCommandRegistrationDeps {
     /** Optional `--name` support: applies a manual Thread display name once this instance owns a Thread. */
     connectThreadName?: Pick<TelegramConnectThreadNameRuntime<ExtensionCommandContext>, "validate" | "request" | "cancel">;
 }
-export declare const TELEGRAM_CONNECT_NAME_FLAG = "--name";
 export declare const TELEGRAM_CONNECT_NAME_USAGE = "Usage: /telegram-connect [profile] --name <Thread name>";
 export interface TelegramConnectArguments {
     /** Arguments preceding `--name`; the optional profile word lives here. */
@@ -285,7 +284,6 @@ export interface TelegramConnectArguments {
  * one matching pair of surrounding quotes is stripped. The profile word must precede it.
  */
 export declare function parseTelegramConnectArguments(args: string): TelegramConnectArguments;
-export declare const TELEGRAM_CONNECT_THREAD_NAME_TIMEOUT_MS = 30000;
 export interface TelegramConnectThreadNameRuntimeDeps<TContext> {
     /** Current local Workspace Thread target: registered follower target, otherwise leader target. */
     getLocalTarget: () => {

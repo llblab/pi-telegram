@@ -29,7 +29,7 @@ import * as Turns from "./turns.ts";
 import * as Threads from "./threads.ts";
 import * as Updates from "./updates.ts";
 
-export function getContextCwd(ctx: unknown): string | undefined {
+function getContextCwd(ctx: unknown): string | undefined {
   if (!ctx || typeof ctx !== "object") return undefined;
   const cwd = (ctx as { cwd?: unknown }).cwd;
   return typeof cwd === "string" && cwd.length > 0 ? cwd : undefined;
@@ -127,7 +127,7 @@ export function getTelegramThreadRecordLabel(
   );
 }
 
-export function isTelegramLiveThreadTarget(
+function isTelegramLiveThreadTarget(
   record: Threads.TelegramTopicTargetRecord,
   liveTargets: readonly Queue.TelegramQueueTarget[] | undefined,
 ): boolean {

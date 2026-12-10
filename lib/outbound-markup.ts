@@ -76,7 +76,7 @@ export function collectTelegramHtmlComments(markdown: string): {
   return { comments };
 }
 
-export function replaceTelegramButtonFences(
+function replaceTelegramButtonFences(
   markdown: string,
   replace: (payload: string, closed: boolean, element: string) => string,
   elements: readonly string[] = ["telegram_button"],
@@ -124,7 +124,7 @@ export function replaceTelegramButtonFences(
   return result + markdown.slice(copied);
 }
 
-export function replaceTelegramHtmlComments(
+function replaceTelegramHtmlComments(
   markdown: string,
   replacer: (comment: TelegramHtmlComment) => string,
 ): string {
@@ -548,7 +548,7 @@ function isPlausibleTelegramMatrixStart(
   );
 }
 
-export function parseTelegramButtonPayloadRows(
+function parseTelegramButtonPayloadRows(
   source: string,
 ): Record<string, unknown>[][] | undefined {
   return parseTelegramAdaptiveActionPayloadRows(
@@ -558,7 +558,7 @@ export function parseTelegramButtonPayloadRows(
   )?.rows;
 }
 
-export function parseTelegramActionPayloadRows(
+function parseTelegramActionPayloadRows(
   comment: TelegramHtmlComment,
   command: string,
 ): Record<string, unknown>[][] | undefined {
