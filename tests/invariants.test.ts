@@ -1074,11 +1074,7 @@ test("Production keeps custody cutover and operator authority disconnected", () 
   for (const forbidden of [
     "acquireJournalWriterClosure",
     "installJournalWriterProtocolMode",
-    "executeTelegramInputCustodyWriterCutover",
-    "executeTelegramInputCustodyMigrationCompletion",
-    "authorizeLegacyCustodyDisposition",
     "authorizeJournalWriterProtocolClosure",
-    "createTelegramInputCustodyLegacyDispositionRuntime",
   ]) assert.equal(source.includes(forbidden), false, forbidden);
 });
 

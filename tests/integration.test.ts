@@ -79,7 +79,7 @@ import {
 } from "../lib/telegram-api.ts";
 import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
 import { createTelegramFailureRunLog } from "../lib/logging.ts";
-import { setTestFetch } from "./fixtures/shared.ts";
+import { createTestSourceAbandonmentInspector, setTestFetch } from "./fixtures/shared.ts";
 
 // Production timers are unref'd so they never hold Pi open; a live Pi process keeps the loop alive. Mirror that so
 // Node 22's runner does not abort runtime tests that await those timers.
@@ -5428,7 +5428,7 @@ for (const source of ["fresh", "adopted"] as const) {
         assert.deepEqual(bindingRuntime.adoptPredecessorPending({ recipientBindingKey,
           predecessorSessionId: "session-a", successorSessionId: sessionId, isCurrent: () => true }),
         { adoptedUpdateIds: [updateId], retainedUpdateIds: [] });
-        assert.ok(predecessor.journal.inspectAbandonedPending(updateId), "adoption privately commits away its predecessor");
+        assert.ok(bindingRuntime.inspectSourceAbandonment(predecessor.recoveryKey, updateId), "adoption privately commits away its predecessor");
         assert.deepEqual(predecessor.journal.read().entries, []);
         admissionJournal = binding.journal;
       }
@@ -13577,8 +13577,12 @@ test(`Production separate OS startup converges through original admission (${art
       const state = Locks.readTelegramRuntimeState(statePath);
       const journalPath = Locks.readTelegramLockJournalPath(state.profiles[selected]?.transport);
       assert.ok(journalPath);
-      const journal = Journal.createTelegramUpdateJournalStore({ path: journalPath, profileName: selected,
-        botIdentity: Journal.createTelegramUpdateJournalBotIdentity(bot) });
+      const inspectAbandonment = createTestSourceAbandonmentInspector(Journal, {
+        path: journalPath,
+        profileName: selected,
+        botToken: bot.botToken,
+        botId: bot.botId,
+      });
       const inject = async (command: string) => {
         await waitForAsyncCondition(async () => (await inspect()).canInject);
         return (await successor.request(command)).updateId;
@@ -13591,8 +13595,8 @@ test(`Production separate OS startup converges through original admission (${art
         const firstCancel = await inject(`cancel:${one!.messageId}`), firstSettled = await inspect();
         assert.equal(firstSettled.completedCancel, firstCancel); assert.equal(firstSettled.drainedCancel, firstCancel);
         assert.equal(firstSettled.cancelled.length, index * 2 + 1);
-        assert.equal(journal.inspectAbandonedPending(firstId)?.updateId, firstId);
-        assert.equal(journal.inspectAbandonedPending(secondId), undefined);
+        assert.equal(inspectAbandonment(firstId)?.updateId, firstId);
+        assert.equal(inspectAbandonment(secondId), undefined);
         assert.deepEqual(firstSettled.deletedTargets, formerTargets.slice(0, index), "Another unspent input still needs this exact tab");
         const finalCancel = await inject(`cancel:${two!.messageId}`), settled = await inspect();
         assert.equal(settled.completedCancel, finalCancel); assert.equal(settled.drainedCancel, finalCancel);
@@ -13600,7 +13604,7 @@ test(`Production separate OS startup converges through original admission (${art
         assert.deepEqual(settled.deletedTargets, formerTargets.slice(0, index + 1));
         assert.deepEqual(settled.cancelled, Array<string>(2 * (index + 1)).fill("Routing cancelled"));
         for (const id of [firstId, secondId]) {
-          const retained = journal.inspectAbandonedPending(id);
+          const retained = inspectAbandonment(id);
           assert.equal(retained?.updateId, id);
           const original = JSON.parse(await readFile(retained!.retainedPath, "utf8")).entry.update;
           assert.deepEqual([original.update_id, original.message.message_thread_id, original.message.text], [id, target, `Fixture routing ${id}`]);
@@ -13626,8 +13630,8 @@ test(`Production separate OS startup converges through original admission (${art
       assert.equal(afterFresh.completedCancel, freshCancel); assert.equal(afterFresh.drainedCancel, freshCancel);
       assert.equal(afterFresh.cancelled.at(-1), "Routing cancelled; tab removal unconfirmed");
       assert.deepEqual(afterFresh.deletedTargets, [...formerTargets, 299], "A later Cancel does not reissue the old removal");
-      assert.equal(journal.inspectAbandonedPending(unknownId)?.updateId, unknownId);
-      assert.equal(journal.inspectAbandonedPending(freshId)?.updateId, freshId);
+      assert.equal(inspectAbandonment(unknownId)?.updateId, unknownId);
+      assert.equal(inspectAbandonment(freshId)?.updateId, freshId);
     }
   } catch (error) { failed = true; primaryFailure = error; throw error; }
   finally {

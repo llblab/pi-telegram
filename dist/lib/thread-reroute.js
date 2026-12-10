@@ -17,7 +17,7 @@ import * as ThreadReconciler from "./thread-reconciler.js";
 import * as Turns from "./turns.js";
 import * as Threads from "./threads.js";
 import * as Updates from "./updates.js";
-export function getContextCwd(ctx) {
+function getContextCwd(ctx) {
     if (!ctx || typeof ctx !== "object")
         return undefined;
     const cwd = ctx.cwd;
@@ -75,7 +75,7 @@ export function getTelegramThreadRecordLabel(record, getDisplayTitle) {
     return (getDisplayTitle?.(record.target) ??
         ThreadNaming.getTelegramRestoredThreadName(record, record.slot ?? ""));
 }
-export function isTelegramLiveThreadTarget(record, liveTargets) {
+function isTelegramLiveThreadTarget(record, liveTargets) {
     if (!liveTargets)
         return record.status === "active";
     return liveTargets.some((target) => target.chatId === record.target.chatId &&

@@ -394,7 +394,7 @@ export function createTelegramBotCommandRegistrar(deps) {
         return request;
     };
 }
-export const TELEGRAM_CONNECT_NAME_FLAG = "--name";
+const TELEGRAM_CONNECT_NAME_FLAG = "--name";
 export const TELEGRAM_CONNECT_NAME_USAGE = "Usage: /telegram-connect [profile] --name <Thread name>";
 /**
  * `--name` consumes the remainder of the line so multi-word names need no quoting;
@@ -413,7 +413,7 @@ export function parseTelegramConnectArguments(args) {
         threadName = (quoted[2] ?? "").trim();
     return { profileArgs: args.slice(0, match.index), threadName };
 }
-export const TELEGRAM_CONNECT_THREAD_NAME_TIMEOUT_MS = 30_000;
+const TELEGRAM_CONNECT_THREAD_NAME_TIMEOUT_MS = 30_000;
 /**
  * Pending `/telegram-connect --name` intent. It reuses the ordinary manual-rename port
  * (the same path as Telegram `/name`), so leader/follower authority, admission and

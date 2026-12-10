@@ -93,6 +93,7 @@ import {
 } from "../lib/queue.ts";
 import { createTelegramJournalSourceSerialization,
   createTelegramUpdateJournalBindingKey,
+  createTelegramUpdateJournalBindingRuntime,
   createTelegramUpdateJournalRuntimeBindingResolver,
   createTelegramUpdateJournalReferenceRegistry,
   createTelegramUpdateJournalEntryDigest,
@@ -102,7 +103,7 @@ import { createTelegramJournalSourceSerialization,
   type TelegramUpdateJournalQueueOwner,
   type TelegramUpdateJournalStore,
 } from "../lib/journal.ts";
-import { acceptedForeignUpdateSettlement } from "./fixtures/shared.ts";
+import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
 
 for (const fault of ["normal", "refused", "authority", "context", "binding", "owner", "changed", "missing", "reported",
   "cold", "stop", "before-publication", "after-publication", "lost-before", "lost-after", "bad-ack", "no-exact", "observer-replaced"] as const) {
@@ -3245,13 +3246,19 @@ test("Update execution plan fences pairing, forwarding, replies, and handlers", 
 
 async function withAbandonmentJournal(run: (fixture: {
   journal: TelegramUpdateJournalStore; path: string; bindingKey: string;
+  inspectAbandonment: (updateId: number) => ReturnType<ReturnType<typeof createTelegramUpdateJournalBindingRuntime>["inspectSourceAbandonment"]>;
 }) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-deferred-abandonment-"));
   const path = join(dir, "inbox.json");
   const options = { path, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture:abandonment", botId: 7 }) };
+  const inspectAbandonment = createTestSourceAbandonmentInspector({
+    createTelegramUpdateJournalBotIdentity,
+    createTelegramUpdateJournalBindingKey,
+    createTelegramUpdateJournalBindingRuntime,
+  }, { path, botToken: "fixture:abandonment", botId: 7 });
   try {
     await run({ journal: createTelegramUpdateJournalStore(options), path,
-      bindingKey: createTelegramUpdateJournalBindingKey(options) });
+      bindingKey: createTelegramUpdateJournalBindingKey(options), inspectAbandonment });
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
@@ -3551,7 +3558,7 @@ for (const mode of ["early", "late", "before-copy", "after-copy", "committed-unk
 }
 
 for (const historical of [true, false]) test(`Protected retry sources stay intact without suppressing independent retries (startup=${historical})`, async () => {
-  await withAbandonmentJournal(async ({ journal, bindingKey }) => {
+  await withAbandonmentJournal(async ({ journal, bindingKey, inspectAbandonment }) => {
     const appendSources = () => {
       journal.appendBatch([1, 2, 3].map(update_id => ({ update_id, message: { text: `source-${update_id}` } })));
       for (const updateId of [1, 2, 3]) journal.markExecutionFailure({ updateId, expectedAttemptCount: 0,
@@ -3573,7 +3580,7 @@ for (const historical of [true, false]) test(`Protected retry sources stay intac
       await worker.waitForDrain();
       assert.deepEqual(handled, [2], "only the independent due retry executes");
       assert.deepEqual(journal.read().entries.find(entry => entry.updateId === 1), protectedSource, "hold preserves the source and failure metadata byte-for-value");
-      assert.equal(journal.inspectAbandonedPending(1), undefined, "no implicit cancellation");
+      assert.equal(inspectAbandonment(1), undefined, "no implicit cancellation");
       assert.deepEqual(delays, [150], "the protected due source cannot create a hot retry timer; an independent future retry still wakes");
       worker.signal(); await worker.waitForDrain();
       assert.deepEqual(handled, [2]);
@@ -3743,7 +3750,7 @@ for (const grouped of [false, true]) test(`Retain-only historical claims refuse 
 
 for (const fault of ["none", "hold", "authority-before-commit", "classification-error"] as const) {
   test(`New-world restart preserves chooser clocks and spends only unclocked routing input (${fault})`, async () => {
-    await withAbandonmentJournal(async ({ journal, bindingKey, path }) => {
+    await withAbandonmentJournal(async ({ journal, bindingKey, path, inspectAbandonment }) => {
       journal.appendBatch([1, 2, 3, 4, 5].map(id => ({ update_id: id, message: { text: `old-${id}` } })), 5);
       const route = (ids: number[]) => ({ journalBindingKey: bindingKey, operatorUserId: 7, isCurrent: () => true, publishedAtMs: Date.now(),
         entries: journal.read().entries.filter(entry => ids.includes(entry.updateId)) });
@@ -3781,7 +3788,7 @@ for (const fault of ["none", "hold", "authority-before-commit", "classification-
         assert.deepEqual(handled, [], "spending never delivers input");
         assert.deepEqual(completed, [], "spending is not task completion");
         if (fault !== "hold") {
-          for (const id of [1, 2, 3]) assert.equal(journal.inspectAbandonedPending(id), undefined, "no private copy or tombstone is written");
+          for (const id of [1, 2, 3]) assert.equal(inspectAbandonment(id), undefined, "no private copy or tombstone is written");
           assert.ok(journal.inspectPendingRetention(journal.read().entries.find(entry => entry.updateId === 5)!), "interrupted private abandonment keeps its own recovery");
           assert.equal(journal.read().acceptedThroughUpdateId, 5, "anti-replay stays with the unchanged polling cursor, like ordinary completion");
           journal.appendBatch([{ update_id: 6, message: { text: "fresh" } }], 6); worker.signal(); await worker.waitForDrain();
@@ -3793,7 +3800,7 @@ for (const fault of ["none", "hold", "authority-before-commit", "classification-
 }
 
 test("Confirmed chooser expiry clears deferred custody before a stalled or failed observer", async () => {
-  await withAbandonmentJournal(async ({ journal: initial, path, bindingKey }) => {
+  await withAbandonmentJournal(async ({ journal: initial, path, bindingKey, inspectAbandonment }) => {
     let now = Date.now(), captured!: AbortSignal;
     const snapshot = initial.read();
     const journal = createTelegramUpdateJournalStore({ path, profileName: snapshot.profile, botIdentity: snapshot.botIdentity, getNowMs: () => now });
@@ -3825,7 +3832,7 @@ test("Confirmed chooser expiry clears deferred custody before a stalled or faile
       worker.signal(); await worker.waitForDrain();
       assert.equal(worker.getState().phase, "idle");
       assert.ok(journal.routingInputs!.inspectExpiry(1));
-      assert.equal(journal.inspectAbandonedPending(1), undefined);
+      assert.equal(inspectAbandonment(1), undefined);
     } finally { release.resolve(); await worker.stop(); }
   });
 });

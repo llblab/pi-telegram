@@ -25,6 +25,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
 import { getTelegramProcessBirthIdentity } from "../lib/process-identity.ts";
 import { createTelegramConfigStore } from "../lib/config.ts";
 import { withTelegramFileTransaction } from "../lib/locks.ts";
@@ -1255,8 +1256,12 @@ for (const state of ["committed", "uncommitted", "tampered", "foreign-key", "tom
           journalBindingKey: createTelegramUpdateJournalBindingKey({ path, profileName: "work", botIdentity: identity }),
           failureId: cancellation.disposition.failureId, updateId: 1, state }]);
         if (state === "committed") {
-          const restarted = createStore(path);
-          assert.deepEqual(restarted.inspectAbandonedPending(1), { journalBindingKey: result.retainedInputs[0]!.journalBindingKey,
+          const inspectAbandonment = createTestSourceAbandonmentInspector({
+            createTelegramUpdateJournalBotIdentity,
+            createTelegramUpdateJournalBindingKey,
+            createTelegramUpdateJournalBindingRuntime,
+          }, { path, profileName: "work", botToken: "123:journal-secret", botId: 42 });
+          assert.deepEqual(inspectAbandonment(1), { journalBindingKey: result.retainedInputs[0]!.journalBindingKey,
             updateId: 1, retainedPath: result.retainedInputs[0]!.path, operatorAuthorityId: "owner:7" });
         }
         assert.equal(result.evidence.kind, "present");
@@ -1592,9 +1597,14 @@ for (const scenario of ["committed", "none", "pending", "other-disposition", "mi
       if (scenario !== "none" && scenario !== "pending" && scenario !== "other-disposition") {
         retainedPath = store.abandonPending({ journalBindingKey, entry, operatorAuthorityId: "telegram-owner:7", isCurrent: () => true }).retainedPath;
       }
+      const inspectAbandonment = createTestSourceAbandonmentInspector({
+        createTelegramUpdateJournalBotIdentity,
+        createTelegramUpdateJournalBindingKey,
+        createTelegramUpdateJournalBindingRuntime,
+      }, { path, profileName: "work", botToken: "123:journal-secret", botId: 42 });
       if (scenario === "pending") {
         // The pending copy is not abandonment evidence; only the committed tombstone is.
-        assert.equal(store.inspectAbandonedPending(1), undefined);
+        assert.equal(inspectAbandonment(1), undefined);
       }
       if (scenario === "other-disposition") {
         // A terminal failure discard is an operator disposition, not owner abandonment of a pending source.
@@ -1613,14 +1623,14 @@ for (const scenario of ["committed", "none", "pending", "other-disposition", "mi
       const snapshot = store.read();
       const bytes = retainedPath && scenario !== "missing-retention" ? await readFile(retainedPath, "utf8") : undefined;
       if (scenario === "committed") {
-        assert.deepEqual(store.inspectAbandonedPending(1), { journalBindingKey, updateId: 1, retainedPath, operatorAuthorityId: "telegram-owner:7",
+        assert.deepEqual(inspectAbandonment(1), { journalBindingKey, updateId: 1, retainedPath, operatorAuthorityId: "telegram-owner:7",
           originalTarget: { chatId: 7, threadId: 99, messageId: 11, sourceSha256: createTelegramUpdateJournalEntryDigest(entry).sourceSha256 } });
-        assert.equal(store.inspectAbandonedPending(2), undefined, "another source has no abandonment");
+        assert.equal(inspectAbandonment(2), undefined, "another source has no abandonment");
       } else if (scenario === "invalid-id") {
-        assert.throws(() => store.inspectAbandonedPending(-1), /invalid abandonment update id/);
+        assert.throws(() => inspectAbandonment(-1), /exact update ID/);
       } else if (["missing-retention", "tampered-retention", "foreign-retention"].includes(scenario)) {
-        assert.throws(() => store.inspectAbandonedPending(1), /retained input/);
-      } else assert.equal(store.inspectAbandonedPending(1), undefined);
+        assert.throws(() => inspectAbandonment(1), /private (?:original|retention)/u);
+      } else assert.equal(inspectAbandonment(1), undefined);
       assert.deepEqual(store.read(), snapshot, "inspection never mutates the journal");
       if (bytes !== undefined) assert.equal(await readFile(retainedPath!, "utf8"), bytes, "inspection never repairs retention");
     });
@@ -1631,12 +1641,21 @@ for (const artifact of ["source", "compiled"] as const) for (const liveSource of
 for (const scenario of ["committed", "none", "missing-retention", "tampered-retention", "business-envelope", "business-message", "ambiguous", "callback", "edited", "foreign-owner", "foreign-sender", "bot", "no-human-flag", "no-thread", "bad-message", "non-private", "sender-chat", "unknown-envelope"] as const)
 test(`Committed orphan origin remains a strict read-only source fact (${artifact}/${liveSource}/${scenario})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const M = artifact === "source" ? { createTelegramUpdateJournalStore } : await import("../dist/lib/journal.js");
+    const M = artifact === "source" ? {
+      createTelegramUpdateJournalStore,
+      createTelegramUpdateJournalBotIdentity,
+      createTelegramUpdateJournalBindingKey,
+      createTelegramUpdateJournalBindingRuntime,
+    } : await import("../dist/lib/journal.js");
+    const withSourceSerialization = liveSource ? createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) : undefined;
+    const onRecovery = () => { assert.fail("An origin observation cannot repair or rebind its source"); };
     const options = { path, profileName: "work", botIdentity: identity, getNowMs: () => 1000,
-      ...(liveSource ? { sourceAccess: { directory: dir, limits: sourceLimits },
-        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) } : {}),
-      onRecovery() { assert.fail("An origin observation cannot repair or rebind its source"); } };
+      ...(liveSource ? { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization } : {}),
+      onRecovery };
     const store = M.createTelegramUpdateJournalStore(options);
+    const inspectAbandonment = () => createTestSourceAbandonmentInspector<TelegramUpdateJournalAbandonedPendingEvidence>(M, {
+      path, profileName: "work", botToken: "123:journal-secret", botId: 42, runtimeDir: dir, withSourceSerialization, onRecovery,
+    })(1);
     const message: Record<string, unknown> = { message_id: 11, message_thread_id: 99,
       chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "Private source body" };
     const original: TelegramJournaledUpdate = { update_id: 1, message };
@@ -1663,16 +1682,15 @@ test(`Committed orphan origin remains a strict read-only source fact (${artifact
       if (scenario === "tampered-retention") { const altered = JSON.parse(await readFile(result.retainedPath, "utf8")); altered.entry.update.message.message_thread_id = 100; await writeFile(result.retainedPath, JSON.stringify(altered)); }
     }
     const before = await readJournalFixtureTree(dir);
-    if (scenario === "missing-retention" || scenario === "tampered-retention") assert.throws(() => store.inspectAbandonedPending(1), /retained input/u);
+    if (scenario === "missing-retention" || scenario === "tampered-retention") assert.throws(() => inspectAbandonment(), /private (?:original|retention)/u);
     else {
-      const observed: TelegramUpdateJournalAbandonedPendingEvidence | undefined = store.inspectAbandonedPending(1);
+      const observed: TelegramUpdateJournalAbandonedPendingEvidence | undefined = inspectAbandonment();
       if (scenario === "committed") {
         const expected = { chatId: 7, threadId: 99, messageId: 11, sourceSha256: createTelegramUpdateJournalEntryDigest(entry).sourceSha256 };
         assert.deepEqual(observed?.originalTarget, expected); assert.ok(Object.isFrozen(observed!.originalTarget));
         assert.doesNotMatch(JSON.stringify(observed), /Private source body|private-token|private-connection/u);
         observed!.originalTarget = { ...expected, threadId: 100 };
-        const cold = M.createTelegramUpdateJournalStore(options);
-        const again: TelegramUpdateJournalAbandonedPendingEvidence | undefined = cold.inspectAbandonedPending(1);
+        const again: TelegramUpdateJournalAbandonedPendingEvidence | undefined = inspectAbandonment();
         assert.deepEqual(again?.originalTarget, expected, "Returned/copied locator data cannot alter retained origin or renew authority");
       } else {
         assert.equal(observed?.originalTarget, undefined, "A cancellation ID or display locator alone cannot certify a human bot-chat orphan");
@@ -2498,7 +2516,7 @@ for (const liveSource of [false, true]) test(`Real journal namespace contention 
       assert.equal(child.status, 0, child.stderr);
       const result = JSON.parse(child.stdout);
       assert.ok(result.contentions > 0, "Actual failed acquisitions, not a pre-attempt marker");
-      assert.deepEqual(result.methods.sort(), ["read", "appendBatch", "abandonPending", "inspectAbandonedPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
+      assert.deepEqual(result.methods.sort(), ["read", "appendBatch", "abandonPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
         "offerQueuedHandoff", "acceptQueuedHandoff", "cancelQueuedHandoff", "completeQueued", "completeQueuedExact", "discardQueued", "recoverDeadQueueOwner", "removeCompleted", "removeCompletedExact", "inspectSourceCompletion", "inspectQueuedReceipt", "routingInputs.arm", "routingInputs.select", "routingInputs.expire", "routingInputs.inspectExpiry", "routingInputs.inspectGroupExpiry"].sort());
       assert.equal(fs.readFileSync(path, "utf8"), evidence);
       assert.equal(existsSync(`${path}.transaction`), false);
@@ -6689,7 +6707,7 @@ for (const scenario of ["expire", "half-hour", "selected", "cancel", "restart", 
   test(`Routing input lifetime preserves one hour, exact source custody and no delivery inference (${scenario})`, async () => {
     await withJournalTempDir(async ({ path }) => {
       let now = 1000, active = true, fault: string | undefined;
-      const options = { path, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture:routing-lifetime" }), getNowMs: () => now,
+      const options = { path, profileName: "work", botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture:routing-lifetime" }), getNowMs: () => now,
         onPublicationBoundary(point: string) {
           if (fault && point === (fault === "before-publication" ? "before-write" : "after-write-before-rename")) {
             throw new Error("fixture routing expiry interrupted");
@@ -6753,7 +6771,12 @@ for (const scenario of ["expire", "half-hour", "selected", "cancel", "restart", 
       assert.equal(journal.read().entries.length, 0);
       assert.equal("retainedPath" in ack, false);
       assert.equal((await readdir(dirname(path))).some(name => name.startsWith(`${basename(path)}.retained`)), false, "Expiry never archives a prompt body");
-      assert.equal(journal.inspectAbandonedPending(1), undefined, "Expiry is not retained cancellation");
+      const inspectAbandonment = createTestSourceAbandonmentInspector({
+        createTelegramUpdateJournalBotIdentity,
+        createTelegramUpdateJournalBindingKey,
+        createTelegramUpdateJournalBindingRuntime,
+      }, { path, profileName: "work", botToken: "fixture:routing-lifetime" });
+      assert.equal(inspectAbandonment(1), undefined, "Expiry is not retained cancellation");
       assert.equal(journal.routingInputs!.inspectExpiry(1)?.operatorAuthorityId, "telegram-owner:7");
       assert.deepEqual(journal.appendBatch([original.update]).duplicateUpdateIds, [1]);
       if (scenario === "duplicate") assert.equal(journal.routingInputs!.expire(expiry).duplicate, true);

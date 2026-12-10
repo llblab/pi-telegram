@@ -733,7 +733,7 @@ export interface TelegramBridgeCommandRegistrationDeps {
   >;
 }
 
-export const TELEGRAM_CONNECT_NAME_FLAG = "--name";
+const TELEGRAM_CONNECT_NAME_FLAG = "--name";
 export const TELEGRAM_CONNECT_NAME_USAGE =
   "Usage: /telegram-connect [profile] --name <Thread name>";
 
@@ -761,7 +761,7 @@ export function parseTelegramConnectArguments(
   return { profileArgs: args.slice(0, match.index), threadName };
 }
 
-export const TELEGRAM_CONNECT_THREAD_NAME_TIMEOUT_MS = 30_000;
+const TELEGRAM_CONNECT_THREAD_NAME_TIMEOUT_MS = 30_000;
 
 export interface TelegramConnectThreadNameRuntimeDeps<TContext> {
   /** Current local Workspace Thread target: registered follower target, otherwise leader target. */

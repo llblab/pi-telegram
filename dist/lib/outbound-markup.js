@@ -45,7 +45,7 @@ export function collectTelegramHtmlComments(markdown) {
     }
     return { comments };
 }
-export function replaceTelegramButtonFences(markdown, replace, elements = ["telegram_button"]) {
+function replaceTelegramButtonFences(markdown, replace, elements = ["telegram_button"]) {
     let result = "";
     let copied = 0;
     let offset = 0;
@@ -91,7 +91,7 @@ export function replaceTelegramButtonFences(markdown, replace, elements = ["tele
     }
     return result + markdown.slice(copied);
 }
-export function replaceTelegramHtmlComments(markdown, replacer) {
+function replaceTelegramHtmlComments(markdown, replacer) {
     const { comments } = collectTelegramHtmlComments(markdown);
     if (comments.length === 0)
         return markdown;
@@ -497,10 +497,10 @@ function isPlausibleTelegramMatrixStart(source, start) {
         offset += 1;
     return (source[offset] === "{" || source[offset] === "[" || source[offset] === "]");
 }
-export function parseTelegramButtonPayloadRows(source) {
+function parseTelegramButtonPayloadRows(source) {
     return parseTelegramAdaptiveActionPayloadRows(source.trim(), parseTelegramButtonCompactActionPayload, { maxCompactAtoms: 4, allowMatrixGroups: true })?.rows;
 }
-export function parseTelegramActionPayloadRows(comment, command) {
+function parseTelegramActionPayloadRows(comment, command) {
     const scanned = scanTelegramActionComment(comment, command, (content, offset) => parseTelegramAdaptiveActionPayloadRows(content.slice(offset), parseTelegramButtonCompactActionPayload, { allowTrailing: true, maxCompactAtoms: 4, allowMatrixGroups: true })?.rows);
     if (!scanned)
         return undefined;
@@ -662,10 +662,10 @@ export function parseTelegramUiDeclaration(element, source, questionHeadTail) {
                     ids.add(common.id);
                 }
                 const rows = normalizeTelegramUiChoiceRows(record.choices);
-                const select = telegramUiInteger(record.select, 1, 64);
-                if (select > rows.flat().filter(cell => !cell.disabled).length)
+                const select = record.select === "any" ? "any" : telegramUiInteger(record.select, 1, 64);
+                if (typeof select === "number" && select > rows.flat().filter(cell => !cell.disabled).length)
                     invalidTelegramUi("Selection count exceeds enabled choices.");
-                return Object.freeze({ ...common, rows, ...(select > 1 ? { select } : {}) });
+                return Object.freeze({ ...common, rows, ...(select === "any" || select > 1 ? { select } : {}) });
             });
             declaration = { kind: "choice", batched: Array.isArray(value), questions: Object.freeze(questions),
                 timeoutMs: Math.min(selectionTimeoutMs, questions.reduce((sum, question) => sum + question.timeoutMs, 0)) };

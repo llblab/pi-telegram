@@ -14,10 +14,6 @@ export declare function collectTelegramHtmlComments(markdown: string): {
     comments: TelegramHtmlComment[];
     openCommentStart?: number;
 };
-export declare function replaceTelegramButtonFences(markdown: string, replace: (payload: string, closed: boolean, element: string) => string, elements?: readonly string[]): string;
-export declare function replaceTelegramHtmlComments(markdown: string, replacer: (comment: TelegramHtmlComment) => string): string;
-export declare function parseTelegramButtonPayloadRows(source: string): Record<string, unknown>[][] | undefined;
-export declare function parseTelegramActionPayloadRows(comment: TelegramHtmlComment, command: string): Record<string, unknown>[][] | undefined;
 export interface TelegramUiQuestion {
     readonly id?: string;
     readonly question: string;
@@ -33,8 +29,8 @@ export interface TelegramUiChoiceCell {
 export type TelegramUiChoiceRows = readonly (readonly TelegramUiChoiceCell[])[];
 export interface TelegramUiChoiceQuestion extends TelegramUiQuestion {
     readonly rows: TelegramUiChoiceRows;
-    /** Exact number of choices required; omitted means one. */
-    readonly select?: number;
+    /** Exact number of choices required, or "any" for 1..N with Submit; omitted means one. */
+    readonly select?: number | "any";
 }
 export type TelegramUiDeclaration = {
     readonly kind: "choice";

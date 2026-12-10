@@ -12,7 +12,6 @@ export declare function isNonEmptyWireString(value: unknown): value is string;
 export declare function isNonNegativeWireInteger(value: unknown): value is number;
 /** Bound for one producer-authorized artifact document, shared by declaration, IPC wire validation and Bot API issuance. */
 export declare const TELEGRAM_ARTIFACT_MAX_BYTES = 1048576;
-export declare const TELEGRAM_ARTIFACT_CAPTION_MAX_LENGTH = 1024;
 /** Explicit basename only: no separators or control characters, and not a relative-directory name. */
 export declare function isTelegramArtifactFileName(name: unknown): name is string;
 export declare function isTelegramArtifactCaption(caption: unknown): caption is string;

@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
 import { runNodeEval } from "./fixtures/node-eval.ts";
 import { withTelegramFileTransaction, readTelegramRuntimeState, mutateTelegramRuntimeStateSection,
   createTelegramLockRuntime as createSessionGrantLock, createTelegramOwnedStateAuthorityCapture } from "../lib/locks.ts";
@@ -67,6 +68,7 @@ import {
 } from "../lib/telegram-api.ts";
 
 import { withWorkspaceRelocationFixture, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
+import { resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
 import { createTelegramUpdateJournalStore, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalBindingRuntime, createTelegramJournalSourceSerialization, createTelegramUpdateJournalReferenceRegistry, isTelegramThreadCleanupJournalNamespaceClear } from "../lib/journal.ts";
 
 for (const fault of ["none", "path", "profile", "loaded-path-aba", "provider", "caught-loss", "data-only", "selected-profile"] as const)
@@ -8041,11 +8043,18 @@ test(`Fresh Cancel replaces only an exact ended-generation unissued orphan (${ar
   const createStore = (artifact === "source" ? createTelegramTopicTargetStore : (await import("../dist/lib/threads.js")).createTelegramTopicTargetStore) as typeof createTelegramTopicTargetStore;
   await fixture(async ({ store, open, threads, auth, path }) => {
     const target = { chatId: 7, threadId: 55 }, directory = dirname(path);
-    const options = { path: join(directory, "old-input.json"), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture:orphan-successor" }) };
+    const oldPath = resolveTelegramSessionPollingJournalPath("old", directory);
+    const nextPath = mode.startsWith("other-source") ? resolveTelegramSessionPollingJournalPath("next", directory) : oldPath;
+    const options = { path: oldPath, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture:orphan-successor" }) };
     const oldJournal = createTelegramUpdateJournalStore(options), oldKey = createTelegramUpdateJournalBindingKey(options);
-    const nextOptions = mode.startsWith("other-source") ? { ...options, path: join(directory, "new-input.json") } : options;
+    const nextOptions = mode.startsWith("other-source") ? { ...options, path: nextPath } : options;
     const nextJournal = mode.startsWith("other-source") ? createTelegramUpdateJournalStore(nextOptions) : oldJournal;
     const nextKey = createTelegramUpdateJournalBindingKey(nextOptions);
+    const inspectAbandonment = createTestSourceAbandonmentInspector({
+      createTelegramUpdateJournalBotIdentity,
+      createTelegramUpdateJournalBindingKey,
+      createTelegramUpdateJournalBindingRuntime,
+    }, { path: oldPath, botToken: "fixture:orphan-successor" });
     for (const [journal, id] of [[oldJournal, 300], [nextJournal, 301]] as const) {
       const key = id === 300 ? oldKey : nextKey;
       journal.appendBatch([{ update_id: id, message: { message_id: id === 301 && mode.includes("same-message") ? 300 : id, message_thread_id: 55,
@@ -8053,7 +8062,7 @@ test(`Fresh Cancel replaces only an exact ended-generation unissued orphan (${ar
       assert.ok(journal.abandonPending({ entry: journal.read().entries.find(value => value.updateId === id)!,
         journalBindingKey: key, operatorAuthorityId: "telegram-owner:7", isCurrent: () => true }));
     }
-    const facts = (id: number, key = nextKey) => (key === oldKey ? oldJournal : nextJournal).inspectAbandonedPending(id);
+    const facts = (id: number, key = nextKey) => inspectAbandonment(id, key);
     let generation = 1, live = true;
     const oldAuthority = { ...auth, sessionGeneration: 1, isCurrent: () => generation === 1 };
     let previous = mode === "created"
@@ -8074,7 +8083,7 @@ test(`Fresh Cancel replaces only an exact ended-generation unissued orphan (${ar
       sessionGeneration: generation, isCurrent: () => live };
     if (mode === "ended") live = false;
     const before = await readFile(path, "utf8");
-    const originals = [oldJournal.inspectAbandonedPending(300)!, nextJournal.inspectAbandonedPending(301)!];
+    const originals = [facts(300, oldKey)!, facts(301, nextKey)!];
     const archived = await Promise.all(originals.map(value => readFile(value.retainedPath)));
     const input = { journalBindingKey: mode === "same-input" ? oldKey : nextKey, updateIds: [mode === "same-input" ? 300 : 301] };
     const expected = structuredClone(previous);

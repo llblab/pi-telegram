@@ -2265,18 +2265,24 @@ function createTelegramChoiceSelection(questions, batched, register, view) {
             answers.length = 0;
         } });
     const selected = new Set(), answers = [];
-    let step = 0, ended = false, finishing = false, expired = false, cancelled = false;
+    let step = 0, ended = false, finishing = false, expired = false, cancelled = false, submitted = false;
     let buttons = new Map(), renderedRows;
     const render = (terminal = false) => {
         expired ||= !ended && !finishing && nowMs() >= deadline.expiresAt;
-        const question = questions[step], cells = question.rows.flat(), count = question.select ?? 1;
+        const question = questions[step], cells = question.rows.flat(), isAny = question.select === "any";
+        const count = typeof question.select === "number" ? question.select : 1;
         const keys = new Map();
         const cell = (index) => {
             const option = index < 0 ? undefined : cells[index], marked = selected.has(index);
-            const text = option ? `${marked ? "✓ " : ""}${option.label || "\u00a0"}` : `${question.cancelLabel} · ${selected.size}/${count}`;
-            const style = index < 0 && cancelled ? "danger" : marked ? option?.style ?? "primary" : undefined;
-            if (terminal || expired || option?.disabled)
-                return expired && !option?.disabled
+            const isSubmit = index === -2, submitDisabled = isSubmit && selected.size === 0;
+            const text = option ? `${marked ? "✓ " : ""}${option.label || "\u00a0"}` :
+                isSubmit ? `☑️ Submit · ${selected.size}` :
+                    isAny ? question.cancelLabel : `${question.cancelLabel} · ${selected.size}/${count}`;
+            const style = index === -1 && cancelled ? "danger" :
+                isSubmit && submitted ? "primary" :
+                    marked ? option?.style ?? "primary" : undefined;
+            if (terminal || expired || option?.disabled || submitDisabled)
+                return expired && !option?.disabled && !submitDisabled
                     ? { text: `Expired: ${text}`, callback_data: TELEGRAM_BUTTON_EXPIRED_CALLBACK }
                     : { text, disabled: {}, ...(style ? { style } : {}) };
             const capturedRevision = view.revision;
@@ -2288,6 +2294,8 @@ function createTelegramChoiceSelection(questions, batched, register, view) {
         };
         let index = 0;
         const rows = question.rows.map(row => row.map(() => cell(index++)));
+        if (isAny)
+            rows.push([cell(-2)]);
         rows.push([cell(-1)]);
         buttons = keys;
         return rows;
@@ -2313,25 +2321,31 @@ function createTelegramChoiceSelection(questions, batched, register, view) {
         }
         if ([...buttons.keys()].some(key => occurrences.get(key) !== 1))
             return undefined;
+        const question = questions[step], cells = question.rows.flat(), isAny = question.select === "any";
+        if (index === -2 && (!isAny || selected.size === 0))
+            return undefined;
         view.target = location;
         // One footer revision fences parallel collectors as well as stale sibling buttons.
         view.busy = true;
         view.revision++;
-        const question = questions[step], cells = question.rows.flat(), count = question.select ?? 1;
-        if (index < 0)
+        const count = typeof question.select === "number" ? question.select : 1;
+        if (index === -2)
+            submitted = true;
+        else if (index === -1)
             cancelled = true;
         else
             selected.has(index) ? selected.delete(index) : selected.add(index);
-        const complete = index < 0 || selected.size === count;
+        const complete = index === -1 || (isAny ? index === -2 : selected.size === count);
         const labels = cells.filter((_cell, i) => selected.has(i)).map(cell => cell.label);
         if (complete)
             answers.push({ question: question.question,
-                answer: index < 0 ? question.cancelLabel : count === 1 ? labels[0] : labels });
-        const advance = complete && index >= 0 && step < questions.length - 1;
+                answer: index === -1 ? question.cancelLabel : !isAny && count === 1 ? labels[0] : labels });
+        const advance = complete && index !== -1 && step < questions.length - 1;
         finishing = complete && !advance;
         if (advance) {
             step++;
             selected.clear();
+            submitted = false;
         }
         const replacements = new Map(view.refresh.map(refresh => {
             const replacement = refresh();
@@ -2436,9 +2450,10 @@ function compileTelegramButtonReply(markup, deps, projection, wizardMarker) {
         if (!declaration)
             return "\n\n**⚠️ Invalid Telegram selection declaration.**\n\n";
         const questions = declaration.kind === "choice" ? declaration.questions : [declaration];
-        if (declaration.kind === "choice" && (declaration.batched || (declaration.questions[0].select ?? 1) > 1)) {
-            const widths = declaration.questions.map(question => question.rows.flat().filter(cell => !cell.disabled).length + 1);
-            futureCallbacks += Math.max(...widths) - widths[0];
+        if (declaration.kind === "choice" && (declaration.batched || declaration.questions[0].select === "any" || (declaration.questions[0].select ?? 1) > 1)) {
+            const initialWidth = declaration.questions[0].rows.flat().filter(cell => !cell.disabled).length + 1;
+            const widths = declaration.questions.map(question => question.rows.flat().filter(cell => !cell.disabled).length + (question.select === "any" ? 2 : 1));
+            futureCallbacks += Math.max(...widths) - initialWidth;
             const selection = createTelegramChoiceSelection(declaration.questions, declaration.batched, registerAction, selectionFooter);
             footerKeyboard.push(...selection.rows);
             if (!declaration.batched)
