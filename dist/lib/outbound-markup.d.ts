@@ -33,8 +33,8 @@ export interface TelegramUiChoiceCell {
 export type TelegramUiChoiceRows = readonly (readonly TelegramUiChoiceCell[])[];
 export interface TelegramUiChoiceQuestion extends TelegramUiQuestion {
     readonly rows: TelegramUiChoiceRows;
-    /** Exact number of choices required; omitted means one. */
-    readonly select?: number;
+    /** Exact number of choices required, or "any" for 1..N with Submit; omitted means one. */
+    readonly select?: number | "any";
 }
 export type TelegramUiDeclaration = {
     readonly kind: "choice";

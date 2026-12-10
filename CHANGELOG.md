@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.63.2: Flexible Multi-Select Choices
+
+- `Selection markup`: `telegram_choice` now supports `"select": "any"` so users can toggle one or more options and confirm with `☑️ Submit · n` above Cancel. Submit stays disabled without a callback at zero picks, completes or advances wizard steps with the picked labels in declared order, and reserves its callback slot in the 60-callback preflight budget. Closes #393.
+
 ## 0.63.1: First Connection After PID Reuse Hotfix
 
 - `Leadership`: Linux, macOS and Windows can replace a transport owner whose recorded process birth no longer matches, even if its PID has been reused. A live or unverifiable owner is still protected. For legacy records without birth evidence, the offline recovery command retires only the exact old owner and preserves its journal and Thread bindings.

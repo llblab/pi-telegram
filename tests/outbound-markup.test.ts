@@ -76,10 +76,12 @@ test("Agent shorthand keeps transport fields out of authoring and validates exac
   if (compact.kind !== "choice") throw new Error("Expected Choice");
   assert.equal(compact.questions[0]!.select, 2);
   assert.deepEqual(compact.questions[0]!.rows.map(row => row.map(cell => cell.label)), [["A", "B"], ["C"]]);
-  for (const select of [0, -1, 1.5, 3, null, true, "2"]) assert.equal(parseTelegramUiDeclaration("telegram_choice",
+  for (const select of [0, -1, 1.5, 3, null, true, "2", "ANY", "all", ""]) assert.equal(parseTelegramUiDeclaration("telegram_choice",
     JSON.stringify({ question: "Q", choices: ["A", { label: "B", disabled: true }], select })).ok, false);
-  const wizard = uiDeclaration("telegram_choice", [{ question: "Q", choices: ["A", "B"] }, { question: "Q", choices: ["C"] }]);
-  assert.equal(wizard.kind === "choice" && wizard.batched, true);
+  const anyChoice = uiDeclaration("telegram_choice", { question: "Include?", choices: ["A", { label: "B", disabled: true }], select: "any" });
+  assert.equal(anyChoice.kind === "choice" && anyChoice.questions[0]!.select, "any");
+  const wizard = uiDeclaration("telegram_choice", [{ question: "Q", choices: ["A", "B"], select: "any" }, { question: "Q", choices: ["C"] }]);
+  assert.equal(wizard.kind === "choice" && wizard.batched && wizard.questions[0]!.select === "any", true);
 });
 
 test("Agent selection defaults to one hour while lower explicit deadlines and private input defaults stay separate", () => {

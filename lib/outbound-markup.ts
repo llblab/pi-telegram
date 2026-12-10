@@ -611,8 +611,8 @@ export type TelegramUiChoiceRows = readonly (readonly TelegramUiChoiceCell[])[];
 
 export interface TelegramUiChoiceQuestion extends TelegramUiQuestion {
   readonly rows: TelegramUiChoiceRows;
-  /** Exact number of choices required; omitted means one. */
-  readonly select?: number;
+  /** Exact number of choices required, or "any" for 1..N with Submit; omitted means one. */
+  readonly select?: number | "any";
 }
 
 export type TelegramUiDeclaration =
@@ -764,9 +764,9 @@ export function parseTelegramUiDeclaration(element: string, source: string, ques
           ids.add(common.id);
         }
         const rows = normalizeTelegramUiChoiceRows(record.choices);
-        const select = telegramUiInteger(record.select, 1, 64);
-        if (select > rows.flat().filter(cell => !cell.disabled).length) invalidTelegramUi("Selection count exceeds enabled choices.");
-        return Object.freeze({ ...common, rows, ...(select > 1 ? { select } : {}) });
+        const select: number | "any" = record.select === "any" ? "any" : telegramUiInteger(record.select, 1, 64);
+        if (typeof select === "number" && select > rows.flat().filter(cell => !cell.disabled).length) invalidTelegramUi("Selection count exceeds enabled choices.");
+        return Object.freeze({ ...common, rows, ...(select === "any" || select > 1 ? { select } : {}) });
       });
       declaration = { kind: "choice", batched: Array.isArray(value), questions: Object.freeze(questions),
         timeoutMs: Math.min(selectionTimeoutMs, questions.reduce((sum, question) => sum + question.timeoutMs, 0)) };

@@ -662,10 +662,10 @@ export function parseTelegramUiDeclaration(element, source, questionHeadTail) {
                     ids.add(common.id);
                 }
                 const rows = normalizeTelegramUiChoiceRows(record.choices);
-                const select = telegramUiInteger(record.select, 1, 64);
-                if (select > rows.flat().filter(cell => !cell.disabled).length)
+                const select = record.select === "any" ? "any" : telegramUiInteger(record.select, 1, 64);
+                if (typeof select === "number" && select > rows.flat().filter(cell => !cell.disabled).length)
                     invalidTelegramUi("Selection count exceeds enabled choices.");
-                return Object.freeze({ ...common, rows, ...(select > 1 ? { select } : {}) });
+                return Object.freeze({ ...common, rows, ...(select === "any" || select > 1 ? { select } : {}) });
             });
             declaration = { kind: "choice", batched: Array.isArray(value), questions: Object.freeze(questions),
                 timeoutMs: Math.min(selectionTimeoutMs, questions.reduce((sum, question) => sum + question.timeoutMs, 0)) };

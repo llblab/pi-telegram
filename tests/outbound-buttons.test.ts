@@ -704,6 +704,78 @@ test(`Exact-N selection toggles locally, preserves siblings and admits only the 
   assert.equal(store.resolve(other)!.prompt, "independent");
 });
 
+test("select:\"any\" toggles locally, gates Submit at zero picks, submits declared-order arrays, supports Cancel and wizards", async () => {
+  const runFlow = async (payload: unknown, rendering: "html" | "rich" = "rich") => {
+    const store = createTelegramButtonActionStore(), prompts: string[] = [];
+    const plan = planTelegramButtonReply(`<!-- telegram_choice ${JSON.stringify(payload)} -->`, { registerAction: store.register, rendering });
+    let markup = plan.replyMarkup!, markdown = plan.markdown;
+    const click = async (label: string) => {
+      const button = markup.inline_keyboard.flat().find(entry => entry.text === label);
+      assert.ok(button?.callback_data, `Expected enabled button ${label}`);
+      await handleTelegramButtonCallbackQuery({ id: "click", data: button.callback_data,
+        message: { chat: { id: 7 }, message_id: 12, message_thread_id: 9, reply_markup: markup } }, undefined, {
+        resolveAction: store.resolve, answerCallbackQuery: async () => {},
+        updateSelectionKeyboard: async (_query, next, assertCurrent) => { assertCurrent(); markup = next; assertCurrent(); },
+        updateSelectionMessage: async (_query, nextMarkdown, _mode, next, assertCurrent) => { assertCurrent(); markdown = nextMarkdown; markup = next; assertCurrent(); },
+        enqueueButtonPrompt: (_query, action) => { prompts.push(action.prompt); },
+      });
+    };
+    return { store, prompts, getMarkup: () => markup, getMarkdown: () => markdown, click };
+  };
+
+  // Toggle, zero-pick disabled Submit above Cancel, declared-order array on Submit.
+  const multi = await runFlow({ question: "Include?", select: "any",
+    choices: [["A", { label: "B", style: "success" }], [{ label: "Off", disabled: true }, "C"]] });
+  const initialRows = multi.getMarkup().inline_keyboard;
+  const submitAtZero = initialRows.at(-2)![0]!, cancelInitial = initialRows.at(-1)![0]!;
+  assert.equal(submitAtZero.text, "☑️ Submit · 0");
+  assert.ok(submitAtZero.disabled && !submitAtZero.callback_data);
+  assert.equal(cancelInitial.text, "❌ Cancel");
+  await multi.click("B");
+  assert.deepEqual(multi.prompts, []);
+  const submitAtOne = multi.getMarkup().inline_keyboard.at(-2)![0]!;
+  assert.equal(submitAtOne.text, "☑️ Submit · 1");
+  assert.ok(submitAtOne.callback_data && !submitAtOne.disabled && !submitAtOne.style);
+  await multi.click("✓ B");
+  assert.ok(multi.getMarkup().inline_keyboard.at(-2)![0]!.disabled && !multi.getMarkup().inline_keyboard.at(-2)![0]!.callback_data);
+  await multi.click("C");
+  await multi.click("A");
+  await multi.click("☑️ Submit · 2");
+  assert.deepEqual(multi.prompts.map(prompt => JSON.parse(prompt)), [{ question: "Include?", answer: ["A", "C"] }]);
+  assert.equal(multi.getMarkup().inline_keyboard.at(-2)![0]!.style, "primary");
+  assert.ok(multi.getMarkup().inline_keyboard.flat().every(button => button.disabled));
+
+  // Single pick still returns an array; Cancel after picks returns cancelLabel in red without partial picks.
+  const single = await runFlow({ question: "One?", select: "any", choices: ["Only"] });
+  await single.click("Only");
+  await single.click("☑️ Submit · 1");
+  assert.deepEqual(single.prompts.map(prompt => JSON.parse(prompt)), [{ question: "One?", answer: ["Only"] }]);
+
+  const cancelled = await runFlow({ question: "Include?", select: "any", choices: ["A", "B"] });
+  await cancelled.click("A");
+  await cancelled.click("❌ Cancel");
+  assert.deepEqual(cancelled.prompts.map(prompt => JSON.parse(prompt)), [{ question: "Include?", answer: "❌ Cancel" }]);
+  assert.equal(cancelled.getMarkup().inline_keyboard.at(-1)![0]!.style, "danger");
+  assert.equal(cancelled.getMarkup().inline_keyboard.at(-2)![0]!.style, undefined);
+
+  // Wizard with select:"any" advances on Submit and preserves ordered results.
+  const wizard = await runFlow([
+    { question: "Sections?", choices: ["Charts", "Tables", "Notes"], select: "any" },
+    { question: "Format?", choices: ["PDF", "HTML"] },
+  ]);
+  await wizard.click("Notes");
+  await wizard.click("Charts");
+  assert.deepEqual(wizard.prompts, []);
+  await wizard.click("☑️ Submit · 2");
+  assert.match(wizard.getMarkdown(), /Format\?/u);
+  assert.deepEqual(wizard.prompts, []);
+  await wizard.click("PDF");
+  assert.deepEqual(wizard.prompts.map(prompt => JSON.parse(prompt)), [[
+    { question: "Sections?", answer: ["Charts", "Notes"] },
+    { question: "Format?", answer: "PDF" },
+  ]]);
+});
+
 for (const fault of ["no-port", "unknown-edit", "late-deadline", "partial-keyboard", "duplicate-keyboard"] as const)
 test(`Multiselect refuses missing/uncertain publication without an answer or replay (${fault})`, async t => {
   t.mock.timers.enable({ apis: ["Date"] }); t.mock.timers.setTime(1000);
@@ -2093,6 +2165,38 @@ test("Capacity preflight includes future wizard widths and counts disabled cells
   });
   assert.equal(refused.replyMarkup, undefined);
   assert.match(refused.markdown, /60-callback capacity/u);
+});
+
+test("Capacity preflight reserves the select:\"any\" Submit callback slot (58 accepted, 59 refused)", async () => {
+  const store = createTelegramButtonActionStore();
+  const labels = Array.from({ length: 59 }, (_, index) => String(index));
+  const accepted = planTelegramButtonReply(`<!-- telegram_choice ${JSON.stringify({
+    question: "Pick any", select: "any",
+    choices: [...labels.slice(0, 58), { label: "Off", disabled: true }],
+  })} -->`, { registerAction: store.register });
+  let markup = accepted.replyMarkup!;
+  assert.equal(markup.inline_keyboard.flat().filter(button => button.callback_data).length, 59);
+  await handleTelegramButtonCallbackQuery({ id: "pick", data: markup.inline_keyboard[0]![0]!.callback_data,
+    message: { chat: { id: 7 }, message_id: 13, reply_markup: markup } }, undefined, {
+    resolveAction: store.resolve, answerCallbackQuery: async () => {},
+    updateSelectionKeyboard: async (_query, next, assertCurrent) => { assertCurrent(); markup = next; assertCurrent(); },
+    enqueueButtonPrompt: () => assert.fail("Toggle must not emit a prompt"),
+  });
+  assert.equal(markup.inline_keyboard.flat().filter(button => button.callback_data).length, 60);
+  const submit = markup.inline_keyboard.at(-2)![0]!;
+  assert.equal(submit.text, "☑️ Submit · 1");
+  assert.ok(store.resolve(submit.callback_data!), "All 60 callbacks survive transition without self-eviction");
+
+  for (const payload of [
+    { question: "Too many", select: "any", choices: labels },
+    [{ question: "First", choices: ["A"] }, { question: "Wide", select: "any", choices: labels }],
+  ]) {
+    const refused = planTelegramButtonReply(`<!-- telegram_choice ${JSON.stringify(payload)} -->`, {
+      registerAction: () => assert.fail("No partial publication for oversized select:any"),
+    });
+    assert.equal(refused.replyMarkup, undefined);
+    assert.match(refused.markdown, /60-callback capacity/u);
+  }
 });
 
 for (const pending of [false, true])
