@@ -21,6 +21,7 @@ const eventLoopKeepAlive = setInterval(() => {}, 60_000);
 after(() => { clearInterval(eventLoopKeepAlive); });
 
 import * as Commands from "../lib/commands.ts";
+import * as Config from "../lib/config.ts";
 import * as Bus from "../lib/bus.ts";
 import * as BusLeader from "../lib/bus-leader.ts";
 import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerTargetContextGetter } from "../lib/bus-follower.ts";
@@ -38,6 +39,7 @@ import { createTelegramSettingsMenuRuntime } from "../lib/menu-settings.ts";
 import { createTelegramRenderedMessageDeliveryRuntime, resetTransportReplyDedup } from "../lib/replies.ts";
 import * as Model from "../lib/model.ts";
 import * as Ownership from "../lib/ownership.ts";
+import * as OutboundHandlers from "../lib/outbound.ts";
 import { planTelegramButtonReply } from "../lib/outbound-buttons.ts";
 import { editTelegramSingleMarkdownMessage } from "../lib/replies.ts";
 import { createTelegramApiClient, createTelegramBridgeApiRuntime, setTelegramApiHttpsFetchForTesting, assertTelegramApiCallAuthority } from "../lib/telegram-api.ts";
@@ -6312,6 +6314,95 @@ for (const bound of [false, true]) for (const media of [false, true]) {
     });
   });
 }
+
+test("Unroutable All input reports a local hold instead of failing silently", async () => {
+  await fixture(async (f) => {
+    f.threads.setBotState({ threadMode: "enabled", updatedAtMs: 1000 });
+    await f.threads.persist();
+    const journalOptions = {
+      path: `${f.path}.held-inbox`,
+      botIdentity: Journal.createTelegramUpdateJournalBotIdentity({
+        botToken: "123:held-input",
+      }),
+    };
+    const journal = Journal.createTelegramUpdateJournalStore(journalOptions);
+    const bindingKey = Journal.createTelegramUpdateJournalBindingKey(journalOptions);
+    const calls: string[] = [];
+    const { events, routeRuntime, telegramQueueStore } = createRouteHarness({
+      threadStore: f.threads,
+      instanceId: "leader",
+      getWorkspaceRestoreStore: () => f.store,
+      getAdmissionJournalBinding: () => bindingKey,
+      getSessionGeneration: () => 1,
+      getCurrentLeaderEpoch: () => "epoch",
+      isContextActive: () => true,
+      async runWorkspaceOperation(_input, operation) {
+        return operation();
+      },
+      async callApi(method: string) {
+        calls.push(method);
+        // A commit-unknown creation is never retried, so the input must stay visible instead of silent.
+        if (method === "createForumTopic")
+          throw new Error(
+            "Telegram API createForumTopic may have committed before transport failed.",
+          );
+        return {} as never;
+      },
+    });
+    const update = {
+      update_id: 4242,
+      message: {
+        message_id: 12,
+        chat: { id: 7, type: "private" },
+        from: { id: 7, is_bot: false },
+        text: "forwarded background",
+        forward_origin: { type: "user", sender_user: { id: 5, is_bot: false } },
+      },
+    };
+    journal.appendBatch([update]);
+    const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<
+      typeof update,
+      TestContext
+    >({
+      journal,
+      hasAuthority: () => true,
+      defaultHandle: (input, ctx) =>
+        routeRuntime.handleUpdate(input as never, ctx),
+    });
+    try {
+      worker.start({ cwd: "/repo" });
+      const deadline = Date.now() + 5_000;
+      while (
+        Date.now() < deadline &&
+        !events.some((event) => event.startsWith("notice:Telegram input held"))
+      ) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(
+        calls.filter((method) => method === "createForumTopic").length,
+        1,
+        `An unknown creation is attempted exactly once (calls: ${JSON.stringify(calls)})`,
+      );
+      const held = events.find((event) => event.startsWith("notice:Telegram input held"));
+      assert.ok(held, `expected a local hold notice, got ${JSON.stringify(events)}`);
+      assert.match(held!, /Telegram input held/u);
+      assert.match(held!, /1 message/u);
+      assert.match(held!, /\(forwarded\)/u);
+      assert.deepEqual(
+        telegramQueueStore.getQueuedItems(),
+        [],
+        "Nothing may be dispatched without a routing Thread",
+      );
+      assert.equal(
+        events.some((event) => event.startsWith("reply:")),
+        false,
+        "Threaded Mode never writes a fallback answer into All",
+      );
+    } finally {
+      await worker.stop();
+    }
+  });
+});
 
 test("Routing runtime refuses threadless prompts in multi-instance thread mode", async () => {
   await withTopicStore(async (threadStore) => {
@@ -13993,5 +14084,439 @@ test("Routing expiry reports undelivered input when the chooser message is gone"
         assert.equal(apiCalls, 0, "a missing chooser is not permission to delete or probe an unowned tab");
       } finally { await rm(dir, { recursive: true, force: true }); }
     });
+  }
+});
+
+test("Owner reply access commands work in groups and Guest Mode without leaking into Threaded Mode or Pi queue", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-access-routing-"));
+  try {
+    const configPath = join(dir, "telegram.json");
+    const store = Config.createTelegramConfigStore({
+      agentDir: dir,
+      configPath,
+      initialConfig: {
+        profiles: { default: { botToken: "123:access", botUsername: "my_bot", allowedUserId: 7 } },
+      },
+    });
+    await store.persist();
+    const controls = Config.createTelegramConfigControls(store);
+    const threads = Threads.createTelegramTopicTargetStore({ path: join(dir, "state.json") });
+    await threads.load();
+    threads.upsert({
+      profileKey: "cwd:/repo",
+      instanceId: "leader",
+      target: { chatId: 7, threadId: 44 },
+      status: "active",
+      createdAtMs: 1,
+      updatedAtMs: 1,
+    });
+    await threads.persist();
+
+    const groupReplies: Array<{ chatId: number; replyTo: number | undefined; text: string }> = [];
+    const guestAnswers: Array<{ id: string; text?: string; parseMode?: string }> = [];
+    let placeholderStarts = 0;
+
+    const harness = createRouteHarness({
+      configStore: store,
+      threadStore: threads,
+      accessControls: controls,
+      sendTextReply: async (chatId, replyTo, text) => {
+        groupReplies.push({ chatId, replyTo, text });
+        return 1;
+      },
+      answerGuestQuery: async (id, text, options) => {
+        guestAnswers.push({ id, text, parseMode: options?.parseMode });
+      },
+      answerGuestQueryForInlineMessage: async () => {
+        placeholderStarts++;
+        return "inline-should-not-start";
+      },
+    });
+
+    // Unauthorized chatter in a group is ignored silently (no reply, no queue, no chooser).
+    await harness.routeRuntime.handleUpdate(
+      {
+        message: {
+          message_id: 10,
+          chat: { id: -100555, type: "supergroup", title: "Dev Group" } as never,
+          from: { id: 999, is_bot: false },
+          text: "/allow",
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(groupReplies.length, 0);
+    assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
+
+    // Owner replies `/allow@my_bot` to a group member -> allows user and automatically enables the group.
+    await harness.routeRuntime.handleUpdate(
+      {
+        message: {
+          message_id: 11,
+          chat: { id: -100555, type: "supergroup", title: "Dev Group" } as never,
+          from: { id: 7, is_bot: false },
+          text: "/allow@my_bot",
+          reply_to_message: {
+            message_id: 9,
+            chat: { id: -100555, type: "supergroup" },
+            from: { id: 42, is_bot: false, username: "alice" },
+          } as never,
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(groupReplies.length, 1);
+    assert.match(groupReplies[0]!.text, /Allowed @alice \(42\) \(all\) and enabled this group \(allowlist\)\./u);
+    assert.equal(controls.getProfileAccess().allowUsers?.[0]?.userId, 42);
+    assert.equal(controls.getProfileAccess().groups?.[0]?.chatId, -100555);
+    assert.equal(controls.getProfileAccess().groups?.[0]?.enabled, true);
+
+    // Owner runs `/group on all` inside the group -> upgrades group to all-except-denied.
+    await harness.routeRuntime.handleUpdate(
+      {
+        message: {
+          message_id: 12,
+          chat: { id: -100555, type: "supergroup", title: "Dev Group" } as never,
+          from: { id: 7, is_bot: false },
+          text: "/group@my_bot on all",
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(groupReplies.length, 2);
+    assert.match(groupReplies[1]!.text, /enabled \(all except blocked\)/u);
+    assert.equal(controls.getProfileAccess().groups?.[0]?.chatId, -100555);
+    assert.equal(controls.getProfileAccess().groups?.[0]?.members, "all-except-denied");
+
+    // Owner uses Guest Mode `@my_bot /block` replying to a user -> answers directly, no placeholder or Pi turn.
+    await harness.routeRuntime.handleUpdate(
+      {
+        guest_message: {
+          guest_query_id: "gq-block-1",
+          chat: { id: -100999, type: "supergroup" },
+          from: { id: 7, is_bot: false },
+          text: "@my_bot /block",
+          reply_to_message: {
+            message_id: 50,
+            chat: { id: -100999, type: "supergroup" },
+            from: { id: 42, is_bot: false, username: "alice" },
+          } as never,
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(placeholderStarts, 0);
+    assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
+    assert.equal(guestAnswers.length, 1);
+    assert.equal(guestAnswers[0]!.parseMode, "HTML");
+    assert.match(guestAnswers[0]!.text ?? "", /Blocked @alice \(42\)/u);
+    assert.equal(controls.getProfileAccess().allowUsers, undefined);
+    assert.equal(controls.getProfileAccess().denyUsers?.[0]?.userId, 42);
+
+    // Owner uses Guest Mode `@my_bot /allow` in a 1-on-1 private chat WITHOUT reply -> allows the chat peer directly.
+    await harness.routeRuntime.handleUpdate(
+      {
+        guest_message: {
+          guest_query_id: "gq-dm-allow-1",
+          chat: { id: 88, type: "private", username: "bob" } as never,
+          from: { id: 7, is_bot: false },
+          text: "@my_bot /allow",
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(guestAnswers.length, 2);
+    assert.match(guestAnswers[1]!.text ?? "", /Allowed @bob \(88\) \(all\)\./u);
+    assert.equal(controls.getProfileAccess().allowUsers?.some((u) => u.userId === 88), true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("isTelegramGroupMessageAddressedToBot matches @mention and reply-to-bot and strips leading mention", () => {
+  assert.deepEqual(
+    Routing.isTelegramGroupMessageAddressedToBot(
+      {
+        text: "@my_bot summarize this",
+        entities: [{ type: "mention", offset: 0, length: 7 }],
+      },
+      { botId: 99, botUsername: "my_bot" },
+    ),
+    { addressed: true, strippedText: "summarize this" },
+  );
+  assert.deepEqual(
+    Routing.isTelegramGroupMessageAddressedToBot(
+      {
+        text: "follow up question",
+        reply_to_message: { from: { id: 99, is_bot: true, username: "my_bot" } },
+      },
+      { botId: 99, botUsername: "my_bot" },
+    ),
+    { addressed: true, strippedText: "follow up question" },
+  );
+  assert.deepEqual(
+    Routing.isTelegramGroupMessageAddressedToBot(
+      { text: "ordinary group chatter" },
+      { botId: 99, botUsername: "my_bot" },
+    ),
+    { addressed: false },
+  );
+});
+
+test("Opt-in group routing, Guest Mode allowlist attribution, and group UI Kit callback safety work end-to-end", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-slice2-routing-"));
+  try {
+    const configPath = join(dir, "telegram.json");
+    const store = Config.createTelegramConfigStore({
+      agentDir: dir,
+      configPath,
+      initialConfig: {
+        profiles: {
+          default: {
+            botToken: "123:slice2",
+            botId: 99,
+            botUsername: "my_bot",
+            allowedUserId: 7,
+            access: {
+              allowUsers: [
+                { userId: 42, label: "@alice", scope: "all", addedAtMs: 1 },
+                { userId: 43, label: "@bob", scope: "groups", addedAtMs: 1 },
+              ],
+              denyUsers: [{ userId: 99, addedAtMs: 2 }],
+              groups: [{ chatId: -100777, label: "Dev", enabled: true, members: "allowlist" }],
+            },
+          },
+        },
+      },
+    });
+    await store.persist();
+    const controls = Config.createTelegramConfigControls(store);
+    const placeholderStarts: Array<{ chatId: number; messageId: number; threadId?: number }> = [];
+    const sentTexts: Array<{ chatId: number; replyTo: number | undefined; text: string }> = [];
+    const boundInvocations: string[] = [];
+    let nextMessageId = 700;
+
+    const harness = createRouteHarness({
+      configStore: store,
+      accessControls: controls,
+      startGroupPlaceholder: (chatId, messageId, target) => {
+        placeholderStarts.push({ chatId, messageId, threadId: target?.threadId });
+      },
+      sendTextReply: async (chatId, replyTo, text) => {
+        sentTexts.push({ chatId, replyTo, text });
+        return ++nextMessageId;
+      },
+      invokeBoundButtonAction: async (action) => {
+        boundInvocations.push(action.prompt);
+        return "new";
+      },
+    });
+
+    // An issued placeholder may return after its execution generation was replaced.
+    // Only the successor may animate, enqueue or delete under its own authority.
+    const issued = Promise.withResolvers<void>(), late = Promise.withResolvers<number>();
+    const controller = new AbortController();
+    const starts: number[] = [], deletes: number[] = [];
+    const delayed = createRouteHarness({
+      configStore: store, accessControls: controls,
+      sendTextReply: async (_chat, id) => {
+        if (id !== 81) return 902;
+        issued.resolve();
+        return late.promise;
+      },
+      startGroupPlaceholder: (_chat, id) => { starts.push(id); },
+      dismissGroupPlaceholder: async (_chat, id, valid) => { if (!valid || valid()) deletes.push(id); },
+    });
+    const addressed = (id: number) => ({ update_id: id, message: {
+      message_id: id, message_thread_id: 15, chat: { id: -100777, type: "supergroup", title: "Dev" },
+      from: { id: 42, is_bot: false, username: "alice" }, text: "@my_bot hello",
+    } as never });
+    const admit = Updates.createTelegramUpdateAdmissionHandle<ReturnType<typeof addressed>, TestContext>({
+      defaultHandle: delayed.routeRuntime.handleUpdate,
+    });
+    const pending = admit(addressed(81), { cwd: "/repo" }, controller.signal);
+    await issued.promise;
+    assert.equal(delayed.telegramQueueStore.getQueuedItems().length, 0);
+    controller.abort();
+    await delayed.routeRuntime.handleUpdate(addressed(82), { cwd: "/repo" });
+    late.resolve(901);
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.deepEqual(starts, [902]);
+    assert.deepEqual(deletes, []);
+    assert.deepEqual(delayed.telegramQueueStore.getQueuedItems().map(turn => (turn as Queue.PendingTelegramTurn).groupPlaceholderMessageId), [902]);
+
+    // 1. Unaddressed chatter in opt-in group is silently ignored (no placeholder, no queue)
+    await harness.routeRuntime.handleUpdate(
+      {
+        message: {
+          message_id: 1,
+          chat: { id: -100777, type: "supergroup", title: "Dev" } as never,
+          from: { id: 42, is_bot: false, username: "alice" } as never,
+          text: "just chatting with teammates",
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(sentTexts.length, 0);
+    assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
+
+    // 2. Addressed @mention in opt-in group sends placeholder, starts animation, and queues trust:allowed turn
+    await harness.routeRuntime.handleUpdate(
+      {
+        message: {
+          message_id: 2,
+          message_thread_id: 15,
+          chat: { id: -100777, type: "supergroup", title: "Dev" } as never,
+          from: { id: 42, is_bot: false, username: "alice" } as never,
+          text: "@my_bot explain this error",
+          entities: [{ type: "mention", offset: 0, length: 7 }],
+        } as never,
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(placeholderStarts.length, 1);
+    assert.deepEqual(placeholderStarts[0], { chatId: -100777, messageId: 701, threadId: 15 });
+    const queuedGroupTurn = harness.telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+    assert.equal(queuedGroupTurn.surface, "group");
+    assert.equal(queuedGroupTurn.trustRole, "allowed");
+    assert.equal(queuedGroupTurn.requesterUserId, 42);
+    assert.equal(queuedGroupTurn.groupPlaceholderMessageId, 701);
+    assert.deepEqual(queuedGroupTurn.target, { chatId: -100777, threadId: 15 });
+    const groupPromptText = (queuedGroupTurn.content[0] as { text: string }).text;
+    assert.match(groupPromptText, /^\[telegram\|group:Dev\|thread:15\|from:@alice\|trust:allowed\] explain this error/u);
+    assert.match(groupPromptText, /trust:allowed non-owner user/u);
+
+    for (const [thread, sender, text] of [[15, 42, "not addressed"], [16, 42, "@my_bot wrong topic"], [15, 43, "@my_bot different sender"], [15, 42, "@my_bot revised"]] as const) {
+      await harness.routeRuntime.handleUpdate({
+        edited_message: { message_id: 2, message_thread_id: thread, chat: { id: -100777, type: "supergroup" },
+          from: { id: sender, is_bot: false }, text } as never,
+      }, { cwd: "/repo" });
+      const current = harness.telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+      assert.equal(current.content[0]?.type === "text" && current.content[0].text,
+        text.endsWith("revised") ? groupPromptText.replace("explain this error", "revised") : groupPromptText);
+      assert.equal(current.groupPlaceholderMessageId, 701);
+    }
+
+    const cleanup: number[] = [];
+    const failed = createRouteHarness({
+      configStore: store, accessControls: controls,
+      sendTextReply: async () => ++nextMessageId,
+      processInbound: async () => { throw new Error("failed preparation"); },
+      dismissGroupPlaceholder: async (_chat, id, current) => { if (current()) cleanup.push(id); },
+    });
+    for (let attempt = 0; attempt < 2; attempt++)
+      await assert.rejects(failed.routeRuntime.handleUpdate({ message: {
+        message_id: 3, chat: { id: -100777, type: "supergroup" }, from: { id: 42, is_bot: false },
+        text: "@my_bot retry",
+      } as never }, { cwd: "/repo" }), /failed preparation/);
+    assert.deepEqual(cleanup, [702, 703]);
+    assert.deepEqual(failed.telegramQueueStore.getQueuedItems(), []);
+
+    // 3. Guest Mode allowlisted user gets trust:allowed attribution
+    harness.telegramQueueStore.setQueuedItems([]);
+    await harness.routeRuntime.handleUpdate(
+      {
+        guest_message: {
+          guest_query_id: "gq-alice-1",
+          chat: { id: -200, type: "supergroup", title: "External" } as never,
+          from: { id: 42, is_bot: false, username: "alice" } as never,
+          text: "quick question",
+        },
+      },
+      { cwd: "/repo" },
+    );
+    const queuedGuestTurn = harness.telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+    assert.equal(queuedGuestTurn.surface, "guest");
+    assert.equal(queuedGuestTurn.trustRole, "allowed");
+    assert.equal(queuedGuestTurn.requesterUserId, 42);
+    assert.match((queuedGuestTurn.content[0] as { text: string }).text, /trust:allowed/u);
+
+    // 4. Group UI Kit callbacks: bystander rejected without spending, requester allowed on trust:allowed,
+    //    and non-owner blocked from owner-only Generative App bindings & admin commands.
+    harness.telegramQueueStore.setQueuedItems([]);
+    const planner = OutboundHandlers.createTelegramOutboundReplyPlanner(harness.buttonActionStore);
+    const normalPlan = planner(
+      'Choose <!-- telegram_button {"text":"Details","prompt":"show details"} -->',
+      { access: { requesterUserId: 42, trustRole: "allowed" } },
+    );
+    const normalKey = normalPlan.replyMarkup!.inline_keyboard[0]![0]!.callback_data!;
+    const appPlan = planner(
+      'App <!-- telegram_button {"text":"Run","prompt":"demo::reset"} -->',
+      { access: { requesterUserId: 42, trustRole: "allowed" } },
+    );
+    const appKey = appPlan.replyMarkup!.inline_keyboard[0]![0]!.callback_data!;
+
+    // Bystander (@bob, user 43) taps Alice's button -> rejected without spending!
+    await harness.routeRuntime.handleUpdate(
+      {
+        callback_query: {
+          id: "cb-bystander",
+          from: { id: 43, is_bot: false, username: "bob" } as never,
+          message: { message_id: 701, message_thread_id: 15, chat: { id: -100777, type: "supergroup", title: "Dev" } } as never,
+          data: normalKey,
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(
+      harness.events.filter((e) => e.startsWith("answer:")).at(-1),
+      "answer:Only the requester or owner can use this button",
+    );
+    assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
+    assert.ok(harness.buttonActionStore.peek?.(normalKey), "Bystander tap must not spend the button");
+
+    // Non-owner requester (@alice) cannot invoke owner-only app::method
+    await harness.routeRuntime.handleUpdate(
+      {
+        callback_query: {
+          id: "cb-app-deny",
+          from: { id: 42, is_bot: false, username: "alice" } as never,
+          message: { message_id: 701, message_thread_id: 15, chat: { id: -100777, type: "supergroup", title: "Dev" } } as never,
+          data: appKey,
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(
+      harness.events.filter((e) => e.startsWith("answer:")).at(-1),
+      "answer:Only the owner can run this action",
+    );
+    assert.deepEqual(boundInvocations, []);
+
+    // Requester (@alice) taps her ordinary button -> admitted as trust:allowed group turn!
+    await harness.routeRuntime.handleUpdate(
+      {
+        callback_query: {
+          id: "cb-alice",
+          from: { id: 42, is_bot: false, username: "alice" } as never,
+          message: { message_id: 701, message_thread_id: 15, chat: { id: -100777, type: "supergroup", title: "Dev" } } as never,
+          data: normalKey,
+        },
+      },
+      { cwd: "/repo" },
+    );
+    const btnTurn = harness.telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+    assert.equal(btnTurn.surface, "group");
+    assert.equal(btnTurn.trustRole, "allowed");
+    assert.equal(btnTurn.requesterUserId, 42);
+    assert.deepEqual(btnTurn.target, { chatId: -100777, threadId: 15 });
+    assert.match((btnTurn.content[0] as { text: string }).text, /trust:allowed/u);
+
+    // Non-owner cannot trigger private menus or admin callbacks in a group
+    harness.telegramQueueStore.setQueuedItems([]);
+    await harness.routeRuntime.handleUpdate(
+      {
+        callback_query: {
+          id: "cb-admin-in-group",
+          from: { id: 42, is_bot: false, username: "alice" } as never,
+          message: { message_id: 701, chat: { id: -100777, type: "supergroup", title: "Dev" } } as never,
+          data: "settings:open:access",
+        },
+      },
+      { cwd: "/repo" },
+    );
+    assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

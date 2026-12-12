@@ -4,7 +4,7 @@
  * Owns Telegram slash-command normalization, bot command metadata, pi-side command registration, and command-initiated session replacement orchestration behind runtime ports
  */
 import type { TelegramActivityPublicationWork } from "./activity.ts";
-import { type TelegramConfigStore } from "./config.ts";
+import { type TelegramConfigStore, type TelegramProfileAccessControls } from "./config.ts";
 import type * as Delivery from "./delivery.ts";
 import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
 import { type TelegramMediaMessage } from "./media.ts";
@@ -68,6 +68,7 @@ export interface TelegramBotCommandDefinition {
 }
 export interface TelegramPromptTemplateMenuCommand {
     command: string;
+    emoji?: string;
     description?: string;
 }
 export interface TelegramExtensionCommandContext {
@@ -149,6 +150,11 @@ export declare const TELEGRAM_COMMAND_EMOJI: {
     readonly name: "🏷️";
     readonly new: "🆕";
     readonly quit: "🚪";
+    readonly allow: "✅";
+    readonly revoke: "🚫";
+    readonly block: "🚫";
+    readonly unblock: "☑️";
+    readonly group: "🔐";
 };
 export type TelegramCommandEmojiName = keyof typeof TELEGRAM_COMMAND_EMOJI;
 export declare function formatTelegramCommandEmojiPrefix(command: TelegramCommandEmojiName): string;
@@ -209,6 +215,26 @@ declare const BUILTIN_COMMANDS: ({
     menuOrder: number;
 } | {
     name: "settings";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "allow";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "revoke";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "block";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "unblock";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "group";
     description: string;
     menuOrder: number;
 } | {
@@ -378,6 +404,7 @@ export interface TelegramCommandActionDeps<TMessage, TContext> {
     handleModel: (message: TMessage, ctx: TContext) => Promise<void>;
     handleThinking: (message: TMessage, ctx: TContext) => Promise<void>;
     handleSettings?: (message: TMessage, ctx: TContext) => Promise<void>;
+    handleAccessCommand?: (command: TelegramAccessCommandName, message: TMessage, ctx: TContext, args: string) => Promise<void>;
     handleHelp: (message: TMessage, commandName: "help" | "start", ctx: TContext) => Promise<void>;
 }
 export interface TelegramStopCommandDeps {
@@ -584,6 +611,8 @@ export interface TelegramCommandRuntimeDeps<TMessage extends TelegramCommandRunt
     openThinkingMenu: (message: TMessage, ctx: TContext, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     openQueueMenu: (message: TMessage, ctx: TContext, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     openSettingsMenu?: (message: TMessage, ctx: TContext, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
+    accessControls?: Pick<TelegramProfileAccessControls, "getProfileAccess" | "allowAccessUser" | "revokeAccessUser" | "blockAccessUser" | "unblockAccessUser" | "setAccessGroupEnabled">;
+    getBotUsername?: () => string | undefined;
     validateThreadName?: (threadName: string) => string | undefined;
     renameCurrentThread?: TelegramThreadDisplayNameRenamePort;
     resetCurrentThreadName?: TelegramThreadDisplayNameResetPort;
@@ -616,6 +645,50 @@ export declare function createTelegramAppMenuHtmlBuilder<TContext>(deps: {
 }): (ctx: TContext) => string;
 export declare function getTelegramOperatorCommandText(messages: readonly TelegramMediaMessage[]): string;
 export declare function parseTelegramOperatorCommand(messages: readonly TelegramMediaMessage[]): ParsedTelegramCommand | undefined;
+export type TelegramAccessCommandName = "allow" | "revoke" | "block" | "unblock" | "group";
+export interface ParsedTelegramAccessCommand {
+    name: TelegramAccessCommandName;
+    args: string;
+}
+/**
+ * Parses an owner access command from either a direct slash command (`/allow`, `/allow@my_bot`)
+ * or a Guest Mode mention prefix (`@my_bot /allow`). Rejects commands explicitly addressed to a
+ * different bot username when `botUsername` is known.
+ */
+export declare function parseTelegramAccessCommand(text: string, botUsername?: string, options?: {
+    allowLeadingMention?: boolean;
+}): ParsedTelegramAccessCommand | undefined;
+interface TelegramAccessPeerLike {
+    id?: number;
+    is_bot?: boolean;
+    username?: string;
+    first_name?: string;
+    last_name?: string;
+}
+interface TelegramAccessCommandMessageLike {
+    chat?: TelegramAccessPeerLike & {
+        type?: string;
+        title?: string;
+    };
+    reply_to_message?: {
+        from?: TelegramAccessPeerLike;
+    };
+    guest_bot_caller_user?: TelegramAccessPeerLike;
+    guest_bot_caller_chat?: TelegramAccessPeerLike;
+}
+/**
+ * Executes an owner-only access-control command (`/allow`, `/revoke`, `/block`, `/unblock`, `/group`)
+ * and returns a single HTML reply suitable for both group/DM replies and Guest Mode answers.
+ */
+export declare function executeTelegramAccessCommand(input: {
+    command: TelegramAccessCommandName;
+    args: string;
+    message: TelegramAccessCommandMessageLike;
+    accessControls: Pick<TelegramProfileAccessControls, "getProfileAccess" | "allowAccessUser" | "revokeAccessUser" | "blockAccessUser" | "unblockAccessUser" | "setAccessGroupEnabled">;
+    isGuestMessage?: boolean;
+    ownerUserId?: number;
+    assertCurrent?: () => void;
+}): Promise<string>;
 export declare function parseTelegramCommand(text: string): ParsedTelegramCommand | undefined;
 /** A lone `/` asks for the command catalogue; a bot-command-shaped token nothing recognizes gets it with a refusal. */
 export type TelegramSlashDiscovery = {

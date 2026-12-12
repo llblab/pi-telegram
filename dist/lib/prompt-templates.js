@@ -3,19 +3,47 @@
  * Zones: pi agent prompts, telegram controls, filesystem
  * Discovers Pi prompt-template slash commands and expands them before Telegram queue dispatch
  */
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { createRequire } from "node:module";
 const TELEGRAM_BOT_COMMAND_NAME_PATTERN = /^[a-z0-9_]{1,32}$/;
-function stripPromptTemplateFrontmatter(content) {
-    if (!content.startsWith("---"))
-        return content;
-    const lines = content.split("\n");
-    if (lines[0]?.trim() !== "---")
-        return content;
-    for (let index = 1; index < lines.length; index += 1) {
-        if (lines[index]?.trim() === "---")
-            return lines.slice(index + 1).join("\n");
+// Pi may synthesize a description from private prompt text. Only explicit
+// frontmatter is displayable. Inspect a bounded prefix only on menu requests.
+export function telegramPromptTemplateMenuEntry({ command, path }) {
+    try {
+        const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+        const buffer = Buffer.alloc(16384);
+        let length;
+        try {
+            if (!fstatSync(fd).isFile())
+                return { command };
+            length = readSync(fd, buffer, 0, buffer.length, 0);
+        }
+        finally {
+            closeSync(fd);
+        }
+        const prefix = buffer.toString("utf8", 0, length);
+        const match = templateHeader(prefix);
+        if (!match || (length === buffer.length && match[0].length === prefix.length))
+            return { command };
+        const { parse } = createRequire(import.meta.url)("yaml");
+        const fields = parse(match[1], { schema: "core", maxAliasCount: 0, logLevel: "error" });
+        const emoji = typeof fields?.emoji === "string" ? fields.emoji.trim() : "";
+        const description = typeof fields?.description === "string"
+            ? fields.description.replace(/[\s\p{Cc}]+/gu, " ").trim() : "";
+        return {
+            command,
+            emoji: /^\p{RGI_Emoji}$/v.test(emoji) ? emoji : undefined,
+            description: description || undefined,
+        };
     }
-    return content;
+    catch {
+        return { command };
+    }
+}
+// Only a delimiter at column zero ends YAML; indented rules can be scalar text.
+function templateHeader(content) {
+    // Sticky matching pins the opening marker to byte zero despite multiline anchors.
+    return /\uFEFF?---[ \t]*(?:\r\n?|\n)([\s\S]*?)^---[ \t]*(?:\r\n?|\n|$)/muy.exec(content);
 }
 export function parsePromptTemplateArgs(argsString) {
     const args = [];
@@ -101,18 +129,19 @@ export function getTelegramPromptTemplateCommands(commands, reservedNames = new 
     }
     return promptCommands.sort((a, b) => a.command.localeCompare(b.command));
 }
-export function createTelegramPromptTemplateCommandGetter(deps) {
+export function createTelegramPromptTemplateMenuGetter(deps) {
     return () => {
         return getTelegramPromptTemplateCommands(deps.getCommands(), new Set([
             ...(deps.reservedCommandNames ?? []),
             ...(deps.getReservedCommandNames?.() ?? []),
-        ]));
+        ])).map(telegramPromptTemplateMenuEntry);
     };
 }
 export function expandTelegramPromptTemplateCommand(commandName, args, commands, readTemplate = (path) => readFileSync(path, "utf-8")) {
     const command = commands.find((candidate) => candidate.command === commandName);
     if (!command)
         return undefined;
-    const content = stripPromptTemplateFrontmatter(readTemplate(command.path));
-    return substitutePromptTemplateArgs(content, parsePromptTemplateArgs(args));
+    const source = readTemplate(command.path);
+    const body = source.slice(templateHeader(source)?.[0].length ?? 0);
+    return substitutePromptTemplateArgs(body, parsePromptTemplateArgs(args));
 }

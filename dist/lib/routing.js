@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as Bus from "./bus.js";
 import * as Commands from "./commands.js";
 import * as Delivery from "./delivery.js";
+import { isTelegramGroupMessageAddressedToBot, } from "./group-history.js";
 import * as Media from "./media.js";
 import * as Menu from "./menu.js";
 import * as OutboundHandlers from "./outbound.js";
@@ -324,6 +325,36 @@ const TELEGRAM_OWNED_CALLBACK_PREFIXES = [
 function isTelegramOwnedCallbackData(data) {
     return TELEGRAM_OWNED_CALLBACK_PREFIXES.some((prefix) => data.startsWith(prefix));
 }
+function isTelegramGroupChatType(chatType) {
+    return typeof chatType === "string" && chatType !== "private";
+}
+function isTelegramBoundAppMethodPrompt(prompt) {
+    return typeof prompt === "string" && /^[a-z][a-z0-9_-]*::[a-z][a-z0-9_-]*(?:\s|$)/iu.test(prompt.trim());
+}
+function isTelegramReservedSlashPrompt(prompt) {
+    if (typeof prompt !== "string")
+        return false;
+    const trimmed = prompt.trim();
+    if (!trimmed.startsWith("/"))
+        return false;
+    const parsed = Commands.parseTelegramCommand(trimmed);
+    return !!parsed && Commands.isTelegramReservedCommandName(parsed.name);
+}
+export { isTelegramGroupMessageAddressedToBot };
+function formatTelegramGroupPromptSender(from) {
+    if (!from)
+        return undefined;
+    if (typeof from.username === "string" && from.username.trim()) {
+        return `@${from.username.trim().replace(/^@/u, "")}`;
+    }
+    const fullName = [from.first_name, from.last_name]
+        .filter((part) => typeof part === "string" && part.trim().length > 0)
+        .map((part) => part.trim())
+        .join(" ");
+    if (fullName)
+        return fullName;
+    return typeof from.id === "number" ? String(from.id) : undefined;
+}
 function createTelegramRouteCallbackHandler(context) {
     const { deps, createAdmissionReceipts, reportQueueAdmission, requestDispatchNextQueuedTelegramTurn, handleCancellationReview, handleUnboundRerouteCancelCallback, withPendingRerouteSelection, executeUnboundRerouteRestoreMenuCallback, handleUnboundRerouteCallback, resolveTelegramThreadLabel, threadNameDialog, getThreadNameDialogScope, } = context;
     const menuCallbackHandler = Menu.createTelegramMenuCallbackHandlerForContext({
@@ -338,7 +369,7 @@ function createTelegramRouteCallbackHandler(context) {
         updateSettingsMenuMessage: deps.updateSettingsMenuMessage,
         answerCallbackQuery: deps.answerCallbackQuery,
         isIdle: deps.isIdle,
-        hasAbortHandler: deps.bridgeRuntime.abort.hasHandler,
+        hasAbortHandler: deps.modelSwitchController.canOfferInFlightSwitch,
         getActiveToolExecutions: deps.bridgeRuntime.lifecycle.getActiveToolExecutions,
         persistScopedModelPatterns: deps.persistScopedModelPatterns,
         setModel: deps.setModel,
@@ -424,9 +455,16 @@ function createTelegramRouteCallbackHandler(context) {
             assertChoiceCurrent();
             return;
         }
-        const confirmation = deps.confirmations
-            ? deps.confirmations.acceptConfirmation(query, assertExecutionCurrent)
-            : Delivery.acceptTelegramConfirmationCallback(query, assertExecutionCurrent);
+        const isGroupCallback = isTelegramGroupChatType(query.message?.chat?.type);
+        const ownerUserIdForCallback = deps.configStore.getAllowedUserId();
+        const tapUserId = query.from.id;
+        const isOwnerTap = ownerUserIdForCallback !== undefined &&
+            tapUserId === ownerUserIdForCallback;
+        const confirmation = isGroupCallback
+            ? { handled: false }
+            : deps.confirmations
+                ? deps.confirmations.acceptConfirmation(query, assertExecutionCurrent)
+                : Delivery.acceptTelegramConfirmationCallback(query, assertExecutionCurrent);
         const ownedConfirmation = confirmation.handled && confirmation.accepted &&
             /^(new|compact|quit):(confirm|cancel)$/u.test(confirmation.callbackData ?? "") ? confirmation : undefined;
         const assertCallbackCurrent = () => {
@@ -434,28 +472,54 @@ function createTelegramRouteCallbackHandler(context) {
             if (confirmation.handled && confirmation.accepted)
                 confirmation.assertCurrent();
         };
-        if (confirmation.handled && !ownedConfirmation) {
-            await deps.answerCallbackQuery(query.id, confirmation.accepted
-                ? confirmation.decision.status === "confirmed" ? "Confirmed" : "Cancelled"
-                : "Confirmation expired", { assertLocalAuthority: assertCallbackCurrent });
-            assertCallbackCurrent();
-            return;
+        if (!isGroupCallback) {
+            if (confirmation.handled && !ownedConfirmation) {
+                await deps.answerCallbackQuery(query.id, confirmation.accepted
+                    ? confirmation.decision.status === "confirmed" ? "Confirmed" : "Cancelled"
+                    : "Confirmation expired", { assertLocalAuthority: assertCallbackCurrent });
+                assertCallbackCurrent();
+                return;
+            }
+            if (await handleCancellationReview(query, ctx))
+                return;
+            if (await handleUnboundRerouteCancelCallback(query, ctx))
+                return;
+            const restore = ThreadReroute.parseTelegramUnboundRerouteRestoreMenuCallbackData(query.data);
+            if (restore &&
+                (await withPendingRerouteSelection(restore.rerouteId, query, () => executeUnboundRerouteRestoreMenuCallback(query, ctx))))
+                return;
+            if (await handleUnboundRerouteCallback(query, ctx))
+                return;
         }
-        if (await handleCancellationReview(query, ctx))
-            return;
-        if (await handleUnboundRerouteCancelCallback(query, ctx))
-            return;
-        const restore = ThreadReroute.parseTelegramUnboundRerouteRestoreMenuCallbackData(query.data);
-        if (restore &&
-            (await withPendingRerouteSelection(restore.rerouteId, query, () => executeUnboundRerouteRestoreMenuCallback(query, ctx))))
-            return;
-        if (await handleUnboundRerouteCallback(query, ctx))
-            return;
         if (deps.buttonActionStore) {
             const handled = await OutboundHandlers.handleTelegramButtonCallbackQuery(query, ctx, {
+                peekAction: deps.buttonActionStore.peek,
+                authorizeTap: (buttonQuery, peeked) => {
+                    if (!isGroupCallback)
+                        return { allowed: true };
+                    const requesterId = peeked?.requesterUserId;
+                    const callerId = buttonQuery.from?.id ?? tapUserId;
+                    if (requesterId !== undefined &&
+                        callerId !== requesterId &&
+                        callerId !== ownerUserIdForCallback) {
+                        return {
+                            allowed: false,
+                            toast: "Only the requester or owner can use this button",
+                        };
+                    }
+                    if (!isOwnerTap &&
+                        (isTelegramBoundAppMethodPrompt(peeked?.prompt) ||
+                            isTelegramReservedSlashPrompt(peeked?.prompt))) {
+                        return {
+                            allowed: false,
+                            toast: "Only the owner can run this action",
+                        };
+                    }
+                    return { allowed: true };
+                },
                 resolveAction: deps.buttonActionStore.resolve,
                 answerCallbackQuery: deps.answerCallbackQuery,
-                ...(deps.invokeBoundButtonAction
+                ...(deps.invokeBoundButtonAction && isOwnerTap
                     ? {
                         invokeBoundAction: (buttonQuery, action, context) => deps.invokeBoundButtonAction(action, buttonQuery, context),
                     }
@@ -519,25 +583,63 @@ function createTelegramRouteCallbackHandler(context) {
                     const admissionReceipts = createAdmissionReceipts("prompt", [
                         buttonQuery,
                     ]);
-                    const turn = {
-                        ...OutboundHandlers.createTelegramButtonPromptTurn({
-                            chatId,
-                            target: typeof buttonQuery.message?.message_thread_id === "number"
-                                ? {
-                                    chatId,
-                                    threadId: buttonQuery.message.message_thread_id,
-                                }
-                                : { chatId },
-                            replyToMessageId: messageId,
-                            queueOrder,
-                            action,
-                            telegramPrefix: Turns.createTelegramTurnPrefix({
-                                thread: resolveTelegramThreadLabel({
-                                    chat: { id: chatId },
-                                    message_thread_id: buttonQuery.message?.message_thread_id,
-                                }),
+                    const threadId = typeof buttonQuery.message?.message_thread_id === "number"
+                        ? buttonQuery.message.message_thread_id
+                        : undefined;
+                    const target = threadId !== undefined ? { chatId, threadId } : { chatId };
+                    const senderLabel = formatTelegramGroupPromptSender(buttonQuery.from ?? query.from);
+                    const groupLabel = isGroupCallback
+                        ? (typeof buttonQuery.message?.chat?.title === "string" &&
+                            buttonQuery.message.chat.title.trim()) ||
+                            String(chatId)
+                        : undefined;
+                    const telegramPrefix = isGroupCallback
+                        ? Turns.createTelegramTurnPrefix({
+                            group: groupLabel,
+                            ...(threadId !== undefined ? { thread: String(threadId) } : {}),
+                            ...(senderLabel ? { from: senderLabel } : {}),
+                            ...(!isOwnerTap ? { trust: "allowed" } : {}),
+                        })
+                        : Turns.createTelegramTurnPrefix({
+                            thread: resolveTelegramThreadLabel({
+                                chat: { id: chatId },
+                                message_thread_id: threadId,
                             }),
-                        }),
+                        });
+                    const baseTurn = OutboundHandlers.createTelegramButtonPromptTurn({
+                        chatId,
+                        target,
+                        replyToMessageId: messageId,
+                        queueOrder,
+                        action,
+                        telegramPrefix,
+                    });
+                    const annotatedContent = isGroupCallback
+                        ? baseTurn.content.map((part, index) => index === 0 && part.type === "text"
+                            ? {
+                                ...part,
+                                text: [
+                                    part.text,
+                                    Turns.TELEGRAM_GROUP_TURN_NOTE,
+                                    ...(!isOwnerTap
+                                        ? [Turns.TELEGRAM_ALLOWED_USER_TURN_NOTE]
+                                        : []),
+                                ].join("\n\n"),
+                            }
+                            : part)
+                        : baseTurn.content;
+                    const turn = {
+                        ...baseTurn,
+                        content: annotatedContent,
+                        ...(isGroupCallback
+                            ? {
+                                surface: "group",
+                                trustRole: isOwnerTap
+                                    ? "owner"
+                                    : "allowed",
+                                requesterUserId: tapUserId,
+                            }
+                            : {}),
                         ...(admissionReceipts.length > 0 ? { admissionReceipts } : {}),
                     };
                     const result = Queue.appendTelegramPromptTurnOnce(deps.telegramQueueStore.getQueuedItems(), turn);
@@ -556,6 +658,11 @@ function createTelegramRouteCallbackHandler(context) {
             assertExecutionCurrent();
             if (handled)
                 return;
+        }
+        if (isGroupCallback) {
+            // Group chats never enter private owner menus, reroute dialogs, or admin confirmations.
+            await deps.answerCallbackQuery(query.id);
+            return;
         }
         if (query.data?.startsWith("thread-name:")) {
             const chatId = query.message?.chat?.id;
@@ -769,7 +876,7 @@ function createTelegramRouteCallbackHandler(context) {
         assertExecutionCurrent();
         if (handledByQueue)
             return;
-        const handledBySettings = await deps.settingsMenuCallbackHandler?.(query, ctx);
+        const handledBySettings = await deps.settingsMenuCallbackHandler?.(query, ctx, assertExecutionCurrent);
         assertExecutionCurrent();
         if (handledBySettings)
             return;
@@ -824,6 +931,31 @@ function createTelegramRouteGuestHandler(context) {
     const handleAuthorizedTelegramGuestMessage = async (guestMessage, ctx) => {
         const assertExecutionCurrent = Updates.createTelegramUpdateExecutionFenceGuard(guestMessage);
         assertExecutionCurrent();
+        // Owner-only reply commands in Guest Mode (e.g. `@bot /allow` or `/allow` replying to a user)
+        // execute immediately without starting a placeholder or queueing a Pi turn.
+        const rawGuestText = guestMessage.text ?? guestMessage.caption ?? "";
+        const ownerUserIdForAccess = deps.configStore.getAllowedUserId();
+        if (deps.accessControls &&
+            ownerUserIdForAccess !== undefined &&
+            guestMessage.from.id === ownerUserIdForAccess) {
+            const accessCommand = Commands.parseTelegramAccessCommand(rawGuestText, deps.configStore.get().botUsername, { allowLeadingMention: true });
+            if (accessCommand) {
+                const replyHtml = await Commands.executeTelegramAccessCommand({
+                    command: accessCommand.name,
+                    args: accessCommand.args,
+                    message: guestMessage,
+                    accessControls: deps.accessControls,
+                    isGuestMessage: true,
+                    ownerUserId: ownerUserIdForAccess,
+                    assertCurrent: assertExecutionCurrent,
+                });
+                assertExecutionCurrent();
+                await deps.answerGuestQuery(guestMessage.guest_query_id, replyHtml, {
+                    parseMode: "HTML",
+                });
+                return;
+            }
+        }
         let guestInlineMessageId;
         if (deps.answerGuestQueryForInlineMessage) {
             try {
@@ -867,6 +999,7 @@ function createTelegramRouteGuestHandler(context) {
             guestBotCallerChat,
             ownerUserId,
         });
+        const isAllowedGuestUser = ownerUserId !== undefined && guestMessage.from.id !== ownerUserId;
         const prefixParts = ["telegram"];
         if (guestPeer) {
             prefixParts.push(`guest:${guestPeer}`);
@@ -880,6 +1013,12 @@ function createTelegramRouteGuestHandler(context) {
                 hasCallerUser: !!guestBotCallerUser,
                 hasCallerChat: !!guestBotCallerChat,
             });
+        }
+        if (isAllowedGuestUser) {
+            const senderLabel = formatTelegramGroupPromptSender(fromRaw);
+            if (senderLabel)
+                prefixParts.push(`from:${senderLabel}`);
+            prefixParts.push("trust:allowed");
         }
         const telegramPrefix = `[${prefixParts.join("|")}]`;
         // Extract reply context
@@ -933,6 +1072,7 @@ function createTelegramRouteGuestHandler(context) {
             // window; the note travels with the turn text so the agent sees it at
             // execution time without a guest-specific system prompt variant.
             guestTurn: true,
+            allowedUserTurn: isAllowedGuestUser,
         });
         const order = deps.bridgeRuntime.queue.allocateItemOrder();
         const content = [
@@ -969,6 +1109,9 @@ function createTelegramRouteGuestHandler(context) {
             content,
             historyText: Turns.formatTelegramTurnStatusSummary(processed.rawText || text, processed.promptFiles, processed.handlerOutputs),
             statusSummary: Turns.truncateTelegramQueueSummary(processed.rawText || text),
+            surface: "guest",
+            trustRole: isAllowedGuestUser ? "allowed" : "owner",
+            requesterUserId: guestMessage.from.id,
             ...(admissionReceipts.length > 0 ? { admissionReceipts } : {}),
         };
         const items = deps.telegramQueueStore.getQueuedItems();
@@ -1125,6 +1268,10 @@ export function createTelegramInboundRouteRuntime(deps) {
         expandPromptTemplateCommand: (name, args) => expandPromptTemplateCommand(name, args),
         reservedCommandNames: () => reservedCommandNames(),
         dispatchCommandOrPrompt: (messages, ctx) => dispatchCommandOrPrompt(messages, ctx),
+        reportHeldRoutingInput: (ctx, input) => {
+            const count = input.updateIds.length;
+            deps.notifyRoutingHold?.(ctx, `Telegram input held: ${count === 1 ? "1 message" : `${count} messages`}${input.forwarded ? " (forwarded)" : ""}. Routing Thread creation is unconfirmed. The original remains pending; check /telegram-status before resending.`);
+        },
     });
     const requestDispatchNextQueuedTelegramTurn = (ctx) => {
         deps.dispatchNextQueuedTelegramTurn(ctx);
@@ -1312,6 +1459,8 @@ export function createTelegramInboundRouteRuntime(deps) {
             return deps.openQueueMenu(target.chatId, target.replyToMessageId, ctx, target.threadId, options);
         },
         openSettingsMenu: deps.openSettingsMenu,
+        accessControls: deps.accessControls,
+        getBotUsername: () => deps.configStore.get().botUsername,
         getAllowedUserId: deps.configStore.getAllowedUserId,
         persistAllowedUserId: deps.configStore.persistAllowedUserId,
         setMyCommands: deps.setMyCommands,
@@ -1644,7 +1793,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                 ...(discovery.kind === "unknown"
                     ? { unknownName: discovery.name }
                     : {}),
-                promptTemplates: getPromptTemplateCommands(),
+                promptTemplates: getPromptTemplateCommands().map(PromptTemplates.telegramPromptTemplateMenuEntry),
             }), { parseMode: "HTML", target: sourceTarget });
             assertExecutionCurrent();
             return true;
@@ -1671,6 +1820,11 @@ export function createTelegramInboundRouteRuntime(deps) {
     });
     const editRuntime = Turns.createTelegramQueuedPromptEditRuntime({
         ...deps.telegramQueueStore,
+        hasPendingDispatch: deps.bridgeRuntime.lifecycle.hasDispatchPending,
+        getGroupEditText(message) {
+            const addressing = isTelegramGroupMessageAddressedToBot(message, deps.configStore.get());
+            return addressing.addressed ? addressing.strippedText : undefined;
+        },
         updateStatus: deps.updateStatus,
     });
     const handleTelegramTopicLifecycleUpdate = async (lifecycle, ctx) => {
@@ -1741,6 +1895,7 @@ export function createTelegramInboundRouteRuntime(deps) {
     const privateAttachmentReply = deps.privateDeliveryReplies ? createTelegramAttachmentReplyPrivacyGuard(deps.privateDeliveryReplies) : undefined;
     const runtime = Updates.createTelegramPairedUpdateRuntime({
         getAllowedUserId: deps.configStore.getAllowedUserId,
+        getProfileAccess: () => deps.accessControls?.getProfileAccess() ?? deps.configStore.get().access,
         getCurrentInstanceId: deps.getCurrentInstanceId,
         getMessageOwnership: deps.getMessageOwnership,
         getTargetOwnership: deps.getTargetOwnership,
@@ -1759,12 +1914,190 @@ export function createTelegramInboundRouteRuntime(deps) {
         handleAuthorizedTelegramCallbackQuery: callbackHandler,
         sendTextReply: deps.sendTextReply,
         handleAuthorizedTelegramDeliveryReply: privateTextReply ? async (message, _ctx, edited) => {
+            // Private Delivery input lanes are private-chat only: group traffic always belongs to group routing.
+            if (message.chat?.type !== "private")
+                return false;
             privateAttachmentReply?.(message);
             return privateTextReply(message, edited);
         } : undefined,
         handleAuthorizedTelegramMessage: async (message, ctx) => {
             const assertExecutionCurrent = Updates.createTelegramUpdateExecutionFenceGuard(message);
             assertExecutionCurrent();
+            const text = Media.extractFirstTelegramMessageText([
+                message,
+            ]).trim();
+            if (message.chat.type !== "private") {
+                // Group/supergroup messages never enter private Threaded Mode or All-tab routing.
+                const ownerUserId = deps.configStore.getAllowedUserId();
+                const isOwnerSender = ownerUserId !== undefined && message.from?.id === ownerUserId;
+                const botConfig = deps.configStore.get();
+                if (deps.accessControls && isOwnerSender) {
+                    const accessCommand = Commands.parseTelegramAccessCommand(text, botConfig.botUsername);
+                    if (accessCommand) {
+                        const replyHtml = await Commands.executeTelegramAccessCommand({
+                            command: accessCommand.name,
+                            args: accessCommand.args,
+                            message: message,
+                            accessControls: deps.accessControls,
+                            isGuestMessage: false,
+                            ownerUserId,
+                            assertCurrent: assertExecutionCurrent,
+                        });
+                        assertExecutionCurrent();
+                        const target = Updates.getTelegramMessageTarget(message);
+                        await deps.sendTextReply(message.chat.id, message.message_id, replyHtml, {
+                            parseMode: "HTML",
+                            ...(target ? { target } : {}),
+                        });
+                        return;
+                    }
+                }
+                const profileAccess = deps.accessControls?.getProfileAccess() ?? botConfig.access;
+                const groupEnabled = profileAccess?.groups?.some((entry) => entry.chatId === message.chat.id && entry.enabled);
+                if (!groupEnabled)
+                    return;
+                const addressing = isTelegramGroupMessageAddressedToBot(message, { botId: botConfig.botId, botUsername: botConfig.botUsername });
+                if (!addressing.addressed)
+                    return;
+                const senderId = message.from?.id;
+                if (typeof senderId !== "number")
+                    return;
+                const role = isOwnerSender ? "owner" : "allowed";
+                const target = Updates.getTelegramMessageTarget(message) ?? {
+                    chatId: message.chat.id,
+                };
+                const admissionReceipts = createAdmissionReceipts("prompt", [message]);
+                let groupPlaceholderMessageId;
+                try {
+                    groupPlaceholderMessageId = await deps.sendTextReply(message.chat.id, message.message_id, TELEGRAM_GUEST_ACK_HTML, { parseMode: "HTML", target, assertAuthority: assertExecutionCurrent });
+                    assertExecutionCurrent();
+                    if (typeof groupPlaceholderMessageId === "number") {
+                        deps.startGroupPlaceholder?.(message.chat.id, groupPlaceholderMessageId, target);
+                    }
+                }
+                catch (error) {
+                    deps.recordRuntimeEvent?.("group", error, {
+                        phase: "group-placeholder-send",
+                        chatId: message.chat.id,
+                        replyToMessageId: message.message_id,
+                    });
+                }
+                let queued = false;
+                try {
+                    assertExecutionCurrent();
+                    const groupScope = `group:${message.chat.id}`;
+                    const downloadGroupFile = (fileId, fileName, source) => deps.downloadFile(fileId, fileName, source ? { ...source, scope: groupScope } : source);
+                    const mediaMessage = message;
+                    const files = await Media.downloadTelegramMessageFiles([mediaMessage], {
+                        downloadFile: downloadGroupFile,
+                    });
+                    assertExecutionCurrent();
+                    const strippedText = addressing.strippedText ?? text;
+                    const processed = await deps.inboundHandlerRuntime.process(files, strippedText, ctx, assertExecutionCurrent);
+                    assertExecutionCurrent();
+                    const rawText = processed.rawText || strippedText;
+                    const chatTitle = message.chat.title;
+                    const groupLabel = typeof chatTitle === "string" && chatTitle.trim()
+                        ? chatTitle.trim()
+                        : String(message.chat.id);
+                    const senderLabel = formatTelegramGroupPromptSender(message.from);
+                    const telegramPrefix = Turns.createTelegramTurnPrefix({
+                        group: groupLabel,
+                        ...(target.threadId !== undefined
+                            ? { thread: String(target.threadId) }
+                            : {}),
+                        ...(senderLabel ? { from: senderLabel } : {}),
+                        ...(role === "allowed" ? { trust: "allowed" } : {}),
+                    });
+                    const replyMsg = message
+                        .reply_to_message;
+                    let sourceContext = "";
+                    if (replyMsg) {
+                        const replyText = (replyMsg.text ||
+                            replyMsg.caption ||
+                            "").trim();
+                        const replyFrom = replyMsg.from;
+                        const replySender = formatTelegramGroupPromptSender(replyFrom);
+                        if (replyText) {
+                            sourceContext = replySender
+                                ? `[reply|from:${replySender}] ${replyText}`
+                                : `[reply] ${replyText}`;
+                        }
+                    }
+                    const suffix = Turns.buildTelegramTurnPrompt({
+                        telegramPrefix,
+                        rawText: "",
+                        files,
+                        promptFiles: processed.promptFiles,
+                        handlerOutputs: processed.handlerOutputs,
+                        sourceContext: sourceContext || undefined,
+                        groupTurn: true,
+                        allowedUserTurn: role === "allowed",
+                    }).slice(telegramPrefix.length);
+                    const groupEdit = { prefix: telegramPrefix, suffix };
+                    const promptText = Turns.renderTelegramGroupPrompt(groupEdit, rawText);
+                    const content = [
+                        { type: "text", text: promptText },
+                    ];
+                    for (const file of processed.promptFiles) {
+                        if (file.isImage && file.mimeType) {
+                            try {
+                                const buffer = await readFile(file.path);
+                                assertExecutionCurrent();
+                                content.push({
+                                    type: "image",
+                                    data: Buffer.from(buffer).toString("base64"),
+                                    mimeType: file.mimeType,
+                                });
+                            }
+                            catch {
+                                // skip unreadable files
+                            }
+                        }
+                    }
+                    const order = deps.bridgeRuntime.queue.allocateItemOrder();
+                    const groupTurn = {
+                        kind: "prompt",
+                        chatId: message.chat.id,
+                        target,
+                        replyToMessageId: message.message_id,
+                        sourceMessageIds: [message.message_id],
+                        queueOrder: order,
+                        queueLane: "default",
+                        laneOrder: order,
+                        queuedAttachments: [],
+                        content,
+                        historyText: Turns.formatTelegramTurnStatusSummary(rawText, processed.promptFiles, processed.handlerOutputs),
+                        statusSummary: Turns.truncateTelegramQueueSummary(rawText),
+                        surface: "group",
+                        trustRole: role,
+                        requesterUserId: senderId,
+                        groupEdit,
+                        ...(typeof groupPlaceholderMessageId === "number"
+                            ? { groupPlaceholderMessageId }
+                            : {}),
+                        ...(admissionReceipts.length > 0 ? { admissionReceipts } : {}),
+                    };
+                    const items = deps.telegramQueueStore.getQueuedItems();
+                    Updates.assertTelegramUpdateExecutionCurrent(message);
+                    const next = Queue.appendTelegramQueueItem(items, groupTurn);
+                    if (next !== items) {
+                        deps.telegramQueueStore.setQueuedItems(next);
+                        queued = true;
+                    }
+                }
+                finally {
+                    if (!queued && groupPlaceholderMessageId !== undefined) {
+                        const execution = Updates.getTelegramUpdateExecutionFence(message);
+                        await deps.dismissGroupPlaceholder?.(message.chat.id, groupPlaceholderMessageId, () => !execution || execution.isCurrent());
+                    }
+                }
+                assertExecutionCurrent();
+                reportQueueAdmission([message], admissionReceipts);
+                deps.updateStatus(ctx);
+                requestDispatchNextQueuedTelegramTurn(ctx);
+                return;
+            }
             if (typeof message.message_thread_id === "number") {
                 await deps.handleTelegramThreadTargetObserved?.({
                     chatId: message.chat.id,
@@ -1772,9 +2105,6 @@ export function createTelegramInboundRouteRuntime(deps) {
                 }, ctx);
                 assertExecutionCurrent();
             }
-            const text = Media.extractFirstTelegramMessageText([
-                message,
-            ]).trim();
             if (deps.threadStore && typeof message.message_thread_id !== "number") {
                 await deps.threadStore.load();
                 assertExecutionCurrent();

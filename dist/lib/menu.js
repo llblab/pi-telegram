@@ -146,7 +146,7 @@ export async function handleTelegramMenuCallbackRuntime(query, ctx, deps) {
                     activeModel: deps.getActiveModel(ctx),
                     currentThinkingLevel: deps.getThinkingLevel(),
                     isIdle: deps.isIdle(ctx),
-                    canRestartBusyRun: deps.hasAbortHandler(),
+                    canRestartBusyRun: deps.hasAbortHandler(ctx),
                     hasActiveToolExecutions: deps.hasActiveToolExecutions(),
                 }, {
                     updateModelMenuMessage: () => deps.updateModelMenuMessage(state, ctx),

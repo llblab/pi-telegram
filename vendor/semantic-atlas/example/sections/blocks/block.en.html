@@ -1,0 +1,41 @@
+<fieldset disabled>
+  <legend>Build a section snippet</legend>
+  <div class="editors">
+    <label>Role
+      <select id="example-role">
+        <option value="principle">Principle</option>
+        <option value="action">Action</option>
+        <option value="test">Check</option>
+      </select>
+    </label>
+    <label>Appearance
+      <select id="example-tone">
+        <option value="fill">Fill</option>
+        <option value="soft">Tint</option>
+        <option value="rail">Side rail</option>
+      </select>
+    </label>
+  </div>
+  <label>Heading
+    <input id="example-heading" maxlength="60" placeholder="Default for the selected role">
+  </label>
+</fieldset>
+<div class="preview semantic card" data-sem="principle" data-tone="fill" aria-live="polite">
+  <span class="tag">Principle</span>
+  <h3>Repeated reads</h3>
+  <p>While the entry is fresh, a second request for the same key reads the cached value.</p>
+</div>
+<div class="file-label"><b>sections/cache.en.md</b><div class="snippet-tools"><button type="button" class="js-only" data-copy>Copy</button><a class="js-only" download="cache.en.md" data-save>Download .md</a></div></div>
+<pre><code>---
+type: Section
+title: Caching
+x-atlas-blocks:
+  "Repeated reads":
+    category: principle
+    tone: fill
+---
+
+### Repeated reads
+
+While the entry is fresh, a second request for the same key reads the cached value.</code></pre>
+<p class="small">Save the file in <code>sections/</code> and add <code>- [Caching](cache.en.md)</code> to <code>sections/index.en.md</code>. The project legend must include the selected category ID.</p>

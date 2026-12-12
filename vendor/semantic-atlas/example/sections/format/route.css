@@ -1,0 +1,10 @@
+#widget-route .requests { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+#widget-route label { display:flex; align-items:center; gap:9px; font-size:.94rem; font-weight:580; cursor:pointer }
+#widget-route .requests label { background:var(--white); padding:11px 12px; border:1px solid var(--ink) }
+#widget-route .requests label:hover { background:var(--hover) }
+#widget-route .requests label:has(:checked) { box-shadow:inset 0 0 0 2px var(--ink); font-weight:740 }
+#widget-route .depth { padding:12px 0 }
+#widget-route input { margin:0; flex-shrink:0; width:17px; height:17px }
+#widget-route .route-answer { padding:16px; border:var(--line) }
+#widget-route .route-answer h3 { margin:0 0 6px }
+@media(max-width:680px) { #widget-route .requests { grid-template-columns:1fr } }

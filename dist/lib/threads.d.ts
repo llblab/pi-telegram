@@ -494,6 +494,8 @@ export interface TelegramTopicTargetStore {
     /** Fresh strict disk read of acknowledged temporary-tab targets; throws rather than guessing absence. */
     listTemporaryThreadTargets: () => TelegramTarget[];
     list: () => TelegramTopicTargetRecord[];
+    /** Active Thread targets only: a passive read for outbound destination authorization. */
+    listActiveTargets: () => TelegramTarget[];
     getFollowerRecoveryHintByTarget?: (target: TelegramTarget) => {
         slot?: string;
         threadName?: string;

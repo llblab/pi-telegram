@@ -6,6 +6,7 @@
 
 import * as ActivityVerbosity from "./activity-verbosity.ts";
 import * as Activity from "./activity.ts";
+import type { TelegramActiveToolFence } from "./active-tools.ts";
 import * as BusApi from "./bus-api.ts";
 import type { TelegramBusFollowerCommandOwner } from "./bus-follower.ts";
 import type { TelegramBusLiveRebindWorkState } from "./bus.ts";
@@ -15,6 +16,7 @@ import * as Commands from "./commands.ts";
 import * as Config from "./config.ts";
 import * as Delivery from "./delivery.ts";
 import * as GenerativeApps from "./generative-apps.ts";
+import * as GroupHistory from "./group-history.ts";
 import * as Keyboard from "./keyboard.ts";
 import * as Lifecycle from "./lifecycle.ts";
 import * as Locks from "./locks.ts";
@@ -263,6 +265,8 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
   reconcileNextDispatchAnnouncementReplyOwnership?: (
     item: Queue.PendingTelegramTurn,
   ) => void;
+  activeToolFence?: TelegramActiveToolFence;
+  dismissGroupPlaceholder?: Replies.TelegramGroupPlaceholderRuntime["dismiss"];
   recordRuntimeEvent?: TelegramRuntimeEventRecorder;
 }): TelegramQueueBindingRuntime<TContext> {
   const settleDiscardedItems = (
@@ -272,10 +276,14 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
     const durableItems = items.filter(
       (item) => (item.admissionReceipts?.length ?? 0) > 0,
     );
-    if (durableItems.length === 0) return true;
-    const settlement = deps.admission.getSettlement();
-    if (!settlement) return false;
-    return settlement.onItemsDiscarded(durableItems, ctx) === true;
+    if (durableItems.length && deps.admission.getSettlement()?.onItemsDiscarded(durableItems, ctx) !== true)
+      return false;
+    for (const item of items) {
+      if (item.kind !== "prompt" || item.groupPlaceholderMessageId === undefined) continue;
+      const current = () => deps.transportStamp.isActive(item.transportStamp) && deps.isContextCurrent?.(ctx) !== false;
+      if (current()) void deps.dismissGroupPlaceholder?.(item.chatId, item.groupPlaceholderMessageId, current);
+    }
+    return true;
   };
   const settlePromptPacket = (items: readonly Queue.PendingTelegramTurn[], ctx: TContext): boolean => {
     const receipts = items.flatMap(item => item.admissionReceipts ?? []);
@@ -340,6 +348,14 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
       deps.reconcileNextDispatchAnnouncementReplyOwnership,
     recordRuntimeEvent: deps.recordRuntimeEvent,
     ...deps.promptDispatch,
+    onPromptDispatchStart: (ctx, chatId, target, item) => {
+      deps.activeToolFence?.narrowForTurn(item);
+      deps.promptDispatch.onPromptDispatchStart(ctx, chatId, target);
+    },
+    onPromptDispatchFailure: (ctx, message) => {
+      try { deps.activeToolFence?.restore(); }
+      finally { deps.promptDispatch.onPromptDispatchFailure(ctx, message); }
+    },
     sendUserMessage: deps.sendUserMessage,
   });
   const steer = Queue.createTelegramSteerBoundaryRuntime({
@@ -707,6 +723,7 @@ export function createTelegramAssistantOutputBindingRuntime<
   prepareTelegramPreview?: () =>
     Activity.TelegramAssistantOutputPreparation | undefined;
   getActiveGuestQueryId?: () => string | undefined;
+  getActiveTurn?: () => Queue.PendingTelegramTurn | undefined;
   enqueue?: Activity.TelegramActivityPublicationRuntime["enqueue"];
   recordRuntimeEvent: TelegramRuntimeEventRecorder;
 }): TelegramAssistantOutputBindingRuntime<TTransportStamp> {
@@ -719,6 +736,14 @@ export function createTelegramAssistantOutputBindingRuntime<
     );
   const runtime = Activity.createTelegramAssistantOutputRuntime({
     ...authority,
+    captureAuthority() {
+      const captured = authority.captureAuthority();
+      const turn = deps.getActiveTurn?.();
+      return turn?.surface === "group" ? {
+        ...captured,
+        access: { requesterUserId: turn.requesterUserId, trustRole: turn.trustRole },
+      } : captured;
+    },
     enqueue: deps.enqueue,
     prepareSend: (event) =>
       event.source === "telegram" ? deps.prepareTelegramPreview?.() : undefined,
@@ -812,7 +837,8 @@ export function createTelegramActivityBindingRuntime<TTransportStamp>(deps: {
     captureDrain: deps.captureDrain,
     observeEvent(event) {
       assistantOutputBinding.observeEvent(event);
-      activityVerbosityRuntime.accept(event);
+      // Technical disclosures belong to the operator, never to a shared chat.
+      if ((event.target?.chatId ?? 0) >= 0) activityVerbosityRuntime.accept(event);
     },
     recordFailure(handlerId, event, error) {
       deps.assistantOutput.recordRuntimeEvent("activity", error, {
@@ -968,6 +994,13 @@ interface TelegramCommandsAndToolsBindingDeps {
   resolveAgentTarget?: OutboundAttachments.TelegramOutboundMessageToolRegistrationDeps["resolveAgentTarget"];
   routeAgentMessage?: OutboundAttachments.TelegramOutboundMessageToolRegistrationDeps["routeAgentMessage"];
   canSendDirect: () => boolean;
+  authorizeOutboundTarget?: (
+    chatId: number,
+    threadId?: number,
+  ) => OutboundAttachments.TelegramOutboundTargetVerdict;
+  authorizeOutboundChannel?: (
+    channel: number | string,
+  ) => OutboundAttachments.TelegramOutboundTargetVerdict;
   setGenerativeAppLiveSurfaceRuntime?: (
     runtime:
       | GenerativeApps.GenerativeAppLiveSurfaceRuntime<GenerativeApps.TelegramBindLiveHandle>
@@ -980,6 +1013,11 @@ interface TelegramCommandsAndToolsBindingDeps {
     Commands.TelegramBridgeCommandRegistrationDeps["connectionIntent"]
   >;
   connectThreadName?: Commands.TelegramBridgeCommandRegistrationDeps["connectThreadName"];
+  groupHistory?: {
+    buffer: GroupHistory.TelegramGroupHistoryBuffer;
+    getActiveProfileName: () => string | undefined;
+    getProfileAccess?: () => Config.TelegramProfileAccessConfig | undefined;
+  };
   recordRuntimeEvent: TelegramRuntimeEventRecorder;
 }
 
@@ -1009,6 +1047,8 @@ export function registerTelegramCommandsAndTools({
   resolveAgentTarget,
   routeAgentMessage,
   canSendDirect,
+  authorizeOutboundTarget,
+  authorizeOutboundChannel,
   setGenerativeAppLiveSurfaceRuntime,
   recordRuntimeEvent,
   updateStatus,
@@ -1016,6 +1056,7 @@ export function registerTelegramCommandsAndTools({
   getSessionGeneration,
   connectionIntent,
   connectThreadName,
+  groupHistory,
 }: TelegramCommandsAndToolsBindingDeps): void {
   GenerativeApps.registerTelegramBindTool(pi, {
     agentDir,
@@ -1056,6 +1097,7 @@ export function registerTelegramCommandsAndTools({
     getDefaultTarget,
     canSendDirect,
     sendMultipart: callMultipart,
+    authorizeTarget: authorizeOutboundTarget,
     recordRuntimeEvent,
   });
   OutboundAttachments.registerTelegramOutboundMessageTool(pi, {
@@ -1065,6 +1107,8 @@ export function registerTelegramCommandsAndTools({
     resolveAgentTarget,
     routeAgentMessage,
     canSendDirect,
+    authorizeTarget: authorizeOutboundTarget,
+    authorizeChannel: authorizeOutboundChannel,
     planMessage: OutboundHandlers.createTelegramOutboundReplyPlanner(
       buttonActionStore,
       Config.createTelegramConfigControls(configStore)
@@ -1078,6 +1122,14 @@ export function registerTelegramCommandsAndTools({
     sendChannelMediaMessage,
     recordRuntimeEvent,
   });
+  if (groupHistory) {
+    GroupHistory.registerTelegramGroupHistoryTool(pi, {
+      buffer: groupHistory.buffer,
+      getActiveTurn: activeTurnRuntime.get,
+      getActiveProfileName: groupHistory.getActiveProfileName,
+      getProfileAccess: groupHistory.getProfileAccess,
+    });
+  }
   const queueAgentConnectionContext = (connected: boolean): void => {
     pi.sendMessage(
       {
@@ -1352,6 +1404,19 @@ interface TelegramLifecycleBindingDeps {
     Pi.AgentEndEvent["messages"][number],
     Keyboard.TelegramInlineKeyboardMarkup
   >["stopGuestPlaceholder"];
+  stopGroupPlaceholder?: Queue.TelegramAgentEndHookRuntimeDeps<
+    Queue.PendingTelegramTurn,
+    Pi.ExtensionContext,
+    Pi.AgentEndEvent["messages"][number],
+    Keyboard.TelegramInlineKeyboardMarkup
+  >["stopGroupPlaceholder"];
+  deleteGroupPlaceholder?: Queue.TelegramAgentEndHookRuntimeDeps<
+    Queue.PendingTelegramTurn,
+    Pi.ExtensionContext,
+    Pi.AgentEndEvent["messages"][number],
+    Keyboard.TelegramInlineKeyboardMarkup
+  >["deleteGroupPlaceholder"];
+  activeToolFence?: TelegramActiveToolFence;
   preparePreviewDelivery?: Queue.TelegramAgentEndRuntimeDeps<Queue.PendingTelegramTurn>["preparePreviewDelivery"];
   finalizeMarkdownPreview: Queue.TelegramAgentEndHookRuntimeDeps<
     Queue.PendingTelegramTurn,
@@ -1413,6 +1478,9 @@ export function registerTelegramLifecycleRuntimeHooks({
   sendGuestReply,
   editGuestReply,
   stopGuestPlaceholder,
+  stopGroupPlaceholder,
+  deleteGroupPlaceholder,
+  activeToolFence,
   preparePreviewDelivery,
   finalizeMarkdownPreview,
   proactivePushTargetGetter,
@@ -1426,7 +1494,7 @@ export function registerTelegramLifecycleRuntimeHooks({
   recordRuntimeEvent,
   onSessionSettled,
 }: TelegramLifecycleBindingDeps): void {
-  const agentEndResetter = Runtime.createTelegramAgentEndResetter({
+  const baseAgentEndResetter = Runtime.createTelegramAgentEndResetter({
     abort,
     typing,
     clearActiveTurn: activeTurnRuntime.clear,
@@ -1434,6 +1502,13 @@ export function registerTelegramLifecycleRuntimeHooks({
     clearPendingModelSwitch: modelSwitchController.clearPendingSwitch,
     clearDispatchPending: lifecycle.clearDispatchPending,
   });
+  const agentEndResetter = (): void => {
+    try {
+      baseAgentEndResetter();
+    } finally {
+      activeToolFence?.restore();
+    }
+  };
   const queuedAttachmentSender =
     OutboundAttachments.createTelegramQueuedOutboundAttachmentSender({
       sendMultipart: callMultipart,
@@ -1601,6 +1676,7 @@ export function registerTelegramLifecycleRuntimeHooks({
     setFoldQueuedPromptsIntoHistory: lifecycle.setFoldQueuedPromptsIntoHistory,
     setActiveTurn: activeTurnRuntime.set,
     onPromptHandedOff: (turn, ctx) => {
+      activeToolFence?.narrowForTurn(turn);
       assistantOutputRuntime.beginTurn();
       onPromptHandedOff?.(turn, ctx);
     },
@@ -1654,6 +1730,8 @@ export function registerTelegramLifecycleRuntimeHooks({
     sendGuestReply,
     editGuestReply,
     stopGuestPlaceholder,
+    stopGroupPlaceholder,
+    deleteGroupPlaceholder,
     sendGuestAttachment,
     sendGuestVoiceReply,
     planOutboundReply: outboundReplyPlanner,
@@ -1770,6 +1848,7 @@ export function registerTelegramLifecycleRuntimeHooks({
       activityRuntime.recordInputSource(event.source ?? "unknown");
     },
     async onSessionStart(event, ctx) {
+      activeToolFence?.restore();
       buttonActionStore.clear?.();
       diagnostics?.onSessionStart();
       cancelPendingFinalPublication();
@@ -1784,6 +1863,7 @@ export function registerTelegramLifecycleRuntimeHooks({
       const generation = getSessionGeneration?.();
       const isCurrent = () => (!getSessionGeneration || Object.is(getSessionGeneration(), generation)) && isSessionContextActive(ctx);
       if (!isCurrent()) return;
+      activeToolFence?.restore();
       buttonActionStore.clear?.();
       const buttonsStopped = buttonActionStore.waitForPublicationIdle?.();
       const diagnosticsStopped = diagnostics?.onSessionShutdown();

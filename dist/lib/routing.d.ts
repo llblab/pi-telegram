@@ -6,6 +6,7 @@
 import * as Bus from "./bus.ts";
 import * as Commands from "./commands.ts";
 import * as Delivery from "./delivery.ts";
+import { isTelegramGroupMessageAddressedToBot } from "./group-history.ts";
 import type { TelegramInboundHandlerRuntime } from "./inbound.ts";
 import * as Media from "./media.ts";
 import * as Menu from "./menu.ts";
@@ -78,6 +79,7 @@ export declare function createTelegramPrivateTextReplyClassifier(ports: Telegram
 export declare function createTelegramLocalTextInputReplyHandler(ports: TelegramPrivateDeliveryReplyPorts, getCurrentInstanceId: () => string | undefined): (message: TelegramRoutedMessage, edited: boolean) => boolean;
 export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRoutedMessage, TCallbackQuery extends TelegramRoutedCallbackQuery, TContext, TModel extends Model.MenuModel> extends ThreadReroute.TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext> {
     privateDeliveryReplies?: TelegramPrivateDeliveryReplyPorts;
+    notifyRoutingHold?: (ctx: TContext, message: string) => void;
     getCommandReplyTarget?: Commands.TelegramCommandTargetRuntimeDeps<TContext>["getReplyTarget"];
     getMessageOwnership?: Updates.TelegramMessageOwnershipLookup;
     recordMessageOwnership?: Updates.TelegramMessageOwnershipRecorder;
@@ -96,7 +98,7 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     isVoiceReplyActive?: () => boolean;
     updateSettingsMenuMessage?: (state: Menu.TelegramModelMenuState<TModel>, ctx: TContext) => Promise<void>;
     openQueueMenu: (chatId: number, replyToMessageId: number, ctx: TContext, threadId?: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
-    settingsMenuCallbackHandler?: (query: TCallbackQuery, ctx: TContext) => Promise<boolean>;
+    settingsMenuCallbackHandler?: (query: TCallbackQuery, ctx: TContext, assertCurrent?: () => void) => Promise<boolean>;
     queueMenuCallbackHandler: (query: TCallbackQuery, ctx: TContext) => Promise<boolean>;
     buttonActionStore?: OutboundHandlers.TelegramButtonActionStore;
     invokeBoundButtonAction?: (action: OutboundHandlers.TelegramOutboundButtonAction, query: TCallbackQuery, ctx: TContext) => Promise<false | "new" | "edit">;
@@ -115,13 +117,22 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     stopTypingLoop?: () => void;
     editSelectionMessage?: (chatId: number, messageId: number, markdown: string, rendering: "rich" | "html", replyMarkup: OutboundHandlers.TelegramOutboundButtonMarkup, options: TelegramApi.TelegramApiUiAuthorityOptions) => Promise<void>;
     editMessageReplyMarkup?: (chatId: number, messageId: number, replyMarkup: OutboundHandlers.TelegramOutboundButtonMarkup, options?: TelegramApi.TelegramApiUiAuthorityOptions) => Promise<void>;
-    answerGuestQuery: (guestQueryId: string, text?: string) => Promise<void>;
+    answerGuestQuery: (guestQueryId: string, text?: string, options?: {
+        parseMode?: "HTML";
+    }) => Promise<void>;
     /** Answers the guest query immediately and returns its inline message id. */
     answerGuestQueryForInlineMessage?: (guestQueryId: string, text: string, options?: {
         parseMode?: "HTML";
     }) => Promise<string | undefined>;
     /** Starts the animated placeholder on an answered guest inline message. */
     startGuestPlaceholder?: (inlineMessageId: string) => void;
+    /** Starts the animated working placeholder on a reply-anchored group message. */
+    startGroupPlaceholder?: (chatId: number, messageId: number, target?: {
+        chatId: number;
+        threadId?: number;
+    }) => void;
+    dismissGroupPlaceholder?: (chatId: number, messageId: number, isCurrent: () => boolean) => Promise<void>;
+    accessControls?: Commands.TelegramCommandRuntimeDeps<TMessage, TContext>["accessControls"];
     setMyCommands: Commands.TelegramBotCommandRegistrationDeps["setMyCommands"];
     validateThreadName?: (threadName: string) => string | undefined;
     getCommands: () => Parameters<typeof PromptTemplates.getTelegramPromptTemplateCommands>[0];
@@ -149,6 +160,7 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
         };
     }) => Promise<number | undefined>;
 }
+export { isTelegramGroupMessageAddressedToBot };
 export declare function createTelegramInboundRouteRuntime<TUpdate extends Updates.TelegramUpdateFlow & {
     message?: TMessage;
     edited_message?: TMessage;

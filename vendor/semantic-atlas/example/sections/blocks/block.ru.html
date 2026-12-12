@@ -1,0 +1,41 @@
+<fieldset disabled>
+  <legend>Соберите фрагмент раздела</legend>
+  <div class="editors">
+    <label>Роль
+      <select id="example-role">
+        <option value="principle">Принцип</option>
+        <option value="action">Действие</option>
+        <option value="test">Проверка</option>
+      </select>
+    </label>
+    <label>Оформление
+      <select id="example-tone">
+        <option value="fill">Заливка</option>
+        <option value="soft">Тон</option>
+        <option value="rail">Полоса</option>
+      </select>
+    </label>
+  </div>
+  <label>Заголовок
+    <input id="example-heading" maxlength="60" placeholder="По умолчанию для выбранной роли">
+  </label>
+</fieldset>
+<div class="preview semantic card" data-sem="principle" data-tone="fill" aria-live="polite">
+  <span class="tag">Принцип</span>
+  <h3>Повторное чтение</h3>
+  <p>Пока запись актуальна, повторный запрос того же ключа получает значение из кеша.</p>
+</div>
+<div class="file-label"><b>sections/cache.ru.md</b><div class="snippet-tools"><button type="button" class="js-only" data-copy>Копировать</button><a class="js-only" download="cache.ru.md" data-save>Скачать .md</a></div></div>
+<pre><code>---
+type: Section
+title: Кеширование
+x-atlas-blocks:
+  "Повторное чтение":
+    category: principle
+    tone: fill
+---
+
+### Повторное чтение
+
+Пока запись актуальна, повторный запрос того же ключа получает значение из кеша.</code></pre>
+<p class="small">Сохраните файл в <code>sections/</code> и добавьте <code>- [Кеширование](cache.ru.md)</code> в <code>sections/index.ru.md</code>. В легенде проекта должен быть выбранный ключ категории.</p>

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="{{summary}}">
+  <title>{{title}}</title>
+  <style>{{styles}}</style>
+</head>
+<body id="top" data-default-mode="{{mode}}">
+  <div class="layout" data-menu-label="{{menu}}" data-close-label="{{close}}">
+    <a class="skip" href="#main">{{skip}}</a>
+    <aside id="sidebar" aria-label="{{menu}}">
+      <div class="sidebar-inner">
+        <nav aria-label="{{menu}}">{{navigation}}</nav>
+        <div class="legend">
+          <h2>{{legendTitle}}</h2>
+          {{legend}}
+          <p class="js-only legend-note">{{highlight}}</p>
+        </div>
+      </div>
+    </aside>
+    <div class="document">
+      <header class="header">
+        <a class="brand" href="#top"><span class="mark" aria-hidden="true"></span>{{brand}}</a>
+        <div class="reading-tools js-only" role="group" aria-label="{{reading}}">
+          <button type="button" data-mode="linear" aria-pressed="true">{{linear}}</button>
+          <button type="button" data-mode="slides" aria-pressed="false">{{slides}}</button>
+        </div>
+        {{languages}}
+        <button class="menu-toggle" type="button" aria-controls="sidebar" aria-expanded="false">{{menu}}</button>
+      </header>
+      <main id="main" tabindex="-1">
+        <div class="hero">
+          <div class="eyebrow">{{eyebrow}}</div>
+          <h1>{{title}}</h1>
+          <p>{{summary}}</p>
+        </div>
+        {{body}}
+        <nav class="pager" aria-label="{{pages}}">
+          <a data-prev>← {{previous}}</a>
+          <output aria-live="polite"></output>
+          <a data-next>{{next}} →</a>
+        </nav>
+        <footer><span>SEMANTIC ATLAS</span><a href="#top">{{top}} ↑</a></footer>
+      </main>
+    </div>
+  </div>
+  <script>{{scripts}}</script>
+</body>
+</html>

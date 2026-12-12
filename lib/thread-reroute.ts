@@ -463,6 +463,15 @@ export interface TelegramThreadRerouteRuntimePorts<
   getPromptTemplateCommands(): ReturnType<typeof PromptTemplates.getTelegramPromptTemplateCommands>;
   reservedCommandNames(): Set<string>;
   dispatchCommandOrPrompt(messages: TMessage[], ctx: TContext): Promise<void>;
+  /** Local operator surface for unroutable input; Threaded Mode never writes this into All. */
+  reportHeldRoutingInput?: (
+    ctx: TContext,
+    input: {
+      reason: "temporary-thread-unconfirmed";
+      updateIds: readonly number[];
+      forwarded: boolean;
+    },
+  ) => void;
 }
 
 type RecoverySource =
@@ -1982,6 +1991,7 @@ interface TelegramRerouteChooserPublicationContext<
   TCallbackQuery extends TelegramRoutedCallbackQuery,
 > {
   readonly deps: TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext>;
+  readonly reportHeldRoutingInput?: TelegramThreadRerouteRuntimePorts<TMessage, TContext>["reportHeldRoutingInput"];
   readonly captureTemporaryThreadAuthority: (
     ctx: TContext,
     extra?: () => boolean,
@@ -2029,7 +2039,9 @@ function createTelegramRerouteChooserPublication<
     getPromptTemplateCommands,
     moveAllTabSourceIntoTab,
     removePendingReroute,
+    reportHeldRoutingInput,
   } = context;
+  const notifiedHolds = new Set<string>();
   const implicitThreadCreations = new Map<
     string,
     {
@@ -2596,7 +2608,22 @@ function createTelegramRerouteChooserPublication<
         : [...messages];
     if (entry.phase !== "created" || !entry.target) {
       for (const input of held) Updates.reportTelegramUpdateDeferred(input);
-      deps.recordRuntimeEvent?.("routing", new Error(TELEGRAM_THREADED_ROUTING_UNAVAILABLE_ERROR), { phase: "temporary-thread-unconfirmed" });
+      deps.recordRuntimeEvent?.("routing", new Error(TELEGRAM_THREADED_ROUTING_UNAVAILABLE_ERROR), { phase: "temporary-thread-unconfirmed", updateIds: [...updateIds], forwarded: messages.some(Media.isTelegramForwardedMessage) });
+      // The input stays durably retained, but All is input-only: surface the hold locally so it is never silent.
+      try {
+        if (notifiedHolds.has(entry.token)) return true;
+        reportHeldRoutingInput?.(ctx, {
+          reason: "temporary-thread-unconfirmed",
+          updateIds: [...updateIds],
+          forwarded: messages.some(Media.isTelegramForwardedMessage),
+        });
+        if (notifiedHolds.size >= 256) notifiedHolds.delete(notifiedHolds.values().next().value!);
+        notifiedHolds.add(entry.token);
+      } catch (error) {
+        deps.recordRuntimeEvent?.("routing", error, {
+          phase: "temporary-thread-unconfirmed-notice",
+        });
+      }
       return true;
     }
     const target = entry.target;
@@ -3620,6 +3647,7 @@ export function createTelegramThreadRerouteRuntime<
     getPromptTemplateCommands,
     reservedCommandNames,
     dispatchCommandOrPrompt,
+    reportHeldRoutingInput,
   } = links;
   /** The command a chooser routes, read from its own source exactly as the root heading named it. */
   const getPendingRerouteCommandName = (
@@ -4268,6 +4296,7 @@ export function createTelegramThreadRerouteRuntime<
     getPromptTemplateCommands,
     moveAllTabSourceIntoTab,
     removePendingReroute,
+    reportHeldRoutingInput,
   });
   const {
     scheduleTemporaryThreadCleanup,

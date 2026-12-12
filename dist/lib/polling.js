@@ -154,14 +154,17 @@ export function createTelegramDurablePollingRuntimeAssembly(deps) {
     const controller = createTelegramPollingControllerRuntime({
         ...deps,
         appendUpdateBatch(updates, cursor) {
-            const result = deps.journal.appendBatch(updates, cursor);
+            const durableUpdates = deps.filterEphemeralUpdates
+                ? deps.filterEphemeralUpdates(updates)
+                : updates;
+            const result = deps.journal.appendBatch(durableUpdates, cursor);
             if (!deps.prepareUpdateBatch)
                 return result;
             // No await: an already-draining worker must not observe the new batch before preparation.
             try {
                 const included = new Set(result.nonExcludedUpdateIds);
                 let batch = [];
-                for (const update of updates) {
+                for (const update of durableUpdates) {
                     if (included.has(update.update_id))
                         batch.push(update);
                     else if (batch.length > 0) {
@@ -176,7 +179,7 @@ export function createTelegramDurablePollingRuntimeAssembly(deps) {
                 try {
                     deps.recordRuntimeEvent?.("polling", error, {
                         phase: "batch-preparation",
-                        updateCount: updates.length,
+                        updateCount: durableUpdates.length,
                     });
                 }
                 catch {
@@ -478,6 +481,7 @@ export function createTelegramThreadCapabilityOrchestration(deps) {
         lifecycle,
         getAllowedUserId: deps.getAllowedUserId,
         callApi: deps.callApi,
+        observeGroupVisibility: deps.observeGroupVisibility,
         topicTargetStore: deps.topicTargetStore,
         ownsLock: deps.ownsLock,
         isFollowerRegistered: deps.isFollowerRegistered,
@@ -505,6 +509,7 @@ export function createTelegramThreadCapabilityOrchestration(deps) {
             lifecycle,
             getAllowedUserId: deps.getAllowedUserId,
             callApi: deps.callApi,
+            observeGroupVisibility: deps.observeGroupVisibility,
             topicTargetStore: deps.topicTargetStore,
             isBusRuntimeEnabled: deps.isBusRuntimeEnabled,
             isTopicModeUnavailableError: deps.isTopicModeUnavailableError,
@@ -526,8 +531,10 @@ export function createTelegramThreadCapabilityOrchestration(deps) {
         }),
     };
 }
-async function readTelegramThreadCapability(deps) {
+async function readTelegramThreadCapability(deps, isCurrent) {
     const bot = await deps.callApi("getMe", {});
+    if (isCurrent())
+        deps.observeGroupVisibility?.(bot.can_read_all_group_messages === true);
     if (bot.has_topics_enabled === true)
         return true;
     if (bot.has_topics_enabled === false)
@@ -537,7 +544,7 @@ async function readTelegramThreadCapability(deps) {
 async function probeTelegramStartupThreadCapability(deps, isCurrent = () => true) {
     if (!isCurrent())
         return;
-    const threadModeEnabled = await readTelegramThreadCapability(deps);
+    const threadModeEnabled = await readTelegramThreadCapability(deps, isCurrent);
     if (!isCurrent())
         return;
     const nowMs = (deps.getNowMs ?? Date.now)();
@@ -963,7 +970,7 @@ export function createTelegramThreadCapabilityMonitor(deps) {
         let tracked;
         // A registered follower learns the capability from the leader's heartbeat instead of probing through the bus.
         const relayed = deps.ownsLock(ctx) ? undefined : deps.getRelayedThreadCapability?.();
-        tracked = (relayed !== undefined ? Promise.resolve(relayed) : readTelegramThreadCapability(deps))
+        tracked = (relayed !== undefined ? Promise.resolve(relayed) : readTelegramThreadCapability(deps, isCurrent))
             .then(async (threadModeEnabled) => {
             if (!isCurrent())
                 return;

@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 import * as Queue from "../lib/queue.ts";
 import { createTelegramLockRuntime, mutateTelegramRuntimeStateSection, readTelegramRuntimeState, TelegramRuntimeStateError } from "../lib/locks.ts";
 
@@ -35,6 +36,35 @@ import {
   registerTelegramStatusLineProvider,
   type TelegramRuntimeEvent,
 } from "../lib/status.ts";
+
+function readStatus(lines: string[]) {
+  const text = lines.join("\n");
+  assert.doesNotMatch(text, /^(?:---|\x60\x60\x60)/mu);
+  return parse(text);
+}
+
+test("AX status keeps opaque strings, empty-source turns and redaction boundaries", () => {
+  const state = {
+    pollingActive: false, pendingDispatch: false, compactionInProgress: false,
+    hasActiveTurn: true, activeSourceMessageIds: [], activeToolExecutions: 0, pendingModelSwitch: false,
+    queuedItems: [{ queueLane: "default" as const, content: "private input" }],
+    instanceThreadName: "no", busRole: "follower" as const,
+    localBus: { followerRegistered: false, leaderSocketPath: "private endpoint", secret: "private secret" },
+    recentRuntimeEvents: [{ at: 0, category: "test", message: "first\n---\nnext: false\u001b[0m",
+      details: { id: "0123", date: "2026-01-02", ok: false, value: null } }],
+  };
+  const brief = buildTelegramBridgeStatusLines(state);
+  assert.doesNotMatch(brief.join("\n"), /private|first/);
+  const full = buildTelegramBridgeStatusLines(state, { verbose: true });
+  assert.doesNotMatch(full.join("\n"), /private input|private secret|\u001b/u);
+  for (const version of ["1.1", "1.2"] as const) {
+    const doc = parse(full.join("\n"), { version });
+    assert.equal(doc.connection.instance, "no");
+    assert.equal(doc.execution.state, "active");
+    assert.equal(doc.local_bus.registered, false);
+    assert.deepEqual(doc.events.recent[0], { ...state.recentRuntimeEvents[0], at: new Date(0).toISOString() });
+  }
+});
 
 function createProjectionFixture() {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-runtime-projection-")), path = join(dir, "state.json");
@@ -926,11 +956,7 @@ test("Status runtime updates the status bar and exposes bridge lines", () => {
     events[0],
     "telegram:<accent>telegram</accent> <error>error</error>",
   );
-  assert.deepEqual(runtime.getStatusLines().slice(0, 3), [
-    "connection:",
-    "- bot: @demo_bot",
-    "- user: 7",
-  ]);
+  assert.deepEqual(readStatus(runtime.getStatusLines()).connection, { bot: "@demo_bot", user: 7, owner: "active here" });
 });
 
 test("Status lines expose polling and inbound-worker progress separately", () => {
@@ -993,49 +1019,24 @@ test("Status lines expose polling and inbound-worker progress separately", () =>
     recentRuntimeEvents: [],
   };
 
-  const compact = buildTelegramBridgeStatusLines(state);
-  assert.ok(compact.includes("- polling: running (persisting-journal)"));
-  assert.ok(
-    compact.includes(
-      "- inbound worker: blocked (depth=4, queued=2, foreign=1, deferred=1, retry=1, failed=1)",
-    ),
-  );
-
-  const diagnostic = buildTelegramBridgeStatusLines(state, { verbose: true });
-  assert.ok(diagnostic.includes("- phase: persisting-journal"));
-  assert.ok(diagnostic.includes("- current update id: 11"));
-  assert.ok(diagnostic.includes("inbound worker:"));
-  assert.ok(diagnostic.includes("- journal: entries=4, bytes=2048"));
-  assert.ok(
-    diagnostic.includes(
-      "- claims: queued=2, foreign-queued=1, deferred=1, unsettled=1",
-    ),
-  );
-  assert.ok(
-    diagnostic.includes(
-      "- queued semantic owner: instance=foreign-instance, pid=44, birth=44:start:foreign, session=2, acquisition=foreign-acquisition, liveness=unverifiable",
-    ),
-  );
-  assert.ok(
-    diagnostic.includes(
-      "- next retry: update=10, attempt=2, class=transport-failed at 1970-01-01T00:00:02.500Z",
-    ),
-  );
-  assert.ok(
-    diagnostic.includes(
-      "- terminal update: id=9, failure=failure-deadbeef, attempts=5, class=invalid-update at 1970-01-01T00:00:01.900Z",
-    ),
-  );
-  assert.ok(
-    diagnostic.includes("- terminal summary: Deterministic poison update."),
-  );
-  assert.equal(diagnostic.includes("- operator action:"), false);
-  assert.ok(diagnostic.includes("- blocked reason: execution"));
-  assert.ok(
-    diagnostic.includes(
-      "- last successful response: 1970-01-01T00:00:01.500Z (updates=2)",
-    ),
-  );
+  const compact = readStatus(buildTelegramBridgeStatusLines(state));
+  assert.deepEqual(compact.polling, { state: "running", phase: "persisting-journal" });
+  assert.equal(compact.inbound_worker.journal_entries, 4);
+  assert.equal(compact.inbound_worker.foreign_owner, undefined);
+  const diagnostic = readStatus(buildTelegramBridgeStatusLines(state, { verbose: true }));
+  assert.equal(diagnostic.polling.current_update_id, 11);
+  assert.equal(diagnostic.polling.last_response, "1970-01-01T00:00:01.500Z");
+  assert.equal(diagnostic.polling.response_updates, 2);
+  const worker = diagnostic.inbound_worker;
+  assert.equal(worker.current_update_id, 9);
+  assert.equal(worker.journal_bytes, 2048);
+  assert.equal(worker.blocked_reason, "execution");
+  assert.deepEqual([worker.queued, worker.foreign_queued, worker.deferred, worker.unsettled], [2, 1, 1, 1]);
+  assert.deepEqual(worker.foreign_owner, { instance: "foreign-instance", pid: 44, birth: "44:start:foreign",
+    session: 2, acquisition: "foreign-acquisition", liveness: "unverifiable" });
+  assert.deepEqual(worker.next_retry, { update_id: 10, attempt: 2, class: "transport-failed", at: "1970-01-01T00:00:02.500Z" });
+  assert.deepEqual(worker.terminal, { update_id: 9, failure: "failure-deadbeef", attempts: 5, class: "invalid-update",
+    at: "1970-01-01T00:00:01.900Z", summary: "Deterministic poison update." });
 });
 
 test("Status lines expose thread reconciliation state", () => {
@@ -1061,11 +1062,9 @@ test("Status lines expose thread reconciliation state", () => {
     recentRuntimeEvents: [],
   });
 
-  assert.ok(lines.includes("reconciliation:"));
-  assert.ok(
-    lines.includes("- phase: cleanup-required event=cleanup-required epoch=3"),
-  );
-  assert.ok(lines.includes("- counts: pending=1, sync=2, cleanup=1"));
+  assert.deepEqual(readStatus(lines).reconciliation, {
+    phase: "cleanup-required", event: "cleanup-required", epoch: 3, pending: 1, sync: 2, cleanup: 1,
+  });
 });
 
 test("Status runtime propagates status update failures to safety wrappers", () => {
@@ -1339,25 +1338,14 @@ test("Bridge status runtime builds status state from live ports", () => {
     events[0],
     "telegram:<accent>telegram</accent> <success>connected</success>",
   );
-  assert.deepEqual(runtime.getStatusLines(), [
-    "connection:",
-    "- bot: @demo_bot",
-    "- profile: default",
-    "- user: 7",
-    "- owner: active here",
-    "",
-    "health:",
-    "- polling: running",
-    "- state: pending dispatch",
-    "- queued turns: 1 (control=1, priority=0, default=0)",
-    "- active tools: 3",
-    "- pending model switch: yes",
-    "",
-    "diagnostics:",
-    "- state: ~/.pi/agent/tmp/pi-telegram/state.json",
-    "- logs: ~/.pi/agent/tmp/pi-telegram/logs.jsonl",
-    "- full dump: /telegram-status --debug",
-  ]);
+  const report = readStatus(runtime.getStatusLines());
+  assert.deepEqual(report.connection, { bot: "@demo_bot", profile: "default", user: 7, owner: "active here" });
+  assert.equal(report.polling.state, "running");
+  assert.equal(report.execution.state, "pending dispatch");
+  assert.equal(report.execution.active_tools, 3);
+  assert.equal(report.execution.pending_model_switch, true);
+  assert.equal(report.queue.lanes.control, 1);
+  assert.equal(report.diagnostics.full, "/telegram-status full");
 });
 
 test("Bridge status lines retain the named profile with shared diagnostic paths", () => {
@@ -1372,9 +1360,10 @@ test("Bridge status lines retain the named profile with shared diagnostic paths"
     queuedItems: [],
     recentRuntimeEvents: [],
   });
-  assert.ok(lines.includes("- profile: work"));
-  assert.ok(lines.includes("- state: ~/.pi/agent/tmp/pi-telegram/state.json"));
-  assert.ok(lines.includes("- logs: ~/.pi/agent/tmp/pi-telegram/logs.jsonl"));
+  const report = readStatus(lines);
+  assert.equal(report.connection.profile, "work");
+  assert.equal(report.diagnostics.state, "~/.pi/agent/tmp/pi-telegram/state.json");
+  assert.equal(report.diagnostics.logs, "~/.pi/agent/tmp/pi-telegram/logs.jsonl");
 });
 
 test("Bridge status lines distinguish unknown bot identity from missing config", () => {
@@ -1389,23 +1378,11 @@ test("Bridge status lines distinguish unknown bot identity from missing config",
     queuedItems: [],
     recentRuntimeEvents: [],
   };
-  assert.equal(
-    buildTelegramBridgeStatusLines({ ...base, hasBotToken: true })[1],
-    "- bot: unknown",
-  );
-  assert.equal(
-    buildTelegramBridgeStatusLines({ ...base, hasBotToken: false })[1],
-    "- bot: not configured",
-  );
-  assert.equal(
-    buildTelegramBridgeStatusLines({
-      ...base,
-      hasBotToken: false,
-      botTokenDiagnostic:
-        "Telegram bot token environment variable WORK_BOT_TOKEN is not set.",
-    })[1],
-    "- bot: Telegram bot token environment variable WORK_BOT_TOKEN is not set.",
-  );
+  for (const [hasBotToken, botTokenDiagnostic, bot] of [
+    [true, undefined, "unknown"], [false, undefined, "not configured"], [false, "Missing variable", "Missing variable"],
+  ] as const) {
+    assert.equal(readStatus(buildTelegramBridgeStatusLines({ ...base, hasBotToken, botTokenDiagnostic })).connection.bot, bot);
+  }
 });
 
 test("Bridge status honors caller-resolved token availability and diagnostics", () => {
@@ -1436,13 +1413,8 @@ test("Bridge status honors caller-resolved token availability and diagnostics", 
     },
   });
   assert.equal(rendered[0], "telegram not configured");
-  assert.ok(
-    runtime
-      .getStatusLines()
-      .includes(
-        "- bot: Telegram bot token environment variable PI_TELEGRAM_TEST_MISSING_TOKEN is not set.",
-      ),
-  );
+  assert.equal(readStatus(runtime.getStatusLines()).connection.bot,
+    "Telegram bot token environment variable PI_TELEGRAM_TEST_MISSING_TOKEN is not set.");
 });
 
 test("Bridge status falls back to raw token presence without a resolved flag", () => {
@@ -1491,20 +1463,10 @@ test("Bridge status lines include role, instance, and protocol identity", () => 
     queuedItems: [],
     recentRuntimeEvents: [],
   };
-  const lines = buildTelegramBridgeStatusLines(state);
-
-  assert.deepEqual(lines.slice(0, 5), [
-    "connection:",
-    "- bot: @demo_bot",
-    "- user: 42",
-    "- role: leader",
-    "- instance: A-identity",
-  ]);
-  assert.ok(
-    buildTelegramBridgeStatusLines(state, { verbose: true }).includes(
-      "- bus protocol=v1 build=0.28.0 capabilities=none",
-    ),
-  );
+  const compact = readStatus(buildTelegramBridgeStatusLines(state));
+  assert.deepEqual(compact.connection, { bot: "@demo_bot", user: 42, role: "leader", instance: "A-identity" });
+  assert.deepEqual(readStatus(buildTelegramBridgeStatusLines(state, { verbose: true })).connection.protocol,
+    { version: 1, build: "0.28.0", capabilities: [] });
 });
 
 test("Bridge status lines include sync slice diagnostics", () => {
@@ -1535,9 +1497,10 @@ test("Bridge status lines include sync slice diagnostics", () => {
     },
     { verbose: true },
   );
-  assert.ok(lines.includes("sync:"));
-  assert.ok(lines.includes("- topic-state: fresh reconcile=topic-lifecycle"));
-  assert.ok(lines.includes("- transport-health: suspect reason=rate limited"));
+  assert.deepEqual(readStatus(lines).sync, {
+    "topic-state": { status: "fresh", reconcile: "topic-lifecycle" },
+    "transport-health": { status: "suspect", reason: "rate limited" },
+  });
 });
 
 test("Bridge status lines include bot thread capability diagnostics", () => {
@@ -1558,9 +1521,9 @@ test("Bridge status lines include bot thread capability diagnostics", () => {
     },
     { verbose: true },
   );
-  assert.ok(
-    lines.includes("- thread mode: disabled reconcile=thread-mode-unavailable"),
-  );
+  const { connection } = readStatus(lines);
+  assert.equal(connection.thread_mode, "disabled");
+  assert.equal(connection.reconcile, "thread-mode-unavailable");
 });
 
 test("Bridge status lines include topic binding diagnostics", () => {
@@ -1619,27 +1582,17 @@ test("Bridge status lines include topic binding diagnostics", () => {
     },
     { verbose: true },
   );
-  assert.deepEqual(lines.slice(18, 21), [
-    "topics:",
-    "- active bindings: instances=1, targets=2",
-    "- duplicate inst-a: 2 active threads Beacon target 42:10, Cedar target 42:11",
-  ]);
-  assert.ok(
-    lines.includes(
-      "- Beacon target 42:10 sync=open observed=1970-01-01T00:00:01.000Z probed=1970-01-01T00:00:02.000Z reconcile=leader-startup-probe",
-    ),
-  );
-  assert.ok(lines.includes("- Cedar target 42:11"));
-  assert.ok(
-    lines.includes(
-      "- reservation [A] target 42:9 reason=previous-process-still-probes-alive instance=old-leader reconcile=leader-topic-previous-instance-still-live",
-    ),
-  );
-  assert.ok(
-    lines.includes(
-      "- sync [D] target 42:8 sync=closed observed=1970-01-01T00:00:03.000Z instance=closed-inst reconcile=mark-stale",
-    ),
-  );
+  const { threads } = readStatus(lines);
+  assert.equal(threads.instances, 1);
+  assert.equal(threads.targets, 2);
+  assert.deepEqual(threads.duplicates, [{ instance: "inst-a", count: 2 }]);
+  assert.equal(threads.active[0].observed, "1970-01-01T00:00:01.000Z");
+  assert.equal(threads.active[0].probed, "1970-01-01T00:00:02.000Z");
+  assert.equal(threads.active[0].reconcile, "leader-startup-probe");
+  assert.equal(threads.active[1].target.thread_id, 11);
+  assert.equal(threads.reservations[0].reason, "previous-process-still-probes-alive");
+  assert.equal(threads.observations[0].sync, "closed");
+  assert.equal(threads.sync_issues, 1);
 });
 
 test("Bridge status lines include bus follower diagnostics when present", () => {
@@ -1674,12 +1627,10 @@ test("Bridge status lines include bus follower diagnostics when present", () => 
     },
     { verbose: true },
   );
-  assert.deepEqual(lines.slice(19, 24), [
-    "bus:",
-    "- followers: 2",
-    "- inst-a: Ember heartbeat 1s ago target -1007:42 /repo/a protocol=v1 build=0.28.1 capabilities=none",
-    "- inst-b: heartbeat 8s ago",
-    "",
+  assert.deepEqual(readStatus(lines).followers, [
+    { instance: "inst-a", name: "Ember", heartbeat_age_s: 1, target: { chat_id: -1007, thread_id: 42 },
+      cwd: "/repo/a", protocol: { version: 1, build: "0.28.1", capabilities: [] } },
+    { instance: "inst-b", heartbeat_age_s: 8 },
   ]);
 });
 
@@ -1712,36 +1663,25 @@ test("Bridge status lines include local bus diagnostics", () => {
     },
     { verbose: true },
   );
-  assert.ok(lines.includes("local bus:"));
-  assert.ok(
-    lines.includes(
-      "- follower registered: yes Boreal target 42:9 protocol=v1 build=0.28.0 capabilities=durable-follower-admission-v1",
-    ),
-  );
-  assert.ok(
-    lines.includes(
-      "- leader endpoint [pipe]: \\\\.\\pipe\\pi-telegram-demo-bus",
-    ),
-  );
-  assert.ok(
-    lines.includes(
-      "- follower endpoint [pipe]: \\\\.\\pipe\\pi-telegram-demo-follower",
-    ),
-  );
+  const { local_bus: bus } = readStatus(lines);
+  assert.equal(bus.registered, true);
+  assert.equal(bus.name, "Boreal");
+  assert.deepEqual(bus.target, { chat_id: 42, thread_id: 9 });
+  assert.deepEqual(bus.leader_protocol.capabilities, ["durable-follower-admission-v1"]);
+  assert.equal(bus.leader_endpoint, String.raw`\\.\pipe\pi-telegram-demo-bus`);
+  assert.equal(bus.follower_endpoint, String.raw`\\.\pipe\pi-telegram-demo-follower`);
 });
 
-test("Bridge status counts Steer without changing legacy empty-lane copy", () => {
+test("Bridge status counts Steer and omits empty lane detail in summary", () => {
   const state = {
     pollingActive: false, pendingDispatch: false, compactionInProgress: false,
     activeToolExecutions: 0, pendingModelSwitch: false,
     queuedItems: [{ queueLane: "steer" as const }, { queueLane: "priority" as const }],
     recentRuntimeEvents: [],
   };
-  assert.ok(buildTelegramBridgeStatusLines(state).includes(
-    "- queued turns: 2 (control=0, steer=1, priority=1, default=0)"));
-  assert.ok(buildTelegramBridgeStatusLines(state, { verbose: true }).includes(
-    "- lanes: control=0, steer=1, priority=1, default=0"));
-  assert.ok(!buildTelegramBridgeStatusLines({ ...state, queuedItems: [] }).join("\n").includes("steer="));
+  for (const verbose of [false, true]) assert.deepEqual(readStatus(buildTelegramBridgeStatusLines(state, { verbose })).queue,
+    { total: 2, lanes: { control: 0, steer: 1, priority: 1, default: 0 } });
+  assert.deepEqual(readStatus(buildTelegramBridgeStatusLines({ ...state, queuedItems: [] })).queue, { total: 0 });
 });
 
 test("Bridge status lines include queue lanes and recent runtime events", () => {
@@ -1768,30 +1708,12 @@ test("Bridge status lines include queue lanes and recent runtime events", () => 
     },
     { verbose: true },
   );
-  assert.deepEqual(lines, [
-    "connection:",
-    "- bot: @demo_bot",
-    "- allowed user: 42",
-    "",
-    "polling:",
-    "- state: running",
-    "- last update id: 100",
-    "",
-    "execution:",
-    "- active turn: 7,8",
-    "- pending dispatch: yes",
-    "- compaction: idle",
-    "- active tools: 2",
-    "- pending model switch: yes",
-    "",
-    "queue:",
-    "- queued turns: 4",
-    "- lanes: control=1, priority=1, default=2",
-    "",
-    "recent runtime events:",
-    "- summary: api:sendMessage=1",
-    "- 1970-01-01T00:00:00.001Z api:sendMessage: rate limited",
-  ]);
+  const report = readStatus(lines);
+  assert.deepEqual(report.execution.source_message_ids, [7, 8]);
+  assert.equal(report.execution.pending_dispatch, true);
+  assert.equal(report.polling.last_update_id, 100);
+  assert.deepEqual(report.queue, { total: 4, lanes: { control: 1, steer: 0, priority: 1, default: 2 } });
+  assert.equal(report.events.recent[0].message, "rate limited");
 });
 
 test("Status HTML builder binds active model lookup", () => {
@@ -1934,21 +1856,13 @@ test("Status HTML reports compaction before generic active state", () => {
 });
 
 test("Runtime event lines render the recent-event ring newest first", () => {
-  assert.deepEqual(buildTelegramRuntimeEventLines([]), [
-    "recent runtime events: none",
-  ]);
-  assert.deepEqual(
-    buildTelegramRuntimeEventLines([
-      { at: 0, category: "poll", message: "started" },
-      { at: 1000, category: "api:sendMessage", message: "rate limited" },
-    ]),
-    [
-      "recent runtime events:",
-      "- summary: api:sendMessage=1, poll=1",
-      "- 1970-01-01T00:00:01.000Z api:sendMessage: rate limited",
-      "- 1970-01-01T00:00:00.000Z poll: started",
-    ],
-  );
+  assert.deepEqual(readStatus(buildTelegramRuntimeEventLines([])), { summary: {}, recent: [] });
+  const result = readStatus(buildTelegramRuntimeEventLines([
+    { at: 0, category: "poll", message: "started" },
+    { at: 1000, category: "api:sendMessage", message: "rate limited" },
+  ]));
+  assert.deepEqual(result.summary, { "api:sendMessage": 1, poll: 1 });
+  assert.deepEqual(result.recent.map((event: { message: string }) => event.message), ["rate limited", "started"]);
 });
 
 test("Structured runtime event recording redacts messages and details", () => {
@@ -1974,11 +1888,10 @@ test("Structured runtime event recording redacts messages and details", () => {
       },
     },
   ]);
-  assert.deepEqual(buildTelegramRuntimeEventLines(events), [
-    "recent runtime events:",
-    "- summary: api:sendMessage=1",
-    '- 1970-01-01T00:00:01.000Z api:sendMessage: token <redacted-token> failed (token="<redacted-token>", retryable=true)',
-  ]);
+  const result = readStatus(buildTelegramRuntimeEventLines(events));
+  assert.deepEqual(result.summary, { "api:sendMessage": 1 });
+  assert.deepEqual(result.recent[0].details, events[0]!.details);
+  assert.doesNotMatch(JSON.stringify(result), /123:abc/);
 });
 
 test("Runtime event recording bounds messages and string details", () => {

@@ -4008,6 +4008,12 @@ export function createTelegramTopicTargetStore(options) {
         list() {
             return Array.from(records.values()).map(cloneRecord);
         },
+        /** Active Thread targets only: a passive read for outbound destination authorization. */
+        listActiveTargets() {
+            return Array.from(records.values())
+                .filter((record) => record.status === "active")
+                .map((record) => ({ ...record.target }));
+        },
         getFollowerRecoveryHintByTarget(target) {
             const hint = followerRecoveryHints.get(getTargetRecoveryHintKey(target));
             return hint ? { ...hint } : undefined;

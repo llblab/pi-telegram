@@ -2201,6 +2201,21 @@ test("A dispatched guest is inspection-only and stale Skip callbacks retain its 
   assert.equal(fixture.toasts.at(-1), "Queue item is protected");
 });
 
+test("Group queue controls handle negative chat IDs without changing a same-ID private prompt", async () => {
+  const dm = createSteerMenuPrompt();
+  const group = createSteerMenuPrompt({ chatId: -7, surface: "group", queueOrder: 2, laneOrder: 2 });
+  const fixture = createSteerMenuFixture(dm);
+  fixture.setQueuedItems([dm, group]);
+  await fixture.click("queue:pick:-7:10");
+  assert.match(JSON.stringify(fixture.markup.at(-1)), /queue:lane-set:-7:10:priority/);
+  await fixture.click("queue:lane-set:-7:10:priority");
+  await fixture.click("queue:skip-set:-7:10:skip");
+  const next = fixture.getQueuedItems().find(item => item.chatId === -7) as Queue.PendingTelegramTurn;
+  assert.equal(next.queueLane, "priority");
+  assert.equal(next.reactionSuppressionEmoji, "👎");
+  assert.ok(fixture.getQueuedItems().includes(dm));
+});
+
 test("Steer menu selectors change only their axis and retain FIFO identity", async () => {
   const fixture = createSteerMenuFixture(createSteerMenuPrompt());
   await fixture.click("queue:lane-set:1:10:steer");

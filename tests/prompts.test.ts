@@ -152,18 +152,16 @@ test("Prompt helpers keep local prompts on compact safety guidance only", () => 
   assert.match(result, /Telegram session connected/);
   assert.match(result, /connectivity alone is not user intent/);
   assert.match(result, /`telegram-bridge`/);
-  assert.match(result, /`show-me`/);
-  assert.match(result, /`generated-control-surface`/);
   assert.match(result, /`generative-apps`/);
-  assert.match(result, /bundled Skills in routing order/);
+  assert.match(result, /available Skills in routing order/);
   assert.match(result, /`telegram-bridge` for the transport and turn protocol/);
   assert.match(
     result,
-    /`show-me` when a user needs a truthful visual explanation of work or behavior/,
+    /`semantic-atlas` if available for explanations/,
   );
   assert.match(
     result,
-    /`generated-control-surface` when contextual controls materially shorten feedback/,
+    /including contextual controls when they materially shorten feedback/,
   );
   assert.match(
     result,
@@ -227,7 +225,7 @@ test("Prompt helpers add full Telegram-turn guidance for Telegram prompts", () =
   );
   assert.match(
     defaultSystemPrompt,
-    /Follow the applicable bundled Telegram Skills in routing order/,
+    /Follow the applicable Skills in routing order/,
   );
   assert.match(defaultSystemPrompt, /load only missing instructions/);
   assert.doesNotMatch(defaultSystemPrompt, /telegram_help/);
@@ -416,7 +414,7 @@ test("Prompt sections carry the connected bridge guidance without forcing a syst
   const telegramEvent = createSectionsEvent("  [telegram] hello");
   const telegramResult = await hook(telegramEvent, "ctx");
   assert.deepEqual(telegramResult, { message: { customType: "telegram-turn", display: false,
-    content: "[tg-turn] The current user message came from Telegram. Follow the applicable bundled Telegram Skills in routing order; load only missing instructions." } });
+    content: "[tg-turn] The current user message came from Telegram. Follow the applicable Skills in routing order; load only missing instructions." } });
   assert.equal(getSections(telegramEvent).telegram, localSection);
 
   const customEvent = createSectionsEvent("[telegram] stale", {}, { messageType: "custom" });

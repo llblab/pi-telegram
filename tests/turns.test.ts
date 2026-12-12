@@ -1162,6 +1162,15 @@ test("Turn helpers update matching queued prompt items only", () => {
     ((result.items[1] as typeof prompt).content[0] as { text: string }).text,
     "[telegram] edited",
   );
+  for (const [chatId, pendingDispatch, steerAttempted] of [[100, false, false], [99, true, false], [99, false, true]] as const) {
+    const item = { ...prompt, steerAttempted: steerAttempted ? true as const : undefined };
+    const guarded = updateQueuedTelegramPromptTurnText({
+      items: [item], sourceMessageId: 10, source: { chatId }, pendingDispatch,
+      telegramPrefix: "[telegram]", rawText: "not editable",
+    });
+    assert.equal(guarded.changed, false);
+    assert.equal(guarded.items[0], item);
+  }
   const unchanged = updateQueuedTelegramPromptTurnText({
     items: [control, prompt],
     sourceMessageId: 12,

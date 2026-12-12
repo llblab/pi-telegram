@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { withoutTelegramTurnReplyAnchor } from "./turns.js";
-import { createTelegramUserPairingRuntime, getTelegramAuthorizationState, } from "./config.js";
+import { createTelegramUserPairingRuntime, evaluateTelegramSenderAccess, getTelegramAuthorizationState, } from "./config.js";
 import { TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_VERSION, areTelegramUpdateJournalQueueOwnersEqual, createTelegramUpdateJournalEntryDigest, doesTelegramJournalUpdateNameThread, isTelegramJournalLoneCallbackUpdate, getTelegramUpdateJournalBindingPath, isTelegramUpdateJournalLegacyFamilyVersion, isTelegramUpdateJournalQueueOwnerProcess, parseTelegramUpdateJournalQueueOwner, } from "./journal.js";
 import { isPiStaleContextError } from "./pi.js";
 import { areTelegramQueueAdmissionReceiptsEqual, createTelegramQueueHandoff, removeTelegramQueueItemByReceipt, } from "./queue.js";
@@ -63,6 +63,7 @@ function getTelegramQueueReactionTransition(oldReactions, newReactions) {
 }
 export function getTelegramTopicLifecycleUpdate(message) {
     if (!message ||
+        message.chat.type !== "private" ||
         typeof message.chat.id !== "number" ||
         typeof message.message_thread_id !== "number") {
         return undefined;
@@ -89,7 +90,7 @@ export function getTelegramMessageTarget(message) {
         ? createTelegramThreadTarget(message.chat.id, message.message_thread_id)
         : createTelegramPrivateTarget(message.chat.id);
 }
-export function getAuthorizedTelegramCallbackQuery(update, allowedUserId) {
+export function getAuthorizedTelegramCallbackQuery(update, allowedUserId, access) {
     const query = update.callback_query;
     if (!query || query.from.is_bot)
         return undefined;
@@ -98,20 +99,34 @@ export function getAuthorizedTelegramCallbackQuery(update, allowedUserId) {
         return undefined;
     if (message.chat.type === "private")
         return query;
-    return query.from.id === allowedUserId ? query : undefined;
+    const decision = evaluateTelegramSenderAccess({
+        surface: "group",
+        userId: query.from.id,
+        chatId: message.chat.id,
+        allowedUserId,
+        access,
+    });
+    return decision.kind === "allow" ? query : undefined;
 }
-function authorizeTelegramHumanMessage(message, allowedUserId) {
+function authorizeTelegramHumanMessage(message, allowedUserId, access) {
     if (!message || !message.from || message.from.is_bot)
         return undefined;
     if (message.chat.type === "private")
         return message;
-    return message.from.id === allowedUserId ? message : undefined;
+    const decision = evaluateTelegramSenderAccess({
+        surface: "group",
+        userId: message.from.id,
+        chatId: message.chat.id,
+        allowedUserId,
+        access,
+    });
+    return decision.kind === "allow" ? message : undefined;
 }
-export function getAuthorizedTelegramMessage(update, allowedUserId) {
-    return authorizeTelegramHumanMessage(update.message, allowedUserId);
+export function getAuthorizedTelegramMessage(update, allowedUserId, access) {
+    return authorizeTelegramHumanMessage(update.message, allowedUserId, access);
 }
-export function getAuthorizedTelegramEditedMessage(update, allowedUserId) {
-    return authorizeTelegramHumanMessage(update.edited_message, allowedUserId);
+export function getAuthorizedTelegramEditedMessage(update, allowedUserId, access) {
+    return authorizeTelegramHumanMessage(update.edited_message, allowedUserId, access);
 }
 export function getAuthorizedTelegramGuestMessage(update) {
     const guestMessage = update.guest_message;
@@ -119,6 +134,42 @@ export function getAuthorizedTelegramGuestMessage(update) {
         return undefined;
     }
     return guestMessage;
+}
+/** Evaluates sender access for an inbound message, guest query, or callback against profile access lists. */
+export function evaluateTelegramUpdateAccess(update, allowedUserId, access) {
+    const query = update.callback_query;
+    if (query && !query.from.is_bot && query.message) {
+        const surface = query.message.chat.type === "private" ? "private" : "group";
+        return evaluateTelegramSenderAccess({
+            surface,
+            userId: query.from.id,
+            chatId: query.message.chat.id,
+            allowedUserId,
+            access,
+        });
+    }
+    const message = update.message ?? update.edited_message;
+    if (message?.from && !message.from.is_bot) {
+        const surface = message.chat.type === "private" ? "private" : "group";
+        return evaluateTelegramSenderAccess({
+            surface,
+            userId: message.from.id,
+            chatId: message.chat.id,
+            allowedUserId,
+            access,
+        });
+    }
+    const guestMessage = getAuthorizedTelegramGuestMessage(update);
+    if (guestMessage?.from) {
+        return evaluateTelegramSenderAccess({
+            surface: "guest",
+            userId: guestMessage.from.id,
+            chatId: guestMessage.chat.id,
+            allowedUserId,
+            access,
+        });
+    }
+    return undefined;
 }
 class TelegramForeignUpdateSettlementError extends Error {
     settlement;
@@ -478,7 +529,7 @@ export function reportTelegramQueueAdmission(values, receipts) {
         report.binding.report(report.outcome);
     return true;
 }
-export function buildTelegramUpdateFlowAction(update, allowedUserId) {
+export function buildTelegramUpdateFlowAction(update, allowedUserId, access) {
     // Business chats are independent from bot chats even when chat/message IDs coincide.
     // Raw handlers may own that namespace; the default DM runtime has no deletion authority.
     if (update.deleted_business_messages !== undefined)
@@ -490,36 +541,52 @@ export function buildTelegramUpdateFlowAction(update, allowedUserId) {
     if (topicLifecycle) {
         return { kind: "topic-lifecycle", lifecycle: topicLifecycle };
     }
-    const query = getAuthorizedTelegramCallbackQuery(update, allowedUserId);
+    const query = getAuthorizedTelegramCallbackQuery(update, allowedUserId, access);
     if (query) {
+        const isPrivate = query.message?.chat.type === "private";
         return {
             kind: "callback",
             query: query,
-            authorization: getTelegramAuthorizationState(query.from.id, allowedUserId),
+            authorization: isPrivate
+                ? getTelegramAuthorizationState(query.from.id, allowedUserId)
+                : { kind: "allow" },
         };
     }
-    const message = getAuthorizedTelegramMessage(update, allowedUserId);
+    const message = getAuthorizedTelegramMessage(update, allowedUserId, access);
     if (message?.from) {
+        const isPrivate = message.chat.type === "private";
         return {
             kind: "message",
             message: message,
-            authorization: getTelegramAuthorizationState(message.from.id, allowedUserId),
+            authorization: isPrivate
+                ? getTelegramAuthorizationState(message.from.id, allowedUserId)
+                : { kind: "allow" },
         };
     }
-    const editedMessage = getAuthorizedTelegramEditedMessage(update, allowedUserId);
+    const editedMessage = getAuthorizedTelegramEditedMessage(update, allowedUserId, access);
     if (editedMessage?.from) {
+        const isPrivate = editedMessage.chat.type === "private";
         return {
             kind: "edited-message",
             message: editedMessage,
-            authorization: getTelegramAuthorizationState(editedMessage.from.id, allowedUserId),
+            authorization: isPrivate
+                ? getTelegramAuthorizationState(editedMessage.from.id, allowedUserId)
+                : { kind: "allow" },
         };
     }
     const guestMessage = getAuthorizedTelegramGuestMessage(update);
     if (guestMessage?.from) {
+        const guestDecision = evaluateTelegramSenderAccess({
+            surface: "guest",
+            userId: guestMessage.from.id,
+            chatId: guestMessage.chat.id,
+            allowedUserId,
+            access,
+        });
         return {
             kind: "guest",
             guestMessage: guestMessage,
-            authorization: getTelegramAuthorizationState(guestMessage.from.id, allowedUserId),
+            authorization: guestDecision.kind === "allow" ? { kind: "allow" } : { kind: "deny" },
         };
     }
     return { kind: "ignore" };
@@ -565,8 +632,8 @@ export function buildTelegramUpdateExecutionPlan(action) {
             };
     }
 }
-export function buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId) {
-    return buildTelegramUpdateExecutionPlan(buildTelegramUpdateFlowAction(update, allowedUserId));
+export function buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId, access) {
+    return buildTelegramUpdateExecutionPlan(buildTelegramUpdateFlowAction(update, allowedUserId, access));
 }
 /** The fleeting toast and the in-chat notice are separate copy, each written in its own form. */
 const TELEGRAM_UNAUTHORIZED_DENIAL_TOAST = "Access denied";
@@ -642,15 +709,16 @@ function getForeignTelegramTargetOwnership(target, deps) {
         ? ownership
         : undefined;
 }
-export async function executeTelegramUpdate(update, allowedUserId, deps) {
+export async function executeTelegramUpdate(update, allowedUserId, deps, access) {
     const runtimeDeps = update[TELEGRAM_INTERNAL_AGENT_MESSAGE]
         ? { ...deps, getMessageOwnership: undefined, handleAuthorizedTelegramDeliveryReply: undefined }
         : deps;
-    await executeTelegramUpdatePlan(buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId), runtimeDeps);
+    await executeTelegramUpdatePlan(buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId, access), runtimeDeps);
 }
 export function createTelegramPairedUpdateRuntime(deps) {
     return createTelegramUpdateRuntime({
         getAllowedUserId: deps.getAllowedUserId,
+        getProfileAccess: deps.getProfileAccess,
         getCurrentInstanceId: deps.getCurrentInstanceId,
         getMessageOwnership: deps.getMessageOwnership,
         getTargetOwnership: deps.getTargetOwnership,
@@ -716,7 +784,7 @@ export function createTelegramUpdateRuntime(deps) {
             handleAuthorizedTelegramEditedMessage: deps.handleAuthorizedTelegramEditedMessage,
             handleAuthorizedTelegramGuestMessage: deps.handleAuthorizedTelegramGuestMessage,
             handleUnboundTelegramTopicMessage: deps.handleUnboundTelegramTopicMessage,
-        }),
+        }, deps.getProfileAccess?.()),
     };
 }
 export async function handleAuthorizedTelegramReactionUpdate(reactionUpdate, deps) {
@@ -751,10 +819,13 @@ export async function handleAuthorizedTelegramReactionUpdate(reactionUpdate, dep
     if (!reactionTransition)
         return;
     deps.assertExecutionCurrent?.();
-    await deps.flushPendingMediaGroupMessage?.(reactionUpdate.message_id);
-    deps.assertExecutionCurrent?.();
-    await deps.flushPendingTextGroupMessage?.(reactionUpdate.message_id);
-    deps.assertExecutionCurrent?.();
+    // Group requests never enter the private media/text coalescers, whose IDs are chat-local.
+    if (reactionUpdate.chat.type === "private") {
+        await deps.flushPendingMediaGroupMessage?.(reactionUpdate.message_id);
+        deps.assertExecutionCurrent?.();
+        await deps.flushPendingTextGroupMessage?.(reactionUpdate.message_id);
+        deps.assertExecutionCurrent?.();
+    }
     deps.applyQueuedTelegramTurnReactionByMessageId(reactionUpdate.message_id, reactionTransition, deps.ctx, reactionScope);
 }
 export async function executeTelegramUpdatePlan(plan, deps) {
@@ -940,6 +1011,7 @@ export async function executeTelegramUpdatePlan(plan, deps) {
             return;
         }
         if (plan.kind === "message" &&
+            plan.message.chat.type === "private" &&
             messageTarget?.threadId != null &&
             deps.handleUnboundTelegramTopicMessage) {
             assertExecutionCurrent();
@@ -4092,15 +4164,25 @@ function getOrCreateUpdateHandlerRegistry() {
     const existing = g[UPDATE_HANDLER_REGISTRY_KEY];
     if (isValidV1UpdateHandlerRegistry(existing))
         return existing;
-    const handlers = new Set();
+    const handlers = new Map();
     const registry = {
         version: 1,
-        add(handler) {
-            handlers.add(handler);
-            return () => handlers.delete(handler);
+        add(handler, options) {
+            const ids = options?.groupChatIds;
+            if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id >= 0)))
+                throw new TypeError("groupChatIds requires negative group chat IDs.");
+            const interest = ids === undefined ? undefined : new Set(ids);
+            handlers.set(handler, interest);
+            return () => { if (handlers.get(handler) === interest)
+                handlers.delete(handler); };
         },
         async dispatch(update, execution) {
-            for (const handler of handlers) {
+            const carrier = update;
+            const chat = (carrier?.message ?? carrier?.edited_message)?.chat;
+            const group = chat?.type === "group" || chat?.type === "supergroup";
+            for (const [handler, ids] of handlers) {
+                if (group && ids && (chat.id === undefined || !ids.has(chat.id)))
+                    continue;
                 execution?.assertCurrent();
                 try {
                     const result = await handler(update, execution);
@@ -4112,6 +4194,12 @@ function getOrCreateUpdateHandlerRegistry() {
                 }
             }
             return "pass";
+        },
+        wantsGroupMessages(chatId) {
+            for (const ids of handlers.values())
+                if (!ids || ids.has(chatId))
+                    return true;
+            return false;
         },
     };
     g[UPDATE_HANDLER_REGISTRY_KEY] = registry;
@@ -5489,12 +5577,16 @@ export function createTelegramUpdateAdmissionRuntimeAssembly(deps) {
     return { owner, ...lifecycle };
 }
 /**
+ * Without groupChatIds, registration also retains background group traffic in the journal.
  * Register a handler that runs before pi-telegram routes a Telegram update
  * through its built-in handlers.
  *
  * This is the low-level public surface for extensions that share the same bot
  * and Pi process with pi-telegram.
  */
-export function registerTelegramUpdateHandler(handler) {
-    return getOrCreateUpdateHandlerRegistry().add(handler);
+export function registerTelegramUpdateHandler(handler, options) {
+    const registry = getOrCreateUpdateHandlerRegistry();
+    if (options?.groupChatIds !== undefined && !registry.wantsGroupMessages)
+        throw new Error("This Telegram update registry cannot scope group messages.");
+    return registry.add(handler, options);
 }

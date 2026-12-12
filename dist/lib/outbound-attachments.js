@@ -84,6 +84,27 @@ export async function captureTelegramArtifactSource(path, maxBytes = TELEGRAM_AR
         throw new TelegramArtifactSourceError("source-unavailable", { cause });
     }
 }
+/** A refused destination is an actionable refusal, not a redacted transport outcome. */
+export class TelegramOutboundTargetNotAuthorizedError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "TelegramOutboundTargetNotAuthorizedError";
+    }
+}
+export function assertTelegramOutboundTargetAuthorized(verdict) {
+    if (!verdict || verdict.allowed)
+        return;
+    throw new TelegramOutboundTargetNotAuthorizedError(verdict.message);
+}
+/**
+ * A registered delivery tool must never run without destination authorization:
+ * a missing port is a wiring defect, not permission to trust a model-supplied chat ID.
+ */
+function requireTelegramOutboundTargetAuthorization(ports) {
+    if (typeof ports.authorizeTarget !== "function") {
+        throw new Error("Telegram outbound delivery tools require an outbound target authorization port.");
+    }
+}
 class TelegramRichAttachmentCommitUnknownError extends Error {
     kind = "commit-unknown";
     constructor(cause) {
@@ -291,6 +312,7 @@ function formatTelegramOutboundToolError(error) {
     return new Error(`\n${message.replace(/^\n+/u, "") || "Telegram outbound operation failed."}`);
 }
 export function registerTelegramOutboundAttachmentTool(pi, deps) {
+    requireTelegramOutboundTargetAuthorization(deps);
     const maxAttachmentsPerTurn = deps.maxAttachmentsPerTurn ?? MAX_ATTACHMENTS_PER_TURN;
     const maxAttachmentSizeBytes = deps.maxAttachmentSizeBytes ?? TELEGRAM_OUTBOUND_ATTACHMENT_MAX_BYTES;
     pi.registerTool({
@@ -325,6 +347,7 @@ export function registerTelegramOutboundAttachmentTool(pi, deps) {
                     getDefaultChatId: deps.getDefaultChatId,
                     getDefaultTarget: deps.getDefaultTarget,
                     canSendDirect: deps.canSendDirect,
+                    authorizeTarget: deps.authorizeTarget,
                     statPath: deps.statPath,
                 });
             }
@@ -339,10 +362,11 @@ export function registerTelegramOutboundAttachmentTool(pi, deps) {
     });
 }
 export function registerTelegramOutboundMessageTool(pi, deps) {
+    requireTelegramOutboundTargetAuthorization(deps);
     pi.registerTool({
         name: "telegram_message",
         label: "Telegram Message",
-        description: "Send Markdown text directly to the paired/default Telegram chat, an exact channel chat_id, or an explicit live target. Channel delivery supports one optional local photo or video upload with the text as its caption. Channel posting requires Telegram-granted bot permission. Hidden telegram_button comments become inline prompt buttons.",
+        description: "Send Markdown text directly to the paired/default Telegram chat, an authorized channel, or an explicit live target. A model-supplied chat_id is a destination request, not authority: it must resolve to the paired owner DM, an active registered Thread, an enabled group, or profiles.<name>.delivery.chatIds, and channel posting additionally requires that exact target in profiles.<name>.delivery.channels. Channel delivery supports one optional local photo or video upload with the text as its caption. Hidden telegram_button comments become inline prompt buttons.",
         promptSnippet: TELEGRAM_MESSAGE_PROMPT_SNIPPET,
         promptGuidelines: [...TELEGRAM_MESSAGE_PROMPT_GUIDELINES],
         parameters: Type.Object({
@@ -380,6 +404,8 @@ export function registerTelegramOutboundMessageTool(pi, deps) {
                     resolveAgentTarget: deps.resolveAgentTarget,
                     routeAgentMessage: deps.routeAgentMessage,
                     canSendDirect: deps.canSendDirect,
+                    authorizeTarget: deps.authorizeTarget,
+                    authorizeChannel: deps.authorizeChannel,
                     planMessage: deps.planMessage,
                     sendMarkdownMessage: deps.sendMarkdownMessage,
                     sendChannelMarkdownMessage: deps.sendChannelMarkdownMessage,
@@ -388,7 +414,9 @@ export function registerTelegramOutboundMessageTool(pi, deps) {
             }
             catch (error) {
                 const isChannelTarget = typeof params.chat_id === "string" || params.channel === true;
-                const reportableError = isChannelTarget && !isTelegramChannelPostValidationError(error)
+                const reportableError = isChannelTarget &&
+                    !isTelegramChannelPostValidationError(error) &&
+                    !(error instanceof TelegramOutboundTargetNotAuthorizedError)
                     ? new Error("Telegram channel publication failed; inspect the retained local record before retrying.")
                     : error;
                 deps.recordRuntimeEvent?.("message", reportableError, {
@@ -415,6 +443,7 @@ export async function queueTelegramOutboundAttachments(options) {
             getDefaultChatId: options.getDefaultChatId,
             getDefaultTarget: options.getDefaultTarget,
             canSendDirect: options.canSendDirect,
+            authorizeTarget: options.authorizeTarget,
             statPath: options.statPath,
         });
     }
@@ -576,6 +605,7 @@ export async function sendTelegramOutboundMessage(options) {
             options.agentThread !== undefined) {
             throw new Error("Telegram channel delivery requires one exact @username or negative numeric channel ID without a thread target.");
         }
+        assertTelegramOutboundTargetAuthorized(options.authorizeChannel?.(options.chatId));
         const plan = options.planMessage(options.text);
         if (options.media !== undefined) {
             if (!options.sendChannelMediaMessage || !options.operationId) {
@@ -601,7 +631,8 @@ export async function sendTelegramOutboundMessage(options) {
             options.resolveAgentTarget &&
             options.routeAgentMessage &&
             (options.target?.threadId !== undefined ||
-                (options.chatId !== undefined && options.threadId !== undefined))
+                (options.chatId !== undefined && options.threadId !== undefined)) &&
+            (options.target?.chatId ?? options.chatId ?? 0) > 0
             ? {
                 chatId: options.target?.chatId ?? options.chatId,
                 threadId: options.target?.threadId ?? options.threadId,
@@ -621,6 +652,7 @@ export async function sendTelegramOutboundMessage(options) {
         getDefaultChatId: options.getDefaultChatId,
         getDefaultTarget: options.getDefaultTarget,
     });
+    assertTelegramOutboundTargetAuthorized(options.authorizeTarget?.(chatId, target?.threadId));
     if (activeTurn) {
         const hasExplicitTarget = options.chatId !== undefined ||
             options.target !== undefined ||
@@ -662,6 +694,7 @@ export async function sendTelegramOutboundFiles(options) {
         getDefaultChatId: options.getDefaultChatId,
         getDefaultTarget: options.getDefaultTarget,
     });
+    assertTelegramOutboundTargetAuthorized(options.authorizeTarget?.(chatId, target?.threadId));
     const pendingAttachments = await buildTelegramOutboundAttachmentViews({
         paths: options.paths,
         maxAttachmentSizeBytes: options.maxAttachmentSizeBytes,

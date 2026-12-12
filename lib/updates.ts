@@ -18,8 +18,11 @@ import type {
 } from "./bus.ts";
 import {
   createTelegramUserPairingRuntime,
+  evaluateTelegramSenderAccess,
   getTelegramAuthorizationState,
+  type TelegramAccessDecision,
   type TelegramAuthorizationState,
+  type TelegramProfileAccessConfig,
   type TelegramUserPairingRuntimeDeps,
 } from "./config.ts";
 import {
@@ -238,6 +241,7 @@ export function getTelegramTopicLifecycleUpdate<
 ): TelegramTopicLifecycleUpdate<TMessage> | undefined {
   if (
     !message ||
+    message.chat.type !== "private" ||
     typeof message.chat.id !== "number" ||
     typeof message.message_thread_id !== "number"
   ) {
@@ -295,36 +299,58 @@ export interface TelegramUpdateRouting {
 export function getAuthorizedTelegramCallbackQuery(
   update: TelegramUpdateRouting,
   allowedUserId?: number,
+  access?: TelegramProfileAccessConfig,
 ): TelegramCallbackQuery | undefined {
   const query = update.callback_query;
   if (!query || query.from.is_bot) return undefined;
   const message = query.message;
   if (!message) return undefined;
   if (message.chat.type === "private") return query;
-  return query.from.id === allowedUserId ? query : undefined;
+  const decision = evaluateTelegramSenderAccess({
+    surface: "group",
+    userId: query.from.id,
+    chatId: message.chat.id,
+    allowedUserId,
+    access,
+  });
+  return decision.kind === "allow" ? query : undefined;
 }
 
 function authorizeTelegramHumanMessage(
   message: TelegramUpdateMessage | undefined,
   allowedUserId: number | undefined,
+  access?: TelegramProfileAccessConfig,
 ): TelegramUpdateMessage | undefined {
   if (!message || !message.from || message.from.is_bot) return undefined;
   if (message.chat.type === "private") return message;
-  return message.from.id === allowedUserId ? message : undefined;
+  const decision = evaluateTelegramSenderAccess({
+    surface: "group",
+    userId: message.from.id,
+    chatId: message.chat.id,
+    allowedUserId,
+    access,
+  });
+  return decision.kind === "allow" ? message : undefined;
 }
 
 export function getAuthorizedTelegramMessage(
   update: TelegramUpdateRouting,
   allowedUserId?: number,
+  access?: TelegramProfileAccessConfig,
 ): TelegramUpdateMessage | undefined {
-  return authorizeTelegramHumanMessage(update.message, allowedUserId);
+  return authorizeTelegramHumanMessage(update.message, allowedUserId, access);
 }
 
 export function getAuthorizedTelegramEditedMessage(
   update: TelegramUpdateRouting,
   allowedUserId?: number,
+  access?: TelegramProfileAccessConfig,
 ): TelegramUpdateMessage | undefined {
-  return authorizeTelegramHumanMessage(update.edited_message, allowedUserId);
+  return authorizeTelegramHumanMessage(
+    update.edited_message,
+    allowedUserId,
+    access,
+  );
 }
 
 export function getAuthorizedTelegramGuestMessage(
@@ -335,6 +361,47 @@ export function getAuthorizedTelegramGuestMessage(
     return undefined;
   }
   return guestMessage;
+}
+
+/** Evaluates sender access for an inbound message, guest query, or callback against profile access lists. */
+export function evaluateTelegramUpdateAccess(
+  update: TelegramUpdateRouting,
+  allowedUserId?: number,
+  access?: TelegramProfileAccessConfig,
+): TelegramAccessDecision | undefined {
+  const query = update.callback_query;
+  if (query && !query.from.is_bot && query.message) {
+    const surface = query.message.chat.type === "private" ? "private" : "group";
+    return evaluateTelegramSenderAccess({
+      surface,
+      userId: query.from.id,
+      chatId: query.message.chat.id,
+      allowedUserId,
+      access,
+    });
+  }
+  const message = update.message ?? update.edited_message;
+  if (message?.from && !message.from.is_bot) {
+    const surface = message.chat.type === "private" ? "private" : "group";
+    return evaluateTelegramSenderAccess({
+      surface,
+      userId: message.from.id,
+      chatId: message.chat.id,
+      allowedUserId,
+      access,
+    });
+  }
+  const guestMessage = getAuthorizedTelegramGuestMessage(update);
+  if (guestMessage?.from) {
+    return evaluateTelegramSenderAccess({
+      surface: "guest",
+      userId: guestMessage.from.id,
+      chatId: guestMessage.chat.id,
+      allowedUserId,
+      access,
+    });
+  }
+  return undefined;
 }
 
 // --- Flow ---
@@ -1128,6 +1195,7 @@ export function buildTelegramUpdateFlowAction<
 >(
   update: TUpdate,
   allowedUserId?: number,
+  access?: TelegramProfileAccessConfig,
 ): TelegramUpdateFlowAction<
   NonNullable<TUpdate["message_reaction"]>,
   NonNullable<TUpdate["callback_query"]>,
@@ -1144,57 +1212,67 @@ export function buildTelegramUpdateFlowAction<
   if (topicLifecycle) {
     return { kind: "topic-lifecycle", lifecycle: topicLifecycle };
   }
-  const query = getAuthorizedTelegramCallbackQuery(update, allowedUserId);
+  const query = getAuthorizedTelegramCallbackQuery(
+    update,
+    allowedUserId,
+    access,
+  );
   if (query) {
+    const isPrivate = query.message?.chat.type === "private";
     return {
       kind: "callback",
       query: query as NonNullable<TUpdate["callback_query"]>,
-      authorization: getTelegramAuthorizationState(
-        query.from.id,
-        allowedUserId,
-      ),
+      authorization: isPrivate
+        ? getTelegramAuthorizationState(query.from.id, allowedUserId)
+        : { kind: "allow" },
     };
   }
-  const message = getAuthorizedTelegramMessage(update, allowedUserId);
+  const message = getAuthorizedTelegramMessage(update, allowedUserId, access);
   if (message?.from) {
+    const isPrivate = message.chat.type === "private";
     return {
       kind: "message",
       message: message as NonNullable<
         TUpdate["message"] | TUpdate["edited_message"]
       > & { from: TelegramUser },
-      authorization: getTelegramAuthorizationState(
-        message.from.id,
-        allowedUserId,
-      ),
+      authorization: isPrivate
+        ? getTelegramAuthorizationState(message.from.id, allowedUserId)
+        : { kind: "allow" },
     };
   }
   const editedMessage = getAuthorizedTelegramEditedMessage(
     update,
     allowedUserId,
+    access,
   );
   if (editedMessage?.from) {
+    const isPrivate = editedMessage.chat.type === "private";
     return {
       kind: "edited-message",
       message: editedMessage as NonNullable<
         TUpdate["message"] | TUpdate["edited_message"]
       > & { from: TelegramUser },
-      authorization: getTelegramAuthorizationState(
-        editedMessage.from.id,
-        allowedUserId,
-      ),
+      authorization: isPrivate
+        ? getTelegramAuthorizationState(editedMessage.from.id, allowedUserId)
+        : { kind: "allow" },
     };
   }
   const guestMessage = getAuthorizedTelegramGuestMessage(update);
   if (guestMessage?.from) {
+    const guestDecision = evaluateTelegramSenderAccess({
+      surface: "guest",
+      userId: guestMessage.from.id,
+      chatId: guestMessage.chat.id,
+      allowedUserId,
+      access,
+    });
     return {
       kind: "guest",
       guestMessage: guestMessage as NonNullable<TUpdate["guest_message"]> & {
         from: TelegramUser;
       },
-      authorization: getTelegramAuthorizationState(
-        guestMessage.from.id,
-        allowedUserId,
-      ),
+      authorization:
+        guestDecision.kind === "allow" ? { kind: "allow" } : { kind: "deny" },
     };
   }
   return { kind: "ignore" };
@@ -1308,13 +1386,14 @@ export function buildTelegramUpdateExecutionPlanFromUpdate<
 >(
   update: TUpdate,
   allowedUserId?: number,
+  access?: TelegramProfileAccessConfig,
 ): TelegramUpdateExecutionPlan<
   NonNullable<TUpdate["message_reaction"]>,
   NonNullable<TUpdate["callback_query"]>,
   NonNullable<TUpdate["message"] | TUpdate["edited_message"]>
 > {
   return buildTelegramUpdateExecutionPlan(
-    buildTelegramUpdateFlowAction(update, allowedUserId),
+    buildTelegramUpdateFlowAction(update, allowedUserId, access),
   );
 }
 
@@ -1436,6 +1515,7 @@ export interface TelegramUpdateRuntimeControllerDeps<
   TMessage extends TelegramUpdateMessage = TelegramUpdateMessage,
 > extends TelegramUpdateHandlerPorts<TContext, TCallbackQuery, TMessage> {
   getAllowedUserId: () => number | undefined;
+  getProfileAccess?: () => TelegramProfileAccessConfig | undefined;
   foreignOwnedUpdateForwarder?: TelegramForeignOwnedUpdateForwarder<
     TContext,
     TelegramMessageReactionUpdated,
@@ -1595,12 +1675,13 @@ export async function executeTelegramUpdate<
     NonNullable<TUpdate["callback_query"]>,
     NonNullable<TUpdate["message"] | TUpdate["edited_message"]>
   >,
+  access?: TelegramProfileAccessConfig,
 ): Promise<void> {
   const runtimeDeps = update[TELEGRAM_INTERNAL_AGENT_MESSAGE]
     ? { ...deps, getMessageOwnership: undefined, handleAuthorizedTelegramDeliveryReply: undefined }
     : deps;
   await executeTelegramUpdatePlan(
-    buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId),
+    buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId, access),
     runtimeDeps,
   );
 }
@@ -1626,6 +1707,7 @@ export function createTelegramPairedUpdateRuntime<
 ): TelegramUpdateRuntimeController<TContext, TUpdate> {
   return createTelegramUpdateRuntime({
     getAllowedUserId: deps.getAllowedUserId,
+    getProfileAccess: deps.getProfileAccess,
     getCurrentInstanceId: deps.getCurrentInstanceId,
     getMessageOwnership: deps.getMessageOwnership,
     getTargetOwnership: deps.getTargetOwnership,
@@ -1691,35 +1773,40 @@ export function createTelegramUpdateRuntime<
   return {
     handleAuthorizedReactionUpdate,
     handleUpdate: (update, ctx, execution) =>
-      executeTelegramUpdate(update, deps.getAllowedUserId(), {
-        ctx,
-        execution,
-        getCurrentInstanceId: deps.getCurrentInstanceId,
-        getMessageOwnership: deps.getMessageOwnership,
-        getTargetOwnership: deps.getTargetOwnership,
-        recordMessageOwnership: deps.recordMessageOwnership,
-        foreignOwnedUpdateForwarder: deps.foreignOwnedUpdateForwarder,
-        removePendingMediaGroupMessages: deps.removePendingMediaGroupMessages,
-        removeQueuedTelegramTurnsByMessageIds:
-          deps.removeQueuedTelegramTurnsByMessageIds,
-        handleAuthorizedTelegramReactionUpdate: handleAuthorizedReactionUpdate,
-        handleTelegramTopicLifecycleUpdate:
-          deps.handleTelegramTopicLifecycleUpdate,
-        pairTelegramUserIfNeeded: deps.pairTelegramUserIfNeeded,
-        answerCallbackQuery: deps.answerCallbackQuery,
-        answerGuestQuery: deps.answerGuestQuery,
-        handleAuthorizedTelegramCallbackQuery:
-          deps.handleAuthorizedTelegramCallbackQuery,
-        sendTextReply: deps.sendTextReply,
-        handleAuthorizedTelegramDeliveryReply: deps.handleAuthorizedTelegramDeliveryReply,
-        handleAuthorizedTelegramMessage: deps.handleAuthorizedTelegramMessage,
-        handleAuthorizedTelegramEditedMessage:
-          deps.handleAuthorizedTelegramEditedMessage,
-        handleAuthorizedTelegramGuestMessage:
-          deps.handleAuthorizedTelegramGuestMessage,
-        handleUnboundTelegramTopicMessage:
-          deps.handleUnboundTelegramTopicMessage,
-      }),
+      executeTelegramUpdate(
+        update,
+        deps.getAllowedUserId(),
+        {
+          ctx,
+          execution,
+          getCurrentInstanceId: deps.getCurrentInstanceId,
+          getMessageOwnership: deps.getMessageOwnership,
+          getTargetOwnership: deps.getTargetOwnership,
+          recordMessageOwnership: deps.recordMessageOwnership,
+          foreignOwnedUpdateForwarder: deps.foreignOwnedUpdateForwarder,
+          removePendingMediaGroupMessages: deps.removePendingMediaGroupMessages,
+          removeQueuedTelegramTurnsByMessageIds:
+            deps.removeQueuedTelegramTurnsByMessageIds,
+          handleAuthorizedTelegramReactionUpdate: handleAuthorizedReactionUpdate,
+          handleTelegramTopicLifecycleUpdate:
+            deps.handleTelegramTopicLifecycleUpdate,
+          pairTelegramUserIfNeeded: deps.pairTelegramUserIfNeeded,
+          answerCallbackQuery: deps.answerCallbackQuery,
+          answerGuestQuery: deps.answerGuestQuery,
+          handleAuthorizedTelegramCallbackQuery:
+            deps.handleAuthorizedTelegramCallbackQuery,
+          sendTextReply: deps.sendTextReply,
+          handleAuthorizedTelegramDeliveryReply: deps.handleAuthorizedTelegramDeliveryReply,
+          handleAuthorizedTelegramMessage: deps.handleAuthorizedTelegramMessage,
+          handleAuthorizedTelegramEditedMessage:
+            deps.handleAuthorizedTelegramEditedMessage,
+          handleAuthorizedTelegramGuestMessage:
+            deps.handleAuthorizedTelegramGuestMessage,
+          handleUnboundTelegramTopicMessage:
+            deps.handleUnboundTelegramTopicMessage,
+        },
+        deps.getProfileAccess?.(),
+      ),
   };
 }
 
@@ -1788,10 +1875,13 @@ export async function handleAuthorizedTelegramReactionUpdate<TContext>(
   );
   if (!reactionTransition) return;
   deps.assertExecutionCurrent?.();
-  await deps.flushPendingMediaGroupMessage?.(reactionUpdate.message_id);
-  deps.assertExecutionCurrent?.();
-  await deps.flushPendingTextGroupMessage?.(reactionUpdate.message_id);
-  deps.assertExecutionCurrent?.();
+  // Group requests never enter the private media/text coalescers, whose IDs are chat-local.
+  if (reactionUpdate.chat.type === "private") {
+    await deps.flushPendingMediaGroupMessage?.(reactionUpdate.message_id);
+    deps.assertExecutionCurrent?.();
+    await deps.flushPendingTextGroupMessage?.(reactionUpdate.message_id);
+    deps.assertExecutionCurrent?.();
+  }
   deps.applyQueuedTelegramTurnReactionByMessageId(
     reactionUpdate.message_id,
     reactionTransition,
@@ -2056,6 +2146,7 @@ export async function executeTelegramUpdatePlan<
     }
     if (
       plan.kind === "message" &&
+      plan.message.chat.type === "private" &&
       messageTarget?.threadId != null &&
       deps.handleUnboundTelegramTopicMessage
     ) {
@@ -6756,6 +6847,11 @@ export type TelegramUpdateHandler = (
   | void
   | Promise<TelegramUpdateHandlerVerdict | void>;
 
+export interface TelegramUpdateHandlerOptions {
+  /** Omit for all group messages/edits, or list exact group IDs ([] for none). Other updates are unaffected. */
+  groupChatIds?: readonly number[];
+}
+
 export interface TelegramUpdateHandlerRegistry {
   /** Schema version of this registry shape. */
   readonly version: 1;
@@ -6766,7 +6862,7 @@ export interface TelegramUpdateHandlerRegistry {
    * before pi-telegram's own routing. The first handler that returns
    * `"consume"` wins and stops the chain for that update.
    */
-  add: (handler: TelegramUpdateHandler) => () => void;
+  add: (handler: TelegramUpdateHandler, options?: TelegramUpdateHandlerOptions) => () => void;
   /**
    * Run all registered handlers against an update.
    *
@@ -6777,6 +6873,8 @@ export interface TelegramUpdateHandlerRegistry {
     update: unknown,
     execution?: TelegramUpdateExecutionFence,
   ) => Promise<TelegramUpdateHandlerVerdict>;
+  /** Missing on external v1 registries: keep their full raw stream. */
+  wantsGroupMessages?: (chatId: number) => boolean;
 }
 
 const UPDATE_HANDLER_REGISTRY_KEY = "__piTelegramUpdateHandlerRegistry__";
@@ -6838,15 +6936,23 @@ function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
   const g = globalThis as Record<string, unknown>;
   const existing = g[UPDATE_HANDLER_REGISTRY_KEY];
   if (isValidV1UpdateHandlerRegistry(existing)) return existing;
-  const handlers = new Set<TelegramUpdateHandler>();
+  const handlers = new Map<TelegramUpdateHandler, ReadonlySet<number> | undefined>();
   const registry: TelegramUpdateHandlerRegistry = {
     version: 1,
-    add(handler) {
-      handlers.add(handler);
-      return () => handlers.delete(handler);
+    add(handler, options) {
+      const ids = options?.groupChatIds;
+      if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id >= 0)))
+        throw new TypeError("groupChatIds requires negative group chat IDs.");
+      const interest = ids === undefined ? undefined : new Set(ids);
+      handlers.set(handler, interest);
+      return () => { if (handlers.get(handler) === interest) handlers.delete(handler); };
     },
     async dispatch(update, execution) {
-      for (const handler of handlers) {
+      const carrier = update as TelegramUpdateRouting | undefined;
+      const chat = (carrier?.message ?? carrier?.edited_message)?.chat;
+      const group = chat?.type === "group" || chat?.type === "supergroup";
+      for (const [handler, ids] of handlers) {
+        if (group && ids && (chat.id === undefined || !ids.has(chat.id))) continue;
         execution?.assertCurrent();
         try {
           const result = await handler(update, execution);
@@ -6856,6 +6962,10 @@ function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
         }
       }
       return "pass";
+    },
+    wantsGroupMessages(chatId) {
+      for (const ids of handlers.values()) if (!ids || ids.has(chatId)) return true;
+      return false;
     },
   };
   g[UPDATE_HANDLER_REGISTRY_KEY] = registry;
@@ -9017,6 +9127,7 @@ export function createTelegramUpdateAdmissionRuntimeAssembly<
 }
 
 /**
+ * Without groupChatIds, registration also retains background group traffic in the journal.
  * Register a handler that runs before pi-telegram routes a Telegram update
  * through its built-in handlers.
  *
@@ -9025,6 +9136,10 @@ export function createTelegramUpdateAdmissionRuntimeAssembly<
  */
 export function registerTelegramUpdateHandler(
   handler: TelegramUpdateHandler,
+  options?: TelegramUpdateHandlerOptions,
 ): () => void {
-  return getOrCreateUpdateHandlerRegistry().add(handler);
+  const registry = getOrCreateUpdateHandlerRegistry();
+  if (options?.groupChatIds !== undefined && !registry.wantsGroupMessages)
+    throw new Error("This Telegram update registry cannot scope group messages.");
+  return registry.add(handler, options);
 }

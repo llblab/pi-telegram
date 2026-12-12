@@ -1,6 +1,6 @@
 {
   "name": "@llblab/pi-telegram",
-  "version": "0.63.2",
+  "version": "0.64.0",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -33,6 +33,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build-dist.mjs",
     "build:check": "node scripts/build-dist.mjs --check",
+    "atlas:check": "node scripts/check-atlas.mjs",
     "prepack": "npm run build",
     "check": "node -e \"await import('./dist/pi-telegram/index.js'); console.log('pi-telegram: extension import ok')\"",
     "audit": "npm audit --omit=peer",
@@ -50,8 +51,12 @@
     "BACKLOG.md",
     "CHANGELOG.md",
     "docs/",
+    ".agents/skills/telegram-ui/references/",
+    ".agents/skills/command-templates/references/standard.md",
+    ".agents/skills/agent-experience/references/standard.md",
     "scripts/",
     "skills/",
+    "vendor/semantic-atlas/",
     "screenshot.png"
   ],
   "exports": {
@@ -118,5 +123,8 @@
   "devDependencies": {
     "@types/node": "latest",
     "typescript": "latest"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
   }
 }

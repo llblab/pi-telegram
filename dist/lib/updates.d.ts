@@ -4,7 +4,7 @@
  * Owns update extraction, authorization, execution planning, source-qualified actual-execution exclusion, generation-fenced journal draining, and the public update-handler registry
  */
 import type { TelegramBusEnvelope, TelegramBusFollowerView, TelegramBusForeignUpdateSettlement, TelegramBusFollowerQueueHandoffOffer, TelegramBusForwardOwnership, TelegramBusLeaderQueueHandoffOffer } from "./bus.ts";
-import { type TelegramAuthorizationState, type TelegramUserPairingRuntimeDeps } from "./config.ts";
+import { type TelegramAccessDecision, type TelegramAuthorizationState, type TelegramProfileAccessConfig, type TelegramUserPairingRuntimeDeps } from "./config.ts";
 import { TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION, TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_VERSION, type TelegramJournalPrivateTextReplyDestination, type TelegramJournaledUpdate, type TelegramRoutingInputExpiryResult, type TelegramRoutingInputJournal, type TelegramUpdateJournalAppendResult, type TelegramUpdateJournalDeadQueueOwnerRecoveryResult, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalInputClaim, type TelegramUpdateJournalOperatorDispositionInput, type TelegramUpdateJournalOperatorDispositionResult, type TelegramUpdateJournalPendingAbandonmentInput, type TelegramUpdateJournalPendingAbandonmentResult, type TelegramUpdateJournalPendingRetentionEvidence, type TelegramUpdateJournalQueueDiscardResult, type TelegramUpdateJournalQueueHandoffAcceptResult, type TelegramUpdateJournalQueueHandoffCancelResult, type TelegramUpdateJournalQueueHandoffInput, type TelegramUpdateJournalQueueHandoffOfferResult, type TelegramUpdateJournalQueueOwner, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUpdateJournalQueuedCompletion, type TelegramUpdateJournalQueuedReceiptEvidence, type TelegramUpdateJournalRoutingChooser, type TelegramUpdateJournalRoutingInput, type TelegramUpdateJournalSourceCompletion } from "./journal.ts";
 import type { TelegramMessageOwnershipStore } from "./ownership.ts";
 import type { TelegramProcessLiveness } from "./process-identity.ts";
@@ -104,10 +104,12 @@ export interface TelegramUpdateRouting {
     callback_query?: TelegramCallbackQuery;
     guest_message?: TelegramGuestMessage;
 }
-export declare function getAuthorizedTelegramCallbackQuery(update: TelegramUpdateRouting, allowedUserId?: number): TelegramCallbackQuery | undefined;
-export declare function getAuthorizedTelegramMessage(update: TelegramUpdateRouting, allowedUserId?: number): TelegramUpdateMessage | undefined;
-export declare function getAuthorizedTelegramEditedMessage(update: TelegramUpdateRouting, allowedUserId?: number): TelegramUpdateMessage | undefined;
+export declare function getAuthorizedTelegramCallbackQuery(update: TelegramUpdateRouting, allowedUserId?: number, access?: TelegramProfileAccessConfig): TelegramCallbackQuery | undefined;
+export declare function getAuthorizedTelegramMessage(update: TelegramUpdateRouting, allowedUserId?: number, access?: TelegramProfileAccessConfig): TelegramUpdateMessage | undefined;
+export declare function getAuthorizedTelegramEditedMessage(update: TelegramUpdateRouting, allowedUserId?: number, access?: TelegramProfileAccessConfig): TelegramUpdateMessage | undefined;
 export declare function getAuthorizedTelegramGuestMessage(update: TelegramUpdateRouting): TelegramGuestMessage | undefined;
+/** Evaluates sender access for an inbound message, guest query, or callback against profile access lists. */
+export declare function evaluateTelegramUpdateAccess(update: TelegramUpdateRouting, allowedUserId?: number, access?: TelegramProfileAccessConfig): TelegramAccessDecision | undefined;
 export type TelegramMessageOwnershipView = TelegramBusForwardOwnership;
 export type TelegramMessageOwnershipLookup = (chatId: number, messageId: number) => TelegramMessageOwnershipView | undefined;
 export type TelegramTargetOwnershipView = TelegramBusForwardOwnership;
@@ -318,7 +320,7 @@ export type TelegramUpdateFlowAction<TReactionUpdate extends TelegramMessageReac
     };
     authorization: TelegramAuthorizationState;
 };
-export declare function buildTelegramUpdateFlowAction<TUpdate extends TelegramUpdateFlow>(update: TUpdate, allowedUserId?: number): TelegramUpdateFlowAction<NonNullable<TUpdate["message_reaction"]>, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>, NonNullable<TUpdate["guest_message"]>>;
+export declare function buildTelegramUpdateFlowAction<TUpdate extends TelegramUpdateFlow>(update: TUpdate, allowedUserId?: number, access?: TelegramProfileAccessConfig): TelegramUpdateFlowAction<NonNullable<TUpdate["message_reaction"]>, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>, NonNullable<TUpdate["guest_message"]>>;
 export type TelegramUpdateExecutionPlan<TReactionUpdate extends TelegramMessageReactionUpdated = TelegramMessageReactionUpdated, TCallbackQuery extends TelegramCallbackQuery = TelegramCallbackQuery, TMessage extends TelegramUpdateMessage = TelegramUpdateMessage, TGuestMessage extends TelegramGuestMessage = TelegramGuestMessage> = {
     kind: "ignore";
 } | {
@@ -358,7 +360,7 @@ export type TelegramUpdateExecutionPlan<TReactionUpdate extends TelegramMessageR
     shouldDeny: boolean;
 };
 export declare function buildTelegramUpdateExecutionPlan<TReactionUpdate extends TelegramMessageReactionUpdated, TCallbackQuery extends TelegramCallbackQuery, TMessage extends TelegramUpdateMessage, TGuestMessage extends TelegramGuestMessage>(action: TelegramUpdateFlowAction<TReactionUpdate, TCallbackQuery, TMessage, TGuestMessage>): TelegramUpdateExecutionPlan<TReactionUpdate, TCallbackQuery, TMessage, TGuestMessage>;
-export declare function buildTelegramUpdateExecutionPlanFromUpdate<TUpdate extends TelegramUpdateFlow>(update: TUpdate, allowedUserId?: number): TelegramUpdateExecutionPlan<NonNullable<TUpdate["message_reaction"]>, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>;
+export declare function buildTelegramUpdateExecutionPlanFromUpdate<TUpdate extends TelegramUpdateFlow>(update: TUpdate, allowedUserId?: number, access?: TelegramProfileAccessConfig): TelegramUpdateExecutionPlan<NonNullable<TUpdate["message_reaction"]>, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>;
 export type TelegramMessageOwnershipRecorderInput = Parameters<TelegramMessageOwnershipStore["record"]>[0];
 export type TelegramMessageOwnershipRecorder = (input: TelegramMessageOwnershipRecorderInput) => void;
 interface TelegramUnauthorizedReplyOptions {
@@ -404,6 +406,7 @@ export interface TelegramUpdateRuntimeDeps<TContext = unknown, TReactionUpdate e
 }
 export interface TelegramUpdateRuntimeControllerDeps<TContext = unknown, TCallbackQuery extends TelegramCallbackQuery = TelegramCallbackQuery, TMessage extends TelegramUpdateMessage = TelegramUpdateMessage> extends TelegramUpdateHandlerPorts<TContext, TCallbackQuery, TMessage> {
     getAllowedUserId: () => number | undefined;
+    getProfileAccess?: () => TelegramProfileAccessConfig | undefined;
     foreignOwnedUpdateForwarder?: TelegramForeignOwnedUpdateForwarder<TContext, TelegramMessageReactionUpdated, TCallbackQuery, TMessage>;
     flushPendingMediaGroupMessage?: (messageId: number) => Promise<boolean>;
     flushPendingTextGroupMessage?: (messageId: number) => Promise<boolean>;
@@ -420,7 +423,7 @@ export interface TelegramUpdateRuntimeController<TContext = unknown, TUpdate ext
     handleAuthorizedReactionUpdate: (reactionUpdate: NonNullable<TUpdate["message_reaction"]>, ctx: TContext) => Promise<void>;
     handleUpdate: (update: TUpdate, ctx: TContext, execution?: TelegramUpdateExecutionFence) => Promise<void>;
 }
-export declare function executeTelegramUpdate<TUpdate extends TelegramUpdateFlow, TContext = unknown>(update: TUpdate, allowedUserId: number | undefined, deps: TelegramUpdateRuntimeDeps<TContext, NonNullable<TUpdate["message_reaction"]>, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>): Promise<void>;
+export declare function executeTelegramUpdate<TUpdate extends TelegramUpdateFlow, TContext = unknown>(update: TUpdate, allowedUserId: number | undefined, deps: TelegramUpdateRuntimeDeps<TContext, NonNullable<TUpdate["message_reaction"]>, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>, access?: TelegramProfileAccessConfig): Promise<void>;
 export type TelegramPairedUpdateRuntimeControllerDeps<TContext = unknown, TUpdate extends TelegramUpdateFlow = TelegramUpdateFlow> = Omit<TelegramUpdateRuntimeControllerDeps<TContext, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>, "pairTelegramUserIfNeeded"> & TelegramUserPairingRuntimeDeps<TContext>;
 export declare function createTelegramPairedUpdateRuntime<TContext = unknown, TUpdate extends TelegramUpdateFlow = TelegramUpdateFlow>(deps: TelegramPairedUpdateRuntimeControllerDeps<TContext, TUpdate>): TelegramUpdateRuntimeController<TContext, TUpdate>;
 export declare function createTelegramUpdateRuntime<TContext = unknown, TUpdate extends TelegramUpdateFlow = TelegramUpdateFlow>(deps: TelegramUpdateRuntimeControllerDeps<TContext, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>): TelegramUpdateRuntimeController<TContext, TUpdate>;
@@ -810,6 +813,10 @@ export declare function assertTelegramUpdateExecutionCurrent(update: unknown): v
 export declare function createTelegramUpdateExecutionFenceGuard(update: unknown): () => void;
 export declare function carryTelegramUpdateExecutionFence<TTarget extends object>(source: unknown, target: TTarget): TTarget;
 export type TelegramUpdateHandler = (update: unknown, execution?: TelegramUpdateExecutionFence) => TelegramUpdateHandlerVerdict | void | Promise<TelegramUpdateHandlerVerdict | void>;
+export interface TelegramUpdateHandlerOptions {
+    /** Omit for all group messages/edits, or list exact group IDs ([] for none). Other updates are unaffected. */
+    groupChatIds?: readonly number[];
+}
 export interface TelegramUpdateHandlerRegistry {
     /** Schema version of this registry shape. */
     readonly version: 1;
@@ -820,7 +827,7 @@ export interface TelegramUpdateHandlerRegistry {
      * before pi-telegram's own routing. The first handler that returns
      * `"consume"` wins and stops the chain for that update.
      */
-    add: (handler: TelegramUpdateHandler) => () => void;
+    add: (handler: TelegramUpdateHandler, options?: TelegramUpdateHandlerOptions) => () => void;
     /**
      * Run all registered handlers against an update.
      *
@@ -828,6 +835,8 @@ export interface TelegramUpdateHandlerRegistry {
      * {@link registerTelegramUpdateHandler} or `add` instead of dispatching directly.
      */
     dispatch: (update: unknown, execution?: TelegramUpdateExecutionFence) => Promise<TelegramUpdateHandlerVerdict>;
+    /** Missing on external v1 registries: keep their full raw stream. */
+    wantsGroupMessages?: (chatId: number) => boolean;
 }
 interface TelegramGroupReplyAddress {
     readonly target: Readonly<TelegramTarget>;
@@ -1150,11 +1159,12 @@ export type TelegramUpdateAdmissionRuntimeAssemblyDeps<TUpdate extends TelegramJ
 /** Own queue-owner projection and shared leader/follower worker composition. */
 export declare function createTelegramUpdateAdmissionRuntimeAssembly<TUpdate extends TelegramJournaledUpdate & TelegramUpdateFlow, TContext>(deps: TelegramUpdateAdmissionRuntimeAssemblyDeps<TUpdate, TContext>): TelegramUpdateAdmissionRuntimeAssembly<TContext>;
 /**
+ * Without groupChatIds, registration also retains background group traffic in the journal.
  * Register a handler that runs before pi-telegram routes a Telegram update
  * through its built-in handlers.
  *
  * This is the low-level public surface for extensions that share the same bot
  * and Pi process with pi-telegram.
  */
-export declare function registerTelegramUpdateHandler(handler: TelegramUpdateHandler): () => void;
+export declare function registerTelegramUpdateHandler(handler: TelegramUpdateHandler, options?: TelegramUpdateHandlerOptions): () => void;
 export {};

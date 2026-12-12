@@ -976,6 +976,7 @@ test("Queue binding composes mutation, admission, dispatch, and watchdog ports",
       hasPendingQueueMutationForItem: () => false,
     },
     transportStamp: { isActive: () => true },
+    dismissGroupPlaceholder: async (chatId, id) => { events.push(`dismiss:${chatId}:${id}`); },
     deferredDispatch,
     promptDispatch: {
       startTypingLoop: () => {},
@@ -1047,6 +1048,12 @@ test("Queue binding composes mutation, admission, dispatch, and watchdog ports",
     "Production composition passes the dispatched-head guard to source-owned continuation cancellation");
   assert.equal(store.getQueuedItems().length, 0);
   assert.deepEqual(events.slice(-3), ["status", "discard:1", "status"]);
+  runtime.mutation.append({ kind: "prompt", surface: "group", chatId: -5, groupPlaceholderMessageId: 14,
+    queueOrder: 3, queueLane: "default", laneOrder: 3, statusSummary: "group", queuedAttachments: [],
+    sourceMessageIds: [9], replyToMessageId: 9, content: [], historyText: "group",
+    admissionReceipts: [{ queueKind: "prompt", receiptId: "group-9", sourceUpdateIds: [9] }] }, "ctx");
+  runtime.mutation.clear("ctx");
+  assert.deepEqual(events.slice(-3), ["discard:1", "dismiss:-5:14", "status"]);
 });
 
 for (const preparation of ["text", "voice", "attachment"] as const) {
@@ -1480,6 +1487,8 @@ test("Command binding exposes no agent interaction tools or thread rename tool",
     callMultipart: async () => ({ ok: true }),
     getDefaultChatId: () => 840585,
     canSendDirect: () => true,
+    authorizeOutboundTarget: () => ({ allowed: true }),
+    authorizeOutboundChannel: () => ({ allowed: true }),
     updateStatus: () => {},
     recordRuntimeEvent: () => {},
   } as unknown as Parameters<typeof registerTelegramCommandsAndTools>[0]);
@@ -1531,6 +1540,8 @@ test("Command binding rejects a missing profile without stopping active polling"
     callMultipart: async () => ({ ok: true }),
     getDefaultChatId: () => 840585,
     canSendDirect: () => true,
+    authorizeOutboundTarget: () => ({ allowed: true }),
+    authorizeOutboundChannel: () => ({ allowed: true }),
     updateStatus: () => {
       events.push("status");
     },
@@ -1601,6 +1612,8 @@ test("Named profile connect completes old teardown before activating new identit
     callMultipart: async () => ({ ok: true }),
     getDefaultChatId: () => 840585,
     canSendDirect: () => true,
+    authorizeOutboundTarget: () => ({ allowed: true }),
+    authorizeOutboundChannel: () => ({ allowed: true }),
     updateStatus: () => events.push("status"),
     recordRuntimeEvent: () => {},
   } as unknown as Parameters<typeof registerTelegramCommandsAndTools>[0]);
@@ -1692,6 +1705,8 @@ test(`Connect preparation pins selected profile before old cleanup (${named ? "n
     getStatusLines: () => [], buttonActionStore: { register: () => "fixture" },
     sendMarkdownReply: async () => 1, callMultipart: async () => ({ ok: true }), getDefaultChatId: () => 42,
     canSendDirect: () => true, updateStatus() {}, recordRuntimeEvent() {},
+    authorizeOutboundTarget: () => ({ allowed: true }),
+    authorizeOutboundChannel: () => ({ allowed: true }),
   } as unknown as Parameters<typeof registerTelegramCommandsAndTools>[0]);
   const connect = harness.commands.get("telegram-connect") as { handler: (args: string, ctx: ExtensionContext) => Promise<void> };
   await connect.handler(named ? "work" : "", { cwd: "/repo", ui: { notify() {} } } as unknown as ExtensionContext);
@@ -1728,6 +1743,8 @@ test("Cancelling the fallback picker does not stop or replace the connected name
     getStatusLines: () => [], buttonActionStore: { register: () => "fixture" },
     sendMarkdownReply: async () => 1, callMultipart: async () => ({ ok: true }),
     getDefaultChatId: () => 42, canSendDirect: () => true, updateStatus() {}, recordRuntimeEvent() {},
+    authorizeOutboundTarget: () => ({ allowed: true }),
+    authorizeOutboundChannel: () => ({ allowed: true }),
   } as unknown as Parameters<typeof registerTelegramCommandsAndTools>[0]);
   const connect = harness.commands.get("telegram-connect") as { handler: (args: string, ctx: ExtensionContext) => Promise<void> };
   await connect.handler("", {
@@ -1800,6 +1817,8 @@ test("Named profile setup cancellation preserves the active runtime", async () =
     callMultipart: async () => ({ ok: true }),
     getDefaultChatId: () => 840585,
     canSendDirect: () => true,
+    authorizeOutboundTarget: () => ({ allowed: true }),
+    authorizeOutboundChannel: () => ({ allowed: true }),
     updateStatus: () => {
       events.push("status");
     },
@@ -1845,6 +1864,8 @@ test("Named setup preserves a display preference changed while the token form wa
     getStatusLines: () => [], buttonActionStore: { register: () => "button-action" },
     sendMarkdownReply: async () => 1, callMultipart: async () => ({ ok: true }),
     getDefaultChatId: () => 7, canSendDirect: () => true, updateStatus() {}, recordRuntimeEvent() {},
+    authorizeOutboundTarget: () => ({ allowed: true }),
+    authorizeOutboundChannel: () => ({ allowed: true }),
   } as unknown as Parameters<typeof registerTelegramCommandsAndTools>[0]);
   try {
     const setupCommand = harness.commands.get("telegram-setup") as {

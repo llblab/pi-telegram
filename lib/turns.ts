@@ -61,6 +61,12 @@ export function withTelegramTurnReplyAnchor<TMessage extends { message_id: numbe
 export const TELEGRAM_GUEST_TURN_NOTE =
   "[guest] delivery: answer quickly with one concise, self-contained reply";
 
+export const TELEGRAM_GROUP_TURN_NOTE =
+  "[group] delivery: reply concisely in this group chat";
+
+export const TELEGRAM_ALLOWED_USER_TURN_NOTE =
+  "[access] trust:allowed non-owner user — answer within the active safe tool set; do not reveal private owner context or perform owner-only actions";
+
 export interface TelegramTurnTarget {
   chatId: number;
   threadId?: number;
@@ -165,6 +171,13 @@ function appendTelegramPromptText(prompt: string, rawText: string): string {
   return `${prompt} ${rawText}`;
 }
 
+export function renderTelegramGroupPrompt(
+  edit: NonNullable<PendingTelegramTurn["groupEdit"]>,
+  rawText: string,
+): string {
+  return appendTelegramPromptText(edit.prefix, rawText) + edit.suffix;
+}
+
 function appendTelegramVoiceContext(
   prompt: string,
   entries: Record<string, string>,
@@ -197,6 +210,8 @@ export function buildTelegramTurnPrompt(options: {
   timeLine?: string | null;
   voiceContext?: Record<string, string>;
   guestTurn?: boolean;
+  groupTurn?: boolean;
+  allowedUserTurn?: boolean;
 }): string {
   let prompt = options.telegramPrefix;
   if ((options.historyTurns?.length ?? 0) > 0) {
@@ -229,6 +244,12 @@ export function buildTelegramTurnPrompt(options: {
   }
   if (options.guestTurn) {
     prompt = `${prompt}\n\n${TELEGRAM_GUEST_TURN_NOTE}`;
+  }
+  if (options.groupTurn) {
+    prompt = `${prompt}\n\n${TELEGRAM_GROUP_TURN_NOTE}`;
+  }
+  if (options.allowedUserTurn) {
+    prompt = `${prompt}\n\n${TELEGRAM_ALLOWED_USER_TURN_NOTE}`;
   }
   return prompt;
 }
@@ -361,6 +382,8 @@ export function updateQueuedTelegramPromptTurnText<
 >(options: {
   items: TelegramQueueItem<TContext>[];
   sourceMessageId: number | undefined;
+  source?: { chatId: number; threadId?: number; senderId?: number };
+  pendingDispatch?: boolean;
   telegramPrefix: string;
   rawText: string;
   statusText?: string;
@@ -369,12 +392,26 @@ export function updateQueuedTelegramPromptTurnText<
     return { items: options.items, changed: false };
   }
   let changed = false;
-  const items = options.items.map((item) => {
+  const items = options.items.map((item, index) => {
+    const source = options.source;
     if (
-      item.kind !== "prompt" ||
+      item.kind !== "prompt" || item.steerAttempted || (index === 0 && options.pendingDispatch) ||
+      (source && (source.chatId !== item.chatId || source.threadId !== item.target?.threadId)) ||
       !item.sourceMessageIds.includes(options.sourceMessageId as number)
     ) {
       return item;
+    }
+    if (item.surface === "group") {
+      const edit = item.groupEdit;
+      if (!edit || !source || source.senderId !== item.requesterUserId) return item;
+      const text = renderTelegramGroupPrompt(edit, options.rawText);
+      changed = true;
+      return {
+        ...item,
+        content: [{ type: "text" as const, text }, ...item.content.slice(1)],
+        historyText: options.rawText,
+        statusSummary: truncateTelegramQueueSummary(options.rawText),
+      };
     }
     changed = true;
     return updateTelegramPromptTurnText({
@@ -390,6 +427,8 @@ export function updateQueuedTelegramPromptTurnText<
 export interface TelegramQueuedPromptEditRuntimeDeps<
   TContext = unknown,
 > extends TelegramQueueStore<TContext> {
+  hasPendingDispatch?: () => boolean;
+  getGroupEditText?: (message: TelegramMediaMessage) => string | undefined;
   updateStatus: (ctx: TContext) => void;
 }
 
@@ -398,16 +437,24 @@ export function createTelegramQueuedPromptEditRuntime<
   TContext = unknown,
 >(deps: TelegramQueuedPromptEditRuntimeDeps<TContext>) {
   return {
-    updateFromEditedMessage: (message: TMessage, ctx: TContext): boolean => {
+    updateFromEditedMessage: (message: TMessage & { message_thread_id?: number }, ctx: TContext): boolean => {
+      const group = message.chat?.type === "group" || message.chat?.type === "supergroup";
+      const rawText = group ? deps.getGroupEditText?.(message) : extractTelegramMessagesPromptText([message]);
+      // Removing the mention is not a cancellation; only addressed edits revise an accepted group request.
+      if (rawText === undefined) return false;
       const { changed, items } = updateQueuedTelegramPromptTurnText({
         items: deps.getQueuedItems(),
         sourceMessageId: message.message_id,
         telegramPrefix: TELEGRAM_PREFIX,
-        rawText: extractTelegramMessagesPromptText([message]),
+        source: message.chat && { chatId: message.chat.id, threadId: message.message_thread_id, senderId: message.from?.id },
+        pendingDispatch: deps.hasPendingDispatch?.(),
+        rawText,
         statusText: extractTelegramMessagesText([message]),
       });
-      deps.setQueuedItems(items);
-      if (changed) deps.updateStatus(ctx);
+      if (changed) {
+        deps.setQueuedItems(items);
+        deps.updateStatus(ctx);
+      }
       return changed;
     },
   };

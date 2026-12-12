@@ -413,8 +413,21 @@ export function createTelegramOutboundReplyPlanner(store, getRenderingMode = () 
         throw new TypeError("Question app origin planner requires true and original question policy.");
     return (markdown, options) => {
         const register = store.register, binding = questionAppOrigin ? options?.binding : undefined;
+        const access = options?.access;
+        const stampAccess = (action) => access && (access.requesterUserId !== undefined || access.trustRole !== undefined)
+            ? {
+                ...action,
+                ...(access.requesterUserId !== undefined ? { requesterUserId: access.requesterUserId } : {}),
+                ...(access.trustRole !== undefined ? { trustRole: access.trustRole } : {}),
+            }
+            : action;
         const buttonReply = planTelegramButtonReply(markdown, {
-            registerAction: questionAppOrigin ? action => action.promptKind === "selection" ? register(action, binding) : register(action) : register,
+            registerAction: questionAppOrigin
+                ? action => {
+                    const stamped = stampAccess(action);
+                    return stamped.promptKind === "selection" ? register(stamped, binding) : register(stamped);
+                }
+                : action => register(stampAccess(action)),
             rendering: getRenderingMode(),
             questionHeadTail,
             ...(options?.binding ? { binding: options.binding } : {}),
@@ -524,7 +537,7 @@ export function createTelegramAssistantOutputSender(deps) {
             getHandlers: deps.getHandlers,
             recordRuntimeEvent: deps.recordRuntimeEvent,
         });
-        const buttonReply = deps.planButtonReply?.(event.text) ?? {
+        const buttonReply = deps.planButtonReply?.(event.text, authority.access ? { access: authority.access } : undefined) ?? {
             markdown: event.text,
         };
         await outboundRuntime.sendMarkdownReply(target.chatId, event.source === "telegram" ? event.replyToMessageId : undefined, buttonReply.markdown, {

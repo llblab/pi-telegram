@@ -5,6 +5,7 @@
  * Excludes canonical state, transport admission and filesystem policy
  */
 
+import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 
 /** UI copy is allowlisted; raw exception text belongs only in redacted diagnostics. */
@@ -344,6 +345,7 @@ export interface TelegramBridgeStatusLineState {
   inboundWorker?: TelegramBridgeInboundWorkerState;
   lastUpdateId?: number;
   activeSourceMessageIds?: number[];
+  hasActiveTurn?: boolean;
   pendingDispatch: boolean;
   compactionInProgress: boolean;
   activeToolExecutions: number;
@@ -695,52 +697,31 @@ function formatTelegramRuntimeEventCategory(
     : event.category;
 }
 
-function formatTelegramRuntimeEventDetails(
-  event: TelegramRuntimeEvent,
-): string {
-  if (!event.details) return "";
-  const details = Object.entries(event.details)
-    .filter(([key]) => key !== "method")
-    .map(([key, value]) => `${key}=${JSON.stringify(value)}`);
-  return details.length > 0 ? ` (${details.join(", ")})` : "";
+// AX: this document contains only runtime metadata, not an authored body.
+// Load the YAML encoder on inspection, not on the bridge's cold startup path.
+function statusYaml(document: object): string[] {
+  const { stringify } = createRequire(import.meta.url)("yaml") as typeof import("yaml");
+  return stringify(document, {
+    compat: "yaml-1.1", aliasDuplicateObjects: false, blockQuote: false, lineWidth: 0,
+  }).trimEnd().split("\n");
 }
 
-function formatTelegramRuntimeEventSummary(
-  event: TelegramRuntimeEvent,
-): string {
-  return `${formatTelegramRuntimeEventCategory(event)}: ${event.message}${formatTelegramRuntimeEventDetails(event)}`;
-}
-
-function formatTelegramRuntimeEvent(event: TelegramRuntimeEvent): string {
-  return `${new Date(event.at).toISOString()} ${formatTelegramRuntimeEventSummary(event)}`;
-}
-
-function buildTelegramRuntimeEventSummary(
-  events: TelegramRuntimeEvent[],
-): string {
+function eventReport(events: TelegramRuntimeEvent[]) {
   const counts = new Map<string, number>();
   for (const event of events) {
     const category = formatTelegramRuntimeEventCategory(event);
     counts.set(category, (counts.get(category) ?? 0) + 1);
   }
-  return Array.from(counts.entries())
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([category, count]) => `${category}=${count}`)
-    .join(", ");
+  return {
+    summary: Object.fromEntries([...counts].sort(([a], [b]) => a.localeCompare(b))),
+    recent: events.slice().reverse().map(({ at, category, message, details }) => ({
+      at: new Date(at).toISOString(), category, message, details,
+    })),
+  };
 }
 
-export function buildTelegramRuntimeEventLines(
-  events: TelegramRuntimeEvent[],
-): string[] {
-  if (events.length === 0) return ["recent runtime events: none"];
-  return [
-    "recent runtime events:",
-    `- summary: ${buildTelegramRuntimeEventSummary(events)}`,
-    ...events
-      .slice()
-      .reverse()
-      .map((event) => `- ${formatTelegramRuntimeEvent(event)}`),
-  ];
+export function buildTelegramRuntimeEventLines(events: TelegramRuntimeEvent[]): string[] {
+  return statusYaml(eventReport(events));
 }
 
 export function createTelegramStatusHtmlBuilder<TContext>(deps: {
@@ -865,6 +846,7 @@ export function createTelegramBridgeStatusRuntime<
           : {}),
         lastUpdateId: deps.getAcceptedThroughUpdateId?.(),
         activeSourceMessageIds: deps.getActiveSourceMessageIds(),
+        hasActiveTurn: deps.hasActiveTurn(),
         pendingDispatch: deps.hasDispatchPending(),
         compactionInProgress: deps.isCompactionInProgress(),
         activeToolExecutions: deps.getActiveToolExecutions(),
@@ -1276,517 +1258,148 @@ function formatTelegramBridgeBotStatus(
   return state.botTokenDiagnostic ?? "not configured";
 }
 
-function formatTelegramStatusTarget(
-  target: { chatId: number; threadId?: number } | undefined,
-): string {
-  if (!target) return "";
-  return target.threadId === undefined
-    ? ` target ${target.chatId}`
-    : ` target ${target.chatId}:${target.threadId}`;
+function statusTime(ms?: number) {
+  return ms === undefined ? undefined : new Date(ms).toISOString();
 }
 
-function formatTelegramThreadStatusLabel(input: {
-  threadName?: string;
-  slot?: string;
-}): string {
-  const threadName = input.threadName?.trim();
-  if (threadName) return threadName;
-  return input.slot ? `[${input.slot}]` : "";
+function statusTarget(target?: TelegramBridgeStatusTopicTarget["target"]) {
+  return target && { chat_id: target.chatId, thread_id: target.threadId };
 }
 
-function formatTelegramBusProtocolIdentity(
-  protocol:
-    | {
-        protocolVersion: number;
-        runtimeBuild: string;
-        capabilities: string[];
-      }
-    | undefined,
-): string {
-  if (!protocol) return "";
-  const capabilities =
-    protocol.capabilities.length > 0
-      ? ` capabilities=${protocol.capabilities.join(",")}`
-      : " capabilities=none";
-  return ` protocol=v${protocol.protocolVersion} build=${protocol.runtimeBuild}${capabilities}`;
+function statusProtocol(protocol?: TelegramBridgeStatusLineState["busProtocol"]) {
+  return protocol && {
+    version: protocol.protocolVersion, build: protocol.runtimeBuild, capabilities: [...protocol.capabilities],
+  };
 }
 
-function buildTelegramBusFollowerLines(
-  state: Pick<TelegramBridgeStatusLineState, "busFollowers" | "busNowMs">,
-): string[] {
-  const followers = state.busFollowers ?? [];
-  if (followers.length === 0) return [];
-  const nowMs = state.busNowMs ?? Date.now();
-  return [
-    "",
-    "bus:",
-    `- followers: ${followers.length}`,
-    ...followers.map((follower) => {
-      const ageSeconds = Math.max(
-        0,
-        Math.round((nowMs - follower.lastHeartbeatMs) / 1000),
-      );
-      const label = formatTelegramThreadStatusLabel(follower);
-      const labelSuffix = label ? ` ${label}` : "";
-      const statusLabel = follower.status ? ` (${follower.status})` : "";
-      const cwd = follower.cwd ? ` ${follower.cwd}` : "";
-      const target = formatTelegramStatusTarget(follower.target);
-      const protocol = formatTelegramBusProtocolIdentity(follower.protocol);
-      return `- ${follower.instanceId}:${labelSuffix} heartbeat ${ageSeconds}s ago${statusLabel}${target}${cwd}${protocol}`;
+function workerReport(worker: TelegramBridgeInboundWorkerState, full: boolean) {
+  const owner = worker.foreignQueuedOwner;
+  return {
+    phase: worker.phase, blocked_reason: worker.blockedReason,
+    journal_entries: worker.journalEntryCount,
+    queued: worker.queuedClaimCount, foreign_queued: worker.foreignQueuedCount,
+    deferred: worker.deferredClaimCount, retry_wait: worker.retryWaitCount, failed: worker.failedCount,
+    ...(full && {
+      generation: worker.generation, phase_started: statusTime(worker.phaseStartedAtMs),
+      current_update_id: worker.currentUpdateId, journal_bytes: worker.journalSerializedBytes,
+      oldest_admitted: statusTime(worker.oldestAdmittedAtMs), unsettled: worker.unsettledExecutionCount,
+      foreign_owner: owner && {
+        instance: owner.instanceId, pid: owner.processId, birth: owner.processBirthId,
+        session: owner.sessionGeneration, acquisition: owner.acquisitionId,
+        liveness: worker.foreignQueuedOwnerLiveness ?? "unknown",
+      },
+      next_retry: worker.nextRetryUpdateId === undefined ? undefined : {
+        update_id: worker.nextRetryUpdateId, attempt: worker.nextRetryAttemptCount ?? "unknown",
+        class: worker.nextRetryFailureClass ?? "unknown", at: statusTime(worker.nextRetryAtMs),
+      },
+      terminal: worker.failedUpdateId === undefined ? undefined : {
+        update_id: worker.failedUpdateId, failure: worker.failedFailureId ?? "unknown",
+        attempts: worker.failedAttemptCount ?? "unknown", class: worker.failedClass ?? "unknown",
+        at: statusTime(worker.terminalFailureAtMs), summary: worker.failedSummary,
+      },
+      last_completed_update_id: worker.lastCompletedUpdateId, last_completed: statusTime(worker.lastCompletedAtMs),
+      last_failure_phase: worker.lastFailurePhase, last_failure: statusTime(worker.lastFailureAtMs),
     }),
-  ];
+  };
 }
 
-function buildTelegramLocalBusLines(
-  state: Pick<TelegramBridgeStatusLineState, "localBus">,
-  options: { verbose?: boolean } = {},
-): string[] {
-  const localBus = state.localBus;
-  if (!localBus) return [];
-  const target = formatTelegramStatusTarget(localBus.followerTarget);
-  const label = formatTelegramThreadStatusLabel({
-    slot: localBus.followerSlot,
-    threadName: localBus.followerThreadName,
-  });
-  const protocol = formatTelegramBusProtocolIdentity(localBus.leaderProtocol);
-  const followerLine = `- follower registered: ${localBus.followerRegistered ? "yes" : "no"}${label ? ` ${label}` : ""}${target}${protocol}`;
-  const lines = ["", "local bus:", followerLine];
-  if (options.verbose) {
-    if (localBus.leaderSocketPath) {
-      const transport = localBus.leaderTransport
-        ? ` [${localBus.leaderTransport}]`
-        : "";
-      lines.push(`- leader endpoint${transport}: ${localBus.leaderSocketPath}`);
-    }
-    if (localBus.followerSocketPath) {
-      const transport = localBus.followerTransport
-        ? ` [${localBus.followerTransport}]`
-        : "";
-      lines.push(
-        `- follower endpoint${transport}: ${localBus.followerSocketPath}`,
-      );
-    }
-  }
-  return lines;
-}
-
-function buildTelegramSyncSliceLines(
-  state: Pick<TelegramBridgeStatusLineState, "syncState">,
-): string[] {
-  const syncState = state.syncState;
-  if (!syncState || Object.keys(syncState).length === 0) return [];
-  return [
-    "sync:",
-    ...Object.entries(syncState).map(([slice, value]) => {
-      const status = value?.status ?? "unknown";
-      const action = value?.lastReconcileAction
-        ? ` reconcile=${value.lastReconcileAction}`
-        : "";
-      const reason = value?.reason ? ` reason=${value.reason}` : "";
-      return `- ${slice}: ${status}${action}${reason}`;
-    }),
-  ];
-}
-
-function buildTelegramThreadReconciliationLines(
-  state: Pick<TelegramBridgeStatusLineState, "threadReconciliation">,
-): string[] {
-  const reconciliation = state.threadReconciliation;
-  if (!reconciliation) return [];
-  const epoch =
-    reconciliation.leaderEpoch !== undefined
-      ? ` epoch=${reconciliation.leaderEpoch}`
-      : "";
-  return [
-    "reconciliation:",
-    `- phase: ${reconciliation.phase} event=${reconciliation.event}${epoch}`,
-    `- counts: pending=${reconciliation.pendingProvisionCount}, sync=${reconciliation.syncActionCount}, cleanup=${reconciliation.cleanupActionCount}`,
-  ];
-}
-
-function buildTelegramTopicTargetDiagnosticLines(
-  state: Pick<
-    TelegramBridgeStatusLineState,
-    "topicTargets" | "threadReservations" | "topicSyncObservations"
-  >,
-): string[] {
-  const activeTargets = (state.topicTargets ?? []).filter(
-    (record) =>
-      !!record.instanceId &&
-      (record.status === "active" || record.status === "starting"),
-  );
+function threadReport(state: TelegramBridgeStatusLineState, full: boolean) {
+  const active = (state.topicTargets ?? []).filter(record =>
+    record.instanceId && (record.status === "active" || record.status === "starting"));
   const reservations = state.threadReservations ?? [];
   const observations = state.topicSyncObservations ?? [];
-  if (
-    activeTargets.length === 0 &&
-    reservations.length === 0 &&
-    observations.length === 0
-  )
-    return [];
-  const byInstance = new Map<string, TelegramBridgeStatusTopicTarget[]>();
-  for (const record of activeTargets) {
-    const key = record.instanceId;
-    if (!key) continue;
-    const records = byInstance.get(key) ?? [];
-    records.push(record);
-    byInstance.set(key, records);
-  }
-  const duplicateLines = Array.from(byInstance.entries())
-    .filter(([, records]) => records.length > 1)
-    .map(([instanceId, records]) => {
-      const targets = records
-        .map((record) => {
-          const label = formatTelegramThreadStatusLabel(record);
-          return `${label}${formatTelegramStatusTarget(record.target) || " unknown"}`.trim();
-        })
-        .join(", ");
-      return `- duplicate ${instanceId}: ${records.length} active threads ${targets}`;
-    });
-  const twinLines = activeTargets.map((record) => {
-    const label = formatTelegramThreadStatusLabel(record);
-    const target = formatTelegramStatusTarget(record.target) || " unknown";
-    const sync = record.syncStatus ? ` sync=${record.syncStatus}` : "";
-    const observed = record.lastSyncObservedAtMs
-      ? ` observed=${new Date(record.lastSyncObservedAtMs).toISOString()}`
-      : "";
-    const probe = record.lastSyncProbeAtMs
-      ? ` probed=${new Date(record.lastSyncProbeAtMs).toISOString()}`
-      : "";
-    const error = record.lastSyncError
-      ? ` syncError=${record.lastSyncError}`
-      : "";
-    const action = record.lastReconcileAction
-      ? ` reconcile=${record.lastReconcileAction}`
-      : "";
-    return `- ${label}${target}${sync}${observed}${probe}${error}${action}`.trim();
-  });
-  const reservationLines = reservations.map((reservation) => {
-    const slot = reservation.slot ? `[${reservation.slot}]` : "";
-    const target = formatTelegramStatusTarget(reservation.target) || " unknown";
-    const reason = reservation.reason ? ` reason=${reservation.reason}` : "";
-    const instance = reservation.instanceId
-      ? ` instance=${reservation.instanceId}`
-      : "";
-    const action = reservation.lastReconcileAction
-      ? ` reconcile=${reservation.lastReconcileAction}`
-      : "";
-    return `- reservation ${slot}${target}${reason}${instance}${action}`.trim();
-  });
-  const observationLines = observations.map((observation) => {
-    const slot = observation.slot ? `[${observation.slot}]` : "";
-    const target = formatTelegramStatusTarget(observation.target) || " unknown";
-    const observed = ` observed=${new Date(observation.observedAtMs).toISOString()}`;
-    const instance = observation.instanceId
-      ? ` instance=${observation.instanceId}`
-      : "";
-    const error = observation.lastSyncError
-      ? ` syncError=${observation.lastSyncError}`
-      : "";
-    const action = observation.lastReconcileAction
-      ? ` reconcile=${observation.lastReconcileAction}`
-      : "";
-    return `- sync ${slot}${target} sync=${observation.syncStatus}${observed}${instance}${error}${action}`.trim();
-  });
-  return [
-    "topics:",
-    `- active bindings: instances=${byInstance.size}, targets=${activeTargets.length}`,
-    ...duplicateLines,
-    ...twinLines,
-    ...reservationLines,
-    ...observationLines,
-  ];
-}
-
-function buildTelegramBridgeCompactThreadLines(
-  state: Pick<
-    TelegramBridgeStatusLineState,
-    | "busFollowers"
-    | "topicTargets"
-    | "threadReservations"
-    | "topicSyncObservations"
-  >,
-): string[] {
-  const activeTargets = (state.topicTargets ?? []).filter(
-    (record) =>
-      !!record.instanceId &&
-      (record.status === "active" || record.status === "starting"),
-  );
-  const activeLabels = activeTargets
-    .map(formatTelegramThreadStatusLabel)
-    .filter((label) => label.length > 0);
-  const followers = state.busFollowers ?? [];
-  const reservations = state.threadReservations ?? [];
-  const observations = state.topicSyncObservations ?? [];
-  if (
-    activeLabels.length === 0 &&
-    followers.length === 0 &&
-    reservations.length === 0 &&
-    observations.length === 0
-  ) {
-    return [];
-  }
-  const lines = ["threads:"];
-  if (activeLabels.length > 0)
-    lines.push(`- active: ${activeLabels.join(", ")}`);
-  if (followers.length > 0) lines.push(`- followers: ${followers.length}`);
-  if (reservations.length > 0) lines.push(`- reserved: ${reservations.length}`);
-  const syncIssueCount = observations.filter(
-    (observation) => observation.syncStatus !== "open",
-  ).length;
-  if (syncIssueCount > 0) lines.push(`- sync issues: ${syncIssueCount}`);
-  return lines;
-}
-
-function formatTelegramPollingLifecycle(
-  state: Pick<TelegramBridgeStatusLineState, "pollingActive" | "polling">,
-): string {
-  const lifecycle = state.pollingActive ? "running" : "stopped";
-  if (!state.polling) return lifecycle;
-  if (state.pollingActive) return `${lifecycle} (${state.polling.phase})`;
-  return state.polling.stopReason
-    ? `${lifecycle} (${state.polling.stopReason})`
-    : lifecycle;
-}
-
-function buildTelegramPollingDiagnosticLines(
-  polling: TelegramBridgePollingState | undefined,
-): string[] {
-  if (!polling) return [];
-  return [
-    `- phase: ${polling.phase}`,
-    ...(polling.phaseStartedAtMs !== undefined
-      ? [`- phase started: ${new Date(polling.phaseStartedAtMs).toISOString()}`]
-      : []),
-    ...(polling.currentUpdateId !== undefined
-      ? [`- current update id: ${polling.currentUpdateId}`]
-      : []),
-    ...(polling.lastSuccessfulResponseAtMs !== undefined
-      ? [
-          `- last successful response: ${new Date(polling.lastSuccessfulResponseAtMs).toISOString()} (updates=${polling.lastSuccessfulResponseUpdateCount ?? "unknown"})`,
-        ]
-      : []),
-    ...(polling.startedAtMs !== undefined
-      ? [`- started: ${new Date(polling.startedAtMs).toISOString()}`]
-      : []),
-    ...(polling.stoppedAtMs !== undefined
-      ? [`- stopped: ${new Date(polling.stoppedAtMs).toISOString()}`]
-      : []),
-    ...(polling.stopReason ? [`- stop reason: ${polling.stopReason}`] : []),
-  ];
-}
-
-function formatTelegramInboundWorkerState(
-  worker: TelegramBridgeInboundWorkerState | undefined,
-): string {
-  if (!worker) return "not started";
-  const depth = worker.journalEntryCount;
-  return `${worker.phase} (depth=${depth}, queued=${worker.queuedClaimCount}, foreign=${worker.foreignQueuedCount}, deferred=${worker.deferredClaimCount}, retry=${worker.retryWaitCount}, failed=${worker.failedCount})`;
-}
-
-function buildTelegramInboundWorkerDiagnosticLines(
-  worker: TelegramBridgeInboundWorkerState | undefined,
-): string[] {
-  if (!worker) return ["- state: not started"];
-  return [
-    `- state: ${worker.phase}`,
-    `- generation: ${worker.generation}`,
-    ...(worker.phaseStartedAtMs !== undefined
-      ? [`- phase started: ${new Date(worker.phaseStartedAtMs).toISOString()}`]
-      : []),
-    `- journal: entries=${worker.journalEntryCount}, bytes=${worker.journalSerializedBytes}`,
-    `- claims: queued=${worker.queuedClaimCount}, foreign-queued=${worker.foreignQueuedCount}, deferred=${worker.deferredClaimCount}, unsettled=${worker.unsettledExecutionCount}`,
-    ...(worker.foreignQueuedOwner
-      ? [
-          `- queued semantic owner: instance=${worker.foreignQueuedOwner.instanceId}, pid=${worker.foreignQueuedOwner.processId}, birth=${worker.foreignQueuedOwner.processBirthId}, session=${worker.foreignQueuedOwner.sessionGeneration}, acquisition=${worker.foreignQueuedOwner.acquisitionId}, liveness=${worker.foreignQueuedOwnerLiveness ?? "unknown"}`,
-        ]
-      : []),
-    `- failures: retry-wait=${worker.retryWaitCount}, terminal=${worker.failedCount}`,
-    ...(worker.currentUpdateId !== undefined
-      ? [`- current update id: ${worker.currentUpdateId}`]
-      : []),
-    ...(worker.nextRetryUpdateId !== undefined
-      ? [
-          `- next retry: update=${worker.nextRetryUpdateId}, attempt=${worker.nextRetryAttemptCount ?? "unknown"}, class=${worker.nextRetryFailureClass ?? "unknown"}${worker.nextRetryAtMs !== undefined ? ` at ${new Date(worker.nextRetryAtMs).toISOString()}` : ""}`,
-        ]
-      : []),
-    ...(worker.failedUpdateId !== undefined
-      ? [
-          `- terminal update: id=${worker.failedUpdateId}, failure=${worker.failedFailureId ?? "unknown"}, attempts=${worker.failedAttemptCount ?? "unknown"}, class=${worker.failedClass ?? "unknown"}${worker.terminalFailureAtMs !== undefined ? ` at ${new Date(worker.terminalFailureAtMs).toISOString()}` : ""}`,
-          ...(worker.failedSummary
-            ? [`- terminal summary: ${worker.failedSummary}`]
-            : []),
-        ]
-      : []),
-    ...(worker.oldestAdmittedAtMs !== undefined
-      ? [
-          `- oldest admitted: ${new Date(worker.oldestAdmittedAtMs).toISOString()}`,
-        ]
-      : []),
-    ...(worker.blockedReason
-      ? [`- blocked reason: ${worker.blockedReason}`]
-      : []),
-    ...(worker.lastCompletedUpdateId !== undefined
-      ? [
-          `- last completed: ${worker.lastCompletedUpdateId}${worker.lastCompletedAtMs !== undefined ? ` at ${new Date(worker.lastCompletedAtMs).toISOString()}` : ""}`,
-        ]
-      : []),
-    ...(worker.lastFailurePhase
-      ? [
-          `- last failure: ${worker.lastFailurePhase}${worker.lastFailureAtMs !== undefined ? ` at ${new Date(worker.lastFailureAtMs).toISOString()}` : ""}`,
-        ]
-      : []),
-  ];
-}
-
-function countTelegramQueueLanes(
-  items: TelegramBridgeStatusLineState["queuedItems"],
-): Record<TelegramStatusQueueLane, number> {
-  const counts: Record<TelegramStatusQueueLane, number> = {
-    control: 0,
-    steer: 0,
-    priority: 0,
-    default: 0,
+  if (!active.length && !reservations.length && !observations.length && !state.busFollowers?.length) return;
+  const counts = new Map<string, number>();
+  for (const { instanceId } of active) if (instanceId) counts.set(instanceId, (counts.get(instanceId) ?? 0) + 1);
+  const duplicates = [...counts].filter(([, count]) => count > 1);
+  return {
+    instances: counts.size, targets: active.length, reserved: reservations.length,
+    sync_issues: observations.filter(o => o.syncStatus !== "open").length,
+    duplicates: duplicates.length ? duplicates.map(([instance, count]) => ({ instance, count })) : undefined,
+    active: active.map(record => ({
+      name: record.threadName || record.slot || "unknown",
+      ...(full && {
+        instance: record.instanceId, status: record.status, target: statusTarget(record.target),
+        sync: record.syncStatus, observed: statusTime(record.lastSyncObservedAtMs),
+        probed: statusTime(record.lastSyncProbeAtMs), error: record.lastSyncError, reconcile: record.lastReconcileAction,
+      }),
+    })),
+    ...(full && {
+      reservations: reservations.map(r => ({
+        slot: r.slot, target: statusTarget(r.target), reason: r.reason, instance: r.instanceId, reconcile: r.lastReconcileAction,
+      })),
+      observations: observations.map(o => ({
+        slot: o.slot, target: statusTarget(o.target), sync: o.syncStatus, observed: statusTime(o.observedAtMs),
+        instance: o.instanceId, error: o.lastSyncError, reconcile: o.lastReconcileAction,
+      })),
+    }),
   };
-  for (const item of items) counts[item.queueLane]++;
-  return counts;
-}
-
-function buildTelegramBridgeCompactStatusLines(
-  state: TelegramBridgeStatusLineState,
-): string[] {
-  const {
-    control: controlQueueCount,
-    priority: priorityQueueCount,
-    default: defaultQueueCount,
-    steer: steerQueueCount,
-  } = countTelegramQueueLanes(state.queuedItems);
-  const queueLine = `- queued turns: ${state.queuedItems.length}${
-    state.queuedItems.length > 0
-      ? ` (control=${controlQueueCount}${steerQueueCount > 0 ? `, steer=${steerQueueCount}` : ""}, priority=${priorityQueueCount}, default=${defaultQueueCount})`
-      : ""
-  }`;
-  const executionState = state.pendingDispatch
-    ? "pending dispatch"
-    : state.activeSourceMessageIds?.length
-      ? "active"
-      : "idle";
-  const diagnosticsPaths = state.diagnosticPaths ?? {
-    state: "~/.pi/agent/tmp/pi-telegram/state.json",
-    logs: "~/.pi/agent/tmp/pi-telegram/logs.jsonl",
-  };
-  return [
-    "connection:",
-    `- bot: ${formatTelegramBridgeBotStatus(state)}`,
-    ...(state.activeProfileName
-      ? [`- profile: ${state.activeProfileName}`]
-      : []),
-    `- user: ${state.allowedUserId ?? "not paired"}`,
-    ...(state.botThreadMode ? [`- thread mode: ${state.botThreadMode}`] : []),
-    ...(state.busRole ? [`- role: ${state.busRole}`] : []),
-    ...(state.busLifecyclePhase
-      ? [`- lifecycle: ${state.busLifecyclePhase}`]
-      : []),
-    ...(state.instanceThreadName || state.instanceSlot
-      ? [`- instance: ${state.instanceThreadName ?? state.instanceSlot}`]
-      : []),
-    ...(state.lockState ? [`- owner: ${state.lockState}`] : []),
-    "",
-    "health:",
-    `- polling: ${formatTelegramPollingLifecycle(state)}`,
-    ...(state.inboundWorker
-      ? [
-          `- inbound worker: ${formatTelegramInboundWorkerState(state.inboundWorker)}`,
-        ]
-      : []),
-    `- state: ${executionState}`,
-    queueLine,
-    ...(state.activeToolExecutions > 0
-      ? [`- active tools: ${state.activeToolExecutions}`]
-      : []),
-    ...(state.pendingModelSwitch ? ["- pending model switch: yes"] : []),
-    ...buildTelegramBridgeCompactThreadLines(state),
-    ...buildTelegramBusFollowerLines(state),
-    ...buildTelegramLocalBusLines(state),
-    ...buildTelegramThreadReconciliationLines(state),
-    "",
-    "diagnostics:",
-    `- state: ${diagnosticsPaths.state}`,
-    `- logs: ${diagnosticsPaths.logs}`,
-    "- full dump: /telegram-status --debug",
-  ];
 }
 
 export function buildTelegramBridgeStatusLines(
   state: TelegramBridgeStatusLineState,
   options: TelegramBridgeStatusLineOptions = {},
 ): string[] {
-  if (options.verbose) return buildTelegramBridgeDiagnosticStatusLines(state);
-  return buildTelegramBridgeCompactStatusLines(state);
-}
-
-function buildTelegramBridgeDiagnosticStatusLines(
-  state: TelegramBridgeStatusLineState,
-): string[] {
-  const {
-    control: controlQueueCount,
-    priority: priorityQueueCount,
-    default: defaultQueueCount,
-    steer: steerQueueCount,
-  } = countTelegramQueueLanes(state.queuedItems);
-  return [
-    "connection:",
-    `- bot: ${formatTelegramBridgeBotStatus(state)}`,
-    ...(state.activeProfileName
-      ? [`- profile: ${state.activeProfileName}`]
-      : []),
-    `- allowed user: ${state.allowedUserId ?? "not paired"}`,
-    ...(state.botThreadMode
-      ? [
-          `- thread mode: ${state.botThreadMode}${state.botThreadModeAction ? ` reconcile=${state.botThreadModeAction}` : ""}`,
-        ]
-      : []),
-    ...(state.busRole ? [`- bus role: ${state.busRole}`] : []),
-    ...(state.busProtocol
-      ? [`- bus${formatTelegramBusProtocolIdentity(state.busProtocol)}`]
-      : []),
-    ...(state.busLifecyclePhase
-      ? [`- bus lifecycle: ${state.busLifecyclePhase}`]
-      : []),
-    ...(state.instanceThreadName || state.instanceSlot
-      ? [`- instance: ${state.instanceThreadName ?? state.instanceSlot}`]
-      : []),
-    ...(state.lockState ? [`- owner: ${state.lockState}`] : []),
-    "",
-    "polling:",
-    `- state: ${formatTelegramPollingLifecycle(state)}`,
-    ...buildTelegramPollingDiagnosticLines(state.polling),
-    `- last update id: ${state.lastUpdateId ?? "none"}`,
-    "",
-    ...(state.inboundWorker
-      ? [
-          "inbound worker:",
-          ...buildTelegramInboundWorkerDiagnosticLines(state.inboundWorker),
-          "",
-        ]
-      : []),
-    "execution:",
-    `- active turn: ${state.activeSourceMessageIds?.join(",") || "no"}`,
-    `- pending dispatch: ${state.pendingDispatch ? "yes" : "no"}`,
-    `- compaction: ${state.compactionInProgress ? "running" : "idle"}`,
-    `- active tools: ${state.activeToolExecutions}`,
-    `- pending model switch: ${state.pendingModelSwitch ? "yes" : "no"}`,
-    "",
-    "queue:",
-    `- queued turns: ${state.queuedItems.length}`,
-    `- lanes: control=${controlQueueCount}${steerQueueCount > 0 ? `, steer=${steerQueueCount}` : ""}, priority=${priorityQueueCount}, default=${defaultQueueCount}`,
-    ...buildTelegramBusFollowerLines(state),
-    ...buildTelegramLocalBusLines(state, { verbose: true }),
-    ...buildTelegramTopicTargetDiagnosticLines(state),
-    ...buildTelegramThreadReconciliationLines(state),
-    ...buildTelegramSyncSliceLines(state),
-    "",
-    ...buildTelegramRuntimeEventLines(state.recentRuntimeEvents),
-  ];
+  const full = !!options.verbose;
+  const { polling, inboundWorker, localBus, threadReconciliation: reconciliation } = state;
+  const now = state.busNowMs ?? Date.now();
+  const lanes: Record<TelegramStatusQueueLane, number> = { control: 0, steer: 0, priority: 0, default: 0 };
+  for (const item of state.queuedItems) lanes[item.queueLane]++;
+  const active = state.hasActiveTurn ?? !!state.activeSourceMessageIds?.length;
+  // Project only display fields: live queue items and bus records may carry private data.
+  return statusYaml({
+    connection: {
+      bot: formatTelegramBridgeBotStatus(state), profile: state.activeProfileName,
+      user: state.allowedUserId ?? "not paired", thread_mode: state.botThreadMode,
+      role: state.busRole, lifecycle: state.busLifecyclePhase,
+      instance: state.instanceThreadName || state.instanceSlot, owner: state.lockState,
+      ...(full && { reconcile: state.botThreadModeAction, protocol: statusProtocol(state.busProtocol) }),
+    },
+    polling: {
+      state: state.pollingActive ? "running" : "stopped", phase: polling?.phase, stop_reason: polling?.stopReason,
+      ...(full && {
+        phase_started: statusTime(polling?.phaseStartedAtMs), current_update_id: polling?.currentUpdateId,
+        last_update_id: state.lastUpdateId ?? null,
+        last_response: statusTime(polling?.lastSuccessfulResponseAtMs), response_updates: polling?.lastSuccessfulResponseUpdateCount,
+        started: statusTime(polling?.startedAtMs), stopped: statusTime(polling?.stoppedAtMs),
+      }),
+    },
+    inbound_worker: inboundWorker && workerReport(inboundWorker, full),
+    execution: {
+      state: state.pendingDispatch ? "pending dispatch" : active ? "active" : "idle",
+      ...(full && { active_turn: active, source_message_ids: state.activeSourceMessageIds, pending_dispatch: state.pendingDispatch }),
+      compaction: full || state.compactionInProgress ? state.compactionInProgress : undefined,
+      active_tools: full || state.activeToolExecutions ? state.activeToolExecutions : undefined,
+      pending_model_switch: full || state.pendingModelSwitch ? state.pendingModelSwitch : undefined,
+    },
+    queue: { total: state.queuedItems.length, lanes: full || state.queuedItems.length ? lanes : undefined },
+    threads: threadReport(state, full),
+    followers: state.busFollowers?.length ? state.busFollowers.map(f => ({
+      instance: f.instanceId, name: f.threadName || f.slot, status: f.status,
+      heartbeat_age_s: Math.max(0, Math.round((now - f.lastHeartbeatMs) / 1000)),
+      target: statusTarget(f.target), cwd: f.cwd, protocol: statusProtocol(f.protocol),
+    })) : undefined,
+    local_bus: localBus && {
+      registered: localBus.followerRegistered, name: localBus.followerThreadName || localBus.followerSlot,
+      target: statusTarget(localBus.followerTarget), leader_protocol: statusProtocol(localBus.leaderProtocol),
+      ...(full && {
+        leader_endpoint: localBus.leaderSocketPath, leader_transport: localBus.leaderTransport,
+        follower_endpoint: localBus.followerSocketPath, follower_transport: localBus.followerTransport,
+      }),
+    },
+    reconciliation: reconciliation && {
+      phase: reconciliation.phase, event: reconciliation.event, epoch: reconciliation.leaderEpoch,
+      pending: reconciliation.pendingProvisionCount, sync: reconciliation.syncActionCount, cleanup: reconciliation.cleanupActionCount,
+    },
+    sync: full && state.syncState ? Object.fromEntries(Object.entries(state.syncState).map(([name, slice]) =>
+      [name, { status: slice?.status ?? "unknown", reconcile: slice?.lastReconcileAction, reason: slice?.reason }])) : undefined,
+    diagnostics: {
+      state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/state.json",
+      logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/logs.jsonl",
+      full: full ? undefined : "/telegram-status full",
+    },
+    events: full ? eventReport(state.recentRuntimeEvents) : undefined,
+  });
 }
 
 function formatTokens(count: number): string {

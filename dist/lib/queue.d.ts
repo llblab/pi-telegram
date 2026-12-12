@@ -97,6 +97,19 @@ export interface PendingTelegramTurn extends TelegramQueueItemBase {
     voiceReplyPreferred?: boolean;
     /** Turn must be delivered as voice (voice mode) */
     voiceReplyRequired?: boolean;
+    /** Access trust level of the turn's sender (`owner` by default; `allowed` for non-owner guest/group turns). */
+    trustRole?: "owner" | "allowed";
+    /** Originating delivery surface for isolation and placeholder/tool policies. */
+    surface?: "private" | "guest" | "group";
+    /** Human user ID that initiated this turn (used for group UI Kit tap authorization). */
+    requesterUserId?: number;
+    /** Reply-anchored working placeholder message ID sent in a group chat for edit-in-place finalization. */
+    groupPlaceholderMessageId?: number;
+    /** Original, structured text boundaries; callback turns have no editable message body. */
+    groupEdit?: {
+        prefix: string;
+        suffix: string;
+    };
 }
 export interface PendingTelegramControlItem<TContext = unknown> extends TelegramQueueItemBase {
     kind: "control";
@@ -489,6 +502,11 @@ export interface TelegramAgentEndRuntimeDeps<TTurn extends PendingTelegramTurn, 
     sendMarkdownReply: (chatId: number, replyToMessageId: number | undefined, markdown: string, options?: {
         replyMarkup?: TReplyMarkup;
         target?: TelegramQueueTarget;
+        assertAuthority?: () => void;
+        placeholder?: {
+            messageId: number;
+            onReplaced(): void;
+        };
     }) => Promise<unknown>;
     sendTextReply: (chatId: number, replyToMessageId: number, text: string, options?: {
         target?: TelegramQueueTarget;
@@ -511,11 +529,21 @@ export interface TelegramAgentEndRuntimeDeps<TTurn extends PendingTelegramTurn, 
     }) => Promise<void>;
     /** Cancels the animated guest placeholder before the final edit. */
     stopGuestPlaceholder?: (inlineMessageId: string) => Promise<void>;
+    /** Cancels the animated group working placeholder before final edit or deletion. */
+    stopGroupPlaceholder?: (chatId: number, messageId: number) => Promise<void>;
+    deleteGroupPlaceholder?: (chatId: number, messageId: number, options?: {
+        assertAuthority?: () => void;
+    }) => Promise<void>;
     sendGuestAttachment?: (turn: TTurn, attachment: QueuedAttachment, caption?: string, options?: {
         isDeliveryActive?: () => boolean;
     }) => Promise<void>;
     sendGuestVoiceReply?: (turn: TTurn, plan: TelegramAgentEndOutboundReplyPlan<TReplyMarkup>, caption?: string) => Promise<void>;
-    planOutboundReply?: (markdown: string) => TelegramAgentEndOutboundReplyPlan<TReplyMarkup>;
+    planOutboundReply?: (markdown: string, options?: {
+        access?: {
+            requesterUserId?: number;
+            trustRole?: "owner" | "allowed";
+        };
+    }) => TelegramAgentEndOutboundReplyPlan<TReplyMarkup>;
     sendOutboundReplyArtifacts?: (turn: TTurn, plan: TelegramAgentEndOutboundReplyPlan, options?: {
         replyToPrompt?: boolean;
         isDeliveryActive?: () => boolean;
@@ -554,6 +582,8 @@ export interface TelegramAgentEndHookRuntimeDeps<TTurn extends PendingTelegramTu
     sendGuestReply?: TelegramAgentEndRuntimeDeps<TTurn>["sendGuestReply"];
     editGuestReply?: TelegramAgentEndRuntimeDeps<TTurn>["editGuestReply"];
     stopGuestPlaceholder?: TelegramAgentEndRuntimeDeps<TTurn>["stopGuestPlaceholder"];
+    stopGroupPlaceholder?: TelegramAgentEndRuntimeDeps<TTurn>["stopGroupPlaceholder"];
+    deleteGroupPlaceholder?: TelegramAgentEndRuntimeDeps<TTurn>["deleteGroupPlaceholder"];
     sendGuestAttachment?: TelegramAgentEndRuntimeDeps<TTurn>["sendGuestAttachment"];
     sendGuestVoiceReply?: TelegramAgentEndRuntimeDeps<TTurn>["sendGuestVoiceReply"];
     planOutboundReply?: TelegramAgentEndRuntimeDeps<TTurn, TReplyMarkup>["planOutboundReply"];
@@ -776,7 +806,7 @@ export interface TelegramDispatchRuntimeDeps<TContext = unknown> {
     executeControlItem: (item: Extract<TelegramQueueDispatchAction<TContext>, {
         kind: "control";
     }>["item"]) => void;
-    onPromptDispatchStart: (chatId: number, target?: TelegramQueueTarget) => void;
+    onPromptDispatchStart: (chatId: number, target?: TelegramQueueTarget, item?: PendingTelegramTurn) => void;
     commitPromptDispatch?: (item: Extract<TelegramQueueDispatchAction<TContext>, {
         kind: "prompt";
     }>["item"]) => boolean;
@@ -795,7 +825,7 @@ export interface TelegramQueueDispatchControllerDeps<TContext = unknown> extends
     isDispatchGenerationActive?: (generation: number) => boolean;
     updateStatus: (ctx: TContext, error?: string) => void;
     sendTextReply: TelegramControlRuntimeDeps<TContext>["sendTextReply"];
-    onPromptDispatchStart: (ctx: TContext, chatId: number, target?: TelegramQueueTarget) => void;
+    onPromptDispatchStart: (ctx: TContext, chatId: number, target?: TelegramQueueTarget, item?: PendingTelegramTurn) => void;
     commitPromptDispatch?: (item: Extract<TelegramQueueDispatchAction<TContext>, {
         kind: "prompt";
     }>["item"], ctx: TContext) => boolean;

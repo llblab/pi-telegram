@@ -12,5 +12,6 @@ export {
   registerTelegramUpdateHandler,
   type TelegramUpdateExecutionFence,
   type TelegramUpdateHandler,
+  type TelegramUpdateHandlerOptions,
   type TelegramUpdateHandlerVerdict,
 } from "../lib/updates.ts";

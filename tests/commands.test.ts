@@ -4,6 +4,7 @@
  */
 
 import assert from "node:assert/strict";
+import { parse as parseYaml } from "yaml";
 import {
   mkdtempSync,
   readFileSync,
@@ -513,9 +514,8 @@ test("Command helpers register extension Telegram bot commands when visible", as
   });
   assert.deepEqual(calls, [
     [
-      ...TELEGRAM_BOT_COMMANDS.slice(0, 5),
+      ...TELEGRAM_BOT_COMMANDS,
       { command: "fresh", description: "🆕 Start fresh" },
-      ...TELEGRAM_BOT_COMMANDS.slice(5),
     ],
   ]);
   dispose();
@@ -957,7 +957,7 @@ test("Command helpers register pi setup and status commands", async () => {
     promptForConfig: async () => {
       events.push("setup");
     },
-    getStatusLines: () => ["bot: @demo", "polling: stopped"],
+    getStatusLines: options => [options?.verbose ? "view: full" : "view: summary"],
     reloadConfig: async () => {
       events.push("reload");
     },
@@ -985,7 +985,7 @@ test("Command helpers register pi setup and status commands", async () => {
     ].map((name) => getRequiredCommand(harness.commands, name).description),
     [
       "<profile> — Configure Telegram bot token",
-      "Show Telegram bridge status",
+      "Show Telegram bridge status [full]",
       "<profile> [--name <Thread name>] — Start Telegram bridge",
       "Stop Telegram and delete current thread in Threaded Mode",
     ],
@@ -996,7 +996,17 @@ test("Command helpers register pi setup and status commands", async () => {
     ctx,
   );
   assert.deepEqual(events, ["setup"]);
-  assert.deepEqual(notifications, ["bot: @demo\npolling: stopped"]);
+  const status = getRequiredCommand(harness.commands, "telegram-status");
+  assert.deepEqual(notifications, ["view: summary"]);
+  for (const args of ["full", "--debug", "debug", "--verbose", "verbose"]) {
+    await status.handler(args, ctx);
+    assert.equal(notifications.at(-1), "view: full");
+  }
+  await assert.rejects(async () => status.handler("full bad", ctx), /Usage:/);
+  await status.handler("full", { ...ctx, mode: "tui", hasUI: true,
+    ui: { ...ctx.ui, theme: { fg: (key: string, value: string) => key + ":" + value } },
+  } as typeof ctx);
+  assert.equal(notifications.at(-1), "dim:view: full");
   assert.equal(harness.commands.has("telegram-name"), false);
 });
 
@@ -1641,7 +1651,7 @@ test("Connection recovery diagnostics preserve native issuance and guard refusal
       assert.deepEqual(events[0]!.details, { phase: "connect", ...details });
       const debug = Status.buildTelegramRuntimeEventLines(events).join("\n");
       assert.doesNotMatch(JSON.stringify(events), /123:secret/);
-      for (const [key, value] of Object.entries(details)) assert.ok(debug.includes(`${key}=${JSON.stringify(value)}`));
+      assert.deepEqual(parseYaml(debug).recent[0].details, { phase: "connect", ...details });
       assert.doesNotMatch(notice, /private|secret|Retry \/telegram-connect|takeover|reset/iu);
       assert.equal(starts, faultAt === "config" ? 0 : 1);
       assert.equal(stops, 0, "Diagnostic classification grants no reset, stop or retry effect");
@@ -1986,7 +1996,7 @@ test("Command helpers build command actions", () => {
     commandName: "start",
     executionMode: "immediate",
   });
-  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "status", "queue", "compact", "model", "thinking", "settings", "help", "start"];
+  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "status", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
   assert.deepEqual(TELEGRAM_RESERVED_COMMAND_NAMES, reserved);
   for (const name of reserved) {
     assert.equal(isTelegramReservedCommandName(name), true);
@@ -2642,30 +2652,38 @@ test("Command helpers build the unified app menu from commands and status", () =
     buildTelegramAppMenuHtml("<b>Status:</b> <code>idle</code>", [
       { command: "review", description: "Review <changes>\nWith details" },
     ]),
-    `${TELEGRAM_APP_MENU_INTRO_HTML}\n\n🧩 /review\n\n<b>Status:</b> <code>idle</code>`,
+    `${TELEGRAM_APP_MENU_INTRO_HTML}\n\n🧩 /review — Review &lt;changes&gt; With details\n\n<b>Status:</b> <code>idle</code>`,
   );
-  const dispose = registerTelegramCommand({
-    name: "fresh",
-    description: "Start fresh",
+  const disposeFirst = registerTelegramCommand({
+    name: "grow_loop",
+    description: "Start Grow Loop",
+    order: 10,
     showInMenu: true,
-    emoji: "🆕",
+    emoji: "🌱",
     handler: () => {},
   });
-  const menuWithExtensionCommand = TELEGRAM_APP_MENU_INTRO_HTML.replace(
-    "⏩ /next — Force next turn",
-    "⏩ /next — Force next turn\n🆕 /fresh — Start fresh",
-  );
+  const disposeSecond = registerTelegramCommand({
+    name: "drying_loop",
+    description: "Start Active Drying Loop",
+    order: 20,
+    showInMenu: true,
+    emoji: "🌬️",
+    handler: () => {},
+  });
+  const extensionBlock =
+    "🌱 /grow_loop — Start Grow Loop\n🌬️ /drying_loop — Start Active Drying Loop";
   assert.equal(
     buildTelegramAppMenuHtml("<b>Status:</b> <code>idle</code>"),
-    `${menuWithExtensionCommand}\n\n<b>Status:</b> <code>idle</code>`,
+    `${TELEGRAM_APP_MENU_INTRO_HTML}\n\n${extensionBlock}\n\n<b>Status:</b> <code>idle</code>`,
   );
   assert.equal(
     buildTelegramAppMenuHtml("<b>Status:</b> <code>idle</code>", [
       { command: "review", description: "Review changes" },
     ]),
-    `${menuWithExtensionCommand}\n\n🧩 /review\n\n<b>Status:</b> <code>idle</code>`,
+    `${TELEGRAM_APP_MENU_INTRO_HTML}\n\n${extensionBlock}\n\n🧩 /review — Review changes\n\n<b>Status:</b> <code>idle</code>`,
   );
-  dispose();
+  disposeFirst();
+  disposeSecond();
   clearTelegramExtensionCommands();
   const buildAppMenuHtml = createTelegramAppMenuHtmlBuilder({
     buildStatusHtml: (ctx: string) => `<b>Status ${ctx}</b>`,
@@ -6741,12 +6759,15 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
   assert.equal(buildTelegramSlashCatalogueHtml({}), [
     "<b>📚 Commands:</b>", "", "🟢 /start — Open menu / Pair bridge", "🗜 /compact — Compact current session",
     "🆕 /new — Start a new session", "▶️ /continue — Queue continue prompt", "⏩ /next — Force next turn",
-    "⏹️ /abort — Abort Pi", "🟥 /stop — Abort Pi &amp; Clear queue", "", "🤖 /model — Choose model",
-    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "⚙️ /settings — Open settings",
-    "📊 /status — Show status", "🧠 /thinking — Set thinking level", "🚪 /quit — Quit this Pi instance",
+    "⏹️ /abort — Abort Pi", "🟥 /stop — Abort Pi &amp; Clear queue", "",
+    "✅ /allow — Allow user in groups and guest mode", "🚫 /block — Block user from bot access",
+    "🔐 /group — Enable or disable group access", "🤖 /model — Choose model",
+    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "🚫 /revoke — Revoke user access",
+    "⚙️ /settings — Open settings", "📊 /status — Show status", "🧠 /thinking — Set thinking level",
+    "☑️ /unblock — Remove user from blocklist", "🚪 /quit — Quit this Pi instance",
   ].join("\n"));
   const disposers = [
-    registerTelegramCommand({ name: "fresh", description: "Start <fresh>", handler: async () => {} }),
+    registerTelegramCommand({ name: "fresh", description: "Start <fresh>" + "a".repeat(85) + "🔍end", handler: async () => {} }),
     registerTelegramCommand({ name: "listed", description: "Menu one", showInMenu: true, emoji: "🆕", handler: async () => {} }),
     registerTelegramCommand({ name: "menu_ignored", showInMenu: true, emoji: "🧩", handler: async () => {} }),
   ];
@@ -6756,6 +6777,8 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     for (const name of TELEGRAM_RESERVED_COMMAND_NAMES.filter((name) => name !== "help"))
       assert.match(html, new RegExp(`/${name} — `, "u"), `Public built-in ${name} is listed beyond the curated bot menu`);
     assert.match(html, /\/fresh — Start &lt;fresh&gt;/u, "Menu-hidden companion commands are still public and escaped");
+    assert.ok(html.isWellFormed());
+    assert.match(html, /🔍…/u);
     assert.match(html, /🆕 \/listed — Menu one/u);
     const blocks = html.split("\n\n");
     assert.equal(blocks.length, 4, "Heading plus menu, unlisted and template blocks");
@@ -6763,7 +6786,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     let menuNames: string[] = [];
     await registerTelegramBotCommands({ setMyCommands: async commands => { menuNames = commands.map(command => command.command); } });
     assert.deepEqual(names(blocks[1]!), menuNames, "The first block exactly follows native menu membership and ordering");
-    assert.deepEqual(names(blocks[2]!), ["fresh", "menu_ignored", "model", "name", "queue", "settings", "status", "thinking", "quit"],
+    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "revoke", "settings", "status", "thinking", "unblock", "quit"],
       "Quit closes the command block, including after unlisted companion commands");
     assert.deepEqual(names(blocks[3]!), ["fix_tests", "triage"]);
     const unknown = buildTelegramSlashCatalogueHtml({ unknownName: "nope" });
@@ -6819,4 +6842,147 @@ test("Command or prompt dispatcher answers slash discovery instead of enqueueing
   await build({ discoverSlash: undefined })([{ text: "/" }], { id: "ctx" });
   await build({ isKnownCommandName: undefined })([{ text: "/nope" }], { id: "ctx" });
   assert.deepEqual(events, ["enqueue:1:/nope", "enqueue:1:/", "enqueue:1:/nope"], "Declined or unwired discovery keeps the ordinary prompt path");
+});
+
+test("Access command parser supports direct, @bot-addressed, and Guest Mode mention forms", () => {
+  assert.deepEqual(Commands.parseTelegramAccessCommand("/allow", "my_bot"), { name: "allow", args: "" });
+  assert.deepEqual(Commands.parseTelegramAccessCommand("/allow@my_bot guest", "my_bot"), { name: "allow", args: "guest" });
+  assert.equal(Commands.parseTelegramAccessCommand("/allow@other_bot", "my_bot"), undefined);
+  assert.equal(Commands.parseTelegramAccessCommand("@my_bot /allow", "my_bot"), undefined, "Leading mention requires Guest Mode flag");
+  assert.deepEqual(
+    Commands.parseTelegramAccessCommand("@my_bot /block", "my_bot", { allowLeadingMention: true }),
+    { name: "block", args: "" },
+  );
+  assert.equal(
+    Commands.parseTelegramAccessCommand("@other_bot /block", "my_bot", { allowLeadingMention: true }),
+    undefined,
+  );
+  assert.deepEqual(
+    Commands.parseTelegramAccessCommand("/group@my_bot on all", "my_bot"),
+    { name: "group", args: "on all" },
+  );
+  assert.equal(Commands.parseTelegramAccessCommand("/status", "my_bot"), undefined);
+});
+
+test("executeTelegramAccessCommand validates replies, bots, scopes, and group toggles", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-access-cmd-"));
+  try {
+    const configPath = join(dir, "telegram.json");
+    const { createTelegramConfigControls, createTelegramConfigStore } = await import("../lib/config.ts");
+    const store = createTelegramConfigStore({
+      agentDir: dir,
+      configPath,
+      initialConfig: { profiles: { default: { botToken: "123:cmd", allowedUserId: 7 } } },
+    });
+    await store.persist();
+    const accessControls = createTelegramConfigControls(store);
+
+    const botReply = await Commands.executeTelegramAccessCommand({
+      command: "allow",
+      args: "",
+      message: { chat: { id: -1001, type: "supergroup" }, reply_to_message: { from: { id: 88, is_bot: true } } },
+      accessControls,
+    });
+    assert.match(botReply, /Bots cannot be added/u);
+
+    const noTarget = await Commands.executeTelegramAccessCommand({
+      command: "allow",
+      args: "",
+      message: { chat: { id: 7, type: "private" } },
+      accessControls,
+    });
+    assert.match(noTarget, /Reply to a user's message/u);
+
+    const badScope = await Commands.executeTelegramAccessCommand({
+      command: "allow",
+      args: "42 admin",
+      message: { chat: { id: 7, type: "private" } },
+      accessControls,
+    });
+    assert.match(badScope, /Scope must be all, guest, or groups/u);
+
+    const allowedGuestOnly = await Commands.executeTelegramAccessCommand({
+      command: "allow",
+      args: "guest",
+      message: {
+        chat: { id: -1001, type: "supergroup", title: "Room" },
+        reply_to_message: { from: { id: 42, is_bot: false, first_name: "Alice" } },
+      },
+      accessControls,
+    });
+    assert.match(allowedGuestOnly, /Allowed Alice \(42\) \(guest\)/u);
+    assert.equal(accessControls.getProfileAccess().groups, undefined, "Guest-only scope does not auto-enable the group");
+
+    const repeat = await Commands.executeTelegramAccessCommand({
+      command: "allow", args: "42", message: { chat: { id: -1001, type: "supergroup" } }, accessControls,
+    });
+    assert.match(repeat, /guest/u);
+    assert.equal(accessControls.getProfileAccess().groups, undefined);
+    const allowedInGroup = await Commands.executeTelegramAccessCommand({
+      command: "allow",
+      args: "all",
+      message: {
+        chat: { id: -1001, type: "supergroup", title: "Room" },
+        reply_to_message: { from: { id: 42, is_bot: false, first_name: "Alice" } },
+      },
+      accessControls,
+    });
+    assert.match(allowedInGroup, /Allowed Alice \(42\) \(all\) and enabled this group \(allowlist\)\./u);
+    assert.equal(accessControls.getProfileAccess().groups?.[0]?.enabled, true);
+
+    const revoked = await Commands.executeTelegramAccessCommand({
+      command: "revoke",
+      args: "42",
+      message: { chat: { id: 7, type: "private" } },
+      accessControls,
+    });
+    assert.match(revoked, /Revoked access for Alice \(42\)/u);
+    assert.match(revoked, /Group disabled \(no allowed users left\)\./u);
+    assert.equal(accessControls.getProfileAccess().groups?.[0]?.enabled, false);
+
+    // Private 1-on-1 Guest Mode chat resolves the remote peer even without reply_to_message
+    const privateGuestAllow = await Commands.executeTelegramAccessCommand({
+      command: "allow",
+      args: "",
+      isGuestMessage: true,
+      ownerUserId: 7,
+      message: {
+        chat: { id: 77, type: "private", username: "friend" },
+      },
+      accessControls,
+    });
+    assert.match(privateGuestAllow, /Allowed @friend \(77\) \(all\)\./u);
+    assert.equal(accessControls.getProfileAccess().allowUsers?.some((u) => u.userId === 77), true);
+    assert.equal(accessControls.getProfileAccess().groups?.some((g) => g.chatId === 77), false);
+
+    const privateGuestRevoke = await Commands.executeTelegramAccessCommand({
+      command: "revoke",
+      args: "",
+      isGuestMessage: true,
+      ownerUserId: 7,
+      message: {
+        chat: { id: 77, type: "private", username: "friend" },
+      },
+      accessControls,
+    });
+    assert.match(privateGuestRevoke, /Revoked access for @friend \(77\)\./u);
+
+    const groupStatus = await Commands.executeTelegramAccessCommand({
+      command: "group",
+      args: "-1001",
+      message: { chat: { id: 7, type: "private" } },
+      accessControls,
+    });
+    assert.match(groupStatus, /Group -1001 is disabled/u);
+
+    const groupEnabled = await Commands.executeTelegramAccessCommand({
+      command: "group",
+      args: "on",
+      message: { chat: { id: -1001, type: "supergroup", title: "Room" } },
+      accessControls,
+    });
+    assert.match(groupEnabled, /Group Room \(-1001\) enabled \(allowlist\)/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

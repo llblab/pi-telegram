@@ -313,6 +313,8 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<
   "appendUpdateBatch" | "getJournalEntryCount" | "signalUpdateWorker"
 > & {
   canStart?: (ctx: TContext) => boolean;
+  /** Optional ephemeral pre-journal filter (e.g. RAM-only group background chatter); monotonic cursor still advances. */
+  filterEphemeralUpdates?: (updates: readonly TUpdate[]) => readonly TUpdate[];
   prepareUpdateBatch?: (updates: readonly TUpdate[]) => void;
   journal: {
     appendBatch: (
@@ -338,13 +340,16 @@ export function createTelegramDurablePollingRuntimeAssembly<
   const controller = createTelegramPollingControllerRuntime({
     ...deps,
     appendUpdateBatch(updates, cursor) {
-      const result = deps.journal.appendBatch(updates, cursor);
+      const durableUpdates = deps.filterEphemeralUpdates
+        ? deps.filterEphemeralUpdates(updates)
+        : updates;
+      const result = deps.journal.appendBatch(durableUpdates, cursor);
       if (!deps.prepareUpdateBatch) return result;
       // No await: an already-draining worker must not observe the new batch before preparation.
       try {
         const included = new Set(result.nonExcludedUpdateIds);
         let batch: TUpdate[] = [];
-        for (const update of updates) {
+        for (const update of durableUpdates) {
           if (included.has(update.update_id)) batch.push(update);
           else if (batch.length > 0) {
             deps.prepareUpdateBatch(batch);
@@ -356,7 +361,7 @@ export function createTelegramDurablePollingRuntimeAssembly<
         try {
           deps.recordRuntimeEvent?.("polling", error, {
             phase: "batch-preparation",
-            updateCount: updates.length,
+            updateCount: durableUpdates.length,
           });
         } catch {
           // Already-published input must still reach the worker if diagnostics fail.
@@ -685,6 +690,7 @@ export interface TelegramThreadCapabilityStore {
 }
 
 export interface TelegramThreadCapabilityReaderDeps {
+  observeGroupVisibility?: (canReadAll: boolean) => void;
   getAllowedUserId: () => number | undefined;
   callApi: <TResponse>(
     method: string,
@@ -935,6 +941,7 @@ export function createTelegramThreadCapabilityOrchestration<TContext, TOwner>(
     lifecycle,
     getAllowedUserId: deps.getAllowedUserId,
     callApi: deps.callApi,
+    observeGroupVisibility: deps.observeGroupVisibility,
     topicTargetStore: deps.topicTargetStore,
     ownsLock: deps.ownsLock,
     isFollowerRegistered: deps.isFollowerRegistered,
@@ -962,6 +969,7 @@ export function createTelegramThreadCapabilityOrchestration<TContext, TOwner>(
       lifecycle,
       getAllowedUserId: deps.getAllowedUserId,
       callApi: deps.callApi,
+      observeGroupVisibility: deps.observeGroupVisibility,
       topicTargetStore: deps.topicTargetStore,
       isBusRuntimeEnabled: deps.isBusRuntimeEnabled,
       isTopicModeUnavailableError: deps.isTopicModeUnavailableError,
@@ -987,8 +995,10 @@ export function createTelegramThreadCapabilityOrchestration<TContext, TOwner>(
 
 async function readTelegramThreadCapability(
   deps: TelegramThreadCapabilityReaderDeps,
+  isCurrent: () => boolean,
 ): Promise<boolean | undefined> {
-  const bot = await deps.callApi<{ has_topics_enabled?: boolean }>("getMe", {});
+  const bot = await deps.callApi<{ has_topics_enabled?: boolean; can_read_all_group_messages?: boolean }>("getMe", {});
+  if (isCurrent()) deps.observeGroupVisibility?.(bot.can_read_all_group_messages === true);
   if (bot.has_topics_enabled === true) return true;
   if (bot.has_topics_enabled === false) return false;
   return undefined;
@@ -999,7 +1009,7 @@ async function probeTelegramStartupThreadCapability(
   isCurrent: () => boolean = () => true,
 ): Promise<boolean | undefined> {
   if (!isCurrent()) return;
-  const threadModeEnabled = await readTelegramThreadCapability(deps);
+  const threadModeEnabled = await readTelegramThreadCapability(deps, isCurrent);
   if (!isCurrent()) return;
   const nowMs = (deps.getNowMs ?? Date.now)();
   if (threadModeEnabled === false) {
@@ -1442,7 +1452,7 @@ export function createTelegramThreadCapabilityMonitor<TContext>(
     let tracked: Promise<void>;
     // A registered follower learns the capability from the leader's heartbeat instead of probing through the bus.
     const relayed = deps.ownsLock(ctx) ? undefined : deps.getRelayedThreadCapability?.();
-    tracked = (relayed !== undefined ? Promise.resolve(relayed) : readTelegramThreadCapability(deps))
+    tracked = (relayed !== undefined ? Promise.resolve(relayed) : readTelegramThreadCapability(deps, isCurrent))
       .then(async (threadModeEnabled) => {
         if (!isCurrent()) return;
         capabilityFailureLog.settled();

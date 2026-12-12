@@ -3,7 +3,7 @@
  * Zones: telegram ui, settings controls, menu composition
  * Owns hidden settings-menu rendering, settings callbacks, and persisted toggle wiring
  */
-import type { TelegramActivityVerbosity, TelegramAssistantRenderingMode, TelegramThreadDisplayMode, TelegramTimeMode } from "./config.ts";
+import type { TelegramActivityVerbosity, TelegramAssistantRenderingMode, TelegramProfileAccessConfig, TelegramProfileAccessControls, TelegramThreadDisplayMode, TelegramTimeMode } from "./config.ts";
 import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
 import { type TelegramMenuMessageRuntimeDeps, type TelegramModelMenuState } from "./menu-model.ts";
 import type { MenuModel } from "./model.ts";
@@ -21,6 +21,7 @@ export interface TelegramSettingsStateDeps {
     getVoiceReplyMode: () => TelegramVoiceReplyMode;
     isVoiceReplyModeConfigured: () => boolean;
     isAutomaticThreadCleanupEnabled: () => boolean;
+    getProfileAccess?: () => TelegramProfileAccessConfig;
 }
 export interface TelegramSettingsMutationDeps extends TelegramSettingsStateDeps {
     setThreadDisplayMode?: (mode: TelegramThreadDisplayMode) => Promise<void>;
@@ -30,6 +31,10 @@ export interface TelegramSettingsMutationDeps extends TelegramSettingsStateDeps 
     setVoiceReplyMode: (mode: TelegramVoiceReplyMode | undefined) => Promise<void>;
     setTimeInjectionMode: (mode: TelegramTimeMode) => Promise<void>;
     setAutomaticThreadCleanupEnabled: (enabled: boolean) => Promise<void>;
+    revokeAccessUser?: TelegramProfileAccessControls["revokeAccessUser"];
+    unblockAccessUser?: TelegramProfileAccessControls["unblockAccessUser"];
+    setAccessGroupEnabled?: TelegramProfileAccessControls["setAccessGroupEnabled"];
+    assertCurrent?: () => void;
     reviewInactiveThreads?: () => Promise<{
         count: number;
         operationId?: string;
@@ -63,7 +68,7 @@ export interface TelegramSettingsMenuRuntime<TContext> {
                 id?: number;
             };
         };
-    }, ctx: TContext) => Promise<boolean>;
+    }, ctx: TContext, assertCurrent?: () => void) => Promise<boolean>;
     updateSettingsMenuMessage: (state: TelegramModelMenuState, ctx: TContext) => Promise<void>;
 }
 export interface TelegramSettingsMenuMessageUpdateDeps extends TelegramSettingsStateDeps {
@@ -87,7 +92,16 @@ export declare function buildAssistantRenderingSettingsText(mode: TelegramAssist
 export declare function buildActivityVerbositySettingsText(verbosity: TelegramActivityVerbosity): string;
 export declare function buildVoiceReplyModeSettingsText(mode: TelegramVoiceReplyMode, configured?: boolean): string;
 export declare function buildTimeInjectionModeSettingsText(mode: TelegramTimeMode): string;
-export declare function buildTelegramSettingsMenuReplyMarkup(draftPreviewsEnabled: boolean, assistantRenderingModeOrVoiceReplyMode: TelegramAssistantRenderingMode | TelegramVoiceReplyMode, voiceReplyModeOrTimeInjectionMode: TelegramVoiceReplyMode | TelegramTimeMode, timeInjectionModeOrSectionRegistry?: TelegramTimeMode | TelegramSectionRegistry, sectionRegistryOrVoiceReplyModeConfigured?: TelegramSectionRegistry | boolean, voiceReplyModeConfigured?: boolean, automaticThreadCleanupEnabled?: boolean, activityVerbosity?: TelegramActivityVerbosity, threadDisplayMode?: TelegramThreadDisplayMode, threadDisplayCustom?: boolean): TelegramSettingsMenuReplyMarkup;
+export declare function buildAccessSettingsPage(access: TelegramProfileAccessConfig, page?: number): {
+    text: string;
+    markup: {
+        inline_keyboard: {
+            text: string;
+            callback_data: string;
+        }[][];
+    };
+};
+export declare function buildTelegramSettingsMenuReplyMarkup(draftPreviewsEnabled: boolean, assistantRenderingModeOrVoiceReplyMode: TelegramAssistantRenderingMode | TelegramVoiceReplyMode, voiceReplyModeOrTimeInjectionMode: TelegramVoiceReplyMode | TelegramTimeMode, timeInjectionModeOrSectionRegistry?: TelegramTimeMode | TelegramSectionRegistry, sectionRegistryOrVoiceReplyModeConfigured?: TelegramSectionRegistry | boolean, voiceReplyModeConfigured?: boolean, automaticThreadCleanupEnabled?: boolean, activityVerbosity?: TelegramActivityVerbosity, threadDisplayMode?: TelegramThreadDisplayMode, threadDisplayCustom?: boolean, profileAccess?: TelegramProfileAccessConfig): TelegramSettingsMenuReplyMarkup;
 export declare function buildThreadDisplaySettingsReplyMarkup(mode: TelegramThreadDisplayMode, custom?: boolean): TelegramSettingsMenuReplyMarkup;
 export declare function buildAutomaticThreadCleanupSettingsReplyMarkup(enabled: boolean, canReviewInactiveThreads?: boolean): TelegramSettingsMenuReplyMarkup;
 export declare function buildDraftPreviewsSettingsReplyMarkup(enabled: boolean): TelegramSettingsMenuReplyMarkup;

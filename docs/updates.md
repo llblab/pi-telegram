@@ -43,7 +43,9 @@ The first handler that returns `"consume"` wins; later handlers are not called f
 
 ## Registering a handler
 
-Two equivalent paths.
+The one-argument registration subscribes to **all groups**, so even background chatter is journaled while that handler is present. Use `registerTelegramUpdateHandler(handler, { groupChatIds: [] })` for a callback-only integration or list exact negative IDs to receive group messages and edits only for those chats. Other update types, including callbacks, are unaffected. The array is copied at registration. This is a subscription, not permission to send or to control Pi.
+
+With no interested handler, unaddressed background traffic skips durable storage; polling still validates the whole response and advances through its last ID only on a successful journal transaction. Addressed requests and owner access commands keep ordinary admission. A global v1 registry without `wantsGroupMessages` retains all traffic and cannot accept a scoped registration through the typed helper.
 
 ### Typed import (recommended when you can depend on `@llblab/pi-telegram`)
 
@@ -57,7 +59,7 @@ const off = registerTelegramUpdateHandler(async (update, execution) => {
   await resolveMyApproval(cb, execution?.signal);
   execution?.assertCurrent();
   return "consume";
-});
+}, { groupChatIds: [] });
 
 // Later, when your extension shuts down:
 off();

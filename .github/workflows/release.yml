@@ -162,7 +162,12 @@ jobs:
           if (packed?.name !== process.env.PACKAGE_NAME || packed?.version !== process.env.VERSION ||
               !paths.has("dist/index.js") || !paths.has("dist/index.d.ts") ||
               !paths.has("dist/pi-telegram/index.js") ||
-              !paths.has("dist/skills/telegram-bridge/SKILL.md") || !paths.has("package.json")) {
+              !paths.has("dist/skills/telegram-bridge/SKILL.md") ||
+              !paths.has("dist/skills/semantic-atlas/SKILL.md") ||
+              !paths.has("vendor/semantic-atlas/SKILL.md") ||
+              !paths.has("vendor/semantic-atlas/scripts/atlas.mjs") ||
+              !paths.has("vendor/semantic-atlas/scripts/parsers.mjs") ||
+              !paths.has("vendor/semantic-atlas/assets/shell.html") || !paths.has("package.json")) {
             throw new Error("Published npm tarball is missing the expected built runtime or manifests.");
           }
           NODE

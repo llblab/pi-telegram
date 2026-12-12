@@ -7,9 +7,13 @@
 import type {
   TelegramActivityVerbosity,
   TelegramAssistantRenderingMode,
+  TelegramProfileAccessConfig,
+  TelegramProfileAccessControls,
   TelegramThreadDisplayMode,
   TelegramTimeMode,
 } from "./config.ts";
+import { telegramAccessRevision } from "./config.ts";
+import { escapeHtml } from "./rendering.ts";
 import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
 import {
   createTelegramMenuDelivery,
@@ -36,6 +40,7 @@ export interface TelegramSettingsStateDeps {
   getVoiceReplyMode: () => TelegramVoiceReplyMode;
   isVoiceReplyModeConfigured: () => boolean;
   isAutomaticThreadCleanupEnabled: () => boolean;
+  getProfileAccess?: () => TelegramProfileAccessConfig;
 }
 
 export interface TelegramSettingsMutationDeps extends TelegramSettingsStateDeps {
@@ -50,6 +55,10 @@ export interface TelegramSettingsMutationDeps extends TelegramSettingsStateDeps 
   ) => Promise<void>;
   setTimeInjectionMode: (mode: TelegramTimeMode) => Promise<void>;
   setAutomaticThreadCleanupEnabled: (enabled: boolean) => Promise<void>;
+  revokeAccessUser?: TelegramProfileAccessControls["revokeAccessUser"];
+  unblockAccessUser?: TelegramProfileAccessControls["unblockAccessUser"];
+  setAccessGroupEnabled?: TelegramProfileAccessControls["setAccessGroupEnabled"];
+  assertCurrent?: () => void;
   reviewInactiveThreads?: () => Promise<{
     count: number;
     operationId?: string;
@@ -106,6 +115,7 @@ export interface TelegramSettingsMenuRuntime<TContext> {
       };
     },
     ctx: TContext,
+    assertCurrent?: () => void,
   ) => Promise<boolean>;
   updateSettingsMenuMessage: (
     state: TelegramModelMenuState,
@@ -154,6 +164,7 @@ const AUTOMATIC_THREAD_CLEANUP_SETTINGS_TITLE = "<b>🧹 Thread cleanup:</b>";
 const INACTIVE_THREAD_REVIEW_TITLE = "<b>🔎 Inactive tabs review:</b>";
 const DRAFT_PREVIEWS_SETTINGS_TITLE = "<b>📝 Draft previews:</b>";
 const ASSISTANT_RENDERING_SETTINGS_TITLE = "<b>🧾 Assistant rendering:</b>";
+const ACCESS_SETTINGS_TITLE = "<b>🔐 Access:</b>";
 const ACTIVITY_VERBOSITY_SETTINGS_TITLE = "<b>🔬 Activity:</b>";
 const TIME_INJECTION_MODE_SETTINGS_TITLE = "<b>🕒 Time injection mode:</b>";
 const VOICE_REPLY_MODE_SETTINGS_TITLE = "<b>👄 Voice reply mode:</b>";
@@ -321,6 +332,70 @@ export function buildTimeInjectionModeSettingsText(
   ].join("\n");
 }
 
+function formatAccessSettingsSummary(
+  access: TelegramProfileAccessConfig,
+): string {
+  const allowCount = access.allowUsers?.length ?? 0;
+  const denyCount = access.denyUsers?.length ?? 0;
+  const enabledGroups = (access.groups ?? []).filter((entry) => entry.enabled).length;
+  const parts: string[] = [];
+  if (allowCount > 0) parts.push(`${allowCount} allowed`);
+  if (enabledGroups > 0) {
+    parts.push(`${enabledGroups} ${enabledGroups === 1 ? "group" : "groups"}`);
+  }
+  if (denyCount > 0) parts.push(`${denyCount} blocked`);
+  return parts.length > 0 ? parts.join(", ") : "owner only";
+}
+
+const ACCESS_PAGE_SIZE = 10;
+
+export function buildAccessSettingsPage(access: TelegramProfileAccessConfig, page = 0) {
+  const count = (access.allowUsers?.length ?? 0) + (access.denyUsers?.length ?? 0) + (access.groups?.length ?? 0);
+  const pages = Math.max(1, Math.ceil(count / ACCESS_PAGE_SIZE));
+  const index = Math.max(0, Math.min(page, pages - 1));
+  let offset = index * ACCESS_PAGE_SIZE;
+  const lines = [ACCESS_SETTINGS_TITLE, "", "Reply with /allow, /revoke, /block or /unblock. Use /group on inside a group."];
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [
+    [{ text: "⬆️ Back", callback_data: "settings:list" }],
+  ];
+  if (pages > 1) {
+    lines.push(`Page ${index + 1} of ${pages}`);
+    const nav = [];
+    if (index > 0) nav.push({ text: "⬅️ Previous", callback_data: `settings:access:page:${index - 1}` });
+    if (index + 1 < pages) nav.push({ text: "➡️ Next", callback_data: `settings:access:page:${index + 1}` });
+    rows.push(nav);
+  }
+  for (const [heading, entries, kind] of [
+    ["Allowed users", access.allowUsers ?? [], "allow"],
+    ["Blocked users", access.denyUsers ?? [], "deny"],
+    ["Groups", access.groups ?? [], "group"],
+  ] as const) {
+    const visible = entries.slice(Math.max(0, offset), Math.max(0, offset + ACCESS_PAGE_SIZE));
+    offset -= entries.length;
+    if (!visible.length && pages > 1) continue;
+    lines.push("", `<b>${heading} (${entries.length}):</b>`);
+    if (!visible.length) lines.push("None");
+    for (const entry of visible) {
+      const group = "chatId" in entry;
+      const id = group ? entry.chatId : entry.userId;
+      const label = entry.label ? `${escapeHtml(Array.from(entry.label).slice(0, 48).join(""))} ` : "";
+      const short = entry.label ? `${Array.from(entry.label).slice(0, 22).join("")} (${id})` : String(id);
+      const allowed = kind === "allow";
+      const policy = group ? entry.members === "all-except-denied" ? "all except blocked" : "allowlist" : undefined;
+      const status = group ? `: ${entry.enabled ? "on" : "off"}, ${policy}` : allowed ? ` [${"scope" in entry ? entry.scope ?? "all" : "all"}]` : "";
+      lines.push(`${label}<code>${id}</code>${status}`);
+      const action = group ? entry.enabled ? "off" : "on" : allowed ? "revoke" : "unblock";
+      const revision = telegramAccessRevision(entry);
+      rows.push([{
+        text: `${group ? entry.enabled ? "🟢 Disable" : "🟡 Enable" : allowed ? "🚫 Revoke" : "☑️ Unblock"} ${short}`,
+        callback_data: `settings:access:${action}:${id}:${revision.toString(36)}:${index.toString(36)}`,
+      }]);
+    }
+  }
+  return { text: lines.join("\n"), markup: { inline_keyboard: rows } };
+}
+
+
 export function buildTelegramSettingsMenuReplyMarkup(
   draftPreviewsEnabled: boolean,
   assistantRenderingModeOrVoiceReplyMode:
@@ -334,6 +409,7 @@ export function buildTelegramSettingsMenuReplyMarkup(
   activityVerbosity: TelegramActivityVerbosity = "quiet",
   threadDisplayMode?: TelegramThreadDisplayMode,
   threadDisplayCustom = false,
+  profileAccess?: TelegramProfileAccessConfig,
 ): TelegramSettingsMenuReplyMarkup {
   const hasRenderingMode =
     assistantRenderingModeOrVoiceReplyMode === "rich" ||
@@ -399,6 +475,12 @@ export function buildTelegramSettingsMenuReplyMarkup(
         callback_data: "settings:open:thread-display",
       },
     );
+  if (profileAccess !== undefined) {
+    settingsButtons.push({
+      text: `🔐 Access: ${formatAccessSettingsSummary(profileAccess)}`,
+      callback_data: "settings:open:access",
+    });
+  }
   if (sectionRegistry) {
     const extensionRows = getTelegramExtensionSettingsRows(sectionRegistry);
     settingsButtons.push(
@@ -594,6 +676,7 @@ type TelegramSettingsMenuValuePorts = Pick<
   | "getActivityVerbosity"
   | "getThreadDisplayMode"
   | "isThreadDisplayCustom"
+  | "getProfileAccess"
 >;
 
 /** Settings markup from the current setting values; rendering only, no state mutation. */
@@ -612,6 +695,7 @@ function buildCurrentTelegramSettingsMenuReplyMarkup(
     deps.getActivityVerbosity(),
     deps.getThreadDisplayMode?.(),
     deps.isThreadDisplayCustom?.() ?? false,
+    deps.getProfileAccess?.(),
   );
 }
 
@@ -953,6 +1037,51 @@ export async function handleTelegramSettingsMenuCallbackAction(
     return true;
   }
   if (
+    data === "settings:open:access" ||
+    data.startsWith("settings:access:")
+  ) {
+    if (!deps.getProfileAccess) {
+      await deps.answerCallbackQuery(callbackQueryId, "Access controls unavailable");
+      return true;
+    }
+    const page = /^settings:access:page:(\d+)$/u.exec(data);
+    const change = /^settings:access:(on|off|revoke|unblock):(-?\d+):([a-z0-9]+):([a-z0-9]+)$/u.exec(data);
+    let feedback: string | undefined;
+    let index = Number(page?.[1] ?? 0);
+    if (change) {
+      const [, action, rawId, rev, origin] = change;
+      const id = Number(rawId);
+      const revision = Number.parseInt(rev!, 36);
+      index = Number.parseInt(origin!, 36);
+      deps.assertCurrent?.();
+      const access = deps.getProfileAccess();
+      const group = action === "on" || action === "off";
+      const entry = group ? access.groups?.find(g => g.chatId === id)
+        : (action === "revoke" ? access.allowUsers : access.denyUsers)?.find(u => u.userId === id);
+      if (!entry || telegramAccessRevision(entry) !== revision) {
+        feedback = "Access changed. Review the refreshed list";
+      } else if (group && deps.setAccessGroupEnabled) {
+        const enabled = action === "on";
+        const outcome = await deps.setAccessGroupEnabled({ chatId: id, enabled, expectedRevision: revision }, deps.assertCurrent);
+        feedback = outcome.ok ? enabled ? "Group enabled" : "Group disabled" : "Group access changed";
+      } else if (action === "revoke" && deps.revokeAccessUser) {
+        const outcome = await deps.revokeAccessUser(id, deps.assertCurrent, revision);
+        feedback = outcome.ok ? "User access revoked" : "User access changed";
+      } else if (action === "unblock" && deps.unblockAccessUser) {
+        const outcome = await deps.unblockAccessUser(id, deps.assertCurrent, revision);
+        feedback = outcome.ok ? "User unblocked" : "User access changed";
+      } else feedback = "Access controls unavailable";
+    } else if (!page && data !== "settings:open:access") {
+      feedback = "Access menu expired";
+    }
+    deps.assertCurrent?.();
+    const view = buildAccessSettingsPage(deps.getProfileAccess(), index);
+    await deps.updateSettingsMessage(view.text, view.markup);
+    deps.assertCurrent?.();
+    await deps.answerCallbackQuery(callbackQueryId, feedback);
+    return true;
+  }
+  if (
     data === "settings:set:automatic-thread-cleanup:on" ||
     data === "settings:set:automatic-thread-cleanup:off"
   ) {
@@ -987,6 +1116,7 @@ export function createTelegramSettingsMenuRuntime<
     isAutomaticThreadCleanupEnabled: deps.isAutomaticThreadCleanupEnabled,
     getThreadDisplayMode: deps.getThreadDisplayMode,
     isThreadDisplayCustom: deps.isThreadDisplayCustom,
+    getProfileAccess: deps.getProfileAccess,
   });
   return {
     openSettingsMenu: async (
@@ -1037,9 +1167,11 @@ export function createTelegramSettingsMenuRuntime<
         sectionRegistry,
       );
     },
-    handleCallbackQuery: async (query, ctx) => {
+    handleCallbackQuery: async (query, ctx, assertCurrent) => {
       if (!query.data?.startsWith("settings:")) return false;
+      assertCurrent?.();
       await deps.reloadConfig?.();
+      assertCurrent?.();
       const messageId = query.message?.message_id;
       const chatId = query.message?.chat?.id;
       let state = deps.getStoredModelMenuState(messageId, chatId);
@@ -1056,6 +1188,7 @@ export function createTelegramSettingsMenuRuntime<
           ctx,
           query.message?.message_thread_id,
         );
+        assertCurrent?.();
         state.messageId = messageId;
         state.mode = "settings";
         deps.storeModelMenuState(state);
@@ -1069,6 +1202,16 @@ export function createTelegramSettingsMenuRuntime<
         setVoiceReplyMode: deps.setVoiceReplyMode,
         setTimeInjectionMode: deps.setTimeInjectionMode,
         setAutomaticThreadCleanupEnabled: deps.setAutomaticThreadCleanupEnabled,
+        ...(deps.revokeAccessUser
+          ? { revokeAccessUser: deps.revokeAccessUser }
+          : {}),
+        ...(deps.unblockAccessUser
+          ? { unblockAccessUser: deps.unblockAccessUser }
+          : {}),
+        ...(deps.setAccessGroupEnabled
+          ? { setAccessGroupEnabled: deps.setAccessGroupEnabled }
+          : {}),
+        assertCurrent,
         ...(deps.reviewInactiveThreads
           ? { reviewInactiveThreads: deps.reviewInactiveThreads }
           : {}),

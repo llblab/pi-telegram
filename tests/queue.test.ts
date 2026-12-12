@@ -716,9 +716,30 @@ test("Steer partial or failed settlement freezes exact objects and cannot replay
 test("Waiting Steer cannot be absorbed by ordinary abort-history folding", () => {
   const steer = createQueueTestPromptTurn({ queueLane: "steer", queueOrder: 2 });
   const normal = createQueueTestPromptTurn();
-  const partition = partitionTelegramQueueItemsForHistory([normal, steer]);
+  const group = createQueueTestPromptTurn({ surface: "group", queueOrder: 3 });
+  const guest = createQueueTestPromptTurn({ surface: "guest", guestQueryId: "guest", queueOrder: 4 });
+  const partition = partitionTelegramQueueItemsForHistory([normal, steer, group, guest]);
   assert.deepEqual(partition.historyTurns, [normal]);
-  assert.deepEqual(partition.remainingItems, [steer]);
+  assert.deepEqual(partition.remainingItems, [steer, group, guest]);
+});
+
+test("Group Steer preserves one idle reply per request and never joins an active run", () => {
+  const items = [1, 2].map(n => createQueueTestPromptTurn({
+    surface: "group", queueLane: "steer", queueOrder: n, laneOrder: n, requesterUserId: n,
+    chatId: -7, target: { chatId: -7, threadId: 1 }, groupPlaceholderMessageId: n,
+  }));
+  assert.deepEqual(planTelegramSteerPacket(items, { blocked: false, isItemReady: () => true }),
+    { kind: "packet", items: [items[0]] });
+  for (const active of [undefined, items[1]]) {
+    const store = createTelegramQueueStore(items);
+    const boundary = createTelegramSteerBoundaryRuntime({ ...store, getGeneration: () => 1,
+      isContextCurrent: () => true, isBlocked: () => false, isItemCurrent: () => true,
+      isItemReady: () => true, getActiveTurn: () => active, updateStatus() {},
+      discardItem: () => assert.fail(), commitPacket: () => assert.fail(),
+    });
+    assert.equal(boundary.onTurnEnd({ turnIndex: 1, outcome: "completed" }, "ctx"), undefined);
+    assert.deepEqual(store.getQueuedItems(), items);
+  }
 });
 
 test("Steer skip settles before removal and leaves later packet selection independent", () => {
@@ -5990,7 +6011,8 @@ test("Dispatch runtime reports send failures after durable commitment", () => {
   assert.deepEqual(events, ["start:2", "commit", "error:boom"]);
 });
 
-test("Queue dispatch controller plans prompts and reports dispatch failures", () => {
+for (const stage of ["start", "send"])
+test(`Queue dispatch reports ${stage} failures to the restoration hook`, () => {
   const events: string[] = [];
   let queuedItems: TelegramQueueItem<string>[] = [
     {
@@ -6020,8 +6042,10 @@ test("Queue dispatch controller plans prompts and reports dispatch failures", ()
     sendTextReply: async () => undefined,
     onPromptDispatchStart: (_ctx, chatId) => {
       events.push(`start:${chatId}`);
+      if (stage === "start") throw new Error("boom");
     },
     sendUserMessage: () => {
+      assert.equal(stage, "send");
       throw new Error("boom");
     },
     onPromptDispatchFailure: (_ctx, message) => {
@@ -7318,4 +7342,146 @@ await test("executeTelegramQueueDispatchPlan sends ready prompts as normal user 
       );
     },
   );
+});
+
+test("Group turn agent-end edits working placeholder in place, skips private previews, and cleans up empty/error turns", async () => {
+  const { TelegramApiCommitUnknownError } = await import("../lib/telegram-api.ts");
+  const { createTelegramRenderedMessageDeliveryRuntime } = await import("../lib/replies.ts");
+  for (const scenario of ["edited", "fallback", "commit-unknown", "error", "empty", "overflow-rich", "overflow-html"] as const) {
+    const events: string[] = [];
+    const store = createTelegramButtonActionStore();
+    const turn: PendingTelegramTurn = {
+      kind: "prompt",
+      chatId: -1001,
+      target: { chatId: -1001, threadId: 9 },
+      replyToMessageId: 10,
+      sourceMessageIds: [10],
+      queueOrder: 1,
+      queueLane: "default",
+      laneOrder: 1,
+      statusSummary: "group q",
+      content: [{ type: "text", text: "group q" }],
+      historyText: "group q",
+      queuedAttachments: [],
+      surface: "group",
+      trustRole: "allowed",
+      requesterUserId: 42,
+      groupPlaceholderMessageId: 55,
+    };
+    await handleTelegramAgentEndRuntime({
+      turn,
+      assistant:
+        scenario === "error"
+          ? { text: "", stopReason: "error", errorMessage: "Model timed out" }
+          : scenario === "empty"
+            ? { text: "" }
+            : scenario.startsWith("overflow") ? { text: "long answer\n".repeat(4000) }
+            : { text: 'Answer <!-- telegram_button {"text":"Next","prompt":"next step"} -->' },
+      foldQueuedPromptsIntoHistory: false,
+      resetRuntimeState: () => {},
+      updateStatus: () => {},
+      dispatchNextQueuedTelegramTurn: () => { events.push("dispatch"); },
+      preparePreviewDelivery: () => {
+        events.push("preview-used");
+        return undefined;
+      },
+      clearPreview: async () => {},
+      setPreviewPendingText: () => {},
+      finalizeMarkdownPreview: async () => {
+        events.push("finalize-preview");
+        return false;
+      },
+      sendMarkdownReply: createTelegramRenderedMessageDeliveryRuntime({
+        getAssistantRenderingMode: () => scenario === "overflow-html" ? "html" : "rich",
+        async editMessage(body) {
+          events.push(`edit:${body.chat_id}:${body.message_id}:${body.rich_message?.markdown ?? body.text}`);
+          if (body.reply_markup) {
+            const kb = body.reply_markup as { inline_keyboard: Array<Array<{ callback_data?: string }>> };
+            const key = kb.inline_keyboard[0]?.[0]?.callback_data;
+            events.push(`button:${store.peek?.(key)?.requesterUserId}:${store.peek?.(key)?.trustRole}`);
+          }
+          if (scenario === "fallback") throw new Error("known rejection");
+          if (scenario === "commit-unknown") throw new TelegramApiCommitUnknownError("editMessageText", new Error("lost ack"));
+        },
+        async sendMessage() { events.push("overflow"); throw new Error("tail failed"); },
+        async sendRichMessage(body) {
+          if (scenario === "fallback") {
+            events.push(`send-md:${body.rich_message.markdown}`);
+            return { message_id: 66 };
+          }
+          events.push("overflow");
+          throw new Error("tail failed");
+        },
+      }).sendMarkdownReply,
+      recordRuntimeEvent: (_category, _error, details) => events.push(String(details?.phase)),
+      sendTextReply: async (_chatId, _replyTo, text) => {
+        events.push(`send-text:${text}`);
+        return 67;
+      },
+      sendQueuedAttachments: async () => {},
+      stopGroupPlaceholder: async (chatId, messageId) => {
+        events.push(`stop:${chatId}:${messageId}`);
+      },
+
+      deleteGroupPlaceholder: async (chatId, messageId) => {
+        events.push(`delete:${chatId}:${messageId}`);
+      },
+      planOutboundReply: createTelegramOutboundReplyPlanner(store),
+    });
+
+    assert.equal(events.includes("preview-used"), false, `${scenario}: group turns never stream private previews`);
+    assert.equal(events.includes("stop:-1001:55"), true, `${scenario}: placeholder animation always stops first`);
+    if (scenario === "edited") {
+      assert.ok(events.some((e) => e.startsWith("edit:-1001:55:Answer")));
+      assert.ok(events.includes("button:42:allowed"));
+      assert.equal(events.some((e) => e.startsWith("delete:")), false);
+    } else if (scenario === "fallback") {
+      assert.ok(events.some((e) => e.startsWith("send-md:Answer")));
+      assert.ok(events.includes("delete:-1001:55"));
+    } else if (scenario === "commit-unknown") {
+      assert.equal(events.some((e) => e.startsWith("send-md:")), false, "commit-unknown never duplicate-sends");
+      assert.equal(events.some((e) => e.startsWith("delete:")), false, "commit-unknown never deletes placeholder");
+    } else if (scenario === "error") {
+      assert.ok(events.some(e => e.includes("could not complete")));
+      assert.ok(!events.some(e => e.includes("Model timed out")));
+    } else if (scenario.startsWith("overflow")) {
+      assert.equal(events.filter(e => e === "overflow").length, 1);
+      assert.ok(events.includes("group-overflow"));
+      assert.ok(!events.includes("delete:-1001:55"));
+    } else if (scenario === "empty") {
+      assert.ok(events.includes("delete:-1001:55"), "empty reply cleans up orphaned placeholder");
+    }
+  }
+});
+
+test("createTelegramActiveToolFence narrows trust:allowed turns and restores owner tools deterministically", async () => {
+  const { createTelegramActiveToolFence } = await import("../lib/active-tools.ts");
+  let activeTools = ["read", "bash", "edit", "write", "codemode", "ffgrep", "telegram_message"];
+  const allTools = [...activeTools, "telegram_group_history"].map((name) => ({ name }));
+  const fence = createTelegramActiveToolFence({
+    getActiveTools: () => activeTools,
+    getAllTools: () => allTools,
+    setActiveTools: (names) => { activeTools = [...names]; },
+  });
+
+  fence.narrowForTurn({ trustRole: "allowed", surface: "guest" });
+  assert.equal(fence.isNarrowed(), true);
+  assert.deepEqual(
+    activeTools,
+    [],
+    "Local filesystem, shell, edit and delivery tools never reach a non-owner turn",
+  );
+
+  // Re-narrowing for a consecutive group turn keeps the owner snapshot and adds telegram_group_history
+  fence.narrowForTurn({ trustRole: "allowed", surface: "group" });
+  assert.deepEqual(activeTools, ["telegram_group_history"]);
+
+  // Owner turn or explicit restore brings back exact owner tools
+  fence.restore();
+  assert.equal(fence.isNarrowed(), false);
+  assert.deepEqual(activeTools, ["read", "bash", "edit", "write", "codemode", "ffgrep", "telegram_message"]);
+
+  // Idempotent restore does nothing
+  fence.restore();
+  assert.equal(fence.isNarrowed(), false);
 });

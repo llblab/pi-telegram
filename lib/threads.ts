@@ -738,6 +738,8 @@ export interface TelegramTopicTargetStore {
   /** Fresh strict disk read of acknowledged temporary-tab targets; throws rather than guessing absence. */
   listTemporaryThreadTargets: () => TelegramTarget[];
   list: () => TelegramTopicTargetRecord[];
+  /** Active Thread targets only: a passive read for outbound destination authorization. */
+  listActiveTargets: () => TelegramTarget[];
   getFollowerRecoveryHintByTarget?: (
     target: TelegramTarget,
   ) => { slot?: string; threadName?: string } | undefined;
@@ -6298,6 +6300,12 @@ export function createTelegramTopicTargetStore(
     },
     list() {
       return Array.from(records.values()).map(cloneRecord);
+    },
+    /** Active Thread targets only: a passive read for outbound destination authorization. */
+    listActiveTargets() {
+      return Array.from(records.values())
+        .filter((record) => record.status === "active")
+        .map((record) => ({ ...record.target }));
     },
     getFollowerRecoveryHintByTarget(target) {
       const hint = followerRecoveryHints.get(getTargetRecoveryHintKey(target));

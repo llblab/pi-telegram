@@ -1,0 +1,22 @@
+{
+  "name": "semantic-atlas-build",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "demo": "node scripts/atlas.mjs build example --strict",
+    "test": "node --test scripts/build.test.mjs scripts/pages.test.mjs",
+    "test:browser": "node --test scripts/browser.test.mjs",
+    "vendor": "node scripts/vendor.mjs"
+  },
+  "devDependencies": {
+    "cheerio": "1.1.2",
+    "esbuild": "0.27.7",
+    "markdown-it": "14.3.3",
+    "yaml": "2.9.1"
+  }
+}

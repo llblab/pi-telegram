@@ -60,14 +60,24 @@ import {
   createTelegramVoiceReplyModeConfiguredChecker,
   createTelegramVoiceReplyModeGetter,
   createTelegramVoiceReplyModeSetter,
+  evaluateTelegramSenderAccess,
   getTelegramAuthorizationState,
   isValidTelegramProfileName,
+  listTelegramOptInGroupIds,
   normalizeTelegramDefaultProfileConfig,
+  normalizeTelegramProfileAccessConfig,
+  normalizeTelegramProfileDeliveryConfig,
+  createTelegramOutboundTargetAuthorizer,
   pairTelegramUserIfNeeded,
   readTelegramConfig,
   resolveTelegramThreadDisplayMode,
   setTelegramThreadDisplayMode,
+  TELEGRAM_GROUP_HISTORY_TOOL_NAME,
 } from "../lib/config.ts";
+import {
+  TELEGRAM_DEFAULT_ALLOWED_USER_TOOLS,
+  resolveTelegramAllowedUserActiveTools,
+} from "../lib/active-tools.ts";
 import { createTelegramJournalSourceSerialization } from "../lib/journal.ts";
 import { createTelegramSettingsMenuRuntime } from "../lib/menu-settings.ts";
 import { createTelegramLockRuntime } from "../lib/locks.ts";
@@ -2052,4 +2062,396 @@ test("Pairing admission hashes the resolved token reference", async () => {
   } finally {
     await rm(agentDir, { recursive: true, force: true });
   }
+});
+
+test("Profile access normalization stays profile-scoped and drops invalid entries fail-closed", () => {
+  const normalized = normalizeTelegramProfileAccessConfig({
+    allowUsers: [
+      { userId: 10, label: "  @alice  ", scope: "guest", addedAtMs: 100 },
+      { userId: 10, label: "duplicate", scope: "groups", addedAtMs: 200 },
+      { userId: 20, scope: "all", addedAtMs: 300 },
+      { userId: -5, addedAtMs: 400 },
+      { userId: 0, addedAtMs: 500 },
+      { userId: 30, scope: "bogus" as never, addedAtMs: 600 },
+    ],
+    denyUsers: [
+      { userId: 99, label: "  spammer ", addedAtMs: 700 },
+      { userId: 99, label: "dup", addedAtMs: 800, updatedAtMs: 801, scope: "bogus" },
+      { userId: -1, addedAtMs: 900 },
+    ],
+    groups: [
+      {
+        chatId: -1001234567890,
+        label: "  Core Team ",
+        enabled: true,
+        members: "all-except-denied",
+        history: { enabled: true, maxMessages: 256, maxAgeMs: 120_000, maxBytes: 65_536 },
+      },
+      { chatId: 12345, enabled: true, members: "allowlist" },
+      { chatId: -1001234567890, enabled: false, members: "allowlist" },
+    ],
+    allowedUserTools: ["read", "read", "  grep  ", ""],
+  });
+  assert.deepEqual(normalized, {
+    allowUsers: [
+      { userId: 10, label: "duplicate", scope: "groups", addedAtMs: 200 },
+      { userId: 20, addedAtMs: 300 },
+    ],
+    denyUsers: [{ userId: 99, label: "dup", addedAtMs: 800, updatedAtMs: 801 }],
+    groups: [{ chatId: -1001234567890, enabled: false }],
+    allowedUserTools: ["read", "grep"],
+  });
+  const preservedHistory = normalizeTelegramProfileAccessConfig({
+    groups: [
+      {
+        chatId: -1001234567890,
+        label: "  Core Team ",
+        enabled: true,
+        members: "all-except-denied",
+        history: { enabled: true, maxMessages: 256, maxAgeMs: 120_000, maxBytes: 65_536 },
+      },
+    ],
+  });
+  assert.deepEqual(preservedHistory, {
+    groups: [
+      {
+        chatId: -1001234567890,
+        label: "Core Team",
+        enabled: true,
+        members: "all-except-denied",
+        history: { enabled: true, maxMessages: 256, maxAgeMs: 120_000, maxBytes: 65_536 },
+      },
+    ],
+  });
+  assert.equal(normalizeTelegramProfileAccessConfig({ allowUsers: [], denyUsers: [], groups: [] }), undefined);
+});
+
+test("Sender access evaluator enforces owner, fail-closed denyUsers, scopes, and opt-in groups", () => {
+  const access = {
+    allowUsers: [
+      { userId: 10, scope: "all" as const, addedAtMs: 1 },
+      { userId: 11, scope: "guest" as const, addedAtMs: 1 },
+      { userId: 12, scope: "groups" as const, addedAtMs: 1 },
+      { userId: 99, scope: "all" as const, addedAtMs: 1 },
+    ],
+    denyUsers: [{ userId: 99, addedAtMs: 2 }],
+    groups: [
+      { chatId: -1001, enabled: true, members: "allowlist" as const },
+      { chatId: -1002, enabled: true, members: "all-except-denied" as const },
+      { chatId: -1003, enabled: false, members: "all-except-denied" as const },
+    ],
+  };
+  const cases: Array<{
+    name: string;
+    surface: "private" | "guest" | "group";
+    userId: number;
+    chatId?: number;
+    expected:
+      | { kind: "allow"; role: "owner" | "allowed" }
+      | { kind: "pair" }
+      | { kind: "deny"; reason: string; silent: boolean };
+  }> = [
+    { name: "owner in private", surface: "private", userId: 7, chatId: 7, expected: { kind: "allow", role: "owner" } },
+    { name: "allowed user rejected in private DM", surface: "private", userId: 10, chatId: 10, expected: { kind: "deny", reason: "private-owner-only", silent: false } },
+    { name: "owner in guest", surface: "guest", userId: 7, expected: { kind: "allow", role: "owner" } },
+    { name: "allowed(all) in guest", surface: "guest", userId: 10, expected: { kind: "allow", role: "allowed" } },
+    { name: "allowed(guest) in guest", surface: "guest", userId: 11, expected: { kind: "allow", role: "allowed" } },
+    { name: "allowed(groups) denied in guest", surface: "guest", userId: 12, expected: { kind: "deny", reason: "not-allowlisted", silent: false } },
+    { name: "denied beats allowUsers in guest", surface: "guest", userId: 99, expected: { kind: "deny", reason: "denied-user", silent: false } },
+    { name: "owner in disabled group allowed for management", surface: "group", userId: 7, chatId: -1003, expected: { kind: "allow", role: "owner" } },
+    { name: "allowed(all) in allowlist group", surface: "group", userId: 10, chatId: -1001, expected: { kind: "allow", role: "allowed" } },
+    { name: "allowed(groups) in allowlist group", surface: "group", userId: 12, chatId: -1001, expected: { kind: "allow", role: "allowed" } },
+    { name: "allowed(guest) silently ignored in allowlist group", surface: "group", userId: 11, chatId: -1001, expected: { kind: "deny", reason: "not-allowlisted", silent: true } },
+    { name: "stranger allowed in all-except-denied group", surface: "group", userId: 555, chatId: -1002, expected: { kind: "allow", role: "allowed" } },
+    { name: "denied beats all-except-denied group silently", surface: "group", userId: 99, chatId: -1002, expected: { kind: "deny", reason: "denied-user", silent: true } },
+    { name: "stranger silently ignored in disabled group", surface: "group", userId: 10, chatId: -1003, expected: { kind: "deny", reason: "group-not-enabled", silent: true } },
+    { name: "stranger silently ignored in unknown group", surface: "group", userId: 10, chatId: -9999, expected: { kind: "deny", reason: "group-not-enabled", silent: true } },
+  ];
+  for (const row of cases) {
+    const actual = evaluateTelegramSenderAccess({
+      surface: row.surface,
+      userId: row.userId,
+      chatId: row.chatId,
+      allowedUserId: 7,
+      access,
+    });
+    assert.deepEqual(actual, row.expected, row.name);
+  }
+});
+
+test("Transactional profile access controls mutate profiles.<name>.access atomically and reconcile opt-in groups", async () => {
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-telegram-access-store-"));
+  const configPath = join(agentDir, "telegram.json");
+  try {
+    await writeTelegramConfig(agentDir, configPath, {
+      profiles: {
+        default: { botToken: "123:owner", allowedUserId: 7 },
+        other: { botToken: "456:other", allowedUserId: 8 },
+      },
+      groupReplies: [{ profile: "default", chatId: -1009 }],
+      groupMessages: [{ profile: "default", chatId: -1008 }],
+    });
+    const store = createTelegramConfigStore({ agentDir, configPath });
+    await store.load();
+    const controls = createTelegramConfigControls(store);
+
+    const selfAllow = await controls.allowAccessUser({ userId: 7 });
+    assert.equal(selfAllow.ok, false);
+    assert.equal(selfAllow.reason, "is-owner");
+    const selfBlock = await controls.blockAccessUser({ userId: 7 });
+    assert.equal(selfBlock.ok, false);
+    assert.equal(selfBlock.reason, "is-owner");
+    const selfRevoke = await controls.revokeAccessUser(7);
+    assert.equal(selfRevoke.ok, false);
+    assert.equal(selfRevoke.reason, "is-owner");
+
+    const allowed = await controls.allowAccessUser({ userId: 42, label: "@bob", scope: "groups" });
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.changed, true);
+
+    const blocked = await controls.blockAccessUser({ userId: 42, label: "@bob" });
+    assert.equal(blocked.ok, true);
+    assert.equal(blocked.access.allowUsers, undefined, "Blocking removes any allowlist entry atomically");
+    assert.equal(blocked.access.denyUsers?.[0]?.userId, 42);
+
+    const blockedAllow = await controls.allowAccessUser({ userId: 42 });
+    assert.equal(blockedAllow.ok, false);
+    assert.equal(blockedAllow.reason, "user-blocked");
+
+    const unblocked = await controls.unblockAccessUser(42);
+    assert.equal(unblocked.ok, true);
+    assert.equal(unblocked.access.denyUsers, undefined);
+
+    const groupOn = await controls.setAccessGroupEnabled({
+      chatId: -1001,
+      label: "Team",
+      enabled: true,
+      members: "all-except-denied",
+    });
+    assert.equal(groupOn.ok, true);
+    assert.deepEqual(
+      listTelegramOptInGroupIds(store.get()),
+      [-1009, -1008, -1001],
+      "Opt-in groups reconcile profile access.groups with legacy groupReplies/groupMessages destinations",
+    );
+
+    const persisted = await readTelegramConfig(configPath);
+    assert.equal(persisted?.access, undefined, "Access lists stay profile-scoped, never written to root");
+    assert.equal(persisted?.profiles?.default?.access?.groups?.[0]?.chatId, -1001);
+    assert.equal(persisted?.profiles?.other?.access, undefined, "Sibling profiles remain untouched");
+
+    const groupOff = await controls.setAccessGroupEnabled({ chatId: -1001, enabled: false });
+    assert.equal(groupOff.ok, true);
+    assert.deepEqual(listTelegramOptInGroupIds(store.get()), [-1009, -1008]);
+
+    // Explicitly disabling a legacy destination in access.groups overrides it fail-closed.
+    const overrideOff = await controls.setAccessGroupEnabled({ chatId: -1009, enabled: false });
+    assert.equal(overrideOff.ok, true);
+    assert.deepEqual(listTelegramOptInGroupIds(store.get()), [-1008]);
+
+    // Auto-enabling a group via allowAccessUser and auto-disabling allowlist groups when last user is revoked
+    const autoAllow1 = await controls.allowAccessUser({
+      userId: 50,
+      label: "@carol",
+      autoEnableGroup: { chatId: -1005, label: "Squad" },
+    });
+    assert.equal(autoAllow1.ok, true);
+    assert.equal(autoAllow1.groupAutoEnabled, true);
+    assert.equal(autoAllow1.access.groups?.find((g) => g.chatId === -1005)?.enabled, true);
+
+    const autoAllow2 = await controls.allowAccessUser({
+      userId: 51,
+      label: "@dave",
+      autoEnableGroup: { chatId: -1005, label: "Squad" },
+    });
+    assert.equal(autoAllow2.ok, true);
+    assert.equal(autoAllow2.groupAutoEnabled, undefined, "Already-enabled group is not marked newly auto-enabled");
+
+    // Revoking Carol keeps Squad enabled because Dave is still allowed
+    const revokeCarol = await controls.revokeAccessUser(50);
+    assert.equal(revokeCarol.ok, true);
+    assert.equal(revokeCarol.autoDisabledGroupIds, undefined);
+    assert.equal(revokeCarol.access.groups?.find((g) => g.chatId === -1005)?.enabled, true);
+
+    // Explicitly open an all-except-denied group to verify it is NOT auto-disabled when allowUsers empties
+    await controls.setAccessGroupEnabled({ chatId: -1006, enabled: true, members: "all-except-denied" });
+
+    // Revoking Dave (last group-eligible user) auto-disables allowlist Squad, leaves all-except-denied group enabled
+    const revokeDave = await controls.revokeAccessUser(51);
+    assert.equal(revokeDave.ok, true);
+    assert.deepEqual(revokeDave.autoDisabledGroupIds, [-1005]);
+    assert.equal(revokeDave.access.groups?.find((g) => g.chatId === -1005)?.enabled, false);
+    assert.equal(revokeDave.access.groups?.find((g) => g.chatId === -1006)?.enabled, true);
+    const revision = revokeDave.access.groups?.find(g => g.chatId === -1006)?.updatedAtMs;
+    assert.ok(revision);
+    const disable = { chatId: -1006, enabled: false, expectedRevision: revision };
+    assert.equal((await controls.setAccessGroupEnabled(disable)).ok, true);
+    await controls.allowAccessUser({ userId: 52, scope: "groups", autoEnableGroup: { chatId: -1006 } });
+    assert.equal((await controls.setAccessGroupEnabled(disable)).ok, false);
+    await controls.allowAccessUser({ userId: 52 });
+    await store.load();
+    const policy = controls.getProfileAccess();
+    assert.equal(policy.allowUsers?.find(u => u.userId === 52)?.scope, "groups");
+    const restored = policy.groups?.find(g => g.chatId === -1006);
+    assert.ok(restored?.enabled);
+    assert.equal(restored.members ?? "allowlist", "allowlist");
+    const created = policy.allowUsers?.find(u => u.userId === 52)?.addedAtMs;
+    assert.ok(created);
+    await controls.allowAccessUser({ userId: 52, scope: "guest" });
+    await store.load();
+    const revised = controls.getProfileAccess().allowUsers?.find(u => u.userId === 52);
+    assert.equal(revised?.addedAtMs, created);
+    assert.ok(revised?.updatedAtMs && revised.updatedAtMs > created);
+    assert.equal((await controls.revokeAccessUser(52, undefined, created)).ok, false);
+    const repeatedGrant = await controls.allowAccessUser({ userId: 52 });
+    assert.ok(repeatedGrant.ok);
+    assert.equal(repeatedGrant.changed, false);
+    assert.equal((await controls.revokeAccessUser(52, undefined, revised.updatedAtMs)).ok, true);
+    const firstBlock = await controls.blockAccessUser({ userId: 52, label: "first" });
+    assert.ok(firstBlock.ok);
+    const oldBlock = firstBlock.access.denyUsers?.find(u => u.userId === 52)?.addedAtMs;
+    assert.ok(oldBlock);
+    await controls.blockAccessUser({ userId: 52, label: "renamed" });
+    await store.load();
+    assert.equal((await controls.unblockAccessUser(52, undefined, oldBlock)).ok, false);
+    assert.equal(controls.getProfileAccess().groups?.find(g => g.chatId === -1006)?.enabled, false);
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
+test("Outbound delivery authorization only accepts durable local targets, never a bare chat ID", () => {
+  const config: TelegramConfig = {
+    profiles: {
+      default: {
+        botToken: "123:abc",
+        allowedUserId: 7,
+        access: {
+          groups: [
+            { chatId: -1001, enabled: true, members: "allowlist" },
+            { chatId: -1002, enabled: false, members: "allowlist" },
+          ],
+        },
+        delivery: { chatIds: [-1009], channels: [-100555, "@MyChannel"] },
+      },
+    },
+  };
+  const authorizer = createTelegramOutboundTargetAuthorizer({
+    getConfig: () => config,
+    getProfileName: () => "default",
+    getAssignedTarget: () => ({ chatId: -1007, threadId: 42 }),
+    listRegisteredTargets: () => [{ chatId: -1008, threadId: 5 }],
+  });
+
+  const chatCases: Array<[number, boolean, string]> = [
+    [7, true, "owner-dm"],
+    [-1007, true, "registered-thread"],
+    [-1008, true, "registered-thread"],
+    [-1001, true, "opt-in-group"],
+    [-1009, true, "configured-chat"],
+    [-1002, false, "not-authorized"],
+    [-9999, false, "not-authorized"],
+    [555, false, "not-authorized"],
+    [0, false, "not-authorized"],
+  ];
+  for (const [chatId, allowed, reason] of chatCases) {
+    const verdict = authorizer.authorizeChat(chatId);
+    assert.equal(verdict.allowed, allowed, `chat ${chatId}`);
+    assert.equal(verdict.reason, reason, `chat ${chatId}`);
+  }
+
+  // A Thread id narrows authority to one exact active Thread or an opted-in group topic.
+  assert.equal(authorizer.authorizeChat(-1007, 42).allowed, true);
+  assert.equal(authorizer.authorizeChat(-1008, 5).allowed, true);
+  assert.equal(authorizer.authorizeChat(-1007, 43).allowed, false, "An unregistered Thread id is refused");
+  assert.equal(authorizer.authorizeChat(7, 5).allowed, false, "A Thread id never widens the owner DM");
+  assert.equal(authorizer.authorizeChat(-1001, 77).allowed, true, "An enabled group keeps whole-chat authority for its topics");
+  assert.equal(authorizer.authorizeChat(-1001, 0).allowed, false, "A non-positive Thread id is refused");
+  assert.equal(authorizer.authorizeChatTarget(-1009, 77).allowed, false, "A configured chat alone does not grant topics");
+
+  assert.equal(authorizer.authorizeChannel(-100555).allowed, true);
+  assert.equal(authorizer.authorizeChannel("@mychannel").allowed, true, "Channel usernames compare case-insensitively");
+  assert.equal(authorizer.authorizeChannel(-100777).allowed, false);
+  assert.equal(authorizer.authorizeChannel("@otherchannel").allowed, false);
+  assert.equal(authorizer.authorizeChannel(-7).allowed, false, "Positive/zero IDs are not channel targets");
+  assert.equal(authorizer.authorizeChannel("channel").allowed, false, "Bare names are not channel targets");
+});
+
+test("Outbound delivery config normalizes fail-closed and stays profile-scoped", () => {
+  assert.deepEqual(
+    normalizeTelegramProfileDeliveryConfig({
+      chatIds: [-1009, -1009, 0, "x", 3.5, 7],
+      channels: [-100555, "@Chann", "@chann", "bad name", 5, "@ok_name"],
+    }),
+    { chatIds: [-1009, 7], channels: [-100555, "@Chann", "@ok_name"] },
+  );
+  assert.equal(normalizeTelegramProfileDeliveryConfig({ chatIds: [], channels: [] }), undefined);
+  assert.equal(normalizeTelegramProfileDeliveryConfig("nope"), undefined);
+});
+
+test("resolveTelegramAllowedUserActiveTools enforces safe read-only defaults and group-only history tool", () => {
+  const ownerTools = [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "codemode",
+    "ffgrep",
+    "google_search",
+    "telegram_message",
+    "telegram_attach",
+    "telegram_bind",
+    "actors_spawn",
+  ];
+  const allTools = [...ownerTools, TELEGRAM_GROUP_HISTORY_TOOL_NAME];
+
+  const guestTools = resolveTelegramAllowedUserActiveTools({
+    currentActiveTools: ownerTools,
+    allToolNames: allTools,
+    surface: "guest",
+  });
+  assert.deepEqual(
+    guestTools,
+    ["google_search"],
+    "Guest turns exclude local filesystem, shell, file-write, codemode, delivery tools, and group history",
+  );
+  for (const localTool of ["read", "grep", "find", "ls", "ffgrep", "fffind"]) {
+    assert.equal(
+      TELEGRAM_DEFAULT_ALLOWED_USER_TOOLS.includes(localTool),
+      false,
+      `Default allowed-user tools must not grant local filesystem access (${localTool})`,
+    );
+  }
+
+  assert.deepEqual(
+    resolveTelegramAllowedUserActiveTools({
+      currentActiveTools: ownerTools,
+      allToolNames: allTools,
+      surface: "group",
+    }),
+    ["google_search", TELEGRAM_GROUP_HISTORY_TOOL_NAME],
+    "Group turns keep the safe default plus telegram_group_history when registered",
+  );
+
+  assert.deepEqual(
+    resolveTelegramAllowedUserActiveTools({
+      currentActiveTools: ownerTools,
+      allToolNames: allTools,
+      access: { allowedUserTools: ["google_search", "nonexistent_tool"] },
+      surface: "group",
+    }),
+    ["google_search", TELEGRAM_GROUP_HISTORY_TOOL_NAME],
+    "Explicit allowedUserTools overrides defaults while ignoring unknown tool names",
+  );
+
+  assert.deepEqual(
+    resolveTelegramAllowedUserActiveTools({
+      currentActiveTools: ownerTools,
+      allToolNames: allTools,
+      access: { allowedUserTools: ["read"] },
+      surface: "guest",
+    }),
+    ["read"],
+    "An operator may grant local filesystem read explicitly",
+  );
 });

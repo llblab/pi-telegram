@@ -330,7 +330,7 @@ async function handleTelegramQueueMenuCallback<Context>(
     );
     return true;
   }
-  const pickMatch = data.match(/^queue:pick:(\d+):(\d+)$/);
+  const pickMatch = data.match(/^queue:pick:(-?\d+):(\d+)$/);
   if (pickMatch) {
     await handleTelegramQueueMenuPick(
       callbackQueryId,
@@ -343,7 +343,7 @@ async function handleTelegramQueueMenuCallback<Context>(
     return true;
   }
   const prioSetMatch = data.match(
-    /^queue:(?:lane-set|prio-set):(\d+):(\d+):(steer|priority|normal)$/,
+    /^queue:(?:lane-set|prio-set):(-?\d+):(\d+):(steer|priority|normal)$/,
   );
   if (prioSetMatch) {
     await handleTelegramQueueMenuLaneSet(
@@ -358,7 +358,7 @@ async function handleTelegramQueueMenuCallback<Context>(
     );
     return true;
   }
-  const prioMatch = data.match(/^queue:prio:(\d+):(\d+)$/);
+  const prioMatch = data.match(/^queue:prio:(-?\d+):(\d+)$/);
   if (prioMatch) {
     await handleTelegramQueueMenuPriority(
       callbackQueryId,
@@ -371,7 +371,7 @@ async function handleTelegramQueueMenuCallback<Context>(
     );
     return true;
   }
-  const skipSetMatch = data.match(/^queue:skip-set:(\d+):(\d+):(skip|keep)$/);
+  const skipSetMatch = data.match(/^queue:skip-set:(-?\d+):(\d+):(skip|keep)$/);
   if (skipSetMatch) {
     await handleTelegramQueueMenuSkipSet(
       callbackQueryId,
@@ -922,7 +922,7 @@ function applyQueuedTelegramPromptMenuFlags<Context>(
     disposition.priorityEmoji = flags.lane === "steer" ? "🔥" : flags.lane === "priority" ? "👍" : null;
   }
   if (flags.skipped !== undefined) disposition.suppressionEmoji = flags.skipped ? "👎" : null;
-  return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx) ||
+  return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx, { chatId }) ||
     ((flags.lane === undefined || flags.lane === item.queueLane) &&
       (flags.skipped === undefined || flags.skipped === (item.reactionSuppressionEmoji !== undefined)));
 }

@@ -263,6 +263,11 @@ export const TELEGRAM_COMMAND_EMOJI = {
     name: "🏷️",
     new: "🆕",
     quit: "🚪",
+    allow: "✅",
+    revoke: "🚫",
+    block: "🚫",
+    unblock: "☑️",
+    group: "🔐",
 };
 function getTelegramCommandEmoji(command) {
     return TELEGRAM_COMMAND_EMOJI[command];
@@ -318,6 +323,11 @@ const BUILTIN_COMMANDS = [
     builtin("model", "Choose model"),
     builtin("thinking", "Set thinking level"),
     builtin("settings", "Open settings"),
+    builtin("allow", "Allow user in groups and guest mode"),
+    builtin("revoke", "Revoke user access"),
+    builtin("block", "Block user from bot access"),
+    builtin("unblock", "Remove user from blocklist"),
+    builtin("group", "Enable or disable group access"),
     builtin("help"),
     builtin("start", "Open menu / Pair bridge", 1),
 ];
@@ -343,16 +353,9 @@ function getVisibleTelegramExtensionBotCommands() {
 /** Shared menu membership/order for native registration and slash discovery. */
 function getTelegramBotMenuCommands() {
     const extensionCommands = getVisibleTelegramExtensionBotCommands();
-    if (extensionCommands.length === 0)
-        return TELEGRAM_BOT_COMMANDS;
-    const nextCommandIndex = TELEGRAM_BOT_COMMANDS.findIndex(command => command.command === "next");
-    if (nextCommandIndex === -1)
-        return [...TELEGRAM_BOT_COMMANDS, ...extensionCommands];
-    return [
-        ...TELEGRAM_BOT_COMMANDS.slice(0, nextCommandIndex + 1),
-        ...extensionCommands,
-        ...TELEGRAM_BOT_COMMANDS.slice(nextCommandIndex + 1),
-    ];
+    return extensionCommands.length === 0
+        ? TELEGRAM_BOT_COMMANDS
+        : [...TELEGRAM_BOT_COMMANDS, ...extensionCommands];
 }
 export function getTelegramReservedCommandNames() {
     return [
@@ -651,10 +654,14 @@ export function registerTelegramBridgeCommands(pi, deps) {
         },
     });
     pi.registerCommand("telegram-status", {
-        description: "Show Telegram bridge status",
+        description: "Show Telegram bridge status [full]",
+        getArgumentCompletions: prefix => "full".startsWith(prefix.trimStart()) ? [{ value: "full", label: "full" }] : null,
         handler: async (args, ctx) => {
-            const verbose = /(^|\s)(--debug|debug|--verbose|verbose)(\s|$)/i.test(args);
-            ctx.ui.notify(deps.getStatusLines({ verbose }).join("\n"), "info");
+            const detail = args.trim();
+            if (detail && !/^(?:full|(?:--)?(?:debug|verbose))$/i.test(detail))
+                throw new Error("Usage: /telegram-status [full]");
+            const text = deps.getStatusLines({ verbose: !!detail }).join("\n");
+            ctx.ui.notify(ctx.mode === "tui" && ctx.hasUI ? ctx.ui.theme.fg("dim", text) : text, "info");
         },
     });
     pi.registerCommand(TELEGRAM_CONNECT_COMMAND_NAME, {
@@ -1027,8 +1034,8 @@ export function createTelegramCommandTargetRuntime(deps) {
         },
     };
 }
-/** Pure intro: built-in controls with registered extension lines before the abort controls. */
-function formatTelegramAppMenuIntroHtml(extensionLines) {
+/** Pure intro: built-in controls only; extension commands render in their own block below. */
+function formatTelegramAppMenuIntroHtml() {
     const line = (name, label) => `${formatTelegramCommandEmojiPrefix(name)}/${name} — ${label}`;
     return [
         "<b>Pi Telegram</b>",
@@ -1038,18 +1045,20 @@ function formatTelegramAppMenuIntroHtml(extensionLines) {
         line("new", "Start a new session"),
         line("continue", "Queue continue prompt"),
         line("next", "Force next turn"),
-        ...extensionLines,
         line("abort", "Abort Pi"),
         line("stop", "Abort Pi & Clear queue"),
     ].join("\n");
 }
-export const TELEGRAM_APP_MENU_INTRO_HTML = formatTelegramAppMenuIntroHtml([]);
-function buildTelegramPromptTemplateMenuHtml(promptTemplates = []) {
-    if (promptTemplates.length === 0)
-        return "";
-    return promptTemplates
-        .map((template) => `🧩 /${escapeHtml(template.command)}`)
-        .join("\n");
+export const TELEGRAM_APP_MENU_INTRO_HTML = formatTelegramAppMenuIntroHtml();
+function promptTemplateLines(templates = []) {
+    const rank = (item) => (item.description ? 2 : 0) + (item.emoji ? 1 : 0);
+    return [...templates]
+        .sort((a, b) => rank(b) - rank(a) || a.command.localeCompare(b.command, "en"))
+        .map(({ command, emoji, description }) => {
+        const row = `${escapeHtml(emoji || "🧩")} /${escapeHtml(command)}`;
+        const text = description?.replace(/\s+/gu, " ").trim();
+        return text ? row + " — " + escapeHtml(truncateTelegramSlashDescription(text)) : row;
+    });
 }
 function buildTelegramExtensionCommandMenuLines() {
     return getTelegramExtensionCommands()
@@ -1061,15 +1070,21 @@ function buildTelegramExtensionCommandMenuLines() {
         return `${prefix} — ${escapeHtml(command.description)}`;
     });
 }
-function buildTelegramAppMenuIntroHtml() {
-    return formatTelegramAppMenuIntroHtml(buildTelegramExtensionCommandMenuLines());
+function buildTelegramExtensionCommandMenuHtml() {
+    return buildTelegramExtensionCommandMenuLines().join("\n");
 }
 export function buildTelegramAppMenuHtml(statusHtml, promptTemplates = []) {
-    const introHtml = buildTelegramAppMenuIntroHtml();
-    const promptTemplateHtml = buildTelegramPromptTemplateMenuHtml(promptTemplates);
-    if (!promptTemplateHtml)
-        return `${introHtml}\n\n${statusHtml}`;
-    return `${introHtml}\n\n${promptTemplateHtml}\n\n${statusHtml}`;
+    const extensionHtml = buildTelegramExtensionCommandMenuHtml();
+    const rows = promptTemplateLines(promptTemplates);
+    const render = () => [TELEGRAM_APP_MENU_INTRO_HTML, extensionHtml, rows.join("\n"), statusHtml]
+        .filter(Boolean).join("\n\n");
+    let size = render().length;
+    if (size > TELEGRAM_SLASH_CATALOGUE_HTML_LIMIT && rows.length) {
+        while (rows.length && size + 32 > TELEGRAM_SLASH_CATALOGUE_HTML_LIMIT)
+            size -= rows.pop().length + 1;
+        rows.push("<i>… /</i>");
+    }
+    return render();
 }
 export function createTelegramAppMenuHtmlBuilder(deps) {
     return (ctx) => {
@@ -1105,6 +1120,278 @@ export function getTelegramOperatorCommandText(messages) {
 export function parseTelegramOperatorCommand(messages) {
     return parseTelegramCommand(getTelegramOperatorCommandText(messages));
 }
+const TELEGRAM_ACCESS_COMMAND_NAMES = new Set([
+    "allow",
+    "revoke",
+    "block",
+    "unblock",
+    "group",
+]);
+/**
+ * Parses an owner access command from either a direct slash command (`/allow`, `/allow@my_bot`)
+ * or a Guest Mode mention prefix (`@my_bot /allow`). Rejects commands explicitly addressed to a
+ * different bot username when `botUsername` is known.
+ */
+export function parseTelegramAccessCommand(text, botUsername, options) {
+    let trimmed = text.trim();
+    if (!trimmed)
+        return undefined;
+    const expectedBot = botUsername?.trim().replace(/^@/u, "").toLowerCase();
+    if (options?.allowLeadingMention && trimmed.startsWith("@")) {
+        const match = /^@([A-Za-z0-9_]+)\s+([\s\S]+)$/u.exec(trimmed);
+        if (!match)
+            return undefined;
+        if (expectedBot && match[1].toLowerCase() !== expectedBot)
+            return undefined;
+        trimmed = match[2].trim();
+    }
+    if (!trimmed.startsWith("/"))
+        return undefined;
+    const [head, ...tail] = trimmed.split(/\s+/u);
+    if (!head)
+        return undefined;
+    const slashMatch = /^\/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?$/u.exec(head);
+    if (!slashMatch)
+        return undefined;
+    const name = slashMatch[1].toLowerCase();
+    const addressedBot = slashMatch[2]?.toLowerCase();
+    if (!TELEGRAM_ACCESS_COMMAND_NAMES.has(name))
+        return undefined;
+    if (addressedBot && expectedBot && addressedBot !== expectedBot) {
+        return undefined;
+    }
+    return {
+        name: name,
+        args: tail.join(" ").trim(),
+    };
+}
+function formatTelegramAccessUserDisplay(userId, label) {
+    return label ? `${label} (${userId})` : String(userId);
+}
+function extractReplyUserLabel(from) {
+    if (typeof from.username === "string" && from.username.trim()) {
+        return `@${from.username.trim().replace(/^@/u, "")}`;
+    }
+    const fullName = [from.first_name, from.last_name]
+        .filter((part) => typeof part === "string" && part.trim().length > 0)
+        .map((part) => part.trim())
+        .join(" ");
+    return fullName || undefined;
+}
+function resolvePrivateGuestAccessTargetPeer(message, ownerUserId) {
+    if (message.chat?.type !== "private")
+        return undefined;
+    for (const candidate of [
+        message.chat,
+        message.guest_bot_caller_user,
+        message.guest_bot_caller_chat,
+    ]) {
+        if (!candidate ||
+            candidate.is_bot ||
+            typeof candidate.id !== "number" ||
+            !Number.isSafeInteger(candidate.id) ||
+            candidate.id <= 0 ||
+            (ownerUserId !== undefined && candidate.id === ownerUserId)) {
+            continue;
+        }
+        return candidate;
+    }
+    return undefined;
+}
+function formatAutoDisabledGroupsNotice(autoDisabledGroupIds) {
+    if (!autoDisabledGroupIds || autoDisabledGroupIds.length === 0)
+        return "";
+    return autoDisabledGroupIds.length === 1
+        ? "\nGroup disabled (no allowed users left)."
+        : "\nAllowlist groups disabled (no allowed users left).";
+}
+function parseOptionalPositiveUserIdToken(token) {
+    if (!token || !/^\d+$/u.test(token))
+        return undefined;
+    const parsed = Number(token);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+function parseOptionalNegativeChatIdToken(token) {
+    if (!token || !/^-\d+$/u.test(token))
+        return undefined;
+    const parsed = Number(token);
+    return Number.isSafeInteger(parsed) && parsed < 0 ? parsed : undefined;
+}
+/**
+ * Executes an owner-only access-control command (`/allow`, `/revoke`, `/block`, `/unblock`, `/group`)
+ * and returns a single HTML reply suitable for both group/DM replies and Guest Mode answers.
+ */
+export async function executeTelegramAccessCommand(input) {
+    const { command, args, message, accessControls, assertCurrent } = input;
+    const tokens = args.trim() ? args.trim().split(/\s+/u) : [];
+    if (command === "group") {
+        const chatIdFromMessage = typeof message.chat?.id === "number" &&
+            Number.isSafeInteger(message.chat.id) &&
+            message.chat.id < 0
+            ? message.chat.id
+            : undefined;
+        const explicitChatId = tokens
+            .map((token) => parseOptionalNegativeChatIdToken(token))
+            .find((value) => value !== undefined);
+        const targetChatId = explicitChatId ?? chatIdFromMessage;
+        const nonIdTokens = tokens
+            .filter((token) => parseOptionalNegativeChatIdToken(token) === undefined)
+            .map((token) => token.toLowerCase());
+        if (targetChatId === undefined) {
+            return formatTelegramInformationHeading("⚠️", "Run /group on or /group off inside a group chat (or pass a negative group chat ID).");
+        }
+        const action = nonIdTokens[0];
+        if (!action || action === "status") {
+            const current = accessControls.getProfileAccess();
+            const group = current.groups?.find((entry) => entry.chatId === targetChatId);
+            if (!group?.enabled) {
+                return formatTelegramInformationHeading("🔐", `Group ${targetChatId} is disabled. Run /group on to enable it.`);
+            }
+            const policy = group.members === "all-except-denied" ? "all except blocked" : "allowlist";
+            return formatTelegramInformationHeading("🔐", `Group ${group.label ? `${group.label} (${targetChatId})` : targetChatId} is enabled (${policy}).`);
+        }
+        if (action !== "on" && action !== "off") {
+            return formatTelegramInformationHeading("⚠️", "Use /group on [allowlist|all] or /group off.");
+        }
+        let members;
+        if (action === "on" && nonIdTokens[1]) {
+            if (nonIdTokens[1] === "all" || nonIdTokens[1] === "all-except-denied") {
+                members = "all-except-denied";
+            }
+            else if (nonIdTokens[1] === "allowlist") {
+                members = "allowlist";
+            }
+            else {
+                return formatTelegramInformationHeading("⚠️", "Unknown group members policy. Use allowlist or all.");
+            }
+        }
+        const label = explicitChatId === undefined && typeof message.chat?.title === "string"
+            ? message.chat.title
+            : undefined;
+        const outcome = await accessControls.setAccessGroupEnabled({
+            chatId: targetChatId,
+            enabled: action === "on",
+            ...(label ? { label } : {}),
+            ...(members ? { members } : {}),
+        }, assertCurrent);
+        if (!outcome.ok) {
+            return formatTelegramInformationHeading("🚫", outcome.reason === "unpaired"
+                ? "Pair this bot first before managing group access."
+                : "Group access could not be updated.");
+        }
+        const display = outcome.value?.label
+            ? `${outcome.value.label} (${targetChatId})`
+            : String(targetChatId);
+        if (action === "on") {
+            const policy = outcome.value?.members === "all-except-denied"
+                ? "all except blocked"
+                : "allowlist";
+            return formatTelegramInformationHeading("✅", `Group ${display} enabled (${policy}).`);
+        }
+        return formatTelegramInformationHeading("🚫", `Group ${display} disabled.`);
+    }
+    // User-targeted commands: /allow, /revoke, /block, /unblock
+    const replyFrom = message.reply_to_message?.from;
+    const privateGuestPeer = input.isGuestMessage && !replyFrom
+        ? resolvePrivateGuestAccessTargetPeer(message, input.ownerUserId)
+        : undefined;
+    const resolvedPeer = replyFrom ?? privateGuestPeer;
+    const explicitUserId = parseOptionalPositiveUserIdToken(tokens[0]);
+    if (explicitUserId === undefined && resolvedPeer?.is_bot) {
+        return formatTelegramInformationHeading("🚫", "Bots cannot be added to access lists.");
+    }
+    const targetUserId = explicitUserId ??
+        (typeof resolvedPeer?.id === "number" &&
+            Number.isSafeInteger(resolvedPeer.id) &&
+            resolvedPeer.id > 0
+            ? resolvedPeer.id
+            : undefined);
+    if (targetUserId === undefined) {
+        return formatTelegramInformationHeading("⚠️", `Reply to a user's message with /${command} (or pass a numeric user ID).`);
+    }
+    const replyLabel = explicitUserId === undefined && resolvedPeer
+        ? extractReplyUserLabel(resolvedPeer)
+        : undefined;
+    if (command === "allow") {
+        const scopeToken = (explicitUserId !== undefined ? tokens[1] : tokens[0])?.toLowerCase();
+        let scope;
+        if (scopeToken !== undefined) {
+            if (scopeToken !== "all" && scopeToken !== "guest" && scopeToken !== "groups") {
+                return formatTelegramInformationHeading("⚠️", "Scope must be all, guest, or groups.");
+            }
+            scope = scopeToken;
+        }
+        const inGroupChatId = !input.isGuestMessage &&
+            typeof message.chat?.id === "number" &&
+            message.chat.id < 0
+            ? message.chat.id
+            : undefined;
+        const outcome = await accessControls.allowAccessUser({
+            userId: targetUserId,
+            label: replyLabel,
+            scope,
+            ...(inGroupChatId !== undefined && scope !== "guest"
+                ? {
+                    autoEnableGroup: {
+                        chatId: inGroupChatId,
+                        label: message.chat?.title,
+                    },
+                }
+                : {}),
+        }, assertCurrent);
+        if (!outcome.ok) {
+            const reasonText = outcome.reason === "is-owner"
+                ? "The paired owner already has full access."
+                : outcome.reason === "user-blocked"
+                    ? "User is blocked. Run /unblock first."
+                    : outcome.reason === "unpaired"
+                        ? "Pair this bot first before managing access."
+                        : "Invalid Telegram user ID.";
+            return formatTelegramInformationHeading("🚫", reasonText);
+        }
+        const display = formatTelegramAccessUserDisplay(targetUserId, outcome.value?.label ?? replyLabel);
+        const scopeSuffix = ` (${outcome.value?.scope ?? "all"})`;
+        if (outcome.groupAutoEnabled) {
+            return formatTelegramInformationHeading("✅", `Allowed ${display}${scopeSuffix} and enabled this group (allowlist).`);
+        }
+        return formatTelegramInformationHeading("✅", outcome.changed
+            ? `Allowed ${display}${scopeSuffix}.`
+            : `${display} is already allowed${scopeSuffix}.`);
+    }
+    if (command === "revoke") {
+        const outcome = await accessControls.revokeAccessUser(targetUserId, assertCurrent);
+        if (!outcome.ok) {
+            if (outcome.reason === "is-owner") {
+                return formatTelegramInformationHeading("🚫", "Cannot revoke the paired owner.");
+            }
+            if (outcome.reason === "not-found") {
+                return formatTelegramInformationHeading("⚠️", `${formatTelegramAccessUserDisplay(targetUserId, replyLabel)} is not in the allowlist.`);
+            }
+            return formatTelegramInformationHeading("🚫", "Pair this bot first before managing access.");
+        }
+        return `${formatTelegramInformationHeading("🚫", `Revoked access for ${formatTelegramAccessUserDisplay(targetUserId, outcome.value?.label ?? replyLabel)}.`)}${formatAutoDisabledGroupsNotice(outcome.autoDisabledGroupIds)}`;
+    }
+    if (command === "block") {
+        const outcome = await accessControls.blockAccessUser({ userId: targetUserId, label: replyLabel }, assertCurrent);
+        if (!outcome.ok) {
+            return formatTelegramInformationHeading("🚫", outcome.reason === "is-owner"
+                ? "Cannot block the paired owner."
+                : "Pair this bot first before managing access.");
+        }
+        return `${formatTelegramInformationHeading("🚫", outcome.changed
+            ? `Blocked ${formatTelegramAccessUserDisplay(targetUserId, outcome.value?.label ?? replyLabel)}.`
+            : `${formatTelegramAccessUserDisplay(targetUserId, outcome.value?.label ?? replyLabel)} is already blocked.`)}${formatAutoDisabledGroupsNotice(outcome.autoDisabledGroupIds)}`;
+    }
+    // command === "unblock"
+    const outcome = await accessControls.unblockAccessUser(targetUserId, assertCurrent);
+    if (!outcome.ok) {
+        if (outcome.reason === "not-found") {
+            return formatTelegramInformationHeading("⚠️", `${formatTelegramAccessUserDisplay(targetUserId, replyLabel)} is not blocked.`);
+        }
+        return formatTelegramInformationHeading("🚫", "Pair this bot first before managing access.");
+    }
+    return formatTelegramInformationHeading("☑️", `Unblocked ${formatTelegramAccessUserDisplay(targetUserId, outcome.value?.label ?? replyLabel)}.`);
+}
 export function parseTelegramCommand(text) {
     const trimmed = text.trim();
     if (!trimmed.startsWith("/"))
@@ -1136,9 +1423,10 @@ export function classifyTelegramSlashDiscovery(text, isKnownName) {
 const TELEGRAM_SLASH_CATALOGUE_DESCRIPTION_LIMIT = 100;
 const TELEGRAM_SLASH_CATALOGUE_HTML_LIMIT = 3800;
 function truncateTelegramSlashDescription(text) {
-    return text.length <= TELEGRAM_SLASH_CATALOGUE_DESCRIPTION_LIMIT
+    const chars = Array.from(text);
+    return chars.length <= TELEGRAM_SLASH_CATALOGUE_DESCRIPTION_LIMIT
         ? text
-        : `${text.slice(0, TELEGRAM_SLASH_CATALOGUE_DESCRIPTION_LIMIT - 1)}…`;
+        : chars.slice(0, TELEGRAM_SLASH_CATALOGUE_DESCRIPTION_LIMIT - 1).join("") + "…";
 }
 /** Full public catalogue: built-ins, registered companion commands and prompt templates, bounded to one message. */
 export function buildTelegramSlashCatalogueHtml(input) {
@@ -1159,9 +1447,7 @@ export function buildTelegramSlashCatalogueHtml(input) {
     const unlisted = [...commands].filter(([name]) => !menuNames.has(name))
         .sort(([a], [b]) => Number(a === "quit") - Number(b === "quit") || a.localeCompare(b, "en"))
         .map(([, line]) => line);
-    const templates = [...(input.promptTemplates ?? [])]
-        .sort((a, b) => a.command.localeCompare(b.command, "en"))
-        .map(template => `🧩 /${escapeHtml(template.command)}`);
+    const templates = promptTemplateLines(input.promptTemplates);
     const sections = [listed, unlisted, templates].filter((lines) => lines.length > 0);
     const render = (lines) => [heading, ...lines.map((section) => section.join("\n"))].join("\n\n");
     let rendered = render(sections);
@@ -1475,6 +1761,15 @@ export async function executeTelegramCommandAction(action, message, ctx, deps, c
                 return false;
             await deps.handleSettings(message, ctx);
             return true;
+        case "allow":
+        case "revoke":
+        case "block":
+        case "unblock":
+        case "group":
+            if (!deps.handleAccessCommand)
+                return false;
+            await deps.handleAccessCommand(action.kind, message, ctx, commandArgs);
+            return true;
         case "help":
             await deps.handleHelp(message, action.commandName, ctx);
             return true;
@@ -1532,6 +1827,8 @@ export function createTelegramCommandHandlerTargetRuntime(deps) {
         openThinkingMenu: deps.openThinkingMenu,
         openQueueMenu: deps.openQueueMenu,
         openSettingsMenu: commandTargetRuntime.openSettingsMenu,
+        accessControls: deps.accessControls,
+        getBotUsername: deps.getBotUsername,
         handleForumBootstrap: deps.handleForumBootstrap,
         getAllowedUserId: deps.getAllowedUserId,
         persistAllowedUserId: deps.persistAllowedUserId,
@@ -2792,6 +3089,18 @@ async function handleTelegramCommandRuntime(commandName, message, ctx, deps, com
         handleSettings: deps.openSettingsMenu
             ? async (nextMessage, commandCtx) => {
                 scheduleTelegramCommandEffect(commandCtx, "settings", "menu-render", deps, () => deps.openSettingsMenu(nextMessage, commandCtx), assertExecutionCurrentFor(nextMessage));
+            }
+            : undefined,
+        handleAccessCommand: deps.accessControls
+            ? async (accessCommand, nextMessage, _commandCtx, args) => {
+                const replyHtml = await executeTelegramAccessCommand({
+                    command: accessCommand,
+                    args,
+                    message: nextMessage,
+                    accessControls: deps.accessControls,
+                    assertCurrent: assertExecutionCurrentFor(nextMessage),
+                });
+                await sendReplyFor(nextMessage)(replyHtml, { parseMode: "HTML" });
             }
             : undefined,
         handleHelp: async (nextMessage, nextCommandName, commandCtx) => {

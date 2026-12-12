@@ -4,6 +4,17 @@
 
 ## Unreleased
 
+## 0.64.0: Group & Guest Access Mode
+
+- `Skills`: Telegram Bridge now includes Generated Control Surface. Select telegram-bridge instead of generated-control-surface in package filters. Semantic Atlas replaces Show Me for inline explanations, offline HTML and editable guides. Pi uses the already loaded Skill first. Auto-discovered checkouts keep their source Skills; package filters still apply when a checkout under extensions/ is registered as a package.
+- `Access control`: Manage per-profile users and groups through owner commands and paginated Settings → 🔐 Access. Repeating /allow preserves a narrower scope unless explicitly changed. Re-enabling a group through /allow uses allowlist mode. Retrying a settings button cannot reverse its completed change. Old user controls expire when the scope or label changes.
+- `Group & guest runtime`: Answer mentions and replies in enabled groups and allowlisted Guest Mode requests. Limit non-owner tools, keep group controls with the requester or owner, and omit technical activity and drafts in groups. Edit the working reply in place, keeping confirmed text even if a later chunk fails.
+- `Queue`: Scope edits and controls to their source chat. Keep shared requests separate across abort and model changes; group Steer waits for idle and answers one request at a time.
+- `Group history`: Query a bounded, topic-specific RAM buffer with telegram_group_history. Late edits no longer overwrite newer revisions. Raw update handlers can declare groupChatIds to avoid journaling unrelated background chatter. Omitted filters retain all groups for compatibility.
+- `Commands`: Show explicit prompt template emoji and descriptions in /start and /. Read bridge status as AX YAML with /telegram-status or /telegram-status full (also --debug). Show visible extension commands after built-ins. Rename companion commands that conflict with the new reserved names allow, revoke, block, unblock and group before upgrading.
+- `Routing visibility`: Show a local Pi warning when All input remains pending after an unconfirmed routing Thread creation. Do not retry creation or post in All.
+- `Delivery targets`: Configure extra chats in `profiles.<name>.delivery.chatIds` and exact channel targets in `delivery.channels` before upgrading. Private Threads require active registration; enabled group forum topics accept direct notices without starting another Pi turn.
+
 ## 0.63.2: Flexible Multi-Select Choices
 
 - `Selection markup`: `telegram_choice` now supports `"select": "any"` so users can toggle one or more options and confirm with `☑️ Submit · n` above Cancel. Submit stays disabled without a callback at zero picks, completes or advances wizard steps with the picked labels in declared order, and reserves its callback slot in the 60-callback preflight budget. Closes #393.
