@@ -1284,7 +1284,8 @@ function createTelegramHistoricalRoutingInput(context) {
     };
 }
 function createTelegramRerouteChooserPublication(context) {
-    const { deps, captureTemporaryThreadAuthority, cancelTemporaryThreadCleanup, guidedUnboundTopicKeys, storePendingUnboundReroute, pendingUnboundReroutes, rememberRerouteChooser, pendingUnboundRerouteMediaGroups, reservedCommandNames, getPromptTemplateCommands, moveAllTabSourceIntoTab, removePendingReroute, } = context;
+    const { deps, captureTemporaryThreadAuthority, cancelTemporaryThreadCleanup, guidedUnboundTopicKeys, storePendingUnboundReroute, pendingUnboundReroutes, rememberRerouteChooser, pendingUnboundRerouteMediaGroups, reservedCommandNames, getPromptTemplateCommands, moveAllTabSourceIntoTab, removePendingReroute, reportHeldRoutingInput, } = context;
+    const notifiedHolds = new Set();
     const implicitThreadCreations = new Map();
     const recordUnboundTemporaryThreadInput = async (messages, ctx) => {
         const message = messages[0], target = message && Updates.getTelegramMessageTarget(message);
@@ -1673,7 +1674,25 @@ function createTelegramRerouteChooserPublication(context) {
         if (entry.phase !== "created" || !entry.target) {
             for (const input of held)
                 Updates.reportTelegramUpdateDeferred(input);
-            deps.recordRuntimeEvent?.("routing", new Error(TELEGRAM_THREADED_ROUTING_UNAVAILABLE_ERROR), { phase: "temporary-thread-unconfirmed" });
+            deps.recordRuntimeEvent?.("routing", new Error(TELEGRAM_THREADED_ROUTING_UNAVAILABLE_ERROR), { phase: "temporary-thread-unconfirmed", updateIds: [...updateIds], forwarded: messages.some(Media.isTelegramForwardedMessage) });
+            // The input stays durably retained, but All is input-only: surface the hold locally so it is never silent.
+            try {
+                if (notifiedHolds.has(entry.token))
+                    return true;
+                reportHeldRoutingInput?.(ctx, {
+                    reason: "temporary-thread-unconfirmed",
+                    updateIds: [...updateIds],
+                    forwarded: messages.some(Media.isTelegramForwardedMessage),
+                });
+                if (notifiedHolds.size >= 256)
+                    notifiedHolds.delete(notifiedHolds.values().next().value);
+                notifiedHolds.add(entry.token);
+            }
+            catch (error) {
+                deps.recordRuntimeEvent?.("routing", error, {
+                    phase: "temporary-thread-unconfirmed-notice",
+                });
+            }
             return true;
         }
         const target = entry.target;
@@ -2383,7 +2402,7 @@ function createTelegramTemporaryThreadTabs(context) {
     };
 }
 export function createTelegramThreadRerouteRuntime(deps, links) {
-    const { continueLiveRebindInput, expandPromptTemplateCommand, promptEnqueue, getPromptTemplateCommands, reservedCommandNames, dispatchCommandOrPrompt, } = links;
+    const { continueLiveRebindInput, expandPromptTemplateCommand, promptEnqueue, getPromptTemplateCommands, reservedCommandNames, dispatchCommandOrPrompt, reportHeldRoutingInput, } = links;
     /** The command a chooser routes, read from its own source exactly as the root heading named it. */
     const getPendingRerouteCommandName = (pending) => pending.dispatchKind === "command"
         ? Commands.parseTelegramOperatorCommand(pending.messages)?.name
@@ -2872,6 +2891,7 @@ export function createTelegramThreadRerouteRuntime(deps, links) {
         getPromptTemplateCommands,
         moveAllTabSourceIntoTab,
         removePendingReroute,
+        reportHeldRoutingInput,
     });
     const { scheduleTemporaryThreadCleanup, wakeTemporaryThreadCleanup, runTemporaryThreadCleanup, } = createTelegramTemporaryThreadCleanup({
         captureTemporaryThreadAuthority,

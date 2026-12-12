@@ -355,6 +355,16 @@ test("Model-switch controller centralizes pending abort and continuation queuein
       events.push("status");
     },
   });
+  const original = activeTurn;
+  for (const surface of ["group", "guest"] as const) {
+    activeTurn = { ...original, surface };
+    assert.equal(controller.canOfferInFlightSwitch({}), false);
+    assert.equal(controller.restartInterruptedTurn(createModelTestSelection(), {}), false);
+    controller.stagePendingSwitch(createModelTestSelection(), {});
+    assert.equal(controller.hasPendingSwitch(), false);
+    assert.deepEqual(events, []);
+  }
+  activeTurn = original;
   assert.equal(controller.canOfferInFlightSwitch({}), true);
   controller.stagePendingSwitch(createModelTestSelection(), {});
   activeTurn = createModelTestTurn({ replyToMessageId: 99 });

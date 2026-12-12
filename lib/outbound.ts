@@ -12,6 +12,7 @@ import type { TelegramAssistantSegmentEvent } from "./activity.ts";
 import {
   planTelegramButtonReply,
   type TelegramButtonActionStore,
+  type TelegramOutboundButtonAction,
   type TelegramOutboundButtonBinding,
   type TelegramOutboundButtonMarkup,
 } from "./outbound-buttons.ts";
@@ -222,10 +223,7 @@ export interface TelegramOutboundTextReplyRuntimeDeps<TReplyMarkup = unknown> {
     chatId: number,
     replyToMessageId: number | undefined,
     markdown: string,
-    options?: { replyMarkup?: TReplyMarkup; target?: TelegramTarget } & Pick<
-      Replies.TelegramReplyTargetOptions,
-      "assertAuthority"
-    >,
+    options?: Parameters<Replies.TelegramRenderedMessageRuntime<TReplyMarkup>["sendMarkdownReply"]>[3],
   ) => Promise<number | undefined>;
   cwd?: string;
   recordRuntimeEvent?: TelegramVoiceReplySenderDeps["recordRuntimeEvent"];
@@ -843,15 +841,32 @@ export function createTelegramOutboundReplyPlanner(
   questionAppOrigin?: true,
 ): (
   markdown: string,
-  options?: { binding?: TelegramOutboundButtonBinding },
+  options?: {
+    binding?: TelegramOutboundButtonBinding;
+    access?: { requesterUserId?: number; trustRole?: "owner" | "allowed" };
+  },
 ) => TelegramOutboundReplyPlan<TelegramOutboundButtonMarkup> {
   if (questionHeadTail !== undefined && questionHeadTail !== true)
     throw new TypeError("Question head/tail policy must be true or omitted.");
   if (questionAppOrigin !== undefined && (questionAppOrigin !== true || !questionHeadTail)) throw new TypeError("Question app origin planner requires true and original question policy.");
   return (markdown, options) => {
     const register = store.register, binding = questionAppOrigin ? options?.binding : undefined;
+    const access = options?.access;
+    const stampAccess = (action: TelegramOutboundButtonAction): TelegramOutboundButtonAction =>
+      access && (access.requesterUserId !== undefined || access.trustRole !== undefined)
+        ? {
+            ...action,
+            ...(access.requesterUserId !== undefined ? { requesterUserId: access.requesterUserId } : {}),
+            ...(access.trustRole !== undefined ? { trustRole: access.trustRole } : {}),
+          }
+        : action;
     const buttonReply = planTelegramButtonReply(markdown, {
-      registerAction: questionAppOrigin ? action => action.promptKind === "selection" ? register(action, binding) : register(action) : register,
+      registerAction: questionAppOrigin
+        ? action => {
+            const stamped = stampAccess(action);
+            return stamped.promptKind === "selection" ? register(stamped, binding) : register(stamped);
+          }
+        : action => register(stampAccess(action)),
       rendering: getRenderingMode(),
       questionHeadTail,
       ...(options?.binding ? { binding: options.binding } : {}),
@@ -955,6 +970,7 @@ export interface TelegramAssistantOutputDeliveryAuthority<TTransportStamp> {
   directEpoch?: number | string;
   followerGeneration?: string;
   target?: TelegramTarget;
+  access?: Pick<TelegramOutboundButtonAction, "requesterUserId" | "trustRole">;
 }
 
 export function createTelegramAssistantOutputMutationFence(
@@ -985,7 +1001,7 @@ export function createTelegramAssistantOutputSender<
   ) => Promise<TelegramSentMessage>;
   editMessage: (body: TelegramEditMessageTextBody) => Promise<unknown>;
   getAssistantRenderingMode: () => "rich" | "html";
-  planButtonReply?: (markdown: string) => {
+  planButtonReply?: (markdown: string, options?: { access?: TelegramAssistantOutputDeliveryAuthority<TTransportStamp>["access"] }) => {
     markdown: string;
     replyMarkup?: TReplyMarkup;
   };
@@ -1028,7 +1044,7 @@ export function createTelegramAssistantOutputSender<
       getHandlers: deps.getHandlers,
       recordRuntimeEvent: deps.recordRuntimeEvent,
     });
-    const buttonReply = deps.planButtonReply?.(event.text) ?? {
+    const buttonReply = deps.planButtonReply?.(event.text, authority.access ? { access: authority.access } : undefined) ?? {
       markdown: event.text,
     };
     await outboundRuntime.sendMarkdownReply(

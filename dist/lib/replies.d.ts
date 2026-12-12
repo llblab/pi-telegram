@@ -122,6 +122,7 @@ export interface TelegramRenderedMessageRuntimeDeps<TReplyMarkup> {
         mode?: TelegramRenderMode;
     }) => TelegramRenderedChunk[];
     replyTransport: TelegramReplyTransport<TReplyMarkup>;
+    editMessage?: TelegramReplyDeliveryDeps<TReplyMarkup>["editMessage"];
     recordOwnership?: TelegramReplyOwnershipRecorder["record"];
     getAssistantRenderingMode?: () => TelegramAssistantRenderingMode;
     sendRichMessage: (body: TelegramSendRichMessageBody, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<TelegramSentMessage>;
@@ -130,7 +131,15 @@ export interface TelegramRenderedMessageRuntime<TReplyMarkup> {
     sendTextReply: (chatId: number, replyToMessageId: number | undefined, text: string, options?: TelegramTextReplyOptions) => Promise<number | undefined>;
     sendMarkdownReply: (chatId: number, replyToMessageId: number | undefined, markdown: string, options?: TelegramReplyTargetOptions & {
         replyMarkup?: TReplyMarkup;
+        placeholder?: {
+            messageId: number;
+            onReplaced(): void;
+        };
     }) => Promise<number | undefined>;
+    editGroupPlaceholderReply: (chatId: number, placeholderMessageId: number, replyToMessageId: number | undefined, markdown: string, options?: TelegramReplyTargetOptions & {
+        replyMarkup?: TReplyMarkup;
+        onReplaced?: () => void;
+    }) => Promise<boolean>;
     editInteractiveMessage: (chatId: number, messageId: number, text: string, mode: TelegramRenderMode, replyMarkup: TReplyMarkup, options?: TelegramUiReplyTargetOptions) => Promise<void>;
     sendInteractiveMessage: (chatId: number, text: string, mode: TelegramRenderMode, replyMarkup: TReplyMarkup, options?: TelegramUiReplyTargetOptions) => Promise<number | undefined>;
     sendSectionRichMessage: (chatId: number, message: TelegramInputRichMessage, options?: TelegramReplyTargetOptions) => Promise<number>;
@@ -216,3 +225,31 @@ export interface TelegramGuestPlaceholderRuntime {
     dismiss: (inlineMessageId: string) => Promise<void>;
 }
 export declare function createTelegramGuestPlaceholderRuntime(deps: TelegramGuestPlaceholderRuntimeDeps): TelegramGuestPlaceholderRuntime;
+export interface TelegramGroupPlaceholderRuntimeDeps {
+    editMessageText: (body: {
+        chat_id: number;
+        message_id: number;
+        message_thread_id?: number;
+        text: string;
+        parse_mode?: "HTML";
+    }, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<unknown>;
+    deleteMessage?: (chatId: number, messageId: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
+    intervalMs?: number;
+    minMs?: number;
+    maxMs?: number;
+    now?: () => number;
+    setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+    clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+    recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
+}
+export interface TelegramGroupPlaceholderRuntime {
+    start: (chatId: number, messageId: number, target?: TelegramTarget) => void;
+    stop: (chatId: number, messageId: number) => Promise<void>;
+    stopAll: () => void;
+    dismiss: (chatId: number, messageId: number, isCurrent?: () => boolean) => Promise<void>;
+}
+/**
+ * Rotates a group reply-anchored working placeholder (`🌎`/`🌍`/`🌏`) until final
+ * answer replacement stops it, matching Guest Mode placeholder bounds and backoff.
+ */
+export declare function createTelegramGroupPlaceholderRuntime(deps: TelegramGroupPlaceholderRuntimeDeps): TelegramGroupPlaceholderRuntime;

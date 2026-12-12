@@ -1049,9 +1049,9 @@ test("Assistant preview runtime suppresses text preview for voice-tagged turns",
   assert.deepEqual(events, []);
 });
 
-test("Assistant preview runtime suppresses text preview for guest turns", async () => {
+for (const activeTurn of [{ chatId: 0, guestQueryId: "guest-1" }, { chatId: -7, surface: "group" as const }])
+test(`Assistant preview runtime suppresses private drafts for ${activeTurn.surface ?? "guest"} turns`, async () => {
   const events: string[] = [];
-  const activeTurn = { chatId: 0, guestQueryId: "guest-1" };
   const runtime = createTelegramAssistantPreviewRuntime<{
     role: string;
     text?: string;
@@ -1072,7 +1072,7 @@ test("Assistant preview runtime suppresses text preview for guest turns", async 
   });
   assert.equal(runtime.getState(), undefined);
   assert.deepEqual(events, []);
-  assert.equal(shouldSuppressPreviewForGuestTurn(activeTurn), true);
+  assert.equal(shouldSuppressPreviewForGuestTurn(activeTurn), !!activeTurn.guestQueryId);
   assert.equal(shouldSuppressPreviewForGuestTurn({ guestQueryId: "" }), false);
   assert.equal(shouldSuppressPreviewForGuestTurn(null), false);
   assert.equal(shouldSuppressPreviewForGuestTurn(undefined), false);

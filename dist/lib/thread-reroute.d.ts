@@ -98,6 +98,12 @@ export interface TelegramThreadRerouteRuntimePorts<TMessage extends TelegramRout
     getPromptTemplateCommands(): ReturnType<typeof PromptTemplates.getTelegramPromptTemplateCommands>;
     reservedCommandNames(): Set<string>;
     dispatchCommandOrPrompt(messages: TMessage[], ctx: TContext): Promise<void>;
+    /** Local operator surface for unroutable input; Threaded Mode never writes this into All. */
+    reportHeldRoutingInput?: (ctx: TContext, input: {
+        reason: "temporary-thread-unconfirmed";
+        updateIds: readonly number[];
+        forwarded: boolean;
+    }) => void;
 }
 type RecoverySource = Updates.TelegramDeferredAbandonmentRecoveryPage["sources"][number];
 export declare function createTelegramThreadRerouteRuntime<TContext, TMessage extends TelegramRoutedMessage, TCallbackQuery extends TelegramRoutedCallbackQuery>(deps: TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext>, links: TelegramThreadRerouteRuntimePorts<TMessage, TContext>): {

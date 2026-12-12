@@ -5,17 +5,42 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import {
-  createTelegramPromptTemplateCommandGetter,
+  createTelegramPromptTemplateMenuGetter,
   expandTelegramPromptTemplateCommand,
   getTelegramPromptTemplateCommands,
   mapPiPromptTemplateNameToTelegramCommandName,
+  telegramPromptTemplateMenuEntry,
   parsePromptTemplateArgs,
   substitutePromptTemplateArgs,
 } from "../lib/prompt-templates.ts";
-import { TELEGRAM_RESERVED_COMMAND_NAMES } from "../lib/commands.ts";
+import { buildTelegramSlashCatalogueHtml, buildTelegramAppMenuHtml, TELEGRAM_RESERVED_COMMAND_NAMES } from "../lib/commands.ts";
 import type { PiSlashCommandInfo } from "../lib/pi.ts";
+
+test("Both menus rank explicit metadata without exposing Pi's first-line fallback", t => {
+  const dir = mkdtempSync(join(tmpdir(), "prompt-menu-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rows = Object.entries({
+    alpha: "Private instructions", beta: "---\nemoji: 🌱\n---\nPrivate",
+    delta: "\uFEFF---\ndescription: |\n  Fix <x>\n  ---\n  & more\n---\nPrivate",
+    zeta: "---\r\nemoji: 👩‍💻\r\ndescription: Review\r\n---\r\nPrivate",
+    broken: "---\ndescription: [\n---\nPrivate", missing: "",
+  }).map(([command, body]) => {
+    const path = join(dir, command + ".md");
+    if (body) writeFileSync(path, body);
+    return telegramPromptTemplateMenuEntry({ command, path, description: "Private" });
+  });
+  for (const html of [buildTelegramAppMenuHtml("Status", rows), buildTelegramSlashCatalogueHtml({ promptTemplates: rows })]) {
+    assert.ok(html.includes("👩‍💻 /zeta — Review\n🧩 /delta — Fix &lt;x&gt; --- &amp; more\n🌱 /beta\n🧩 /alpha\n🧩 /broken\n🧩 /missing"));
+    assert.doesNotMatch(html, /Private/);
+  }
+  const large = buildTelegramAppMenuHtml("Status", Array(200).fill(rows[2]));
+  assert.ok(large.length <= 3800 && large.endsWith("Status"));
+});
 
 function createCommand(
   name: string,
@@ -92,7 +117,7 @@ test("Prompt-template command getter hides extension command conflicts", () => {
     createCommand("start", "prompt", "Conflicts with built-in"),
     createCommand("status", "prompt", "Conflicts with hidden shortcut"),
   ];
-  const getPromptTemplateCommands = createTelegramPromptTemplateCommandGetter({
+  const getPromptTemplateCommands = createTelegramPromptTemplateMenuGetter({
     getCommands,
     reservedCommandNames: TELEGRAM_RESERVED_COMMAND_NAMES,
   });
@@ -122,6 +147,12 @@ test("Prompt-template helpers expand command content from template files", () =>
     () => "---\ndescription: Review\n---\nReview $@",
   );
   assert.equal(expanded, "Review staged changes");
+  const template = [{ command: "review", path: "fixture.md" }];
+  for (const header of ["\uFEFF---\r\ndescription: Review\r\n---\r\n", "---\ndescription: |\n  Before\n  ---\n  After\n---\n"]) {
+    assert.equal(expandTelegramPromptTemplateCommand("review", "now", template, () => header + "Review $@"), "Review now");
+  }
+  const literal = "Intro\n---\nNotes\n---\n";
+  assert.equal(expandTelegramPromptTemplateCommand("review", "", template, () => literal), literal);
   assert.equal(
     expandTelegramPromptTemplateCommand("missing", "", [], () => "unused"),
     undefined,

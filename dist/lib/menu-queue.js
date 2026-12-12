@@ -211,22 +211,22 @@ async function handleTelegramQueueMenuCallback(callbackQueryId, data, replyChatI
         await updateTelegramQueueMenuList(callbackQueryId, replyChatId, replyMessageId, deps, "Guest prompt skipped");
         return true;
     }
-    const pickMatch = data.match(/^queue:pick:(\d+):(\d+)$/);
+    const pickMatch = data.match(/^queue:pick:(-?\d+):(\d+)$/);
     if (pickMatch) {
         await handleTelegramQueueMenuPick(callbackQueryId, replyChatId, replyMessageId, Number(pickMatch[1]), Number(pickMatch[2]), deps);
         return true;
     }
-    const prioSetMatch = data.match(/^queue:(?:lane-set|prio-set):(\d+):(\d+):(steer|priority|normal)$/);
+    const prioSetMatch = data.match(/^queue:(?:lane-set|prio-set):(-?\d+):(\d+):(steer|priority|normal)$/);
     if (prioSetMatch) {
         await handleTelegramQueueMenuLaneSet(callbackQueryId, replyChatId, replyMessageId, Number(prioSetMatch[1]), Number(prioSetMatch[2]), prioSetMatch[3] === "normal" ? "default" : prioSetMatch[3], ctx, deps);
         return true;
     }
-    const prioMatch = data.match(/^queue:prio:(\d+):(\d+)$/);
+    const prioMatch = data.match(/^queue:prio:(-?\d+):(\d+)$/);
     if (prioMatch) {
         await handleTelegramQueueMenuPriority(callbackQueryId, replyChatId, replyMessageId, Number(prioMatch[1]), Number(prioMatch[2]), ctx, deps);
         return true;
     }
-    const skipSetMatch = data.match(/^queue:skip-set:(\d+):(\d+):(skip|keep)$/);
+    const skipSetMatch = data.match(/^queue:skip-set:(-?\d+):(\d+):(skip|keep)$/);
     if (skipSetMatch) {
         await handleTelegramQueueMenuSkipSet(callbackQueryId, replyChatId, replyMessageId, Number(skipSetMatch[1]), Number(skipSetMatch[2]), skipSetMatch[3] === "skip", ctx, deps);
         return true;
@@ -444,7 +444,7 @@ function applyQueuedTelegramPromptMenuFlags(chatId, replyToMessageId, ctx, deps,
     }
     if (flags.skipped !== undefined)
         disposition.suppressionEmoji = flags.skipped ? "👎" : null;
-    return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx) ||
+    return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx, { chatId }) ||
         ((flags.lane === undefined || flags.lane === item.queueLane) &&
             (flags.skipped === undefined || flags.skipped === (item.reactionSuppressionEmoji !== undefined)));
 }

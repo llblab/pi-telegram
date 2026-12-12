@@ -145,6 +145,16 @@ export interface PendingTelegramTurn extends TelegramQueueItemBase {
   voiceReplyPreferred?: boolean;
   /** Turn must be delivered as voice (voice mode) */
   voiceReplyRequired?: boolean;
+  /** Access trust level of the turn's sender (`owner` by default; `allowed` for non-owner guest/group turns). */
+  trustRole?: "owner" | "allowed";
+  /** Originating delivery surface for isolation and placeholder/tool policies. */
+  surface?: "private" | "guest" | "group";
+  /** Human user ID that initiated this turn (used for group UI Kit tap authorization). */
+  requesterUserId?: number;
+  /** Reply-anchored working placeholder message ID sent in a group chat for edit-in-place finalization. */
+  groupPlaceholderMessageId?: number;
+  /** Original, structured text boundaries; callback turns have no editable message body. */
+  groupEdit?: { prefix: string; suffix: string };
 }
 
 export interface PendingTelegramControlItem<
@@ -693,7 +703,8 @@ export function partitionTelegramQueueItemsForHistory<TContext = unknown>(
   const historyTurns: PendingTelegramTurn[] = [];
   const remainingItems: TelegramQueueItem<TContext>[] = [];
   for (const item of items) {
-    if (isPendingTelegramTurn(item) && item.queueLane !== "steer" && !item.steerAttempted) {
+    if (isPendingTelegramTurn(item) && item.queueLane !== "steer" && !item.steerAttempted &&
+        item.surface !== "group" && item.surface !== "guest" && !item.guestQueryId) {
       historyTurns.push(item);
       continue;
     }
@@ -813,6 +824,9 @@ export function createTelegramQueueHandoffPayload<TContext>(
   options: { steerSupported?: boolean } = {},
 ): TelegramQueueHandoffPayload {
   assertTelegramQueueItemAdmissionValid(item);
+  if (item.kind === "prompt" && (item.surface === "group" || item.surface === "guest")) {
+    throw new Error("Shared Telegram requests must remain with their original reply owner.");
+  }
   if (item.kind === "prompt" && (item.steerAttempted || item.steerPacketTail !== undefined || item.steerPacketSourceOrders !== undefined)) {
     throw new Error("Attempted Steer work cannot be transferred.");
   }
@@ -1416,7 +1430,8 @@ export function planTelegramSteerPacket<TContext>(
       break;
     }
     const first = packet[0];
-    if (first && !isSameTelegramPromptNamespace(first, item)) break;
+    // Each group request owns a separate reply, even for the same requester and topic.
+    if (first && (first.surface === "group" || item.surface === "group" || !isSameTelegramPromptNamespace(first, item))) break;
     if (options.canAppend && !options.canAppend(packet, item)) break;
     packet.push(item);
   }
@@ -1507,7 +1522,8 @@ export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteer
         if (blocked()) return;
         const matchesActive = (item: TelegramQueueItem<TContext>) => {
           const active = deps.getActiveTurn();
-          return item.kind !== "prompt" || !active || isSameTelegramPromptNamespace(active, item);
+          return item.kind !== "prompt" || (item.surface !== "group" && active?.surface !== "group" &&
+            !active?.guestQueryId && (!active || isSameTelegramPromptNamespace(active, item)));
         };
         const ready = (item: TelegramQueueItem<TContext>) => deps.isItemReady(item, ctx) && matchesActive(item);
         // Skipped heads settle under the same exact owner before recapturing a fresh packet.
@@ -1959,7 +1975,12 @@ export interface TelegramAgentEndRuntimeDeps<
     chatId: number,
     replyToMessageId: number | undefined,
     markdown: string,
-    options?: { replyMarkup?: TReplyMarkup; target?: TelegramQueueTarget },
+    options?: {
+      replyMarkup?: TReplyMarkup;
+      target?: TelegramQueueTarget;
+      assertAuthority?: () => void;
+      placeholder?: { messageId: number; onReplaced(): void };
+    },
   ) => Promise<unknown>;
   sendTextReply: (
     chatId: number,
@@ -1990,6 +2011,9 @@ export interface TelegramAgentEndRuntimeDeps<
   ) => Promise<void>;
   /** Cancels the animated guest placeholder before the final edit. */
   stopGuestPlaceholder?: (inlineMessageId: string) => Promise<void>;
+  /** Cancels the animated group working placeholder before final edit or deletion. */
+  stopGroupPlaceholder?: (chatId: number, messageId: number) => Promise<void>;
+  deleteGroupPlaceholder?: (chatId: number, messageId: number, options?: { assertAuthority?: () => void }) => Promise<void>;
   sendGuestAttachment?: (
     turn: TTurn,
     attachment: QueuedAttachment,
@@ -2003,6 +2027,9 @@ export interface TelegramAgentEndRuntimeDeps<
   ) => Promise<void>;
   planOutboundReply?: (
     markdown: string,
+    options?: {
+      access?: { requesterUserId?: number; trustRole?: "owner" | "allowed" };
+    },
   ) => TelegramAgentEndOutboundReplyPlan<TReplyMarkup>;
   sendOutboundReplyArtifacts?: (
     turn: TTurn,
@@ -2080,6 +2107,8 @@ export interface TelegramAgentEndHookRuntimeDeps<
   sendGuestReply?: TelegramAgentEndRuntimeDeps<TTurn>["sendGuestReply"];
   editGuestReply?: TelegramAgentEndRuntimeDeps<TTurn>["editGuestReply"];
   stopGuestPlaceholder?: TelegramAgentEndRuntimeDeps<TTurn>["stopGuestPlaceholder"];
+  stopGroupPlaceholder?: TelegramAgentEndRuntimeDeps<TTurn>["stopGroupPlaceholder"];
+  deleteGroupPlaceholder?: TelegramAgentEndRuntimeDeps<TTurn>["deleteGroupPlaceholder"];
   sendGuestAttachment?: TelegramAgentEndRuntimeDeps<TTurn>["sendGuestAttachment"];
   sendGuestVoiceReply?: TelegramAgentEndRuntimeDeps<TTurn>["sendGuestVoiceReply"];
   planOutboundReply?: TelegramAgentEndRuntimeDeps<
@@ -2244,6 +2273,8 @@ export function createTelegramAgentEndHook<
         sendGuestReply: deps.sendGuestReply,
         editGuestReply: deps.editGuestReply,
         stopGuestPlaceholder: deps.stopGuestPlaceholder,
+        stopGroupPlaceholder: deps.stopGroupPlaceholder,
+        deleteGroupPlaceholder: deps.deleteGroupPlaceholder,
         sendGuestAttachment: deps.sendGuestAttachment,
         sendGuestVoiceReply: deps.sendGuestVoiceReply,
         planOutboundReply: deps.planOutboundReply,
@@ -2263,7 +2294,17 @@ export async function handleTelegramAgentEndRuntime<
   const { turn, assistant } = deps;
   const rawFinalText = assistant.text;
   let outboundReply = rawFinalText
-    ? deps.planOutboundReply?.(rawFinalText)
+    ? deps.planOutboundReply?.(
+        rawFinalText,
+        turn?.surface === "group"
+          ? {
+              access: {
+                requesterUserId: turn.requesterUserId,
+                trustRole: turn.trustRole,
+              },
+            }
+          : undefined,
+      )
     : undefined;
   // Preserve the planned reply so voice-fallback can use stripped markdown + replyMarkup
   const plannedReply = outboundReply;
@@ -2296,14 +2337,15 @@ export async function handleTelegramAgentEndRuntime<
     deps.isSessionActive?.() !== false &&
     (!turn || deps.isTurnTransportActive?.(turn) !== false);
   const preview =
-    turn && !turn.guestQueryId
+    turn && !turn.guestQueryId && turn.surface !== "group"
       ? deps.preparePreviewDelivery?.(isDeliveryActive)
       : undefined;
-  const setPreviewPendingText =
-    preview?.setPreviewPendingText ?? deps.setPreviewPendingText;
+  const setPreviewPendingText = turn?.surface === "group"
+    ? () => {}
+    : preview?.setPreviewPendingText ?? deps.setPreviewPendingText;
   const finalizeMarkdownPreview =
     preview?.finalizeMarkdownPreview ?? deps.finalizeMarkdownPreview;
-  const clearPreview = turn
+  const clearPreview = turn && turn.surface !== "group"
     ? preview
       ? () => preview.clearPreview(turn.chatId, { target: turn.target })
       : (deps.preparePreviewClear?.(turn.chatId, {
@@ -2489,6 +2531,51 @@ export async function handleTelegramAgentEndRuntime<
   const deliverActiveTurn = async () => {
     await deps.waitForActivityIdle?.();
     if (!isDeliveryActive()) return;
+    const isGroupTurn = turn.surface === "group";
+    const groupPlaceholderId = isGroupTurn
+      ? turn.groupPlaceholderMessageId
+      : undefined;
+    let groupPlaceholderHandled = false;
+    if (groupPlaceholderId !== undefined) {
+      await deps.stopGroupPlaceholder?.(turn.chatId, groupPlaceholderId);
+      if (!isDeliveryActive()) return;
+    }
+    const assertGroupEditAuthority = () => {
+      if (!isDeliveryActive()) {
+        throw new Error("Group placeholder edit lost authority.");
+      }
+    };
+    const cleanupUnusedGroupPlaceholder = async () => {
+      if (groupPlaceholderId === undefined || groupPlaceholderHandled || !isDeliveryActive()) return;
+      groupPlaceholderHandled = true;
+      try {
+        await deps.deleteGroupPlaceholder?.(turn.chatId, groupPlaceholderId, { assertAuthority: assertGroupEditAuthority });
+      } catch (error) {
+        deps.recordRuntimeEvent?.("group", error, {
+          phase: "group-placeholder-delete",
+          chatId: turn.chatId,
+          messageId: groupPlaceholderId,
+        });
+      }
+    };
+    const sendGroupAnswer = async (markdown: string, markup?: TReplyMarkup) => {
+      try {
+        await deps.sendMarkdownReply(turn.chatId, turn.replyToMessageId, markdown, {
+          target: turn.target, replyMarkup: markup, assertAuthority: assertGroupEditAuthority,
+          ...(groupPlaceholderId !== undefined ? { placeholder: {
+            messageId: groupPlaceholderId,
+            onReplaced() { groupPlaceholderHandled = true; },
+          } } : {}),
+        });
+      } catch (error) {
+        const unknown = isTelegramApiCommitUnknownError(error);
+        deps.recordRuntimeEvent?.("delivery", error, {
+          phase: groupPlaceholderHandled ? "group-overflow" : unknown ? "group-answer-commit-unknown" : "group-answer",
+          chatId: turn.chatId, messageId: groupPlaceholderId,
+        });
+        if (unknown) groupPlaceholderHandled = true;
+      }
+    };
     let previewCleared = false;
     const clearTurnPreview = async () => {
       if (previewCleared) return;
@@ -2506,29 +2593,36 @@ export async function handleTelegramAgentEndRuntime<
       const isOperationAborted =
         endPlan.shouldSendAbortMessage ||
         errorMessage.trim().replace(/\.$/, "") === "This operation was aborted";
-      try {
-        await deps.sendTextReply(
-          turn.chatId,
-          turn.replyToMessageId,
-          isOperationAborted
-            ? "<b>⏹️ This operation was aborted.</b>"
-            : errorMessage,
-          {
-            target: turn.target,
-            ...(isOperationAborted ? { parseMode: "HTML" as const } : {}),
-          },
-        );
-      } catch (error) {
-        if (!isOperationAborted) throw error;
-        deps.recordRuntimeEvent?.("dispatch", error, {
-          phase: "next-abort-announcement",
-        });
+      if (isGroupTurn) {
+        await sendGroupAnswer(isOperationAborted
+          ? "**⏹️ This operation was aborted.**"
+          : "**⚠️ Pi could not complete this request.**");
+        await cleanupUnusedGroupPlaceholder();
+      } else {
+        try {
+          await deps.sendTextReply(
+            turn.chatId,
+            turn.replyToMessageId,
+            isOperationAborted
+              ? "<b>⏹️ This operation was aborted.</b>"
+              : errorMessage,
+            {
+              target: turn.target,
+              ...(isOperationAborted ? { parseMode: "HTML" as const } : {}),
+            },
+          );
+        } catch (error) {
+          if (!isOperationAborted) throw error;
+          deps.recordRuntimeEvent?.("dispatch", error, {
+            phase: "next-abort-announcement",
+          });
+        }
       }
       if (!isDeliveryActive()) return;
       if (endPlan.shouldDispatchNext) deps.dispatchNextQueuedTelegramTurn();
       return;
     }
-    if (finalText && turn.queuedAttachments.length === 0)
+    if (finalText && turn.queuedAttachments.length === 0 && !isGroupTurn)
       setPreviewPendingText(finalText);
 
     if (!isDeliveryActive()) return;
@@ -2550,6 +2644,7 @@ export async function handleTelegramAgentEndRuntime<
           await clearTurnPreview();
           if (!isDeliveryActive()) return;
           setPreviewPendingText("");
+          await cleanupUnusedGroupPlaceholder();
         }
       } catch (error) {
         if (!isDeliveryActive()) return;
@@ -2580,6 +2675,9 @@ export async function handleTelegramAgentEndRuntime<
             finalText,
             { replyMarkup, target: turn.target },
           );
+          await cleanupUnusedGroupPlaceholder();
+        } else if (isGroupTurn) {
+          await sendGroupAnswer(finalText, replyMarkup);
         } else {
           const finalized = await finalizeMarkdownPreview(
             turn.chatId,
@@ -2609,6 +2707,7 @@ export async function handleTelegramAgentEndRuntime<
         });
       }
     }
+    await cleanupUnusedGroupPlaceholder();
     if (!isDeliveryActive()) return;
     if (
       outboundReply &&
@@ -3616,7 +3715,11 @@ export interface TelegramDispatchRuntimeDeps<TContext = unknown> {
       { kind: "control" }
     >["item"],
   ) => void;
-  onPromptDispatchStart: (chatId: number, target?: TelegramQueueTarget) => void;
+  onPromptDispatchStart: (
+    chatId: number,
+    target?: TelegramQueueTarget,
+    item?: PendingTelegramTurn,
+  ) => void;
   commitPromptDispatch?: (
     item: Extract<
       TelegramQueueDispatchAction<TContext>,
@@ -3645,7 +3748,12 @@ export interface TelegramQueueDispatchControllerDeps<
   isDispatchGenerationActive?: (generation: number) => boolean;
   updateStatus: (ctx: TContext, error?: string) => void;
   sendTextReply: TelegramControlRuntimeDeps<TContext>["sendTextReply"];
-  onPromptDispatchStart: (ctx: TContext, chatId: number, target?: TelegramQueueTarget) => void;
+  onPromptDispatchStart: (
+    ctx: TContext,
+    chatId: number,
+    target?: TelegramQueueTarget,
+    item?: PendingTelegramTurn,
+  ) => void;
   commitPromptDispatch?: (
     item: Extract<
       TelegramQueueDispatchAction<TContext>,
@@ -3695,8 +3803,8 @@ export function executeTelegramQueueDispatchPlan<TContext = unknown>(
     return;
   }
   if (plan.kind === "steer") throw new Error("Steer packet requires dedicated Queue dispatch.");
-  deps.onPromptDispatchStart(plan.item.chatId, plan.item.target);
   try {
+    deps.onPromptDispatchStart(plan.item.chatId, plan.item.target, plan.item);
     if (deps.commitPromptDispatch && !deps.commitPromptDispatch(plan.item)) {
       throw new Error(
         "Telegram prompt dispatch could not be committed durably.",
@@ -3989,7 +4097,7 @@ export function createTelegramQueueDispatchController<TContext = unknown>(
             first.steerPacketTail = packet.slice(1);
             // Pin the original head, retaining every original until agent_start consumes the packet.
             deps.setQueuedItems([first, ...deps.getQueuedItems().filter(item => item !== first)]);
-            deps.onPromptDispatchStart(ctx, first.chatId, first.target);
+            deps.onPromptDispatchStart(ctx, first.chatId, first.target, first);
             if (!current() || deps.steerDispatch?.canSubmit?.(ctx) === false || packet.some(item => !deps.getQueuedItems().includes(item) ||
                 deps.isQueueItemTransportActive?.(item) === false || deps.hasPendingInboundQueueMutationForItem?.(item) === true)) {
               refuse("Steer packet authority changed before submission.");
@@ -4036,8 +4144,8 @@ export function createTelegramQueueDispatchController<TContext = unknown>(
               },
             });
           },
-          onPromptDispatchStart: (chatId, target) => {
-            deps.onPromptDispatchStart(ctx, chatId, target);
+          onPromptDispatchStart: (chatId, target, item) => {
+            deps.onPromptDispatchStart(ctx, chatId, target, item);
           },
           commitPromptDispatch: deps.commitPromptDispatch
             ? (item) => deps.commitPromptDispatch!(item, ctx)

@@ -5,6 +5,7 @@
  */
 import type { CommandTemplateObjectConfig } from "./command-templates.ts";
 import type { TelegramInboundHandlerConfig } from "./inbound.ts";
+import { type TelegramTarget } from "./target.ts";
 export { TELEGRAM_DEFAULT_PROFILE_NAME } from "./paths.ts";
 /** Parsed stored bot-token form: a literal secret or one environment-variable reference. */
 export type TelegramBotTokenReference = {
@@ -49,6 +50,10 @@ export interface TelegramConfig {
     botId?: number;
     /** @deprecated persisted identity belongs in profiles.default; retained for effective/legacy views */
     allowedUserId?: number;
+    /** Effective per-profile access policy; persisted under `profiles.<name>.access`. */
+    access?: TelegramProfileAccessConfig;
+    /** Effective per-profile outbound delivery authorization; persisted under `profiles.<name>.delivery`. */
+    delivery?: TelegramProfileDeliveryConfig;
     inboundHandlers?: TelegramInboundHandlerConfig[];
     attachmentHandlers?: TelegramInboundHandlerConfig[];
     outboundHandlers?: TelegramOutboundHandlerConfig[];
@@ -94,8 +99,97 @@ interface TelegramGroupDestination {
     chatId: number;
     threadId?: number;
 }
+export type TelegramAccessUserScope = "all" | "guest" | "groups";
+export interface TelegramAccessAllowUser {
+    userId: number;
+    label?: string;
+    scope?: TelegramAccessUserScope;
+    addedAtMs?: number;
+    updatedAtMs?: number;
+}
+export interface TelegramAccessDenyUser {
+    userId: number;
+    label?: string;
+    addedAtMs?: number;
+    updatedAtMs?: number;
+}
+export declare function telegramAccessRevision(entry: TelegramAccessAllowUser | TelegramAccessDenyUser | TelegramAccessGroupConfig): number;
+export type TelegramAccessGroupMembersPolicy = "allowlist" | "all-except-denied";
+export interface TelegramAccessGroupHistoryConfig {
+    enabled?: boolean;
+    maxMessages?: number;
+    maxAgeMs?: number;
+    maxBytes?: number;
+}
+export interface TelegramAccessGroupConfig {
+    chatId: number;
+    label?: string;
+    enabled: boolean;
+    members?: TelegramAccessGroupMembersPolicy;
+    history?: TelegramAccessGroupHistoryConfig;
+    updatedAtMs?: number;
+}
 /**
- * Per-profile bot identity and paired owner only.
+ * Per-profile multi-user access policy stored under `profiles.<name>.access`.
+ * Numeric user/chat IDs are authoritative; `denyUsers` always overrides allow rules.
+ */
+export interface TelegramProfileAccessConfig {
+    allowUsers?: TelegramAccessAllowUser[];
+    denyUsers?: TelegramAccessDenyUser[];
+    groups?: TelegramAccessGroupConfig[];
+    allowedUserTools?: string[];
+}
+/**
+ * Per-profile outbound delivery authorization stored under `profiles.<name>.delivery`.
+ * Only identifiers listed here (or derived from durable local authority) may receive
+ * model-supplied direct delivery targets.
+ */
+export interface TelegramProfileDeliveryConfig {
+    /** Extra non-channel chat IDs explicitly authorized for direct outbound delivery. */
+    chatIds?: number[];
+    /** Channel targets (`@username` or negative numeric ID) authorized for channel posting. */
+    channels?: Array<number | string>;
+}
+export type TelegramOutboundTargetAuthorizationReason = "owner-dm" | "registered-thread" | "opt-in-group" | "configured-chat" | "channel-allowed";
+export type TelegramOutboundTargetAuthorization = {
+    allowed: true;
+    reason: TelegramOutboundTargetAuthorizationReason;
+} | {
+    allowed: false;
+    reason: "not-authorized";
+};
+/** Tool-facing verdict: a refusal always carries the actionable message to surface. */
+export type TelegramOutboundTargetAuthorizationVerdict = {
+    allowed: true;
+} | {
+    allowed: false;
+    message: string;
+};
+export type TelegramAccessSurface = "private" | "guest" | "group";
+export type TelegramSenderRole = "owner" | "allowed";
+export type TelegramAccessDecision = {
+    kind: "allow";
+    role: TelegramSenderRole;
+} | {
+    kind: "pair";
+} | {
+    kind: "deny";
+    silent: boolean;
+    reason: "unpaired" | "denied-user" | "group-not-enabled" | "not-allowlisted" | "private-owner-only";
+};
+export type TelegramAccessMutationResult<TValue = undefined> = {
+    ok: true;
+    changed: boolean;
+    access: TelegramProfileAccessConfig;
+    value?: TValue;
+    groupAutoEnabled?: boolean;
+    autoDisabledGroupIds?: number[];
+} | {
+    ok: false;
+    reason: "unpaired" | "is-owner" | "invalid-id" | "user-blocked" | "stale" | "not-found";
+};
+/**
+ * Per-profile bot identity, paired owner, and optional access lists.
  * Stored under `profiles.<name>` in telegram.json.
  * Shared bridge settings (handlers, assistant, voice, time, threads) stay at
  * the top level and never leak into profiles.
@@ -105,6 +199,8 @@ export interface TelegramBotProfile {
     botUsername?: string;
     botId?: number;
     allowedUserId?: number;
+    access?: TelegramProfileAccessConfig;
+    delivery?: TelegramProfileDeliveryConfig;
 }
 export declare function isValidTelegramProfileName(name: string): boolean;
 /** Only an exact profile/chat/topic allowlist entry can opt in; a chat-only entry is not a topic wildcard. */
@@ -112,6 +208,55 @@ export declare function isTelegramGroupDeliveryAllowed(config: TelegramConfig, p
     chatId: number;
     threadId?: number;
 }): boolean;
+/**
+ * Strictly normalizes a human-edited `profiles.<name>.access` object.
+ * Invalid IDs, scopes, or flags fail closed and are dropped rather than granting access.
+ */
+export declare const TELEGRAM_GROUP_HISTORY_TOOL_NAME = "telegram_group_history";
+export declare function normalizeTelegramProfileAccessConfig(raw: unknown): TelegramProfileAccessConfig | undefined;
+/**
+ * Reconciles all opt-in group chat IDs known to one profile across `profiles.<name>.access.groups`
+ * and companion delivery destinations (`groupReplies` / `groupMessages`) without conflating their grants.
+ */
+export declare function listTelegramOptInGroupIds(config: TelegramConfig, profileName?: string): number[];
+/**
+ * Normalizes `profiles.<name>.delivery`. Invalid entries are dropped fail-closed;
+ * an empty result means "no extra authorization".
+ */
+export declare function normalizeTelegramProfileDeliveryConfig(value: unknown): TelegramProfileDeliveryConfig | undefined;
+/** Accepts an exact `@username` or a negative numeric channel ID; everything else is invalid. */
+export declare function normalizeTelegramChannelTarget(value: unknown): number | string | undefined;
+/**
+ * Authorizes model-supplied outbound delivery targets against durable local authority
+ * instead of trusting a bare chat ID. Fail-closed: anything not provably owned by this
+ * profile is refused, so a prompt injection cannot pick an arbitrary destination.
+ */
+export declare function createTelegramOutboundTargetAuthorizer(deps: {
+    getConfig: () => TelegramConfig;
+    getProfileName: () => string | undefined;
+    getAssignedTarget?: () => TelegramTarget | undefined;
+    /** Active registered Thread targets for this profile; a passive list, not a new authority. */
+    listRegisteredTargets?: () => readonly TelegramTarget[];
+}): {
+    authorizeChat: (chatId: number, threadId?: number) => TelegramOutboundTargetAuthorization;
+    authorizeChannel: (channel: number | string) => TelegramOutboundTargetAuthorization;
+    /** Tool-port form: same decision plus the exact operator-facing refusal text. */
+    authorizeChatTarget: (chatId: number, threadId?: number) => TelegramOutboundTargetAuthorizationVerdict;
+    authorizeChannelTarget: (channel: number | string) => TelegramOutboundTargetAuthorizationVerdict;
+    describeAuthorizedTargets: () => string;
+};
+/**
+ * Evaluates sender access across private DM, Guest Mode, and group chats.
+ * Fail-closed: `denyUsers` always overrides allow rules; allowlisted users never gain private DM access;
+ * group denials are silent to avoid spamming unauthorized chatter.
+ */
+export declare function evaluateTelegramSenderAccess(input: {
+    surface: TelegramAccessSurface;
+    userId: number;
+    chatId?: number;
+    allowedUserId?: number;
+    access?: TelegramProfileAccessConfig;
+}): TelegramAccessDecision;
 /** List defined profile names. */
 export declare function getTelegramProfileNames(config: TelegramConfig): string[];
 export interface TelegramConfigStore {
@@ -146,6 +291,13 @@ export interface TelegramConfigStore {
         admitted: true;
         value: T;
     };
+    /** Atomically mutate `profiles.<active>.access` inside the shared config file transaction. */
+    mutateProfileAccess: <T>(mutate: (current: TelegramProfileAccessConfig, profile: TelegramBotProfile) => {
+        next: TelegramProfileAccessConfig | undefined;
+        result: T;
+    }, options?: {
+        assertCurrent?: () => void;
+    }) => Promise<T>;
     load: () => Promise<void>;
     didLastLoadRecoverInvalidConfig: () => boolean;
     persist: (config?: TelegramConfig, options?: {
@@ -155,6 +307,7 @@ export interface TelegramConfigStore {
 export declare function createTelegramConfigBotIdGetter(store: Pick<TelegramConfigStore, "get">): () => number | undefined;
 export declare function createTelegramActiveProfileKeyGetter(store: Pick<TelegramConfigStore, "getActiveProfileName">): () => string;
 export interface TelegramConfigStoreOptions {
+    onAccessChanged?: (profile: string | undefined, access?: TelegramProfileAccessConfig) => void;
     initialConfig?: TelegramConfig;
     agentDir?: string;
     configPath?: string;
@@ -170,6 +323,7 @@ export interface TelegramInvalidConfigRecovery {
 type TelegramMutableConfigStore = Pick<TelegramConfigStore, "get" | "set" | "persist"> & {
     load?: () => Promise<void>;
     didLastLoadRecoverInvalidConfig?: () => boolean;
+    mutateProfileAccess?: TelegramConfigStore["mutateProfileAccess"];
 };
 export declare function readTelegramConfig(configPath: string, options?: {
     onInvalidConfig?: (recovery: TelegramInvalidConfigRecovery) => void;
@@ -197,7 +351,56 @@ export declare function createTelegramProactivePushTargetGetter(deps: {
     getAssignedTarget: () => TelegramProactivePushTarget | undefined;
     getAllowedUserId: () => number | undefined;
 }): () => TelegramProactivePushTarget | undefined;
+declare function createTelegramProfileAccessControls(configStore: TelegramMutableConfigStore): {
+    getProfileAccess: () => TelegramProfileAccessConfig;
+    allowAccessUser: (input: {
+        userId: number;
+        label?: string;
+        scope?: TelegramAccessUserScope;
+        autoEnableGroup?: {
+            chatId: number;
+            label?: string;
+        };
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    revokeAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    blockAccessUser: (input: {
+        userId: number;
+        label?: string;
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    unblockAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    setAccessGroupEnabled: (input: {
+        chatId: number;
+        enabled: boolean;
+        label?: string;
+        members?: TelegramAccessGroupMembersPolicy;
+        expectedRevision?: number;
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessGroupConfig>>;
+};
+export type TelegramProfileAccessControls = ReturnType<typeof createTelegramProfileAccessControls>;
 export declare function createTelegramConfigControls(configStore: TelegramMutableConfigStore): {
+    getProfileAccess: () => TelegramProfileAccessConfig;
+    allowAccessUser: (input: {
+        userId: number;
+        label?: string;
+        scope?: TelegramAccessUserScope;
+        autoEnableGroup?: {
+            chatId: number;
+            label?: string;
+        };
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    revokeAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    blockAccessUser: (input: {
+        userId: number;
+        label?: string;
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    unblockAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    setAccessGroupEnabled: (input: {
+        chatId: number;
+        enabled: boolean;
+        label?: string;
+        members?: TelegramAccessGroupMembersPolicy;
+        expectedRevision?: number;
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessGroupConfig>>;
     areDraftPreviewsEnabled: () => boolean;
     setDraftPreviewsEnabled: (enabled: boolean) => Promise<void>;
     getAssistantRenderingMode: () => TelegramAssistantRenderingMode;

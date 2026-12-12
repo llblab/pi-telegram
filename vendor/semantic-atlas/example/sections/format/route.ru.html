@@ -1,0 +1,16 @@
+<fieldset disabled>
+  <legend>Что вы попросили?</legend>
+  <div class="requests">
+    <label><input type="radio" id="route-explain" name="route-request" value="explain" checked><span>Покажи, что изменилось</span></label>
+    <label><input type="radio" id="route-model" name="route-request" value="model"><span>Покажи модель кеша в HTML</span></label>
+    <label><input type="radio" id="route-atlas" name="route-request" value="atlas"><span>Собери семантический атлас</span></label>
+    <label><input type="radio" id="route-markdown" name="route-request" value="markdown"><span>Дай атлас только в Markdown</span></label>
+  </div>
+  <label class="depth"><input type="checkbox" id="route-depth"> Разобрать подробнее</label>
+</fieldset>
+<div class="route-answer semantic" data-sem="principle" data-tone="soft" aria-live="polite">
+  <span class="tag">Принцип</span>
+  <h3>Короткий ответ в чате</h3>
+  <p>Показать, что стало происходить при повторном чтении, и назвать проверенный сценарий.</p>
+</div>
+<noscript><p>Для одной модели достаточно HTML. Запрос полного атласа даёт HTML и исходники. При ограничении «только Markdown» ответ остаётся в тексте.</p></noscript>

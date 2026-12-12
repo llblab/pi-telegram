@@ -28,7 +28,7 @@ export interface TelegramOutboundAttachmentToolResult {
 export interface TelegramOutboundAttachmentRuntimeEventRecorderPort {
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
-export interface TelegramOutboundAttachmentToolRegistrationDeps extends TelegramOutboundAttachmentRuntimeEventRecorderPort {
+export interface TelegramOutboundAttachmentToolRegistrationDeps extends TelegramOutboundAttachmentRuntimeEventRecorderPort, TelegramOutboundTargetAuthorizationPorts {
     maxAttachmentsPerTurn?: number;
     maxAttachmentSizeBytes?: number;
     getActiveTurn: () => TelegramOutboundAttachmentQueueTargetView | undefined;
@@ -45,7 +45,25 @@ export interface TelegramOutboundMessagePlan {
     markdown: string;
     replyMarkup?: unknown;
 }
-export interface TelegramOutboundMessageDeliveryPorts {
+/** Result of authorizing one model-supplied outbound delivery target. */
+export type TelegramOutboundTargetVerdict = {
+    allowed: true;
+} | {
+    allowed: false;
+    message: string;
+};
+export interface TelegramOutboundTargetAuthorizationPorts {
+    /** Authorize a non-channel chat ID, optionally narrowed to one exact Thread. */
+    authorizeTarget?: (chatId: number, threadId?: number) => TelegramOutboundTargetVerdict;
+    /** Authorize a channel target (`@username` or negative numeric ID). */
+    authorizeChannel?: (channel: number | string) => TelegramOutboundTargetVerdict;
+}
+/** A refused destination is an actionable refusal, not a redacted transport outcome. */
+export declare class TelegramOutboundTargetNotAuthorizedError extends Error {
+    constructor(message: string);
+}
+export declare function assertTelegramOutboundTargetAuthorized(verdict: TelegramOutboundTargetVerdict | undefined): void;
+export interface TelegramOutboundMessageDeliveryPorts extends TelegramOutboundTargetAuthorizationPorts {
     getDefaultChatId?: () => number | undefined;
     getDefaultTarget?: () => TelegramTarget | undefined;
     getActiveTurn?: () => {
@@ -163,6 +181,7 @@ export declare function queueTelegramOutboundAttachments(options: {
     getDefaultChatId?: () => number | undefined;
     getDefaultTarget?: () => TelegramTarget | undefined;
     canSendDirect?: () => boolean;
+    authorizeTarget?: (chatId: number, threadId?: number) => TelegramOutboundTargetVerdict;
     statPath?: (path: string) => Promise<{
         isFile(): boolean;
         size?: number;
@@ -223,6 +242,7 @@ export declare function sendTelegramOutboundFiles(options: {
     getDefaultChatId?: () => number | undefined;
     getDefaultTarget?: () => TelegramTarget | undefined;
     canSendDirect?: () => boolean;
+    authorizeTarget?: (chatId: number, threadId?: number) => TelegramOutboundTargetVerdict;
     statPath?: (path: string) => Promise<{
         isFile(): boolean;
         size?: number;

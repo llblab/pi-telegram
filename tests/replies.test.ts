@@ -33,6 +33,7 @@ test.beforeEach(() => {
 
 import {
   buildTelegramGuestPlaceholderFrame,
+  createTelegramGroupPlaceholderRuntime,
   buildTelegramReplyParameters,
   withTelegramReplyParameters,
   buildTelegramReplyTransport,
@@ -1668,3 +1669,107 @@ test("Markdown fences open on three markers and close only on a long-enough matc
   assert.equal(isTelegramMarkdownFenceClosing("````` ", fence!), true);
   assert.equal(isTelegramMarkdownFenceClosing("```` code", fence!), false);
 });
+
+test("Group placeholder runtime animates frames on exact target and stops cleanly", async () => {
+  const edits: Array<{ chat_id: number; message_id: number; message_thread_id?: number; text: string }> = [];
+  let deleted = 0;
+  let now = 1_000;
+  const timers: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
+  const runtime = createTelegramGroupPlaceholderRuntime({
+    editMessageText: async (body) => {
+      edits.push({
+        chat_id: body.chat_id,
+        message_id: body.message_id,
+        message_thread_id: body.message_thread_id,
+        text: body.text,
+      });
+    },
+    deleteMessage: async () => {
+      deleted += 1;
+    },
+    now: () => now,
+    setTimer: (fn, ms) => {
+      const handle = { fn, ms, cleared: false };
+      timers.push(handle);
+      return handle as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (timer) => {
+      (timer as unknown as { cleared: boolean }).cleared = true;
+    },
+  });
+
+  runtime.start(-1001, 55, { chatId: -1001, threadId: 9 });
+  assert.equal(timers.length, 1);
+  now += 900;
+  timers[0]!.fn();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(edits.length, 1);
+  assert.deepEqual(edits[0], {
+    chat_id: -1001,
+    message_id: 55,
+    message_thread_id: 9,
+    text: buildTelegramGuestPlaceholderFrame(1),
+  });
+  await runtime.dismiss(-1001, 55);
+  assert.equal(deleted, 1);
+  assert.equal(timers.at(-1)?.cleared, true);
+  runtime.start(-1001, 56);
+  let current = true;
+  const stale = runtime.dismiss(-1001, 56, () => current);
+  current = false;
+  await stale;
+  assert.equal(deleted, 1, "A session switch during the drain cancels the delete");
+});
+
+for (const rendering of ["rich", "html"] as const) {
+  test(`editGroupPlaceholderReply edits in place (${rendering}), preserves threadId, and respects commit-unknown`, async () => {
+    const editedBodies: Array<Record<string, unknown>> = [];
+    let failMode: "none" | "pre-commit" | "commit-unknown" = "none";
+    const markup = { inline_keyboard: [[{ text: "OK", callback_data: "tgbtn:1" }]] };
+    const runtime = createTelegramRenderedMessageDeliveryRuntime({
+      getAssistantRenderingMode: () => rendering,
+      sendMessage: async () => ({ message_id: 200 }),
+      sendRichMessage: async () => ({ message_id: 201 }),
+      editMessage: async (body) => {
+        if (failMode === "pre-commit") throw new Error("Bad Request: message to edit not found");
+        if (failMode === "commit-unknown") {
+          throw new TelegramApiCommitUnknownError("editMessageText", new Error("socket closed"));
+        }
+        editedBodies.push(body as unknown as Record<string, unknown>);
+        return "edited";
+      },
+    });
+
+    const ok = await runtime.editGroupPlaceholderReply(
+      -1001,
+      55,
+      10,
+      "**Done**",
+      { target: { chatId: -1001, threadId: 9 }, replyMarkup: markup },
+    );
+    assert.equal(ok, true);
+    assert.equal(editedBodies.length, 1);
+    assert.equal(editedBodies[0]!.chat_id, -1001);
+    assert.equal(editedBodies[0]!.message_id, 55);
+    assert.equal(editedBodies[0]!.message_thread_id, 9);
+    assert.deepEqual(editedBodies[0]!.reply_markup, markup);
+    if (rendering === "rich") {
+      assert.deepEqual(editedBodies[0]!.rich_message, { markdown: "**Done**" });
+    } else {
+      assert.equal(editedBodies[0]!.parse_mode, "HTML");
+      assert.match(String(editedBodies[0]!.text), /<b>Done<\/b>/u);
+    }
+
+    failMode = "pre-commit";
+    assert.equal(
+      await runtime.editGroupPlaceholderReply(-1001, 55, 10, "**Done**", { target: { chatId: -1001 } }),
+      false,
+    );
+
+    failMode = "commit-unknown";
+    await assert.rejects(
+      runtime.editGroupPlaceholderReply(-1001, 55, 10, "**Done**", { target: { chatId: -1001 } }),
+      TelegramApiCommitUnknownError,
+    );
+  });
+}

@@ -4,6 +4,7 @@
  * Keeps runtime wiring in one place while the generated runtime entrypoint supplies loader-mapped host settings
  */
 
+import * as ActiveTools from "./active-tools.ts";
 import * as AgentMessages from "./agent-messages.ts";
 import * as Bindings from "./bindings.ts";
 import * as BusApi from "./bus-api.ts";
@@ -17,6 +18,7 @@ import * as Commands from "./commands.ts";
 import * as Config from "./config.ts";
 import * as Delivery from "./delivery.ts";
 import * as GenerativeApps from "./generative-apps.ts";
+import * as GroupHistory from "./group-history.ts";
 import * as Inbound from "./inbound.ts";
 import * as Journal from "./journal.ts";
 import * as Lifecycle from "./lifecycle.ts";
@@ -111,7 +113,11 @@ export default function (
     });
   const runtimeEvents = runtimeDiagnostics.events;
   const recordRuntimeEvent = runtimeDiagnostics.recordRuntimeEvent;
-  const configStore = Config.createTelegramConfigStore({ recordRuntimeEvent });
+  const groupHistoryBuffer = GroupHistory.createTelegramGroupHistoryBuffer();
+  const configStore = Config.createTelegramConfigStore({
+    recordRuntimeEvent,
+    onAccessChanged: groupHistoryBuffer.reconcile,
+  });
   const busProcessRuntime = Bus.createCurrentTelegramBusProcessRuntime({
     getActiveProfileName: configStore.getActiveProfileName,
     endpointLayout: "consolidated",
@@ -321,6 +327,14 @@ export default function (
     follower: telegramBusFollowerRegistrationState,
     leader: telegramBusLeaderState,
   });
+  // Model-supplied delivery targets must resolve to durable local authority, never a bare chat ID.
+  const outboundTargetAuthorizer =
+    Config.createTelegramOutboundTargetAuthorizer({
+      getConfig: configStore.get,
+      getProfileName: configStore.getActiveProfileName,
+      getAssignedTarget: getAssignedTelegramTarget,
+      listRegisteredTargets: threadStore.listActiveTargets,
+    });
   const isTelegramThreadedMode = Targets.createTelegramThreadedModeReader({
     botState: threadStore,
     follower: telegramBusFollowerRegistrationState,
@@ -937,6 +951,37 @@ export default function (
       recordRuntimeEvent,
     },
   );
+  // Rotate reply-anchored group working placeholders until final replacement or cleanup stops them.
+  const groupPlaceholderRuntime = Replies.createTelegramGroupPlaceholderRuntime(
+    {
+      editMessageText: editTelegramMessageText,
+      deleteMessage: deleteTelegramMessage,
+      recordRuntimeEvent,
+    },
+  );
+  // The poller is the sole history producer: delayed worker execution must not overwrite edits.
+  const groupHistoryBatchFilter =
+    GroupHistory.createTelegramGroupHistoryBatchFilter({
+      buffer: groupHistoryBuffer,
+      getActiveProfileName: configStore.getActiveProfileName,
+      getProfileAccess: configControls.getProfileAccess,
+      getAllowedUserId: configStore.getAllowedUserId,
+      getBotIdentity() {
+        const config = configStore.get();
+        return { botId: config.botId, botUsername: config.botUsername };
+      },
+      wantsGroupMessages(chatId) {
+        return Updates.getTelegramUpdateHandlerRegistry().wantsGroupMessages?.(chatId) ?? true;
+      },
+      isOwnerAccessCommand(text, botUsername) {
+        return Commands.parseTelegramAccessCommand(text, botUsername) !== undefined;
+      },
+    });
+  // Dynamically narrow active tools during trust:allowed turns and restore on settlement/session switch.
+  const activeToolFence = ActiveTools.createTelegramActiveToolFence({
+    pi,
+    getProfileAccess: configControls.getProfileAccess,
+  });
 
   const promptDispatchRuntime = Runtime.createTelegramPromptDispatchRuntime({
     lifecycle,
@@ -1102,6 +1147,7 @@ export default function (
     generation: deliveryGenerationSeed,
     captureDrain: captureCleanupDrain,
     assistantOutput: {
+      getActiveTurn: activeTurnRuntime.get,
       getActiveGuestQueryId: activeTurnRuntime.getGuestQueryId,
       prepareTelegramPreview: previewRuntime.preparePublication,
       authority: {
@@ -1122,7 +1168,7 @@ export default function (
         editMessage: editTelegramMessageText,
         getAssistantRenderingMode: configControls.getAssistantRenderingMode,
         planButtonReply:
-          Outbound.createTelegramButtonReplyPlanner(buttonActionStore, configControls.getAssistantRenderingMode, true),
+          Outbound.createTelegramOutboundReplyPlanner(buttonActionStore, configControls.getAssistantRenderingMode, true),
         execCommand: CommandTemplates.execCommandTemplate,
         getHandlers: configStore.getOutboundHandlers,
         recordRuntimeEvent,
@@ -1133,7 +1179,8 @@ export default function (
       getActivityMode: configControls.getActivityVerbosity,
       refreshActivityMode: configControls.refreshActivityVerbosity,
       resolveTarget(event) {
-        return event.target ?? proactivePushTargetGetter();
+        const target = event.target ?? proactivePushTargetGetter();
+        return target && target.chatId > 0 ? target : undefined;
       },
       sendMessage,
       sendRichMessage,
@@ -1156,6 +1203,8 @@ export default function (
     transportStamp: telegramTransportStampRuntime,
     deferredDispatch: deferredQueueDispatchRuntime,
     promptDispatch: promptDispatchRuntime,
+    activeToolFence,
+    dismissGroupPlaceholder: groupPlaceholderRuntime.dismiss,
     isIdle,
     hasPendingMessages,
     isContextCurrent: telegramSessionContextStore.isCurrent,
@@ -1199,7 +1248,7 @@ export default function (
   const getQueueItemCount =
     Queue.createTelegramQueueItemCountGetter(telegramQueueStore);
   const getPromptTemplateCommands =
-    PromptTemplates.createTelegramPromptTemplateCommandGetter({
+    PromptTemplates.createTelegramPromptTemplateMenuGetter({
       getCommands,
       getReservedCommandNames: Commands.getTelegramReservedCommandNames,
     });
@@ -1463,6 +1512,9 @@ export default function (
   };
   const inboundRouteRuntime = Routing.createTelegramInboundRouteRuntime({
     configStore,
+    notifyRoutingHold(ctx, message) {
+      if (telegramSessionContextStore.isCurrent(ctx)) ctx.ui.notify(message, "warning");
+    },
     callApi: callTelegramApi,
     getCurrentInstanceId() {
       return telegramInstanceId;
@@ -1616,6 +1668,7 @@ export default function (
     openQueueMenu: queueMenuRuntime.openQueueMenu,
     queueMenuCallbackHandler: queueMenuRuntime.handleCallbackQuery,
     openSettingsMenu: settingsMenuRuntime.openSettingsMenu,
+    accessControls: configControls,
     settingsMenuCallbackHandler: settingsMenuRuntime.handleCallbackQuery,
     sectionRegistry,
     sendSectionRichMessage,
@@ -1648,6 +1701,8 @@ export default function (
     answerGuestQuery,
     answerGuestQueryForInlineMessage,
     startGuestPlaceholder: guestPlaceholderRuntime.start,
+    startGroupPlaceholder: groupPlaceholderRuntime.start,
+    dismissGroupPlaceholder: groupPlaceholderRuntime.dismiss,
     sendTextReply,
     setMyCommands,
     captureThreadNameRecipientAuthority(target, ctx) {
@@ -2135,6 +2190,7 @@ export default function (
       hasBotToken: configStore.hasBotToken,
       deleteWebhook,
       getUpdates,
+      filterEphemeralUpdates: groupHistoryBatchFilter,
       prepareUpdateBatch: textGroupRuntime.prepareUpdateBatch,
       journal: {
         appendBatch(updates, acceptedThroughUpdateId) {
@@ -2429,6 +2485,9 @@ export default function (
       }),
       getAllowedUserId: configStore.getAllowedUserId,
       callApi: callTelegramApi,
+      observeGroupVisibility(value) {
+        groupHistoryBuffer.observeVisibility(configStore.getActiveProfileName(), value);
+      },
       topicTargetStore: threadStore,
       isBusRuntimeEnabled: isTelegramBusRuntimeEnabled,
       ownsLock: lockRuntime.owns,
@@ -2626,7 +2685,13 @@ export default function (
         },
         capabilityMonitor: telegramThreadCapabilityMonitor,
         queueWatchdog: queueDispatchWatchdogRuntime,
-        guestPlaceholder: { stopAll: guestPlaceholderRuntime.stopAll },
+        guestPlaceholder: {
+          stopAll() {
+            guestPlaceholderRuntime.stopAll();
+            groupPlaceholderRuntime.stopAll();
+            groupHistoryBuffer.clearAll();
+          },
+        },
         prepareThreadPreservationOnQuit,
       },
     });
@@ -2853,6 +2918,8 @@ export default function (
       return record.threadName ?? "current Telegram thread";
     },
     async onTransportChanged() {
+      groupHistoryBuffer.clearAll();
+      groupPlaceholderRuntime.stopAll();
       await deliveryLifecycleRuntime.onTransportChanged();
       activityVerbosityRuntime.reset();
       modelContextAvailabilityRuntime.reconcile();
@@ -2862,14 +2929,24 @@ export default function (
     getSessionGeneration: telegramSessionContextStore.getGeneration,
     connectionIntent,
     connectThreadName: connectThreadNameRuntime,
+    groupHistory: {
+      buffer: groupHistoryBuffer,
+      getActiveProfileName: configStore.getActiveProfileName,
+      getProfileAccess: configControls.getProfileAccess,
+    },
     buttonActionStore,
     sendMarkdownReply,
+    authorizeOutboundTarget: outboundTargetAuthorizer.authorizeChatTarget,
+    authorizeOutboundChannel: outboundTargetAuthorizer.authorizeChannelTarget,
     async sendChannelMarkdownMessage(channel, markdown, options) {
       if (!lockRuntime.owns()) {
         throw new Error(
           "Telegram channel delivery requires direct leader transport ownership.",
         );
       }
+      OutboundAttachments.assertTelegramOutboundTargetAuthorized(
+        outboundTargetAuthorizer.authorizeChannelTarget(channel),
+      );
       const profileName = configStore.getActiveProfileName() ?? "default";
       const botToken = configStore.getBotToken();
       if (!botToken)
@@ -2913,6 +2990,9 @@ export default function (
           "Telegram channel media delivery requires direct leader transport ownership.",
         );
       }
+      OutboundAttachments.assertTelegramOutboundTargetAuthorized(
+        outboundTargetAuthorizer.authorizeChannelTarget(channel),
+      );
       const profileName = configStore.getActiveProfileName() ?? "default";
       const botToken = configStore.getBotToken();
       if (!botToken)
@@ -3124,6 +3204,9 @@ export default function (
     editGuestReply,
     editGuestInlineMessage: telegramApiRuntime.editGuestInlineMessage,
     stopGuestPlaceholder: guestPlaceholderRuntime.stop,
+    stopGroupPlaceholder: groupPlaceholderRuntime.stop,
+    deleteGroupPlaceholder: deleteTelegramMessage,
+    activeToolFence,
     finalizeMarkdownPreview,
     preparePreviewDelivery,
     proactivePushTargetGetter,

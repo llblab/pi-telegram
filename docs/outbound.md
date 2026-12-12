@@ -32,11 +32,13 @@ A failed task does not poison later tasks. Pending publications are not replayed
 
 ## Attachment Delivery
 
-An uncertain `sendVoice` acknowledgement stops the logical voice batch: it cannot advance to another synthesis provider or voice item, and active-turn delivery records the uncertainty without issuing text fallback. Ordinary synthesis failures retain provider fallback; later independent publications can proceed.
+For uncertain `sendVoice` results, see [voice fallback boundaries](./voice.md#fallback-behavior).
 
 Active Telegram-turn queued attachments recheck turn/session authority after file checks, before each upload, and before failure notices. Cancellation leaves the attachment list intact and suppresses later files and fallback text. Rich upload acknowledgements do not publish ownership into a replacement context. Already-issued uploads cannot be undone, and ambiguous results never authorize replay.
 
 ## Technical Activity
+
+Group chats never receive technical activity or private draft requests. Group placeholder edits and their known-rejection fallback share one transformed reply; a failed overflow never undoes the acknowledged edit.
 
 `assistant.activity` defaults to `verbose` when absent and accepts four modes: `quiet`, `thinking`, `tools`, and `verbose`. Explicit stored values remain unchanged; invalid values fail closed to `quiet`. Every Pi instance reloads this shared file-backed mode at `agent-start`, so a setting changed from one thread applies to subsequent runs in the other live instances without requiring process reload. `thinking` shows only provider-exposed thinking, `tools` shows only completed executed tools, and `verbose` shows both without mixing technical UI into assistant Markdown.
 
@@ -68,7 +70,7 @@ An outbound handler is selected by `type`. Text replies and assistant markup map
 | `telegram_voice` | Voice pipeline | OGG/Opus `sendVoice` |
 | `telegram_button` | Built-in | Attach inline button |
 
-The voice pipeline is detailed below: configured `type: "voice"` handlers first, then programmatic handlers, then registered synthesis providers.
+See [voice delivery priority](./voice.md#delivery-priority) for configured handlers, programmatic handlers and providers.
 
 ### Single Rich attachment result
 
@@ -126,32 +128,11 @@ A text handler should preserve the full message unless shortening is intentional
 
 ## Voice Delivery Priority
 
-Voice replies use one fallback pipeline:
-
-1. configured `outboundHandlers` with `type: "voice"` in `telegram.json` order
-2. programmatic `registerTelegramOutboundHandler("voice", ...)` handlers
-3. registered voice synthesis providers from `@llblab/pi-telegram/voice`
-
-This makes provider extensions a zero-config convenience without overriding explicit operator-owned `telegram.json` handlers. If several synthesis providers are registered, they are tried in registration order; the first provider that returns a valid `.ogg`/`.opus` artifact handles the reply. Returning `undefined` passes to the next provider, while thrown errors or invalid files are recorded before the next fallback is tried.
+See [delivery priority](./voice.md#delivery-priority) and [fallback behavior](./voice.md#fallback-behavior) for the shared pipeline, including partial delivery, lost authority and uncertain uploads.
 
 ## Voice Synthesis Provider API
 
-Voice replies can be delivered by synthesis providers registered through `@llblab/pi-telegram/voice`:
-
-```ts
-import { registerTelegramVoiceSynthesisProvider } from "@llblab/pi-telegram/voice";
-
-const dispose = registerTelegramVoiceSynthesisProvider(
-  async (text, options) => {
-    return await synthesizeToOggOpus(text, options);
-  },
-  { id: "my-extension/tts" },
-);
-```
-
-Synthesis providers receive the extracted `telegram_voice` text plus optional `lang`/`rate` hints. Stable registrations pass a durable `id`; omitted ids remain a compatibility path for older providers. Providers own translation, TTS, speech rewriting, and OGG/Opus conversion. The bridge validates that the returned file ends in `.ogg` or `.opus`, sends it through Telegram `sendVoice`, and falls back to planned text if delivery fails before any visible text was delivered. Providers run after configured and programmatic voice handlers in the priority chain above.
-
-Active Telegram-turn voice artifacts carry the turn/session currentness check through synthesis, file conversion, recording actions, and upload. Authority loss suppresses not-yet-issued transport effects, later voice replies, provider fallbacks, and final-text fallback. It does not undo an already-issued request or interrupt a provider already synthesizing.
+See [provider registration](./voice.md#outbound-voice-synthesis-provider-registration) for the `@llblab/pi-telegram/voice` example, input hints, file requirements and disposal.
 
 ## Voice Markup
 
@@ -165,7 +146,7 @@ Full text answer stays here.
 <!-- telegram_voice {"text":"First line.\nSecond line.","lang":"ru"} -->
 ```
 
-The bridge strips the comment from Telegram text. On `agent_end`, it maps each `telegram_voice` action to a provider call, generates one file per action, and sends each file as an independent Telegram-native voice message. Prefer `{text}`, `{text|lang}`, or `{text|lang|rate}`. Use JSON when multiline content, named fields, or escaping earns the extra syntax; equivalent JSON `text` or `value` supplies the spoken payload, with explicit `text` taking precedence. Each comment creates one voice artifact, so voice cells do not accept button-style matrix composition. Complete voice comments activate anywhere, including inline, indented, quoted and fenced text; surrounding Markdown is not an action boundary. Escape the opening delimiter as `&lt;!--` for literal examples.
+The bridge strips the comment from Telegram text. On `agent_end`, it plans each `telegram_voice` action as a separate voice item for the [delivery pipeline](./voice.md#delivery-priority). Prefer `{text}`, `{text|lang}`, or `{text|lang|rate}`. Use JSON when multiline content, named fields, or escaping earns the extra syntax; equivalent JSON `text` or `value` supplies the spoken payload, with explicit `text` taking precedence. Each comment creates one voice artifact, so voice cells do not accept button-style matrix composition. Complete voice comments activate anywhere, including inline, indented, quoted and fenced text; surrounding Markdown is not an action boundary. Escape the opening delimiter as `&lt;!--` for literal examples.
 
 ## Buttons Markup
 
@@ -200,10 +181,10 @@ Buttons are built in and do not need a command template because they are pure Te
 The extension injects prompt guidance by context:
 
 - If no bot token is configured, no Telegram bridge suffix is injected.
-- For ordinary local/TUI prompts, the compact routing note points to bundled Skills, including portable `show-me`, while forbidding Telegram use unless explicitly requested.
+- For ordinary local/TUI prompts, the compact routing note points to bundled Skills, including `semantic-atlas` when available, while forbidding Telegram use unless explicitly requested.
 - Pi 1.2 custom-message starts may omit the user `prompt`. They retain connected bridge guidance without acquiring Telegram-user origin from their message content; explicit custom origin also overrides any stale prompt field. Legacy user events without `messageType` retain prefix-based Telegram detection. Unavailable transport still strips Telegram tool guidance.
-- For Telegram-originated turns, the compact note routes the agent to `telegram-bridge` for voice/button/direct-delivery/Threaded Mode/formatting/debug guidance and to `show-me` when the user needs a visual explanation of work or behavior.
-- For ordinary Telegram-originated answers, write the full technical answer as phone-width Markdown. `show-me` may instead deliver a focused self-contained HTML artifact when explicitly requested or when spatial density earns it, while keeping the immediate reply useful.
+- For Telegram-originated turns, the compact note routes the agent to `telegram-bridge` for voice/button/direct-delivery/Threaded Mode/formatting/debug guidance and to `semantic-atlas` when the user needs a visual explanation of work or behavior.
+- For ordinary Telegram-originated answers, write the full technical answer as phone-width Markdown. `semantic-atlas` can deliver a focused offline HTML page or an atlas with editable sources when requested. Use the bridge attachment path; a successful build is not proof of client rendering.
 - Add `telegram_voice` with positional CML by default or JSON when multiline content, named fields, or escaping requires it. A companion summary is optional, no specific summary format is required.
 - Add `telegram_button` with a JSON object, JSON matrix, or positional CML. Use a hidden comment for footer placement or a standalone `telegram_button` fenced block for placement between paragraphs. Prefer one matrix for multiple controls. Use `label` plus `prompt`, or `value` when they are identical; `selected_style` and boolean `disabled` are optional. Keep at least one useful enabled action on an interactive surface. A button-only reply may omit parent text because the bridge supplies `☑️ **Choose an option:**` automatically.
 - For ordinary Telegram-turn replies, do not call transport tools for voice or buttons; the bridge owns delivery, while registered voice synthesis providers own TTS and OGG/Opus conversion. For explicit local/TUI direct sends, `telegram_message` may include `telegram_button` comments in its Markdown text because those buttons are attached to that text message.

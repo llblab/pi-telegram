@@ -1,0 +1,10 @@
+#widget-block .editors { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px }
+#widget-block label { display:grid; gap:4px; min-width:0; font-size:.9rem; font-weight:700 }
+#widget-block select, #widget-block input { width:100%; min-width:0; padding:9px; background:var(--white); border:1px solid var(--ink); font:400 1rem/1.4 system-ui,sans-serif; color:var(--ink) }
+#widget-block .preview { margin:18px 0; box-shadow:none }
+#widget-block .file-label { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; font:13px var(--mono) }
+#widget-block .snippet-tools { display:flex; flex-wrap:wrap; gap:8px }
+#widget-block button, #widget-block a[data-save] { text-decoration:none; padding:6px 12px; background:var(--neutral); border:1px solid var(--ink); font-weight:bold }
+#widget-block pre { margin-top:8px; white-space:pre-wrap; overflow-wrap:anywhere }
+#widget-block pre code { overflow-wrap:anywhere }
+@media(max-width:460px) { #widget-block .editors { grid-template-columns:1fr } }

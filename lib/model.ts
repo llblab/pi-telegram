@@ -736,7 +736,16 @@ export function createTelegramModelSwitchController<TContext, TSelection>(
       call = preceding;
     }
   };
+  // A synthetic continuation cannot take over a group's edited reply or a one-shot Guest answer.
+  const requiresOriginalReply = () => {
+    const turn = deps.getActiveTurn();
+    return turn?.surface === "group" || turn?.surface === "guest" || !!turn?.guestQueryId;
+  };
   const triggerPendingAbort = (ctx: TContext): boolean => {
+    if (requiresOriginalReply()) {
+      machine.dispatch({ type: "cleared" });
+      return false;
+    }
     const abort = deps.getAbortHandler();
     return dispatchFor(ctx, abort, {
       type: "abortRequested",
@@ -747,12 +756,13 @@ export function createTelegramModelSwitchController<TContext, TSelection>(
   };
   return {
     canOfferInFlightSwitch: (ctx) =>
-      canRestartAgentRunForTelegramModelSwitch({
+      !requiresOriginalReply() && canRestartAgentRunForTelegramModelSwitch({
         isIdle: deps.isIdle(ctx),
         hasAbortHandler: deps.hasAbortHandler(),
       }),
     hasPendingSwitch: () => machine.state.pending !== null,
     stagePendingSwitch: (selection, ctx, continuationTurn) => {
+      if (requiresOriginalReply()) return;
       const turn = deps.getActiveTurn() ?? continuationTurn;
       machine.dispatch({
         type: "staged",
@@ -771,6 +781,7 @@ export function createTelegramModelSwitchController<TContext, TSelection>(
     queueContinuation: deps.queueContinuation,
     triggerPendingAbort,
     restartInterruptedTurn: (selection, ctx, continuationTurn) => {
+      if (requiresOriginalReply()) return false;
       const abort = deps.getAbortHandler();
       const turn = deps.getActiveTurn() ?? continuationTurn;
       return dispatchFor(ctx, abort, {

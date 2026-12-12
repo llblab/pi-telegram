@@ -2166,6 +2166,23 @@ export function createTelegramButtonActionStore(options = {}) {
                 armExpiry();
             }
         },
+        peek: (callbackData) => {
+            if (!callbackData?.startsWith(`${TELEGRAM_BUTTON_CALLBACK_PREFIX}:`)) {
+                return undefined;
+            }
+            const currentTime = nowMs();
+            cleanup(currentTime);
+            const action = actions.get(callbackData);
+            if (!action)
+                return undefined;
+            return {
+                requesterUserId: action.requesterUserId,
+                trustRole: action.trustRole,
+                prompt: action.prompt,
+                promptKind: action.promptKind,
+                disabled: action.disabled,
+            };
+        },
         resolve: (callbackData, query) => {
             if (!callbackData?.startsWith(`${TELEGRAM_BUTTON_CALLBACK_PREFIX}:`)) {
                 return undefined;
@@ -2584,6 +2601,17 @@ export function markTelegramButtonSelected(replyMarkup, callbackData, selectedSt
     return matched ? { inline_keyboard: inlineKeyboard } : undefined;
 }
 export async function handleTelegramButtonCallbackQuery(query, ctx, deps) {
+    if (deps.authorizeTap &&
+        query.data?.startsWith(`${TELEGRAM_BUTTON_CALLBACK_PREFIX}:`)) {
+        const peeked = deps.peekAction?.(query.data);
+        if (peeked) {
+            const verdict = deps.authorizeTap(query, peeked);
+            if (!verdict.allowed) {
+                await deps.answerCallbackQuery(query.id, verdict.toast);
+                return true;
+            }
+        }
+    }
     const action = deps.resolveAction(query.data, query);
     if (!action) {
         if (query.data?.startsWith(`${TELEGRAM_BUTTON_CALLBACK_PREFIX}:`)) {

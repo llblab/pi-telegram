@@ -4,7 +4,7 @@
  * Owns configured outbound handler execution, text transforms, public assistant-output reply composition and mutation fencing, voice-file generation/delivery, runtime-event bridge, and compatibility re-exports; assistant markup parsing lives in outbound-markup and button callback actions live in outbound-buttons
  */
 import type { TelegramAssistantSegmentEvent } from "./activity.ts";
-import { type TelegramButtonActionStore, type TelegramOutboundButtonBinding, type TelegramOutboundButtonMarkup } from "./outbound-buttons.ts";
+import { type TelegramButtonActionStore, type TelegramOutboundButtonAction, type TelegramOutboundButtonBinding, type TelegramOutboundButtonMarkup } from "./outbound-buttons.ts";
 import { type TelegramVoiceReplyItem } from "./outbound-markup.ts";
 import type { TelegramPreparedPreviewDelivery } from "./preview.ts";
 import * as Replies from "./replies.ts";
@@ -75,10 +75,7 @@ export interface TelegramOutboundTextReplyRuntimeDeps<TReplyMarkup = unknown> {
         parseMode?: "HTML";
         target?: TelegramTarget;
     } & Pick<Replies.TelegramReplyTargetOptions, "assertAuthority">) => Promise<number | undefined>;
-    sendMarkdownReply: (chatId: number, replyToMessageId: number | undefined, markdown: string, options?: {
-        replyMarkup?: TReplyMarkup;
-        target?: TelegramTarget;
-    } & Pick<Replies.TelegramReplyTargetOptions, "assertAuthority">) => Promise<number | undefined>;
+    sendMarkdownReply: (chatId: number, replyToMessageId: number | undefined, markdown: string, options?: Parameters<Replies.TelegramRenderedMessageRuntime<TReplyMarkup>["sendMarkdownReply"]>[3]) => Promise<number | undefined>;
     cwd?: string;
     recordRuntimeEvent?: TelegramVoiceReplySenderDeps["recordRuntimeEvent"];
 }
@@ -140,6 +137,10 @@ export { createTelegramButtonActionStore, createTelegramButtonPromptTurn, create
 /** @internal Private optional deadline normalization; not root/shared-lifetime activation. */
 export declare function createTelegramOutboundReplyPlanner(store: Pick<TelegramButtonActionStore, "register">, getRenderingMode?: () => "rich" | "html", questionHeadTail?: true, questionAppOrigin?: true): (markdown: string, options?: {
     binding?: TelegramOutboundButtonBinding;
+    access?: {
+        requesterUserId?: number;
+        trustRole?: "owner" | "allowed";
+    };
 }) => TelegramOutboundReplyPlan<TelegramOutboundButtonMarkup>;
 /**
  * Create an artifact sender that delivers planned voice replies for a turn.
@@ -160,6 +161,7 @@ export interface TelegramAssistantOutputDeliveryAuthority<TTransportStamp> {
     directEpoch?: number | string;
     followerGeneration?: string;
     target?: TelegramTarget;
+    access?: Pick<TelegramOutboundButtonAction, "requesterUserId" | "trustRole">;
 }
 export declare function createTelegramAssistantOutputMutationFence(isAuthorityActive: () => boolean): TelegramAssistantOutputMutationFence;
 export declare function createTelegramAssistantOutputSender<TTransportStamp, TReplyMarkup = unknown>(deps: {
@@ -168,7 +170,9 @@ export declare function createTelegramAssistantOutputSender<TTransportStamp, TRe
     sendRichMessage: (body: TelegramSendRichMessageBody) => Promise<TelegramSentMessage>;
     editMessage: (body: TelegramEditMessageTextBody) => Promise<unknown>;
     getAssistantRenderingMode: () => "rich" | "html";
-    planButtonReply?: (markdown: string) => {
+    planButtonReply?: (markdown: string, options?: {
+        access?: TelegramAssistantOutputDeliveryAuthority<TTransportStamp>["access"];
+    }) => {
         markdown: string;
         replyMarkup?: TReplyMarkup;
     };

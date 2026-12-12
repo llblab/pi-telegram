@@ -197,7 +197,7 @@ export interface TelegramMenuCallbackRuntimeDeps<
     text?: string,
   ) => Promise<void>;
   isIdle: (ctx: TContext) => boolean;
-  hasAbortHandler: () => boolean;
+  hasAbortHandler: (ctx: TContext) => boolean;
   hasActiveToolExecutions: () => boolean;
   persistScopedModelPatterns?: (
     patterns: string[],
@@ -545,7 +545,7 @@ export async function handleTelegramMenuCallbackRuntime<
             activeModel: deps.getActiveModel(ctx),
             currentThinkingLevel: deps.getThinkingLevel(),
             isIdle: deps.isIdle(ctx),
-            canRestartBusyRun: deps.hasAbortHandler(),
+            canRestartBusyRun: deps.hasAbortHandler(ctx),
             hasActiveToolExecutions: deps.hasActiveToolExecutions(),
           },
           {

@@ -1,0 +1,1280 @@
+<!DOCTYPE html><!-- Semantic Atlas: generated --><html lang="en"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="See how the same material can become a short answer, an interactive model or a linked guide.">
+  <title>Semantic Atlas</title>
+  <style>:root {
+  --ink:#191a18; --paper:#f6f5ee; --white:#fffef9; --neutral:#eaeae3; --hover:#e6e5dc;
+  --line:2px solid var(--ink); --header-h:64px; --side-w:clamp(250px,21vw,310px);
+  --pad:clamp(22px,4.2vw,64px); --mono:ui-monospace,SFMono-Regular,Consolas,monospace;
+  color-scheme:light; scroll-padding-top:calc(var(--header-h) + 12px);
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.58 system-ui,sans-serif; overflow-wrap:anywhere; accent-color:var(--ink) }
+a { color:inherit; text-underline-offset:.2em }
+button,input,select,textarea { font:inherit; color:inherit }
+button { cursor:pointer }
+button:disabled { cursor:default; opacity:1 }
+:focus-visible { outline:2px dashed currentColor; outline-offset:0 }
+main:focus,section.section:focus { outline:none }
+p,ul,ol { margin:0 0 1em }
+li+li { margin-top:.4em }
+li>ul,li>ol { margin-bottom:0 }
+p:last-child,ul:last-child,ol:last-child { margin-bottom:0 }
+h1,h2,h3 { margin:0; line-height:1.12; letter-spacing:-.043em; text-wrap:balance }
+h2 { font-size:clamp(27px,3vw,42px); font-weight:800 }
+h3 { font-size:clamp(21px,1.8vw,25px); margin:1.35em 0 .6em }
+h4 { font-size:1.09em }
+code,pre,.mono,.num,.eyebrow,.legend h2,.tag,footer,.pager output,#atlas--count { font-family:var(--mono) }
+code { font-size:.9em; background:rgb(120 120 100 / 12%); padding:.08em .24em; overflow-wrap:anywhere }
+pre { max-width:100%; overflow:auto; background:var(--ink); color:var(--white); line-height:1.55; padding:16px 18px }
+pre code { font-size:.875rem; padding:0; background:none; overflow-wrap:normal }
+blockquote { margin:16px 0; padding:12px 18px; border:var(--line); box-shadow:inset 4px 0 var(--ink); background:var(--neutral) }
+img,video,svg { max-width:100%; height:auto }
+.small,.legend-note { font-size:.83rem; color:#4f504a }
+.js-only,.menu-toggle,.pager { display:none }
+.js .js-only { display:block }
+.skip { position:fixed; z-index:20; top:0; left:0; padding:10px; background:var(--ink); color:var(--white); transform:translateY(-120%) }
+.skip:focus { transform:none }
+html,#sidebar,.tablewrap,pre { scrollbar-width:thin; scrollbar-color:#76776e transparent }
+.layout { display:grid; grid-template-columns:var(--side-w) minmax(0,1fr); align-items:start }
+.document { min-width:0; align-self:stretch }
+
+/* One scrolling rail, with a single measured header inset on each end. */
+#sidebar { position:sticky; top:0; height:100vh; height:100dvh; overflow-y:auto; overscroll-behavior-y:contain; scrollbar-gutter:stable; background:var(--white); border-right:var(--line); padding-inline:20px 14px; z-index:5; min-width:0 }
+.sidebar-inner { display:flex; flex-direction:column; min-height:100%; padding-block:var(--header-h); gap:28px }
+.sidebar-inner>nav,.legend { flex:0 0 auto }
+#sidebar nav { border-top:1px solid var(--ink) }
+#sidebar nav a { display:flex; align-items:baseline; gap:12px; text-decoration:none; font-size:.92rem; font-weight:620; letter-spacing:-.015em; border-bottom:1px solid var(--ink); padding:12px 10px; min-height:44px }
+#sidebar nav a span { flex:0 0 18px; font:12px var(--mono); color:#5b5c53 }
+#sidebar nav a:hover,.reading-tools button:hover,.pager a:hover,.menu-toggle:hover { background:var(--hover) }
+#sidebar nav a[aria-current="location"],.reading-tools button[aria-pressed=true] { background:var(--ink); color:var(--white) }
+#sidebar nav a[aria-current] span { color:inherit }
+#sidebar nav a:focus-visible,.reading-tools button:focus-visible { outline-offset:-4px }
+.legend { margin-top:auto; display:grid; gap:8px; min-width:0 }
+.legend h2,.eyebrow,.tag,footer { text-transform:uppercase; font-weight:800; letter-spacing:.075em; font-size:.75rem }
+.legend h2 { display:flex; align-items:center; gap:12px; margin-bottom:4px }
+.legend h2::after { content:""; height:1px; background:var(--ink); flex:1 }
+.legend-item { padding:9px 11px; border:1px solid var(--ink); background:var(--sem); color:var(--sem-ink); text-align:left; font-size:.9rem; line-height:1.35; width:100%; overflow-wrap:anywhere }
+.legend-item b,.legend-item small { display:block }
+.legend-item small { font-size:.78rem; margin-top:3px }
+.legend-item[aria-pressed=true] { box-shadow:inset 0 0 0 2px currentColor }
+.legend-item[aria-pressed=true] b::after { content:' ✓' }
+.legend-item:hover:enabled { outline:1px solid var(--ink) }
+.legend-note { font-size:.76rem; line-height:1.4; margin-top:2px }
+
+/* Header and reading modes. Preserve header height when it moves offscreen. */
+.header { position:sticky; top:0; z-index:6; display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:64px; padding:10px var(--pad); background:var(--paper); border-bottom:var(--line); transition:top 170ms ease }
+.brand { display:inline-flex; gap:11px; align-items:center; font-weight:850; font-size:23px; line-height:1.08; letter-spacing:-.04em; text-decoration:none; min-width:0 }
+.mark { width:21px; height:19px; flex:none; border:2px solid var(--ink); background:var(--ink); box-shadow:-3px 3px 0 -1px var(--white),-3px 3px 0 0 var(--ink),-6px 6px 0 -1px var(--white),-6px 6px 0 var(--ink); margin:0 0 5px 6px }
+.header-away .header { top:calc(-1 * var(--header-h)) }
+.header:focus-within,.menu-open .header,.slides .header { top:0 }
+.js .reading-tools { display:flex; align-items:stretch; border:1px solid var(--ink); margin-left:auto; flex:none }
+.reading-tools button,.pager a,.menu-toggle { background:var(--white); color:var(--ink); font-size:.86rem; font-weight:700; padding:8px 14px; line-height:1.4; text-decoration:none; border:1px solid var(--ink); flex:none }
+.reading-tools button { border:0 }
+.js .language-tools { margin-left:0 }
+.language-tools button { font-family:var(--mono); padding-inline:11px; min-width:38px }
+.reading-tools button+button { border-left:1px solid var(--ink) }
+.js.slides .pager { display:flex; gap:8px; align-items:center; justify-content:space-between; margin:30px 0 0 }
+.pager output { font-size:.85rem }
+.pager [aria-disabled=true] { opacity:.45; pointer-events:none }
+.slides .section { margin-top:0 }
+.slides .hero { margin-bottom:32px }
+.slides main { min-height:calc(100dvh - var(--header-h)) }
+[hidden] { display:none!important }
+
+/* Long-form reading and documents with narrow or very wide source text. */
+main { max-width:1130px; margin:auto; padding:32px var(--pad) 60px }
+.hero { background:var(--white); border:var(--line); box-shadow:5px 5px var(--ink); padding:clamp(22px,2.4vw,36px) }
+.hero h1 { font-size:clamp(44px,6.35vw,94px); font-weight:880; line-height:1; margin:.18em 0 .22em; letter-spacing:-.065em }
+.hero p { font-size:clamp(17px,1.47vw,22px); line-height:1.42; max-width:68ch; letter-spacing:-.015em }
+.section { margin-top:clamp(42px,4.6vw,68px); min-width:0 }
+.section,.section [id] { scroll-margin-top:8px }
+.secthead { display:flex; gap:14px; align-items:center; border-bottom:var(--line); padding-bottom:14px; margin-bottom:20px }
+.num { font-weight:800; font-size:.95rem; line-height:1; background:var(--ink); color:var(--white); padding:9px; flex-shrink:0 }
+.section>p,.section>ul,.section>ol,.card>p,.term-entry>p { max-width:81ch }
+.card,.panel,.term-entry { min-width:0; background:var(--white); color:var(--ink); border:var(--line); padding:clamp(16px,2vw,24px) }
+.card,.panel { margin-block:20px; box-shadow:3px 3px var(--ink) }
+.card h3,.panel h3,.term-entry h3 { margin-top:0 }
+.semantic[data-tone="fill"] { background:var(--sem); color:var(--sem-ink) }
+.semantic[data-tone="soft"],.semantic[data-tone="rail"] { background:var(--soft); color:var(--soft-ink) }
+.semantic[data-tone="rail"] { box-shadow:inset 7px 0 0 var(--sem); padding-left:28px }
+[data-sem].is-emphasized { outline:3px dashed var(--ink); outline-offset:0 }
+.tag { display:inline-block; padding:3px 7px; margin-bottom:12px; background:var(--white); border:1px solid var(--ink); color:var(--ink); font-size:11px }
+.tablewrap { overflow-x:auto; border:var(--line); background:var(--white); color:var(--ink); max-width:100%; margin-block:18px }
+table { border-collapse:collapse; width:100%; font-size:.94rem; overflow-wrap:normal }
+th,td { text-align:left; padding:12px 14px; border-bottom:1px solid var(--ink); vertical-align:top; min-width:9em }
+th { background:var(--ink); color:var(--white) }
+tr:last-child td { border-bottom:0 }
+td+td { border-left:1px solid var(--ink) }
+fieldset { min-width:0; margin:0; padding:0; border:0 }
+legend { font-size:1.12rem; font-weight:780; margin-bottom:12px; padding:0; letter-spacing:-.025em }
+.focus { max-width:860px }
+.focus h1 { font-size:clamp(2rem,5vw,3.8rem) }
+.widget :where(fieldset > label) { display:block; margin-bottom:12px }
+.widget :where(fieldset > output) { display:block; font-size:1.55rem; line-height:1.3; font-weight:800; font-variant-numeric:tabular-nums }
+.widget :where(fieldset + p) { margin-top:1em }
+.widget :where(input,textarea,select) { max-width:100% }
+.widget input[type=range] { width:100%; min-height:28px; margin-inline:0 }
+.widget [data-reset] { background:var(--neutral); border:var(--line); padding:7px 14px; margin-top:12px }
+.widget [data-reset]:hover { background:var(--hover) }
+.grid,.choices { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px }
+.grid.three { grid-template-columns:repeat(3,minmax(0,1fr)) }
+.flow { display:flex; flex-wrap:wrap; gap:10px; align-items:center }
+.flow .card { flex:1 1 165px; box-shadow:none }
+.result { border:var(--line); margin-top:16px; padding:16px }
+footer { margin-top:52px; padding-top:14px; border-top:var(--line); display:flex; gap:12px; justify-content:space-between; flex-wrap:wrap }
+
+/* Glossary and exact return paths. */
+.source-link { display:inline-block; font:600 .8rem/1.5 var(--mono); padding-block:6px; margin-top:6px }
+.secthead .source-link { margin:0 0 0 auto; flex:none }
+@media(max-width:560px) {
+  .secthead:has(.source-link) { flex-wrap:wrap }
+  .secthead:has(.source-link) h2 { flex:1 1 60% }
+}
+.term-link { text-decoration:underline dotted; text-decoration-thickness:1.5px }
+.term-link:hover { text-decoration-style:solid }
+.term-entry { margin-top:14px }
+.term-entry:target,.term-link:target { outline:2px dashed currentColor; outline-offset:0 }
+.term-aliases,.term-backrefs,.term-relations { font-size:.88rem }
+.term-aliases { font-style:italic; color:#51524e }
+.term-backrefs { border-top:1px solid var(--ink); padding-top:10px; margin-top:15px }
+.term-backrefs b { margin-right:12px }
+.term-backrefs a { display:inline-block; margin:3px 12px 3px 0 }
+.js .term-filter { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 12px; align-items:center }
+.term-filter label { grid-column:1/-1; font-weight:700; font-size:.9rem }
+.term-filter input { min-width:0; color:var(--ink); border:var(--line); background:var(--white); padding:10px }
+@media(max-width:1050px) {
+  :root { --side-w:240px; --pad:26px }
+  #sidebar { padding-inline:14px 10px }
+  #sidebar nav a { font-size:.875rem; gap:7px; padding-inline:7px }
+  .grid.three { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
+@media(max-width:850px) {
+  :root { --pad:4vw }
+  .layout { display:block }
+  .header { gap:8px; min-height:60px; padding-block:9px }
+  .brand { font-size:19px; gap:8px }
+  .mark { width:15px; height:14px }
+  .reading-tools button,.menu-toggle { font-size:.79rem; padding:9px 10px }
+  .js .menu-toggle { display:block }
+  .js #sidebar { display:none; position:fixed; inset:var(--header-h) 0 auto; height:calc(100vh - var(--header-h)); height:calc(100dvh - var(--header-h)); border-right:0; padding:0 var(--pad); background:var(--paper) }
+  .js.menu-open #sidebar { display:block }
+  .menu-open,.menu-open body { overflow:hidden }
+  .menu-open .header { transition:none }
+  .js .sidebar-inner { padding:0 0 max(var(--header-h),env(safe-area-inset-bottom)) }
+  html:not(.js) #sidebar { position:static; height:auto; border-right:0; padding:16px var(--pad) }
+  html:not(.js) .sidebar-inner { padding:0 }
+  .header-away .menu-toggle { position:fixed; top:10px; right:var(--pad); z-index:10; box-shadow:2px 2px var(--ink) }
+  .header-away .header { padding-right:calc(90px + var(--pad)) }
+  main { padding-block:22px 40px }
+  .hero { box-shadow:4px 4px var(--ink) }
+}
+@media(max-width:560px) {
+  .grid,.grid.three,.choices { grid-template-columns:1fr }
+  .header { gap:6px }
+  .mark { display:none }
+  .brand { font-size:17px }
+  .reading-tools button,.menu-toggle { font-size:.75rem; padding:10px 7px }
+  .header-away .header { padding-right:calc(72px + var(--pad)) }
+  .hero { padding:19px 16px }
+  .hero h1 { font-size:clamp(32px,9vw,48px); margin-block:.32em }
+  .hero p { font-size:1rem }
+  .eyebrow { font-size:10px }
+  .secthead { gap:10px }
+  .num { font-size:.8rem; padding:7px }
+  .panel,.card,.term-entry { padding:14px }
+  .pager a { font-size:.8rem; padding:8px }
+  .pager output { font-size:.76rem }
+  ul,ol { padding-left:1.2em }
+}
+@media(max-width:465px) {
+  .js .header:has(.language-tools) .brand { display:none }
+  .js .header:has(.language-tools) .reading-tools { margin-left:0 }
+  .language-tools button { padding-inline:8px }
+}
+@media(max-width:350px) {
+  .header:has(.language-tools) { gap:4px; padding-inline:8px }
+  .header:has(.language-tools) button { padding-inline:6px }
+}
+@media(prefers-reduced-motion:reduce) { .header { transition:none } }
+@media print {
+  html,body { background:#fff; overflow:visible!important }
+  #sidebar,.menu-toggle,.js-only,.header,.pager,.skip,.js .js-only,.js.slides .pager,footer { display:none!important }
+  .layout { display:block }
+  main { max-width:none; padding:0 }
+  .hero,.card,.panel { box-shadow:none }
+  .section,.slides .section { margin-top:26px }
+  .slides .section[hidden],.slides .hero[hidden],.term-entry[hidden] { display:block!important }
+  .secthead,h3 { break-after:avoid }
+  .card,.term-entry,tr { break-inside:avoid }
+  .tablewrap,pre { overflow:visible }
+  pre,pre code { white-space:pre-wrap; overflow-wrap:anywhere }
+  table,th,td { min-width:0; overflow-wrap:anywhere; font-size:9pt }
+  * { print-color-adjust:exact; -webkit-print-color-adjust:exact }
+}
+[data-sem="principle"]{--sem:#a9ceff;--soft:#e1edff;--sem-ink:#000;--soft-ink:#000}
+[data-sem="action"]{--sem:#d3ef75;--soft:#eef8ce;--sem-ink:#000;--soft-ink:#000}
+[data-sem="test"]{--sem:#ffb59b;--soft:#ffebe3;--sem-ink:#000;--soft-ink:#000}
+#widget-route .requests { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+#widget-route label { display:flex; align-items:center; gap:9px; font-size:.94rem; font-weight:580; cursor:pointer }
+#widget-route .requests label { background:var(--white); padding:11px 12px; border:1px solid var(--ink) }
+#widget-route .requests label:hover { background:var(--hover) }
+#widget-route .requests label:has(:checked) { box-shadow:inset 0 0 0 2px var(--ink); font-weight:740 }
+#widget-route .depth { padding:12px 0 }
+#widget-route input { margin:0; flex-shrink:0; width:17px; height:17px }
+#widget-route .route-answer { padding:16px; border:var(--line) }
+#widget-route .route-answer h3 { margin:0 0 6px }
+@media(max-width:680px) { #widget-route .requests { grid-template-columns:1fr } }
+
+#widget-block .editors { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px }
+#widget-block label { display:grid; gap:4px; min-width:0; font-size:.9rem; font-weight:700 }
+#widget-block select, #widget-block input { width:100%; min-width:0; padding:9px; background:var(--white); border:1px solid var(--ink); font:400 1rem/1.4 system-ui,sans-serif; color:var(--ink) }
+#widget-block .preview { margin:18px 0; box-shadow:none }
+#widget-block .file-label { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; font:13px var(--mono) }
+#widget-block .snippet-tools { display:flex; flex-wrap:wrap; gap:8px }
+#widget-block button, #widget-block a[data-save] { text-decoration:none; padding:6px 12px; background:var(--neutral); border:1px solid var(--ink); font-weight:bold }
+#widget-block pre { margin-top:8px; white-space:pre-wrap; overflow-wrap:anywhere }
+#widget-block pre code { overflow-wrap:anywhere }
+@media(max-width:460px) { #widget-block .editors { grid-template-columns:1fr } }
+</style>
+</head>
+<body id="top" data-default-mode="linear">
+  <div class="layout" data-menu-label="Sections" data-close-label="Close">
+    <a class="skip" href="#main">Skip to content</a>
+    <aside id="sidebar" aria-label="Sections">
+      <div class="sidebar-inner">
+        <nav aria-label="Sections"><a href="#format"><span>01</span>Choosing a format</a>
+<a href="#reading"><span>02</span>Reading an atlas</a>
+<a href="#source"><span>03</span>Where to edit</a>
+<a href="#blocks"><span>04</span>Color and meaning</a>
+<a href="#build"><span>05</span>Building from scratch</a>
+<a href="#verify"><span>06</span>Checking the result</a>
+<a href="#glossary"><span>07</span>Glossary</a></nav>
+        <div class="legend">
+          <h2>Legend</h2>
+          <button type="button" class="legend-item" data-sem="principle" aria-pressed="false" disabled=""><b>Principle</b><small>Why it works and what to preserve.</small></button>
+<button type="button" class="legend-item" data-sem="action" aria-pressed="false" disabled=""><b>Action</b><small>What to change in the source files or the interface.</small></button>
+<button type="button" class="legend-item" data-sem="test" aria-pressed="false" disabled=""><b>Check</b><small>How to tell whether it worked.</small></button>
+          <p class="js-only legend-note">Select a category to highlight it in the text.</p>
+        </div>
+      </div>
+    </aside>
+    <div class="document">
+      <header class="header">
+        <a class="brand" href="#top"><span class="mark" aria-hidden="true"></span>Atlas</a>
+        <div class="reading-tools js-only" role="group" aria-label="Reading mode">
+          <button type="button" data-mode="linear" aria-pressed="true">Linear</button>
+          <button type="button" data-mode="slides" aria-pressed="false">Slides</button>
+        </div>
+        <div class="reading-tools language-tools js-only" role="group" aria-label="Language"><button type="button" lang="en" data-language="en" aria-label="English" title="English" aria-pressed="true">EN</button><button type="button" lang="ru" data-language="ru" aria-label="Русский" title="Русский" aria-pressed="false">RU</button></div>
+        <button class="menu-toggle" type="button" aria-controls="sidebar" aria-expanded="false">Sections</button>
+      </header>
+      <main id="main" tabindex="-1">
+        <div class="hero">
+          <div class="eyebrow">Skill guide  /  0.9.0</div>
+          <h1>Semantic Atlas</h1>
+          <p>See how the same material can become a short answer, an interactive model or a linked guide.</p>
+        </div>
+        <section class="section" id="format" tabindex="-1">
+      <div class="secthead"><span class="num">01</span><h2>Choosing a format</h2></div>
+      <p>Semantic Atlas helps an agent choose how to explain something. Try four requests about caching and see how the answer changes.</p>
+<div class="widget panel" id="widget-route" data-widget="route"><fieldset disabled="">
+  <legend>What did you ask for?</legend>
+  <div class="requests">
+    <label><input type="radio" id="route-explain" name="route-request" value="explain" checked=""><span>Show me what changed</span></label>
+    <label><input type="radio" id="route-model" name="route-request" value="model"><span>Show me an HTML model of the cache</span></label>
+    <label><input type="radio" id="route-atlas" name="route-request" value="atlas"><span>Build a semantic atlas</span></label>
+    <label><input type="radio" id="route-markdown" name="route-request" value="markdown"><span>Give me the atlas in Markdown only</span></label>
+  </div>
+  <label class="depth"><input type="checkbox" id="route-depth"> Go into more detail</label>
+</fieldset>
+<div class="route-answer semantic" data-sem="principle" data-tone="soft" aria-live="polite">
+  <span class="tag">Principle</span>
+  <h3>Short chat reply</h3>
+  <p>Describe what changed on the second read and name the scenario the test covered.</p>
+</div>
+<noscript><p>A single model needs only HTML. A full atlas includes HTML and source files. A Markdown-only request stays in text.</p></noscript>
+</div>
+<h3>What the reader gets</h3>
+<p>Suppose a test reads the same key twice. Before the change, both reads called the data store. After the change, only one did. A short chat reply can explain the result:</p>
+<blockquote>
+<p>The second read uses the cached value. In this test, two reads made one call to the data store. The test doesn't tell us what happens if someone writes a new value between reads.</p>
+</blockquote>
+<p>An interactive model lets the reader change the number of requests. A full guide can also explain what counts as a fresh entry and when to invalidate it. The test supports the same conclusion in all three formats.</p>
+<h3>How to ask</h3>
+<p>Name the reader and what they need to understand or decide. Specify the <a href="#term-depth" class="term-link" data-term="depth" id="ref-depth-format-1">depth</a> if the level of detail matters. “Show me a semantic atlas” requests a <a href="#term-atlas" class="term-link" data-term="atlas" id="ref-atlas-format-1">full atlas</a> even for a short overview. “Markdown only” keeps the answer in text.</p>
+
+    </section>
+<section class="section" id="reading" tabindex="-1">
+      <div class="secthead"><span class="num">02</span><h2>Reading an atlas</h2></div>
+      <div class="card semantic" data-sem="principle" data-tone="fill"><span class="tag">Principle</span><h3>Three ways to find your bearings</h3>
+<p><strong>Sections</strong> tells you where you are. The headings show the reading order. In Slides mode, you see one section at a time. Use ← and → to move between sections when you're outside an input field.</p>
+<p>The <strong><a href="#term-legend" class="term-link" data-term="legend" id="ref-legend-reading-1">legend</a></strong> tells you what each passage does. Blue explains a principle, green suggests an action and peach marks a check. Select a category in the menu to outline matching blocks. Select it again to remove the outline.</p>
+<p><strong><a href="#term-concept" class="term-link" data-term="concept" id="ref-concept-reading-1">Concepts</a></strong> explain what a term means. Follow a dotted underline to its definition. Below it you'll find related terms and links to the exact places where the term appears.</p>
+</div><div class="card semantic" data-sem="action" data-tone="rail"><span class="tag">Action</span><h3>Return to a phrase</h3>
+<p>Follow this <a href="#term-backlink" class="term-link" data-term="backlink" id="ref-backlink-reading-1">backlink</a> to its definition. Under Mentions, select “Reading an atlas · 1”. The browser returns you to the highlighted word. Try it again in Slides mode.</p>
+</div>
+    </section>
+<section class="section" id="source" tabindex="-1">
+      <div class="secthead"><span class="num">03</span><h2>Where to edit</h2></div>
+      <p>This guide is a working example. Open the skill's <code>example/</code> directory. The <a href="#term-okf" class="term-link" data-term="okf" id="ref-okf-source-1">OKF project</a> holds the content. The <a href="#term-shell" class="term-link" data-term="shell" id="ref-shell-source-1">shell</a> provides the interface.</p>
+<div class="tablewrap" tabindex="0"><table>
+<thead>
+<tr>
+<th>What to change</th>
+<th>Where to edit it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Title, section order and <a href="#term-legend" class="term-link" data-term="legend" id="ref-legend-source-1">legend</a></td>
+<td><code>example/sections/index.en.md</code></td>
+</tr>
+<tr>
+<td>This paragraph and table</td>
+<td><code>example/sections/source.en.md</code></td>
+</tr>
+<tr>
+<td>A term's definition and relations</td>
+<td><code>example/concepts/shell.en.md</code></td>
+</tr>
+<tr>
+<td>Request choices in the first section</td>
+<td><code>example/sections/format/route.en.html</code></td>
+</tr>
+<tr>
+<td>Russian text and widget labels</td>
+<td>The matching <code>.ru.md</code> and <code>.ru.html</code> files beside the English ones</td>
+</tr>
+<tr>
+<td>Shared page structure</td>
+<td><code>assets/shell.html</code></td>
+</tr>
+<tr>
+<td>Typography and layout for all projects</td>
+<td><code>assets/theme.css</code></td>
+</tr>
+<tr>
+<td>Style for just one project</td>
+<td>Create <code>theme.css</code> in its root</td>
+</tr>
+<tr>
+<td>Menu, slides and search behavior</td>
+<td><code>assets/runtime.js</code></td>
+</tr>
+</tbody>
+</table></div>
+<div class="card semantic" data-sem="principle" data-tone="rail"><span class="tag">Principle</span><h3>One source for both reading modes</h3>
+<p>The <a href="#term-compiler" class="term-link" data-term="compiler" id="ref-compiler-source-1">compiler</a> reads Markdown, inserts the sections and glossary into <code>{{body}}</code>, builds the menu and embeds styles and scripts. Linear and Slides modes use the same elements. Change the request in the <a href="#format">first section</a> and switch modes. Your choice stays selected.</p>
+</div><h3>Keep related files together</h3>
+<p>A simple section can be a single file. Give it a folder once it owns a diagram, a definition or an interaction. For example, the first section keeps its model and local concept beside the page:</p>
+<pre><code class="language-text">format/
+  index.en.md   index.ru.md
+  depth.en.md   depth.ru.md
+  route.en.html route.ru.html
+  route.css     route.js
+</code></pre>
+<p>Link a local image as <code>![Diagram](flow.svg)</code>. If two chapters use it, move it to their common <code>assets/</code> directory and update both paths. Only referenced resources are embedded. Shared definitions can stay in <code>concepts/</code>.</p>
+<h3>Try a single model</h3>
+<p>Use <code>node scripts/atlas.mjs help widget</code> to see a complete example. Turn <code>time.en.html</code> and its companion <code>time.js</code> into a page with <code>node scripts/atlas.mjs focus time.en.html --title "Wait time"</code>. To embed it instead, write <code>[Try](time.en.html)</code> in its own paragraph beside the model. Both demos in this guide use <code>atlas.bind</code> to react to inputs.</p>
+<h3>How to add a section</h3>
+<p>Start <code>sections/cache.en.md</code> with <code># Caching</code> and a paragraph. For a section with metadata use YAML <code>type: Section</code> and <code>title: Caching</code> instead. In this guide, add <code>- [Caching](cache.en.md)</code> to <code>sections/index.en.md</code>. Links are relative to the index. You can also use a root <code>index.en.md</code> with <code>cache.en.md</code> or <code>topics/data/cache.en.md</code>. The <code>sections/</code> folder is optional. In a bilingual project, add the same section ID to both editions. Rebuild the project. Rearranging sections changes the menu order but leaves the address <code>#cache</code> intact.</p>
+
+    </section>
+<section class="section" id="blocks" tabindex="-1">
+      <div class="secthead"><span class="num">04</span><h2>Color and meaning</h2></div>
+      <p>A passage about caching can explain a rule, suggest an action or show how to check the result. Choose a role in this <a href="#term-widget" class="term-link" data-term="widget" id="ref-widget-blocks-1">widget</a> to see the Markdown and a preview in the current theme.</p>
+<div class="widget panel" id="widget-block" data-widget="block"><fieldset disabled="">
+  <legend>Build a section snippet</legend>
+  <div class="editors">
+    <label>Role
+      <select id="example-role">
+        <option value="principle">Principle</option>
+        <option value="action">Action</option>
+        <option value="test">Check</option>
+      </select>
+    </label>
+    <label>Appearance
+      <select id="example-tone">
+        <option value="fill">Fill</option>
+        <option value="soft">Tint</option>
+        <option value="rail">Side rail</option>
+      </select>
+    </label>
+  </div>
+  <label>Heading
+    <input id="example-heading" maxlength="60" placeholder="Default for the selected role">
+  </label>
+</fieldset>
+<div class="preview semantic card" data-sem="principle" data-tone="fill" aria-live="polite">
+  <span class="tag">Principle</span>
+  <h3>Repeated reads</h3>
+  <p>While the entry is fresh, a second request for the same key reads the cached value.</p>
+</div>
+<div class="file-label"><b>sections/cache.en.md</b><div class="snippet-tools"><button type="button" class="js-only" data-copy="">Copy</button><a class="js-only" download="cache.en.md" data-save="">Download .md</a></div></div>
+<pre><code>---
+type: Section
+title: Caching
+x-atlas-blocks:
+  "Repeated reads":
+    category: principle
+    tone: fill
+---
+
+### Repeated reads
+
+While the entry is fresh, a second request for the same key reads the cached value.</code></pre>
+<p class="small">Save the file in <code>sections/</code> and add <code>- [Caching](cache.en.md)</code> to <code>sections/index.en.md</code>. The project legend must include the selected category ID.</p>
+</div>
+<h3>Let the compiler choose colors</h3>
+<p>Give each legend entry an ID, a label and a definition. This guide leaves the colors to the compiler. To mark a heading with a solid fill, the short form <code>x-atlas-blocks: { Reuse: principle }</code> is enough. Choose a tint or a side rail in the editor to see the expanded form.</p>
+<div class="card semantic" data-sem="principle" data-tone="soft"><span class="tag">Principle</span><h3>Where a block ends</h3>
+<p>Each key in <code>x-atlas-blocks</code> matches the text of a <code>###</code> heading. The <a href="#term-block" class="term-link" data-term="block" id="ref-block-blocks-1">semantic block</a> ends before the next top-level <code>###</code> heading or at the end of the file. If the role changes halfway through, add a heading. You can leave ordinary prose uncolored.</p>
+</div>
+    </section>
+<section class="section" id="build" tabindex="-1">
+      <div class="secthead"><span class="num">05</span><h2>Building from scratch</h2></div>
+      <p>Use Node.js 22 or later. Run these commands from the skill directory. The package includes the parsers, so you can build offline.</p>
+<h3>1. Start a new project</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs init ./guide --lang en --title "Caching"
+</code></pre>
+<p>This creates three starter files. Replace the text in <code>index.md</code>, <code>overview/index.en.md</code> and <code>overview/core.en.md</code>. The project uses the shared theme without copying this guide's text or <a href="#term-widget" class="term-link" data-term="widget" id="ref-widget-build-1">widgets</a>. The command leaves an existing nonempty directory untouched.</p>
+<h3>2. Check and build</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs build ./guide --strict -o ./guide.html
+</code></pre>
+<p><code>build</code> includes all checks. Use <code>check</code> instead for a dry run. With <code>--strict</code>, even an unused category or a term with no mentions stops the build. Add <code>--json</code> for machine-readable results.</p>
+<h3>3. Find the right file</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs inspect ./example --find shell --json
+node scripts/atlas.mjs inspect ./example --suggest
+</code></pre>
+<p>Look up a term by ID to see its source, relations and return anchors. Suggestions point to possible missing links. Confirm the meaning in context before linking. If a build fails, add <code>--json</code> for the diagnostic code and repair hint.</p>
+<h3>4. Rebuild this example</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs build ./example
+</code></pre>
+<p>Without <code>-o</code>, the <a href="#term-compiler" class="term-link" data-term="compiler" id="ref-compiler-build-1">compiler</a> writes <code>index.html</code> to the project directory. Open <code>example/index.html</code> in a browser. Use EN or RU in the header to switch languages.</p>
+<h3>5. Keep Markdown and publish just the site</h3>
+<p>Use <code>packages/app/wiki/</code> for the editable project and its generated <code>index.html</code>. Set <code>x-atlas-source</code> once in the root Markdown frontmatter when readers should be able to open the corresponding files on GitHub:</p>
+<pre><code class="language-yaml">x-atlas-source:
+  repo: owner/project
+  ref: main
+  folder: packages/app/wiki
+</code></pre>
+<p>From the repository root, with the skill checked in under <code>.agents/skills/</code>:</p>
+<pre><code class="language-sh">node .agents/skills/semantic-atlas/scripts/atlas.mjs build packages/app/wiki --strict
+node .agents/skills/semantic-atlas/scripts/atlas.mjs pages packages/app/wiki --mount app -o ../site-preview
+node .agents/skills/semantic-atlas/scripts/atlas.mjs workflow packages/app/wiki --mount app
+</code></pre>
+<p>The last command previews the workflow. Review it before adding <code>--write</code>. A separate authorized publisher updates <code>app/index.html</code> on <code>gh-pages</code>; configure Pages to serve that branch at its root. The site needs no source files to run. Check the <a href="https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site">deployment steps</a> and the bundled <code>references/github-pages.md</code> before enabling publication.</p>
+<div class="card semantic" data-sem="action" data-tone="fill"><span class="tag">Action</span><h3>What to share</h3>
+<p>Readers need just one HTML file. For future edits, keep the original <a href="#term-okf" class="term-link" data-term="okf" id="ref-okf-build-1">OKF project</a> and the skill version alongside it. The next build will overwrite any changes made directly to the generated HTML.</p>
+</div>
+    </section>
+<section class="section" id="verify" tabindex="-1">
+      <div class="secthead"><span class="num">06</span><h2>Checking the result</h2></div>
+      <div class="card semantic" data-sem="test" data-tone="fill"><span class="tag">Check</span><h3>What the evidence shows</h3>
+<p>A test reads one key twice and records one call to the data store. That tells us how a repeated read behaves in this scenario. To check whether the value updates after a write, add a test with a write. To describe a running service, collect evidence from that service.</p>
+</div><div class="card semantic" data-sem="test" data-tone="rail"><span class="tag">Check</span><h3>What to check in the browser</h3>
+<p>Run <code>node scripts/atlas.mjs smoke ./example/index.html</code> on this trusted build with local Chrome or Chromium. It checks offline layout, static reading, modes and return links. It cannot tell whether the examples teach the right lesson. Try them yourself:</p>
+<ol>
+<li>Open the HTML offline and use the menu to reach the <a href="#format">first section</a>. Change the request.</li>
+<li>Switch to Slides. Check that the answer stays selected and the arrow keys change sections. Switch languages and check the same choice.</li>
+<li>Open a <a href="#term-concept" class="term-link" data-term="concept" id="ref-concept-verify-1">concept</a>, then return to this phrase through Mentions.</li>
+<li>On a phone, open the menu, scroll to the last category and close it. Check that a wide table doesn't push the whole page sideways.</li>
+<li>Turn off JavaScript and reload. All sections, definitions and initial examples should still be available in the default language in Linear mode.</li>
+</ol>
+</div><h3>What automated checks can't tell you</h3>
+<p>The <a href="#term-compiler" class="term-link" data-term="compiler" id="ref-compiler-verify-1">compiler</a> catches missing sections, broken internal links and unknown categories. The author still needs to check whether the conclusions follow from the sources, the glossary covers the key terms and the document is easy to read. Trace the reader's path from their first question to an action they can now take.</p>
+
+    </section>
+<section class="section" id="glossary" tabindex="-1">
+      <div class="secthead"><span class="num">07</span><h2>Glossary</h2></div>
+      <div class="term-filter js-only">
+    <label for="atlas--search">Find a term or alias</label>
+    <input id="atlas--search" type="search" autocomplete="off" aria-controls="atlas--list">
+    <output id="atlas--count" for="atlas--search" aria-live="polite"></output>
+  </div><div id="atlas--list"><article class="term-entry" id="term-atlas" data-concept="atlas" tabindex="-1">
+      <h3>Full atlas</h3><p class="term-aliases">HTML Atlas · semantic atlas</p><p>A document you can read in order or explore by following links. The menu sets out a route, the <a href="#term-legend" class="term-link" data-term="legend" id="ref-legend-term-atlas-1">legend</a> explains the role of each passage and the glossary collects <a href="#term-concept" class="term-link" data-term="concept" id="ref-concept-term-atlas-1">concepts</a>. Readers need one HTML file. Authors also need the sources.</p>
+<ul>
+<li>Built from: <a href="#term-okf" class="term-link" data-term="okf" data-rel="built-from" id="ref-okf-term-atlas-1">OKF project</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-atlas-format-1">Choosing a format · 1</a> <a href="#ref-atlas-term-shell-1">Shell · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-backlink" data-concept="backlink" tabindex="-1">
+      <h3>Backlink</h3><p class="term-aliases">return link</p><p>A link from a definition to an exact place in the text. The number after a section title distinguishes repeated mentions of the same term. Only explicit links generate backlinks. A matching word on its own doesn't count.</p>
+<ul>
+<li>Points to a mention of: <a href="#term-concept" class="term-link" data-term="concept" data-rel="points-to" id="ref-concept-term-backlink-1">a concept</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-backlink-reading-1">Reading an atlas · 1</a> <a href="#ref-backlink-term-compiler-1">Compiler · 1</a> <a href="#ref-backlink-term-concept-1">Concept · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-block" data-concept="block" tabindex="-1">
+      <h3>Semantic block</h3><p class="term-aliases">classified passage</p><p>A passage with one role in the explanation. A rule and the steps for checking it might sit side by side, but it helps to tell them apart. In Markdown a level-three heading marks the start of a block.</p>
+<ul>
+<li>Classified by: <a href="#term-legend" class="term-link" data-term="legend" data-rel="classified-by" id="ref-legend-term-block-1">the legend</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-block-blocks-1">Color and meaning · 1</a> <a href="#ref-block-term-legend-1">Legend · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-compiler" data-concept="compiler" tabindex="-1">
+      <h3>Compiler</h3><p class="term-aliases">builder · build.mjs</p><p>A local program that checks the <a href="#term-okf" class="term-link" data-term="okf" id="ref-okf-term-compiler-1">OKF project</a>, converts links to addresses on the page and generates <a href="#term-backlink" class="term-link" data-term="backlink" id="ref-backlink-term-compiler-1">backlinks</a>. Code for interactive examples runs only in the browser.</p>
+<ul>
+<li>Fills in: <a href="#term-shell" class="term-link" data-term="shell" data-rel="uses" id="ref-shell-term-compiler-1">the shell</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-compiler-source-1">Where to edit · 1</a> <a href="#ref-compiler-build-1">Building from scratch · 1</a> <a href="#ref-compiler-verify-1">Checking the result · 1</a> <a href="#ref-compiler-term-okf-1">OKF project · 1</a> <a href="#ref-compiler-term-widget-1">Widget · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-concept" data-concept="concept" tabindex="-1">
+      <h3>Concept</h3><p class="term-aliases">term</p><p>A named idea with a single definition. Different forms of a word can share one source file and address. For instance, “concept” and “concepts” both lead to the entry you're reading.</p>
+<ul>
+<li>Return via: <a href="#term-backlink" class="term-link" data-term="backlink" data-rel="has-index" id="ref-backlink-term-concept-1">a backlink</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-concept-reading-1">Reading an atlas · 1</a> <a href="#ref-concept-verify-1">Checking the result · 1</a> <a href="#ref-concept-term-atlas-1">Full atlas · 1</a> <a href="#ref-concept-term-backlink-1">Backlink · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-depth" data-concept="depth" tabindex="-1">
+      <h3>Depth of explanation</h3><p class="term-aliases">depth · level of detail</p><p>How much detail and evidence the reader needs. A quick answer may need only the result and a decisive caveat. A closer look might include the mechanism, a counterexample and the limits of the claim. Both can use the same format.</p>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-depth-format-1">Choosing a format · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-legend" data-concept="legend" tabindex="-1">
+      <h3>Legend</h3><p class="term-aliases">semantic key</p><p>A key to the colors and labels. This guide classifies passages by their role in teaching. An architecture guide could classify decisions by status instead: decided, under consideration or still open.</p>
+<ul>
+<li>Explains the role of: <a href="#term-block" class="term-link" data-term="block" data-rel="classifies" id="ref-block-term-legend-1">a semantic block</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-legend-reading-1">Reading an atlas · 1</a> <a href="#ref-legend-source-1">Where to edit · 1</a> <a href="#ref-legend-term-atlas-1">Full atlas · 1</a> <a href="#ref-legend-term-block-1">Semantic block · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-okf" data-concept="okf" tabindex="-1">
+      <h3>OKF project</h3><p class="term-aliases">Open Knowledge Format · source files</p><p>A directory of Markdown files with YAML metadata. This guide uses a narrow profile of OKF 0.3. The root <code>index.md</code> links the language editions. An edition index sets the reading order. Sections can sit beside it or in subfolders. Definitions can live next to their section or in a shared <code>concepts/</code> directory. Extensions beginning with <code>x-atlas</code> describe how to present the material.</p>
+<ul>
+<li>Input to: <a href="#term-compiler" class="term-link" data-term="compiler" data-rel="input-to" id="ref-compiler-term-okf-1">the compiler</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-okf-source-1">Where to edit · 1</a> <a href="#ref-okf-build-1">Building from scratch · 1</a> <a href="#ref-okf-term-atlas-1">Full atlas · 1</a> <a href="#ref-okf-term-compiler-1">Compiler · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-shell" data-concept="shell" tabindex="-1">
+      <h3>Shell</h3><p class="term-aliases">harness · page template</p><p>The reusable part of the page. <code>assets/shell.html</code> defines the markup and the slots for content. The theme sets the appearance. A browser script handles reading modes, search and navigation. Each document keeps its own content separately.</p>
+<ul>
+<li>Part of: <a href="#term-atlas" class="term-link" data-term="atlas" data-rel="part-of" id="ref-atlas-term-shell-1">a full atlas</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-shell-source-1">Where to edit · 1</a> <a href="#ref-shell-term-compiler-1">Compiler · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-widget" data-concept="widget" tabindex="-1">
+      <h3>Widget</h3><p class="term-aliases">interactive model</p><p>A self-contained part of the page with its own controls. In this guide, the request selector and the block editor work independently. The markup should still show a useful example when scripts are off.</p>
+<ul>
+<li>Embedded by: <a href="#term-compiler" class="term-link" data-term="compiler" data-rel="embedded-by" id="ref-compiler-term-widget-1">the compiler</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Mentions</b> <a href="#ref-widget-blocks-1">Color and meaning · 1</a> <a href="#ref-widget-build-1">Building from scratch · 1</a> </div>
+    </article></div>
+    </section>
+        <nav class="pager" aria-label="Slide navigation">
+          <a data-prev="">← Previous</a>
+          <output aria-live="polite"></output>
+          <a data-next="">Next →</a>
+        </nav>
+        <footer><span>SEMANTIC ATLAS</span><a href="#top">Back to top ↑</a></footer>
+      </main>
+    </div>
+  </div>
+  <template data-edition="ru"><div class="layout" data-menu-label="Разделы" data-close-label="Закрыть">
+    <a class="skip" href="#main">К содержанию</a>
+    <aside id="sidebar" aria-label="Разделы">
+      <div class="sidebar-inner">
+        <nav aria-label="Разделы"><a href="#format"><span>01</span>Выбор формата</a>
+<a href="#reading"><span>02</span>Как читать атлас</a>
+<a href="#source"><span>03</span>Где менять содержание</a>
+<a href="#blocks"><span>04</span>Цвет и смысл</a>
+<a href="#build"><span>05</span>Сборка с нуля</a>
+<a href="#verify"><span>06</span>Проверка результата</a>
+<a href="#glossary"><span>07</span>Глоссарий</a></nav>
+        <div class="legend">
+          <h2>Легенда</h2>
+          <button type="button" class="legend-item" data-sem="principle" aria-pressed="false" disabled=""><b>Принцип</b><small>Почему это работает и что важно сохранить.</small></button>
+<button type="button" class="legend-item" data-sem="action" aria-pressed="false" disabled=""><b>Действие</b><small>Что изменить в исходниках или интерфейсе.</small></button>
+<button type="button" class="legend-item" data-sem="test" aria-pressed="false" disabled=""><b>Проверка</b><small>По какому признаку судить о результате.</small></button>
+          <p class="js-only legend-note">Выберите категорию, чтобы выделить её в тексте.</p>
+        </div>
+      </div>
+    </aside>
+    <div class="document">
+      <header class="header">
+        <a class="brand" href="#top"><span class="mark" aria-hidden="true"></span>Атлас</a>
+        <div class="reading-tools js-only" role="group" aria-label="Режим чтения">
+          <button type="button" data-mode="linear" aria-pressed="true">Лента</button>
+          <button type="button" data-mode="slides" aria-pressed="false">Слайды</button>
+        </div>
+        <div class="reading-tools language-tools js-only" role="group" aria-label="Язык"><button type="button" lang="en" data-language="en" aria-label="English" title="English" aria-pressed="false">EN</button><button type="button" lang="ru" data-language="ru" aria-label="Русский" title="Русский" aria-pressed="true">RU</button></div>
+        <button class="menu-toggle" type="button" aria-controls="sidebar" aria-expanded="false">Разделы</button>
+      </header>
+      <main id="main" tabindex="-1">
+        <div class="hero">
+          <div class="eyebrow">Руководство по навыку  /  0.9.0</div>
+          <h1>Semantic Atlas</h1>
+          <p>Как превратить один и тот же материал в короткий ответ, интерактивную модель или связанную документацию.</p>
+        </div>
+        <section class="section" id="format" tabindex="-1">
+      <div class="secthead"><span class="num">01</span><h2>Выбор формата</h2></div>
+      <p>Semantic Atlas помогает агенту выбрать способ объяснения. На примере кеширования сравните четыре запроса и посмотрите, как меняется ответ.</p>
+<div class="widget panel" id="widget-route" data-widget="route"><fieldset disabled="">
+  <legend>Что вы попросили?</legend>
+  <div class="requests">
+    <label><input type="radio" id="route-explain" name="route-request" value="explain" checked=""><span>Покажи, что изменилось</span></label>
+    <label><input type="radio" id="route-model" name="route-request" value="model"><span>Покажи модель кеша в HTML</span></label>
+    <label><input type="radio" id="route-atlas" name="route-request" value="atlas"><span>Собери семантический атлас</span></label>
+    <label><input type="radio" id="route-markdown" name="route-request" value="markdown"><span>Дай атлас только в Markdown</span></label>
+  </div>
+  <label class="depth"><input type="checkbox" id="route-depth"> Разобрать подробнее</label>
+</fieldset>
+<div class="route-answer semantic" data-sem="principle" data-tone="soft" aria-live="polite">
+  <span class="tag">Принцип</span>
+  <h3>Короткий ответ в чате</h3>
+  <p>Показать, что стало происходить при повторном чтении, и назвать проверенный сценарий.</p>
+</div>
+<noscript><p>Для одной модели достаточно HTML. Запрос полного атласа даёт HTML и исходники. При ограничении «только Markdown» ответ остаётся в тексте.</p></noscript>
+</div>
+<h3>Что получит читатель</h3>
+<p>Допустим, тест дважды прочитал один ключ. До изменения хранилище вызывалось дважды, после — один раз. Краткий ответ можно дать прямо в чате.</p>
+<blockquote>
+<p>Второе чтение берёт значение из кеша. В тесте на два чтения пришёлся один вызов хранилища. Что произойдёт при записи между чтениями, этот тест не показывает.</p>
+</blockquote>
+<p>Интерактивная модель позволит менять число запросов. Полный документ дополнительно объяснит, что считать актуальной записью и когда её сбрасывать. Во всех трёх случаях границы вывода остаются теми же.</p>
+<h3>Как сформулировать запрос</h3>
+<p>Назовите читателя и то, что он должен понять или решить. Уточните <a href="#term-depth" class="term-link" data-term="depth" id="ref-depth-format-1">глубину</a>, если важен объём. Слова «покажи семантический атлас» выбирают <a href="#term-atlas" class="term-link" data-term="atlas" id="ref-atlas-format-1">полный атлас</a> даже для короткого обзора. Явное ограничение «только Markdown» сохраняет ответ в тексте.</p>
+
+    </section>
+<section class="section" id="reading" tabindex="-1">
+      <div class="secthead"><span class="num">02</span><h2>Как читать атлас</h2></div>
+      <div class="card semantic" data-sem="principle" data-tone="fill"><span class="tag">Принцип</span><h3>Три способа ориентироваться</h3>
+<p><strong>Меню</strong> отвечает на вопрос «где я?». Заголовки задают последовательность чтения. В режиме «Слайды» виден один раздел. Листайте стрелками ← и → вне полей ввода.</p>
+<p><strong><a href="#term-legend" class="term-link" data-term="legend" id="ref-legend-reading-1">Легенда</a></strong> отвечает на вопрос «зачем этот фрагмент?». Здесь синий объясняет принцип, зелёный предлагает действие, персиковый показывает проверку. Выберите категорию в меню, чтобы обвести подходящие блоки. Повторный выбор уберёт контур.</p>
+<p><strong><a href="#term-concept" class="term-link" data-term="concept" id="ref-concept-reading-1">Понятия</a></strong> отвечают на вопрос «что это значит?». Пунктир ведёт к определению. Под ним видны отношения с другими терминами и ссылки на точные места употребления.</p>
+</div><div class="card semantic" data-sem="action" data-tone="rail"><span class="tag">Действие</span><h3>Вернуться к фразе</h3>
+<p>Перейдите по ссылке <a href="#term-backlink" class="term-link" data-term="backlink" id="ref-backlink-reading-1">обратная ссылка</a>. Внизу определения выберите «Как читать атлас · 1». Браузер вернёт вас к выделенным словам. Повторите в режиме «Слайды».</p>
+</div>
+    </section>
+<section class="section" id="source" tabindex="-1">
+      <div class="secthead"><span class="num">03</span><h2>Где менять содержание</h2></div>
+      <p>Этот документ служит примером. В <code>example/</code> исходники на русском (<code>.ru.md</code>) лежат рядом с английскими (<code>.en.md</code>). Текст живёт в <a href="#term-okf" class="term-link" data-term="okf" id="ref-okf-source-1">проекте OKF</a>, интерфейс — в <a href="#term-shell" class="term-link" data-term="shell" id="ref-shell-source-1">оболочке</a>. У каждого изменения есть своё место.</p>
+<div class="tablewrap" tabindex="0"><table>
+<thead>
+<tr>
+<th>Что хотите изменить</th>
+<th>Где в этом примере</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Название, порядок разделов, <a href="#term-legend" class="term-link" data-term="legend" id="ref-legend-source-1">легенду</a></td>
+<td><code>example/sections/index.ru.md</code></td>
+</tr>
+<tr>
+<td>Этот абзац и таблицу</td>
+<td><code>example/sections/source.ru.md</code></td>
+</tr>
+<tr>
+<td>Определение и связи термина</td>
+<td><code>example/concepts/shell.ru.md</code></td>
+</tr>
+<tr>
+<td>Подписи вариантов запроса</td>
+<td><code>example/sections/format/route.ru.html</code></td>
+</tr>
+<tr>
+<td>Поведение виджета и тексты ответов</td>
+<td><code>example/sections/format/route.js</code></td>
+</tr>
+<tr>
+<td>Общую разметку страницы</td>
+<td><code>assets/shell.html</code></td>
+</tr>
+<tr>
+<td>Типографику и сетку для всех проектов</td>
+<td><code>assets/theme.css</code></td>
+</tr>
+<tr>
+<td>Внешний вид одного проекта</td>
+<td>Создайте <code>theme.css</code> в его корне</td>
+</tr>
+<tr>
+<td>Поведение меню, слайдов и поиска</td>
+<td><code>assets/runtime.js</code></td>
+</tr>
+</tbody>
+</table></div>
+<div class="card semantic" data-sem="principle" data-tone="rail"><span class="tag">Принцип</span><h3>Один источник для двух режимов</h3>
+<p><a href="#term-compiler" class="term-link" data-term="compiler" id="ref-compiler-source-1">Сборщик</a> читает Markdown, вставляет разделы и глоссарий в <code>{{body}}</code>, формирует меню и встраивает стили и скрипты. Лента и слайды показывают одни и те же элементы. Измените запрос в <a href="#format">первом разделе</a> и переключите режим. Выбранный вариант сохранится.</p>
+</div><h3>Как хранить раздел вместе с его файлами</h3>
+<p>Для простого раздела достаточно одного файла. Если у раздела есть своя схема, определение или модель, дайте ему папку. Так устроен первый раздел этого руководства:</p>
+<pre><code class="language-text">format/
+  index.en.md   index.ru.md
+  depth.en.md   depth.ru.md
+  route.en.html route.ru.html
+  route.css     route.js
+</code></pre>
+<p>На локальную иллюстрацию ссылайтесь как <code>![Схема](flow.svg)</code>. Если она нужна в двух главах, перенесите её в общую для них папку <code>assets/</code> и обновите обе ссылки. Сборщик встраивает только используемые ресурсы. Общие определения можно держать в <code>concepts/</code>.</p>
+<h3>Как попробовать модель отдельно</h3>
+<p>Команда <code>node scripts/atlas.mjs help widget</code> покажет готовый пример. Из <code>time.ru.html</code> и соседнего <code>time.js</code> можно собрать страницу командой <code>node scripts/atlas.mjs focus time.ru.html --title "Время ожидания"</code>. Чтобы встроить ту же модель в атлас, напишите <code>[Попробовать](time.ru.html)</code> отдельным абзацем в соседнем Markdown-файле. Оба примера этого руководства используют <code>atlas.bind</code> для обновления при вводе.</p>
+<h3>Как добавить раздел</h3>
+<p>Начните <code>sections/cache.ru.md</code> с <code># Кеширование</code> и абзаца. Для раздела с метаданными вместо заголовка используйте YAML с <code>type: Section</code> и <code>title: Кеширование</code>. В этом примере вставьте в <code>sections/index.ru.md</code> строку <code>- [Кеширование](cache.ru.md)</code>. Путь считается от файла индекса. Можно положить <code>index.ru.md</code> в корень и сослаться на <code>cache.ru.md</code> рядом или на <code>topics/data/cache.ru.md</code>. Папка <code>sections/</code> необязательна. В двуязычном проекте добавьте раздел с тем же идентификатором в обе версии. Пересоберите проект. Порядок меню изменится, а адрес <code>#cache</code> останется прежним при перестановке разделов.</p>
+
+    </section>
+<section class="section" id="blocks" tabindex="-1">
+      <div class="secthead"><span class="num">04</span><h2>Цвет и смысл</h2></div>
+      <p>У одной мысли бывает разная роль. Возьмём кеш и выберем, что именно сказать читателю. Этот <a href="#term-widget" class="term-link" data-term="widget" id="ref-widget-blocks-1">виджет</a> покажет фрагмент Markdown и его оформление в текущей теме.</p>
+<div class="widget panel" id="widget-block" data-widget="block"><fieldset disabled="">
+  <legend>Соберите фрагмент раздела</legend>
+  <div class="editors">
+    <label>Роль
+      <select id="example-role">
+        <option value="principle">Принцип</option>
+        <option value="action">Действие</option>
+        <option value="test">Проверка</option>
+      </select>
+    </label>
+    <label>Оформление
+      <select id="example-tone">
+        <option value="fill">Заливка</option>
+        <option value="soft">Тон</option>
+        <option value="rail">Полоса</option>
+      </select>
+    </label>
+  </div>
+  <label>Заголовок
+    <input id="example-heading" maxlength="60" placeholder="По умолчанию для выбранной роли">
+  </label>
+</fieldset>
+<div class="preview semantic card" data-sem="principle" data-tone="fill" aria-live="polite">
+  <span class="tag">Принцип</span>
+  <h3>Повторное чтение</h3>
+  <p>Пока запись актуальна, повторный запрос того же ключа получает значение из кеша.</p>
+</div>
+<div class="file-label"><b>sections/cache.ru.md</b><div class="snippet-tools"><button type="button" class="js-only" data-copy="">Копировать</button><a class="js-only" download="cache.ru.md" data-save="">Скачать .md</a></div></div>
+<pre><code>---
+type: Section
+title: Кеширование
+x-atlas-blocks:
+  "Повторное чтение":
+    category: principle
+    tone: fill
+---
+
+### Повторное чтение
+
+Пока запись актуальна, повторный запрос того же ключа получает значение из кеша.</code></pre>
+<p class="small">Сохраните файл в <code>sections/</code> и добавьте <code>- [Кеширование](cache.ru.md)</code> в <code>sections/index.ru.md</code>. В легенде проекта должен быть выбранный ключ категории.</p>
+</div>
+<h3>Как обойтись без подбора цветов</h3>
+<p>Задайте для каждой категории идентификатор, название и определение. В этом руководстве цвета подбирает сборщик. Для сплошной заливки достаточно записи <code>x-atlas-blocks: { Чтение: principle }</code>. Выберите тон или полосу в конструкторе, чтобы увидеть развёрнутую запись.</p>
+<div class="card semantic" data-sem="principle" data-tone="soft"><span class="tag">Принцип</span><h3>Границы блока</h3>
+<p>Ключ в <code>x-atlas-blocks</code> совпадает с текстом заголовка <code>###</code>. <a href="#term-block" class="term-link" data-term="block" id="ref-block-blocks-1">Смысловой блок</a> заканчивается перед следующим верхнеуровневым <code>###</code> или в конце файла. Если роль меняется посередине, добавьте новый заголовок. Обычный текст можно оставить без цвета.</p>
+</div>
+    </section>
+<section class="section" id="build" tabindex="-1">
+      <div class="secthead"><span class="num">05</span><h2>Сборка с нуля</h2></div>
+      <p>Понадобится Node.js 22 или новее. Выполняйте команды из каталога навыка. Парсеры уже входят в пакет, сеть для сборки не нужна.</p>
+<h3>1. Создать чистый проект</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs init ./guide --lang ru --title "Кеширование"
+</code></pre>
+<p>Команда создаст три файла с короткими заготовками. Замените текст в <code>index.md</code>, <code>overview/index.ru.md</code> и <code>overview/core.ru.md</code>. Общая тема оформления сохранится. Тексты и <a href="#term-widget" class="term-link" data-term="widget" id="ref-widget-build-1">виджеты</a> этого руководства в проект не копируются. Существующий непустой каталог останется нетронутым.</p>
+<h3>2. Проверить и собрать</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs build ./guide --strict -o ./guide.html
+</code></pre>
+<p><code>build</code> уже включает проверки. Чтобы проверить без записи файла, используйте <code>check</code>. С флагом <code>--strict</code> даже неиспользуемая категория или термин без упоминаний остановят команду. Для обработки результата программой добавьте <code>--json</code>.</p>
+<h3>3. Найти нужный файл</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs inspect ./example --find shell --json
+node scripts/atlas.mjs inspect ./example --suggest
+</code></pre>
+<p>По идентификатору понятия можно узнать путь к файлу, связи и адреса упоминаний. Подсказки указывают на возможные пропуски ссылок. Сверьте смысл в контексте. Если сборка не удалась, добавьте <code>--json</code>, чтобы увидеть код ошибки и совет по исправлению.</p>
+<h3>4. Пересобрать этот пример</h3>
+<pre><code class="language-sh">node scripts/atlas.mjs build ./example
+</code></pre>
+<p>Без <code>-o</code> <a href="#term-compiler" class="term-link" data-term="compiler" id="ref-compiler-build-1">сборщик</a> пишет <code>index.html</code> в каталог проекта. Откройте <code>example/index.html</code> в браузере. Чтобы перейти с английского на русский, выберите RU в шапке.</p>
+<h3>5. Как оставить Markdown в проекте и опубликовать только сайт</h3>
+<p>Храните редактируемый проект и собранный <code>index.html</code> в <code>packages/app/wiki/</code>. Чтобы из атласа можно было открыть соответствующие файлы на GitHub, укажите источник один раз в метаданных корневого <code>index.md</code>:</p>
+<pre><code class="language-yaml">x-atlas-source:
+  repo: owner/project
+  ref: main
+  folder: packages/app/wiki
+</code></pre>
+<p>Если навык хранится в <code>.agents/skills/</code>, из корня репозитория выполните:</p>
+<pre><code class="language-sh">node .agents/skills/semantic-atlas/scripts/atlas.mjs build packages/app/wiki --strict
+node .agents/skills/semantic-atlas/scripts/atlas.mjs pages packages/app/wiki --mount app -o ../site-preview
+node .agents/skills/semantic-atlas/scripts/atlas.mjs workflow packages/app/wiki --mount app
+</code></pre>
+<p>Последняя команда покажет workflow. Проверьте его перед добавлением <code>--write</code>. После отдельного разрешения на публикацию workflow обновит <code>app/index.html</code> в ветке <code>gh-pages</code>. В настройках Pages выберите корень этой ветки. Сайту не нужны исходники для работы. Перед запуском сверьтесь с <a href="https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site">инструкцией GitHub</a> и файлом <code>references/github-pages.md</code> в навыке.</p>
+<div class="card semantic" data-sem="action" data-tone="fill"><span class="tag">Действие</span><h3>Публикуемый файл</h3>
+<p>Для чтения передайте один HTML. Для последующих правок сохраните рядом исходный <a href="#term-okf" class="term-link" data-term="okf" id="ref-okf-build-1">проект OKF</a> и версию навыка. Исправления прямо в сгенерированном HTML исчезнут при следующей сборке.</p>
+</div>
+    </section>
+<section class="section" id="verify" tabindex="-1">
+      <div class="secthead"><span class="num">06</span><h2>Проверка результата</h2></div>
+      <div class="card semantic" data-sem="test" data-tone="fill"><span class="tag">Проверка</span><h3>Откуда взялся вывод</h3>
+<p>Допустим, тест дважды прочитал один ключ и зафиксировал один вызов хранилища. Этого хватает для вывода о повторном чтении в данном сценарии. Чтобы утверждать, что после записи значение обновляется, нужен отдельный тест с записью. Чтобы говорить о работающем сервисе, нужны данные именно из него.</p>
+</div><div class="card semantic" data-sem="test" data-tone="rail"><span class="tag">Проверка</span><h3>Что видно в браузере</h3>
+<p>Для этого доверенного примера запустите <code>node scripts/atlas.mjs smoke ./example/index.html</code> с установленным Chrome или Chromium. Команда проверит вёрстку без сети, чтение без скриптов, режимы и обратные ссылки. Смысл примеров оцените сами:</p>
+<ol>
+<li>Откройте HTML без сети и перейдите из меню в <a href="#format">первый раздел</a>. Измените запрос.</li>
+<li>Переключитесь на слайды. Убедитесь, что ответ сохранился и стрелки меняют разделы. Смените язык и проверьте, сохранился ли выбор.</li>
+<li>Откройте <a href="#term-concept" class="term-link" data-term="concept" id="ref-concept-verify-1">понятие</a>, затем вернитесь к этой фразе через «Упоминания».</li>
+<li>На телефоне раскройте меню, прокрутите до последней категории и закройте его. Проверьте, что широкая таблица не сдвигает всю страницу.</li>
+<li>Отключите JavaScript и перезагрузите страницу. Все разделы, определения и исходные примеры должны остаться доступны в ленте на языке по умолчанию.</li>
+</ol>
+</div><h3>Где заканчивается автоматическая проверка</h3>
+<p><a href="#term-compiler" class="term-link" data-term="compiler" id="ref-compiler-verify-1">Сборщик</a> замечает пропущенный раздел, битую внутреннюю ссылку или неизвестную категорию. Соответствие вывода источнику, полноту терминов и удобство чтения оценивает автор. Пройдите путь читателя от исходного вопроса до действия, которое он теперь может выполнить.</p>
+
+    </section>
+<section class="section" id="glossary" tabindex="-1">
+      <div class="secthead"><span class="num">07</span><h2>Глоссарий</h2></div>
+      <div class="term-filter js-only">
+    <label for="atlas--search">Найти термин или синоним</label>
+    <input id="atlas--search" type="search" autocomplete="off" aria-controls="atlas--list">
+    <output id="atlas--count" for="atlas--search" aria-live="polite"></output>
+  </div><div id="atlas--list"><article class="term-entry" id="term-atlas" data-concept="atlas" tabindex="-1">
+      <h3>Полный атлас</h3><p class="term-aliases">HTML Atlas · семантический атлас</p><p>Документ, который можно читать по порядку и исследовать по связям. Меню задаёт маршрут, <a href="#term-legend" class="term-link" data-term="legend" id="ref-legend-term-atlas-1">легенда</a> объясняет роли фрагментов, а глоссарий собирает <a href="#term-concept" class="term-link" data-term="concept" id="ref-concept-term-atlas-1">понятия</a>. Читателю достаточно одного HTML, автору нужны и исходники.</p>
+<ul>
+<li>Собирается из: <a href="#term-okf" class="term-link" data-term="okf" data-rel="built-from" id="ref-okf-term-atlas-1">проекта OKF</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-atlas-format-1">Выбор формата · 1</a> <a href="#ref-atlas-term-shell-1">Оболочка · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-backlink" data-concept="backlink" tabindex="-1">
+      <h3>Обратная ссылка</h3><p class="term-aliases">backlink</p><p>Переход от определения к конкретному месту в тексте. Число после названия раздела различает несколько употреблений одного термина. Такие переходы строятся из явных ссылок, поэтому совпадение слов само по себе их не создаёт.</p>
+<ul>
+<li>Ведёт к упоминанию: <a href="#term-concept" class="term-link" data-term="concept" data-rel="points-to" id="ref-concept-term-backlink-1">понятия</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-backlink-reading-1">Как читать атлас · 1</a> <a href="#ref-backlink-term-compiler-1">Сборщик · 1</a> <a href="#ref-backlink-term-concept-1">Понятие · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-block" data-concept="block" tabindex="-1">
+      <h3>Смысловой блок</h3><p class="term-aliases">семантический блок</p><p>Фрагмент с одной ролью в объяснении. Например, описание правила и способ его проверить могут стоять рядом, но читателю полезно различать их. В Markdown границы задаёт заголовок третьего уровня.</p>
+<ul>
+<li>Категорию задаёт: <a href="#term-legend" class="term-link" data-term="legend" data-rel="classified-by" id="ref-legend-term-block-1">легенда</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-block-blocks-1">Цвет и смысл · 1</a> <a href="#ref-block-term-legend-1">Легенда · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-compiler" data-concept="compiler" tabindex="-1">
+      <h3>Сборщик</h3><p class="term-aliases">компилятор · build.mjs</p><p>Локальная программа, которая проверяет <a href="#term-okf" class="term-link" data-term="okf" id="ref-okf-term-compiler-1">проект OKF</a>, превращает ссылки в адреса внутри страницы и генерирует <a href="#term-backlink" class="term-link" data-term="backlink" id="ref-backlink-term-compiler-1">обратные ссылки</a>. Код интерактивных примеров начинает работать только в браузере.</p>
+<ul>
+<li>Заполняет: <a href="#term-shell" class="term-link" data-term="shell" data-rel="uses" id="ref-shell-term-compiler-1">оболочку</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-compiler-source-1">Где менять содержание · 1</a> <a href="#ref-compiler-build-1">Сборка с нуля · 1</a> <a href="#ref-compiler-verify-1">Проверка результата · 1</a> <a href="#ref-compiler-term-okf-1">Проект OKF · 1</a> <a href="#ref-compiler-term-widget-1">Виджет · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-concept" data-concept="concept" tabindex="-1">
+      <h3>Понятие</h3><p class="term-aliases">термин · concept</p><p>Именованная единица знания с одним определением. У разных словоформ могут быть общие исходный файл и адрес. Например, «понятие» и «понятия» ведут к записи, которую вы сейчас читаете.</p>
+<ul>
+<li>Для возврата служит: <a href="#term-backlink" class="term-link" data-term="backlink" data-rel="has-index" id="ref-backlink-term-concept-1">обратная ссылка</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-concept-reading-1">Как читать атлас · 1</a> <a href="#ref-concept-verify-1">Проверка результата · 1</a> <a href="#ref-concept-term-atlas-1">Полный атлас · 1</a> <a href="#ref-concept-term-backlink-1">Обратная ссылка · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-depth" data-concept="depth" tabindex="-1">
+      <h3>Глубина объяснения</h3><p class="term-aliases">глубина · depth</p><p>Объём деталей и проверок, нужных читателю. Для быстрого ответа достаточно результата и решающей оговорки. Для изучения пригодятся механизм, контрпример и границы применимости. Один и тот же формат допускает обе глубины.</p>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-depth-format-1">Выбор формата · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-legend" data-concept="legend" tabindex="-1">
+      <h3>Легенда</h3><p class="term-aliases">semantic legend</p><p>Пояснение к цветам и подписям. Для этого руководства выбрана роль фрагмента в обучении. В описании архитектуры можно взять другую ось, например «решение», «кандидат», «открытый вопрос».</p>
+<ul>
+<li>Объясняет роль: <a href="#term-block" class="term-link" data-term="block" data-rel="classifies" id="ref-block-term-legend-1">смыслового блока</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-legend-reading-1">Как читать атлас · 1</a> <a href="#ref-legend-source-1">Где менять содержание · 1</a> <a href="#ref-legend-term-atlas-1">Полный атлас · 1</a> <a href="#ref-legend-term-block-1">Смысловой блок · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-okf" data-concept="okf" tabindex="-1">
+      <h3>Проект OKF</h3><p class="term-aliases">Open Knowledge Format · исходники</p><p>Каталог обычных Markdown-файлов с YAML-метаданными. Здесь используется узкий профиль OKF 0.3. Корневой файл <code>index.md</code> ведёт к языковым версиям. Индекс каждой версии задаёт порядок чтения. Разделы могут лежать рядом с ним или во вложенных папках, а определения — рядом с разделом или в общей папке <code>concepts/</code>. Расширения с префиксом <code>x-atlas</code> описывают особенности представления.</p>
+<ul>
+<li>Вход для: <a href="#term-compiler" class="term-link" data-term="compiler" data-rel="input-to" id="ref-compiler-term-okf-1">сборщика</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-okf-source-1">Где менять содержание · 1</a> <a href="#ref-okf-build-1">Сборка с нуля · 1</a> <a href="#ref-okf-term-atlas-1">Полный атлас · 1</a> <a href="#ref-okf-term-compiler-1">Сборщик · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-shell" data-concept="shell" tabindex="-1">
+      <h3>Оболочка</h3><p class="term-aliases">harness · shell · каркас</p><p>Повторно используемая часть страницы. Файл <code>assets/shell.html</code> задаёт разметку и места вставки. Тема задаёт внешний вид, а сценарий в браузере управляет чтением, поиском и переходами. Содержание конкретного документа хранится отдельно.</p>
+<ul>
+<li>Формирует интерфейс: <a href="#term-atlas" class="term-link" data-term="atlas" data-rel="part-of" id="ref-atlas-term-shell-1">полного атласа</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-shell-source-1">Где менять содержание · 1</a> <a href="#ref-shell-term-compiler-1">Сборщик · 1</a> </div>
+    </article>
+<article class="term-entry" id="term-widget" data-concept="widget" tabindex="-1">
+      <h3>Виджет</h3><p class="term-aliases">интерактивная модель · widget</p><p>Локальный фрагмент страницы с собственными элементами управления. Здесь выбор запроса и конструктор блока работают независимо. Разметка должна сохранять полезный пример даже при выключенных скриптах.</p>
+<ul>
+<li>Встраивает: <a href="#term-compiler" class="term-link" data-term="compiler" data-rel="embedded-by" id="ref-compiler-term-widget-1">сборщик</a>.</li>
+</ul>
+<div class="term-backrefs"><b>Упоминания</b> <a href="#ref-widget-blocks-1">Цвет и смысл · 1</a> <a href="#ref-widget-build-1">Сборка с нуля · 1</a> </div>
+    </article></div>
+    </section>
+        <nav class="pager" aria-label="Навигация по слайдам">
+          <a data-prev="">← Назад</a>
+          <output aria-live="polite"></output>
+          <a data-next="">Далее →</a>
+        </nav>
+        <footer><span>SEMANTIC ATLAS</span><a href="#top">Наверх ↑</a></footer>
+      </main>
+    </div>
+  </div></template>
+<script>(()=>{
+// Shared by standalone models and mounted Atlas widgets.
+function widgetAPI(root,shared) {
+  function bind(render) {
+    const controls=[...root.querySelectorAll('input,select,textarea')];
+    const fields=[...root.querySelectorAll('fieldset[disabled]')];
+    function update() {
+      const state=Object.create(null);
+      for (const el of controls) {
+        const key=el.name || el.id;
+        if (!key || (el.type==='radio' && !el.checked)) continue;
+        state[key]=el.type==='checkbox'?el.checked:
+          el.type==='number' || el.type==='range'?el.valueAsNumber:el.value;
+      }
+      render(state);
+      shared?.emphasize();
+    }
+    update();
+    fields.forEach(el=>el.disabled=false);
+    root.addEventListener('input',update);
+    root.querySelector('[data-reset]')?.addEventListener('click',()=>{
+      for (const el of controls) {
+        if (el.type==='checkbox' || el.type==='radio') el.checked=el.defaultChecked;
+        else if (el.tagName==='SELECT') el.selectedIndex=Math.max(0,[...el.options].findIndex(o=>o.defaultSelected));
+        else if (el.type!=='file') el.value=el.defaultValue;
+      }
+      update();
+    });
+    return update;
+  }
+  return Object.freeze({...shared,bind});
+}
+function mountAtlas(startWidgets, resume) {
+  'use strict';
+  const doc = document.documentElement, body = document.body;
+  const layout=body.querySelector('.layout'), alternate=body.querySelector('template[data-edition]');
+  const original=alternate && layout.cloneNode(true);
+  const lifecycle=new AbortController(), {signal}=lifecycle;
+  const header = document.querySelector('.header'), sidebar = document.getElementById('sidebar');
+  const main = document.querySelector('main'), hero = main.querySelector('.hero');
+  const nav = [...sidebar.querySelectorAll('nav a')];
+  const sections = nav.map(a => document.getElementById(a.hash.slice(1)));
+  const mobile = matchMedia('(max-width: 850px)'), toggle = header.querySelector('.menu-toggle');
+  const modes = [...header.querySelectorAll('[data-mode]')], pager = main.querySelector('.pager');
+  const prev = pager.querySelector('[data-prev]'), next = pager.querySelector('[data-next]');
+  const search = document.getElementById('atlas--search'), result = document.getElementById('atlas--count');
+  const terms = [...document.querySelectorAll('#atlas--list > .term-entry')];
+  let index = -1, slides = false, headerH = 0, lastY = 0, queued = false, highlight = null;
+  doc.classList.add('js');
+
+  const showHeader = () => body.classList.remove('header-away');
+  function mark(i) {
+    if (i===index && index>=0) return;
+    index = Math.max(0, Math.min(i, sections.length-1));
+    nav.forEach((a,j) => j===index ? a.setAttribute('aria-current','location') : a.removeAttribute('aria-current'));
+    for (const [a,j] of [[prev,index-1],[next,index+1]]) {
+      const valid = j>=0 && j<sections.length;
+      a.setAttribute('aria-disabled',String(!valid));
+      if (valid) a.href = '#'+sections[j].id;
+      else a.removeAttribute('href');
+    }
+    pager.querySelector('output').textContent = `${index+1} / ${sections.length}`;
+  }
+  function active() {
+    if (slides) return;
+    let i=0;
+    for (let j=0; j<sections.length; j++) if (sections[j].getBoundingClientRect().top<=headerH+28) i=j;
+    if (scrollY>0 && scrollY+innerHeight>=doc.scrollHeight-2) i=sections.length-1;
+    mark(i);
+  }
+  function measure() {
+    headerH = Math.ceil(header.getBoundingClientRect().height);
+    doc.style.setProperty('--header-h',headerH+'px');
+    active();
+  }
+  const observer='ResizeObserver' in window ? new ResizeObserver(measure) : null;
+  observer?.observe(header);
+  addEventListener('resize',measure,{signal});
+  header.addEventListener('focusin',showHeader);
+  addEventListener('scroll',() => {
+    if (queued) return;
+    queued=true;
+    requestAnimationFrame(() => {
+      if (signal.aborted) return;
+      queued=false;
+      const y=Math.max(0,scrollY), d=y-lastY;
+      if (slides || main.inert || y<=1) { showHeader(); lastY=y; }
+      else if (Math.abs(d)>=6) {
+        body.classList.toggle('header-away', d>0 && !header.contains(document.activeElement));
+        lastY=y;
+      }
+      active();
+    });
+  }, {passive:true,signal});
+
+  function menu(open,restore=false) {
+    open = open && mobile.matches;
+    showHeader();
+    doc.classList.toggle('menu-open',open);
+    for (const el of [main,header.querySelector('.brand'),...header.querySelectorAll('.reading-tools'),document.querySelector('.skip')]) el.inert=open;
+    toggle.setAttribute('aria-expanded',String(open));
+    toggle.textContent=open ? layout.dataset.closeLabel : layout.dataset.menuLabel;
+    if (open) {
+      measure();
+      const entry=nav[index] ?? nav[0];
+      entry.focus({preventScroll:true});
+      entry.scrollIntoView({block:'nearest',behavior:'instant'});
+    } else if (restore) toggle.focus({preventScroll:true});
+  }
+  toggle.addEventListener('click',()=>menu(!main.inert,true));
+  mobile.addEventListener('change',()=>{menu(false);measure();},{signal});
+
+  const normalize = s => s.normalize('NFKC').toLowerCase().replaceAll('ё','е').trim();
+  const names = terms.map(t=>normalize([...t.querySelectorAll(':scope > h3, :scope > .term-aliases')].map(e=>e.textContent).join(' ')));
+  function filter() {
+    const query=normalize(search.value);
+    let count=0;
+    terms.forEach((t,i)=>{
+      t.hidden=!names[i].includes(query);
+      if (!t.hidden) count++;
+    });
+    result.textContent=`${count} / ${terms.length}`;
+  }
+  search.addEventListener('input',filter);
+  filter();
+
+  function getTarget(hash) {
+    try { return hash ? document.getElementById(decodeURIComponent(hash.slice(1))) : body; }
+    catch { return null; }
+  }
+  function show(i) {
+    mark(i);
+    sections.forEach((s,j)=>{s.hidden=slides && j!==index;});
+    hero.hidden=slides && index!==0;
+    showHeader();
+  }
+  function scrollToTarget(t,focus) {
+    if (!t || !t.isConnected) return;
+    if (t===body || t===main) scrollTo({top:0,behavior:'instant'});
+    else t.scrollIntoView({block:'start',behavior:'instant'});
+    if (focus && t!==body) t.focus({preventScroll:true});
+    lastY=Math.max(0,scrollY);
+    showHeader();
+    active();
+  }
+  function reveal(t) {
+    if (!t) return;
+    const s=t.closest('main > section.section');
+    if (slides) {
+      if (s) show(sections.indexOf(s));
+      else if (t===body || t===main) show(0);
+    }
+    if (t.closest('.term-entry[hidden]')) {search.value='';filter();}
+    for (let el=t.parentElement;el;el=el.parentElement) if (el.tagName==='DETAILS') el.open=true;
+    t.closest('.widget')?.dispatchEvent(new CustomEvent('atlas:reveal',{detail:{target:t}}));
+  }
+  function setMode(value,initial=false) {
+    const toSlides=value==='slides';
+    if (!initial && slides===toSlides) return;
+    const t=getTarget(location.hash);
+    let current=sections[index] ?? sections[0];
+    const visible=t && t.closest('.section')===current && t.getBoundingClientRect().bottom>=headerH && t.getBoundingClientRect().top<innerHeight;
+    if (initial && t?.closest('.section')) current=t.closest('.section');
+    const dest=visible ? t : index===0 && scrollY<1 ? body : current;
+    slides=toSlides;
+    doc.classList.toggle('slides',slides);
+    modes.forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===value)));
+    show(sections.indexOf(current));
+    if (!initial) {
+      if (slides && dest!==body && location.hash!=='#'+dest.id) history.replaceState(null,'','#'+dest.id);
+      scrollToTarget(dest,false);
+    }
+  }
+  modes.forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.mode)));
+  document.addEventListener('click',event=>{
+    const a=event.target.closest('a[href^="#"]');
+    if (!a || event.defaultPrevented || event.button!==0 || event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
+    if (main.inert) menu(false);
+    // Changing slide updates both pager hrefs. Let this click finish using
+    // its original target before the hashchange handler updates the pager.
+    if (pager.contains(a) && a.hash!==location.hash) return;
+    const t=getTarget(a.hash);
+    reveal(t);
+    if (a.hash===location.hash) { event.preventDefault();scrollToTarget(t,true); }
+  },{signal});
+  function followHash() {
+    if (main.inert) menu(false);
+    const t=getTarget(location.hash);
+    reveal(t);
+    if (location.hash || slides) scrollToTarget(t,true);
+  }
+  addEventListener('hashchange',followHash,{signal});
+  document.addEventListener('keydown',event=>{
+    if (event.defaultPrevented || event.isComposing) return;
+    if (main.inert) {
+      if (event.key==='Escape') {event.preventDefault();menu(false,true);}
+      if (event.key==='Tab') {
+        const first=nav[0], last=toggle;
+        if (event.shiftKey && event.target===first) {event.preventDefault();last.focus();}
+        if (!event.shiftKey && event.target===last) {event.preventDefault();first.focus();}
+      }
+      return;
+    }
+    if (!slides || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+        event.target.closest('input,select,textarea,[contenteditable],.widget,[role=slider]')) return;
+    const j=event.key==='ArrowRight' ? index+1 : event.key==='ArrowLeft' ? index-1 : -1;
+    if (j>=0 && j<sections.length) {
+      event.preventDefault();
+      show(j);
+      if (location.hash==='#'+sections[j].id) scrollToTarget(sections[j],true);
+      else location.hash=sections[j].id;
+    }
+  },{signal});
+  const legend=[...sidebar.querySelectorAll('.legend-item')];
+  function emphasize() {
+    legend.forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.sem===highlight)));
+    for (const el of main.querySelectorAll('[data-sem]')) el.classList.toggle('is-emphasized',el.dataset.sem===highlight);
+  }
+  for (const b of legend) {
+    b.disabled=false;
+    b.addEventListener('click',()=>{
+      highlight=highlight===b.dataset.sem ? null : b.dataset.sem;
+      emphasize();
+      if (main.inert) menu(false,true);
+    });
+  }
+  const lookup=new Map(terms.map(t=>[t.dataset.concept,t]));
+  window.Atlas=Object.freeze({
+    termLink(key,label) {
+      const t=lookup.get(key);
+      if (!t) throw new Error('Unknown concept '+key);
+      const a=document.createElement('a');
+      a.className='term-link';a.dataset.term=key;a.href='#'+t.id;
+      a.textContent=label || t.querySelector('h3').textContent;
+      return a;
+    },
+    emphasize
+  });
+  // Only the active edition owns IDs, global listeners and widget instances.
+  function switchLanguage() {
+    const target=getTarget(location.hash), section=sections[index];
+    const visible=target?.closest('.section')===section &&
+      target.getBoundingClientRect().bottom>=headerH && target.getBoundingClientRect().top<innerHeight;
+    const id=visible ? target.id : index===0 && scrollY<1 ? 'top' : section.id;
+    const lang=alternate.dataset.edition;
+    const replacement=alternate.content.firstElementChild;
+    for (const control of layout.querySelectorAll('.widget input[id], .widget select[id], .widget textarea[id]')) {
+      const field=alternate.content.getElementById(control.id);
+      if (field && field.type===control.type && control.type!=='file') {
+        if (control.type==='checkbox' || control.type==='radio') field.checked=control.checked;
+        else field.value=control.value;
+      }
+    }
+    lifecycle.abort();
+    observer?.disconnect();
+    alternate.dataset.edition=doc.lang;
+    layout.replaceWith(replacement);
+    alternate.content.append(original);
+    doc.lang=lang;
+    document.title=replacement.querySelector('h1').textContent;
+    document.querySelector('meta[name=description]').content=replacement.querySelector('.hero p').textContent;
+    mountAtlas(startWidgets,{id,section:section.id,slides,highlight});
+  }
+  for (const button of header.querySelectorAll('[data-language]')) {
+    if (button.dataset.language!==doc.lang) button.addEventListener('click',switchLanguage);
+  }
+  measure();
+  if (resume) {
+    const target=document.getElementById(resume.id) ?? document.getElementById(resume.section);
+    const hash='#'+target.id;
+    if (hash!==location.hash && (location.hash || target!==body)) history.replaceState(null,'',hash);
+    setMode(resume.slides?'slides':'linear',true);
+    highlight=resume.highlight;
+    emphasize();
+    startWidgets();
+    reveal(target);
+    scrollToTarget(target,false);
+    header.querySelector('[data-language][aria-pressed=true]').focus({preventScroll:true});
+  } else {
+    setMode(body.dataset.defaultMode,true);
+    if (location.hash) addEventListener('DOMContentLoaded',followHash,{once:true,signal});
+    startWidgets();
+  }
+}
+mountAtlas(()=>{
+function mountWidget0(root){const atlas=widgetAPI(root,window.Atlas);
+const choices = document.documentElement.lang === 'ru' ? {
+  explain: [
+    ['Короткий ответ в чате','Показать, что стало происходить при повторном чтении, и назвать проверенный сценарий.'],
+    ['Разбор в чате','Сопоставить чтение до и после изменения. Разобрать попадание, промах, сброс после записи и пределы тестов.']
+  ],
+  model: [
+    ['Один HTML с моделью','Дать изменить число повторных запросов и увидеть, сколько обращений к хранилищу экономит кеш при заданных допущениях.'],
+    ['Один HTML с несколькими сценариями','Добавить ограничение размера, вытеснение и запись. Подписать допущения и показать, как они влияют на результат.']
+  ],
+  atlas: [
+    ['Компактный HTML и исходники OKF','Связать короткие разделы о чтении и сбросе, отметить правила и проверки, дать определения и обратные ссылки.'],
+    ['Подробный HTML и исходники OKF','Добавить сценарии вытеснения, модель, сравнение стратегий и границы проверенного. Сохранить навигацию и связанные определения.']
+  ],
+  markdown: [
+    ['Структурированный Markdown','Оставить в ответе краткий план, пояснения и определения. Явное ограничение формата исключает HTML.'],
+    ['Подробный Markdown','Включить механизм, таблицу сценариев, допущения и глоссарий. Интерактивные состояния показать на отдельных примерах.']
+  ]
+} : {
+  explain: [
+    ['Short chat reply','Describe what changed on the second read and name the scenario the test covered.'],
+    ['Detailed chat reply','Compare reads before and after the change. Explain hits, misses, invalidation after a write and the limits of the tests.']
+  ],
+  model: [
+    ['One HTML model','Let readers vary the number of repeated requests and see how many calls the cache saves under the stated assumptions.'],
+    ['One HTML file with several scenarios','Add a size limit, eviction and writes. State the assumptions and show how they affect the result.']
+  ],
+  atlas: [
+    ['Compact HTML guide and OKF sources','Link short sections on reads and invalidation. Mark rules and checks, then add definitions and backlinks.'],
+    ['Detailed HTML guide and OKF sources','Add eviction scenarios, a model, a comparison of strategies and the limits of the tests. Keep navigation and linked definitions.']
+  ],
+  markdown: [
+    ['Structured Markdown','Include a short outline, explanations and definitions in the reply. The format constraint rules out HTML.'],
+    ['Detailed Markdown','Explain the mechanism and assumptions. Include a scenario table and a glossary. Use separate examples to illustrate interactive states.']
+  ]
+};
+atlas.bind(({'route-request':request,'route-depth':deep})=>{
+  const [title,body] = choices[request][Number(deep)];
+  root.querySelector('h3').textContent=title;
+  root.querySelector('.route-answer p').textContent=body;
+});
+
+}
+mountWidget0(document.getElementById("widget-route"));
+function mountWidget1(root){const atlas=widgetAPI(root,window.Atlas);
+const ru=document.documentElement.lang==='ru';
+const examples=ru ? {
+  principle:['Повторное чтение','Пока запись актуальна, повторный запрос того же ключа получает значение из кеша.'],
+  action:['Сброс после записи','После изменения значения удалите старую запись из кеша по тому же ключу.'],
+  test:['Проверка свежести','Измените значение и прочитайте его снова. Сравните результат с последней записью.']
+} : {
+  principle:['Repeated reads','While the entry is fresh, a second request for the same key reads the cached value.'],
+  action:['Invalidate after a write','When a value changes, remove the old entry for that key from the cache.'],
+  test:['Check freshness','Change the value and read it again. Compare the result with the last value written.']
+};
+const role=root.querySelector('#example-role'), tone=root.querySelector('#example-tone');
+const input=root.querySelector('#example-heading'), preview=root.querySelector('.preview');
+const code=root.querySelector('code'), copy=root.querySelector('[data-copy]');
+atlas.bind(()=>{
+  const [defaultHeading,text]=examples[role.value];
+  input.placeholder=defaultHeading;
+  const heading=input.value.trim() || defaultHeading;
+  const markdown=heading.replace(/[\\`*_{}[\]()#+.!<>~&|]/g,'\\$&');
+  preview.dataset.sem=role.value;
+  preview.dataset.tone=tone.value;
+  preview.querySelector('.tag').textContent=role.selectedOptions[0].textContent;
+  preview.querySelector('h3').textContent=heading;
+  preview.querySelector('p').textContent=text;
+  code.textContent=['---','type: Section',ru?'title: Кеширование':'title: Caching','x-atlas-blocks:',
+    '  '+JSON.stringify(markdown)+':','    category: '+role.value,'    tone: '+tone.value,
+    '---','','### '+markdown,'',text].join('\n');
+  root.querySelector('[data-save]').href='data:text/markdown;charset=utf-8,'+encodeURIComponent(code.textContent+'\n');
+  copy.textContent=ru?'Копировать':'Copy';
+});
+copy.addEventListener('click',async()=>{
+  try {
+    await navigator.clipboard.writeText(code.textContent);
+    copy.textContent=ru?'Скопировано':'Copied';
+  } catch {
+    const range=document.createRange(), selection=window.getSelection();
+    range.selectNodeContents(code);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    copy.textContent=ru?'Выделено для копирования':'Selected for copying';
+  }
+});
+
+}
+mountWidget1(document.getElementById("widget-block"));
+});
+})();</script>
+
+</body></html>

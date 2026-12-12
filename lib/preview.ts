@@ -66,6 +66,7 @@ export interface TelegramPreviewActiveTurn {
   voiceReplyPreferred?: boolean;
   voiceReplyRequired?: boolean;
   guestQueryId?: string;
+  surface?: "private" | "group" | "guest";
 }
 
 export interface TelegramAssistantMessagePreviewHookEvent<TMessage> {
@@ -806,6 +807,7 @@ export function createTelegramAssistantPreviewRuntime<
   const model = createTelegramPreviewModel(deps);
   const { controller } = model;
   const suppressed = (turn: TelegramPreviewActiveTurn): boolean =>
+    turn.surface === "group" ||
     shouldSuppressPreviewForVoice(turn) ||
     shouldSuppressPreviewForGuestTurn(turn);
   return {

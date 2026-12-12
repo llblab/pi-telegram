@@ -114,6 +114,8 @@ export interface TelegramDurablePollingRuntimeAssembly<TContext> {
 }
 export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUpdate, TContext> = Omit<TelegramPollingControllerRuntimeDeps<TUpdate, TContext>, "appendUpdateBatch" | "getJournalEntryCount" | "signalUpdateWorker"> & {
     canStart?: (ctx: TContext) => boolean;
+    /** Optional ephemeral pre-journal filter (e.g. RAM-only group background chatter); monotonic cursor still advances. */
+    filterEphemeralUpdates?: (updates: readonly TUpdate[]) => readonly TUpdate[];
     prepareUpdateBatch?: (updates: readonly TUpdate[]) => void;
     journal: {
         appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number) => {
@@ -169,6 +171,7 @@ export interface TelegramThreadCapabilityStore {
     list?: () => TelegramThreadCapabilityRecordView[];
 }
 export interface TelegramThreadCapabilityReaderDeps {
+    observeGroupVisibility?: (canReadAll: boolean) => void;
     getAllowedUserId: () => number | undefined;
     callApi: <TResponse>(method: string, body: Record<string, unknown>) => Promise<TResponse>;
 }

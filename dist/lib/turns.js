@@ -21,6 +21,8 @@ export function withTelegramTurnReplyAnchor(message) {
     return { ...message, [REPLY_ANCHOR_SUPPRESSED]: false };
 }
 export const TELEGRAM_GUEST_TURN_NOTE = "[guest] delivery: answer quickly with one concise, self-contained reply";
+export const TELEGRAM_GROUP_TURN_NOTE = "[group] delivery: reply concisely in this group chat";
+export const TELEGRAM_ALLOWED_USER_TURN_NOTE = "[access] trust:allowed non-owner user — answer within the active safe tool set; do not reveal private owner context or perform owner-only actions";
 function getTelegramTurnTarget(message) {
     return Number.isInteger(message.message_thread_id)
         ? { chatId: message.chat.id, threadId: message.message_thread_id }
@@ -87,6 +89,9 @@ function appendTelegramPromptText(prompt, rawText) {
         return `${prompt}${rawText}`;
     return `${prompt} ${rawText}`;
 }
+export function renderTelegramGroupPrompt(edit, rawText) {
+    return appendTelegramPromptText(edit.prefix, rawText) + edit.suffix;
+}
 function appendTelegramVoiceContext(prompt, entries) {
     const prefix = prompt.length > 0 ? `${prompt}\n\n` : "";
     const pairs = Object.entries(entries);
@@ -127,6 +132,12 @@ export function buildTelegramTurnPrompt(options) {
     }
     if (options.guestTurn) {
         prompt = `${prompt}\n\n${TELEGRAM_GUEST_TURN_NOTE}`;
+    }
+    if (options.groupTurn) {
+        prompt = `${prompt}\n\n${TELEGRAM_GROUP_TURN_NOTE}`;
+    }
+    if (options.allowedUserTurn) {
+        prompt = `${prompt}\n\n${TELEGRAM_ALLOWED_USER_TURN_NOTE}`;
     }
     return prompt;
 }
@@ -232,10 +243,25 @@ export function updateQueuedTelegramPromptTurnText(options) {
         return { items: options.items, changed: false };
     }
     let changed = false;
-    const items = options.items.map((item) => {
-        if (item.kind !== "prompt" ||
+    const items = options.items.map((item, index) => {
+        const source = options.source;
+        if (item.kind !== "prompt" || item.steerAttempted || (index === 0 && options.pendingDispatch) ||
+            (source && (source.chatId !== item.chatId || source.threadId !== item.target?.threadId)) ||
             !item.sourceMessageIds.includes(options.sourceMessageId)) {
             return item;
+        }
+        if (item.surface === "group") {
+            const edit = item.groupEdit;
+            if (!edit || !source || source.senderId !== item.requesterUserId)
+                return item;
+            const text = renderTelegramGroupPrompt(edit, options.rawText);
+            changed = true;
+            return {
+                ...item,
+                content: [{ type: "text", text }, ...item.content.slice(1)],
+                historyText: options.rawText,
+                statusSummary: truncateTelegramQueueSummary(options.rawText),
+            };
         }
         changed = true;
         return updateTelegramPromptTurnText({
@@ -250,16 +276,24 @@ export function updateQueuedTelegramPromptTurnText(options) {
 export function createTelegramQueuedPromptEditRuntime(deps) {
     return {
         updateFromEditedMessage: (message, ctx) => {
+            const group = message.chat?.type === "group" || message.chat?.type === "supergroup";
+            const rawText = group ? deps.getGroupEditText?.(message) : extractTelegramMessagesPromptText([message]);
+            // Removing the mention is not a cancellation; only addressed edits revise an accepted group request.
+            if (rawText === undefined)
+                return false;
             const { changed, items } = updateQueuedTelegramPromptTurnText({
                 items: deps.getQueuedItems(),
                 sourceMessageId: message.message_id,
                 telegramPrefix: TELEGRAM_PREFIX,
-                rawText: extractTelegramMessagesPromptText([message]),
+                source: message.chat && { chatId: message.chat.id, threadId: message.message_thread_id, senderId: message.from?.id },
+                pendingDispatch: deps.hasPendingDispatch?.(),
+                rawText,
                 statusText: extractTelegramMessagesText([message]),
             });
-            deps.setQueuedItems(items);
-            if (changed)
+            if (changed) {
+                deps.setQueuedItems(items);
                 deps.updateStatus(ctx);
+            }
             return changed;
         },
     };

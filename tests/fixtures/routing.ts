@@ -58,6 +58,8 @@ export interface RouteHarnessOptions {
   menuActions?: Menu.TelegramMenuActionRuntime<TestContext, TestModel>;
   openQueueMenu?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["openQueueMenu"];
   openSettingsMenu?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["openSettingsMenu"];
+  accessControls?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["accessControls"];
+  answerGuestQuery?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["answerGuestQuery"];
   sendInteractiveMessage?: Routing.TelegramInboundRouteRuntimeDeps<
     TestMessage, TestCallbackQuery, TestContext, TestModel
   >["sendInteractiveMessage"];
@@ -89,6 +91,13 @@ export interface RouteHarnessOptions {
     TestContext,
     TestModel
   >["startGuestPlaceholder"];
+  startGroupPlaceholder?: Routing.TelegramInboundRouteRuntimeDeps<
+    TestMessage,
+    TestCallbackQuery,
+    TestContext,
+    TestModel
+  >["startGroupPlaceholder"];
+  dismissGroupPlaceholder?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["dismissGroupPlaceholder"];
   deleteMessage?: Routing.TelegramInboundRouteRuntimeDeps<
     TestMessage,
     TestCallbackQuery,
@@ -297,6 +306,7 @@ export function createRouteHarness(options: RouteHarnessOptions = {}) {
     menuActions: options.menuActions ?? menuActions,
     openQueueMenu: options.openQueueMenu ?? (async () => undefined),
     openSettingsMenu: options.openSettingsMenu,
+    accessControls: options.accessControls,
     queueMenuCallbackHandler: async () => false,
     inboundHandlerRuntime: {
       process:
@@ -313,15 +323,18 @@ export function createRouteHarness(options: RouteHarnessOptions = {}) {
     buttonActionStore,
     invokeBoundButtonAction: options.invokeBoundButtonAction,
     updateStatus: () => events.push("status"),
+    notifyRoutingHold: (_ctx, message) => events.push(`notice:${message}`),
     dispatchNextQueuedTelegramTurn: options.dispatchNextQueuedTelegramTurn ?? queueBinding?.dispatchNext ?? (() => events.push("dispatch")),
     requestNextDispatchAnnouncement: options.requestNextDispatchAnnouncement ?? queueBinding?.requestNextDispatchAnnouncement,
     cancelNextDispatchAnnouncement: options.cancelNextDispatchAnnouncement ?? queueBinding?.cancelNextDispatchAnnouncement,
     answerCallbackQuery: async (_id, text) => {
       if (text) events.push(`answer:${text}`);
     },
-    answerGuestQuery: async () => undefined,
+    answerGuestQuery: options.answerGuestQuery ?? (async () => undefined),
     answerGuestQueryForInlineMessage: options.answerGuestQueryForInlineMessage,
     startGuestPlaceholder: options.startGuestPlaceholder,
+    startGroupPlaceholder: options.startGroupPlaceholder,
+    dismissGroupPlaceholder: options.dismissGroupPlaceholder,
     editMessageReplyMarkup: options.editMessageReplyMarkup,
     editSelectionMessage: options.editSelectionMessage,
     editInteractiveMessage: options.editInteractiveMessage,

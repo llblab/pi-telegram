@@ -252,6 +252,7 @@ export interface TelegramBridgeStatusLineState {
     inboundWorker?: TelegramBridgeInboundWorkerState;
     lastUpdateId?: number;
     activeSourceMessageIds?: number[];
+    hasActiveTurn?: boolean;
     pendingDispatch: boolean;
     compactionInProgress: boolean;
     activeToolExecutions: number;

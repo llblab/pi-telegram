@@ -850,6 +850,7 @@ export interface TelegramRenderedMessageRuntimeDeps<TReplyMarkup> {
     options?: { mode?: TelegramRenderMode },
   ) => TelegramRenderedChunk[];
   replyTransport: TelegramReplyTransport<TReplyMarkup>;
+  editMessage?: TelegramReplyDeliveryDeps<TReplyMarkup>["editMessage"];
   recordOwnership?: TelegramReplyOwnershipRecorder["record"];
   getAssistantRenderingMode?: () => TelegramAssistantRenderingMode;
   sendRichMessage: (
@@ -869,8 +870,18 @@ export interface TelegramRenderedMessageRuntime<TReplyMarkup> {
     chatId: number,
     replyToMessageId: number | undefined,
     markdown: string,
-    options?: TelegramReplyTargetOptions & { replyMarkup?: TReplyMarkup },
+    options?: TelegramReplyTargetOptions & {
+      replyMarkup?: TReplyMarkup;
+      placeholder?: { messageId: number; onReplaced(): void };
+    },
   ) => Promise<number | undefined>;
+  editGroupPlaceholderReply: (
+    chatId: number,
+    placeholderMessageId: number,
+    replyToMessageId: number | undefined,
+    markdown: string,
+    options?: TelegramReplyTargetOptions & { replyMarkup?: TReplyMarkup; onReplaced?: () => void },
+  ) => Promise<boolean>;
   editInteractiveMessage: (
     chatId: number,
     messageId: number,
@@ -927,6 +938,7 @@ export function createTelegramRenderedMessageDeliveryRuntime<TReplyMarkup>(
       renderTelegramMessage:
         deps.renderTelegramMessage ?? renderTelegramMessage,
       replyTransport,
+      editMessage: deps.editMessage,
       recordOwnership: deps.recordOwnership,
       getAssistantRenderingMode: deps.getAssistantRenderingMode,
       sendRichMessage: deps.sendRichMessage,
@@ -937,7 +949,7 @@ export function createTelegramRenderedMessageDeliveryRuntime<TReplyMarkup>(
 export function createTelegramRenderedMessageRuntime<TReplyMarkup>(
   deps: TelegramRenderedMessageRuntimeDeps<TReplyMarkup>,
 ): TelegramRenderedMessageRuntime<TReplyMarkup> {
-  return {
+  const runtime: TelegramRenderedMessageRuntime<TReplyMarkup> = {
     sendTextReply: async (chatId, replyToMessageId, text, options) => {
       return sendTelegramPlainReply(
         text,
@@ -959,6 +971,12 @@ export function createTelegramRenderedMessageRuntime<TReplyMarkup>(
         ...options,
         target: options?.target && { ...options.target },
       };
+      // Run after outbound transforms. A known edit rejection reuses the same transformed answer.
+      const placeholder = options.placeholder;
+      if (placeholder && await runtime.editGroupPlaceholderReply(
+        chatId, placeholder.messageId, replyToMessageId, markdown,
+        { ...options, onReplaced: placeholder.onReplaced },
+      )) return placeholder.messageId;
       const renderingMode = deps.getAssistantRenderingMode?.() ?? "rich";
       if (renderingMode === "html") {
         return deps.replyTransport.sendRenderedChunks(
@@ -982,6 +1000,130 @@ export function createTelegramRenderedMessageRuntime<TReplyMarkup>(
         },
         options,
       );
+    },
+    editGroupPlaceholderReply: async (
+      chatId,
+      placeholderMessageId,
+      replyToMessageId,
+      markdown,
+      options,
+    ) => {
+      options = {
+        ...options,
+        target: options?.target && { ...options.target },
+      };
+      const assertAuthority = options.assertAuthority;
+      assertTelegramApiCallAuthority(assertAuthority, false);
+      assertTelegramInlineKeyboardCallbackData(options.replyMarkup);
+      const renderingMode = deps.getAssistantRenderingMode?.() ?? "rich";
+      const threadParams = options.target
+        ? getTelegramTargetThreadParams(options.target)
+        : {};
+      if (renderingMode === "html") {
+        const chunks = deps.renderTelegramMessage(markdown, { mode: "markdown" });
+        const first = chunks[0];
+        if (!first) return false;
+        const singleChunk = chunks.length === 1;
+        try {
+          if (deps.editMessage) {
+            await deps.editMessage(
+              {
+                chat_id: chatId,
+                message_id: placeholderMessageId,
+                ...threadParams,
+                text: first.text,
+                ...(first.parseMode ? { parse_mode: first.parseMode } : {}),
+                ...(singleChunk && options.replyMarkup !== undefined
+                  ? { reply_markup: options.replyMarkup }
+                  : {}),
+              },
+              assertAuthority ? { assertAuthority } : undefined,
+            );
+          } else {
+            await deps.replyTransport.editRenderedMessage(
+              chatId,
+              placeholderMessageId,
+              [first],
+              {
+                target: options.target,
+                assertAuthority,
+                ...(singleChunk && options.replyMarkup !== undefined
+                  ? { replyMarkup: options.replyMarkup }
+                  : {}),
+              },
+            );
+          }
+        } catch (error) {
+          if (
+            error instanceof TelegramApiAuthorityError ||
+            isTelegramApiCommitUnknownError(error)
+          ) {
+            throw error;
+          }
+          return false;
+        }
+        options.onReplaced?.();
+        assertTelegramApiCallAuthority(assertAuthority, true);
+        if (!singleChunk) {
+          await deps.replyTransport.sendRenderedChunks(
+            chatId,
+            chunks.slice(1),
+            {
+              replyMarkup: options.replyMarkup,
+              target: options.target,
+              replyToMessageId,
+              assertAuthority,
+            },
+          );
+        }
+        return true;
+      }
+      const chunks = splitTelegramNativeMarkdown(markdown);
+      const first = chunks[0];
+      if (!first) return false;
+      const singleChunk = chunks.length === 1;
+      if (!deps.editMessage) return false;
+      try {
+        await deps.editMessage(
+          {
+            chat_id: chatId,
+            message_id: placeholderMessageId,
+            ...threadParams,
+            rich_message: { markdown: first },
+            ...(singleChunk && options.replyMarkup !== undefined
+              ? { reply_markup: options.replyMarkup }
+              : {}),
+          },
+          assertAuthority ? { assertAuthority } : undefined,
+        );
+      } catch (error) {
+        if (
+          error instanceof TelegramApiAuthorityError ||
+          isTelegramApiCommitUnknownError(error)
+        ) {
+          throw error;
+        }
+        return false;
+      }
+      options.onReplaced?.();
+      assertTelegramApiCallAuthority(assertAuthority, true);
+      if (!singleChunk) {
+        await sendTelegramNativeMarkdownReply(
+          chatId,
+          replyToMessageId,
+          chunks.slice(1).join("\n\n"),
+          {
+            recordOwnership: deps.recordOwnership,
+            sendRichMessage: deps.sendRichMessage,
+          },
+          {
+            replyMarkup: options.replyMarkup,
+            target: options.target,
+            assertAuthority,
+          },
+        );
+      }
+      return true;
     },
     editInteractiveMessage: async (
       chatId,
@@ -1035,6 +1177,7 @@ export function createTelegramRenderedMessageRuntime<TReplyMarkup>(
         options,
       ),
   };
+  return runtime;
 }
 
 /**
@@ -1309,6 +1452,185 @@ export function createTelegramGuestPlaceholderRuntime(
       } catch (error) {
         deps.recordRuntimeEvent?.("guest", error, {
           phase: "guest-placeholder-dismiss",
+        });
+      }
+    },
+  };
+}
+
+export interface TelegramGroupPlaceholderRuntimeDeps {
+  editMessageText: (
+    body: {
+      chat_id: number;
+      message_id: number;
+      message_thread_id?: number;
+      text: string;
+      parse_mode?: "HTML";
+    },
+    options?: Pick<TelegramApiCallOptions, "assertAuthority">,
+  ) => Promise<unknown>;
+  deleteMessage?: (chatId: number, messageId: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
+  intervalMs?: number;
+  minMs?: number;
+  maxMs?: number;
+  now?: () => number;
+  setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  recordRuntimeEvent?: (
+    category: string,
+    error: unknown,
+    details?: Record<string, unknown>,
+  ) => void;
+}
+
+export interface TelegramGroupPlaceholderRuntime {
+  start: (chatId: number, messageId: number, target?: TelegramTarget) => void;
+  stop: (chatId: number, messageId: number) => Promise<void>;
+  stopAll: () => void;
+  dismiss: (chatId: number, messageId: number, isCurrent?: () => boolean) => Promise<void>;
+}
+
+/**
+ * Rotates a group reply-anchored working placeholder (`🌎`/`🌍`/`🌏`) until final
+ * answer replacement stops it, matching Guest Mode placeholder bounds and backoff.
+ */
+export function createTelegramGroupPlaceholderRuntime(
+  deps: TelegramGroupPlaceholderRuntimeDeps,
+): TelegramGroupPlaceholderRuntime {
+  const intervalMs = deps.intervalMs ?? TELEGRAM_GUEST_PLACEHOLDER_FRAME_MS;
+  const minMs = deps.minMs ?? TELEGRAM_GUEST_PLACEHOLDER_MIN_MS;
+  const maxMs = deps.maxMs ?? TELEGRAM_GUEST_PLACEHOLDER_MAX_MS;
+  const now = deps.now ?? Date.now;
+  const setTimer =
+    deps.setTimer ??
+    ((callback: () => void, ms: number): ReturnType<typeof setTimeout> =>
+      setTimeout(callback, ms));
+  const clearTimer =
+    deps.clearTimer ??
+    ((timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer));
+  const sessions = new Map<string, TelegramGuestPlaceholderSession>();
+
+  const sessionKey = (chatId: number, messageId: number): string =>
+    `${chatId}:${messageId}`;
+
+  const scheduleFrame = (
+    chatId: number,
+    messageId: number,
+    target: TelegramTarget | undefined,
+    session: TelegramGuestPlaceholderSession,
+    delayMs: number,
+  ): void => {
+    if (session.stopped) return;
+    const elapsedMs = now() - session.startedAtMs;
+    const frameCount = TELEGRAM_GUEST_PLACEHOLDER_FRAMES.length;
+    const cycleComplete =
+      session.step > 0 && session.step % frameCount === frameCount - 1;
+    if ((cycleComplete && elapsedMs >= minMs) || elapsedMs + delayMs > maxMs) {
+      session.finished = true;
+      sessions.delete(sessionKey(chatId, messageId));
+      return;
+    }
+    const timer = setTimer(() => {
+      session.timer = undefined;
+      runFrame(chatId, messageId, target, session);
+    }, delayMs);
+    timer.unref?.();
+    session.timer = timer;
+  };
+
+  const runFrame = (
+    chatId: number,
+    messageId: number,
+    target: TelegramTarget | undefined,
+    session: TelegramGuestPlaceholderSession,
+  ): void => {
+    if (session.stopped) return;
+    session.step += 1;
+    let nextDelayMs = intervalMs;
+    session.inflight = (async () => {
+      try {
+        await deps.editMessageText({
+          chat_id: chatId,
+          message_id: messageId,
+          ...(target ? getTelegramTargetThreadParams(target) : {}),
+          text: buildTelegramGuestPlaceholderFrame(session.step),
+          parse_mode: "HTML",
+        }, { assertAuthority() {
+          if (session.stopped || sessions.get(sessionKey(chatId, messageId)) !== session)
+            throw new TelegramApiAuthorityError(false);
+        } });
+      } catch (error) {
+        nextDelayMs = getTelegramGuestPlaceholderRetryDelayMs(
+          error,
+          intervalMs,
+        );
+        deps.recordRuntimeEvent?.("group", error, {
+          phase: "group-placeholder-edit",
+          chatId,
+          messageId,
+          retryAfterMs: nextDelayMs,
+        });
+      } finally {
+        session.inflight = undefined;
+        scheduleFrame(chatId, messageId, target, session, nextDelayMs);
+      }
+    })();
+  };
+
+  const stop = async (chatId: number, messageId: number): Promise<void> => {
+    const key = sessionKey(chatId, messageId);
+    const session = sessions.get(key);
+    if (!session) return;
+    sessions.delete(key);
+    session.stopped = true;
+    if (session.timer !== undefined) {
+      clearTimer(session.timer);
+      session.timer = undefined;
+    }
+    try {
+      await session.inflight;
+    } catch {
+      // Frame failures are recorded as diagnostics; stopping stays fail-open.
+    }
+  };
+
+  return {
+    start(chatId, messageId, target) {
+      const key = sessionKey(chatId, messageId);
+      const existing = sessions.get(key);
+      if (existing) {
+        existing.stopped = true;
+        if (existing.timer !== undefined) clearTimer(existing.timer);
+      }
+      const session: TelegramGuestPlaceholderSession = {
+        step: 0,
+        stopped: false,
+        startedAtMs: now(),
+        finished: false,
+      };
+      sessions.set(key, session);
+      scheduleFrame(chatId, messageId, target, session, intervalMs);
+    },
+    stop,
+    stopAll() {
+      for (const session of sessions.values()) {
+        session.stopped = true;
+        if (session.timer !== undefined) clearTimer(session.timer);
+      }
+      sessions.clear();
+    },
+    async dismiss(chatId, messageId, isCurrent = () => true) {
+      await stop(chatId, messageId);
+      if (!deps.deleteMessage || !isCurrent()) return;
+      try {
+        await deps.deleteMessage(chatId, messageId, {
+          assertAuthority() { if (!isCurrent()) throw new TelegramApiAuthorityError(false); },
+        });
+      } catch (error) {
+        deps.recordRuntimeEvent?.("group", error, {
+          phase: "group-placeholder-dismiss",
+          chatId,
+          messageId,
         });
       }
     },

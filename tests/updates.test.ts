@@ -1464,7 +1464,7 @@ test("Reaction sender admission precedes private/group ownership lookup, forward
       for (const scenario of cases) {
         const events: string[] = [];
         const reaction = {
-          chat: { id: 7, type: chatType }, user: scenario.user,
+          chat: { id: chatType === "private" ? 7 : -7, type: chatType }, user: scenario.user,
           ...(scenario.actor_chat ? { actor_chat: scenario.actor_chat } : {}),
           message_id: 10, old_reaction: [], new_reaction: [{ type: "emoji" as const, emoji: "👎" }],
         };
@@ -1485,7 +1485,8 @@ test("Reaction sender admission precedes private/group ownership lookup, forward
           assert.equal(events.filter((event) => event === "forward").length, 1, label);
           assert.equal(events.includes("apply"), false, label);
         } else {
-          assert.deepEqual(events.slice(-3), ["media", "text", "apply"], label);
+          assert.deepEqual(events.filter(e => ["media", "text", "apply"].includes(e)),
+            chatType === "private" ? ["media", "text", "apply"] : ["apply"], label);
           assert.equal(events.includes("forward"), false, label);
         }
       }
@@ -4444,6 +4445,28 @@ test("Registry is shared across import paths via globalThis", () => {
   const fromHelper = getTelegramUpdateHandlerRegistry();
   const fromGlobal = getGlobalRegistry();
   assert.equal(fromHelper, fromGlobal);
+  clearGlobalRegistry();
+});
+
+test("Raw handler group interest controls retention and dispatch without losing callbacks", async () => {
+  clearGlobalRegistry();
+  const registry = getTelegramUpdateHandlerRegistry();
+  const events: string[] = [];
+  const off = registerTelegramUpdateHandler(() => { events.push("callbacks"); }, { groupChatIds: [] });
+  const ids = [-12];
+  const scoped = registerTelegramUpdateHandler(() => { events.push("group"); }, { groupChatIds: ids });
+  ids.push(-13);
+  assert.equal(registry.wantsGroupMessages?.(-12), true);
+  assert.equal(registry.wantsGroupMessages?.(-13), false);
+  await registry.dispatch({ edited_message: { chat: { id: -12, type: "group" } } });
+  await registry.dispatch({ message: { chat: { id: -13, type: "supergroup" } } });
+  await registry.dispatch({ callback_query: { message: { chat: { id: -13, type: "group" } } } });
+  assert.deepEqual(events, ["group", "callbacks", "group"]);
+  const all = registerTelegramUpdateHandler(() => {});
+  assert.equal(registry.wantsGroupMessages?.(-13), true);
+  all(); scoped();
+  assert.equal(registry.wantsGroupMessages?.(-12), false);
+  off();
   clearGlobalRegistry();
 });
 
@@ -9406,4 +9429,121 @@ test("Only an untouched, unexpired chooser clock with a recorded chooser is revi
     "a clock without a recorded chooser has nothing to revive");
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "queued", routingInput: waiting }, 2_000), false);
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending" }, 2_000), false);
+});
+
+test("evaluateTelegramUpdateAccess classifies private, group, guest, and callback updates", () => {
+  const access = {
+    allowUsers: [{ userId: 42, scope: "all" as const, addedAtMs: 1 }],
+    denyUsers: [{ userId: 99, addedAtMs: 2 }],
+    groups: [{ chatId: -1001, enabled: true, members: "allowlist" as const }],
+  };
+  assert.deepEqual(
+    Updates.evaluateTelegramUpdateAccess(
+      { message: { message_id: 1, chat: { id: -1001, type: "supergroup" }, from: { id: 42, is_bot: false } } },
+      7,
+      access,
+    ),
+    { kind: "allow", role: "allowed" },
+  );
+  assert.deepEqual(
+    Updates.evaluateTelegramUpdateAccess(
+      { message: { message_id: 2, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false } } },
+      7,
+      access,
+    ),
+    { kind: "deny", reason: "private-owner-only", silent: false },
+  );
+  assert.deepEqual(
+    Updates.evaluateTelegramUpdateAccess(
+      { guest_message: { guest_query_id: "g1", chat: { id: -2002, type: "supergroup" }, from: { id: 99, is_bot: false }, text: "blocked" } },
+      7,
+      access,
+    ),
+    { kind: "deny", reason: "denied-user", silent: false },
+  );
+  assert.deepEqual(
+    Updates.evaluateTelegramUpdateAccess(
+      { callback_query: { id: "c1", from: { id: 7, is_bot: false }, message: { message_id: 3, chat: { id: -1001, type: "supergroup" } } } },
+      7,
+      access,
+    ),
+    { kind: "allow", role: "owner" },
+  );
+});
+
+test("buildTelegramUpdateExecutionPlanFromUpdate enforces profile access across guest, group, and private surfaces", () => {
+  const access = {
+    allowUsers: [
+      { userId: 42, scope: "all" as const, addedAtMs: 1 },
+      { userId: 43, scope: "guest" as const, addedAtMs: 1 },
+      { userId: 99, scope: "all" as const, addedAtMs: 1 },
+    ],
+    denyUsers: [{ userId: 99, addedAtMs: 2 }],
+    groups: [
+      { chatId: -1001, enabled: true, members: "allowlist" as const },
+      { chatId: -1002, enabled: false, members: "all-except-denied" as const },
+    ],
+  };
+
+  // Allowlisted user admitted in Guest Mode
+  const guestAllowed = buildTelegramUpdateExecutionPlanFromUpdate(
+    { guest_message: { guest_query_id: "g1", chat: { id: -500, type: "supergroup" }, from: { id: 43, is_bot: false }, text: "hi" } },
+    7,
+    access,
+  );
+  assert.equal(guestAllowed.kind, "guest");
+  assert.equal(guestAllowed.shouldDeny, false);
+
+  // Blocked user denied in Guest Mode even if allowlisted
+  const guestDenied = buildTelegramUpdateExecutionPlanFromUpdate(
+    { guest_message: { guest_query_id: "g2", chat: { id: -500, type: "supergroup" }, from: { id: 99, is_bot: false }, text: "hi" } },
+    7,
+    access,
+  );
+  assert.equal(guestDenied.kind, "guest");
+  assert.equal(guestDenied.shouldDeny, true);
+
+  // Allowlisted user in enabled group admitted for messages and callbacks
+  const groupMsg = buildTelegramUpdateExecutionPlanFromUpdate(
+    { message: { message_id: 1, chat: { id: -1001, type: "supergroup" }, from: { id: 42, is_bot: false } } },
+    7,
+    access,
+  );
+  assert.equal(groupMsg.kind, "message");
+  assert.equal(groupMsg.shouldDeny, false);
+
+  const groupCb = buildTelegramUpdateExecutionPlanFromUpdate(
+    { callback_query: { id: "cb1", from: { id: 42, is_bot: false }, message: { message_id: 2, chat: { id: -1001, type: "supergroup" } } } },
+    7,
+    access,
+  );
+  assert.equal(groupCb.kind, "callback");
+  assert.equal(groupCb.shouldDeny, false);
+
+  // Unauthorized/wrong-scope/disabled-group chatter is silently ignored
+  assert.equal(
+    buildTelegramUpdateExecutionPlanFromUpdate(
+      { message: { message_id: 3, chat: { id: -1001, type: "supergroup" }, from: { id: 43, is_bot: false } } },
+      7,
+      access,
+    ).kind,
+    "ignore",
+  );
+  assert.equal(
+    buildTelegramUpdateExecutionPlanFromUpdate(
+      { message: { message_id: 4, chat: { id: -1002, type: "supergroup" }, from: { id: 42, is_bot: false } } },
+      7,
+      access,
+    ).kind,
+    "ignore",
+  );
+
+  // Allowlisted user NEVER gains private DM access
+  const privateDenied = buildTelegramUpdateExecutionPlanFromUpdate(
+    { message: { message_id: 5, chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false } } },
+    7,
+    access,
+  );
+  assert.equal(privateDenied.kind, "message");
+  assert.equal(privateDenied.shouldDeny, true);
 });

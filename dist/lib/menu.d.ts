@@ -49,7 +49,7 @@ export interface TelegramMenuCallbackRuntimeDeps<TContext, TModel extends MenuMo
     updateSettingsMenuMessage?: (state: TelegramModelMenuState<TModel>, ctx: TContext) => Promise<void>;
     answerCallbackQuery: (callbackQueryId: string, text?: string) => Promise<void>;
     isIdle: (ctx: TContext) => boolean;
-    hasAbortHandler: () => boolean;
+    hasAbortHandler: (ctx: TContext) => boolean;
     hasActiveToolExecutions: () => boolean;
     persistScopedModelPatterns?: (patterns: string[], ctx: TContext) => Promise<void>;
     setModel: (model: TModel) => Promise<boolean>;

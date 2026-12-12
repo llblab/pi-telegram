@@ -17,25 +17,25 @@ export const TELEGRAM_DISCONNECTED_CONTEXT_MESSAGE =
 
 const LOCAL_SYSTEM_PROMPT_SUFFIX = `
 
-${TELEGRAM_CONNECTED_CONTEXT_MESSAGE} For Telegram work, consult bundled Skills in routing order: \`telegram-bridge\` for the transport and turn protocol, \`show-me\` when a user needs a truthful visual explanation of work or behavior, \`generated-control-surface\` when contextual controls materially shorten feedback, then \`generative-apps\` when the interaction warrants a reusable deterministic app. Load a Skill only if its instructions are not already present in the current context. Do not use Telegram-specific features from unrelated local/TUI prompts.`;
+${TELEGRAM_CONNECTED_CONTEXT_MESSAGE} For Telegram work, consult available Skills in routing order: \`telegram-bridge\` for the transport and turn protocol, including contextual controls when they materially shorten feedback, \`semantic-atlas\` if available for explanations, diagrams, offline HTML and editable atlases, then \`generative-apps\` when the interaction warrants a reusable deterministic app. Load a Skill only if its instructions are not already present in the current context. Do not use Telegram-specific features from unrelated local/TUI prompts.`;
 
 const TELEGRAM_TURN_ORIGIN = "The current user message came from Telegram.";
 const TELEGRAM_TURN_SYSTEM_PROMPT_SUFFIX = `
 
-[tg-turn] ${TELEGRAM_TURN_ORIGIN} Follow the applicable bundled Telegram Skills in routing order; load only missing instructions.`;
+[tg-turn] ${TELEGRAM_TURN_ORIGIN} Follow the applicable Skills in routing order; load only missing instructions.`;
 
 export const TELEGRAM_ATTACH_PROMPT_SNIPPET =
   "Queue files for the active Telegram reply; outside Telegram turns, send files directly to Telegram.";
 export const TELEGRAM_ATTACH_PROMPT_GUIDELINES = [
   "When handling a [telegram] message and the user asked for a file or generated artifact, call telegram_attach with the local path instead of only mentioning the path in text.",
   "When a local/TUI user explicitly asks to send a generated file to Telegram, telegram_attach can deliver it to the paired/default Telegram chat even without an active Telegram turn.",
-  "For an explicit thread target, provide chat_id plus thread_id; registered multi-instance followers default to their assigned thread target.",
+  "For an explicit thread target, provide chat_id plus thread_id; registered multi-instance followers default to their assigned thread target. A chat_id is a destination request, not authority: it must resolve to the paired owner DM, an active registered Thread, an enabled group, or profiles.<name>.delivery.chatIds, and a thread_id must name an exact active private Thread or a forum topic in an enabled group.",
 ] as const;
 export const TELEGRAM_MESSAGE_PROMPT_SNIPPET =
   "Send direct Telegram Markdown text when the user explicitly asks for Telegram delivery to a concrete chat, channel, or live Pi Thread outside the normal reply flow.";
 export const TELEGRAM_MESSAGE_PROMPT_GUIDELINES = [
   "Use telegram_message only when the user explicitly asks to send a message to Telegram from the local/TUI side, or names a concrete Telegram delivery target.",
-  "For an explicitly requested channel post, pass its exact numeric id or public @username as chat_id; no local channel registry is required, and Telegram remains the authority on the bot's posting permission.",
+  "For an explicitly requested channel post, pass its exact numeric id or public @username as chat_id. Channel posting requires that exact target in profiles.<name>.delivery.channels; anything else is refused before Telegram is called, so extend that list instead of guessing another identifier.",
   "For an explicitly requested channel media post, pass one local .jpg/.jpeg/.png/.webp photo or .mp4 video as media; the text becomes its caption (max 1024 characters), and albums or other media types are rejected.",
   "For a live Pi thread target, provide thread as its case-insensitive name or numeric id; the bridge sends visibly and admits one attributed turn to that live instance. Unknown, ambiguous, same, or offline targets fail before sending.",
   "Add buttons by embedding the same telegram_button HTML comments used in normal Telegram replies; Telegram does not support standalone buttons.",
@@ -58,6 +58,7 @@ const TELEGRAM_MODEL_CONTEXT_TOOL_NAMES = new Set([
   "telegram_channel_post_list",
   "telegram_channel_post",
   "telegram_channel_posts",
+  "telegram_group_history",
   "telegram_message",
 ]);
 const TELEGRAM_MODEL_CONTEXT_MEMORY_KEY = Symbol.for(

@@ -14,11 +14,13 @@ Living index of project documentation in `/docs`.
 - [activity.md](./activity.md) — Normalized Pi lifecycle API for extension-owned reasoning, intermediate prose, tool activity, source identity, delivery contexts, and consumer policy examples
 - [../.agents/skills/telegram-bot/SKILL.md](../.agents/skills/telegram-bot/SKILL.md) — Agent-facing Telegram Bot API lookup skill backed by a local full Bot API reference
 - [../.agents/skills/domain-dag/SKILL.md](../.agents/skills/domain-dag/SKILL.md) — Project-local Domain DAG architecture skill and validator guidance
-- [../skills/show-me/SKILL.md](../skills/show-me/SKILL.md) — Portable visual-explanation skill with Telegram phone-width Markdown and self-contained browser-artifact guidance
-- [command-templates.md](./command-templates.md) — Portable command-template standard core
+- [../vendor/semantic-atlas/SKILL.md](../vendor/semantic-atlas/SKILL.md) — Portable explanations, offline HTML and editable atlases; [discovery and filtering](./public-api.md#semantic-atlas-discovery)
+- [command-templates.md](./command-templates.md) — Bridge adapters and the portable execution standard
+- [Agent Experience](../.agents/skills/agent-experience/references/standard.md) — Portable AX presentation profile for operator and agent output; see [public API](./public-api.md) for the local status command
 - [inbound.md](./inbound.md) — Local `pi-telegram` inbound text/media handler bus, programmatic inbound handlers, registered STT provider fallbacks, legacy `attachmentHandlers` compatibility, placeholders, and fallbacks
 - [outbound.md](./outbound.md) — Local `pi-telegram` outbound-handler config, text/voice/button behavior, single-artifact Rich results, voice synthesis provider fallback priority, artifact outputs, and callback routing
 - [compact-matrix-literal.md](./compact-matrix-literal.md) — Adaptive Button Literal / CML v4 standard for strict JSON objects, positional cells with disabled state, optional element commas, mixed bounded-depth matrices, atomic parsing, and renderer-owned width policy
+- [generated-control-surface.md](./generated-control-surface.md) — Ephemeral prompt controls in Telegram Bridge
 - [generative-apps.md](./generative-apps.md) — Generative Apps runtime and wire contract for managed `.mjs` identity, inference-bypass bindings, persistent state timelines, bounded adapters, replacement, and lifecycle; agent operation lives in the bundled `generative-apps` Skill
 - [callback-namespaces.md](./callback-namespaces.md) — Shared Telegram `callback_data` namespace standard for layered extensions
 - [updates.md](./updates.md) — Update classification and runtime handler registry that lets layered extensions observe and consume Telegram updates without owning their own polling connection

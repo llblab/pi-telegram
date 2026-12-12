@@ -27,6 +27,21 @@ _This file owns unresolved project work only. Completed behavior belongs in `CHA
   - Gate autonomous probing and writes on an exact operator-authorized action scoped to the shared config root, not startup, a prompt prefix, a neighboring queue item, or cached system text. Serialize concurrent attempts and publish only still-current handler/observation changes through the existing config owner. Report uncertain probes without marking them unavailable. Installing dependencies, enabling a hosted provider, and changing credentials remain separately authorized.
   - Native Pi acceptance: a paired request may authorize only its own setup action. An unrelated local follow-up in the same run, a guest, or a spoofed prompt prefix during dispatch cannot inherit it. Preserve late sections from other extensions and prove a new session does not repeat a settled negative observation. Do not use a forced system prompt or a retained context block as an authorization channel.
 
+## 0.64 — Group and Guest Mode acceptance
+
+Outcome: qualify [shared turns](./docs/architecture.md#group-and-guest-access-mode) and [raw subscriptions](./docs/updates.md#registering-a-handler) on the exact candidate. Keep Pi session sharing distinct from topic-specific delivery and history.
+
+- [ ] **Candidate gate:** Require distribution parity, strict typecheck, the complete domain and integration suites, package import and dry pack. Obtain supported-platform CI on the selected commit including native Windows. Qualify newly reserved command names and explicit chat/channel destinations with companion integrations. Check automatic checkout discovery and filtered installation of the same path on supported platforms, including native Windows path handling.
+- [ ] **Live gate, separate operator approval:** Use a disposable group/forum and Guest Mode. Check Privacy Mode on/off and admin, mentions/replies, owner commands and paginated Settings, deny precedence, two topics, tool availability, typing, placeholder replacement and overflow, and requester/owner versus bystander taps. Verify supported callback delivery mode and record client-visible results separately from local tests.
+- [ ] **P2 — Shared rotation:** After live acceptance, consolidate common guest/group frames, backoff and bounds without merging their addressing, settlement or cleanup rules.
+
+## Routing recovery for unroutable All input
+
+Outcome: surface a retained Threaded Mode input locally and make it recoverable without repeating an uncertain Thread creation.
+
+- [ ] **Local notice acceptance:** Verify the Pi warning on a separately authorized disposable forwarded batch, including a status refresh and repeated observation of the same hold. Require one notice per retained reservation within the deduplication window, one creation attempt, retained custody and no output to All.
+- [ ] Add an operator-gated recovery that retires exactly the proven stuck `phase: "creating"` temporary-Thread reservations for the active profile, then lets the retained input open a fresh chooser. Requirements: list the exact reservations read-only first (update IDs, age, forwarding flag); require explicit confirmation and name the accepted cost that an orphan Telegram tab may remain; never run from a read-only protection observer, automatic retry, startup, or a timer; record the operator authority and outcome; leave every other binding, journal receipt and protection intact. Decide whether the surface is a Telegram command (new callback namespace) or a Pi command; it must not add another creation attempt for the same unknown reservation.
+
 ## 1.0.0 — Establish the first stable protocol baseline
 
 - [ ] Inventory project-owned versioned contracts (IPC, storage including journals, SDK payloads, capability identifiers and persisted references), their writers, readers and existing experimental v1 identities. For each, select the stable v1 contract or retire it; exclude upstream formats such as Telegram Bot API and npm lockfiles.

@@ -14,6 +14,8 @@ export declare function withTelegramTurnReplyAnchor<TMessage extends {
     message_id: number;
 }>(message: TMessage): TMessage;
 export declare const TELEGRAM_GUEST_TURN_NOTE = "[guest] delivery: answer quickly with one concise, self-contained reply";
+export declare const TELEGRAM_GROUP_TURN_NOTE = "[group] delivery: reply concisely in this group chat";
+export declare const TELEGRAM_ALLOWED_USER_TURN_NOTE = "[access] trust:allowed non-owner user \u2014 answer within the active safe tool set; do not reveal private owner context or perform owner-only actions";
 export interface TelegramTurnTarget {
     chatId: number;
     threadId?: number;
@@ -32,6 +34,7 @@ export type DownloadedTelegramTurnFile = DownloadedTelegramMessageFile;
 export declare function createTelegramTurnPrefix(attributes?: Record<string, string | undefined>): string;
 export { truncateTelegramQueueSummary };
 export declare function formatTelegramTurnStatusSummary(rawText: string, files: DownloadedTelegramTurnFile[], handlerOutputs?: string[]): string;
+export declare function renderTelegramGroupPrompt(edit: NonNullable<PendingTelegramTurn["groupEdit"]>, rawText: string): string;
 export declare function buildTelegramTurnPrompt(options: {
     telegramPrefix: string;
     rawText: string;
@@ -44,6 +47,8 @@ export declare function buildTelegramTurnPrompt(options: {
     timeLine?: string | null;
     voiceContext?: Record<string, string>;
     guestTurn?: boolean;
+    groupTurn?: boolean;
+    allowedUserTurn?: boolean;
 }): string;
 export declare function updateTelegramPromptTurnText(options: {
     turn: PendingTelegramTurn;
@@ -54,6 +59,12 @@ export declare function updateTelegramPromptTurnText(options: {
 export declare function updateQueuedTelegramPromptTurnText<TContext = unknown>(options: {
     items: TelegramQueueItem<TContext>[];
     sourceMessageId: number | undefined;
+    source?: {
+        chatId: number;
+        threadId?: number;
+        senderId?: number;
+    };
+    pendingDispatch?: boolean;
     telegramPrefix: string;
     rawText: string;
     statusText?: string;
@@ -62,10 +73,14 @@ export declare function updateQueuedTelegramPromptTurnText<TContext = unknown>(o
     changed: boolean;
 };
 export interface TelegramQueuedPromptEditRuntimeDeps<TContext = unknown> extends TelegramQueueStore<TContext> {
+    hasPendingDispatch?: () => boolean;
+    getGroupEditText?: (message: TelegramMediaMessage) => string | undefined;
     updateStatus: (ctx: TContext) => void;
 }
 export declare function createTelegramQueuedPromptEditRuntime<TMessage extends TelegramMediaMessage, TContext = unknown>(deps: TelegramQueuedPromptEditRuntimeDeps<TContext>): {
-    updateFromEditedMessage: (message: TMessage, ctx: TContext) => boolean;
+    updateFromEditedMessage: (message: TMessage & {
+        message_thread_id?: number;
+    }, ctx: TContext) => boolean;
 };
 export interface BuildTelegramPromptTurnOptions {
     telegramPrefix: string;

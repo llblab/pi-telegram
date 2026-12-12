@@ -31,6 +31,7 @@ export interface TelegramPreviewActiveTurn {
     voiceReplyPreferred?: boolean;
     voiceReplyRequired?: boolean;
     guestQueryId?: string;
+    surface?: "private" | "group" | "guest";
 }
 export interface TelegramAssistantMessagePreviewHookEvent<TMessage> {
     message: TMessage;

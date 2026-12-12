@@ -351,6 +351,8 @@ test("Outbound attachment tool registration delegates queueing", async () => {
   } as unknown as ExtensionAPI;
   const activeTurn = createAttachmentQueueTarget();
   registerTelegramOutboundAttachmentTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     maxAttachmentsPerTurn: 2,
     getActiveTurn: () => activeTurn,
     statPath: async () => ({ isFile: () => true }),
@@ -370,6 +372,8 @@ test("Outbound attachment tool rejects explicit destinations during an active tu
   const before = structuredClone(activeTurn.queuedAttachments);
   const api = { registerTool: (definition: RegisteredAttachmentTool) => { tool = definition; } } as unknown as ExtensionAPI;
   registerTelegramOutboundAttachmentTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getActiveTurn: () => activeTurn,
     statPath: async () => assert.fail("Explicit active-turn destinations must refuse before file access"),
     canSendDirect: () => assert.fail("Refusal must not acquire direct delivery authority"),
@@ -393,6 +397,8 @@ test("Outbound attachment tool sends immediately when no Telegram turn is active
     },
   } as unknown as ExtensionAPI;
   registerTelegramOutboundAttachmentTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     maxAttachmentsPerTurn: 2,
     getActiveTurn: () => undefined,
     getDefaultChatId: () => 77,
@@ -421,6 +427,8 @@ test("Outbound attachment tool sends to assigned thread target by default", asyn
     },
   } as unknown as ExtensionAPI;
   registerTelegramOutboundAttachmentTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     maxAttachmentsPerTurn: 2,
     getActiveTurn: () => undefined,
     getDefaultChatId: () => 7,
@@ -444,6 +452,8 @@ test("Outbound attachment tool sends explicit thread target immediately", async 
     },
   } as unknown as ExtensionAPI;
   registerTelegramOutboundAttachmentTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     maxAttachmentsPerTurn: 2,
     getActiveTurn: () => undefined,
     canSendDirect: () => true,
@@ -460,6 +470,105 @@ test("Outbound attachment tool sends explicit thread target immediately", async 
   assert.deepEqual(sent, ["-1007:42"]);
 });
 
+test("Outbound delivery tools refuse an unauthorized model-supplied chat_id before any transport call", async () => {
+  const denied = (chatId: number) => ({
+    allowed: false as const,
+    message: `Telegram direct delivery to chat ${chatId} is not authorized.`,
+  });
+  const deniedChannel = (channel: number | string) => ({
+    allowed: false as const,
+    message: `Telegram channel delivery to ${String(channel)} is not authorized.`,
+  });
+
+  // telegram_attach: no upload may be issued for an unauthorized chat.
+  let attachmentTool: RegisteredAttachmentTool | undefined;
+  const uploads: string[] = [];
+  registerTelegramOutboundAttachmentTool(
+    { registerTool: (definition: RegisteredAttachmentTool) => { attachmentTool = definition; } } as unknown as ExtensionAPI,
+    {
+      maxAttachmentsPerTurn: 2,
+      getActiveTurn: () => undefined,
+      canSendDirect: () => true,
+      authorizeTarget: denied,
+      sendMultipart: async (_method, fields) => { uploads.push(String(fields.chat_id)); },
+      statPath: async () => ({ isFile: () => true, size: 1 }),
+    },
+  );
+  assert.ok(attachmentTool);
+  await assert.rejects(
+    attachmentTool.execute("tool-call", { paths: ["/tmp/secret.key"], chat_id: 999 }),
+    /not authorized/u,
+  );
+  assert.deepEqual(uploads, [], "A refused destination must not reach the transport");
+
+  // telegram_message: text must not be sent to an unauthorized chat or channel.
+  const messages = new Map<string, RegisteredAnyTool>();
+  const sentMessages: string[] = [];
+  registerTelegramOutboundMessageTool(
+    { registerTool: (definition: RegisteredAnyTool) => { if (definition.name) messages.set(definition.name, definition); } } as unknown as ExtensionAPI,
+    {
+      authorizeTarget: denied,
+      authorizeChannel: deniedChannel,
+      getDefaultChatId: () => 7,
+      canSendDirect: () => true,
+      planMessage: (markdown) => ({ markdown }),
+      sendMarkdownMessage: async (chatId) => { sentMessages.push(`dm:${chatId}`); return 1; },
+      sendChannelMarkdownMessage: async (channel) => { sentMessages.push(`channel:${String(channel)}`); return 1; },
+    },
+  );
+  const messageTool = messages.get("telegram_message");
+  await assert.rejects(
+    messageTool!.execute("call-1", { text: "secrets", chat_id: 999 }),
+    /not authorized/u,
+  );
+  await assert.rejects(
+    messageTool!.execute("call-2", { text: "secrets", chat_id: -100777, channel: true }),
+    /not authorized/u,
+  );
+  assert.equal(
+    sentMessages.length,
+    0,
+    "A refused destination must not reach the transport",
+  );
+
+  // Authorized destinations still deliver.
+  registerTelegramOutboundMessageTool(
+    { registerTool: (definition: RegisteredAnyTool) => { if (definition.name) messages.set(definition.name, definition); } } as unknown as ExtensionAPI,
+    {
+      authorizeTarget: () => ({ allowed: true }),
+      authorizeChannel: () => ({ allowed: true }),
+      getDefaultChatId: () => 7,
+      canSendDirect: () => true,
+      planMessage: (markdown) => ({ markdown }),
+      sendMarkdownMessage: async (chatId) => { sentMessages.push(`dm:${chatId}`); return 1; },
+    },
+  );
+  await messages.get("telegram_message")?.execute("call-3", { text: "hi", chat_id: 7 });
+  assert.deepEqual(sentMessages, ["dm:7"]);
+});
+
+test("Outbound delivery tools refuse registration without an authorization port", () => {
+  const api = { registerTool: () => {} } as unknown as ExtensionAPI;
+  assert.throws(
+    () =>
+      registerTelegramOutboundAttachmentTool(api, {
+        getActiveTurn: () => undefined,
+        canSendDirect: () => true,
+      } as never),
+    /outbound target authorization port/u,
+  );
+  assert.throws(
+    () =>
+      registerTelegramOutboundMessageTool(api, {
+        getDefaultChatId: () => 7,
+        canSendDirect: () => true,
+        planMessage: (markdown: string) => ({ markdown }),
+        sendMarkdownMessage: async () => 1,
+      } as never),
+    /outbound target authorization port/u,
+  );
+});
+
 test("Outbound message tool sends direct Telegram markdown with parsed buttons", async () => {
   const tools = new Map<string, RegisteredAnyTool>();
   const sent: Array<{
@@ -474,6 +583,8 @@ test("Outbound message tool sends direct Telegram markdown with parsed buttons",
     },
   } as unknown as ExtensionAPI;
   registerTelegramOutboundMessageTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getDefaultChatId: () => 7,
     canSendDirect: () => true,
     planMessage: (markdown) => ({
@@ -517,6 +628,8 @@ test("Outbound message tool sends a public @channel username through direct lead
     if (definition.name) tools.set(definition.name, definition);
   } } as unknown as ExtensionAPI;
   registerTelegramOutboundMessageTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getDefaultChatId: () => 7,
     canSendDirect: () => true,
     planMessage: (markdown) => ({ markdown, replyMarkup: { inline_keyboard: [] } }),
@@ -556,6 +669,8 @@ test("Outbound message tool routes one local channel media upload to the media p
     if (definition.name) tools.set(definition.name, definition);
   } } as unknown as ExtensionAPI;
   registerTelegramOutboundMessageTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getDefaultChatId: () => 7,
     canSendDirect: () => true,
     planMessage: () => ({ markdown: "**Caption**",
@@ -582,6 +697,8 @@ test("Outbound message tool rejects media without channel delivery and reports s
     if (definition.name) tools.set(definition.name, definition);
   } } as unknown as ExtensionAPI;
   registerTelegramOutboundMessageTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getDefaultChatId: () => 7,
     canSendDirect: () => true,
     planMessage: (markdown) => ({ markdown }),
@@ -606,6 +723,8 @@ test("Outbound message tool errors start on a visually separated line", async ()
     },
   } as unknown as ExtensionAPI;
   registerTelegramOutboundMessageTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getDefaultChatId: () => 7,
     getActiveTurn: () => ({ chatId: 7 }),
     canSendDirect: () => true,
@@ -632,6 +751,8 @@ test("Outbound message tool sends explicit thread target", async () => {
     },
   } as unknown as ExtensionAPI;
   registerTelegramOutboundMessageTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getDefaultChatId: () => 7,
     canSendDirect: () => true,
     planMessage: (markdown) => ({ markdown }),
@@ -712,6 +833,9 @@ test("Direct outbound message allows an explicit different thread", async () => 
   const sent: Array<{ chatId: number; target?: unknown }> = [];
   await sendTelegramOutboundMessage({
     text: "cross-thread notice",
+    resolveAgentTarget: async () => assert.fail("A forum topic is not a Pi Thread"),
+    routeAgentMessage: async () => assert.fail("No agent turn for a group notice"),
+    authorizeTarget: (chat, thread) => chat === -1007 && thread === 99 ? { allowed: true } : { allowed: false, message: "wrong target" },
     chatId: -1007,
     threadId: 99,
     getActiveTurn: () => ({
@@ -853,6 +977,8 @@ async function toolsMessageWithoutOwnership(): Promise<unknown> {
     },
   } as unknown as ExtensionAPI;
   registerTelegramOutboundMessageTool(api, {
+    authorizeTarget: () => ({ allowed: true }),
+    authorizeChannel: () => ({ allowed: true }),
     getDefaultChatId: () => 7,
     canSendDirect: () => false,
     planMessage: (markdown) => ({ markdown }),

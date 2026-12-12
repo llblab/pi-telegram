@@ -359,7 +359,8 @@ export function partitionTelegramQueueItemsForHistory(items) {
     const historyTurns = [];
     const remainingItems = [];
     for (const item of items) {
-        if (isPendingTelegramTurn(item) && item.queueLane !== "steer" && !item.steerAttempted) {
+        if (isPendingTelegramTurn(item) && item.queueLane !== "steer" && !item.steerAttempted &&
+            item.surface !== "group" && item.surface !== "guest" && !item.guestQueryId) {
             historyTurns.push(item);
             continue;
         }
@@ -437,6 +438,9 @@ export function createTelegramQueueHandoff(input) {
 }
 export function createTelegramQueueHandoffPayload(item, options = {}) {
     assertTelegramQueueItemAdmissionValid(item);
+    if (item.kind === "prompt" && (item.surface === "group" || item.surface === "guest")) {
+        throw new Error("Shared Telegram requests must remain with their original reply owner.");
+    }
     if (item.kind === "prompt" && (item.steerAttempted || item.steerPacketTail !== undefined || item.steerPacketSourceOrders !== undefined)) {
         throw new Error("Attempted Steer work cannot be transferred.");
     }
@@ -841,7 +845,8 @@ export function planTelegramSteerPacket(items, options) {
             break;
         }
         const first = packet[0];
-        if (first && !isSameTelegramPromptNamespace(first, item))
+        // Each group request owns a separate reply, even for the same requester and topic.
+        if (first && (first.surface === "group" || item.surface === "group" || !isSameTelegramPromptNamespace(first, item)))
             break;
         if (options.canAppend && !options.canAppend(packet, item))
             break;
@@ -928,7 +933,8 @@ export function createTelegramSteerBoundaryRuntime(deps) {
                     return;
                 const matchesActive = (item) => {
                     const active = deps.getActiveTurn();
-                    return item.kind !== "prompt" || !active || isSameTelegramPromptNamespace(active, item);
+                    return item.kind !== "prompt" || (item.surface !== "group" && active?.surface !== "group" &&
+                        !active?.guestQueryId && (!active || isSameTelegramPromptNamespace(active, item)));
                 };
                 const ready = (item) => deps.isItemReady(item, ctx) && matchesActive(item);
                 // Skipped heads settle under the same exact owner before recapturing a fresh packet.
@@ -1274,6 +1280,8 @@ export function createTelegramAgentEndHook(deps) {
                 sendGuestReply: deps.sendGuestReply,
                 editGuestReply: deps.editGuestReply,
                 stopGuestPlaceholder: deps.stopGuestPlaceholder,
+                stopGroupPlaceholder: deps.stopGroupPlaceholder,
+                deleteGroupPlaceholder: deps.deleteGroupPlaceholder,
                 sendGuestAttachment: deps.sendGuestAttachment,
                 sendGuestVoiceReply: deps.sendGuestVoiceReply,
                 planOutboundReply: deps.planOutboundReply,
@@ -1290,7 +1298,14 @@ export async function handleTelegramAgentEndRuntime(deps) {
     const { turn, assistant } = deps;
     const rawFinalText = assistant.text;
     let outboundReply = rawFinalText
-        ? deps.planOutboundReply?.(rawFinalText)
+        ? deps.planOutboundReply?.(rawFinalText, turn?.surface === "group"
+            ? {
+                access: {
+                    requesterUserId: turn.requesterUserId,
+                    trustRole: turn.trustRole,
+                },
+            }
+            : undefined)
         : undefined;
     // Preserve the planned reply so voice-fallback can use stripped markdown + replyMarkup
     const plannedReply = outboundReply;
@@ -1316,12 +1331,14 @@ export async function handleTelegramAgentEndRuntime(deps) {
     const replyMarkup = outboundReply?.replyMarkup;
     const isDeliveryActive = () => deps.isSessionActive?.() !== false &&
         (!turn || deps.isTurnTransportActive?.(turn) !== false);
-    const preview = turn && !turn.guestQueryId
+    const preview = turn && !turn.guestQueryId && turn.surface !== "group"
         ? deps.preparePreviewDelivery?.(isDeliveryActive)
         : undefined;
-    const setPreviewPendingText = preview?.setPreviewPendingText ?? deps.setPreviewPendingText;
+    const setPreviewPendingText = turn?.surface === "group"
+        ? () => { }
+        : preview?.setPreviewPendingText ?? deps.setPreviewPendingText;
     const finalizeMarkdownPreview = preview?.finalizeMarkdownPreview ?? deps.finalizeMarkdownPreview;
-    const clearPreview = turn
+    const clearPreview = turn && turn.surface !== "group"
         ? preview
             ? () => preview.clearPreview(turn.chatId, { target: turn.target })
             : (deps.preparePreviewClear?.(turn.chatId, {
@@ -1514,6 +1531,56 @@ export async function handleTelegramAgentEndRuntime(deps) {
         await deps.waitForActivityIdle?.();
         if (!isDeliveryActive())
             return;
+        const isGroupTurn = turn.surface === "group";
+        const groupPlaceholderId = isGroupTurn
+            ? turn.groupPlaceholderMessageId
+            : undefined;
+        let groupPlaceholderHandled = false;
+        if (groupPlaceholderId !== undefined) {
+            await deps.stopGroupPlaceholder?.(turn.chatId, groupPlaceholderId);
+            if (!isDeliveryActive())
+                return;
+        }
+        const assertGroupEditAuthority = () => {
+            if (!isDeliveryActive()) {
+                throw new Error("Group placeholder edit lost authority.");
+            }
+        };
+        const cleanupUnusedGroupPlaceholder = async () => {
+            if (groupPlaceholderId === undefined || groupPlaceholderHandled || !isDeliveryActive())
+                return;
+            groupPlaceholderHandled = true;
+            try {
+                await deps.deleteGroupPlaceholder?.(turn.chatId, groupPlaceholderId, { assertAuthority: assertGroupEditAuthority });
+            }
+            catch (error) {
+                deps.recordRuntimeEvent?.("group", error, {
+                    phase: "group-placeholder-delete",
+                    chatId: turn.chatId,
+                    messageId: groupPlaceholderId,
+                });
+            }
+        };
+        const sendGroupAnswer = async (markdown, markup) => {
+            try {
+                await deps.sendMarkdownReply(turn.chatId, turn.replyToMessageId, markdown, {
+                    target: turn.target, replyMarkup: markup, assertAuthority: assertGroupEditAuthority,
+                    ...(groupPlaceholderId !== undefined ? { placeholder: {
+                            messageId: groupPlaceholderId,
+                            onReplaced() { groupPlaceholderHandled = true; },
+                        } } : {}),
+                });
+            }
+            catch (error) {
+                const unknown = isTelegramApiCommitUnknownError(error);
+                deps.recordRuntimeEvent?.("delivery", error, {
+                    phase: groupPlaceholderHandled ? "group-overflow" : unknown ? "group-answer-commit-unknown" : "group-answer",
+                    chatId: turn.chatId, messageId: groupPlaceholderId,
+                });
+                if (unknown)
+                    groupPlaceholderHandled = true;
+            }
+        };
         let previewCleared = false;
         const clearTurnPreview = async () => {
             if (previewCleared)
@@ -1531,20 +1598,28 @@ export async function handleTelegramAgentEndRuntime(deps) {
                 "Telegram bridge: Pi failed while processing the request.";
             const isOperationAborted = endPlan.shouldSendAbortMessage ||
                 errorMessage.trim().replace(/\.$/, "") === "This operation was aborted";
-            try {
-                await deps.sendTextReply(turn.chatId, turn.replyToMessageId, isOperationAborted
-                    ? "<b>⏹️ This operation was aborted.</b>"
-                    : errorMessage, {
-                    target: turn.target,
-                    ...(isOperationAborted ? { parseMode: "HTML" } : {}),
-                });
+            if (isGroupTurn) {
+                await sendGroupAnswer(isOperationAborted
+                    ? "**⏹️ This operation was aborted.**"
+                    : "**⚠️ Pi could not complete this request.**");
+                await cleanupUnusedGroupPlaceholder();
             }
-            catch (error) {
-                if (!isOperationAborted)
-                    throw error;
-                deps.recordRuntimeEvent?.("dispatch", error, {
-                    phase: "next-abort-announcement",
-                });
+            else {
+                try {
+                    await deps.sendTextReply(turn.chatId, turn.replyToMessageId, isOperationAborted
+                        ? "<b>⏹️ This operation was aborted.</b>"
+                        : errorMessage, {
+                        target: turn.target,
+                        ...(isOperationAborted ? { parseMode: "HTML" } : {}),
+                    });
+                }
+                catch (error) {
+                    if (!isOperationAborted)
+                        throw error;
+                    deps.recordRuntimeEvent?.("dispatch", error, {
+                        phase: "next-abort-announcement",
+                    });
+                }
             }
             if (!isDeliveryActive())
                 return;
@@ -1552,7 +1627,7 @@ export async function handleTelegramAgentEndRuntime(deps) {
                 deps.dispatchNextQueuedTelegramTurn();
             return;
         }
-        if (finalText && turn.queuedAttachments.length === 0)
+        if (finalText && turn.queuedAttachments.length === 0 && !isGroupTurn)
             setPreviewPendingText(finalText);
         if (!isDeliveryActive())
             return;
@@ -1570,6 +1645,7 @@ export async function handleTelegramAgentEndRuntime(deps) {
                     if (!isDeliveryActive())
                         return;
                     setPreviewPendingText("");
+                    await cleanupUnusedGroupPlaceholder();
                 }
             }
             catch (error) {
@@ -1601,6 +1677,10 @@ export async function handleTelegramAgentEndRuntime(deps) {
             try {
                 if (queuedAttachmentsDelivered) {
                     await deps.sendMarkdownReply(turn.chatId, turn.replyToMessageId, finalText, { replyMarkup, target: turn.target });
+                    await cleanupUnusedGroupPlaceholder();
+                }
+                else if (isGroupTurn) {
+                    await sendGroupAnswer(finalText, replyMarkup);
                 }
                 else {
                     const finalized = await finalizeMarkdownPreview(turn.chatId, finalText, turn.replyToMessageId, { replyMarkup, target: turn.target });
@@ -1625,6 +1705,7 @@ export async function handleTelegramAgentEndRuntime(deps) {
                 });
             }
         }
+        await cleanupUnusedGroupPlaceholder();
         if (!isDeliveryActive())
             return;
         if (outboundReply &&
@@ -2212,8 +2293,8 @@ export function executeTelegramQueueDispatchPlan(plan, deps) {
     }
     if (plan.kind === "steer")
         throw new Error("Steer packet requires dedicated Queue dispatch.");
-    deps.onPromptDispatchStart(plan.item.chatId, plan.item.target);
     try {
+        deps.onPromptDispatchStart(plan.item.chatId, plan.item.target, plan.item);
         if (deps.commitPromptDispatch && !deps.commitPromptDispatch(plan.item)) {
             throw new Error("Telegram prompt dispatch could not be committed durably.");
         }
@@ -2470,7 +2551,7 @@ export function createTelegramQueueDispatchController(deps) {
                         first.steerPacketTail = packet.slice(1);
                         // Pin the original head, retaining every original until agent_start consumes the packet.
                         deps.setQueuedItems([first, ...deps.getQueuedItems().filter(item => item !== first)]);
-                        deps.onPromptDispatchStart(ctx, first.chatId, first.target);
+                        deps.onPromptDispatchStart(ctx, first.chatId, first.target, first);
                         if (!current() || deps.steerDispatch?.canSubmit?.(ctx) === false || packet.some(item => !deps.getQueuedItems().includes(item) ||
                             deps.isQueueItemTransportActive?.(item) === false || deps.hasPendingInboundQueueMutationForItem?.(item) === true)) {
                             refuse("Steer packet authority changed before submission.");
@@ -2518,8 +2599,8 @@ export function createTelegramQueueDispatchController(deps) {
                             },
                         });
                     },
-                    onPromptDispatchStart: (chatId, target) => {
-                        deps.onPromptDispatchStart(ctx, chatId, target);
+                    onPromptDispatchStart: (chatId, target, item) => {
+                        deps.onPromptDispatchStart(ctx, chatId, target, item);
                     },
                     commitPromptDispatch: deps.commitPromptDispatch
                         ? (item) => deps.commitPromptDispatch(item, ctx)

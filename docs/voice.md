@@ -86,28 +86,24 @@ The reply policy itself remains a built-in pi-telegram setting (`voice.replyMode
 
 ## Outbound Voice Synthesis Provider Registration
 
-Voice synthesis provider extensions register themselves through `registerTelegramVoiceSynthesisProvider()`. The bridge only provides the registration seam and the actual delivery to Telegram. **The provider is fully responsible for**:
+Register a callable provider with a stable ID. It owns text optimization, optional speech tags, synthesis and conversion to OGG/Opus. The bridge owns the `record_voice` action and `sendVoice` upload.
 
-- Text optimisation / speech-style rewriting
-- Adding speech tags (when desired)
-- Running TTS + ffmpeg conversion to OGG/Opus
+```ts
+import { registerTelegramVoiceSynthesisProvider } from "@llblab/pi-telegram/voice";
 
-The bridge shows a `record_voice` action while delivering and sends the final audio with Telegram `sendVoice`.
+const dispose = registerTelegramVoiceSynthesisProvider(
+  async (text, options) => {
+    return await synthesizeToOggOpus(text, options);
+  },
+  { id: "my-extension/tts" },
+);
+```
 
 Providers can implement `getVoicePromptContribution(view)` to inject voice-specific instructions into voice-tagged prompts (for example: "Reply only with the spoken text"). The bridge appends the first non-empty provider contribution when `mirror` or `always` mode tags the turn.
 
 Import provider APIs from `@llblab/pi-telegram/voice`; see the TSDoc on `registerTelegramVoiceSynthesisProvider` and `TelegramVoiceSynthesisProviderResult` there for the exact interface.
 
-The provider receives the raw agent text plus optional `{ lang?, rate? }`.
-
-It must return one of:
-
-- `string` — path to a ready `.ogg` or `.opus` file
-- `undefined` — skip this text block
-
-**Important:** Providers are fully responsible for producing a clean, TTS-optimised native voice file. The bridge may also run configured outbound voice command templates for users who prefer process-boundary handlers instead of provider extensions.
-
-**File format:** Telegram `sendVoice` requires **OGG/Opus** to display the message as a native voice note (waveform, inline playback). MP3 and other formats are accepted by the API but render as regular audio attachments (music note icon, filename visible). **Providers and outbound voice handlers must return `.ogg` or `.opus` files.** Returning non-OGG files causes the bridge to throw and fall back to text delivery.
+The provider receives the planned spoken text and optional `{ lang?, rate? }` hints. Return a path to a ready `.ogg` or `.opus` file, or `undefined` to skip this item. These extensions are the bridge’s accepted formats for native voice notes. See [fallback behavior](#fallback-behavior) for invalid output.
 
 Registration returns a disposer function for cleanup. Stable provider registrations pass a durable `id` in options; omitted ids remain a compatibility path for older providers and receive generated session-local ids. Extensions should call disposers on shutdown or re-register safely on session start when their runtime is recreated.
 
@@ -133,7 +129,15 @@ Voice handlers receive the text on stdin in composed pipelines and can use `{tex
 }
 ```
 
-Priority for outbound voice delivery is: configured `outboundHandlers` with `type: "voice"` in their `telegram.json` order, then programmatic `voice` outbound handlers, then registered voice synthesis providers. Provider extensions are the zero-config tail of the same pipeline: they handle voice when no explicit configured handler succeeds, but they do not override operator-configured handlers. If multiple providers are registered, only one handles a given voice reply: the first provider that returns a valid `.ogg`/`.opus` artifact wins. Providers that return `undefined` explicitly pass to the next provider; providers that throw or return invalid output are recorded and the next fallback is tried.
+### Delivery priority
+
+Voice replies use one fallback pipeline:
+
+1. configured `outboundHandlers` with `type: "voice"` in `telegram.json` order
+2. programmatic `registerTelegramOutboundHandler("voice", ...)` handlers
+3. registered voice synthesis providers from `@llblab/pi-telegram/voice`
+
+Explicit operator configuration takes precedence. Providers run in registration order. Stop at the first successful upload, not merely the first returned path.
 
 ### Surfacing provider diagnostics
 
@@ -164,22 +168,13 @@ Voice synthesis providers can supply prompt guidance through `getVoicePromptCont
 
 ## Fallback Behavior
 
-### If voice generation fails
+Follow the [delivery order](#delivery-priority) separately for each planned voice item.
 
-1. The bridge records the failure via `recordRuntimeEvent`
-2. The voice sender throws an error, which the runtime catches
-3. The runtime falls back to sending the planned text reply (outbound markup stripped, `replyMarkup` preserved)
+- **Skipped or failed candidate:** An absent provider does not disable configured or programmatic handlers. A provider returning `undefined`, throwing an ordinary error or returning an invalid file is recorded and the next candidate can run.
+- **No successful upload:** After ordinary failures, continue with the next planned item. If the batch delivers nothing and no visible text has been sent, active delivery can fall back to planned text with outbound markup stripped and reply markup preserved. A partially successful batch does not replay the plan as text.
+- **Unknown upload outcome:** An uncertain `sendVoice` acknowledgement stops the logical voice batch: it cannot advance to another synthesis provider or voice item, and active-turn delivery records the uncertainty without issuing text fallback. Ordinary synthesis failures retain provider fallback; later independent publications can proceed.
 
-### If no voice synthesis provider is registered
-
-- The voice sender throws because no configured handler or synthesis provider can deliver the voice reply
-- The runtime catches the error and falls back to text delivery
-
-### If the provider returns a non-OGG file
-
-- `ensureTelegramVoiceFileFormat` rejects the file (only `.ogg` and `.opus` are accepted)
-- The voice sender throws and the runtime falls back to text delivery
-- The provider should handle format conversion internally before returning the path
+Active Telegram-turn voice artifacts carry the turn/session currentness check through synthesis, file conversion, recording actions, and upload. Authority loss suppresses not-yet-issued transport effects, later voice replies, provider fallbacks, and final-text fallback. It does not undo an already-issued request or interrupt a provider already synthesizing.
 
 ## Telegram Voice Limits
 

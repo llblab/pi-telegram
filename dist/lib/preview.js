@@ -432,7 +432,8 @@ export function shouldSuppressPreviewForGuestTurn(turn) {
 export function createTelegramAssistantPreviewRuntime(deps) {
     const model = createTelegramPreviewModel(deps);
     const { controller } = model;
-    const suppressed = (turn) => shouldSuppressPreviewForVoice(turn) ||
+    const suppressed = (turn) => turn.surface === "group" ||
+        shouldSuppressPreviewForVoice(turn) ||
         shouldSuppressPreviewForGuestTurn(turn);
     return {
         ...controller,

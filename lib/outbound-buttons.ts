@@ -59,6 +59,10 @@ export interface TelegramOutboundButtonAction {
   disabled?: true;
   /** Optional declaration deadline; enforced by the existing action store, without another timer. */
   expiresAt?: number;
+  /** Originating human user ID for group UI Kit tap authorization (requester or owner). */
+  requesterUserId?: number;
+  /** Trust role of the turn that produced this control. */
+  trustRole?: "owner" | "allowed";
 }
 
 /** @internal Exact native store dispatch origin, not invocation/result or footer-transition authority. */
@@ -176,6 +180,18 @@ export interface TelegramButtonActionStore {
   clear?: () => void;
   /** @internal Optional main-side native result origin; never a method-routing binding. */
   register: (action: TelegramOutboundButtonAction, questionResultBinding?: unknown) => string;
+  /** Non-consuming read-only metadata peek for tap authorization before spending. */
+  peek?: (
+    callbackData: string | undefined,
+  ) =>
+    | Readonly<{
+        requesterUserId?: number;
+        trustRole?: "owner" | "allowed";
+        prompt: string;
+        promptKind?: "selection";
+        disabled?: true;
+      }>
+    | undefined;
   resolve: (
     callbackData: string | undefined,
     query?: TelegramButtonCallbackQuery,
@@ -184,16 +200,22 @@ export interface TelegramButtonActionStore {
 
 export interface TelegramButtonCallbackQuery {
   id: string;
+  from?: { id?: number; is_bot?: boolean; username?: string; first_name?: string; last_name?: string };
   data?: string;
   message?: {
     message_id?: number;
     message_thread_id?: number;
-    chat?: { id?: number };
+    chat?: { id?: number; type?: string; title?: string };
     reply_markup?: TelegramOutboundButtonMarkup;
   };
 }
 
 export interface TelegramButtonCallbackHandlerDeps<TContext = unknown> {
+  peekAction?: TelegramButtonActionStore["peek"];
+  authorizeTap?: (
+    query: TelegramButtonCallbackQuery,
+    peeked: ReturnType<NonNullable<TelegramButtonActionStore["peek"]>>,
+  ) => { allowed: true } | { allowed: false; toast: string };
   resolveAction: (
     callbackData: string | undefined,
     query?: TelegramButtonCallbackQuery,
@@ -1717,6 +1739,22 @@ export function createTelegramButtonActionStore(
         throw error;
       } finally { admitting = false; armExpiry(); }
     },
+    peek: (callbackData) => {
+      if (!callbackData?.startsWith(`${TELEGRAM_BUTTON_CALLBACK_PREFIX}:`)) {
+        return undefined;
+      }
+      const currentTime = nowMs();
+      cleanup(currentTime);
+      const action = actions.get(callbackData);
+      if (!action) return undefined;
+      return {
+        requesterUserId: action.requesterUserId,
+        trustRole: action.trustRole,
+        prompt: action.prompt,
+        promptKind: action.promptKind,
+        disabled: action.disabled,
+      };
+    },
     resolve: (callbackData, query) => {
       if (!callbackData?.startsWith(`${TELEGRAM_BUTTON_CALLBACK_PREFIX}:`)) {
         return undefined;
@@ -2167,6 +2205,19 @@ export async function handleTelegramButtonCallbackQuery<TContext = unknown>(
   ctx: TContext,
   deps: TelegramButtonCallbackHandlerDeps<TContext>,
 ): Promise<boolean> {
+  if (
+    deps.authorizeTap &&
+    query.data?.startsWith(`${TELEGRAM_BUTTON_CALLBACK_PREFIX}:`)
+  ) {
+    const peeked = deps.peekAction?.(query.data);
+    if (peeked) {
+      const verdict = deps.authorizeTap(query, peeked);
+      if (!verdict.allowed) {
+        await deps.answerCallbackQuery(query.id, verdict.toast);
+        return true;
+      }
+    }
+  }
   const action = deps.resolveAction(query.data, query);
 
   if (!action) {

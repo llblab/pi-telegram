@@ -5,9 +5,16 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import * as Config from "../lib/config.ts";
+import * as Journal from "../lib/journal.ts";
+import * as Updates from "../lib/updates.ts";
 
 import type { TelegramThreadDisplayMode } from "../lib/config.ts";
 import {
+  buildAccessSettingsPage,
   buildActivityVerbositySettingsReplyMarkup,
   buildActivityVerbositySettingsText,
   buildAssistantRenderingSettingsReplyMarkup,
@@ -580,4 +587,171 @@ test("Settings runtime opens menus and rehydrates stale callback state", async (
     "edit",
     "answer:Time injection: hidden",
   ]);
+});
+
+test("Settings menu renders Access summary and handles revoke, unblock, and group toggle callbacks", async t => {
+  let access = {
+    allowUsers: [{ userId: 42, label: "@bob", scope: "groups" as const, addedAtMs: 1 }],
+    denyUsers: [{ userId: 99, label: "@spam", addedAtMs: 2 }],
+    groups: [{ chatId: -1001, label: "Core", enabled: true, members: "allowlist" as const }],
+  };
+  const rootMarkup = buildTelegramSettingsMenuReplyMarkup(
+    true,
+    "rich",
+    "mirror",
+    "interval",
+    undefined,
+    true,
+    true,
+    "quiet",
+    "letters",
+    false,
+    access,
+  );
+  assert.ok(
+    rootMarkup.inline_keyboard.some((row) =>
+      row.some((btn) => btn.callback_data === "settings:open:access" && btn.text === "🔐 Access: 1 allowed, 1 group, 1 blocked"),
+    ),
+  );
+
+  const edits: Array<{ text: string; markup: unknown }> = [];
+  const answers: Array<string | undefined> = [];
+  const deps: TelegramSettingsMenuCallbackDeps = {
+    areDraftPreviewsEnabled: () => true,
+    getAssistantRenderingMode: () => "rich",
+    getActivityVerbosity: () => "quiet",
+    getVoiceReplyMode: () => "mirror",
+    getTimeInjectionMode: () => "interval",
+    isVoiceReplyModeConfigured: () => true,
+    isAutomaticThreadCleanupEnabled: () => true,
+    getProfileAccess: () => access,
+    setDraftPreviewsEnabled: async () => {},
+    setAssistantRenderingMode: async () => {},
+    setActivityVerbosity: async () => {},
+    setVoiceReplyMode: async () => {},
+    setTimeInjectionMode: async () => {},
+    setAutomaticThreadCleanupEnabled: async () => {},
+    revokeAccessUser: async (userId) => {
+      access = { ...access, allowUsers: access.allowUsers.filter((u) => u.userId !== userId) };
+      return { ok: true, changed: true, access };
+    },
+    unblockAccessUser: async (userId) => {
+      access = { ...access, denyUsers: access.denyUsers.filter((u) => u.userId !== userId) };
+      return { ok: true, changed: true, access };
+    },
+    setAccessGroupEnabled: async ({ chatId, enabled }) => {
+      access = {
+        ...access,
+        groups: access.groups.map((g) => (g.chatId === chatId ? { ...g, enabled } : g)),
+      };
+      return { ok: true, changed: true, access };
+    },
+    updateSettingsMessage: async (text, markup) => {
+      edits.push({ text, markup });
+    },
+    answerCallbackQuery: async (_id, text) => {
+      answers.push(text);
+    },
+  };
+
+  assert.equal(await handleTelegramSettingsMenuCallbackAction("q1", "settings:open:access", deps), true);
+  const page = buildAccessSettingsPage(access);
+  assert.match(page.text, /@bob.*42/u);
+  assert.ok(
+    page.markup.inline_keyboard.some((row) =>
+      row.some((btn) => btn.callback_data === "settings:access:revoke:42:1:0"),
+    ),
+  );
+  assert.equal(await handleTelegramSettingsMenuCallbackAction("q2", "settings:access:revoke:42:1:0", deps), true);
+  assert.equal(await handleTelegramSettingsMenuCallbackAction("q3", "settings:access:unblock:99:2:0", deps), true);
+  const disable = "settings:access:off:-1001:0:0";
+  await assert.rejects(handleTelegramSettingsMenuCallbackAction("q4", disable, {
+    ...deps, updateSettingsMessage: async () => { throw new Error("feedback interrupted"); },
+  }), /feedback interrupted/);
+  assert.equal(access.groups[0]?.enabled, false);
+  assert.equal(await handleTelegramSettingsMenuCallbackAction("q4", disable, deps), true);
+  assert.deepEqual(answers, [undefined, "User access revoked", "User unblocked", "Group disabled"]);
+  assert.equal(access.allowUsers.length, 0);
+  assert.equal(access.denyUsers.length, 0);
+  assert.equal(access.groups[0]?.enabled, false);
+  assert.equal(edits.length, 4);
+  access.groups = Array.from({ length: 13 }, (_, index) => ({
+    ...access.groups[0]!, chatId: -1001 - index, label: "room".repeat(32),
+  }));
+  await handleTelegramSettingsMenuCallbackAction("q5", "settings:access:page:1", deps);
+  assert.match(edits.at(-1)!.text, /-1013/u);
+  assert.match(JSON.stringify(edits.at(-1)!.markup), /settings:access:on:-1013:0:1/u);
+  await assert.rejects(handleTelegramSettingsMenuCallbackAction("q6", "settings:access:on:-1013:0:1", {
+    ...deps, assertCurrent() { throw new Error("replaced"); },
+  }), /replaced/);
+  assert.equal(access.groups[12]!.enabled, false);
+  const revised = { allowUsers: [{ userId: 42, addedAtMs: 1, updatedAtMs: 10, scope: "guest" as const }] };
+  await handleTelegramSettingsMenuCallbackAction("stale", "settings:access:revoke:42:1:0", {
+    ...deps, getProfileAccess: () => revised,
+    revokeAccessUser: async () => assert.fail("A stale view cannot revoke a revised grant"),
+  });
+  assert.match(JSON.stringify(edits.at(-1)?.markup), /settings:access:revoke:42:a:0/u);
+
+  // The policy write survives a failed menu refresh. Replay the actual journal
+  // source after a fresh config load, with a newer operator decision in place.
+  const agentDir = await mkdtemp(join(tmpdir(), "access-replay-"));
+  t.after(() => rm(agentDir, { recursive: true, force: true }));
+  const configPath = join(agentDir, "telegram.json");
+  const botToken = "123:menu-fixture";
+  await Config.createTelegramConfigStore({ agentDir, configPath, initialConfig: {
+    profiles: { default: { botToken, allowedUserId: 7 } },
+  } }).persist();
+  const options = { path: join(agentDir, "journal.json"), botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken }) };
+  const key = Journal.createTelegramUpdateJournalBindingKey(options);
+  let now = Date.now(), mutations = 0;
+  let original = "";
+  for (const replay of [false, true]) {
+    const store = Config.createTelegramConfigStore({ agentDir, configPath });
+    await store.load();
+    const controls = Config.createTelegramConfigControls(store);
+    const journal = Journal.createTelegramUpdateJournalStore({ ...options, getNowMs: () => now });
+    if (!replay) {
+      await controls.allowAccessUser({ userId: 42, scope: "groups", autoEnableGroup: { chatId: -1001 } });
+      original = buildAccessSettingsPage(controls.getProfileAccess()).markup.inline_keyboard.flat()
+        .find(cell => cell.callback_data?.startsWith("settings:access:off:"))!.callback_data!;
+      journal.appendBatch([{ update_id: 1, callback_query: { id: "retry", data: original, from: { id: 7, is_bot: false } } }], 1);
+    }
+    const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<Journal.TelegramJournaledUpdate & Updates.TelegramUpdateFlow, object>({
+      journal, getJournalBindingKey: () => key, hasAuthority: () => true, getNowMs: () => now,
+      scheduleRetry() { return 0; }, cancelRetry() {},
+      async defaultHandle(update, _ctx, execution) {
+        const query = update.callback_query;
+        assert.ok(query && typeof query.id === "string" && "data" in query && typeof query.data === "string");
+        assert.equal(query.data, original);
+        await handleTelegramSettingsMenuCallbackAction(query.id, query.data, {
+          ...deps, getProfileAccess: controls.getProfileAccess, assertCurrent: () => execution?.assertCurrent(),
+          setAccessGroupEnabled: async (change, guard) => {
+            mutations++;
+            return controls.setAccessGroupEnabled(change, guard);
+          },
+          updateSettingsMessage: async (text, markup) => {
+            if (!replay) throw new Error("refresh interrupted");
+            edits.push({ text, markup });
+          },
+        });
+      },
+    });
+    try {
+      worker.start({});
+      await worker.waitForDrain();
+      assert.equal(mutations, 1);
+      assert.equal(controls.getProfileAccess().groups?.[0]?.enabled, replay);
+      if (!replay) {
+        assert.equal(journal.read().entries[0]?.state, "retry-wait");
+        await controls.setAccessGroupEnabled({ chatId: -1001, enabled: true });
+        now += 60_000;
+      } else {
+        assert.deepEqual(journal.read().entries, []);
+        assert.equal(journal.read().acceptedThroughUpdateId, 1);
+        const refreshed = buildAccessSettingsPage(controls.getProfileAccess()).markup;
+        assert.deepEqual(edits.at(-1)?.markup, refreshed);
+        assert.ok(!refreshed.inline_keyboard.flat().some(cell => cell.callback_data === original));
+      }
+    } finally { await worker.stop(); }
+  }
 });

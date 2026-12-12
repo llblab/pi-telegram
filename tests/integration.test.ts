@@ -60,6 +60,7 @@ import * as Journal from "../lib/journal.ts";
 import * as Locks from "../lib/locks.ts";
 import * as Lifecycle from "../lib/lifecycle.ts";
 import * as Logging from "../lib/logging.ts";
+import { parse as parseYaml } from "yaml";
 import type { TelegramRuntimeEvent } from "../lib/status.ts";
 import type { ExtensionAPI, ExtensionContext } from "../lib/pi.ts";
 import * as Ownership from "../lib/ownership.ts";
@@ -6201,9 +6202,16 @@ function createRuntimePiHarness(options: RuntimePiHarnessOptions = {}) {
     },
     registerTool: (definition: RuntimeHarnessTool) => {
       tools.set(definition.name, definition);
-      if (!activeTools.includes(definition.name) && !("exposure" in definition && definition.exposure === "deferred")) activeTools.push(definition.name);
+      if (
+        !activeTools.includes(definition.name) &&
+        !("exposure" in definition && definition.exposure === "deferred") &&
+        !("defaultActive" in definition && definition.defaultActive === false)
+      ) {
+        activeTools.push(definition.name);
+      }
     },
     getActiveTools: () => [...activeTools],
+    getAllTools: () => [...tools.values()],
     setActiveTools: (names: string[]) => {
       activeTools = [...names];
     },
@@ -9640,7 +9648,8 @@ for (const profile of [undefined, "work"] as const) for (const boundary of ["rev
     };
     await mkdir(oldDir, { recursive: true });
     for (const [name, bytes] of Object.entries(oldFiles)) await writeFile(join(oldDir, name), bytes, { mode: 0o600 });
-    const bot = { botToken: "123:fresh-root", botId: 123, allowedUserId: 77, threads: { automaticCleanup: false } };
+    const bot = { botToken: "123:fresh-root", botId: 123, allowedUserId: 77, threads: { automaticCleanup: false },
+      delivery: { channels: [-100123] } };
     await writeFile(join(agentDir, "telegram.json"), JSON.stringify({ ...bot, profiles: { work: bot }, assistant: { activity: "quiet", timeInjection: "hidden" } }), { mode: 0o600 });
     const methods: string[] = [], dispatched: unknown[] = [];
     const { handlers, commands, tools, pi } = createRuntimePiHarness({ sendUserMessage: message => { dispatched.push(message); } });
@@ -12005,11 +12014,11 @@ for (const damage of ["malformed-json", "nul-envelope", "invalid-workspace", "in
       const beforeDebug = notices.length, methodsBeforeDebug = methods.slice();
       await commands.get("telegram-status")!.handler("--debug", ctx);
       const debug = notices.slice(beforeDebug).join("\n");
-      const resetLines = debug.split("\n").filter(line => line.includes(resetMessage));
-      assert.equal(resetLines.length, 1, "The same original reset event remains visible in debug");
-      assert.ok(resetLines[0]!.includes(new Date(resetEvent.at).toISOString()));
-      assert.ok(resetLines[0]!.includes("lock: " + resetMessage));
-      assert.match(resetLines[0]!, /phase="state-reset"/u);
+      const reset = parseYaml(debug).events.recent.filter((e: TelegramRuntimeEvent) => e.message === resetMessage);
+      assert.equal(reset.length, 1, "The same original reset event remains visible in debug");
+      assert.equal(reset[0].at, new Date(resetEvent.at).toISOString());
+      assert.equal(reset[0].category, "lock");
+      assert.equal(reset[0].details.phase, "state-reset");
       assert.deepEqual(methods, methodsBeforeDebug, "Reading diagnostics cannot issue another Bot API request");
       assert.equal(debug.includes(bot.botToken), false);
       await commands.get("telegram-connect")!.handler(profile ?? "", ctx);
@@ -14688,11 +14697,11 @@ test(`Production early follower waits for original leader readiness without manu
     await follower.commands.get("telegram-status")!.handler("--debug", commandCtx);
     const debug = notices.slice(beforeDebug).join("\n");
     for (const event of originalEvents) {
-      const lines = debug.split("\n").filter(line => line.includes(event.message));
-      assert.equal(lines.length, 1, "Debug must expose the same original readiness event once");
-      assert.ok(lines[0]!.includes(new Date(event.at).toISOString()));
-      assert.ok(lines[0]!.includes("bus: " + event.message));
-      for (const [key, value] of Object.entries(event.details)) assert.ok(lines[0]!.includes(`${key}=${JSON.stringify(value)}`));
+      const matches = parseYaml(debug).events.recent.filter((e: TelegramRuntimeEvent) => e.message === event.message);
+      assert.equal(matches.length, 1, "Debug must expose the same original readiness event once");
+      assert.equal(matches[0].at, new Date(event.at).toISOString());
+      assert.equal(matches[0].category, "bus");
+      assert.deepEqual(matches[0].details, event.details);
     }
     assert.equal(debug.includes(bot.botToken), false);
     assert.deepEqual(methods, beforeMethods, "Readiness debug cannot issue another Bot API request");
@@ -17432,7 +17441,8 @@ strictFileTest("Channel post tool does not resend lost success or outcome across
     throw new Error(`Unexpected Telegram API method: ${method}`);
   });
   try {
-    await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0 });
+    await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0,
+      delivery: { channels: [-100123] } });
     await writeRuntimeTelegramLocks({});
     (await getRuntimeTelegramExtension())(pi);
     const ctx = createRuntimeExtensionContext({ cwd: "/repo/channel-replacement" });
@@ -17501,7 +17511,8 @@ strictFileTest("Channel media tool publishes one local upload and edits its capt
     throw new Error(`Unexpected Telegram API method: ${method}`);
   });
   try {
-    await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0 });
+    await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0,
+      delivery: { channels: [-100123] } });
     await writeRuntimeTelegramLocks({});
     (await getRuntimeTelegramExtension())(pi);
     const ctx = createRuntimeExtensionContext({ cwd: "/repo/channel-media" });
@@ -18218,6 +18229,218 @@ test(`Extension runtime delivers anchored Telegram commentary once before final 
 
 }
 
+function runtimeAssistantAnswer(
+  handlers: ReturnType<typeof createRuntimePiHarness>["handlers"],
+  active: ReturnType<typeof createRuntimeExtensionContext>,
+) {
+  return async (text: string) => {
+    const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] };
+    await handlers.get("message_start")?.({ message }, active);
+    for (const event of [{ type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: text },
+      { type: "text_end", contentIndex: 0, content: text }, { type: "done", reason: "stop", message }])
+      await handlers.get("message_update")?.({ message, assistantMessageEvent: { ...event, partial: message } }, active);
+    await handlers.get("message_end")?.({ message }, active);
+    return message;
+  };
+}
+
+for (const threaded of [false, true])
+for (const [kind, markup, expected] of [
+  ["footer", "<!-- telegram_button {More|details} -->", "details"],
+  ["fallback", "<!-- telegram_button {More|details} -->", "details"],
+  ["tool-refusal", "", ""],
+  ["follow-up", "<!-- telegram_button {More|details} -->", "details"],
+  ["rich", "\n\n```telegram_button\n{More|details}\n```\n\nEnd", "details"],
+  ["confirm", '<!-- telegram_confirm "Apply?" -->', { question: "Apply?", answer: "✅ Yes" }],
+  ["choice", '<!-- telegram_choice {"question":"Set","choices":["X","Y"],"select":2} -->', { question: "Set", answer: ["X", "Y"] }],
+] as const) test(`Group acceptance through polling, Pi and an edited callback (threaded=${threaded}, ${kind})`, async t => {
+  await isolateRetainedRuntimeAgentFixture(t);
+  const config = await createRuntimeTelegramConfigFixture();
+  const inputs: string[] = [], methods: string[] = [];
+  let selectionAttempts = 0;
+  const backgroundIds: number[] = [];
+  if (kind === "footer") {
+    const key = "__piTelegramUpdateHandlerRegistry__";
+    const globals = globalThis as Record<string, unknown>;
+    const previous = globals[key];
+    const raw = new Set<Updates.TelegramUpdateHandler>();
+    const legacy: Updates.TelegramUpdateHandlerRegistry = {
+      version: 1,
+      add(handler) { raw.add(handler); return () => raw.delete(handler); },
+      async dispatch(update) {
+        for (const handler of raw) if (await handler(update) === "consume") return "consume";
+        return "pass";
+      },
+    };
+    globals[key] = legacy;
+    t.after(() => { if (previous === undefined) delete globals[key]; else globals[key] = previous; });
+    assert.throws(() => Updates.registerTelegramUpdateHandler(() => "pass", { groupChatIds: [] }), /cannot scope/);
+    Updates.registerTelegramUpdateHandler(update => {
+      const source = update as { update_id: number; message?: { chat?: { id: number } } };
+      if (source.message?.chat?.id === -200) backgroundIds.push(source.update_id);
+      return "pass";
+    });
+  }
+  const { handlers, commands, tools, pi, getActiveTools } = createRuntimePiHarness({
+    sendUserMessage(content) { inputs.push(getRuntimeHarnessMessageText(content)); },
+  });
+  const ctx = createRuntimeExtensionContext();
+  if (kind === "tool-refusal") {
+    const host = pi as { setActiveTools(names: string[]): void };
+    const apply = host.setActiveTools;
+    host.setActiveTools = names => {
+      apply(names);
+      if (names.includes("telegram_group_history") && !names.includes("read")) {
+        selectionAttempts++;
+        throw new Error("Fixture host failed after partial tool selection");
+      }
+    };
+  }
+  const chat = { id: -200, type: "supergroup", title: "Test", is_forum: true };
+  const from = { id: 42, is_bot: false, username: "member" };
+  const topic = { chat, message_thread_id: 8, is_topic_message: true };
+  const taps = createRuntimeDeferredResponse(), secondTap = createRuntimeDeferredResponse();
+  const answers: string[] = [];
+  let updatedKeyboard: unknown;
+  const localReplies: unknown[][] = [];
+  const transform = kind === "footer" || kind === "fallback";
+  const rejected: unknown[] = [];
+  let polls = 0, creations = 0, final: Record<string, unknown> | undefined;
+  const restore = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input);
+    const body = parseJsonRequestBody(init) ?? {};
+    if (method === "getMe") return createRuntimeTelegramApiResponse({
+      id: 123, username: "my_bot", is_bot: true, has_topics_enabled: threaded, can_read_all_group_messages: true,
+    });
+    if (method === "createForumTopic") {
+      creations++;
+      return createRuntimeTelegramApiResponse({ message_thread_id: 91, name: "Home" });
+    }
+    if (method === "getUpdates") {
+      if (++polls === 1) return createRuntimeTelegramApiResponse(["background", "@my_bot hello"].map((text, i) => ({
+        update_id: i + 1, message: { ...topic, from, message_id: i + 10, text },
+      })));
+      if (polls === 2) return taps.promise;
+      if (polls === 3 && kind === "choice") return secondTap.promise;
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError"))));
+    }
+    if (method === "answerCallbackQuery") answers.push(String(body.text));
+    if ((method === "sendRichMessage" || method === "sendMessage" || method === "editMessageText") && getRuntimeTelegramApiText(body).includes("Local follow-up answer"))
+      localReplies.push([body.chat_id, body.message_thread_id]);
+    if (body.chat_id === chat.id) {
+      methods.push(method);
+      if (method === "editMessageText" && body.rich_message && !final && kind === "fallback") {
+        rejected.push(body.reply_markup);
+        // Only a native, method-bound rejection preserves unpublished callback IDs.
+        return Response.json({ ok: false, error_code: 400, description: "Bad Request: message can't be edited" }, { status: 400 });
+      }
+      if ((method === "editMessageText" || method === "sendRichMessage") && body.rich_message && !final) final = body;
+      if (final && body !== final && body.reply_markup) updatedKeyboard = body.reply_markup;
+    }
+    if (["sendMessage", "sendRichMessage", "editMessageText", "editMessageReplyMarkup"].includes(method))
+      return createRuntimeTelegramApiResponse({ ...topic, message_id: body.message_id ?? (method === "sendRichMessage" ? 72 : 71), chat, reply_markup: body.reply_markup, rich_message: body.rich_message });
+    return createRuntimeTelegramApiResponse(true);
+  });
+  try {
+    const script = join(await ensureRuntimeAgentDir(), "transform.cjs");
+    if (transform) {
+      await writeFile(script, 'const fs = require("node:fs"); const text = fs.readFileSync(0,"utf8").trim(); fs.appendFileSync(__filename+".log", JSON.stringify(text)+"\\n"); process.stdout.write("T:"+text);');
+      t.after(async () => { for (const path of [script, script + ".log"]) await rm(path, { force: true }); });
+    }
+    await config.write({ botToken: "123:abc", botId: 123, botUsername: "my_bot", allowedUserId: 77, lastUpdateId: 0,
+      ...(transform ? { outboundHandlers: [{ type: "text", template: `node "${script.replaceAll("\\", "/")}"` }] } : {}),
+      access: { groups: [{ chatId: chat.id, enabled: true }], allowUsers: [{ userId: 42 }, { userId: 43 }] },
+      assistant: { rendering: "rich", activity: "verbose", draftPreviews: true } });
+    await writeRuntimeTelegramLocks({});
+    (await getRuntimeTelegramExtension())(pi);
+    await handlers.get("session_start")?.({}, ctx);
+    await commands.get("telegram-connect")?.handler("", ctx);
+    if (kind === "tool-refusal") {
+      await waitForCondition(() => selectionAttempts > 0);
+      assert.deepEqual(inputs, []);
+      assert.ok(getActiveTools().includes("read") && !getActiveTools().includes("telegram_group_history"));
+      return;
+    }
+    await waitForRuntimeState(t, "group request", () => inputs.length > 0);
+    assert.equal(creations, threaded ? 1 : 0);
+    if (kind === "footer") assert.deepEqual(backgroundIds, [1, 2], "Legacy subscribers retain chatter and addressed messages");
+    assert.match(inputs[0]!, /thread:8.*trust:allowed.*hello/u);
+    await handlers.get("agent_start")?.({}, ctx);
+    assert.deepEqual(getActiveTools(), ["telegram_group_history"]);
+    const history = await tools.get("telegram_group_history")!.execute("history", {});
+    assert.match(JSON.stringify(history), /background/u);
+    assert.equal((history as { details: { privacyModeMayHideMessages: boolean } }).details.privacyModeMayHideMessages, false);
+    const tool = { toolName: "telegram_group_history", toolCallId: "history" };
+    await handlers.get("tool_execution_start")?.({ ...tool, args: {} }, ctx);
+    await handlers.get("tool_execution_end")?.({ ...tool, result: history, isError: false }, ctx);
+    const active = createRuntimeExtensionContext({ sessionManager: ctx.sessionManager, isIdle: () => false });
+    if (kind === "follow-up") await handlers.get("input")?.({ source: "interactive", text: "next question" }, active);
+    const completeAnswer = runtimeAssistantAnswer(handlers, active);
+    const answer = await completeAnswer("Done " + markup);
+    if (kind === "follow-up") {
+      const follow = { role: "user", content: [{ type: "text", text: "next question" }] };
+      await handlers.get("turn_end")?.({ turnIndex: 0, message: answer, toolResults: [], entries: [] }, active);
+      await handlers.get("message_start")?.({ message: follow }, active);
+      await handlers.get("message_end")?.({ message: follow }, active);
+      await waitForCondition(() => !!final);
+      const next = await completeAnswer("Local follow-up answer");
+      await handlers.get("turn_end")?.({ turnIndex: 1, message: next, toolResults: [], entries: [] }, active);
+      await handlers.get("agent_end")?.({ messages: [answer, follow, next] }, active);
+    } else await handlers.get("agent_end")?.({ messages: [answer] }, ctx);
+    await handlers.get("agent_settled")?.({ aborted: false }, ctx);
+    if (kind === "follow-up") {
+      await waitForCondition(() => localReplies.length > 0);
+      assert.deepEqual(localReplies, [[77, threaded ? 91 : undefined]]);
+    }
+    await waitForRuntimeState(t, "edited group answer", () => !!final);
+    assert.equal(final!.message_id, kind === "fallback" ? undefined : 71);
+    assert.equal(final!.message_thread_id, 8);
+    assert.ok(getActiveTools().includes("read") && !getActiveTools().includes("telegram_group_history"));
+    assert.deepEqual(methods.filter(m => m.startsWith("send") && m !== "sendChatAction"),
+      kind === "fallback" ? ["sendMessage", "sendRichMessage"] : ["sendMessage"]);
+    if (transform) {
+      assert.equal(getRuntimeTelegramApiText(final!), "T:Done");
+      assert.deepEqual((await readFile(script + ".log", "utf8")).trim().split("\n").filter(line => /Done|More/u.test(line)).sort(), ['"Done"', '"More"']);
+      if (kind === "fallback") assert.deepEqual(rejected, [final!.reply_markup]);
+    }
+    const keyboard = final!.reply_markup as { inline_keyboard: { text: string; callback_data: string }[][] } | undefined;
+    const rich = final!.rich_message as { markdown: string };
+    const data = kind === "rich" ? /data="(tgbtn:[a-f0-9]+)"/u.exec(rich.markdown)?.[1]
+      : keyboard?.inline_keyboard.flat().find(cell => cell.text === (kind === "confirm" ? "✅ Yes" : kind === "choice" ? "X" : transform ? "T:More" : "More"))?.callback_data;
+    assert.ok(data, JSON.stringify(final));
+    const actions = [[43, data], [42, data]] as [number, string][];
+    taps.resolve(createRuntimeTelegramApiResponse(actions.map(([id, key], i) => ({ update_id: i + 3, callback_query: {
+      id: String(i + 1), from: { ...from, id, username: id === 42 ? "requester" : "other" }, data: key,
+      message: { ...topic, message_id: kind === "fallback" ? 72 : 71, reply_markup: keyboard, rich_message: rich },
+    } }))));
+    if (kind === "choice") {
+      await waitForCondition(() => answers.length >= 2, 3000);
+      assert.equal(answers[1], "Selection updated", JSON.stringify({ answers, methods }));
+      assert.equal(inputs.length, 1);
+      const next = updatedKeyboard as typeof keyboard;
+      const key = next?.inline_keyboard.flat().find(cell => cell.text === "Y")?.callback_data;
+      assert.ok(key);
+      secondTap.resolve(createRuntimeTelegramApiResponse([{ update_id: 5, callback_query: {
+        id: "3", from: { ...from, username: "requester" }, data: key,
+        message: { ...topic, message_id: 71, reply_markup: next, rich_message: rich },
+      } }]));
+    }
+    await waitForRuntimeState(t, "requester tap", () => inputs.length > 1);
+    assert.equal(inputs.length, 2);
+    assert.match(inputs[1]!, /thread:8.*@requester.*trust:allowed/u);
+    assert.ok(inputs[1]!.includes(typeof expected === "string" ? expected : JSON.stringify(expected)), inputs[1]);
+    await handlers.get("agent_start")?.({}, ctx);
+    await handlers.get("agent_end")?.({ messages: [{ ...answer, stopReason: "aborted" }] }, ctx);
+    await handlers.get("agent_settled")?.({ aborted: true }, ctx);
+    assert.ok(getActiveTools().includes("read"));
+  } finally {
+    taps.resolve(createRuntimeTelegramApiResponse([]));
+    secondTap.resolve(createRuntimeTelegramApiResponse([]));
+    try { await handlers.get("session_shutdown")?.({}, ctx); }
+    finally { restore(); await config.restore(); }
+  }
+}, 15_000);
+
 for (const [draftPreviews, activity] of [[false, "thinking"], [true, "quiet"]] as const) {
 for (const boundary of ["compaction", "follow-up", ...(draftPreviews ? ["media", "guest", "empty"] : [])]) {
 const nativeFollowUp = boundary !== "compaction", media = boundary === "media", guest = boundary === "guest", empty = boundary === "empty";
@@ -18285,15 +18508,7 @@ test(`Extension runtime delivers the final answer ${scenario} (${activity}, prev
     await commands.get("telegram-connect")?.handler("", idleCtx);
     await waitForRuntimeState(t, "initial prompt dispatch", () => dispatched);
     await handlers.get("agent_start")?.({}, activeCtx);
-    const completeAnswer = async (text: string) => {
-      const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] };
-      await handlers.get("message_start")?.({ message }, activeCtx);
-      for (const event of [{ type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: text },
-        { type: "text_end", contentIndex: 0, content: text }, { type: "done", reason: "stop", message }])
-        await handlers.get("message_update")?.({ message, assistantMessageEvent: { ...event, partial: message } }, activeCtx);
-      await handlers.get("message_end")?.({ message }, activeCtx);
-      return message;
-    };
+    const completeAnswer = runtimeAssistantAnswer(handlers, activeCtx);
     const first = media ? "Original voice answer" : guest ? "Guest answer" : empty ? "" : "Final **before compaction**";
     if (mediaDir) {
       const attach = tools.get("telegram_attach"); assert.ok(attach);

@@ -1,0 +1,16 @@
+<fieldset disabled>
+  <legend>What did you ask for?</legend>
+  <div class="requests">
+    <label><input type="radio" id="route-explain" name="route-request" value="explain" checked><span>Show me what changed</span></label>
+    <label><input type="radio" id="route-model" name="route-request" value="model"><span>Show me an HTML model of the cache</span></label>
+    <label><input type="radio" id="route-atlas" name="route-request" value="atlas"><span>Build a semantic atlas</span></label>
+    <label><input type="radio" id="route-markdown" name="route-request" value="markdown"><span>Give me the atlas in Markdown only</span></label>
+  </div>
+  <label class="depth"><input type="checkbox" id="route-depth"> Go into more detail</label>
+</fieldset>
+<div class="route-answer semantic" data-sem="principle" data-tone="soft" aria-live="polite">
+  <span class="tag">Principle</span>
+  <h3>Short chat reply</h3>
+  <p>Describe what changed on the second read and name the scenario the test covered.</p>
+</div>
+<noscript><p>A single model needs only HTML. A full atlas includes HTML and source files. A Markdown-only request stays in text.</p></noscript>
