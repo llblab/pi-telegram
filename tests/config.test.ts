@@ -2076,7 +2076,7 @@ test("Profile access normalization stays profile-scoped and drops invalid entrie
     ],
     denyUsers: [
       { userId: 99, label: "  spammer ", addedAtMs: 700 },
-      { userId: 99, label: "dup", addedAtMs: 800 },
+      { userId: 99, label: "dup", addedAtMs: 800, updatedAtMs: 801, scope: "bogus" },
       { userId: -1, addedAtMs: 900 },
     ],
     groups: [
@@ -2097,7 +2097,7 @@ test("Profile access normalization stays profile-scoped and drops invalid entrie
       { userId: 10, label: "duplicate", scope: "groups", addedAtMs: 200 },
       { userId: 20, addedAtMs: 300 },
     ],
-    denyUsers: [{ userId: 99, label: "dup", addedAtMs: 800 }],
+    denyUsers: [{ userId: 99, label: "dup", addedAtMs: 800, updatedAtMs: 801 }],
     groups: [{ chatId: -1001234567890, enabled: false }],
     allowedUserTools: ["read", "grep"],
   });

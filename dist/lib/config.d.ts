@@ -208,11 +208,8 @@ export declare function isTelegramGroupDeliveryAllowed(config: TelegramConfig, p
     chatId: number;
     threadId?: number;
 }): boolean;
-/**
- * Strictly normalizes a human-edited `profiles.<name>.access` object.
- * Invalid IDs, scopes, or flags fail closed and are dropped rather than granting access.
- */
 export declare const TELEGRAM_GROUP_HISTORY_TOOL_NAME = "telegram_group_history";
+/** Invalid IDs, grant scopes and flags never create access. */
 export declare function normalizeTelegramProfileAccessConfig(raw: unknown): TelegramProfileAccessConfig | undefined;
 /**
  * Reconciles all opt-in group chat IDs known to one profile across `profiles.<name>.access.groups`

@@ -164,61 +164,40 @@ function normalizeTelegramAccessHistoryConfig(raw) {
     };
     return Object.keys(out).length > 0 ? out : undefined;
 }
-/**
- * Strictly normalizes a human-edited `profiles.<name>.access` object.
- * Invalid IDs, scopes, or flags fail closed and are dropped rather than granting access.
- */
 export const TELEGRAM_GROUP_HISTORY_TOOL_NAME = "telegram_group_history";
+function normalizeAccessUsers(raw, kind) {
+    const users = new Map();
+    if (!Array.isArray(raw))
+        return users;
+    for (const item of raw) {
+        if (!isPlainConfigRecord(item))
+            continue;
+        const userId = normalizeTelegramAccessPositiveInt(item.userId);
+        if (userId === undefined)
+            continue;
+        // Scope constrains grants only. A stray scope must never discard a denial.
+        const scope = kind === "allow" ? item.scope : undefined;
+        if (scope !== undefined && scope !== "all" && scope !== "guest" && scope !== "groups")
+            continue;
+        const label = normalizeTelegramAccessLabel(item.label);
+        const addedAtMs = normalizeTelegramAccessPositiveInt(item.addedAtMs);
+        const updatedAtMs = normalizeTelegramAccessPositiveInt(item.updatedAtMs);
+        users.set(userId, {
+            userId,
+            ...(label ? { label } : {}),
+            ...(scope && scope !== "all" ? { scope } : {}),
+            ...(addedAtMs !== undefined ? { addedAtMs } : {}),
+            ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+        });
+    }
+    return users;
+}
+/** Invalid IDs, grant scopes and flags never create access. */
 export function normalizeTelegramProfileAccessConfig(raw) {
     if (!isPlainConfigRecord(raw))
         return undefined;
-    const allowById = new Map();
-    if (Array.isArray(raw.allowUsers)) {
-        for (const item of raw.allowUsers) {
-            if (!isPlainConfigRecord(item))
-                continue;
-            const userId = normalizeTelegramAccessPositiveInt(item.userId);
-            if (userId === undefined)
-                continue;
-            const rawScope = item.scope;
-            let scope;
-            if (rawScope !== undefined) {
-                if (rawScope !== "all" && rawScope !== "guest" && rawScope !== "groups") {
-                    continue;
-                }
-                scope = rawScope;
-            }
-            const label = normalizeTelegramAccessLabel(item.label);
-            const addedAtMs = normalizeTelegramAccessPositiveInt(item.addedAtMs);
-            const updatedAtMs = normalizeTelegramAccessPositiveInt(item.updatedAtMs);
-            allowById.set(userId, {
-                userId,
-                ...(label ? { label } : {}),
-                ...(scope && scope !== "all" ? { scope } : {}),
-                ...(addedAtMs !== undefined ? { addedAtMs } : {}),
-                ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
-            });
-        }
-    }
-    const denyById = new Map();
-    if (Array.isArray(raw.denyUsers)) {
-        for (const item of raw.denyUsers) {
-            if (!isPlainConfigRecord(item))
-                continue;
-            const userId = normalizeTelegramAccessPositiveInt(item.userId);
-            if (userId === undefined)
-                continue;
-            const label = normalizeTelegramAccessLabel(item.label);
-            const addedAtMs = normalizeTelegramAccessPositiveInt(item.addedAtMs);
-            const updatedAtMs = normalizeTelegramAccessPositiveInt(item.updatedAtMs);
-            denyById.set(userId, {
-                userId,
-                ...(label ? { label } : {}),
-                ...(addedAtMs !== undefined ? { addedAtMs } : {}),
-                ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
-            });
-        }
-    }
+    const allowById = normalizeAccessUsers(raw.allowUsers, "allow");
+    const denyById = normalizeAccessUsers(raw.denyUsers, "deny");
     const groupsById = new Map();
     if (Array.isArray(raw.groups)) {
         for (const item of raw.groups) {
