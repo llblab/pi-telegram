@@ -20,6 +20,13 @@ export interface TelegramSectionView {
      */
     parseMode?: "markdown" | "html" | "plain";
     replyMarkup?: TelegramInlineKeyboardMarkup;
+    /**
+     * Marks this view as the section's root page.
+     * The automatic Back row then returns to the main menu (`⬆️ Main menu`)
+     * instead of re-rendering the section root, which would otherwise loop
+     * whenever the section edits its own root after a callback.
+     */
+    root?: boolean;
 }
 export interface TelegramSectionSettingsRegistration {
     label: string;

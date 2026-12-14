@@ -13,9 +13,16 @@ function buildTelegramSectionContext(sectionId, token, chatId, messageId, callba
         answerCallback: (text) => callbackQueryId
             ? deps.answerCallbackQuery(callbackQueryId, text)
             : Promise.resolve(),
-        edit: (view) => messageId !== undefined
-            ? deps.editInteractiveMessage(chatId, messageId, view.text, view.parseMode ?? "html", prependBackRow(view.replyMarkup, backCallback, backLabel))
-            : Promise.resolve(),
+        edit: (view) => {
+            // A declared root view leaves the section; every other edit is a sub-view
+            // whose Back row returns to the section root.
+            const back = view.root === true
+                ? { callback: "menu:back", label: "⬆️ Main menu" }
+                : { callback: backCallback, label: backLabel };
+            return messageId !== undefined
+                ? deps.editInteractiveMessage(chatId, messageId, view.text, view.parseMode ?? "html", prependBackRow(view.replyMarkup, back.callback, back.label))
+                : Promise.resolve();
+        },
         open: (view) => deps
             .sendInteractiveMessage(chatId, view.text, view.parseMode ?? "html", view.replyMarkup ?? { inline_keyboard: [] }, deps.target ? { target: deps.target } : undefined)
             .then(() => { }),

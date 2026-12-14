@@ -1690,6 +1690,18 @@ function findDeadWorkspacePredecessor(
   const candidates = exact.length || requireSameSession ? exact : bindings;
   if (!candidates.length) return;
   const records = store.list(), peers = getLiveFollowers();
+  // A peer row can outlive its process until the leader prunes it. Treat it as live only while
+  // its pid is not confirmed dead, so a same-session restart can still inherit its Thread.
+  // Missing or unverifiable pid evidence stays live.
+  const peerExited = (peer: { pid?: number }): boolean => {
+    const pid = peer.pid;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+      return isFollowerProcessAlive(pid) === false;
+    } catch {
+      return false;
+    }
+  };
   const reclaimable = candidates.flatMap(binding => {
     if (target && !areTelegramTargetsEqual(target, binding.target)) return [];
     const owners = records.filter(record => ThreadReconciler.isCurrentThreadRecord(record) && areTelegramTargetsEqual(record.target, binding.target));
@@ -1697,8 +1709,8 @@ function findDeadWorkspacePredecessor(
     const record = owners[0]!;
     if (record.status !== "active" || !(record.owner?.kind === "manual-follower" ||
         (record.owner?.kind === "leader" && binding.sessionId === identity.sessionId))) return [];
-    if (peers.some(peer => peer.instanceId === record.instanceId ||
-      (peer.target && areTelegramTargetsEqual(peer.target, binding.target)))) return [];
+    if (peers.some(peer => (peer.instanceId === record.instanceId ||
+      (peer.target && areTelegramTargetsEqual(peer.target, binding.target))) && !peerExited(peer))) return [];
     const pid = Number(/^([1-9][0-9]*):[0-9]+$/.exec(record.instanceId ?? "")?.[1]);
     if (!Number.isSafeInteger(pid)) return [];
     try {
@@ -2086,7 +2098,12 @@ export function createTelegramBusFollowerTargetProvisioner(
         try {
           assertRestoreRegistration();
           // Typing is presence, not evidence that a retained Thread still accepts messages.
-          await announce(registration.instanceId, connectedAnnouncement, { isExpectedError: Threads.isTelegramTopicTargetStaleError });
+          // A flood wait cannot prove visibility either; fail fast instead of holding registration.
+          await announce(registration.instanceId, connectedAnnouncement, {
+            isExpectedError: Threads.isTelegramTopicTargetStaleError,
+            maxAttempts: 1,
+            retryRateLimit: false,
+          });
           assertRestoreRegistration();
           if (recoverableTarget || probeRequiredRecord) {
             const activatedRecord = deps.topicTargetStore.upsert({

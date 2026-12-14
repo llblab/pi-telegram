@@ -504,6 +504,112 @@ test("handleTelegramSectionCallback gives settings-only handlers settings naviga
   assert.equal(markup.inline_keyboard[0][0].callback_data, "settings:list");
 });
 
+test("handleTelegramSectionCallback keeps a sub-view Back row on the section root", async () => {
+  const registry = createTelegramExtensionSectionRegistry();
+  registry.register(
+    stubSection("@test/a", "A", {
+      handleCallback: async (ctx) => {
+        await ctx.edit({ text: "sub-view" });
+        return "handled" as const;
+      },
+    }),
+  );
+  let editedMarkup: unknown;
+  const deps = stubDeps({
+    editInteractiveMessage: async (_chat, _message, _text, _mode, markup) => {
+      editedMarkup = markup;
+    },
+  });
+  await handleTelegramSectionCallback(
+    registry,
+    "0",
+    "toggle",
+    "",
+    123,
+    456,
+    "cb-id",
+    deps,
+  );
+  const markup = editedMarkup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+  };
+  assert.equal(markup.inline_keyboard[0][0].text, "⬆️ Back");
+  assert.equal(markup.inline_keyboard[0][0].callback_data, "section:0:open");
+});
+
+test("handleTelegramSectionCallback returns a root view to the main menu", async () => {
+  const registry = createTelegramExtensionSectionRegistry();
+  registry.register(
+    stubSection("@test/a", "A", {
+      render: async () => ({ text: "root", root: true }),
+      handleCallback: async (ctx) => {
+        await ctx.edit({ text: "root", root: true });
+        return "handled" as const;
+      },
+    }),
+  );
+  let editedMarkup: unknown;
+  const deps = stubDeps({
+    editInteractiveMessage: async (_chat, _message, _text, _mode, markup) => {
+      editedMarkup = markup;
+    },
+  });
+  await handleTelegramSectionCallback(
+    registry,
+    "0",
+    "toggle",
+    "",
+    123,
+    456,
+    "cb-id",
+    deps,
+  );
+  const markup = editedMarkup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+  };
+  assert.equal(markup.inline_keyboard[0][0].text, "⬆️ Main menu");
+  assert.equal(markup.inline_keyboard[0][0].callback_data, "menu:back");
+});
+
+test("a root view that already carries the main-menu row is not doubled", async () => {
+  const registry = createTelegramExtensionSectionRegistry();
+  registry.register(
+    stubSection("@test/a", "A", {
+      handleCallback: async (ctx) => {
+        await ctx.edit({
+          text: "root",
+          root: true,
+          replyMarkup: {
+            inline_keyboard: [[{ text: "⬆️ Main menu", callback_data: "menu:back" }]],
+          },
+        });
+        return "handled" as const;
+      },
+    }),
+  );
+  let editedMarkup: unknown;
+  const deps = stubDeps({
+    editInteractiveMessage: async (_chat, _message, _text, _mode, markup) => {
+      editedMarkup = markup;
+    },
+  });
+  await handleTelegramSectionCallback(
+    registry,
+    "0",
+    "toggle",
+    "",
+    123,
+    456,
+    "cb-id",
+    deps,
+  );
+  const markup = editedMarkup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+  };
+  assert.equal(markup.inline_keyboard.length, 1);
+  assert.equal(markup.inline_keyboard[0][0].callback_data, "menu:back");
+});
+
 test("handleTelegramSectionCallback answers when no handler exists", async () => {
   const registry = createTelegramExtensionSectionRegistry();
   registry.register(stubSection("@test/a", "A"));

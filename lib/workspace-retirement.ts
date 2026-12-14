@@ -2056,10 +2056,12 @@ export function createTelegramWorkspaceSlotRotation(
               return [];
             if (allocation.kind === "reclaim" && !input.pruneJournalEvidence)
               return [];
+            // A slotless binding holds no letter, so pruning it cannot release capacity.
             return input.store
               .listWorkspaceBindings()
               .filter(
                 (binding) =>
+                  !!binding.slot &&
                   (allocation.kind !== "reclaim" ||
                     binding.bindingKey === allocation.candidate.bindingKey) &&
                   typeof binding.inactiveSinceMs === "number" &&

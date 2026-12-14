@@ -1217,6 +1217,12 @@ export function getTelegramApiRetryAfterMs(error: unknown): number | undefined {
     : undefined;
 }
 
+/**
+ * A rate-limit response asking for longer than this is surfaced at once instead of
+ * holding the caller, its Workspace lease and its pending reply for hours.
+ */
+export const TELEGRAM_API_MAX_RETRY_AFTER_MS = 120_000;
+
 export function isTelegramMessageUnavailableError(error: unknown): boolean {
   return (
     error instanceof TelegramApiHttpError &&
@@ -1707,6 +1713,14 @@ async function callTelegramWithRetry<TResponse>(
     error: unknown,
     attempt: number,
   ): Promise<void> => {
+    const retryAfterMs = getTelegramApiRetryAfterMs(error);
+    if (
+      error instanceof TelegramApiHttpError &&
+      error.status === 429 &&
+      retryAfterMs !== undefined &&
+      retryAfterMs > TELEGRAM_API_MAX_RETRY_AFTER_MS
+    )
+      throw error;
     const ms = getTelegramRetryDelayMs(error, attempt, retryBaseDelayMs);
     if (
       !options?.signal?.aborted &&

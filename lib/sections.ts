@@ -30,6 +30,13 @@ export interface TelegramSectionView {
    */
   parseMode?: "markdown" | "html" | "plain";
   replyMarkup?: TelegramInlineKeyboardMarkup;
+  /**
+   * Marks this view as the section's root page.
+   * The automatic Back row then returns to the main menu (`⬆️ Main menu`)
+   * instead of re-rendering the section root, which would otherwise loop
+   * whenever the section edits its own root after a callback.
+   */
+  root?: boolean;
 }
 
 export interface TelegramSectionSettingsRegistration {
@@ -177,16 +184,23 @@ function buildTelegramSectionContext(
       callbackQueryId
         ? deps.answerCallbackQuery(callbackQueryId, text)
         : Promise.resolve(),
-    edit: (view) =>
-      messageId !== undefined
+    edit: (view) => {
+      // A declared root view leaves the section; every other edit is a sub-view
+      // whose Back row returns to the section root.
+      const back =
+        view.root === true
+          ? { callback: "menu:back", label: "⬆️ Main menu" }
+          : { callback: backCallback, label: backLabel };
+      return messageId !== undefined
         ? deps.editInteractiveMessage(
             chatId,
             messageId,
             view.text,
             view.parseMode ?? "html",
-            prependBackRow(view.replyMarkup, backCallback, backLabel),
+            prependBackRow(view.replyMarkup, back.callback, back.label),
           )
-        : Promise.resolve(),
+        : Promise.resolve();
+    },
     open: (view) =>
       deps
         .sendInteractiveMessage(

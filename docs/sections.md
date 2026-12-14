@@ -59,6 +59,8 @@ export default function (pi: ExtensionAPI) {
     }),
     handleCallback: async (ctx) => {
       if (ctx.action === "act") {
+        // Editing the section's own root keeps ⬆️ Main menu.
+        await ctx.edit({ text: "<b>Demo</b>", parseMode: "html", root: true });
         await ctx.answerCallback(`payload: ${ctx.payload}`);
         return "handled";
       }
@@ -115,6 +117,9 @@ interface TelegramSectionView {
   // Use "markdown" when the section naturally owns Markdown content.
   parseMode?: "markdown" | "html" | "plain";
   replyMarkup?: TelegramInlineKeyboardMarkup;
+  // Marks the section's top-level page, so ctx.edit() keeps
+  // "⬆️ Main menu" (menu:back) instead of a self-rendering Back.
+  root?: boolean;
 }
 ```
 
@@ -232,16 +237,20 @@ Section render and callback errors are caught, surfaced as popup text, and store
 `ctx.edit()` automatically prepends a Back row for menu-bound views. The Back target depends on the navigation level:
 
 - Section root (from main menu): `⬆️ Main menu` → `menu:back`
+- Section root view rendered again from a callback (`root: true`): `⬆️ Main menu` → `menu:back`
 - Section sub-view (`ctx.edit()` in handler): `⬆️ Back` → `section:<token>:open`
 - Settings root (from Settings list): `⬆️ Back` → `settings:list`
 - Settings sub-view (`ctx.edit()` in settings handler): `⬆️ Back` → `settings:list`
 
-Section authors do not need to manage the Back button for `ctx.edit()` — it is added automatically and deduplicated when already present. `ctx.open()` sends a standalone chat message and does not prepend a Back row.
+Every callback edit is a sub-view unless the view declares `root: true`. Declare it on the page that stays at the section's top level, so tapping a control on that page does not replace `⬆️ Main menu` with a `⬆️ Back` that re-renders the same page and leaves no way back to the menu. Root declarations are per view: a section may mark several top-level pages, and its own deeper pages stay sub-views.
+
+Section authors do not need to manage the Back button for `ctx.edit()` — it is added automatically and deduplicated when already present, including a section-supplied row that already targets the same callback. `ctx.open()` sends a standalone chat message and does not prepend a Back row.
 
 ```
 Main menu
   ├─ 🧪 Demo submenu ──── [⬆️ Main menu]
-  │    └─ Counter ─────── [⬆️ Back → Demo submenu]
+  │    ├─ Counter (root: true) ─ [⬆️ Main menu] (via ctx.edit)
+  │    └─ Counter sub-view ───── [⬆️ Back → Demo submenu]
   └─ ⚙️ Settings ──────── [⬆️ Main menu]
        └─ Demo settings ─ [⬆️ Back → Settings list]
             └─ toggle ─── [⬆️ Back → Settings list] (via ctx.edit)
