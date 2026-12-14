@@ -3185,7 +3185,7 @@ function createTelegramTemporaryThreadTabs<
                 if (method === "deleteForumTopic" && missingTarget && error instanceof Error &&
                     TelegramApi.isTelegramApiRequestRejected(error, method) &&
                     TelegramApi.isTelegramStaleTargetHttpError(error) &&
-                    ThreadReconciler.isTelegramTopicDeletedErrorMessage(error.message) &&
+                    !!temporaryCleanup.target && ThreadReconciler.isTelegramTopicDeletionConfirmed(temporaryCleanup.target, error) &&
                     missingTarget?.chatId === temporaryCleanup.target?.chatId &&
                     missingTarget?.threadId === temporaryCleanup.target?.threadId &&
                     missingTarget?.chatId === body.chat_id && missingTarget?.threadId === body.message_thread_id) {

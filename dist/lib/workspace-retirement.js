@@ -7,7 +7,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { areTelegramTargetsEqual as sameTarget, } from "./target.js";
 import { getTelegramApiErrorRequestTarget, isTelegramApiRequestRejected, } from "./telegram-api.js";
-import { isTelegramTopicDeletedErrorMessage } from "./thread-reconciler.js";
+import { isTelegramTopicDeletedErrorMessage, isTelegramTopicDeletionConfirmed, } from "./thread-reconciler.js";
 import { createTelegramWorkspaceAdmissionOperationId, isTelegramWorkspaceRetirementFence, runWithTelegramWorkspaceAdmissionsAsync, } from "./workspace-admission.js";
 import { planTelegramWorkspaceSlotAllocation, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
 export function createTelegramWorkspaceOperationGate() {
@@ -684,13 +684,13 @@ export async function adoptTelegramWorkspaceRetirementIntent(input) {
         return { kind: "adopted", intent: replacement };
     });
 }
-function isTelegramWorkspaceDeletionConfirmedAbsent(error) {
+function isTelegramWorkspaceDeletionConfirmedAbsent(target, error) {
     if (!(error instanceof Error))
         return false;
     const status = "status" in error && typeof error.status === "number"
         ? error.status
         : undefined;
-    return status === 400 && isTelegramTopicDeletedErrorMessage(error.message);
+    return status === 400 && isTelegramTopicDeletionConfirmed(target, error);
 }
 function matchesTelegramWorkspaceRetirementFence(fence, intent) {
     return (fence.retirementIntentId === intent.id &&
@@ -867,8 +867,17 @@ export async function executeTelegramWorkspaceRetirement(input) {
                 }, { maxAttempts: 1 });
             }
             catch (error) {
-                if (!isTelegramWorkspaceDeletionConfirmedAbsent(error)) {
+                if (!isTelegramWorkspaceDeletionConfirmedAbsent(binding.target, error)) {
                     const target = getTelegramApiErrorRequestTarget(error);
+                    // Private-chat missing-topic answers describe bot unreachability, not a proven deletion.
+                    // Retain the binding and its fence instead of recording absence or cancelling the intent.
+                    if (binding.target.chatId > 0 &&
+                        target &&
+                        sameTarget(target, binding.target) &&
+                        isTelegramApiRequestRejected(error, "deleteForumTopic") &&
+                        error instanceof Error &&
+                        isTelegramTopicDeletedErrorMessage(error.message))
+                        return { kind: "retained", reason: "delete-unconfirmed" };
                     if (target &&
                         sameTarget(target, binding.target) &&
                         isTelegramApiRequestRejected(error, "deleteForumTopic")) {

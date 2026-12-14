@@ -23,7 +23,10 @@ import {
   isTelegramApiRequestRejected,
   type TelegramWorkspaceThreadDeletionTransport,
 } from "./telegram-api.ts";
-import { isTelegramTopicDeletedErrorMessage } from "./thread-reconciler.ts";
+import {
+  isTelegramTopicDeletedErrorMessage,
+  isTelegramTopicDeletionConfirmed,
+} from "./thread-reconciler.ts";
 import type {
   TelegramTopicTargetStore,
   TelegramWorkspaceExternalProtectionEvidence,
@@ -1172,13 +1175,16 @@ export async function adoptTelegramWorkspaceRetirementIntent(input: {
   });
 }
 
-function isTelegramWorkspaceDeletionConfirmedAbsent(error: unknown): boolean {
+function isTelegramWorkspaceDeletionConfirmedAbsent(
+  target: { chatId: number },
+  error: unknown,
+): boolean {
   if (!(error instanceof Error)) return false;
   const status =
     "status" in error && typeof error.status === "number"
       ? error.status
       : undefined;
-  return status === 400 && isTelegramTopicDeletedErrorMessage(error.message);
+  return status === 400 && isTelegramTopicDeletionConfirmed(target, error);
 }
 
 export type TelegramWorkspaceRetirementExecution =
@@ -1456,8 +1462,19 @@ export async function executeTelegramWorkspaceRetirement(input: {
           { maxAttempts: 1 },
         );
       } catch (error) {
-        if (!isTelegramWorkspaceDeletionConfirmedAbsent(error)) {
+        if (!isTelegramWorkspaceDeletionConfirmedAbsent(binding.target, error)) {
           const target = getTelegramApiErrorRequestTarget(error);
+          // Private-chat missing-topic answers describe bot unreachability, not a proven deletion.
+          // Retain the binding and its fence instead of recording absence or cancelling the intent.
+          if (
+            binding.target.chatId > 0 &&
+            target &&
+            sameTarget(target, binding.target) &&
+            isTelegramApiRequestRejected(error, "deleteForumTopic") &&
+            error instanceof Error &&
+            isTelegramTopicDeletedErrorMessage(error.message)
+          )
+            return { kind: "retained", reason: "delete-unconfirmed" };
           if (
             target &&
             sameTarget(target, binding.target) &&

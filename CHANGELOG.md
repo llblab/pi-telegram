@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.64.2
+
+- `Thread cleanup`: A private-chat deleteForumTopic answer of TOPIC_ID_INVALID or thread-not-found is no longer recorded as confirmed deletion. That cleanup action stays recoverable with its Thread record and Workspace slot retained for a later confirmed delete; it triggers no replacement or All routing. Supergroup forum evidence and successful deletes are unchanged.
+
 ## 0.64.1
 
 - `Workspace recovery`: A same-session restart reclaims its retained Thread even while a listed peer whose process is confirmed dead is still present. Missing or unverifiable peer liveness stays protected, and slot reclamation no longer inspects slotless bindings that hold no letter.

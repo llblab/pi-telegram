@@ -4,22 +4,39 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
   applyThreadReconciliationPlan,
   createThreadReconciliationRuntime,
+  isTelegramTopicDeletionConfirmed,
   issueLiveRebindThreadCleanup,
   prepareLiveRebindThreadCleanup,
   planThreadReconciliation,
   type ThreadReconciliationAction,
 } from "../lib/thread-reconciler.ts";
-import { createTelegramCleanupTargetProtection } from "../lib/threads.ts";
+import {
+  createTelegramCleanupTargetProtection,
+  createTelegramTopicTargetStore,
+  createTelegramWorkspaceBindingIdentity,
+} from "../lib/threads.ts";
 import type {
   TelegramThreadReservation,
   TelegramTopicSyncObservation,
   TelegramTopicTargetRecord,
 } from "../lib/threads.ts";
+
+test("Topic deletion evidence separates confirmed forum deletion from private-chat unreachability", () => {
+  const missing = new Error("Bad Request: message thread not found");
+  assert.equal(isTelegramTopicDeletionConfirmed({ chatId: -100100 }, missing), true);
+  assert.equal(isTelegramTopicDeletionConfirmed({ chatId: 7 }, missing), false);
+  assert.equal(isTelegramTopicDeletionConfirmed({ chatId: 7 }, new Error("Bad Request: TOPIC_ID_INVALID")), false);
+  assert.equal(isTelegramTopicDeletionConfirmed({ chatId: -100100 }, new Error("Bad Request: topic closed")), false);
+  assert.equal(isTelegramTopicDeletionConfirmed({ chatId: -100100 }, new Error("transport failed")), false);
+});
 
 for (const fault of ["clear", "busy", "queued", "delivery", "unknown", "missing-work", "malformed-work", "protected", "missing-protection", "same-target", "foreign-chat", "invalid-target", "missing-operation", "missing-epoch"] as const) {
   test(`Live cleanup preparation is body-free evidence, never a destructive plan (${fault})`, () => {
@@ -1078,40 +1095,154 @@ test("Thread reconciler apply reports incomplete cleanup API failures", async ()
   );
 });
 
-test("Thread reconciler apply treats stale delete errors as confirmed cleanup", async () => {
-  const staleTargets: unknown[] = [];
-  let persisted = false;
-  await applyThreadReconciliationPlan(
-    {
-      actions: [
-        {
-          kind: "close-delete-unbound-topic",
-          target: { chatId: 7, threadId: 90 },
-          observedAtMs: nowMs,
-          messageId: 123,
-          reason: "unbound-user-message",
+for (const scenario of ["forum-missing", "forum-ok", "private-missing", "private-ok"] as const) {
+  const chatId = scenario.startsWith("forum") ? -1007 : 7;
+  const missing = scenario.endsWith("missing");
+  const confirms = !missing || chatId < 0;
+  test(`Thread reconciler ${scenario} ${confirms ? "confirms cleanup" : "retains a recoverable record"}`, async () => {
+    const staleTargets: unknown[] = [];
+    const runtimeEvents: Array<{ error: unknown; details?: Record<string, unknown> }> = [];
+    let persisted = false;
+    const result = await applyThreadReconciliationPlan(
+      {
+        actions: [
+          {
+            kind: "close-delete-unbound-topic",
+            target: { chatId, threadId: 90 },
+            observedAtMs: nowMs,
+            messageId: 123,
+            reason: "unbound-user-message",
+          },
+        ],
+      },
+      {
+        async callApi(method) {
+          if (method === "deleteForumTopic" && missing)
+            throw new Error("Bad Request: message thread not found");
+          return true as never;
         },
-      ],
-    },
-    {
-      async callApi() {
-        throw new Error("Bad Request: message thread not found");
+        markStaleByTarget(target, syncStatus) {
+          staleTargets.push({ target, syncStatus });
+          return true;
+        },
+        recordRuntimeEvent(_category, error, details) {
+          runtimeEvents.push({ error, details });
+        },
+        async persist() {
+          persisted = true;
+        },
       },
-      markStaleByTarget(target, syncStatus) {
-        staleTargets.push({ target, syncStatus });
-        return true;
-      },
-      async persist() {
-        persisted = true;
-      },
-    },
-  );
+    );
 
-  assert.deepEqual(staleTargets, [
-    { target: { chatId: 7, threadId: 90 }, syncStatus: "deleted" },
-  ]);
-  assert.equal(persisted, true);
-});
+    if (confirms) {
+      assert.deepEqual(staleTargets, [{ target: { chatId, threadId: 90 }, syncStatus: "deleted" }]);
+      assert.equal(persisted, true);
+      assert.equal(result.incompleteActions?.length ?? 0, 0);
+    } else {
+      assert.deepEqual(staleTargets, [], "Private-chat unreachability never marks the record deleted");
+      assert.equal(persisted, false, "No deletion state is published");
+      assert.equal(result.incompleteActions?.length, 1, "The recoverable action is retained for a later attempt");
+      assert.ok(runtimeEvents.some(event => event.details?.phase === "thread-reconciler-cleanup-incomplete"));
+      assert.equal(runtimeEvents.some(event => String(event.error).includes("topic deleted")), false);
+    }
+  });
+}
+
+for (const scenario of ["private-missing", "private-ok", "protected", "forum-missing"] as const) {
+  test(`Thread reconciler persists cleanup evidence across restart (${scenario})`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-telegram-reconcile-evidence-"));
+    try {
+      const path = join(dir, "state.json");
+      const target = { chatId: scenario === "forum-missing" ? -1007 : 7, threadId: 90 };
+      const seed = createTelegramTopicTargetStore({ path, getNowMs: () => 1000 });
+      seed.upsertWorkspaceBinding({
+        ...createTelegramWorkspaceBindingIdentity("/repo/thread", 0, "session")!,
+        target,
+        slot: "K",
+        threadName: "WorkspaceK",
+        updatedAtMs: 100,
+      });
+      seed.upsert({
+        profileKey: "default",
+        target,
+        status: "active",
+        createdAtMs: 100,
+        updatedAtMs: 100,
+        slot: "K",
+        threadName: "WorkspaceK",
+        instanceId: "owner",
+      });
+      await seed.persist();
+
+      const calls: string[] = [];
+      const run = async (ok: boolean, targetProtected = false) => {
+        const store = createTelegramTopicTargetStore({ path, getNowMs: () => 1000 });
+        await store.load();
+        const result = await applyThreadReconciliationPlan(
+          {
+            actions: [
+              {
+                kind: "close-delete-unbound-topic",
+                target,
+                observedAtMs: nowMs,
+                messageId: 123,
+                reason: "unbound-user-message",
+              },
+            ],
+          },
+          {
+            async callApi(method) {
+              calls.push(method);
+              if (!ok) throw new Error("Bad Request: message thread not found");
+              return true as never;
+            },
+            isCleanupTargetProtected: () => targetProtected,
+            markStaleByTarget: (t, syncStatus, error) =>
+              store.markStaleByTarget(t, syncStatus, error),
+            persist: () => store.persist(),
+          },
+        );
+        const reloaded = createTelegramTopicTargetStore({ path, getNowMs: () => 1000 });
+        await reloaded.load();
+        const binding = reloaded.listWorkspaceBindings().find(
+          (entry) => entry.target?.chatId === target.chatId && entry.target?.threadId === target.threadId,
+        );
+        const active = reloaded.listActiveTargets().some(
+          (entry) => entry.chatId === target.chatId && entry.threadId === target.threadId,
+        );
+        return { result, binding, active };
+      };
+
+      if (scenario === "protected") {
+        const { result, binding, active } = await run(true, true);
+        assert.deepEqual(calls, [], "Protected tabs never issue a delete");
+        assert.equal(active, true);
+        assert.equal(binding?.slot, "K");
+        assert.equal(binding?.inactiveSinceMs, undefined);
+        assert.equal(result.incompleteActions?.length ?? 0, 0);
+      } else if (scenario === "private-missing") {
+        const first = await run(false);
+        assert.deepEqual(calls, ["closeForumTopic", "deleteForumTopic"]);
+        assert.equal(first.active, true, "Unreachable private Thread stays active after restart");
+        assert.equal(first.binding?.slot, "K");
+        assert.equal(first.binding?.inactiveSinceMs, undefined);
+        assert.equal(first.result.incompleteActions?.length, 1);
+        const second = await run(true);
+        assert.equal(second.active, false, "A later confirmed delete still settles the retained record");
+        assert.notEqual(second.binding?.inactiveSinceMs, undefined);
+        assert.equal(second.result.incompleteActions?.length ?? 0, 0);
+      } else {
+        const { result, binding, active } = await run(scenario === "private-ok");
+        assert.deepEqual(calls, ["closeForumTopic", "deleteForumTopic"]);
+        assert.equal(active, false, "Confirmed deletion ends the active target");
+        assert.notEqual(binding?.inactiveSinceMs, undefined);
+        assert.equal(result.incompleteActions?.length ?? 0, 0);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("Thread reconciler does not treat a closed-only topic as deleted", async () => {
   const staleTargets: unknown[] = [];

@@ -2759,7 +2759,8 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
         assert.equal(readAdmissions, ["missing-collector", "context-before", "profile-before", "follower", "missing-veto"].includes(fault) ? 0 : 1);
         assert.deepEqual(f.threads.listPendingCleanups(), []); f.assertOtherProfile();
         if (mode === "issue") {
-          const cleanup = fault === "delete-rejected" ? "failed" : fault === "delete-lost" ? "unknown" : "confirmed";
+          // A private-chat missing-topic answer is unreachable, not a confirmed removal.
+          const cleanup = fault === "delete-absent" || fault === "delete-lost" ? "unknown" : fault === "delete-rejected" ? "failed" : "confirmed";
           if (observation?.status === "finished") {
             assert.deepEqual(observation, { status: "finished", operationId: intent.request.operationId, cleanup, recorded: true });
             assert.deepEqual(deletions, [{ chat_id: 7, message_thread_id: 10 }], "Exactly one deletion of the operation's old target");
@@ -9019,7 +9020,8 @@ for (const mode of ["message-gone", "tab-gone", "unparsed-absence", "forged-abse
           "the retained original comes from the native journal, not the missing display copy");
         assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false);
         assert.equal(attempts, 1);
-        const retained = ["unparsed-absence", "forged-absence", "foreign-absence", "closed-tab", "denied", "unknown-delete"].includes(mode);
+        // Private-chat missing-topic answers are unreachable, not proven deletions, so tab-gone keeps its grant.
+        const retained = ["tab-gone", "unparsed-absence", "forged-absence", "foreign-absence", "closed-tab", "denied", "unknown-delete"].includes(mode);
         assert.equal(f.store.listTemporaryThreads().length, retained ? 1 : 0, JSON.stringify(f.harness.events));
         assert.equal(f.harness.events.includes("status-menu"), false);
         await f.click(cancel);
