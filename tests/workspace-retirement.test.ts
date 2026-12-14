@@ -1014,6 +1014,12 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       const addresses = ["old", "new"].map(sessionId => ({ sessionId, recipientBindingKey: key }));
       assert.ok(store.commitWorkspaceJournalEvidence(initial, [], true, []));
       store.upsertWorkspaceBinding({ ...initial, journalSources: addresses }); await store.persist();
+      // Slotless means no letter to free, so its journal evidence is never a capacity candidate.
+      store.upsertWorkspaceBinding({
+        ...createTelegramWorkspaceBindingIdentity("/repo/slotless", 0, "old")!,
+        target: { chatId: 7, threadId: 999 }, inactiveSinceMs: 1, updatedAtMs: 2, journalSources: addresses,
+      });
+      await store.persist();
       const token = "7:metadata-fixture", botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: token });
       const recoveryOwner = { instanceId: "leader", processId: process.pid, processBirthId: `${process.pid}:leader`, sessionGeneration: 2 };
       const deadOwner = { instanceId: "dead", processId: process.pid + 1_000_000, processBirthId: `${process.pid + 1_000_000}:dead`, sessionGeneration: 1 };
@@ -1107,6 +1113,8 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       assert.equal(allocations, scenario === "epoch-loss" ? 0 : 1);
       assert.equal(reclaimed, scenario === "queued" || scenario === "pending" ? 1 : 0);
       const cold = createTelegramTopicTargetStore({ path: join(dir, "state.json") }); await cold.load();
+      assert.deepEqual(cold.listWorkspaceBindings().find(binding => binding.cwd === "/repo/slotless")?.journalSources, addresses,
+        "Slotless evidence never becomes a retirement candidate");
       if (scenario === "queued") assert.equal(cold.getWorkspaceBinding("/repo/0"), undefined);
       else if (scenario !== "no-pressure" && scenario !== "epoch-loss") {
         assert.equal(cold.getWorkspaceBinding("/repo/0")?.slot, undefined, "reuse strips only the letter");

@@ -685,6 +685,37 @@ for (const state of ["dead", "former-leader", "live-former-leader", "alive", "un
   });
 }
 
+for (const peerAlive of [false, true])
+test(`A listed peer whose process is ${peerAlive ? "alive" : "confirmed dead"} ${peerAlive ? "blocks" : "does not block"} same-session Thread recovery`, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-listed-peer-"));
+  const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"), getNowMs: () => 1000 });
+  await store.load();
+  const identity = createTelegramWorkspaceBindingIdentity("/repo", 1, "session")!, target = { chatId: 7, threadId: 42 };
+  store.upsertWorkspaceBinding({ ...identity, target, slot: "S", threadName: "Signal", updatedAtMs: 1 });
+  store.upsert({ profileKey: "manual:stable", owner: { kind: "manual-follower", instanceId: "stable" },
+    instanceId: "424242:1000", target, slot: "S", threadName: "Signal", status: "active", createdAtMs: 1, updatedAtMs: 1 });
+  await store.persist();
+  const provision = createTelegramBusFollowerTargetProvisioner({ topicTargetStore: store, getAllowedUserId: () => 7,
+    getLiveFollowers: () => [{ instanceId: "stale-peer", pid: 424243, target, sessionId: "session",
+      profileKey: "manual:peer", lastHeartbeatMs: 1000, connectedAtMs: 1000 }],
+    isFollowerProcessAlive: pid => peerAlive && pid === 424243,
+    async callApi<TResponse>(method: string, _body: Record<string, unknown>) {
+      return (method === "createForumTopic" ? { message_thread_id: 43 } : true) as TResponse;
+    },
+    getSyncState: () => ({}), setSyncState() {}, recordRuntimeEvent() {}, getNowMs: () => 1000 });
+  try {
+    const result = await provision({ instanceId: "successor", profileKey: "manual:successor", cwd: "/repo",
+      sessionId: "session", connectedAtMs: 1000 });
+    assert.equal(store.getWorkspaceBindingByTarget(target, "session")?.sessionId, "session");
+    if (peerAlive) {
+      assert.notEqual(result?.threadId, 42, "A live peer keeps its Thread");
+    } else {
+      assert.deepEqual(result, { ...target, slot: "S", threadName: "Signal" });
+      assert.equal(store.list().find(record => record.target.threadId === 42)?.instanceId, "successor");
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("Returning session keeps its detached tab beside a dead different-session follower", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-returning-session-")), path = join(dir, "state.json");
   const store = createTelegramTopicTargetStore({ path });
