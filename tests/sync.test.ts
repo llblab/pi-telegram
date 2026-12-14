@@ -2078,7 +2078,7 @@ test("Confirmed leader disconnect and restart cleanup preserve pressure-reclaima
       const cwd = `/repo/${index}`;
       const instanceId = `leader-${index}`;
       const slot = String.fromCharCode(65 + index);
-      const target = { chatId: 7, threadId: 40 + index };
+      const target = { chatId: -1007, threadId: 40 + index };
       store.upsertWorkspaceBinding({
         ...createTelegramWorkspaceBindingIdentity(cwd, 0, `session-${index}`)!,
         target, slot, updatedAtMs: 1, journalBindingKeys: [], journalBindingsComplete: true,
@@ -2116,7 +2116,7 @@ test("Confirmed leader disconnect and restart cleanup preserve pressure-reclaima
       store: restored, getAdmission: () => admission, getLeaderEpoch: () => 2,
       runExclusive: operations.runExclusive, getExternalProtection: clear, recordEvent() {},
       async deleteThread(authorize) {
-        assert.deepEqual(authorize(), { chatId: 7, threadId: 40 });
+        assert.deepEqual(authorize(), { chatId: -1007, threadId: 40 });
         throw Object.assign(new Error("Bad Request: message thread not found"), { status: 400 });
       },
     });

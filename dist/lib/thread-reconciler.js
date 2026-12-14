@@ -125,6 +125,14 @@ export function isTelegramTopicClosedErrorMessage(message) {
 function isTelegramTopicTargetDeletedOrMissingError(error) {
     return (error instanceof Error && isTelegramTopicDeletedErrorMessage(error.message));
 }
+/**
+ * A missing-topic answer proves deletion only in a supergroup forum. In a private chat with topics
+ * the same answer can mean the bot cannot reach a tab the user still sees, so cleanup keeps its
+ * recoverable record instead of claiming a deletion.
+ */
+export function isTelegramTopicDeletionConfirmed(target, error) {
+    return target.chatId < 0 && isTelegramTopicTargetDeletedOrMissingError(error);
+}
 function isTelegramTopicTargetGoneError(error) {
     return (error instanceof Error &&
         (isTelegramTopicDeletedErrorMessage(error.message) ||
@@ -229,7 +237,7 @@ export async function issueLiveRebindThreadCleanup(prepared, ports) {
         await ports.deleteTopic(target);
     }
     catch (error) {
-        const failure = ports.classifyFailure(error);
+        const failure = ports.classifyFailure(error, target);
         return failure === "absent"
             ? "confirmed"
             : failure === "rejected"
@@ -362,7 +370,7 @@ export async function applyThreadReconciliationPlan(plan, ports) {
                 }
                 catch (error) {
                     const confirmsMethodOutcome = method === "deleteForumTopic"
-                        ? isTelegramTopicTargetDeletedOrMissingError(error)
+                        ? isTelegramTopicDeletionConfirmed(action.target, error)
                         : isTelegramTopicTargetGoneError(error);
                     if (confirmsMethodOutcome) {
                         if (method === "deleteForumTopic")

@@ -52,13 +52,13 @@ function findRelocatedBindingOwner(view, request) {
         ? { row, owner }
         : undefined;
 }
-/** Confirmed absence is an exact HTTP 400 deleted/missing Thread; other method rejections are definite failures. */
-function classifyLiveRebindCleanupFailure(error) {
+/** Confirmed absence is an exact HTTP 400 deleted/missing Thread in a supergroup forum; private-chat unreachability stays unknown. */
+function classifyLiveRebindCleanupFailure(error, target) {
     if (error instanceof Error &&
         "status" in error &&
         error.status === 400 &&
         ThreadReconciler.isTelegramTopicDeletedErrorMessage(error.message))
-        return "absent";
+        return ThreadReconciler.isTelegramTopicDeletionConfirmed(target, error) ? "absent" : "unknown";
     return TelegramApi.isTelegramApiRequestRejected(error, "deleteForumTopic")
         ? "rejected"
         : "unknown";

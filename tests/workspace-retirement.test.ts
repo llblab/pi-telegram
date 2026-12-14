@@ -1436,7 +1436,7 @@ test("Dead-owner pressure reclamation retries an interrupted native journal publ
 });
 
 test("Slot rotation cancels proven Telegram rejection but retains ambiguous deletion without replay", async (t) => {
-  for (const outcome of ["rejected", "malformed", "forged", "server", "network", "false"] as const) {
+  for (const outcome of ["rejected", "malformed", "forged", "server", "network", "false", "missing-private"] as const) {
     await t.test(outcome, async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "pi-telegram-rotation-rejection-"));
       const attempts: string[] = [];
@@ -1449,9 +1449,10 @@ test("Slot rotation cancels proven Telegram rejection but retains ambiguous dele
         if (outcome === "network") throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
         if (outcome === "forged") throw Object.assign(new Error("Too Many Requests"), { status: 429 });
         if (outcome === "false") return new Response(JSON.stringify({ ok: true, result: false }));
-        const status = outcome === "server" ? 500 : 429;
+        const status = outcome === "server" ? 500 : outcome === "missing-private" ? 400 : 429;
         return new Response(outcome === "malformed" ? "invalid JSON" : JSON.stringify({
-          ok: false, error_code: status, description: "fixture rejection",
+          ok: false, error_code: status,
+          description: outcome === "missing-private" ? "Bad Request: message thread not found" : "fixture rejection",
         }), { status });
       };
       t.mock.method(globalThis, "fetch", fetch);
@@ -1479,7 +1480,8 @@ test("Slot rotation cancels proven Telegram rejection but retains ambiguous dele
         await assert.rejects(rotation(async () => { throw new TelegramWorkspaceSlotUnavailableError(); }),
           outcome === "rejected" ? /delete-rejected/ : /delete-unconfirmed/);
         assert.equal(requests, 1);
-        assert.equal(store.listWorkspaceBindings().length, 26);
+        assert.equal(store.listWorkspaceBindings().length, 26, "Private-chat unreachability never releases the slot or binding");
+        if (outcome === "missing-private") assert.equal(store.listWorkspaceRetirementIntents().length, 1);
         if (outcome === "rejected") {
           assert.equal(admission.read().fence, undefined);
           assert.deepEqual(store.listWorkspaceRetirementIntents(), []);

@@ -420,6 +420,18 @@ function isTelegramTopicTargetDeletedOrMissingError(error: unknown): boolean {
   );
 }
 
+/**
+ * A missing-topic answer proves deletion only in a supergroup forum. In a private chat with topics
+ * the same answer can mean the bot cannot reach a tab the user still sees, so cleanup keeps its
+ * recoverable record instead of claiming a deletion.
+ */
+export function isTelegramTopicDeletionConfirmed(
+  target: { chatId: number },
+  error: unknown,
+): boolean {
+  return target.chatId < 0 && isTelegramTopicTargetDeletedOrMissingError(error);
+}
+
 function isTelegramTopicTargetGoneError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -581,7 +593,7 @@ export async function issueLiveRebindThreadCleanup(
     /** Throws when the issuer's current recipient/work/ownership authority no longer holds. */
     assertCurrent(): void;
     deleteTopic(target: ThreadTarget): Promise<unknown>;
-    classifyFailure(error: unknown): "absent" | "rejected" | "unknown";
+    classifyFailure(error: unknown, target: ThreadTarget): "absent" | "rejected" | "unknown";
   },
 ): Promise<TelegramLiveRebindCleanupOutcome> {
   const target = { ...prepared.target };
@@ -593,7 +605,7 @@ export async function issueLiveRebindThreadCleanup(
   try {
     await ports.deleteTopic(target);
   } catch (error) {
-    const failure = ports.classifyFailure(error);
+    const failure = ports.classifyFailure(error, target);
     return failure === "absent"
       ? "confirmed"
       : failure === "rejected"
@@ -741,7 +753,7 @@ export async function applyThreadReconciliationPlan(
         } catch (error) {
           const confirmsMethodOutcome =
             method === "deleteForumTopic"
-              ? isTelegramTopicTargetDeletedOrMissingError(error)
+              ? isTelegramTopicDeletionConfirmed(action.target, error)
               : isTelegramTopicTargetGoneError(error);
           if (confirmsMethodOutcome) {
             if (method === "deleteForumTopic") deleteConfirmed = true;

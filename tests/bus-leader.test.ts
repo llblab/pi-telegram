@@ -5754,7 +5754,7 @@ test("Leader assembly serializes follower provisioning through its shared Worksp
 });
 
 test("Workspace rotation integrates leader and follower allocation without bypassing admission", async (t) => {
-  for (const scenario of ["leader", "followers", "already-absent", "protected", "unknown-delete"] as const) {
+  for (const scenario of ["leader", "followers", "private-unreachable", "protected", "unknown-delete"] as const) {
     await t.test(scenario, async () => {
       const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "test", capabilities: [...TEST_BUS_PROTOCOL_IDENTITY.capabilities, TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE] });
       const dir = mkdtempSync(join(tmpdir(), "pi-telegram-rotation-"));
@@ -5800,7 +5800,7 @@ test("Workspace rotation integrates leader and follower allocation without bypas
             assert.equal(store.listWorkspaceBindings().length, 26);
             effects.push(`delete:${target.threadId}`);
             if (scenario === "unknown-delete") throw new Error("lost delete acknowledgement");
-            if (scenario === "already-absent") throw Object.assign(
+            if (scenario === "private-unreachable") throw Object.assign(
               new Error("Bad Request: message thread not found"), { status: 400, requestTarget: target },
             );
           },
@@ -5841,7 +5841,7 @@ test("Workspace rotation integrates leader and follower allocation without bypas
           assert.equal(reuse?.kind === "bus.ack" && reuse.ok, true, JSON.stringify(reuse));
           assert.deepEqual(effects, []);
           const responses = await Promise.all([register("first"), register("second")]);
-          if (scenario === "followers" || scenario === "already-absent" || scenario === "protected") {
+          if (scenario === "followers" || scenario === "protected") {
             assert.ok(responses.every((response) => response?.kind === "bus.ack" && response.ok));
             // Fully protected capacity deletes nothing: the oldest letters are reassigned as metadata.
             assert.deepEqual(effects, scenario === "protected" ? ["edit:101:Workspace1", "create", "edit:100:Workspace0", "create"] : ["delete:101", "create", "delete:100", "create"]);

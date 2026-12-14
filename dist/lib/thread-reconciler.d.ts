@@ -219,6 +219,14 @@ export declare function isCurrentThreadRecord(record: {
 export declare function isTelegramTopicDeletedErrorMessage(message: string): boolean;
 /** Pure Bot API vocabulary for a closed Thread; closure is not deletion evidence. */
 export declare function isTelegramTopicClosedErrorMessage(message: string): boolean;
+/**
+ * A missing-topic answer proves deletion only in a supergroup forum. In a private chat with topics
+ * the same answer can mean the bot cannot reach a tab the user still sees, so cleanup keeps its
+ * recoverable record instead of claiming a deletion.
+ */
+export declare function isTelegramTopicDeletionConfirmed(target: {
+    chatId: number;
+}, error: unknown): boolean;
 export interface ThreadReconciliationRuntime {
     getState: () => ThreadReconciliationMachineState | undefined;
     recordPlan: (plan: ThreadReconciliationPlan) => void;
@@ -260,7 +268,7 @@ export declare function issueLiveRebindThreadCleanup(prepared: TelegramLiveRebin
     /** Throws when the issuer's current recipient/work/ownership authority no longer holds. */
     assertCurrent(): void;
     deleteTopic(target: ThreadTarget): Promise<unknown>;
-    classifyFailure(error: unknown): "absent" | "rejected" | "unknown";
+    classifyFailure(error: unknown, target: ThreadTarget): "absent" | "rejected" | "unknown";
 }): Promise<TelegramLiveRebindCleanupOutcome>;
 export declare function applyThreadReconciliationPlan(plan: ThreadReconciliationPlan, ports: ThreadReconciliationApplyPorts): Promise<ThreadReconciliationApplyResult>;
 export declare function planThreadReconciliation(input: ThreadReconciliationInput): ThreadReconciliationPlan;
