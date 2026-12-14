@@ -908,18 +908,22 @@ test("Failed missing-slot restore leaves migration uncommitted and retries the s
   const calls: string[] = [];
   const provision = createTelegramBusFollowerTargetProvisioner({
     getAllowedUserId: () => 7, topicTargetStore: store,
-    async callApi<TResponse>(method: string, body: Record<string, unknown>) {
+    async callApi<TResponse>(method: string, body: Record<string, unknown>, options?: { maxAttempts?: number; retryRateLimit?: boolean }) {
       calls.push(`${method}:${body.message_thread_id ?? "new"}`);
+      if (method === "sendMessage") probeOptions.push(options);
       if (method === "createForumTopic") throw new Error("restore-only migration must not create a Thread");
       if (failProbe) { failProbe = false; throw new Error("fixture visibility unknown"); }
       return { ok: true } as TResponse;
     },
     getSyncState: () => ({}), setSyncState() {}, recordRuntimeEvent() {}, getNowMs: () => 1000,
   });
+  const probeOptions: Array<{ maxAttempts?: number; retryRateLimit?: boolean } | undefined> = [];
   try {
     await store.persist();
     await assert.rejects(provision({ instanceId: "first", cwd: "/legacy",
       connectedAtMs: 1 }, { existingWorkspaceBindingOnly: true }), /visibility unknown/);
+    assert.equal(probeOptions[0]?.maxAttempts, 1, "A rate-limited visibility probe is never slept in registration");
+    assert.equal(probeOptions[0]?.retryRateLimit, false);
     assert.equal(store.getWorkspaceBinding("/legacy")?.slot, undefined);
     assert.equal(store.getWorkspaceBinding("/legacy")?.inactiveSinceMs, undefined);
     assert.equal(store.list().find((record) => record.target.threadId === 42)?.status, "probe-required");

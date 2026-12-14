@@ -1355,7 +1355,12 @@ export function createTelegramBusFollowerTargetProvisioner(deps) {
                 try {
                     assertRestoreRegistration();
                     // Typing is presence, not evidence that a retained Thread still accepts messages.
-                    await announce(registration.instanceId, connectedAnnouncement, { isExpectedError: Threads.isTelegramTopicTargetStaleError });
+                    // A flood wait cannot prove visibility either; fail fast instead of holding registration.
+                    await announce(registration.instanceId, connectedAnnouncement, {
+                        isExpectedError: Threads.isTelegramTopicTargetStaleError,
+                        maxAttempts: 1,
+                        retryRateLimit: false,
+                    });
                     assertRestoreRegistration();
                     if (recoverableTarget || probeRequiredRecord) {
                         const activatedRecord = deps.topicTargetStore.upsert({

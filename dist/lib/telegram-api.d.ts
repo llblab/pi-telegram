@@ -580,6 +580,11 @@ export declare function isTelegramCallbackQueryExpiredError(error: unknown): boo
 export declare function isTelegramApiMethodRetrySafe(method: string): boolean;
 export declare function isRetryableTelegramApiError(error: unknown): boolean;
 export declare function getTelegramApiRetryAfterMs(error: unknown): number | undefined;
+/**
+ * A rate-limit response asking for longer than this is surfaced at once instead of
+ * holding the caller, its Workspace lease and its pending reply for hours.
+ */
+export declare const TELEGRAM_API_MAX_RETRY_AFTER_MS = 120000;
 export declare function isTelegramMessageUnavailableError(error: unknown): boolean;
 declare function telegramHttpsFetch(input: string | URL | Request, init: RequestInit, family: TelegramNetworkFamily): Promise<Response>;
 export declare function setTelegramApiHttpsFetchForTesting(fetchImpl: typeof telegramHttpsFetch | undefined): () => void;

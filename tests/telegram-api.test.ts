@@ -835,6 +835,23 @@ for (const { status, retryAfter, delayMs } of [
   });
 }
 
+for (const [status, retryAfter, requestsExpected, sleepsExpected] of [[429, "15668", 1, 0], [429, "3", 3, 2]] as const)
+test(`HTTP ${status} retry-after ${retryAfter}s ${sleepsExpected ? "retries after the requested wait" : "fails immediately instead of holding the caller for hours"}`, async () => {
+  let requests = 0, sleeps = 0;
+  const restoreFetch = setTestFetch(async () => {
+    requests++;
+    return createApiErrorResponse(status, "Too Many Requests", new Headers({ "retry-after": retryAfter }));
+  });
+  try {
+    const client = createTelegramApiClient(() => "123:fixture");
+    await assert.rejects(client.call("sendMessage", { chat_id: 7, text: "hello" }, {
+      sleep: async () => { sleeps += 1; },
+    }), /429/);
+    assert.equal(sleeps, sleepsExpected);
+    assert.equal(requests, requestsExpected);
+  } finally { restoreFetch(); }
+});
+
 test("Sealed preview drains its issued request but never waits for a 429 draft retry", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
   let release!: () => void;
