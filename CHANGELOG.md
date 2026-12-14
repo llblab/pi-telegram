@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `Sections`: A view may declare `root: true`; the automatic Back row then returns to `⬆️ Main menu` (`menu:back`) instead of the `⬆️ Back` that re-renders the same root and leaves no path back to the menu. Undeclared edits keep the existing sub-view navigation, and a section-supplied row that already targets the back callback is still deduplicated.
+
 ## 0.64.0: Group & Guest Access Mode
 
 - `Skills`: Telegram Bridge now includes Generated Control Surface. Select telegram-bridge instead of generated-control-surface in package filters. Semantic Atlas replaces Show Me for inline explanations, offline HTML and editable guides. Pi uses the already loaded Skill first. Auto-discovered checkouts keep their source Skills; package filters still apply when a checkout under extensions/ is registered as a package.
