@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+## 0.64.4
+
+- `Routing cleanup`: Completing a Forward on a temporary Routing tab now retires the tab automatically without a second tap or settlement wake, even when the chooser message could not be deleted; that failure answers plain `Sent`. Retained `All` originals are consumed once after accepted Forward without delaying or vetoing cleanup. Recipient custody, new tab input, bound Threads, unknown source evidence and issued deletions still block cleanup or prevent repeats.
+- `Thread cleanup`: A temporary Routing tab now cleans up when its journaled command choice expires and at startup review for expired groups or fully Forward-resolved tabs, including retained previous-instance unissued frames, without a new wake; a rejected cleanup admission retries automatically. Issued cleanup survives new-world forgetting, while held routing sources, partial membership and unconfirmed deletions stay protected. Old spent chooser controls answer expired.
+- `Commands`: Confirming `/quit` now replaces the confirmation prompt with `🚪 Pi is shutting down.` instead of `🚪 Quit requested.`; cancelling still shows `🚫 Quit cancelled.`
+
 ## 0.64.3
 
 - `Inbound files`: A single-file message in a direct private chat that exceeds either the configured inbound limit or Telegram's cloud `getFile` limit now gets a reply that the file is too large to download, with no inferred byte count. The source settles only after the notice send is confirmed; an unconfirmed notice keeps it retained. Albums, replies carrying files, Threaded Mode without a concrete Thread, and other ineligible messages or unrelated failures keep existing retry behavior.

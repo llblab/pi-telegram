@@ -2631,7 +2631,7 @@ function createTelegramWorkspaceRestoreView(host, storageOptions) {
             const before = storage.read();
             const file = structuredClone(before);
             const forgetTemporary = (value) => previous(value) && !preserveTemporaryTokens.includes(value.token) &&
-                !(value.phase === "orphan-cancelled" && value.cleanupIssued);
+                !value.cleanupIssued;
             const forgetLive = (value) => previous(value);
             const liveRebindings = (file.liveRebindings ?? []).filter(forgetLive);
             const temporaryThreads = (file.temporaryThreads ?? []).filter(forgetTemporary);

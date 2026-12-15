@@ -995,6 +995,53 @@ test("Temporary cleanup namespace requires present exact references and complete
   } finally { await rm(agentDir, { recursive: true, force: true }); }
 });
 
+test("Canonical follower session journal queue custody vetoes temporary cleanup until exact handoff", async () => {
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-follower-cleanup-")));
+  const directory = join(agentDir, "tmp", "pi-telegram"), profile = "work";
+  const pollingPath = resolveTelegramSessionPollingJournalPath("leader", agentDir, profile);
+  const followerPath = resolveTelegramSessionJournalPath("follower", "manual:recipient", agentDir, profile);
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture-follower-cleanup", botId: 7 });
+  const key = (path: string) => createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity });
+  const limits = { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 };
+  const references = createTelegramUpdateJournalReferenceRegistry();
+  const journalSerialization = createTelegramJournalSourceSerialization(() => join(agentDir, "journals.transaction"));
+  try {
+    const polling = createTelegramUpdateJournalStore({ path: pollingPath, profileName: profile, botIdentity });
+    polling.appendBatch([{ update_id: 123, message: { message_id: 12, chat: { id: 7, type: "private" },
+      from: { id: 7, is_bot: false }, text: "forwarded source" } }], 123);
+    polling.removeCompleted([123]);
+    const follower = createTelegramUpdateJournalStore({ path: followerPath, profileName: profile, botIdentity });
+    follower.appendBatch([{ update_id: 900, message: { message_id: 1000, message_thread_id: 10,
+      chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "copied destination" } }], 900);
+    const namespace = inspectTelegramSessionJournalNamespace({ directory, profile, pollingPath, botIdentity, limits });
+    assert.deepEqual(namespace.sources.map(source => [source.role, source.path]),
+      [["polling", pollingPath], ["session", followerPath]]);
+    const clear = () => journalSerialization(() => isTelegramThreadCleanupJournalNamespaceClear({
+      directory, profile, pollingPath, botIdentity, limits,
+      requiredJournalBindingKeys: [key(pollingPath), key(followerPath)],
+      cleanup: { target: { chatId: 7, threadId: 55 },
+        ownInputs: [{ journalBindingKey: key(pollingPath), updateIds: [123] }],
+        forwardedTab: { journalBindingKey: key(pollingPath), updateId: 123, createdAtMs: 1_000 } },
+      withSourceReference<T>(path: string, operation: () => T): T {
+        return references.withReference({ referenceClass: "operator-disposition", recoveryKey: key(path) }, operation);
+      },
+    }));
+    assert.equal(clear(), true, "An unrelated pending plain copy on another target does not protect the temporary tab");
+    const queued = follower.markQueued({ queueKind: "prompt", receiptId: "recipient-copy", sourceUpdateIds: [900],
+      owner: { instanceId: "follower", processId: process.pid, processBirthId: `${process.pid}:follower-cleanup`, sessionGeneration: 1 } });
+    const queueOwner = queued.queueOwner;
+    assert.ok(queueOwner, "Canonical queue receipt returns its exact owner identity");
+    assert.equal(clear(), false, "Queued recipient custody protects cleanup even when its message names another target");
+    assert.throws(() => follower.completeQueued([{ queueKind: "prompt", receiptId: "recipient-copy", sourceUpdateIds: [900],
+      queueOwner: { ...queueOwner, acquisitionId: "foreign-acquisition" } }]), error => isJournalError(error, "conflict"));
+    assert.equal(clear(), false, "A stale or foreign completion cannot release recipient custody");
+    assert.deepEqual(follower.completeQueued([{ queueKind: "prompt", receiptId: "recipient-copy", sourceUpdateIds: [900],
+      queueOwner }]).removedUpdateIds, [900]);
+    assert.equal(clear(), true, "Exact receipt handoff clears the follower session journal for the former tab");
+    assert.deepEqual(references.list(), []);
+  } finally { await rm(agentDir, { recursive: true, force: true }); }
+});
+
 test("Session namespace reads the owners-named polling journal from a session folder", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-session-polling-")));
   const directory = join(agentDir, "tmp", "pi-telegram");

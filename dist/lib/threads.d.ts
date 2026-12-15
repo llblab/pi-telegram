@@ -394,7 +394,7 @@ export interface TelegramWorkspaceRestore {
     /** Caller proves source settlement or cancellation and target disposition; this releases protection only. */
     /** `completed` names one newly completed group; every other known group must already be cancelled or completed. */
     retireTemporaryThread(expected: TelegramTemporaryThreadEntry, authority: TelegramWorkspaceRestoreAuthority, completed?: TelegramTemporaryThreadInput): TelegramTemporaryThreadEntry | undefined;
-    /** New-world restart: atomically forgets this operator's previous-runtime Live Rebind and temporary metadata, except issued orphan hazards.
+    /** New-world restart: atomically forgets this operator's previous-runtime Live Rebind and temporary metadata, except issued cleanup hazards.
      * Retained legacy transfers refuse the mutation. Clock-bearing temporary tokens may be preserved. Bindings are unchanged. */
     forgetPreviousWorld(authority: TelegramWorkspaceRestoreAuthority, preserveTemporaryTokens?: readonly string[]): {
         temporaryThreads: TelegramTemporaryThreadEntry[];

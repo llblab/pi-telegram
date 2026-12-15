@@ -541,7 +541,7 @@ export interface TelegramWorkspaceRestore {
     authority: TelegramWorkspaceRestoreAuthority,
     completed?: TelegramTemporaryThreadInput,
   ): TelegramTemporaryThreadEntry | undefined;
-  /** New-world restart: atomically forgets this operator's previous-runtime Live Rebind and temporary metadata, except issued orphan hazards.
+  /** New-world restart: atomically forgets this operator's previous-runtime Live Rebind and temporary metadata, except issued cleanup hazards.
    * Retained legacy transfers refuse the mutation. Clock-bearing temporary tokens may be preserved. Bindings are unchanged. */
   forgetPreviousWorld(
     authority: TelegramWorkspaceRestoreAuthority,
@@ -4492,7 +4492,7 @@ function createTelegramWorkspaceRestoreView(
       const file = structuredClone(before);
       const forgetTemporary = (value: TelegramTemporaryThreadEntry) =>
         previous(value) && !preserveTemporaryTokens.includes(value.token) &&
-        !(value.phase === "orphan-cancelled" && value.cleanupIssued);
+        !value.cleanupIssued;
       const forgetLive = (value: TelegramWorkspaceLiveRebindIntent) =>
         previous(value);
       const liveRebindings = (file.liveRebindings ?? []).filter(forgetLive);
