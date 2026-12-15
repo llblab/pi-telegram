@@ -9,7 +9,7 @@ import { type TelegramVoiceReplyItem } from "./outbound-markup.ts";
 import type { TelegramPreparedPreviewDelivery } from "./preview.ts";
 import * as Replies from "./replies.ts";
 import type { TelegramTarget } from "./target.ts";
-import type { TelegramEditMessageTextBody, TelegramSendMessageBody, TelegramSendRichMessageBody, TelegramSentMessage } from "./telegram-api.ts";
+import type { TelegramEditMessageTextBody, TelegramInternalDirectOversizeNoticeIntent, TelegramSendMessageBody, TelegramSendRichMessageBody, TelegramSentMessage } from "./telegram-api.ts";
 import { type CommandTemplateObjectConfig } from "./command-templates.ts";
 /**
  * Record a runtime event that appears in `/telegram-status`.
@@ -74,7 +74,7 @@ export interface TelegramOutboundTextReplyRuntimeDeps<TReplyMarkup = unknown> {
     sendTextReply: (chatId: number, replyToMessageId: number | undefined, text: string, options?: {
         parseMode?: "HTML";
         target?: TelegramTarget;
-    } & Pick<Replies.TelegramReplyTargetOptions, "assertAuthority">) => Promise<number | undefined>;
+    } & Pick<Replies.TelegramReplyTargetOptions, "assertAuthority"> & TelegramInternalDirectOversizeNoticeIntent) => Promise<number | undefined>;
     sendMarkdownReply: (chatId: number, replyToMessageId: number | undefined, markdown: string, options?: Parameters<Replies.TelegramRenderedMessageRuntime<TReplyMarkup>["sendMarkdownReply"]>[3]) => Promise<number | undefined>;
     cwd?: string;
     recordRuntimeEvent?: TelegramVoiceReplySenderDeps["recordRuntimeEvent"];

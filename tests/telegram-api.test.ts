@@ -41,14 +41,19 @@ import {
   getTelegramApiErrorRequestTarget,
   getTelegramApiWorkspaceAdmissionScope,
   getTelegramByteLimitFromEnv,
+  isRetryableTelegramApiError,
   isTelegramApiCommitUnknownError,
   isTelegramApiRequestRejected,
+  isTelegramCloudFileTooBigError,
+  isTelegramInboundFileSizeLimitError,
   isTelegramMessageNotModifiedError,
   setTelegramApiHttpsFetchForTesting,
   prepareTelegramTempDir,
   TELEGRAM_FILE_MAX_BYTES,
   TelegramApiWorkspaceAdmissionError,
   TelegramApiAuthorityError,
+  TelegramCloudFileTooBigError,
+  TelegramInboundFileSizeLimitError,
   type TelegramApiCallOptions,
   type TelegramApiClient,
   type TelegramApiUiAuthorityOptions,
@@ -2270,29 +2275,81 @@ test("Telegram file downloads use deterministic sanitized names published by ren
   }
 });
 
-test("Telegram file downloads reject files above configured limits", async () => {
-  const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-limit-"));
-  let calls = 0;
-  const restoreFetch = setTestFetch(async (input) => {
-    calls += 1;
-    const url = getApiTestFetchUrl(input);
-    if (url.includes("/getFile")) {
-      return createApiJsonResponse({ file_path: "files/demo", file_size: 10 });
+test("Telegram download size limits throw one typed deterministic oversize error at every real boundary", async () => {
+  const scenarios: Array<{
+    boundary: string;
+    fileSize?: number;
+    headers?: Record<string, string>;
+    body: string;
+    expectedRequests: string[];
+    expectedSize: number;
+  }> = [
+    {
+      boundary: "metadata",
+      fileSize: 10,
+      body: "too large",
+      expectedRequests: ["metadata"],
+      expectedSize: 10,
+    },
+    {
+      boundary: "content-length",
+      headers: { "content-length": "9" },
+      body: "too large",
+      expectedRequests: ["metadata", "content"],
+      expectedSize: 9,
+    },
+    {
+      boundary: "streamed bytes",
+      body: "too large",
+      expectedRequests: ["metadata", "content"],
+      expectedSize: 9,
+    },
+  ];
+  for (const scenario of scenarios) {
+    const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-limit-"));
+    const requests: string[] = [];
+    const restoreFetch = setTestFetch(async (input) => {
+      const url = getApiTestFetchUrl(input);
+      if (url.includes("/getFile")) {
+        requests.push("metadata");
+        return createApiJsonResponse({
+          file_path: "files/demo",
+          ...(scenario.fileSize !== undefined ? { file_size: scenario.fileSize } : {}),
+        });
+      }
+      requests.push("content");
+      return new Response(scenario.body, {
+        status: 200,
+        ...(scenario.headers ? { headers: scenario.headers } : {}),
+      });
+    });
+    try {
+      await assert.rejects(
+        () =>
+          downloadTelegramFile("123:abc", "file-id", "demo.txt", tempDir, {
+            maxFileSizeBytes: 5,
+          }),
+        (error: unknown) => {
+          assert.ok(error instanceof TelegramInboundFileSizeLimitError, scenario.boundary);
+          assert.equal(error.name, "TelegramInboundFileSizeLimitError");
+          assert.equal(error.kind, "inbound-file-size-limit");
+          assert.equal(error.sizeBytes, scenario.expectedSize);
+          assert.equal(error.maxBytes, 5);
+          assert.equal(
+            error.message,
+            `Telegram file exceeds size limit (${scenario.expectedSize} bytes > 5 bytes)`,
+          );
+          assert.equal(isTelegramInboundFileSizeLimitError(error), true);
+          assert.equal(isRetryableTelegramApiError(error), false);
+          return true;
+        },
+      );
+      assert.deepEqual(requests, scenario.expectedRequests, scenario.boundary);
+      assert.deepEqual(await readdir(tempDir), [], scenario.boundary);
+    } finally {
+      restoreFetch();
+      await rm(tempDir, { recursive: true, force: true });
     }
-    return new Response("too large", { status: 200 });
-  });
-  try {
-    await assert.rejects(
-      () =>
-        downloadTelegramFile("123:abc", "file-id", "demo.txt", tempDir, {
-          maxFileSizeBytes: 5,
-        }),
-      { message: "Telegram file exceeds size limit (10 bytes > 5 bytes)" },
-    );
-    assert.equal(calls, 1);
-    assert.deepEqual(await readdir(tempDir), []);
-  } finally {
-    restoreFetch();
   }
 });
 
@@ -2353,28 +2410,266 @@ test("Threaded policy stops a classic output retry after mode changes", async ()
   } finally { restoreFetch(); }
 });
 
-test("Telegram streaming downloads remove partial files after limit failures", async () => {
-  const tempDir = await mkdtemp(
-    join(tmpdir(), "pi-telegram-download-partial-"),
-  );
-  const restoreFetch = setTestFetch(async (input) => {
-    const url = getApiTestFetchUrl(input);
-    if (url.includes("/getFile")) {
+test("Telegram download retries transient getFile 429/5xx even with oversize text", async () => {
+  for (const status of [429, 500, 503] as const) {
+    const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-transient-"));
+    let calls = 0;
+    const restoreFetch = setTestFetch(async (input) => {
+      const url = getApiTestFetchUrl(input);
+      if (!url.includes("/getFile")) return new Response("hello", { status: 200 });
+      calls += 1;
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error_code: status,
+            description: "Bad Request: file is too big",
+          }),
+          { status, headers: { "retry-after": "0" } },
+        );
+      }
       return createApiJsonResponse({ file_path: "files/demo" });
+    });
+    try {
+      const path = await downloadTelegramFile(
+        "123:abc",
+        "file-id",
+        "demo.txt",
+        tempDir,
+        { maxFileSizeBytes: 5 },
+      );
+      assert.equal(await readFile(path, "utf8"), "hello");
+      assert.equal(calls, 2, `HTTP ${status} is retried before download succeeds`);
+    } finally {
+      restoreFetch();
+      await rm(tempDir, { recursive: true, force: true });
     }
-    return new Response("too large", { status: 200 });
+  }
+  const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-rate-limit-"));
+  let calls = 0;
+  const restoreFetch = setTestFetch(async (input) => {
+    assert.ok(getApiTestFetchUrl(input).includes("/getFile"));
+    calls += 1;
+    return new Response(
+      JSON.stringify({ ok: false, error_code: 429, description: "Bad Request: file is too big" }),
+      { status: 429, headers: { "retry-after": "0" } },
+    );
   });
   try {
     await assert.rejects(
-      () =>
-        downloadTelegramFile("123:abc", "file-id", "demo.txt", tempDir, {
-          maxFileSizeBytes: 5,
-        }),
-      { message: "Telegram file exceeds size limit (9 bytes > 5 bytes)" },
+      () => downloadTelegramFile("123:abc", "file-id", "demo.txt", tempDir, { maxFileSizeBytes: 5 }),
+      (error: unknown) => {
+        assert.equal(isTelegramInboundFileSizeLimitError(error), false);
+        assert.equal(isTelegramCloudFileTooBigError(error), false);
+        assert.equal(error instanceof TelegramCloudFileTooBigError, false);
+        assert.equal((error as { kind?: unknown }).kind, undefined);
+        assert.equal(isRetryableTelegramApiError(error), true);
+        assert.equal(
+          error instanceof Error ? error.message : String(error),
+          "Telegram API getFile failed: HTTP 429: Bad Request: file is too big",
+        );
+        return true;
+      },
     );
-    assert.deepEqual(await readdir(tempDir), []);
+    assert.equal(calls, 3, "Exhausted getFile 429 stays retryable API evidence");
   } finally {
     restoreFetch();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Telegram getFile cloud oversize 400 is typed and permanent at the default cap while malformed, unrelated, and transient failures stay untyped", async () => {
+  const scenarios = [
+    {
+      name: "malformed getFile 400 non-JSON body",
+      metadata: new Response("Bad Request: file is too big", { status: 400 }),
+      content: undefined,
+      expectedMessage: "Telegram API getFile failed: HTTP 400",
+    },
+    {
+      name: "mismatched getFile 400 ok:true body",
+      metadata: new Response(
+        JSON.stringify({ ok: true, error_code: 400, description: "Bad Request: file is too big" }),
+        { status: 400 },
+      ),
+      content: undefined,
+      expectedMessage: "Telegram API getFile failed: HTTP 400: Bad Request: file is too big",
+    },
+    {
+      name: "mismatched getFile 400 error_code",
+      metadata: new Response(
+        JSON.stringify({ ok: false, error_code: 403, description: "Bad Request: file is too big" }),
+        { status: 400 },
+      ),
+      content: undefined,
+      expectedMessage: "Telegram API getFile failed: HTTP 400: Bad Request: file is too big",
+    },
+    {
+      name: "mismatched getFile 403 HTTP status",
+      metadata: new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: file is too big" }),
+        { status: 403 },
+      ),
+      content: undefined,
+      expectedMessage: "Telegram API getFile failed: HTTP 403: Bad Request: file is too big",
+    },
+    {
+      name: "unrelated getFile 400",
+      metadata: new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }),
+        { status: 400 },
+      ),
+      content: undefined,
+      expectedMessage: "Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id",
+    },
+    {
+      name: "content 413",
+      metadata: createApiJsonResponse({ file_path: "files/demo" }),
+      content: new Response("too large", { status: 413 }),
+      expectedMessage: "Failed to download Telegram file: 413",
+    },
+    {
+      name: "content 429",
+      metadata: createApiJsonResponse({ file_path: "files/demo" }),
+      content: new Response("rate limited", { status: 429 }),
+      expectedMessage: "Failed to download Telegram file: 429",
+    },
+    {
+      name: "content 503",
+      metadata: createApiJsonResponse({ file_path: "files/demo" }),
+      content: new Response("unavailable", { status: 503 }),
+      expectedMessage: "Failed to download Telegram file: 503",
+    },
+  ] as const;
+  for (const scenario of scenarios) {
+    const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-transient-"));
+    const restoreFetch = setTestFetch(async (input) => {
+      const url = getApiTestFetchUrl(input);
+      if (url.includes("/getFile")) return scenario.metadata;
+      assert.ok(scenario.content, scenario.name);
+      return scenario.content;
+    });
+    try {
+      await assert.rejects(
+        () =>
+          downloadTelegramFile("123:abc", "file-id", "demo.txt", tempDir, {
+            maxFileSizeBytes: 5,
+          }),
+        (error: unknown) => {
+          assert.equal(error instanceof TelegramInboundFileSizeLimitError, false, scenario.name);
+          assert.equal(isTelegramInboundFileSizeLimitError(error), false, scenario.name);
+          assert.equal(error instanceof TelegramCloudFileTooBigError, false, scenario.name);
+          assert.equal(isTelegramCloudFileTooBigError(error), false, scenario.name);
+          assert.equal((error as { kind?: unknown }).kind, undefined, scenario.name);
+          assert.equal(
+            error instanceof Error ? error.message : String(error),
+            scenario.expectedMessage,
+          );
+          return true;
+        },
+      );
+      assert.deepEqual(await readdir(tempDir), [], scenario.name);
+    } finally {
+      restoreFetch();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+  {
+    const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-cloud-oversize-"));
+    const requests: string[] = [];
+    const restoreFetch = setTestFetch(async (input) => {
+      const url = getApiTestFetchUrl(input);
+      if (!url.includes("/getFile")) {
+        requests.push("content");
+        return new Response("unexpected content", { status: 200 });
+      }
+      requests.push("getFile");
+      return new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: file is too big" }),
+        { status: 400 },
+      );
+    });
+    try {
+      await assert.rejects(
+        () =>
+          downloadTelegramFile("123:abc", "file-id", "demo.txt", tempDir, {
+            maxFileSizeBytes: TELEGRAM_FILE_MAX_BYTES,
+          }),
+        (error: unknown) => {
+          assert.ok(
+            error instanceof TelegramCloudFileTooBigError,
+            "cloud oversize rejects with its concrete typed error",
+          );
+          assert.equal(error.name, "TelegramCloudFileTooBigError");
+          assert.equal(error.kind, "cloud-file-too-big");
+          assert.equal(isTelegramCloudFileTooBigError(error), true);
+          assert.equal(
+            error.message,
+            "Telegram API getFile failed: HTTP 400: Bad Request: file is too big",
+          );
+          assert.equal(error instanceof TelegramInboundFileSizeLimitError, false);
+          assert.equal(isTelegramInboundFileSizeLimitError(error), false);
+          assert.equal(isRetryableTelegramApiError(error), false, "cloud oversize is permanent");
+          for (const field of ["sizeBytes", "maxBytes", "byteLength", "fileSizeBytes"]) {
+            assert.equal(field in error, false, `no invented ${field}`);
+          }
+          assert.doesNotMatch(error.message, /\b\d[\d,]*\s*(?:bytes?|KiB|MiB)\b/iu, "no invented byte count");
+          return true;
+        },
+      );
+      assert.deepEqual(requests, ["getFile"], "cloud rejection precedes content download");
+      assert.deepEqual(await readdir(tempDir), []);
+    } finally {
+      restoreFetch();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("Telegram download oversize errors preserve runtime diagnostics without secrets", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-diagnostic-"));
+  const token = "123:redaction-secret-token";
+  const events: Array<{ kind: string; message: string; details?: Record<string, unknown> }> = [];
+  const restoreFetch = setTestFetch(async (input) => {
+    const url = getApiTestFetchUrl(input);
+    assert.ok(url.includes("/getFile"));
+    return createApiJsonResponse({ file_path: "files/secret-path", file_size: 10 });
+  });
+  try {
+    const runtime = createTelegramBridgeApiRuntime({
+      tempDir,
+      maxFileSizeBytes: 5,
+      tempFileMaxAgeMs: 60_000,
+      client: createTelegramApiClient(() => token),
+      recordRuntimeEvent: (kind, error, details) => {
+        events.push({
+          kind,
+          message: error instanceof Error ? error.message : String(error),
+          details,
+        });
+      },
+    });
+    await assert.rejects(
+      () => runtime.downloadFile("secret-file-id", "demo.txt"),
+      (error: unknown) =>
+        error instanceof TelegramInboundFileSizeLimitError &&
+        error.message === "Telegram file exceeds size limit (10 bytes > 5 bytes)",
+    );
+    assert.deepEqual(events, [
+      {
+        kind: "download",
+        message: "Telegram file exceeds size limit (10 bytes > 5 bytes)",
+        details: { suggestedName: "demo.txt" },
+      },
+    ]);
+    const serialized = JSON.stringify(events);
+    assert.equal(serialized.includes(token), false);
+    assert.equal(serialized.includes("secret-file-id"), false);
+    assert.equal(serialized.includes("secret-path"), false);
+    assert.equal(serialized.includes(tempDir), false);
+  } finally {
+    restoreFetch();
+    await rm(tempDir, { recursive: true, force: true });
   }
 });
 

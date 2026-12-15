@@ -88,7 +88,7 @@ export interface TelegramThreadRerouteRuntimeDeps<TMessage extends TelegramRoute
         parseMode?: "HTML";
         target?: Queue.TelegramQueueTarget;
         assertAuthority?: TelegramApiCallOptions["assertAuthority"];
-    }) => Promise<number | undefined>;
+    } & TelegramApi.TelegramInternalDirectOversizeNoticeIntent) => Promise<number | undefined>;
 }
 export interface TelegramThreadRerouteRuntimePorts<TMessage extends TelegramRoutedMessage, TContext> {
     readonly commandHandler: ThreadLiveRebind.TelegramLiveRebindRuntimePorts<TMessage, TContext>["commandHandler"];

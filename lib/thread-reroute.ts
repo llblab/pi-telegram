@@ -448,7 +448,7 @@ export interface TelegramThreadRerouteRuntimeDeps<
       parseMode?: "HTML";
       target?: Queue.TelegramQueueTarget;
       assertAuthority?: TelegramApiCallOptions["assertAuthority"];
-    },
+    } & TelegramApi.TelegramInternalDirectOversizeNoticeIntent,
   ) => Promise<number | undefined>;
 }
 

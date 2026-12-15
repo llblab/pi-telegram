@@ -48,6 +48,30 @@ class TelegramArtifactObserverError extends AggregateError {
         super([original, ...secondary], "Artifact observers failed.", { cause: original });
     }
 }
+/** @internal Exact direct private oversize-notice send only; never a generic recovery or diagnostic bypass. */
+export const TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT = Symbol("telegram.internal.directOversizeNoticeIntent");
+function hasTelegramInternalDirectOversizeNoticeIntent(options) {
+    if (!options || typeof options !== "object")
+        return false;
+    const field = Object.getOwnPropertyDescriptor(options, TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT);
+    return !!field && "value" in field && field.value === true;
+}
+/** @internal Mark one exact direct oversize-notice delivery; never a public bypass. */
+export function withTelegramInternalDirectOversizeNoticeIntent(options) {
+    return {
+        ...options,
+        [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true,
+    };
+}
+/** @internal Carry only an exact own-data marker into a derived options object. */
+export function carryTelegramInternalDirectOversizeNoticeIntent(target, source) {
+    return hasTelegramInternalDirectOversizeNoticeIntent(source)
+        ? {
+            ...target,
+            [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true,
+        }
+        : target;
+}
 export class TelegramApiAuthorityError extends Error {
     requestIssued;
     constructor(requestIssued, options) {
@@ -255,7 +279,12 @@ export function captureTelegramUiAuthorityOptions(options) {
     const authority = options?.assertAuthority, local = options?.assertLocalAuthority;
     if (authority && local)
         throw new TypeError("UI authority scope must be explicit.");
-    return authority ? { assertAuthority: authority } : local ? { assertLocalAuthority: local } : undefined;
+    const captured = authority ? { assertAuthority: authority } : local ? { assertLocalAuthority: local } : undefined;
+    return captured
+        ? carryTelegramInternalDirectOversizeNoticeIntent(captured, options)
+        : hasTelegramInternalDirectOversizeNoticeIntent(options)
+            ? { [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true }
+            : undefined;
 }
 /** The single caller-lifetime fence of a captured UI authority scope, whichever kind it carries. */
 export function getTelegramUiAuthorityAssertion(options) {
@@ -270,7 +299,11 @@ function captureNativeEditObserver(options) {
 function telegramUiCallOptions(options) {
     const captured = captureTelegramUiAuthorityOptions(options);
     return captured?.assertLocalAuthority
-        ? { assertAuthority: captured.assertLocalAuthority, maxAttempts: 1, retrySafety: "non-idempotent" }
+        ? carryTelegramInternalDirectOversizeNoticeIntent({
+            assertAuthority: captured.assertLocalAuthority,
+            maxAttempts: 1,
+            retrySafety: "non-idempotent",
+        }, captured)
         : captured;
 }
 function sanitizeFileName(name) {
@@ -330,12 +363,14 @@ class TelegramApiHttpError extends Error {
     status;
     retryAfterSeconds;
     rejectedRequestMethod;
+    structuredRejection;
     requestTarget;
-    constructor(message, status, retryAfterSeconds, rejectedRequestMethod) {
+    constructor(message, status, retryAfterSeconds, rejectedRequestMethod, structuredRejection) {
         super(message);
         this.status = status;
         this.retryAfterSeconds = retryAfterSeconds;
         this.rejectedRequestMethod = rejectedRequestMethod;
+        this.structuredRejection = structuredRejection;
     }
 }
 function attachTelegramApiRequestTarget(error, body) {
@@ -366,6 +401,38 @@ export class TelegramApiFollowerNotAllowedError extends Error {
         this.requestTarget = requestTarget ? { ...requestTarget } : undefined;
         this.rejectedRequestMethod = rejectedRequestMethod;
     }
+}
+/** Deterministic local inbound limit: a valid known byte count exceeds the configured cap. */
+export class TelegramInboundFileSizeLimitError extends Error {
+    kind = "inbound-file-size-limit";
+    sizeBytes;
+    maxBytes;
+    constructor(sizeBytes, maxBytes) {
+        super(`Telegram file exceeds size limit (${sizeBytes} bytes > ${maxBytes} bytes)`);
+        this.name = "TelegramInboundFileSizeLimitError";
+        this.sizeBytes = sizeBytes;
+        this.maxBytes = maxBytes;
+    }
+}
+export function isTelegramInboundFileSizeLimitError(error) {
+    return (error instanceof TelegramInboundFileSizeLimitError ||
+        (typeof error === "object" &&
+            error !== null &&
+            error.kind === "inbound-file-size-limit"));
+}
+/** Telegram refused getFile because its cloud-side file exceeds the Bot API download limit. */
+export class TelegramCloudFileTooBigError extends Error {
+    kind = "cloud-file-too-big";
+    constructor() {
+        super("Telegram API getFile failed: HTTP 400: Bad Request: file is too big");
+        this.name = "TelegramCloudFileTooBigError";
+    }
+}
+export function isTelegramCloudFileTooBigError(error) {
+    return (error instanceof TelegramCloudFileTooBigError ||
+        (typeof error === "object" &&
+            error !== null &&
+            error.kind === "cloud-file-too-big"));
 }
 export function getTelegramApiErrorRequestTarget(error) {
     const target = error instanceof TelegramApiHttpError ||
@@ -474,6 +541,13 @@ function assertTelegramFileSizeWithinLimit(size, maxFileSizeBytes) {
         return;
     if (size <= maxFileSizeBytes)
         return;
+    if (typeof size === "number" &&
+        Number.isSafeInteger(size) &&
+        size >= 0 &&
+        Number.isSafeInteger(maxFileSizeBytes) &&
+        maxFileSizeBytes >= 0) {
+        throw new TelegramInboundFileSizeLimitError(size, maxFileSizeBytes);
+    }
     throw new Error(`Telegram file exceeds size limit (${size} bytes > ${maxFileSizeBytes} bytes)`);
 }
 function createTelegramDownloadLimitTransform(maxFileSizeBytes) {
@@ -548,11 +622,21 @@ async function parseTelegramApiResponse(response, method) {
         const retryAfterHeader = response.headers?.get("retry-after");
         const retryAfterSeconds = data?.parameters?.retry_after ??
             (retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : undefined);
+        const structuredRejection = data?.ok === false &&
+            typeof data.error_code === "number" &&
+            typeof data.description === "string"
+            ? {
+                method,
+                httpStatus: response.status,
+                errorCode: data.error_code,
+                description: data.description,
+            }
+            : undefined;
         throw new TelegramApiHttpError(`Telegram API ${method} failed: ${status}${description}`, response.status, Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined, data?.ok === false &&
             data.error_code === response.status &&
             [400, 401, 403, 404, 429].includes(response.status)
             ? method
-            : undefined);
+            : undefined, structuredRejection);
     }
     if (!data) {
         throw new TelegramApiMalformedSuccessError(method, "returned invalid JSON");
@@ -959,9 +1043,29 @@ async function callTelegramBlobMultipart(configuredBotToken, method, fields, fil
         throw error;
     }
 }
+function isTelegramGetFileCloudTooBigError(error) {
+    if (!(error instanceof TelegramApiHttpError))
+        return false;
+    const rejection = error.structuredRejection;
+    return (error.status === 400 &&
+        rejection !== undefined &&
+        rejection.method === "getFile" &&
+        rejection.httpStatus === 400 &&
+        rejection.errorCode === 400 &&
+        rejection.description === "Bad Request: file is too big");
+}
 export async function downloadTelegramFile(botToken, fileId, suggestedName, tempDir, options) {
     const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
-    const file = await callTelegram(configuredBotToken, "getFile", { file_id: fileId }, { signal: options?.signal });
+    let file;
+    try {
+        file = await callTelegram(configuredBotToken, "getFile", { file_id: fileId }, { signal: options?.signal });
+    }
+    catch (error) {
+        if (isTelegramGetFileCloudTooBigError(error)) {
+            throw new TelegramCloudFileTooBigError();
+        }
+        throw error;
+    }
     assertTelegramFileSizeWithinLimit(file.file_size, options?.maxFileSizeBytes);
     await mkdir(tempDir, { recursive: true, mode: 0o700 });
     // Names carry scope and message id, so the same message maps to the same path; publish by rename.
@@ -1126,7 +1230,10 @@ export function createTelegramBridgeApiRuntime(deps) {
         };
     };
     const callRecorded = async (method, body, options) => {
-        const recoverError = deps.captureRequestErrorHandler?.(body);
+        const recoverError = method === "sendMessage" &&
+            hasTelegramInternalDirectOversizeNoticeIntent(options)
+            ? undefined
+            : deps.captureRequestErrorHandler?.(body);
         const chatActionKeys = getChatActionKeys(method, body);
         if (chatActionKeys) {
             const nowMs = now();

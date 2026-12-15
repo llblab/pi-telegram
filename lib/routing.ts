@@ -2161,12 +2161,208 @@ export function createTelegramInboundRouteRuntime<
     threadNameDialog,
     getThreadNameDialogScope,
   });
+  const isObservedOversizeDownloadError = (
+    error: unknown,
+  ): error is
+    | TelegramApi.TelegramInboundFileSizeLimitError
+    | TelegramApi.TelegramCloudFileTooBigError =>
+    error instanceof TelegramApi.TelegramInboundFileSizeLimitError ||
+    error instanceof TelegramApi.TelegramCloudFileTooBigError;
+  const observedOversizeFileDownloads = new WeakMap<
+    | TelegramApi.TelegramInboundFileSizeLimitError
+    | TelegramApi.TelegramCloudFileTooBigError,
+    { fileId: string; source?: Media.TelegramAttachmentSource }
+  >();
+  const downloadPromptTurnFile: typeof deps.downloadFile = async (
+    fileId,
+    fileName,
+    source,
+  ) => {
+    try {
+      return await deps.downloadFile(fileId, fileName, source);
+    } catch (error) {
+      if (isObservedOversizeDownloadError(error)) {
+        observedOversizeFileDownloads.set(error, { fileId, source });
+      }
+      throw error;
+    }
+  };
+  const TELEGRAM_OVERSIZE_FILE_NOTICE = Commands.formatTelegramInformationHeading(
+    "⚠️",
+    "File is too large to download.",
+  );
+  type OversizeNoticeCandidate = {
+    message: TMessage;
+    messageId: number;
+    target: { chatId: number; threadId?: number };
+    fileId: string;
+    fileKind: Media.TelegramFileInfo["kind"];
+    leaderEpoch: number | string;
+    execution: Updates.TelegramUpdateExecutionFence | undefined;
+  };
+  const captureOversizeNoticeCandidate = (
+    messages: readonly TMessage[],
+  ): OversizeNoticeCandidate | undefined => {
+    if (messages.length !== 1) return undefined;
+    const message = messages[0]!;
+    const messageId = message.message_id;
+    const chat = message.chat;
+    if (
+      !chat ||
+      chat.type !== "private" ||
+      !Number.isSafeInteger(chat.id) ||
+      chat.id <= 0 ||
+      typeof messageId !== "number" ||
+      !Number.isSafeInteger(messageId) ||
+      messageId <= 0
+    )
+      return undefined;
+    if (
+      Reflect.has(message, "business_connection_id") ||
+      Reflect.has(message, "guest_query_id") ||
+      Reflect.has(message, "ephemeral_message_id") ||
+      Reflect.has(message, "direct_messages_topic") ||
+      Reflect.has(message, "direct_messages_topic_id") ||
+      message.media_group_id !== undefined
+    )
+      return undefined;
+    if (
+      message.reply_to_message &&
+      Media.collectTelegramFileInfos([
+        message.reply_to_message as Media.TelegramMediaMessage,
+      ]).length > 0
+    )
+      return undefined;
+    const files = Media.collectTelegramFileInfos([message]);
+    const file = files[0];
+    if (files.length !== 1 || !file) return undefined;
+    const target = Updates.getTelegramMessageTarget(message);
+    if (
+      !target ||
+      target.chatId !== chat.id ||
+      target.threadId !== message.message_thread_id ||
+      (target.threadId !== undefined &&
+        (!Number.isSafeInteger(target.threadId) || target.threadId <= 0))
+    )
+      return undefined;
+    const leaderEpoch = deps.getCurrentLeaderEpoch?.();
+    if (leaderEpoch === undefined) return undefined;
+    if (
+      deps.threadStore &&
+      typeof message.message_thread_id !== "number" &&
+      deps.threadStore.getBotState().threadMode !== "disabled"
+    )
+      return undefined;
+    const execution = Updates.getTelegramUpdateExecutionFence(message);
+    if (execution && !execution.isCurrent()) return undefined;
+    return {
+      message,
+      messageId,
+      target,
+      fileId: file.file_id,
+      fileKind: file.kind,
+      leaderEpoch,
+      execution,
+    };
+  };
+  const notifyDirectPrivateSingleFileOversize = async (
+    candidate: OversizeNoticeCandidate,
+    error: unknown,
+  ): Promise<boolean> => {
+    const observed = isObservedOversizeDownloadError(error)
+      ? observedOversizeFileDownloads.get(error)
+      : undefined;
+    if (
+      !observed ||
+      observed.fileId !== candidate.fileId ||
+      !observed.source ||
+      observed.source.messageId !== candidate.messageId ||
+      observed.source.kind !== candidate.fileKind ||
+      observed.source.scope !== undefined ||
+      (observed.source.chat &&
+        (observed.source.chat.id !== candidate.target.chatId ||
+          observed.source.chat.type !== "private"))
+    )
+      return false;
+    const recordNoticeFailure = (phase: string, failure: unknown): void => {
+      deps.recordRuntimeEvent?.("routing", failure, {
+        phase,
+        chatId: candidate.target.chatId,
+        ...(candidate.target.threadId !== undefined
+          ? { threadId: candidate.target.threadId }
+          : {}),
+        replyToMessageId: candidate.messageId,
+      });
+    };
+    const assertAuthority = (): void => {
+      if (deps.getCurrentLeaderEpoch?.() !== candidate.leaderEpoch)
+        throw new Error(
+          "Telegram oversize notice lost direct transport authority.",
+        );
+      if (candidate.execution) {
+        if (!candidate.execution.isCurrent())
+          throw new Error(
+            "Telegram oversize notice lost source execution authority.",
+          );
+      } else {
+        Updates.assertTelegramUpdateExecutionCurrent(candidate.message);
+      }
+      if (
+        candidate.message.message_id !== candidate.messageId ||
+        candidate.message.chat?.type !== "private" ||
+        candidate.message.chat?.id !== candidate.target.chatId ||
+        candidate.message.message_thread_id !== candidate.target.threadId ||
+        !isDeepStrictEqual(
+          Updates.getTelegramMessageTarget(candidate.message),
+          candidate.target,
+        )
+      )
+        throw new Error("Telegram oversize notice lost its exact source target.");
+    };
+    let noticeMessageId: number | undefined;
+    try {
+      assertAuthority();
+      noticeMessageId = await deps.sendTextReply(
+        candidate.target.chatId,
+        candidate.messageId,
+        TELEGRAM_OVERSIZE_FILE_NOTICE,
+        TelegramApi.withTelegramInternalDirectOversizeNoticeIntent({
+          parseMode: "HTML" as const,
+          target: candidate.target,
+          assertAuthority,
+        }),
+      );
+      assertAuthority();
+    } catch (noticeError) {
+      recordNoticeFailure("inbound-oversize-notice", noticeError);
+      // The notice is secondary to the primary oversize failure: its stale-target
+      // rejection must not terminal-settle the admitted source or invalidate the
+      // Thread binding. Recheck authority, then keep the primary typed failure.
+      const isStaleNotice =
+        TelegramApi.getTelegramApiErrorRequestTarget(noticeError) !== undefined &&
+        Threads.isTelegramTopicTargetStaleError(noticeError);
+      assertAuthority();
+      throw isStaleNotice ? error : noticeError;
+    }
+    if (
+      typeof noticeMessageId !== "number" ||
+      !Number.isSafeInteger(noticeMessageId) ||
+      noticeMessageId <= 0
+    ) {
+      const ackError = new Error(
+        "Telegram inbound oversize notice did not return a positive safe message id.",
+      );
+      recordNoticeFailure("inbound-oversize-notice-ack", ackError);
+      throw ackError;
+    }
+    return true;
+  };
   const preparePromptTurn = Turns.createTelegramPromptTurnRuntimePreparer<
     TMessage,
     TContext
   >({
     allocateQueueOrder: deps.bridgeRuntime.queue.allocateItemOrder,
-    downloadFile: deps.downloadFile,
+    downloadFile: downloadPromptTurnFile,
     processAttachments: deps.inboundHandlerRuntime.process,
     resolveTimeLine: deps.resolveTimeLine,
     getAllowedUserId: deps.configStore.getAllowedUserId,
@@ -2779,7 +2975,21 @@ export function createTelegramInboundRouteRuntime<
           caption: undefined,
         } as TMessage),
       enqueueTurn: async (messages, ctx) => {
-        await promptEnqueue(messages, ctx);
+        const oversizeNoticeCandidate =
+          captureOversizeNoticeCandidate(messages);
+        try {
+          await promptEnqueue(messages, ctx);
+        } catch (error) {
+          if (
+            oversizeNoticeCandidate &&
+            (await notifyDirectPrivateSingleFileOversize(
+              oversizeNoticeCandidate,
+              error,
+            ))
+          )
+            return;
+          throw error;
+        }
       },
     });
   const mediaDispatch = Media.createTelegramMediaGroupDispatchRuntime<

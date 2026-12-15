@@ -18,6 +18,7 @@ import type {
   TelegramApiCallOptions,
   TelegramApiUiAuthorityOptions,
   TelegramInputRichMessage,
+  TelegramInternalDirectOversizeNoticeIntent,
   TelegramReplyParameters,
   TelegramSendRichMessageBody,
   TelegramSentMessage,
@@ -254,10 +255,9 @@ export interface TelegramReplyDeliveryDeps<TReplyMarkup> {
   ) => Promise<unknown>;
 }
 
-export interface TelegramReplyTargetOptions extends Pick<
-  TelegramApiCallOptions,
-  "assertAuthority"
-> {
+export interface TelegramReplyTargetOptions
+  extends Pick<TelegramApiCallOptions, "assertAuthority">,
+    TelegramInternalDirectOversizeNoticeIntent {
   target?: TelegramTarget;
   replyToMessageId?: number;
 }
@@ -476,7 +476,7 @@ export async function sendTelegramPlainReply(
   return deps.sendRenderedChunks(chunks, {
     target: options?.target,
     replyToMessageId: options?.replyToMessageId,
-    assertAuthority: options.assertAuthority,
+    ...(captureTelegramUiAuthorityOptions(options) ?? {}),
   });
 }
 
@@ -958,7 +958,7 @@ export function createTelegramRenderedMessageRuntime<TReplyMarkup>(
           sendRenderedChunks: (chunks, chunkOptions) =>
             deps.replyTransport.sendRenderedChunks(chatId, chunks, {
               target: chunkOptions?.target,
-              assertAuthority: chunkOptions?.assertAuthority,
+              ...(captureTelegramUiAuthorityOptions(chunkOptions) ?? {}),
               replyToMessageId:
                 chunkOptions?.replyToMessageId ?? replyToMessageId,
             }),
