@@ -219,6 +219,12 @@ export declare class TelegramRuntimeStateError extends Error {
 /** Strict, observational envelope read; section owners validate their own payloads. Legacy state is never adopted here. */
 export declare function readTelegramRuntimeState(path: string, observeDecoded?: (value: unknown) => void): TelegramRuntimeStateFile;
 /**
+ * One private reuse slot for a validated read-only runtime-state projection, keyed by exact path and scope.
+ * Reuse requires a strict stable source identity before and after the read; errors and unreliable identities
+ * explicitly clear the slot. Each factory instance owns its slot; no state is shared across instances.
+ */
+export declare function createTelegramRuntimeStateReadCache<T>(read: (path: string) => T): (path: string, scope: string) => T;
+/**
  * Operator-approved optimistic recovery before leader acquisition: when the shared envelope, any transport section or a
  * caller-validated section is damaged, publish a fresh empty envelope instead of refusing. All profiles lose runtime
  * continuity. Filesystem access errors are not damage and still throw. Returns whether a reset was published.

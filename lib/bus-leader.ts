@@ -60,6 +60,7 @@ import {
 import {
   getTelegramApiErrorRequestTarget,
   isTelegramApiCommitUnknownError,
+  isTelegramTypingChatAction,
   TelegramApiAuthorityError,
   TelegramApiCommitUnknownError,
   isTelegramApiRequestRejected,
@@ -2697,7 +2698,8 @@ export function createTelegramBusLeaderApiProxy(
           args[2] as TelegramApiCallOptions | undefined,
         );
       } catch (error) {
-        await deps.recoverStaleTargetError?.(body, error);
+        if (!isTelegramTypingChatAction(args[0] as string, body))
+          await deps.recoverStaleTargetError?.(body, error);
         throw error;
       }
     }

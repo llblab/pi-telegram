@@ -2816,53 +2816,135 @@ test("Request rejection requires matching method and parsed Telegram no-effect r
   }), "deleteForumTopic"), false);
 });
 
-test("Default Telegram bridge API runtime applies optional Workspace admission", async () => {
-  let activeLease:
-    | {
-        operationId: string;
-        operationKind: string;
-        profileKey: string;
-        scope:
-          | { kind: "target"; target: { chatId: number; threadId: number } }
-          | { kind: "chat"; chatId: number }
-          | { kind: "profile" };
-        owner: { processId: number; processBirthId: string };
-        acquiredAtMs: number;
-      }
-    | undefined;
-  const restoreFetch = setTestFetch(async () => {
-    assert.equal(activeLease?.operationKind, "api.sendChatAction");
-    assert.deepEqual(activeLease?.scope, { kind: "chat", chatId: 7 });
+test("Default Telegram bridge API runtime keeps exact typing actions RAM-only and fences non-typing calls", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-api-typing-admission-"));
+  const admissionPath = join(dir, "workspace-admission.json");
+  const publications: string[] = [];
+  const requests: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const restoreFetch = setTestFetch(async (input, init) => {
+    requests.push({
+      method: getApiTestFetchUrl(input).split("/").at(-1)!,
+      body: JSON.parse(String(init?.body ?? "{}")),
+    });
     return createApiJsonResponse(true);
   });
   try {
-    const runtime = createDefaultTelegramBridgeApiRuntime({
-      getBotToken: () => "123:abc",
-      recordRuntimeEvent: () => {},
-      workspaceAdmission: {
-        acquireAdmission(input) {
-          activeLease = {
-            ...input,
-            profileKey: "profile:api",
-            owner: {
-              processId: process.pid,
-              processBirthId: `${process.pid}:api-admission-test`,
-            },
-            acquiredAtMs: 1,
-          };
-          return { kind: "acquired", lease: activeLease, resumed: false };
-        },
-        releaseAdmission(expected) {
-          assert.deepEqual(expected, activeLease);
-          activeLease = undefined;
-          return true;
-        },
+    const ledger = createTelegramWorkspaceAdmissionLedger({
+      path: admissionPath,
+      profileKey: "profile:api-typing",
+      owner: {
+        processId: process.pid,
+        processBirthId: `${process.pid}:api-typing-test`,
+      },
+      getProcessLiveness: () => "alive",
+      onPublicationBoundary(boundary) {
+        publications.push(boundary);
       },
     });
-    assert.equal(await runtime.sendTypingAction(7), true);
-    assert.equal(activeLease, undefined);
+    const makeRuntime = () =>
+      createDefaultTelegramBridgeApiRuntime({
+        getBotToken: () => "123:abc",
+        recordRuntimeEvent: () => {},
+        workspaceAdmission: () => ledger,
+      });
+
+    assert.equal(await makeRuntime().sendTypingAction(7, { message_thread_id: 42 }), true);
+    assert.equal(
+      await makeRuntime().call<boolean>("sendChatAction", {
+        chat_id: 7,
+        message_thread_id: 42,
+        action: "typing",
+      }),
+      true,
+    );
+    assert.equal(nativeFileSystem.existsSync(admissionPath), false, "Typing must not create admission state");
+    assert.deepEqual(publications, []);
+    assert.equal(requests.length, 2);
+
+    const fence = ledger.acquireRetirementFence({
+      operationId: "typing-fence",
+      retirementIntentId: "typing-intent",
+      bindingKey: "typing-binding",
+      slot: "A",
+      target: { chatId: 7, threadId: 42 },
+      leaderEpoch: 1,
+      retirementRequestedAtMs: 1,
+    });
+    assert.equal(fence.kind, "acquired");
+    if (fence.kind !== "acquired") return;
+    publications.length = 0;
+    const persisted = await readFile(admissionPath, "utf8");
+
+    let sendTypingAuthorityChecks = 0;
+    let directCallAuthorityChecks = 0;
+    assert.equal(
+      await makeRuntime().sendTypingAction(7, {
+        message_thread_id: 42,
+        assertAuthority() {
+          sendTypingAuthorityChecks += 1;
+        },
+      }),
+      true,
+    );
+    assert.ok(sendTypingAuthorityChecks > 0, "sendTypingAction checks authority");
+    assert.equal(
+      await makeRuntime().call<boolean>(
+        "sendChatAction",
+        { chat_id: 7, message_thread_id: 42, action: "typing" },
+        {
+          assertAuthority() {
+            directCallAuthorityChecks += 1;
+          },
+        },
+      ),
+      true,
+    );
+    assert.ok(directCallAuthorityChecks > 0, "direct typing call checks authority");
+    const requestsBeforeRejection = requests.length;
+    await assert.rejects(
+      makeRuntime().sendTypingAction(7, {
+        message_thread_id: 42,
+        assertAuthority() {
+          throw new Error("stale typing owner");
+        },
+      }),
+      (error: unknown) => error instanceof TelegramApiAuthorityError && error.requestIssued === false,
+    );
+    assert.equal(requests.length, requestsBeforeRejection, "Stale typing owner rejects before request issuance");
+    assert.deepEqual(publications, [], "Typing issues no admission transaction during retirement");
+    assert.equal(await readFile(admissionPath, "utf8"), persisted);
+    const requestsBeforeFence = requests.length;
+
+    const fenced: Array<[string, Record<string, unknown>]> = [
+      ["sendChatAction", { chat_id: 7, message_thread_id: 42, action: "record_voice" }],
+      ["sendChatAction", { chat_id: 7, message_thread_id: 42, action: "upload_photo" }],
+      ["sendChatAction", { chat_id: 7, message_thread_id: 42, action: "typing " }],
+      ["sendChatAction", { chat_id: 7, message_thread_id: 42, action: "Typing" }],
+      ["sendChatAction", { chat_id: 7, message_thread_id: 42 }],
+      ["sendMessage", { chat_id: 7, message_thread_id: 42, text: "fenced", action: "typing" }],
+    ];
+    for (const [method, body] of fenced) {
+      await assert.rejects(
+        makeRuntime().call(method, body),
+        (error: unknown) =>
+          error instanceof TelegramApiWorkspaceAdmissionError && error.code === "blocked",
+        `${method} with ${String(body.action)} must stay fenced`,
+      );
+    }
+    await assert.rejects(
+      makeRuntime().sendRecordVoiceAction(7, { message_thread_id: 42 }),
+      (error: unknown) => error instanceof TelegramApiWorkspaceAdmissionError && error.code === "blocked",
+    );
+    assert.equal(requests.length, requestsBeforeFence, "Fenced non-typing calls never reach Telegram");
+    assert.deepEqual(publications, []);
+
+    assert.equal(ledger.releaseUnissuedRetirementFence(fence.fence), true);
+    publications.length = 0;
+    assert.equal(await makeRuntime().sendRecordVoiceAction(7, { message_thread_id: 42 }), true);
+    assert.ok(publications.length >= 2, "Non-typing chat actions still acquire and release durable admission");
   } finally {
     restoreFetch();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

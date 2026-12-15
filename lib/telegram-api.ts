@@ -770,6 +770,13 @@ export class TelegramApiWorkspaceAdmissionError extends Error {
   }
 }
 
+export function isTelegramTypingChatAction(
+  method: string,
+  body: Record<string, unknown>,
+): boolean {
+  return method === "sendChatAction" && body.action === "typing";
+}
+
 export function getTelegramApiWorkspaceAdmissionScope(
   body: Record<string, unknown>,
 ): TelegramApiWorkspaceAdmissionScopeLike | undefined {
@@ -853,7 +860,9 @@ export function createTelegramApiWorkspaceAdmissionClient(
   };
   return {
     call: (method, body, callOptions) =>
-      admit(method, body, () => client.call(method, body, callOptions)),
+      isTelegramTypingChatAction(method, body)
+        ? client.call(method, body, callOptions)
+        : admit(method, body, () => client.call(method, body, callOptions)),
     ...(client.reserveArtifact ? { reserveArtifact: client.reserveArtifact } : {}),
     ...(client.callArtifactBytes ? { callArtifactBytes: <T>(fields: Record<string, string>, bytes: Uint8Array, name: string, options: TelegramApiCallOptions) =>
       admit("sendDocument", fields, () => client.callArtifactBytes!<T>(fields, bytes, name, options)) } : {}),
@@ -2407,8 +2416,9 @@ export function createTelegramBridgeApiRuntime(
     options?: TelegramApiCallOptions,
   ): Promise<TResponse> => {
     const recoverError =
-      method === "sendMessage" &&
-      hasTelegramInternalDirectOversizeNoticeIntent(options)
+      (method === "sendMessage" &&
+        hasTelegramInternalDirectOversizeNoticeIntent(options)) ||
+      isTelegramTypingChatAction(method, body)
         ? undefined
         : deps.captureRequestErrorHandler?.(body);
     const chatActionKeys = getChatActionKeys(method, body);

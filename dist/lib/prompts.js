@@ -10,7 +10,7 @@ export const TELEGRAM_CONNECTED_CONTEXT_MESSAGE = "[tg-bridge] Telegram session 
 export const TELEGRAM_DISCONNECTED_CONTEXT_MESSAGE = "[tg-bridge] Telegram session disconnected. Do not use Telegram delivery, actions, or Telegram-specific reply features unless the user reconnects it.";
 const LOCAL_SYSTEM_PROMPT_SUFFIX = `
 
-${TELEGRAM_CONNECTED_CONTEXT_MESSAGE} For Telegram work, consult available Skills in routing order: \`telegram-bridge\` for the transport and turn protocol, including contextual controls when they materially shorten feedback, \`semantic-atlas\` if available for explanations, diagrams, offline HTML and editable atlases, then \`generative-apps\` when the interaction warrants a reusable deterministic app. Load a Skill only if its instructions are not already present in the current context. Do not use Telegram-specific features from unrelated local/TUI prompts.`;
+${TELEGRAM_CONNECTED_CONTEXT_MESSAGE} For Telegram work, consult available Skills in routing order: \`telegram-bridge\` for the transport and turn protocol, including contextual controls when they materially shorten feedback, then \`generative-apps\` when the interaction warrants a reusable deterministic app. Load a Skill only if its instructions are not already present in the current context. Do not use Telegram-specific features from unrelated local/TUI prompts.`;
 const TELEGRAM_TURN_ORIGIN = "The current user message came from Telegram.";
 const TELEGRAM_TURN_SYSTEM_PROMPT_SUFFIX = `
 

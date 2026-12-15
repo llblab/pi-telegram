@@ -157,10 +157,6 @@ test("Prompt helpers keep local prompts on compact safety guidance only", () => 
   assert.match(result, /`telegram-bridge` for the transport and turn protocol/);
   assert.match(
     result,
-    /`semantic-atlas` if available for explanations/,
-  );
-  assert.match(
-    result,
     /including contextual controls when they materially shorten feedback/,
   );
   assert.match(

@@ -789,6 +789,73 @@ export function readTelegramRuntimeState(path, observeDecoded) {
     return value;
 }
 /**
+ * Reliable private regular-file identity for bounded read reuse. Missing, linked, non-private, non-regular or
+ * unreadable files yield no identity, so callers skip reuse for weak evidence.
+ */
+function observeTelegramRuntimeStateFileIdentity(path) {
+    try {
+        const stat = lstatSync(path, { bigint: true });
+        if (!stat.isFile() ||
+            stat.isSymbolicLink() ||
+            stat.nlink !== 1n ||
+            (process.platform !== "win32" && (stat.mode & 63n) !== 0n))
+            return undefined;
+        return {
+            dev: stat.dev,
+            ino: stat.ino,
+            size: stat.size,
+            mode: stat.mode,
+            mtimeNs: stat.mtimeNs,
+            ctimeNs: stat.ctimeNs,
+        };
+    }
+    catch {
+        return undefined;
+    }
+}
+function hasSameTelegramRuntimeStateFileIdentity(left, right) {
+    return (left.dev === right.dev &&
+        left.ino === right.ino &&
+        left.size === right.size &&
+        left.mode === right.mode &&
+        left.mtimeNs === right.mtimeNs &&
+        left.ctimeNs === right.ctimeNs);
+}
+/**
+ * One private reuse slot for a validated read-only runtime-state projection, keyed by exact path and scope.
+ * Reuse requires a strict stable source identity before and after the read; errors and unreliable identities
+ * explicitly clear the slot. Each factory instance owns its slot; no state is shared across instances.
+ */
+export function createTelegramRuntimeStateReadCache(read) {
+    let cached;
+    return (path, scope) => {
+        const before = observeTelegramRuntimeStateFileIdentity(path);
+        if (cached &&
+            cached.path === path &&
+            cached.scope === scope &&
+            before !== undefined &&
+            hasSameTelegramRuntimeStateFileIdentity(before, cached.identity))
+            return cached.value;
+        cached = undefined;
+        try {
+            const value = read(path);
+            const after = observeTelegramRuntimeStateFileIdentity(path);
+            if (before !== undefined &&
+                after !== undefined &&
+                hasSameTelegramRuntimeStateFileIdentity(before, after))
+                cached = { path, scope, identity: after, value };
+            return value;
+        }
+        catch (error) {
+            cached = undefined;
+            throw error;
+        }
+    };
+}
+function serializeTelegramRuntimeState(file) {
+    return `${JSON.stringify(file)}\n`;
+}
+/**
  * Operator-approved optimistic recovery before leader acquisition: when the shared envelope, any transport section or a
  * caller-validated section is damaged, publish a fresh empty envelope instead of refusing. All profiles lose runtime
  * continuity. Filesystem access errors are not damage and still throw. Returns whether a reset was published.
@@ -821,7 +888,7 @@ export function resetDamagedTelegramRuntimeState(path, validateProfile, assertCu
             return false;
         const tempPath = join(runtimeDir, `${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
         try {
-            writeFileSync(tempPath, `${JSON.stringify({ version: 2, profiles: {} }, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+            writeFileSync(tempPath, serializeTelegramRuntimeState({ version: 2, profiles: {} }), { encoding: "utf8", flag: "wx", mode: 0o600 });
             if (!renameTelegramPathWithRetry(tempPath, path, {
                 rename(from, to) {
                     assertCurrent?.();
@@ -900,7 +967,7 @@ export function mutateTelegramRuntimeStateSection(path, profile, section, mutate
             try {
                 options.onPublicationBoundary?.("before-write");
                 assertCurrent();
-                writeFileSync(tempPath, `${JSON.stringify(file, null, 2)}\n`, {
+                writeFileSync(tempPath, serializeTelegramRuntimeState(file), {
                     encoding: "utf8",
                     flag: "wx",
                     mode: 0o600,
@@ -1183,25 +1250,42 @@ export function createTelegramLockRuntime(options = {}) {
             return key() || TELEGRAM_LOCK_KEY;
         return key;
     };
-    const readOwners = () => {
-        if (!statePath)
-            return readLocks(locksPath);
+    const ownersFromState = (file) => {
+        const transports = Object.fromEntries(Object.entries(file.profiles)
+            .filter(([, value]) => Object.hasOwn(value, "transport"))
+            .map(([profile, value]) => [profile, value.transport]));
+        assertTelegramStateTransport(transports[resolveEffectiveKey()]);
+        return transports;
+    };
+    const readOwnersOnce = (path) => ownersFromState(readTelegramRuntimeState(path));
+    // Cached transport projections stay private: every public read parses a fresh entry with scalar fields,
+    // so callers never receive a mutable alias to cached nested data.
+    const readCachedOwners = createTelegramRuntimeStateReadCache(readOwnersOnce);
+    const withOwnerReadRetries = (read) => {
         // Read-only ownership queries fail closed (no owner); acquisition/publication still refuse malformed state.
         // A strict read racing a concurrent atomic replace fails transiently, so retry before failing closed.
         for (let attempt = 0; attempt < 3; attempt += 1) {
             try {
-                const file = readTelegramRuntimeState(statePath);
-                const transports = Object.fromEntries(Object.entries(file.profiles)
-                    .filter(([, value]) => Object.hasOwn(value, "transport"))
-                    .map(([profile, value]) => [profile, value.transport]));
-                assertTelegramStateTransport(transports[resolveEffectiveKey()]);
-                return transports;
+                return read();
             }
             catch {
                 // Retry; a persistent failure falls through to no owner.
             }
         }
         return {};
+    };
+    // Fresh reads for transaction prefixes and cross-authority gates: never read from or populate the reuse slot.
+    const readOwnersFresh = () => {
+        if (!statePath)
+            return readLocks(locksPath);
+        const path = statePath;
+        return withOwnerReadRetries(() => readOwnersOnce(path));
+    };
+    const readOwners = () => {
+        if (!statePath)
+            return readLocks(locksPath);
+        const path = statePath, scope = resolveEffectiveKey();
+        return withOwnerReadRetries(() => readCachedOwners(path, scope));
     };
     const transactOwners = (mutate) => {
         if (!statePath)
@@ -1220,9 +1304,10 @@ export function createTelegramLockRuntime(options = {}) {
             isCurrent: () => resolveEffectiveKey() === profile,
         });
     };
-    const readLock = () => {
+    const readLock = (fresh = false) => {
         const effectiveKey = resolveEffectiveKey();
-        return parseTelegramLockEntry(readOwners()[effectiveKey]);
+        const owners = fresh ? readOwnersFresh() : readOwners();
+        return parseTelegramLockEntry(owners[effectiveKey]);
     };
     // A live older-release leader polls the same bot from its own directory. Only identity is exposed: its bus
     // endpoint, secret and epoch belong to another protocol and must never become a follower target.
@@ -1290,7 +1375,7 @@ export function createTelegramLockRuntime(options = {}) {
             const result = operation();
             // External effects cannot be recalled; never acknowledge them under a changed unified owner.
             const current = !statePath || (!deliveryRevoked &&
-                hasSameLockOwner(parseTelegramLockEntry(readOwners()[effectiveKey]), ownedLock));
+                hasSameLockOwner(parseTelegramLockEntry(readOwnersFresh()[effectiveKey]), ownedLock));
             return { result: current ? result : undefined, changed: false };
         });
     };
@@ -1298,7 +1383,7 @@ export function createTelegramLockRuntime(options = {}) {
         acquire: (ctx, acquireOptions = {}) => {
             // Probe macOS/Windows outside the write guard; only an exact owner CAS may spend this evidence.
             const observedProfile = resolveEffectiveKey();
-            const observed = fastProcessWitness || !hasProcessWitness ? undefined : readLock();
+            const observed = fastProcessWitness || !hasProcessWitness ? undefined : readLock(true);
             const replacedProcess = observed && hasPid(observed) && hasDifferentBirth(observed) ? observed : undefined;
             const ownWitness = hasProcessWitness && options.instanceId && !options.mintLeaderEpoch ? readWitness(pid) : undefined;
             const mintLeaderEpoch = options.mintLeaderEpoch ?? (() => parseTransportProcessWitness(ownWitness)
@@ -1424,7 +1509,7 @@ export function createTelegramLockRuntime(options = {}) {
                     if (resolveEffectiveKey() !== profile)
                         lost = true;
                     if (!lost) {
-                        const observed = parseTelegramLockEntry(readOwners()[profile]);
+                        const observed = parseTelegramLockEntry(readOwnersFresh()[profile]);
                         if (!hasSameLockOwner(observed, expected) || observed?.busSocketPath !== expected.busSocketPath ||
                             observed?.busSecret !== expected.busSecret || resolveEffectiveKey() !== profile)
                             lost = true;
@@ -1480,7 +1565,7 @@ export function createTelegramLockRuntime(options = {}) {
                 ownedLockKey === profile &&
                 hasSameLockOwner(ownedLock, expected) &&
                 publication.isCurrent() &&
-                hasSameLockOwner(parseTelegramLockEntry(readOwners()[profile]), expected);
+                hasSameLockOwner(parseTelegramLockEntry(readOwnersFresh()[profile]), expected);
             if (!isCurrent())
                 return { committed: false };
             return mutateTelegramRuntimeStateSection(statePath, profile, section, (current, observed) => {

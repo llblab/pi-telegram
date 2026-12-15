@@ -202,6 +202,9 @@ export class TelegramApiWorkspaceAdmissionError extends Error {
         this.code = code;
     }
 }
+export function isTelegramTypingChatAction(method, body) {
+    return method === "sendChatAction" && body.action === "typing";
+}
 export function getTelegramApiWorkspaceAdmissionScope(body) {
     if (!("chat_id" in body))
         return undefined;
@@ -263,7 +266,9 @@ export function createTelegramApiWorkspaceAdmissionClient(client, admission, opt
         }
     };
     return {
-        call: (method, body, callOptions) => admit(method, body, () => client.call(method, body, callOptions)),
+        call: (method, body, callOptions) => isTelegramTypingChatAction(method, body)
+            ? client.call(method, body, callOptions)
+            : admit(method, body, () => client.call(method, body, callOptions)),
         ...(client.reserveArtifact ? { reserveArtifact: client.reserveArtifact } : {}),
         ...(client.callArtifactBytes ? { callArtifactBytes: (fields, bytes, name, options) => admit("sendDocument", fields, () => client.callArtifactBytes(fields, bytes, name, options)) } : {}),
         callMultipart: (method, fields, fileField, filePath, fileName, callOptions) => admit(method, fields, () => client.callMultipart(method, fields, fileField, filePath, fileName, callOptions)),
@@ -1230,8 +1235,9 @@ export function createTelegramBridgeApiRuntime(deps) {
         };
     };
     const callRecorded = async (method, body, options) => {
-        const recoverError = method === "sendMessage" &&
-            hasTelegramInternalDirectOversizeNoticeIntent(options)
+        const recoverError = (method === "sendMessage" &&
+            hasTelegramInternalDirectOversizeNoticeIntent(options)) ||
+            isTelegramTypingChatAction(method, body)
             ? undefined
             : deps.captureRequestErrorHandler?.(body);
         const chatActionKeys = getChatActionKeys(method, body);
