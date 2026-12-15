@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.64.3
+
+- `Inbound files`: A single-file message in a direct private chat that exceeds either the configured inbound limit or Telegram's cloud `getFile` limit now gets a reply that the file is too large to download, with no inferred byte count. The source settles only after the notice send is confirmed; an unconfirmed notice keeps it retained. Albums, replies carrying files, Threaded Mode without a concrete Thread, and other ineligible messages or unrelated failures keep existing retry behavior.
+
 ## 0.64.2
 
 - `Thread cleanup`: A private-chat deleteForumTopic answer of TOPIC_ID_INVALID or thread-not-found is no longer recorded as confirmed deletion. That cleanup action stays recoverable with its Thread record and Workspace slot retained for a later confirmed delete; it triggers no replacement or All routing. Supergroup forum evidence and successful deletes are unchanged.

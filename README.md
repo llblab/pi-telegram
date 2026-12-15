@@ -253,7 +253,7 @@ Answers use Telegram-native Rich Markdown, with clickable commands and links. In
 
 Agents can format questions with `telegram_confirm` and `telegram_choice` JSON fences or HTML comments. Buttons begin neutral; a completed answer sends ordinary question/answer JSON, without tags, versions or IDs. Exact-N Choice toggles/checks options locally and submits one label array at N; Choice arrays run a one-message sequential wizard and return one ordered answer array only at completion. No new agent tools or waiting SDK calls are needed. See [Agent Selection Markup](./docs/public-api.md#agent-selection-markup).
 
-Inbound files land under `<agent-dir>/tmp/pi-telegram` and default to a 50 MiB limit. `telegram_attach` is the canonical outbound file path. During Telegram-originated turns it attaches to the active reply; during explicit local/TUI delivery it can send to the paired/default chat or routed Threaded Mode target.
+Inbound files land under `<agent-dir>/tmp/pi-telegram` and default to a 50 MiB local limit. The inbound limit variable controls only that local cap; Telegram's Bot API `getFile` download limit (20 MB for bots) still applies to cloud files and cannot be raised here. `telegram_attach` is the canonical outbound file path. During Telegram-originated turns it attaches to the active reply; during explicit local/TUI delivery it can send to the paired/default chat or routed Threaded Mode target.
 
 ### Voice And Media
 
