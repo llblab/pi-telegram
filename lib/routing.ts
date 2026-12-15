@@ -2161,8 +2161,16 @@ export function createTelegramInboundRouteRuntime<
     threadNameDialog,
     getThreadNameDialogScope,
   });
+  const isObservedOversizeDownloadError = (
+    error: unknown,
+  ): error is
+    | TelegramApi.TelegramInboundFileSizeLimitError
+    | TelegramApi.TelegramCloudFileTooBigError =>
+    error instanceof TelegramApi.TelegramInboundFileSizeLimitError ||
+    error instanceof TelegramApi.TelegramCloudFileTooBigError;
   const observedOversizeFileDownloads = new WeakMap<
-    TelegramApi.TelegramInboundFileSizeLimitError,
+    | TelegramApi.TelegramInboundFileSizeLimitError
+    | TelegramApi.TelegramCloudFileTooBigError,
     { fileId: string; source?: Media.TelegramAttachmentSource }
   >();
   const downloadPromptTurnFile: typeof deps.downloadFile = async (
@@ -2173,7 +2181,7 @@ export function createTelegramInboundRouteRuntime<
     try {
       return await deps.downloadFile(fileId, fileName, source);
     } catch (error) {
-      if (error instanceof TelegramApi.TelegramInboundFileSizeLimitError) {
+      if (isObservedOversizeDownloadError(error)) {
         observedOversizeFileDownloads.set(error, { fileId, source });
       }
       throw error;
@@ -2261,10 +2269,9 @@ export function createTelegramInboundRouteRuntime<
     candidate: OversizeNoticeCandidate,
     error: unknown,
   ): Promise<boolean> => {
-    const observed =
-      error instanceof TelegramApi.TelegramInboundFileSizeLimitError
-        ? observedOversizeFileDownloads.get(error)
-        : undefined;
+    const observed = isObservedOversizeDownloadError(error)
+      ? observedOversizeFileDownloads.get(error)
+      : undefined;
     if (
       !observed ||
       observed.fileId !== candidate.fileId ||

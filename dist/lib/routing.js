@@ -1349,13 +1349,15 @@ export function createTelegramInboundRouteRuntime(deps) {
         threadNameDialog,
         getThreadNameDialogScope,
     });
+    const isObservedOversizeDownloadError = (error) => error instanceof TelegramApi.TelegramInboundFileSizeLimitError ||
+        error instanceof TelegramApi.TelegramCloudFileTooBigError;
     const observedOversizeFileDownloads = new WeakMap();
     const downloadPromptTurnFile = async (fileId, fileName, source) => {
         try {
             return await deps.downloadFile(fileId, fileName, source);
         }
         catch (error) {
-            if (error instanceof TelegramApi.TelegramInboundFileSizeLimitError) {
+            if (isObservedOversizeDownloadError(error)) {
                 observedOversizeFileDownloads.set(error, { fileId, source });
             }
             throw error;
@@ -1420,7 +1422,7 @@ export function createTelegramInboundRouteRuntime(deps) {
         };
     };
     const notifyDirectPrivateSingleFileOversize = async (candidate, error) => {
-        const observed = error instanceof TelegramApi.TelegramInboundFileSizeLimitError
+        const observed = isObservedOversizeDownloadError(error)
             ? observedOversizeFileDownloads.get(error)
             : undefined;
         if (!observed ||

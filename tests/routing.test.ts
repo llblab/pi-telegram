@@ -4941,6 +4941,15 @@ const classicOversizeNoticeNegativeCases: Array<{
     expectedError: "Telegram file exceeds size limit (21000000 bytes > 20971520 bytes)",
   },
   {
+    label: "unobserved typed cloud plugin error",
+    downloadFile: async () => "/tmp/huge.bin",
+    processInbound: async () => {
+      throw new TelegramApi.TelegramCloudFileTooBigError();
+    },
+    expectedDownloads: ["oversize-document"],
+    expectedError: "Telegram API getFile failed: HTTP 400: Bad Request: file is too big",
+  },
+  {
     label: "no leader authority",
     leaderAuthority: false,
     expectedDownloads: ["oversize-document"],
@@ -4984,6 +4993,7 @@ async function withDirectPrivateThreadOversizeNotice(
   options: {
     label: string;
     sendMessage: () => Response | Promise<Response>;
+    oversizeDownload?: "local-limit" | "production-cloud";
     getNowMs?: () => number;
     scheduleRetry?: (callback: () => void, delayMs: number) => unknown;
     cancelRetry?: (handle: unknown) => void;
@@ -5060,6 +5070,17 @@ async function withDirectPrivateThreadOversizeNotice(
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       apiRequests.push({ method, body });
       if (method === "sendMessage") return options.sendMessage();
+      if (method === "getFile") {
+        assert.equal(options.oversizeDownload, "production-cloud");
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error_code: 400,
+            description: "Bad Request: file is too big",
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
       return new Response(JSON.stringify({ ok: true, result: true }), {
         headers: { "content-type": "application/json" },
       });
@@ -5131,8 +5152,17 @@ async function withDirectPrivateThreadOversizeNotice(
         diagnostics.push({ category, phase: details?.phase, error: String(error) });
         callOrder.push(`routing:${category}:${String(details?.phase ?? "")}`);
       },
-      downloadFile: async (fileId) => {
+      downloadFile: async (fileId, fileName) => {
         assert.equal(fileId, "oversize-document");
+        if (options.oversizeDownload === "production-cloud") {
+          return TelegramApi.downloadTelegramFile(
+            `123:${botToken}`,
+            fileId,
+            fileName,
+            join(dir, "downloads"),
+            { maxFileSizeBytes: TelegramApi.TELEGRAM_FILE_MAX_BYTES },
+          );
+        }
         throw new TelegramApi.TelegramInboundFileSizeLimitError(21_000_000, 20_971_520);
       },
       sendTextReply: outboundReplyRuntime.sendTextReply,
@@ -5216,9 +5246,11 @@ async function withDirectPrivateThreadOversizeNotice(
   }
 }
 
-test("Direct private Thread oversize notice HTTP 400 stale failure never completes without notice ACK", async () => {
+for (const oversizeDownload of ["local-limit", "production-cloud"] as const) {
+test(`Direct private Thread oversize notice HTTP 400 stale failure never completes without notice ACK (${oversizeDownload})`, async () => {
   await withDirectPrivateThreadOversizeNotice({
-    label: "stale",
+    label: `stale-${oversizeDownload}`,
+    oversizeDownload,
     // Offline real API client: parses HTTP 400 and attaches the exact requestTarget.
     sendMessage: () => new Response(
       JSON.stringify({
@@ -5290,13 +5322,33 @@ test("Direct private Thread oversize notice HTTP 400 stale failure never complet
       "the notice failure reaches terminal settlement exactly once",
     );
     const settlementError = staleSettlementErrors[0];
-    assert.ok(
-      settlementError instanceof TelegramApi.TelegramInboundFileSizeLimitError,
-    );
-    assert.equal(
-      (settlementError as Error).message,
-      "Telegram file exceeds size limit (21000000 bytes > 20971520 bytes)",
-    );
+    if (oversizeDownload === "production-cloud") {
+      assert.ok(
+        settlementError instanceof TelegramApi.TelegramCloudFileTooBigError,
+      );
+      assert.equal((settlementError as Error).name, "TelegramCloudFileTooBigError");
+      assert.equal(
+        (settlementError as Error).message,
+        "Telegram API getFile failed: HTTP 400: Bad Request: file is too big",
+      );
+      for (const field of ["sizeBytes", "maxBytes", "byteLength", "fileSizeBytes"]) {
+        assert.equal(field in (settlementError as object), false, `no invented ${field}`);
+      }
+      assert.deepEqual(
+        apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
+        [{ file_id: "oversize-document" }],
+        "production getFile receives the structured cloud-oversize rejection",
+      );
+    } else {
+      assert.ok(
+        settlementError instanceof TelegramApi.TelegramInboundFileSizeLimitError,
+      );
+      assert.equal(
+        (settlementError as Error).message,
+        "Telegram file exceeds size limit (21000000 bytes > 20971520 bytes)",
+      );
+      assert.equal(apiRequests.some((request) => request.method === "getFile"), false);
+    }
     assert.equal(
       TelegramApi.getTelegramApiErrorRequestTarget(settlementError),
       undefined,
@@ -5336,14 +5388,17 @@ test("Direct private Thread oversize notice HTTP 400 stale failure never complet
     assert.equal(journal.read().entries[0]?.state, "retry-wait");
   });
 });
+}
 
-test("Direct private Thread oversize notice lost ACK retries the same source until a confirmed send", async () => {
+for (const oversizeDownload of ["local-limit", "production-cloud"] as const) {
+test(`Direct private Thread oversize notice lost ACK retries the same source until a confirmed send (${oversizeDownload})`, async () => {
   let now = 1000;
   let sendAttempts = 0;
   let confirmedSends = 0;
   const timers: Array<{ callback: () => void; delayMs: number; cancelled: boolean }> = [];
   await withDirectPrivateThreadOversizeNotice({
-    label: "lost-ack",
+    label: `lost-ack-${oversizeDownload}`,
+    oversizeDownload,
     getNowMs: () => now,
     scheduleRetry(callback, delayMs) {
       const timer = { callback, delayMs, cancelled: false };
@@ -5404,6 +5459,11 @@ test("Direct private Thread oversize notice lost ACK retries the same source unt
       staleSettlementErrors.length,
       1,
       "the lost ACK reaches failure classification exactly once",
+    );
+    assert.deepEqual(
+      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
+      oversizeDownload === "production-cloud" ? [{ file_id: "oversize-document" }] : [],
+      "the first attempt uses its configured production or local oversize source",
     );
     assert.equal(
       Threads.isTelegramTopicTargetStaleError(staleSettlementErrors[0]),
@@ -5506,9 +5566,21 @@ test("Direct private Thread oversize notice lost ACK retries the same source unt
       harness.events.filter((event) => event === "dispatch").length,
       1,
     );
+    assert.deepEqual(
+      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
+      oversizeDownload === "production-cloud"
+        ? [{ file_id: "oversize-document" }, { file_id: "oversize-document" }]
+        : [],
+    );
+    assert.equal(
+      apiRequests.every((request) => request.method === "sendMessage" || request.method === "getFile"),
+      true,
+      "cloud oversize never requests file content",
+    );
     assert.deepEqual(busEvents, []);
   });
 });
+}
 
 test("Routing admission rejects stale queue commit after asynchronous inbound handler", async () => {
   const controller = new AbortController();
