@@ -36,6 +36,7 @@ import {
   buildTelegramAnswerGuestQueryBody,
   assertTelegramApiCallAuthority,
   captureTelegramUiAuthorityOptions,
+  carryTelegramInternalDirectOversizeNoticeIntent,
   isTelegramApiCommitUnknownError,
   isTelegramMessageNotModifiedError,
   TelegramApiAuthorityError,
@@ -500,7 +501,10 @@ export function createTelegramBusAwareApiRuntime(
   const directUiOptions = (options: TelegramApiUiAuthorityOptions | undefined, publisher: (() => void) | undefined): TelegramApiUiAuthorityOptions | undefined => {
     if (!publisher) return options;
     const original = options?.assertLocalAuthority ?? options?.assertAuthority;
-    return { assertLocalAuthority() { publisher(); original?.(); publisher(); } };
+    return carryTelegramInternalDirectOversizeNoticeIntent(
+      { assertLocalAuthority() { publisher(); original?.(); publisher(); } },
+      options,
+    );
   };
   const callFollowerUi = async (method: string, body: Record<string, unknown>, options?: TelegramApiUiAuthorityOptions, assertPublisher?: () => void): Promise<unknown> => {
     if (options?.assertAuthority) throw new TelegramApiAuthorityError(false);

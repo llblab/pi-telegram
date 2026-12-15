@@ -1463,11 +1463,11 @@ export function createTelegramInboundRouteRuntime(deps) {
         let noticeMessageId;
         try {
             assertAuthority();
-            noticeMessageId = await deps.sendTextReply(candidate.target.chatId, candidate.messageId, TELEGRAM_OVERSIZE_FILE_NOTICE, {
+            noticeMessageId = await deps.sendTextReply(candidate.target.chatId, candidate.messageId, TELEGRAM_OVERSIZE_FILE_NOTICE, TelegramApi.withTelegramInternalDirectOversizeNoticeIntent({
                 parseMode: "HTML",
                 target: candidate.target,
                 assertAuthority,
-            });
+            }));
             assertAuthority();
         }
         catch (noticeError) {

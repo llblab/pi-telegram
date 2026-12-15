@@ -28,6 +28,7 @@ import * as Replies from "./replies.ts";
 import type { TelegramTarget } from "./target.ts";
 import type {
   TelegramEditMessageTextBody,
+  TelegramInternalDirectOversizeNoticeIntent,
   TelegramSendMessageBody,
   TelegramSendRichMessageBody,
   TelegramSentMessage,
@@ -217,7 +218,8 @@ export interface TelegramOutboundTextReplyRuntimeDeps<TReplyMarkup = unknown> {
     options?: { parseMode?: "HTML"; target?: TelegramTarget } & Pick<
       Replies.TelegramReplyTargetOptions,
       "assertAuthority"
-    >,
+    > &
+      TelegramInternalDirectOversizeNoticeIntent,
   ) => Promise<number | undefined>;
   sendMarkdownReply: (
     chatId: number,

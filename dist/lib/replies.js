@@ -250,7 +250,7 @@ export async function sendTelegramPlainReply(text, deps, options) {
     return deps.sendRenderedChunks(chunks, {
         target: options?.target,
         replyToMessageId: options?.replyToMessageId,
-        assertAuthority: options.assertAuthority,
+        ...(captureTelegramUiAuthorityOptions(options) ?? {}),
     });
 }
 function normalizeIndentedTelegramNativeMarkdownList(line) {
@@ -530,7 +530,7 @@ export function createTelegramRenderedMessageRuntime(deps) {
                 renderTelegramMessage: deps.renderTelegramMessage,
                 sendRenderedChunks: (chunks, chunkOptions) => deps.replyTransport.sendRenderedChunks(chatId, chunks, {
                     target: chunkOptions?.target,
-                    assertAuthority: chunkOptions?.assertAuthority,
+                    ...(captureTelegramUiAuthorityOptions(chunkOptions) ?? {}),
                     replyToMessageId: chunkOptions?.replyToMessageId ?? replyToMessageId,
                 }),
             }, options);

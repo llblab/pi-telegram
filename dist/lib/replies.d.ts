@@ -5,7 +5,7 @@
  */
 import { renderTelegramMessage, type TelegramRenderedChunk, type TelegramRenderMode } from "./rendering.ts";
 import { type TelegramTarget } from "./target.ts";
-import type { TelegramApiCallOptions, TelegramApiUiAuthorityOptions, TelegramInputRichMessage, TelegramReplyParameters, TelegramSendRichMessageBody, TelegramSentMessage } from "./telegram-api.ts";
+import type { TelegramApiCallOptions, TelegramApiUiAuthorityOptions, TelegramInputRichMessage, TelegramInternalDirectOversizeNoticeIntent, TelegramReplyParameters, TelegramSendRichMessageBody, TelegramSentMessage } from "./telegram-api.ts";
 export { renderTelegramMessage, type TelegramRenderedChunk, type TelegramRenderMode, };
 export declare function renderTelegramMarkdownToHtmlDraft(markdown: string): string;
 export declare const TELEGRAM_RICH_MESSAGE_MAX_CHARS = 32768;
@@ -66,7 +66,7 @@ export interface TelegramReplyDeliveryDeps<TReplyMarkup> {
         message_thread_id?: number;
     }, options?: TelegramApiUiAuthorityOptions) => Promise<unknown>;
 }
-export interface TelegramReplyTargetOptions extends Pick<TelegramApiCallOptions, "assertAuthority"> {
+export interface TelegramReplyTargetOptions extends Pick<TelegramApiCallOptions, "assertAuthority">, TelegramInternalDirectOversizeNoticeIntent {
     target?: TelegramTarget;
     replyToMessageId?: number;
 }

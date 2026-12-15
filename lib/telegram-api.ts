@@ -401,7 +401,50 @@ class TelegramArtifactObserverError extends AggregateError {
   }
 }
 
-export interface TelegramApiCallOptions {
+/** @internal Exact direct private oversize-notice send only; never a generic recovery or diagnostic bypass. */
+export const TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT = Symbol(
+  "telegram.internal.directOversizeNoticeIntent",
+);
+
+/** @internal Narrow marker carried only by the direct oversize-notice send path. */
+export interface TelegramInternalDirectOversizeNoticeIntent {
+  readonly [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]?: true;
+}
+
+function hasTelegramInternalDirectOversizeNoticeIntent(options: unknown): boolean {
+  if (!options || typeof options !== "object") return false;
+  const field = Object.getOwnPropertyDescriptor(
+    options,
+    TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT,
+  );
+  return !!field && "value" in field && field.value === true;
+}
+
+/** @internal Mark one exact direct oversize-notice delivery; never a public bypass. */
+export function withTelegramInternalDirectOversizeNoticeIntent<T extends object>(
+  options: T,
+): T & TelegramInternalDirectOversizeNoticeIntent {
+  return {
+    ...options,
+    [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true,
+  };
+}
+
+/** @internal Carry only an exact own-data marker into a derived options object. */
+export function carryTelegramInternalDirectOversizeNoticeIntent<T extends object>(
+  target: T,
+  source: unknown,
+): T & TelegramInternalDirectOversizeNoticeIntent {
+  return hasTelegramInternalDirectOversizeNoticeIntent(source)
+    ? {
+        ...target,
+        [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true,
+      }
+    : target;
+}
+
+export interface TelegramApiCallOptions
+  extends TelegramInternalDirectOversizeNoticeIntent {
   artifactReservation?: TelegramArtifactReservation;
   /** Local per-call effect authority; independent of source completion and transport ownership. */
   assertAuthority?: () => void;
@@ -867,13 +910,18 @@ export type TelegramApiUiAuthorityOptions = (
 ) & {
   /** @internal Data from this original native edit only, never a publication or execution grant. */
   onNativeEditResult?: (result: unknown) => void;
-};
+} & TelegramInternalDirectOversizeNoticeIntent;
 
 /** @internal Capture callable identity before ownership observations or asynchronous work. */
 export function captureTelegramUiAuthorityOptions(options?: TelegramApiUiAuthorityOptions): TelegramApiUiAuthorityOptions | undefined {
   const authority = options?.assertAuthority, local = options?.assertLocalAuthority;
   if (authority && local) throw new TypeError("UI authority scope must be explicit.");
-  return authority ? { assertAuthority: authority } : local ? { assertLocalAuthority: local } : undefined;
+  const captured = authority ? { assertAuthority: authority } : local ? { assertLocalAuthority: local } : undefined;
+  return captured
+    ? carryTelegramInternalDirectOversizeNoticeIntent(captured, options)
+    : hasTelegramInternalDirectOversizeNoticeIntent(options)
+      ? { [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true }
+      : undefined;
 }
 
 /** The single caller-lifetime fence of a captured UI authority scope, whichever kind it carries. */
@@ -891,7 +939,14 @@ function captureNativeEditObserver(options?: TelegramApiUiAuthorityOptions): ((r
 function telegramUiCallOptions(options?: TelegramApiUiAuthorityOptions): TelegramApiCallOptions | undefined {
   const captured = captureTelegramUiAuthorityOptions(options);
   return captured?.assertLocalAuthority
-    ? { assertAuthority: captured.assertLocalAuthority, maxAttempts: 1, retrySafety: "non-idempotent" }
+    ? carryTelegramInternalDirectOversizeNoticeIntent(
+        {
+          assertAuthority: captured.assertLocalAuthority,
+          maxAttempts: 1,
+          retrySafety: "non-idempotent" as const,
+        },
+        captured,
+      )
     : captured;
 }
 
@@ -2285,7 +2340,11 @@ export function createTelegramBridgeApiRuntime(
     body: Record<string, unknown>,
     options?: TelegramApiCallOptions,
   ): Promise<TResponse> => {
-    const recoverError = deps.captureRequestErrorHandler?.(body);
+    const recoverError =
+      method === "sendMessage" &&
+      hasTelegramInternalDirectOversizeNoticeIntent(options)
+        ? undefined
+        : deps.captureRequestErrorHandler?.(body);
     const chatActionKeys = getChatActionKeys(method, body);
     if (chatActionKeys) {
       const nowMs = now();

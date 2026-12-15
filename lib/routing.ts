@@ -2319,11 +2319,11 @@ export function createTelegramInboundRouteRuntime<
         candidate.target.chatId,
         candidate.messageId,
         TELEGRAM_OVERSIZE_FILE_NOTICE,
-        {
-          parseMode: "HTML",
+        TelegramApi.withTelegramInternalDirectOversizeNoticeIntent({
+          parseMode: "HTML" as const,
           target: candidate.target,
           assertAuthority,
-        },
+        }),
       );
       assertAuthority();
     } catch (noticeError) {

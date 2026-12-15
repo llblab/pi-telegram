@@ -48,6 +48,30 @@ class TelegramArtifactObserverError extends AggregateError {
         super([original, ...secondary], "Artifact observers failed.", { cause: original });
     }
 }
+/** @internal Exact direct private oversize-notice send only; never a generic recovery or diagnostic bypass. */
+export const TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT = Symbol("telegram.internal.directOversizeNoticeIntent");
+function hasTelegramInternalDirectOversizeNoticeIntent(options) {
+    if (!options || typeof options !== "object")
+        return false;
+    const field = Object.getOwnPropertyDescriptor(options, TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT);
+    return !!field && "value" in field && field.value === true;
+}
+/** @internal Mark one exact direct oversize-notice delivery; never a public bypass. */
+export function withTelegramInternalDirectOversizeNoticeIntent(options) {
+    return {
+        ...options,
+        [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true,
+    };
+}
+/** @internal Carry only an exact own-data marker into a derived options object. */
+export function carryTelegramInternalDirectOversizeNoticeIntent(target, source) {
+    return hasTelegramInternalDirectOversizeNoticeIntent(source)
+        ? {
+            ...target,
+            [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true,
+        }
+        : target;
+}
 export class TelegramApiAuthorityError extends Error {
     requestIssued;
     constructor(requestIssued, options) {
@@ -255,7 +279,12 @@ export function captureTelegramUiAuthorityOptions(options) {
     const authority = options?.assertAuthority, local = options?.assertLocalAuthority;
     if (authority && local)
         throw new TypeError("UI authority scope must be explicit.");
-    return authority ? { assertAuthority: authority } : local ? { assertLocalAuthority: local } : undefined;
+    const captured = authority ? { assertAuthority: authority } : local ? { assertLocalAuthority: local } : undefined;
+    return captured
+        ? carryTelegramInternalDirectOversizeNoticeIntent(captured, options)
+        : hasTelegramInternalDirectOversizeNoticeIntent(options)
+            ? { [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]: true }
+            : undefined;
 }
 /** The single caller-lifetime fence of a captured UI authority scope, whichever kind it carries. */
 export function getTelegramUiAuthorityAssertion(options) {
@@ -270,7 +299,11 @@ function captureNativeEditObserver(options) {
 function telegramUiCallOptions(options) {
     const captured = captureTelegramUiAuthorityOptions(options);
     return captured?.assertLocalAuthority
-        ? { assertAuthority: captured.assertLocalAuthority, maxAttempts: 1, retrySafety: "non-idempotent" }
+        ? carryTelegramInternalDirectOversizeNoticeIntent({
+            assertAuthority: captured.assertLocalAuthority,
+            maxAttempts: 1,
+            retrySafety: "non-idempotent",
+        }, captured)
         : captured;
 }
 function sanitizeFileName(name) {
@@ -1151,7 +1184,10 @@ export function createTelegramBridgeApiRuntime(deps) {
         };
     };
     const callRecorded = async (method, body, options) => {
-        const recoverError = deps.captureRequestErrorHandler?.(body);
+        const recoverError = method === "sendMessage" &&
+            hasTelegramInternalDirectOversizeNoticeIntent(options)
+            ? undefined
+            : deps.captureRequestErrorHandler?.(body);
         const chatActionKeys = getChatActionKeys(method, body);
         if (chatActionKeys) {
             const nowMs = now();

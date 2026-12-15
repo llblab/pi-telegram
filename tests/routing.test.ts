@@ -4129,6 +4129,7 @@ import * as Runtime from "../lib/runtime.ts";
 import * as TextGroups from "../lib/text-groups.ts";
 import * as Threads from "../lib/threads.ts";
 import * as ThreadReconciler from "../lib/thread-reconciler.ts";
+import * as CommandTemplates from "../lib/command-templates.ts";
 import * as Sync from "../lib/sync.ts";
 import * as TelegramApi from "../lib/telegram-api.ts";
 import * as Updates from "../lib/updates.ts";
@@ -4998,6 +4999,7 @@ async function withDirectPrivateThreadOversizeNotice(
     getSyncState: () => Sync.TelegramSyncState;
     appendOversizeSource: () => void;
     drain: () => Promise<void>;
+    callOrder: string[];
   }) => Promise<void>,
 ) {
   const dir = await mkdtemp(join(tmpdir(), `pi-telegram-route-oversize-${options.label}-`));
@@ -5050,6 +5052,7 @@ async function withDirectPrivateThreadOversizeNotice(
     });
     const diagnostics: Array<{ category: string; phase: unknown; error: string }> = [];
     const busEvents: Array<{ category: string; phase: unknown; error: string }> = [];
+    const callOrder: string[] = [];
     let syncState = Sync.createUnknownTelegramSyncState();
     const apiRequests: Array<{ method: string; body: Record<string, unknown> }> = [];
     globalThis.fetch = async (url, init) => {
@@ -5062,30 +5065,14 @@ async function withDirectPrivateThreadOversizeNotice(
       });
     };
     restoreHttps = TelegramApi.setTelegramApiHttpsFetchForTesting(globalThis.fetch);
-    const api = TelegramApi.createDefaultTelegramBridgeApiRuntime({
-      getBotToken: () => `123:${botToken}`,
-      recordRuntimeEvent() {},
-    });
-    const rendered = createTelegramRenderedMessageDeliveryRuntime<unknown>({
-      sendMessage: api.sendMessage,
-      editMessage: api.editMessageText,
-      sendRichMessage: api.sendRichMessage,
-    });
-    const harness = createRouteHarness({
-      threadStore: threads,
-      // Production wires routing to the owned lock runtime (lib/extension.ts).
-      getCurrentLeaderEpoch: lock.getOwnedLeaderEpoch,
-      getAdmissionJournalBinding: () => binding,
-      recordRuntimeEvent: (category, error, details) => {
-        diagnostics.push({ category, phase: details?.phase, error: String(error) });
-      },
-      downloadFile: async (fileId) => {
-        assert.equal(fileId, "oversize-document");
-        throw new TelegramApi.TelegramInboundFileSizeLimitError(21_000_000, 20_971_520);
-      },
-      sendTextReply: rendered.sendTextReply,
-    });
-    const staleSettlementErrors: unknown[] = [];
+    // Observe the real store's invalidation transition without replacing its behavior.
+    const invalidateTarget = threads.invalidateTarget;
+    threads.invalidateTarget = async (target, isCurrent, lastSyncError) => {
+      callOrder.push("invalidateTarget:start");
+      const invalidated = await invalidateTarget(target, isCurrent, lastSyncError);
+      callOrder.push(`invalidateTarget:${invalidated}`);
+      return invalidated;
+    };
     const staleRecoveryDeps = {
       topicTargetStore: threads,
       getWorkspaceAdmission: () => ledger,
@@ -5099,8 +5086,58 @@ async function withDirectPrivateThreadOversizeNotice(
         details?: Record<string, unknown>,
       ) => {
         busEvents.push({ category, phase: details?.phase, error: String(error) });
+        callOrder.push(`bus:${String(details?.phase)}`);
       },
     };
+    const api = TelegramApi.createDefaultTelegramBridgeApiRuntime({
+      getBotToken: () => `123:${botToken}`,
+      workspaceAdmission: () => ledger,
+      recordRuntimeEvent(category, error, details) {
+        callOrder.push(`api:${category}:${String(details?.phase ?? details?.method ?? "")}:${String(error)}`);
+      },
+      captureRequestErrorHandler(body) {
+        return Sync.captureTelegramStaleTargetRequestRecovery(body, {
+          ...staleRecoveryDeps,
+          getCurrentLeaderEpoch: lock.getOwnedLeaderEpoch,
+          getSessionGeneration: () => 1,
+          getProfileName: () => undefined,
+          onRecovered: () => {
+            callOrder.push("onRecovered");
+          },
+        });
+      },
+    });
+    const rendered = createTelegramRenderedMessageDeliveryRuntime<unknown>({
+      sendMessage: api.sendMessage,
+      editMessage: api.editMessageText,
+      sendRichMessage: api.sendRichMessage,
+    });
+    const outboundReplyRuntime =
+      OutboundHandlers.createTelegramOutboundTextReplyRuntime({
+        sendTextReply: rendered.sendTextReply,
+        sendMarkdownReply: rendered.sendMarkdownReply,
+        execCommand: CommandTemplates.execCommandTemplate,
+        cwd: "/repo",
+        recordRuntimeEvent(category, error, details) {
+          callOrder.push(`outbound:${category}:${String(details?.phase ?? "")}:${String(error)}`);
+        },
+      });
+    const harness = createRouteHarness({
+      threadStore: threads,
+      // Production wires routing to the owned lock runtime (lib/extension.ts).
+      getCurrentLeaderEpoch: lock.getOwnedLeaderEpoch,
+      getAdmissionJournalBinding: () => binding,
+      recordRuntimeEvent: (category, error, details) => {
+        diagnostics.push({ category, phase: details?.phase, error: String(error) });
+        callOrder.push(`routing:${category}:${String(details?.phase ?? "")}`);
+      },
+      downloadFile: async (fileId) => {
+        assert.equal(fileId, "oversize-document");
+        throw new TelegramApi.TelegramInboundFileSizeLimitError(21_000_000, 20_971_520);
+      },
+      sendTextReply: outboundReplyRuntime.sendTextReply,
+    });
+    const staleSettlementErrors: unknown[] = [];
     worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<
       TestUpdate & Journal.TelegramJournaledUpdate,
       TestContext
@@ -5166,6 +5203,7 @@ async function withDirectPrivateThreadOversizeNotice(
         getSyncState: () => syncState,
         appendOversizeSource,
         drain,
+        callOrder,
       });
     } finally {
       if (worker) await worker.stop();
@@ -5190,9 +5228,25 @@ test("Direct private Thread oversize notice HTTP 400 stale failure never complet
       }),
       { status: 400, headers: { "content-type": "application/json" } },
     ),
-  }, async ({ threads, journal, diagnostics, busEvents, apiRequests, harness, staleSettlementErrors, getSyncState, appendOversizeSource, drain }) => {
+  }, async ({ threads, journal, diagnostics, busEvents, apiRequests, harness, staleSettlementErrors, getSyncState, appendOversizeSource, drain, callOrder }) => {
     appendOversizeSource();
     await drain();
+    const observed = () => JSON.stringify({
+      callOrder,
+      activeTargets: threads.listActiveTargets(),
+      syncObservations: threads.listSyncObservations(),
+      syncState: getSyncState(),
+      busEvents,
+      diagnostics,
+      journal: journal.read().entries.map((entry) => ({
+        updateId: entry.updateId,
+        state: entry.state,
+      })),
+      staleSettlementErrors: staleSettlementErrors.map((error) => ({
+        message: String(error),
+        requestTarget: TelegramApi.getTelegramApiErrorRequestTarget(error),
+      })),
+    });
 
     // Confirm the draft candidate reached the notice send and failed on the exact Bot API rejection.
     const sendMessageCalls = apiRequests.filter(
@@ -5251,7 +5305,7 @@ test("Direct private Thread oversize notice HTTP 400 stale failure never complet
     assert.equal(Threads.isTelegramTopicTargetStaleError(settlementError), false);
 
     // No stale recovery mutated the shared binding, sync state or queue.
-    assert.deepEqual(threads.listActiveTargets(), [{ chatId: 7, threadId: 42 }]);
+    assert.deepEqual(threads.listActiveTargets(), [{ chatId: 7, threadId: 42 }], observed());
     assert.equal(
       threads
         .listSyncObservations()
