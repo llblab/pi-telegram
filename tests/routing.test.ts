@@ -9295,7 +9295,8 @@ type AllCommandScenario = (typeof ALL_COMMAND_SCENARIOS)[keyof typeof ALL_COMMAN
   "visibility-local" | "visibility-follower-ipc-worker" | "visibility-follower-ipc-worker-lost-reply";
 
 function createAllCommandFixture(scenario: AllCommandScenario,
-  { threads, open, path }: Parameters<Parameters<typeof fixture>[0]>[0], journalPath = join(dirname(path), "inbox.json"), expiryClock?: () => number, commandText?: string) {
+  { threads, open, path }: Parameters<Parameters<typeof fixture>[0]>[0], journalPath = join(dirname(path), "inbox.json"), expiryClock?: () => number, commandText?: string,
+  retryPorts?: { scheduleRetry(callback: () => void, delayMs: number): unknown; cancelRetry(handle: unknown): void }) {
   const asFollower = scenario.includes("-follower"), realIpc = scenario.includes("-ipc"), drainRecipient = scenario.includes("-worker"), loseDeliveryReply = scenario.includes("-lost-reply");
   const options = { path: journalPath, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:all" }),
     ...(expiryClock ? { getNowMs: expiryClock } : {}) };
@@ -9496,6 +9497,7 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     onHeldSourcesPrepared, journal: sourceJournal,
     ...(expiryClock ? { getNowMs: expiryClock, spendHistoricalInput: true,
       expireRoutingInput: (source, ctx, signal) => harness.routeRuntime.expireRoutingInput(source, ctx, signal) } : {}),
+    ...(retryPorts ? { scheduleRetry: retryPorts.scheduleRetry, cancelRetry: retryPorts.cancelRetry } : {}),
     ...(reviewHistorical ? { shouldReviewHistoricalInput: (entry, ctx, signal) => harness.routeRuntime.shouldReviewHistoricalInput(entry, ctx, signal) } : {}), getJournalBindingKey: () => bindingKey, hasAuthority: () => true,
     getQueueOwnerIdentity: queuedCommand || commandText !== undefined ? () => ({ instanceId: "old", processId: process.pid,
       processBirthId: `${process.pid}:temp-queue`, sessionGeneration: 1 }) : undefined,
@@ -9893,7 +9895,16 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
       let now = Date.now();
       const scenario = mode === "lost-forward" ? "forward-sibling-follower-ipc-lost-reply" :
         mode === "expiry-delete-unknown" ? "cleanup-delete-fails" : "cancel";
-      const f = createAllCommandFixture(scenario, frame, undefined, () => Math.max(now, Date.now()));
+      const routingTimers: Array<{ callback: () => void; delayMs: number; cancelled: boolean }> = [];
+      const retryPorts = mode === "lost-forward" ? {
+        scheduleRetry(callback: () => void, delayMs: number) {
+          const timer = { callback, delayMs, cancelled: false };
+          routingTimers.push(timer);
+          return timer;
+        },
+        cancelRetry(handle: unknown) { (handle as (typeof routingTimers)[number]).cancelled = true; },
+      } : undefined;
+      const f = createAllCommandFixture(scenario, frame, undefined, () => Math.max(now, Date.now()), undefined, retryPorts);
       let metadataBlocked = mode === "metadata-permanent", metadataAttempts = 0, generation = 1;
       let expiryStore: Threads.TelegramWorkspaceRestore | undefined;
       const mockedCleanup = mode === "metadata-before" || mode === "metadata-permanent" || mode === "expiry-delete-unknown";
@@ -9958,7 +9969,15 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
         }
         now = deadline;
         if (mockedCleanup) testContext.mock.timers.enable({ apis: ["setTimeout"] });
-        f.worker.signal(); await f.worker.waitForDrain();
+        if (mode === "lost-forward") {
+          const timer = routingTimers.findLast(value => !value.cancelled);
+          assert.ok(timer, "The worker scheduled the armed journal deadline timer");
+          assert.ok(timer.delayMs > 0, "The armed journal deadline is in the future");
+          timer.callback(); // Natural armed journal deadline wake; no explicit worker signal.
+        } else {
+          f.worker.signal();
+        }
+        await f.worker.waitForDrain();
         if (mockedCleanup) testContext.mock.timers.tick(1000);
         await f.harness.routeRuntime.waitForRestoreSettlement();
         if (mode === "metadata-before" || mode === "metadata-permanent") {
@@ -10011,6 +10030,12 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
         await f.click(route); await f.click(cancel);
         assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false, "Old buttons never revive the expired input");
         assert.deepEqual(f.recipientJournal.read().entries, recipientBefore, "Recipient acceptance survives donor expiry");
+        if (mode === "lost-forward") {
+          assert.deepEqual(f.admittedIds, [123], "Expiry and old controls never replay the accepted forward");
+          assert.deepEqual(f.deletions(), [{ method: "deleteForumTopic", body: { chat_id: 7, message_thread_id: 55 } }],
+            "Protections permit exactly one donor-tab cleanup");
+          assert.deepEqual(f.store.listTemporaryThreads(), [], "The expired donor tab retires once");
+        }
       } finally { await f.stop(); }
     }, mode === "lost-forward" ? "follower" : "leader");
   });
@@ -10362,6 +10387,312 @@ for (const fault of ["none", "transport-lost", "delete-false", "delete-throws", 
       assert.equal(threads.listWorkspaceBindings().some(binding => binding.target.threadId === request.target.threadId), true);
       assert.deepEqual(await harness.routeRuntime.forgetPreviousWorld(input, () => () => true), { forgotten: 0, deleted: 0 });
       assert.equal(calls.length, protectedSource ? 0 : 1, "blocked, failed or unknown deletion is never retried");
+    });
+  });
+}
+
+const startupTarget = { chatId: 7, threadId: 55 };
+const startupBindingKey = "same-instance-startup-journal";
+const startupSeedingAuthority: Threads.TelegramWorkspaceRestoreAuthority = {
+  executor: { instanceId: "same-runtime", leaderEpoch: "epoch" },
+  operatorUserId: 7,
+  isCurrent: () => true,
+};
+
+type RecordedDeletion = { method: string; body: Record<string, unknown>; options: unknown };
+type StartupCase = {
+  readonly name: string;
+  readonly token: string;
+  readonly deleted: boolean;
+  readonly secondInput?: boolean;
+  readonly issueCleanup?: boolean;
+};
+
+const startupCases: readonly StartupCase[] = [
+  { name: "a fully forwarded completed temporary tab", token: "d", deleted: true },
+  { name: "partial input completion", token: "e", deleted: false, secondInput: true },
+  { name: "already-issued unknown deletion", token: "f", deleted: false, issueCleanup: true },
+];
+
+function createStartupHarness(
+  threads: Threads.TelegramTopicTargetStore,
+  store: Threads.TelegramWorkspaceRestore,
+  deletions: RecordedDeletion[],
+  inspectSources: () => readonly number[] | undefined = () => [],
+  journalBindingKey = startupBindingKey,
+) {
+  let generation = 1;
+  const harness = createRouteHarness({
+    threadStore: threads, instanceId: "same-runtime", getCurrentLeaderEpoch: () => "epoch",
+    getAdmissionJournalBinding: () => journalBindingKey, getSessionGeneration: () => generation,
+    isContextActive: () => true, hasWorkspaceRestoreAuthority: () => true,
+    getWorkspaceRestoreStore: () => store,
+    runWorkspaceOperation: async (_input, operation) => operation(),
+    inspectTemporaryThreadSources: inspectSources, inspectRestoreSourceAbandonment: () => undefined,
+    inspectRoutingInputGroupExpiry: () => undefined, temporaryThreadCleanupDelayMs: 0,
+    async callApi(method, body, options) {
+      deletions.push({ method, body: structuredClone(body as Record<string, unknown>), options });
+      return true as never;
+    },
+  });
+  return { harness, replaceSession: () => { generation = 2; } };
+}
+
+function seedStartupCase(store: Threads.TelegramWorkspaceRestore, scenario: StartupCase,
+  authority: Threads.TelegramWorkspaceRestoreAuthority = startupSeedingAuthority) {
+  const group = { journalBindingKey: startupBindingKey, updateIds: [123] };
+  const reserved = store.reserveTemporaryThread(
+    { journalBindingKey: startupBindingKey, updateId: 123 }, scenario.token.repeat(32), authority,
+  );
+  assert.equal(reserved?.reserved, true);
+  let entry = store.acknowledgeTemporaryThread(reserved!.entry, startupTarget, authority);
+  assert.ok(entry);
+  if (scenario.secondInput) {
+    entry = store.recordTemporaryThreadInput(
+      entry!, { journalBindingKey: startupBindingKey, updateIds: [124] }, authority,
+    );
+    assert.ok(entry);
+  }
+  const issued = store.recordTemporaryThreadForwardIssued(entry!, group, authority);
+  assert.ok(issued);
+  const completed = store.recordTemporaryThreadInputCompletion(issued!, group, authority);
+  assert.ok(completed);
+  assert.deepEqual(
+    [completed!.phase, completed!.forwardProtocol, completed!.target, completed!.forwardedInputs,
+      completed!.completedInputs, Threads.getTelegramTemporaryThreadInputs(completed!).length],
+    ["created", "one-shot-v1", startupTarget, [group], [group], scenario.secondInput ? 2 : 1],
+  );
+  if (scenario.secondInput) {
+    assert.equal(Threads.isTelegramTemporaryThreadFullyResolved(completed!), false);
+    return completed!;
+  }
+  if (!scenario.issueCleanup) {
+    assert.equal(completed!.cleanupIssued, undefined);
+    assert.equal(Threads.isTelegramTemporaryThreadForwardResolved(completed!), true);
+    assert.equal(Threads.isTelegramTemporaryThreadFullyResolved(completed!), true);
+    return completed!;
+  }
+  const cleanup = store.issueTemporaryThreadCleanup(completed!, authority);
+  assert.equal(cleanup?.issued, true);
+  assert.equal(cleanup!.entry.cleanupIssued, true);
+  assert.equal(Threads.isTelegramTemporaryThreadFullyResolved(cleanup!.entry), true);
+  return cleanup!.entry;
+}
+
+for (const scenario of startupCases) {
+  for (const mode of ["startup", "settlement-wake"] as const) {
+    test(`Same-instance startup ${scenario.deleted ? "cleans" : "retains"} ${scenario.name} (${mode})`, async () => {
+      await fixture(async frame => {
+        const expected = seedStartupCase(frame.store, scenario);
+        assert.deepEqual(frame.store.listTemporaryThreads(), [expected]);
+        const deletions: RecordedDeletion[] = [];
+        const { harness, replaceSession } = createStartupHarness(frame.threads, frame.store, deletions);
+        replaceSession();
+        const ctx = { cwd: "/repo" };
+        if (mode === "startup") {
+          await harness.routeRuntime.forgetPreviousWorld(
+            { ctx, journalBindingKey: startupBindingKey, signal: new AbortController().signal, isCurrent: () => true },
+            () => () => true,
+          );
+          // Startup itself must recover cleanup; no session or delivery wake is synthesized.
+        } else {
+          // Control: a real settlement wake makes an otherwise-missed case eligible.
+          harness.routeRuntime.onDeliverySettled(ctx);
+        }
+        await harness.routeRuntime.waitForRestoreSettlement();
+        const deletes = () => deletions.filter(call => call.method === "deleteForumTopic");
+        const expectedDeletes = scenario.deleted ? 1 : 0, expectedTemporary = scenario.deleted ? [] : [expected];
+        assert.equal(deletes().length, expectedDeletes, JSON.stringify({
+          mode, deletions, events: harness.events, temporary: frame.store.listTemporaryThreads(),
+        }));
+        if (scenario.deleted) {
+          assert.deepEqual(deletes()[0]!.body, { chat_id: startupTarget.chatId, message_thread_id: startupTarget.threadId });
+          const options = deletes()[0]!.options as {
+            maxAttempts?: number; retrySafety?: string; assertAuthority?: unknown;
+          };
+          assert.deepEqual(
+            [options.maxAttempts, options.retrySafety, typeof options.assertAuthority],
+            [1, "non-idempotent", "function"],
+          );
+        }
+        assert.deepEqual(frame.store.listTemporaryThreads(), expectedTemporary, scenario.deleted
+          ? "deterministic cleanup retires the exact temporary frame"
+          : "negative cleanup control must not forget the retained record");
+        // Later settlement wakes cannot issue another delete or forget a retained record.
+        harness.routeRuntime.onSessionSettled(ctx);
+        harness.routeRuntime.onDeliverySettled(ctx);
+        await harness.routeRuntime.waitForRestoreSettlement();
+        assert.equal(deletes().length, expectedDeletes, JSON.stringify({ mode, deletions }));
+        assert.deepEqual(
+          frame.store.listTemporaryThreads(), expectedTemporary,
+          "later settlement wake must preserve the temporary-frame outcome",
+        );
+      });
+    });
+  }
+}
+
+test("Full process restart retains unissued previous-instance cleanup metadata until automatic settlement retry clears census", async () => {
+  await fixture(async frame => {
+    const previous: Threads.TelegramWorkspaceRestoreAuthority = {
+      executor: { instanceId: "previous-runtime", leaderEpoch: "old" }, operatorUserId: 7, isCurrent: () => true,
+    };
+    const expected = seedStartupCase(frame.store, startupCases[0]!, previous);
+    assert.equal(expected.cleanupIssued, undefined);
+    assert.deepEqual(frame.store.listTemporaryThreads(), [expected]);
+    const deletions: RecordedDeletion[] = [];
+    let censusBlocked = true, blockedChecks = 0;
+    const { harness, replaceSession } = createStartupHarness(frame.threads, frame.store, deletions,
+      () => {
+        if (censusBlocked) blockedChecks++;
+        return censusBlocked ? undefined : [];
+      });
+    replaceSession();
+    const ctx = { cwd: "/repo" };
+    await harness.routeRuntime.forgetPreviousWorld(
+      { ctx, journalBindingKey: startupBindingKey, signal: new AbortController().signal,
+        isCurrent: () => true, routingSourceIds: [] },
+      () => () => true,
+    );
+    for (const started = Date.now(); blockedChecks === 0 && Date.now() - started < 3000;)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(blockedChecks > 0, "The initial cleanup attempt must actually observe the blocked census");
+    await harness.routeRuntime.waitForRestoreSettlement();
+    const deletes = () => deletions.filter(call => call.method === "deleteForumTopic");
+    assert.equal(deletes().length, 0, JSON.stringify({ deletions, events: harness.events }));
+    const retained = frame.store.listTemporaryThreads();
+    assert.equal(retained.length, 1,
+      "Blocked census keeps previous-instance temporary metadata instead of forgetting it");
+    assert.deepEqual(
+      [retained[0]!.token, retained[0]!.target, retained[0]!.completedInputs, retained[0]!.forwardedInputs,
+        retained[0]!.cleanupIssued],
+      [expected.token, expected.target, expected.completedInputs, expected.forwardedInputs, undefined],
+      "Blocked census keeps the exact unissued Forward-resolved frame and cannot issue cleanup authority",
+    );
+    censusBlocked = false;
+    // No settlement wake or callback click: the existing cleanup retry must reobserve the cleared census.
+    for (const started = Date.now(); deletes().length === 0 && Date.now() - started < 3000;)
+      await new Promise(resolve => setTimeout(resolve, 20));
+    await harness.routeRuntime.waitForRestoreSettlement();
+    assert.deepEqual(deletions.map(call => call.method), ["deleteForumTopic"],
+      "Automatic retry deletes the temporary tab only and never replays the completed Forward");
+    assert.deepEqual(deletes()[0]!.body, { chat_id: startupTarget.chatId, message_thread_id: startupTarget.threadId });
+    const options = deletes()[0]!.options as { maxAttempts?: number; retrySafety?: string; assertAuthority?: unknown };
+    assert.deepEqual([options.maxAttempts, options.retrySafety, typeof options.assertAuthority],
+      [1, "non-idempotent", "function"]);
+    assert.deepEqual(frame.store.listTemporaryThreads(), [], "Confirmed deletion retires the retained temporary frame");
+    harness.routeRuntime.onSessionSettled(ctx);
+    harness.routeRuntime.onDeliverySettled(ctx);
+    await harness.routeRuntime.waitForRestoreSettlement();
+    assert.equal(deletes().length, 1, "Later settlement wakes cannot repeat the delete or replay the Forward");
+    assert.deepEqual(frame.store.listTemporaryThreads(), []);
+  });
+});
+
+test("New-world startup automatically retries a rejected temporary-thread admission without a wake or extra tap", async testContext => {
+  await fixture(async frame => {
+    const previous: Threads.TelegramWorkspaceRestoreAuthority = {
+      executor: { instanceId: "previous-runtime", leaderEpoch: "old" }, operatorUserId: 7, isCurrent: () => true,
+    };
+    const expected = seedStartupCase(frame.store, startupCases[0]!, previous);
+    assert.equal(expected.cleanupIssued, undefined);
+    assert.deepEqual(frame.store.listTemporaryThreads(), [expected]);
+    const deletions: RecordedDeletion[] = [];
+    const { harness, replaceSession } = createStartupHarness(frame.threads, frame.store, deletions);
+    let temporaryAdmissions = 0, temporaryCallbacks = 0;
+    harness.routingDeps.runWorkspaceOperation = async (input, operation) => {
+      const temporaryCleanup = input.operationKind === "workspace.temporary-thread";
+      if (temporaryCleanup) {
+        temporaryAdmissions++;
+        if (temporaryAdmissions === 1)
+          throw new Error("fixture temporary-thread admission rejected before callback");
+      }
+      if (temporaryCleanup) temporaryCallbacks++;
+      return operation();
+    };
+    replaceSession();
+    const ctx = { cwd: "/repo" };
+    testContext.mock.timers.enable({ apis: ["setTimeout"] });
+    await harness.routeRuntime.forgetPreviousWorld(
+      { ctx, journalBindingKey: startupBindingKey, signal: new AbortController().signal,
+        isCurrent: () => true, routingSourceIds: [] },
+      () => () => true,
+    );
+    testContext.mock.timers.tick(1);
+    await harness.routeRuntime.waitForRestoreSettlement();
+    assert.equal(temporaryAdmissions, 1, "Startup scheduled the first cleanup admission attempt");
+    assert.equal(temporaryCallbacks, 0, "The rejected admission must fail before entering its callback");
+    assert.equal(deletions.length, 0, "Rejected admission must not issue any early transport");
+    const retained = frame.store.listTemporaryThreads();
+    assert.deepEqual(
+      [retained.length, retained[0]?.token, retained[0]?.target, retained[0]?.completedInputs,
+        retained[0]?.forwardedInputs, retained[0]?.cleanupIssued],
+      [1, expected.token, expected.target, expected.completedInputs, expected.forwardedInputs, undefined],
+      "Rejected admission retains the exact unissued Forward-resolved frame",
+    );
+    // No settlement wake or callback tap: the bounded cleanup retry must perform the one deletion automatically.
+    testContext.mock.timers.tick(60_000);
+    await harness.routeRuntime.waitForRestoreSettlement();
+    assert.equal(temporaryAdmissions, 2, "The rejected first admission must schedule an automatic retry");
+    assert.equal(temporaryCallbacks, 1, "Only the admitted retry may enter the cleanup callback");
+    assert.deepEqual(deletions.map(call => call.method), ["deleteForumTopic"],
+      "The admitted retry deletes the temporary tab once and never replays the completed Forward");
+    assert.deepEqual(deletions[0]!.body, { chat_id: startupTarget.chatId, message_thread_id: startupTarget.threadId });
+    const options = deletions[0]!.options as { maxAttempts?: number; retrySafety?: string; assertAuthority?: unknown };
+    assert.deepEqual([options.maxAttempts, options.retrySafety, typeof options.assertAuthority],
+      [1, "non-idempotent", "function"]);
+    assert.deepEqual(frame.store.listTemporaryThreads(), [], "Confirmed deletion retires the retained temporary frame");
+    harness.routeRuntime.onSessionSettled(ctx);
+    harness.routeRuntime.onDeliverySettled(ctx);
+    testContext.mock.timers.tick(120_000);
+    await harness.routeRuntime.waitForRestoreSettlement();
+    assert.equal(deletions.length, 1, "Later wakes or elapsed time cannot repeat the deletion");
+    assert.deepEqual(frame.store.listTemporaryThreads(), []);
+  });
+});
+
+for (const routingPhase of ["waiting", "selected"] as const) {
+  test(`New-world restart preserves previous-instance temporary metadata held by ${routingPhase} routing source`, async () => {
+    await fixture(async frame => {
+      const options = { path: join(dirname(frame.path), `held-${routingPhase}.json`),
+        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture:held-previous" }) };
+      const journal = Journal.createTelegramUpdateJournalStore(options);
+      const journalBindingKey = Journal.createTelegramUpdateJournalBindingKey(options);
+      journal.appendBatch([{ update_id: 123, message: { message_id: 12, chat: { id: 7, type: "private" },
+        from: { id: 7, is_bot: false }, text: "held source" } }]);
+      const armed = journal.routingInputs!.arm({ entries: journal.read().entries,
+        journalBindingKey, operatorUserId: 7, publishedAtMs: Date.now(), isCurrent: () => true });
+      if (routingPhase === "selected")
+        assert.equal(journal.routingInputs!.select({ entries: armed, journalBindingKey,
+          operatorUserId: 7, isCurrent: () => true }).issued, true);
+      assert.equal(journal.read().entries[0]?.routingInput?.phase, routingPhase);
+      const routingSourceIds = journal.read().entries.filter(entry => entry.routingInput)
+        .map(entry => entry.updateId);
+      const previous: Threads.TelegramWorkspaceRestoreAuthority = {
+        executor: { instanceId: "previous-runtime", leaderEpoch: "old" }, operatorUserId: 7, isCurrent: () => true,
+      };
+      const group = { journalBindingKey, updateIds: [123] };
+      const reserved = frame.store.reserveTemporaryThread(
+        { journalBindingKey, updateId: 123 }, "a".repeat(32), previous,
+      );
+      assert.equal(reserved?.reserved, true);
+      const expected = frame.store.acknowledgeTemporaryThread(reserved!.entry, startupTarget, previous)!;
+      assert.equal(Threads.isTelegramTemporaryThreadForwardResolved(expected), false);
+      const deletions: RecordedDeletion[] = [];
+      const { harness, replaceSession } = createStartupHarness(
+        frame.threads, frame.store, deletions, () => [], journalBindingKey,
+      );
+      replaceSession();
+      const result = await harness.routeRuntime.forgetPreviousWorld({
+        ctx: { cwd: "/repo" }, journalBindingKey, signal: new AbortController().signal,
+        isCurrent: () => true, routingSourceIds,
+      }, () => () => true);
+      await harness.routeRuntime.waitForRestoreSettlement();
+      assert.deepEqual(result, { forgotten: 0, deleted: 0 });
+      assert.deepEqual(frame.store.listTemporaryThreads(), [expected],
+        "Held routing source preserves the exact previous-instance temporary metadata");
+      assert.deepEqual(Threads.getTelegramTemporaryThreadInputs(expected), [group]);
+      assert.deepEqual(deletions, [], "Held routing source suppresses disposable-tab deletion");
     });
   });
 }
@@ -11526,23 +11857,65 @@ for (const consumed of ["forward", "expiry"] as const) {
     async () => {
     await fixture(async frame => {
       let now = Date.now();
+      const routingTimers: Array<{ callback: () => void; delayMs: number; cancelled: boolean }> = [];
       const f = consumed !== "expiry" ? createAllCommandFixture(consumed, frame)
-        : createAllCommandFixture("cancel", frame, undefined, () => Math.max(now, Date.now()));
+        : createAllCommandFixture("cancel", frame, undefined, () => Math.max(now, Date.now()), undefined, {
+          scheduleRetry(callback, delayMs) {
+            const timer = { callback, delayMs, cancelled: false };
+            routingTimers.push(timer);
+            return timer;
+          },
+          cancelRetry(handle) { (handle as (typeof routingTimers)[number]).cancelled = true; },
+        });
       const removedFromAll: Array<[number, number]> = [];
+      const cleanupCalls: Array<{ method: string; body: Record<string, unknown>; options: Record<string, unknown> }> = [];
+      const originalCallApi = f.harness.routingDeps.callApi!;
       f.harness = f.createHarness({ temporaryThreadCleanupDelayMs: 100,
-        async deleteMessage(chatId: number, messageId: number) { removedFromAll.push([chatId, messageId]); } });
+        async deleteMessage(chatId: number, messageId: number) { removedFromAll.push([chatId, messageId]); },
+        async callApi<TResponse>(method: string, body: Record<string, unknown>, options?: Parameters<typeof originalCallApi>[2]) {
+          if (method === "deleteForumTopic") cleanupCalls.push({ method, body: structuredClone(body), options: {
+            maxAttempts: options?.maxAttempts,
+            retrySafety: options?.retrySafety,
+            assertAuthority: typeof options?.assertAuthority,
+            withRequestIssuance: typeof options?.withRequestIssuance,
+          } });
+          return originalCallApi<TResponse>(method, body, options);
+        } });
       try {
         await f.start();
         assert.deepEqual(removedFromAll, [[7, 12]], "a waiting command already moved into its tab");
         if (consumed === "forward") await f.click(f.routeOf(0), 501);
         else {
-          now = f.journal.read().entries.find(entry => entry.updateId === 123)!.routingInput!.expiresAtMs;
-          f.worker.signal(); await f.worker.waitForDrain();
+          const original = f.journal.read().entries.find(entry => entry.updateId === 123)!;
+          const deadline = original.routingInput!.expiresAtMs;
+          assert.deepEqual(f.deletions(), [], "Expiry has not occurred before its deadline timer");
+          assert.deepEqual(f.store.listTemporaryThreads().map(entry => entry.target), [{ chatId: 7, threadId: 55 }]);
+          const timer = routingTimers.findLast(value => !value.cancelled);
+          assert.ok(timer, "The worker scheduled a routing deadline timer");
+          assert.ok(timer.delayMs > 0, "The scheduled deadline is in the future");
+          now = deadline;
+          timer.callback(); // Natural scheduled worker wake; no explicit signal or callback tap.
+          await f.worker.waitForDrain();
           await f.harness.routeRuntime.waitForRestoreSettlement();
         }
         assert.equal(f.journal.read().entries.some(entry => entry.updateId === 123), false, JSON.stringify(f.harness.events));
         // The original left All when the tab opened; Forward deletes only its chooser. Each goes once.
         assert.deepEqual(removedFromAll, consumed === "expiry" ? [[7, 12]] : [[7, 12], [7, 501]], JSON.stringify(f.harness.events));
+        if (consumed === "expiry") {
+          assert.deepEqual(f.deletions(), [{ method: "deleteForumTopic", body: { chat_id: 7, message_thread_id: 55 } }],
+            JSON.stringify({ events: f.harness.events, apiCalls: f.apiCalls }));
+          assert.deepEqual(cleanupCalls, [{ method: "deleteForumTopic", body: { chat_id: 7, message_thread_id: 55 }, options: {
+            maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: "function", withRequestIssuance: "function",
+          } }], "Expiry cleanup is one-shot and bounded");
+          assert.deepEqual(f.store.listTemporaryThreads(), [], "The expired temporary tab retires after the cleanup timer");
+          assert.ok(f.journal.routingInputs!.inspectExpiry(123), "The expired source left only its durable expiry evidence");
+          f.harness.routeRuntime.onSessionSettled({ cwd: "/repo" });
+          f.harness.routeRuntime.onDeliverySettled({ cwd: "/repo" });
+          await f.harness.routeRuntime.waitForRestoreSettlement();
+          assert.equal(f.deletions().length, 1, "Later settlement wakes cannot issue another delete");
+          assert.equal(cleanupCalls.length, 1);
+          assert.deepEqual(f.store.listTemporaryThreads(), []);
+        }
       } finally { await f.stop(); }
     });
   });
@@ -12024,6 +12397,307 @@ for (const outcome of ["drained", "drain-wakeup", "replacement-drain", "album", 
         assert.equal(f.admittedIds.length, outcome === "album" ? 2 : 1);
         if (outcome === "new-input") assert.equal(f.journal.read().entries.find(entry => entry.updateId === 150)?.state, "pending");
       } finally { await f.stop(); }
+    }, "follower");
+  });
+}
+
+for (const toastFailure of ["none", "answer-rejected"] as const) {
+  test(`Successful follower prompt reroute reschedules temporary cleanup after retried chooser dismissal (${toastFailure})`, async () => {
+    await fixture(async frame => {
+      const f = createAllCommandFixture("visibility-follower-ipc-worker", frame);
+      let chooserDeleteAttempts = 0, answerRejections = 0, sentAnswers = 0, censusReads = 0;
+      const base = f.harness.routingDeps;
+      f.harness = f.createHarness({
+        inspectTemporaryThreadSources(...args) {
+          censusReads++;
+          const recipient = f.recipientJournal.read().entries;
+          return recipient.length ? recipient.map(entry => entry.updateId) : base.inspectTemporaryThreadSources!(...args);
+        },
+        async deleteMessage(_chatId, messageId) {
+          if (messageId === 501 && ++chooserDeleteAttempts === 1)
+            throw new Error("fixture chooser delete transport failure");
+        },
+      });
+      const answerCallbackQuery = f.harness.routingDeps.answerCallbackQuery;
+      f.harness.routingDeps.answerCallbackQuery = async (id, text) => {
+        if (text === "Sent") {
+          sentAnswers++;
+          if (toastFailure === "answer-rejected" && sentAnswers === 2) {
+            answerRejections++;
+            throw new Error("fixture callback answer transport failure");
+          }
+        }
+        return answerCallbackQuery(id, text);
+      };
+      try {
+        await f.start(visibilityUpdates("text"));
+        assert.equal(f.choosers.length, 1);
+        const route = f.routeOf(0);
+        await f.click(route);
+        await f.settleUntil(() =>
+          censusReads > 0 &&
+          f.journal.read().entries.length === 0 &&
+          f.store.listTemporaryThreads()[0]?.completedInputs?.length === 1 &&
+          f.recipientJournal.read().entries.every(entry => entry.state === "queued") &&
+          f.followerHarness!.telegramQueueStore.getQueuedItems().length === 1);
+        assert.deepEqual(f.admittedIds, [123]);
+        assert.equal(f.harness.events.filter(event => event === "answer:Sent").length, 1);
+        assert.equal(f.harness.events.some(event => event.includes("tap again to clear the menu")), false,
+          "An accepted temporary Forward answers plain Sent when its chooser dismissal fails");
+        const publication = f.apiCalls.filter(call => ["forwardMessage", "forwardMessages"].includes(call.method) &&
+          call.body.message_thread_id === 10);
+        assert.deepEqual(publication, [{ method: "forwardMessage", body: {
+          chat_id: 7, message_thread_id: 10, from_chat_id: 7, disable_notification: true, message_id: 900 } }]);
+        const followerTurn = f.followerHarness!.telegramQueueStore.getQueuedItems()[0]!;
+        assert.ok(followerTurn.kind === "prompt");
+        assert.deepEqual(followerTurn.target, { chatId: 7, threadId: 10 });
+        assert.equal(followerTurn.replyToMessageId, 1000, "The queued input anchors on the confirmed destination copy");
+        assert.deepEqual(followerTurn.sourceMessageIds, [1000]);
+        const recipientMessage = f.recipientJournal.read().entries[0]!.update.message as TestMessage;
+        assert.equal(recipientMessage.message_id, 1000);
+        assert.equal(recipientMessage.message_thread_id, 10);
+        assert.deepEqual(f.deletions(), [], "The first reroute cannot delete before its chooser is cleared");
+        assert.notEqual(f.store.listTemporaryThreads()[0]?.cleanupIssued, true);
+        // The operator's retry clears the chooser before recipient custody is handed off.
+        const readsBeforeRetry = censusReads;
+        await f.click(route);
+        assert.equal(chooserDeleteAttempts, 2);
+        assert.equal(f.harness.events.filter(event => event === "answer:Sent").length,
+          toastFailure === "answer-rejected" ? 1 : 2,
+          "Only the retried dismissal succeeds unless the answer port rejects the second toast");
+        if (toastFailure === "answer-rejected") assert.equal(answerRejections, 1, "The answer port rejected the second Sent toast");
+        await f.settleUntil(() => censusReads > readsBeforeRetry);
+        assert.equal(f.recipientJournal.read().entries.length, 1);
+        assert.equal(f.recipientJournal.read().entries[0]!.state, "queued");
+        assert.equal(f.followerHarness!.telegramQueueStore.getQueuedItems().length, 1);
+        assert.deepEqual(f.deletions(), [], "The retried chooser cannot delete while recipient protection still holds");
+        assert.notEqual(f.store.listTemporaryThreads()[0]?.cleanupIssued, true);
+        await f.handOffFollowerQueuedInput();
+        assert.deepEqual(f.recipientJournal.read().entries, []);
+        assert.deepEqual(f.followerHarness!.telegramQueueStore.getQueuedItems(), []);
+        await f.settleUntil(() => f.deletions().length === 1);
+        assert.deepEqual(f.deletions(), [{ method: "deleteForumTopic", body: {
+          chat_id: 7, message_thread_id: 55 } }], JSON.stringify(f.harness.events));
+        assert.deepEqual(f.store.listTemporaryThreads(), []);
+        f.harness.routeRuntime.onSessionSettled({ cwd: "/repo" });
+        f.harness.routeRuntime.onDeliverySettled({ cwd: "/repo" });
+        await f.harness.routeRuntime.waitForRestoreSettlement();
+        assert.equal(f.deletions().length, 1, "Later settlement wakes cannot issue another delete");
+        assert.deepEqual(f.admittedIds, [123], "The retried chooser never forwards or admits again");
+        assert.equal(f.apiCalls.filter(call => ["forwardMessage", "forwardMessages"].includes(call.method) &&
+          call.body.message_thread_id === 10).length, 1);
+        assert.equal(answerRejections, toastFailure === "answer-rejected" ? 1 : 0);
+        assert.equal(sentAnswers, 2, "Both failed and retried dismissal toasts use plain Sent");
+      } finally { await f.stop(); }
+    }, "follower");
+  });
+}
+
+for (const retainedAllOriginal of [false, true] as const) {
+  test(`Successful follower prompt reroute cleans its temporary tab automatically without a second tap (${retainedAllOriginal ? "initial All copy failure" : "normal"})`, async () => {
+    await fixture(async frame => {
+      const f = createAllCommandFixture("visibility-follower-ipc-worker", frame);
+      f.forwardFails = retainedAllOriginal;
+      let chooserDeleteAttempts = 0, censusReads = 0, destinationForwards = 0;
+      const deletedMessages: Array<[number, number]> = [];
+      const originalDeleted = () => deletedMessages.some(([chatId, messageId]) => chatId === 7 && messageId === 12);
+      const base = f.harness.routingDeps;
+      f.harness = f.createHarness({
+        temporaryThreadCleanupDelayMs: 50,
+        async callApi(method, body, options) {
+          const destinationForward = method === "forwardMessage" && body.message_thread_id === 10;
+          if (destinationForward && retainedAllOriginal)
+            assert.equal(originalDeleted(), false, "The retained All original waits for successful destination publication");
+          const result = await base.callApi!(method, body, options);
+          if (destinationForward) {
+            destinationForwards++;
+            if (retainedAllOriginal)
+              assert.equal(originalDeleted(), false,
+                "The retained All original is not deleted before destination publication succeeds");
+          }
+          return result as never;
+        },
+        inspectTemporaryThreadSources(...args) {
+          censusReads++;
+          const recipient = f.recipientJournal.read().entries;
+          return recipient.length ? recipient.map(entry => entry.updateId) : base.inspectTemporaryThreadSources!(...args);
+        },
+        async deleteMessage(chatId, messageId) {
+          deletedMessages.push([chatId, messageId]);
+          if (messageId === 501 && ++chooserDeleteAttempts === 1)
+            throw new Error("fixture chooser delete transport failure");
+        },
+      });
+      try {
+        await f.start(visibilityUpdates("text"));
+        assert.equal(f.choosers.length, 1);
+        assert.deepEqual(deletedMessages, retainedAllOriginal ? [] : [[7, 12]],
+          retainedAllOriginal
+            ? "Failed initial All-to-temporary copy leaves the original for the operator"
+            : "Confirmed initial copy moves the All original into the temporary tab");
+        const route = f.routeOf(0);
+        await f.click(route);
+        await f.settleUntil(() =>
+          censusReads > 0 &&
+          f.journal.read().entries.length === 0 &&
+          f.store.listTemporaryThreads()[0]?.completedInputs?.length === 1 &&
+          f.recipientJournal.read().entries.every(entry => entry.state === "queued") &&
+          f.followerHarness!.telegramQueueStore.getQueuedItems().length === 1);
+        assert.deepEqual(f.admittedIds, [123]);
+        assert.equal(destinationForwards, 1, "Final Forward succeeds from the retained original or its tab copy");
+        assert.equal(chooserDeleteAttempts, 1);
+        assert.equal(f.harness.events.filter(event => event === "answer:Sent").length, 1);
+        assert.equal(f.harness.events.some(event => event.includes("tap again to clear the menu")), false,
+          "An accepted temporary Forward answers plain Sent when its chooser dismissal fails");
+        assert.deepEqual(f.apiCalls.filter(call => ["forwardMessage", "forwardMessages"].includes(call.method) &&
+          call.body.message_thread_id === 10), [{ method: "forwardMessage", body: {
+          chat_id: 7, message_thread_id: 10, from_chat_id: 7, disable_notification: true,
+          message_id: retainedAllOriginal ? 12 : 900 } }]);
+        const followerTurn = f.followerHarness!.telegramQueueStore.getQueuedItems()[0]!;
+        assert.ok(followerTurn.kind === "prompt");
+        assert.deepEqual(followerTurn.target, { chatId: 7, threadId: 10 });
+        assert.equal(followerTurn.replyToMessageId, 1000, "The queued input anchors on the confirmed destination copy");
+        assert.deepEqual(followerTurn.sourceMessageIds, [1000]);
+        assert.deepEqual(f.deletions(), [], "A failed chooser dismissal cannot delete during the reroute");
+        assert.notEqual(f.store.listTemporaryThreads()[0]?.cleanupIssued, true);
+        await f.handOffFollowerQueuedInput();
+        assert.deepEqual(f.recipientJournal.read().entries, []);
+        assert.deepEqual(f.followerHarness!.telegramQueueStore.getQueuedItems(), []);
+        // The retained finalizing chooser has no second tap. No session or delivery wake is synthesized either;
+        // production's bounded temporary-thread timer must observe the real recipient handoff and retire the tab.
+        assert.deepEqual(f.deletions(), [], "Settling recipient work alone does not delete synchronously");
+        await f.settleUntil(() => f.deletions().length === 1 &&
+          (!retainedAllOriginal || originalDeleted()));
+        assert.deepEqual(f.deletions(), [{ method: "deleteForumTopic", body: {
+          chat_id: 7, message_thread_id: 55 } }],
+        JSON.stringify({ diagnose: f.diagnose(), deletedMessages, chooserDeleteAttempts }));
+        assert.deepEqual(deletedMessages.map(([chatId, messageId]) => `${chatId}:${messageId}`).sort(),
+          ["7:12", "7:501"], "Exact All-original and failed-chooser cleanup without a second tap");
+        assert.equal(deletedMessages.filter(([, messageId]) => messageId === 501).length, 1,
+          "No extra chooser dismissal tap was sent");
+        assert.deepEqual(f.store.listTemporaryThreads(), []);
+        assert.deepEqual(f.admittedIds, [123], "Automatic cleanup never forwards or admits the input again");
+        assert.equal(f.apiCalls.filter(call => ["forwardMessage", "forwardMessages"].includes(call.method) &&
+          call.body.message_thread_id === 10).length, 1);
+        const expiredAnswer = `answer:${ThreadReroute.TELEGRAM_ROUTING_CHOICE_EXPIRED}`;
+        const expiredAnswersBefore = f.harness.events.filter(event => event === expiredAnswer).length;
+        const callbackUpdateBefore = f.callbackId, deletedMessagesBefore = deletedMessages.length;
+        await f.click(route);
+        assert.equal(f.callbackId, callbackUpdateBefore + 1, "The retired chooser replay must use a fresh callback update");
+        assert.equal(f.harness.events.filter(event => event === expiredAnswer).length, expiredAnswersBefore + 1,
+          "The old callback reaches spent pending-map retirement and answers expired");
+        assert.equal(f.harness.events.filter(event => event.startsWith("answer:")).at(-1), expiredAnswer);
+        assert.equal(deletedMessages.length, deletedMessagesBefore, "The retired chooser sends no extra dismissal");
+        assert.equal(chooserDeleteAttempts, 1, "No extra chooser delete follows the expired old callback");
+        assert.equal(f.deletions().length, 1, "No extra deleteForumTopic follows the expired old callback");
+        assert.deepEqual(f.admittedIds, [123], "The expired old callback admits nothing again");
+        assert.deepEqual(f.recipientJournal.read().entries, []);
+        assert.deepEqual(f.followerHarness!.telegramQueueStore.getQueuedItems(), []);
+        assert.equal(f.apiCalls.filter(call => ["forwardMessage", "forwardMessages"].includes(call.method) &&
+          call.body.message_thread_id === 10).length, 1);
+        assert.deepEqual(f.store.listTemporaryThreads(), []);
+      } finally { await f.stop(); }
+    }, "follower");
+  });
+}
+
+for (const generationChange of [false, true] as const) {
+  test(`Retained All-original album Forward cleans its gated originals exactly once (${generationChange ? "generation change" : "normal"})`, async () => {
+    await fixture(async frame => {
+      const f = createAllCommandFixture("visibility-follower-ipc-worker", frame);
+      f.forwardFails = true;
+      let generation = 1, destinationForwards = 0;
+      const deleteAttempts: Array<[number, number]> = [];
+      const originalIds = [12, 13];
+      const allOriginals = () => deleteAttempts.map(([, messageId]) => messageId).filter(messageId => originalIds.includes(messageId));
+      let gatedOriginal: number | undefined;
+      let chooserDeletedWhileGated = false;
+      let firstDeleteAdmitted: number[] = [], firstDeleteRecipient: number[] = [], firstDeleteForwards = -1;
+      let destinationOriginals: number[] = [];
+      const firstDeleteEntered = Promise.withResolvers<void>();
+      const chooserDismissed = Promise.withResolvers<void>();
+      const releaseFirstDelete = Promise.withResolvers<void>();
+      const answerSent = Promise.withResolvers<void>();
+      const base = f.harness.routingDeps;
+      const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+      f.harness = f.createHarness({
+        getSessionGeneration: () => generation,
+        inspectTemporaryThreadSources(...args) {
+          const recipient = f.recipientJournal.read().entries;
+          return recipient.length ? recipient.map(entry => entry.updateId) : base.inspectTemporaryThreadSources!(...args);
+        },
+        async callApi(method, body, options) {
+          const destinationForward = ["forwardMessage", "forwardMessages"].includes(method) && body.message_thread_id === 10;
+          if (destinationForward) destinationOriginals.push(...allOriginals());
+          const result = await base.callApi!(method, body, options);
+          if (destinationForward) {
+            destinationForwards++;
+            destinationOriginals.push(...allOriginals());
+          }
+          return result as never;
+        },
+        async deleteMessage(chatId, messageId) {
+          deleteAttempts.push([chatId, messageId]);
+          if (originalIds.includes(messageId) && gatedOriginal === undefined) {
+            gatedOriginal = messageId;
+            firstDeleteAdmitted = [...f.admittedIds].sort((left, right) => left - right);
+            firstDeleteRecipient = f.recipientJournal.read().entries.map(entry => entry.updateId).sort((left, right) => left - right);
+            firstDeleteForwards = destinationForwards;
+            firstDeleteEntered.resolve();
+            await releaseFirstDelete.promise;
+            return;
+          }
+          if (messageId === 501) {
+            chooserDeletedWhileGated = gatedOriginal !== undefined;
+            chooserDismissed.resolve();
+          }
+        },
+      });
+      const answerCallbackQuery = f.harness.routingDeps.answerCallbackQuery;
+      f.harness.routingDeps.answerCallbackQuery = async (id, text) => {
+        await answerCallbackQuery(id, text);
+        if (text === "Sent") answerSent.resolve();
+      };
+      try {
+        await f.start(visibilityUpdates("album"));
+        await f.sleep(1250); await f.worker.waitForDrain();
+        assert.equal(f.choosers.length, 1);
+        assert.deepEqual(allOriginals(), [], "Failed initial All-to-temporary album copy retains both originals");
+        const routing = f.click(f.routeOf(0));
+        await firstDeleteEntered.promise;
+        await chooserDismissed.promise;
+        await answerSent.promise;
+        await flush();
+        assert.equal(gatedOriginal, 12, "The first retained All original is the one gated");
+        assert.equal(chooserDeletedWhileGated, true, "The chooser is dismissed while the first All delete is gated");
+        assert.deepEqual(firstDeleteAdmitted, [123, 124], "Destination accepts both album members before deletion");
+        assert.deepEqual(firstDeleteRecipient, [123, 124], "Recipient journal holds both accepted album members before deletion");
+        assert.equal(firstDeleteForwards, 1, "Destination publication is accepted before deletion");
+        assert.deepEqual(destinationOriginals, [], "No retained All original is deleted during destination publication");
+        assert.deepEqual(allOriginals(), [12], "Finalize-fallback ran while the first deletion was still gated without issuing the second");
+        if (generationChange) generation++;
+        releaseFirstDelete.resolve();
+        await routing;
+        await flush();
+        const expectedOriginals = generationChange ? [12] : [12, 13];
+        assert.deepEqual(allOriginals(), expectedOriginals, generationChange
+          ? "A generation change while gated prevents the second original deletion even through finalize fallback"
+          : "Both retained originals are deleted exactly once after the gate releases");
+        assert.deepEqual(deleteAttempts.map(([chatId, messageId]) => `${chatId}:${messageId}`).sort(),
+          [...expectedOriginals.map(messageId => `7:${messageId}`), "7:501"].sort(),
+          "Only the retained originals and the chooser are deleted, once each");
+        assert.equal(destinationForwards, 1, "The album destination Forward is issued once");
+        assert.deepEqual(f.apiCalls.filter(call => ["forwardMessage", "forwardMessages"].includes(call.method) &&
+          call.body.message_thread_id === 10), [{ method: "forwardMessages", body: {
+          chat_id: 7, message_thread_id: 10, from_chat_id: 7, disable_notification: true, message_ids: [12, 13],
+        } }], "Destination publication uses the retained All originals once");
+        assert.deepEqual([...f.admittedIds].sort((left, right) => left - right), [123, 124],
+          "Accepted album members are never redispatched");
+        assert.deepEqual(f.journal.read().entries, [], "Donor sources settle only after accepted destination publication");
+      } finally {
+        releaseFirstDelete.resolve();
+        await f.stop();
+      }
     }, "follower");
   });
 }
@@ -14285,7 +14959,7 @@ test(`Native quit handles busy instances only after exact source removal (Thread
   harness.routingDeps.hasPendingMessages = () => true;
   harness.routingDeps.editInteractiveMessage = async (_chat, _message, html, _mode, keyboard, callOptions) => {
     callOptions?.assertAuthority?.();
-    assert.equal(html, choice === "yes" ? "<b>🚪 Quit requested.</b>" : "<b>🚫 Quit cancelled.</b>");
+    assert.equal(html, choice === "yes" ? "<b>🚪 Pi is shutting down.</b>" : "<b>🚫 Quit cancelled.</b>");
     assert.deepEqual(keyboard, { inline_keyboard: [] });
     assert.ok(journal.read().entries.some(row => row.updateId === 200));
     events.push("feedback");

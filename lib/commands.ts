@@ -2900,7 +2900,7 @@ export function handleTelegramQuitConfirmationCallback<TContext>(
       return;
     }
     await perform(() => deps.editInteractiveMessage(chatId, messageId,
-      action === "cancel" ? "<b>🚫 Quit cancelled.</b>" : "<b>🚪 Quit requested.</b>",
+      action === "cancel" ? "<b>🚫 Quit cancelled.</b>" : "<b>🚪 Pi is shutting down.</b>",
       "html", { inline_keyboard: [] }));
     await perform(() => deps.answerCallbackQuery(query.id));
     if (action === "confirm") await perform(async () => { requestQuit!(); });

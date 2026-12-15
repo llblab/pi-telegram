@@ -559,6 +559,74 @@ type PendingReroutePhase =
   /** `retainRecord`: a live rebind's chooser-scoped command reference outlives its deleted menu. */
   | { kind: "finalizing"; message: string; retainRecord?: true };
 
+function isSameTelegramTarget(
+  left: { chatId: number; threadId?: number } | undefined,
+  right: { chatId: number; threadId?: number } | undefined,
+): boolean {
+  return !!left && !!right && left.chatId === right.chatId &&
+    left.threadId === right.threadId;
+}
+
+/** Spent chooser facts shared by automatic tab cleanup and its Forward failure toast. */
+function isSpentTemporaryRerouteChooser<TMessage extends TelegramRoutedMessage>(
+  pending: PendingUnboundReroute<TMessage>,
+  entry: Threads.TelegramTemporaryThreadEntry,
+  target: Queue.TelegramQueueTarget,
+): boolean {
+  const temporary = pending.temporaryThread;
+  return (
+    pending.phase.kind === "finalizing" &&
+    pending.phase.retainRecord !== true &&
+    pending.messages.length === 0 &&
+    (pending.allTabCopies?.length ?? 0) === 0 &&
+    !!temporary &&
+    temporary.token === entry.token &&
+    isDeepStrictEqual(temporary.source, entry.source) &&
+    isSameTelegramTarget(temporary.target, entry.target) &&
+    isSameTelegramTarget(entry.target, target) &&
+    isSameTelegramTarget(pending.sourceTarget, target)
+  );
+}
+
+/** A spent chooser stops protecting its exact tab once every source is Forward-resolved and nothing remains. */
+function isSpentFinalizingTemporaryReroute<TMessage extends TelegramRoutedMessage>(
+  pending: PendingUnboundReroute<TMessage>,
+  entry: Threads.TelegramTemporaryThreadEntry,
+  target: Queue.TelegramQueueTarget,
+): boolean {
+  return (
+    isSpentTemporaryRerouteChooser(pending, entry, target) &&
+    Threads.isTelegramTemporaryThreadForwardResolved(entry)
+  );
+}
+
+/** Accepted one-shot Forward on this exact temporary tab will auto-remove its spent chooser when completion arrives. */
+function isAutoCleanupEligibleTemporaryForward<TMessage extends TelegramRoutedMessage>(
+  pending: PendingUnboundReroute<TMessage>,
+  entry: Threads.TelegramTemporaryThreadEntry | undefined,
+): boolean {
+  if (
+    !entry ||
+    entry.phase !== "created" ||
+    entry.cleanupIssued ||
+    entry.forwardProtocol !== "one-shot-v1" ||
+    !isSpentTemporaryRerouteChooser(pending, entry, pending.sourceTarget)
+  )
+    return false;
+  const copies = pending.rerouteCopies;
+  if (!copies) return false;
+  const sourceUpdateIds = [...copies.bySourceUpdateId.keys()];
+  return (
+    sourceUpdateIds.length > 0 &&
+    !!entry.forwardedInputs?.some(
+      (issued) =>
+        issued.journalBindingKey === entry.source.journalBindingKey &&
+        issued.updateIds.length === sourceUpdateIds.length &&
+        sourceUpdateIds.every((id) => issued.updateIds.includes(id)),
+    )
+  );
+}
+
 interface TelegramTemporaryThreadCleanupContext<
   TContext,
   TMessage extends TelegramRoutedMessage,
@@ -569,10 +637,14 @@ interface TelegramTemporaryThreadCleanupContext<
     extra?: () => boolean,
   ) => TemporaryThreadAuthority | undefined;
   readonly deps: TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext>;
-  readonly hasPendingRerouteForTarget: (
+  readonly hasPendingRerouteForTemporaryCleanup: (
     target: Queue.TelegramQueueTarget,
-    own?: (pending: PendingUnboundReroute<TMessage>) => boolean,
+    entry: Threads.TelegramTemporaryThreadEntry,
   ) => boolean;
+  readonly retireSpentTemporaryReroutes: (
+    entry: Threads.TelegramTemporaryThreadEntry,
+    target: Queue.TelegramQueueTarget,
+  ) => void;
   readonly isRerouteTargetProtected: (
     target: Queue.TelegramQueueTarget,
     ownTemporary?: Threads.TelegramTemporaryThreadEntry,
@@ -601,7 +673,8 @@ function createTelegramTemporaryThreadCleanup<
   const {
     captureTemporaryThreadAuthority,
     deps,
-    hasPendingRerouteForTarget,
+    hasPendingRerouteForTemporaryCleanup,
+    retireSpentTemporaryReroutes,
     isRerouteTargetProtected,
     closeReroutedUnboundTopic,
     cancelTemporaryThreadCleanup,
@@ -652,7 +725,7 @@ function createTelegramTemporaryThreadCleanup<
         native?.chatId === target.chatId && native.threadId === target.threadId && native.messageId === original.messageId && native.sourceSha256 === original.sourceSha256;
     });
     const current = () => {
-      if (!lost) lost = !(base() && originalsCurrent() && !hasPendingRerouteForTarget(target) &&
+      if (!lost) lost = !(base() && originalsCurrent() && !hasPendingRerouteForTemporaryCleanup(target, entry) &&
         !isRerouteTargetProtected(target, entry) && base());
       return !lost;
     };
@@ -772,7 +845,7 @@ function createTelegramTemporaryThreadCleanup<
         }
         if (
           !Threads.isTelegramTemporaryThreadFullyResolved(entry) ||
-          hasPendingRerouteForTarget(target)
+          hasPendingRerouteForTemporaryCleanup(target, entry)
         )
           return;
         const cancelled = entry.cancelledInputs ?? [];
@@ -825,11 +898,26 @@ function createTelegramTemporaryThreadCleanup<
         const deleted = await closeReroutedUnboundTopic(target, undefined, assertCurrent, issuedEntry,
           issued.withdrawUnsent ? () => { unsentSourceVeto = true; } : undefined);
         if (!cap.isCurrent()) return;
-        if (deleted) store.retireTemporaryThread(issuedEntry, cap.authority);
-        else if (unsentSourceVeto) issued.withdrawUnsent?.();
+        if (deleted) {
+          const retired = store.retireTemporaryThread(issuedEntry, cap.authority);
+          if (retired?.phase === "created" && retired.target)
+            retireSpentTemporaryReroutes(retired, retired.target);
+        } else if (unsentSourceVeto) issued.withdrawUnsent?.();
       },
     );
   };
+  const isRetainedCreatedTemporaryCleanupEligible = (
+    retained: Threads.TelegramTemporaryThreadEntry | undefined,
+    cap: TemporaryThreadAuthority,
+  ): boolean =>
+    retained?.phase === "created" &&
+    !!retained.target &&
+    !retained.cleanupIssued &&
+    retained.operatorUserId === cap.operatorUserId &&
+    retained.source.journalBindingKey === cap.journalBindingKey &&
+    Threads.isTelegramTemporaryThreadFullyResolved(retained) &&
+    cap.isCurrent() &&
+    cap.store.inspectTemporaryThreadTarget(retained, cap.authority)?.kind === "temporary";
   const queueTemporaryThreadCleanup = (
     token: string,
     cap: TemporaryThreadAuthority,
@@ -867,9 +955,7 @@ function createTelegramTemporaryThreadCleanup<
           reportRetained(retained);
           // A follower ACK can precede recipient receipt disposal. Reobserve a protected, unissued tab;
           // elapsed time never grants deletion, and an issued/unknown delete can never enter this path.
-          if (retained?.phase === "created" && !retained.cleanupIssued &&
-            Threads.isTelegramTemporaryThreadFullyResolved(retained) &&
-            cap.store.inspectTemporaryThreadTarget(retained, cap.authority)?.kind === "temporary" && cap.isCurrent())
+          if (isRetainedCreatedTemporaryCleanupEligible(retained, cap))
             queueTemporaryThreadCleanup(token, cap, 1000, reconcileExpiry, true);
           else if (retained?.phase === "orphan-cancelled" && !retained.cleanupIssued && retained.orphanCancellation &&
             retained.orphanCancellation.sessionGeneration === cap.generation &&
@@ -888,7 +974,9 @@ function createTelegramTemporaryThreadCleanup<
               .listTemporaryThreads()
               .find((value) => value.token === token);
             reportRetained(retained);
-            if (retained && !retained.cleanupIssued && (reconcileExpiry || retained.phase === "orphan-cancelled") && cap.isCurrent())
+            if (retained && !retained.cleanupIssued &&
+              (reconcileExpiry || retained.phase === "orphan-cancelled" ||
+                isRetainedCreatedTemporaryCleanupEligible(retained, cap)) && cap.isCurrent())
               queueTemporaryThreadCleanup(token, cap, 60_000, reconcileExpiry, true);
           } catch {
             /* Unknown grant state never licenses a retry. */
@@ -912,8 +1000,7 @@ function createTelegramTemporaryThreadCleanup<
     if (
       !cap ||
       !deps.runWorkspaceOperation ||
-      target.threadId === undefined ||
-      hasPendingRerouteForTarget(target)
+      target.threadId === undefined
     )
       return;
     let entry: Threads.TelegramTemporaryThreadEntry | undefined;
@@ -940,6 +1027,7 @@ function createTelegramTemporaryThreadCleanup<
       return;
     if (entry.phase === "orphan-cancelled" && (!entry.orphanCancellation || entry.orphanCancellation.sessionGeneration !== cap.generation ||
       entry.orphanCancellation.executor.instanceId !== cap.authority.executor.instanceId)) return;
+    if (hasPendingRerouteForTemporaryCleanup(target, entry)) return;
     if (
       !reconcileExpiry &&
       !Threads.isTelegramTemporaryThreadFullyResolved(entry)
@@ -1199,22 +1287,35 @@ function createTelegramHistoricalRoutingInput<
           if (!cap.isCurrent()) return;
           const self = cap.authority.executor.instanceId;
           const entries = cap.store.listTemporaryThreads();
-          const preserved = entries
-            .filter(
-              (entry) =>
-                entry.operatorUserId === cap.operatorUserId &&
-                entry.phase === "created" &&
-                cap.store.inspectTemporaryThreadTarget(entry, cap.authority)
-                  ?.kind === "temporary" &&
-                Threads.getTelegramTemporaryThreadInputs(entry).some(
-                  (source) =>
-                    source.journalBindingKey === journalBindingKey &&
-                    source.updateIds.some((id) =>
-                      input.routingSourceIds?.includes(id),
-                    ),
-                ),
-            )
-            .map((entry) => entry.token);
+          const preserved: string[] = [];
+          const previousInstanceCleanup = new Set<string>();
+          for (const entry of entries) {
+            const heldByRoutingSource =
+              entry.operatorUserId === cap.operatorUserId &&
+              entry.phase === "created" &&
+              cap.store.inspectTemporaryThreadTarget(entry, cap.authority)
+                ?.kind === "temporary" &&
+              Threads.getTelegramTemporaryThreadInputs(entry).some(
+                (source) =>
+                  source.journalBindingKey === journalBindingKey &&
+                  source.updateIds.some((id) =>
+                    input.routingSourceIds?.includes(id),
+                  ),
+              );
+            const previousInstanceForwardResolved =
+              entry.operatorUserId === cap.operatorUserId &&
+              entry.executor.instanceId !== self &&
+              entry.source.journalBindingKey === journalBindingKey &&
+              entry.phase === "created" &&
+              !entry.cleanupIssued &&
+              Threads.isTelegramTemporaryThreadForwardResolved(entry) &&
+              cap.store.inspectTemporaryThreadTarget(entry, cap.authority)
+                ?.kind === "temporary";
+            if (heldByRoutingSource || previousInstanceForwardResolved)
+              preserved.push(entry.token);
+            if (previousInstanceForwardResolved)
+              previousInstanceCleanup.add(entry.token);
+          }
           const disposable = entries.flatMap((entry) =>
             entry.operatorUserId === cap.operatorUserId &&
             !preserved.includes(entry.token) &&
@@ -1307,8 +1408,16 @@ function createTelegramHistoricalRoutingInput<
               Threads.getTelegramTemporaryThreadInputs(entry).some(
                 (group) => !!deps.inspectRoutingInputGroupExpiry?.(group),
               )
-            )
+            ) {
               scheduleTemporaryThreadCleanup(entry.target, ctx, true);
+              continue;
+            }
+            if (
+              Threads.isTelegramTemporaryThreadForwardResolved(entry) &&
+              (entry.executor.instanceId === self ||
+                previousInstanceCleanup.has(entry.token))
+            )
+              scheduleTemporaryThreadCleanup(entry.target, ctx);
           }
         },
       );
@@ -2725,6 +2834,12 @@ interface TelegramRerouteForwardingContext<
     assertExecutionCurrent?: () => void,
   ) => Promise<boolean>;
   readonly removePendingReroute: (id: string) => void;
+  readonly scheduleTemporaryThreadCleanup: (
+    target: Queue.TelegramQueueTarget,
+    ctx: TContext,
+    reconcileExpiry?: boolean,
+    reportCancellationOutcome?: boolean,
+  ) => void;
   readonly deps: TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext>;
   readonly deleteAllTabCopies: (
     pending: PendingUnboundReroute<TMessage>,
@@ -2762,6 +2877,7 @@ function createTelegramRerouteForwarding<
     promptEnqueue,
     dismissRerouteChooserMessage,
     removePendingReroute,
+    scheduleTemporaryThreadCleanup,
     deps,
     deleteAllTabCopies,
     findCreatedTemporaryThread,
@@ -2793,6 +2909,7 @@ function createTelegramRerouteForwarding<
     pending: PendingUnboundReroute<TMessage>,
     query: TCallbackQuery,
     successMessage: string,
+    ctx: TContext,
     assertExecutionCurrent = Updates.createTelegramUpdateExecutionFenceGuard(
       query,
     ),
@@ -2807,7 +2924,11 @@ function createTelegramRerouteForwarding<
     if (dismissed) {
       // A retained record no longer matches any chooser, so a late duplicate tap reads as expired.
       if (retainRecord) pending.chooserMessageId = undefined;
-      else removePendingReroute(rerouteId);
+      else {
+        removePendingReroute(rerouteId);
+        // Exact chooser removal releases the pending-reroute veto; schedule before ancillary effects can fail.
+        scheduleTemporaryThreadCleanup(pending.sourceTarget, ctx);
+      }
       await deps.answerCallbackQuery(query.id, successMessage);
       await deleteAllTabCopies(pending);
       return;
@@ -2817,9 +2938,18 @@ function createTelegramRerouteForwarding<
       message: successMessage,
       ...(retainRecord ? { retainRecord: true as const } : {}),
     };
+    const autoCleanupToast =
+      successMessage === "Sent" &&
+      isAutoCleanupEligibleTemporaryForward(
+        pending,
+        findCreatedTemporaryThread(pending.sourceTarget),
+      );
+    if (!retainRecord) scheduleTemporaryThreadCleanup(pending.sourceTarget, ctx);
     await deps.answerCallbackQuery(
       query.id,
-      `${successMessage}; tap again to clear the menu`,
+      autoCleanupToast
+        ? successMessage
+        : `${successMessage}; tap again to clear the menu`,
     );
   };
   const isTemporaryThreadForwardIssued = (
@@ -3934,6 +4064,24 @@ export function createTelegramThreadRerouteRuntime<
     target: Queue.TelegramQueueTarget,
     own: Threads.TelegramTemporaryThreadEntry,
   ): boolean => hasPendingRerouteForTarget(target, isOwnTemporaryChooser(own));
+  const hasPendingRerouteForTemporaryCleanup = (
+    target: Queue.TelegramQueueTarget,
+    entry: Threads.TelegramTemporaryThreadEntry,
+  ): boolean =>
+    [...pendingUnboundReroutes.values()].some(
+      (pending) =>
+        isSameTelegramTarget(pending.sourceTarget, target) &&
+        !isSpentFinalizingTemporaryReroute(pending, entry, target),
+    );
+  const retireSpentTemporaryReroutes = (
+    entry: Threads.TelegramTemporaryThreadEntry,
+    target: Queue.TelegramQueueTarget,
+  ): void => {
+    for (const [id, pending] of pendingUnboundReroutes) {
+      if (isSpentFinalizingTemporaryReroute(pending, entry, target))
+        removePendingReroute(id);
+    }
+  };
   const getTemporaryThreadSourceScope = (frame: Threads.TelegramTemporaryThreadEntry): TelegramTemporaryThreadSourceScope | undefined => {
     if (!frame.target) return undefined;
     const ownInputs = Threads.getTelegramTemporaryThreadInputs(frame);
@@ -4247,6 +4395,32 @@ export function createTelegramThreadRerouteRuntime<
     pendingUnboundReroutes,
     deleteAllTabCopies,
   });
+  const temporaryCleanupTimers = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; settle: () => void }
+  >();
+  const cancelTemporaryThreadCleanup = (token: string): void => {
+    const scheduled = temporaryCleanupTimers.get(token);
+    if (!scheduled) return;
+    clearTimeout(scheduled.timer);
+    temporaryCleanupTimers.delete(token);
+    scheduled.settle();
+  };
+  const {
+    scheduleTemporaryThreadCleanup,
+    wakeTemporaryThreadCleanup,
+    runTemporaryThreadCleanup,
+  } = createTelegramTemporaryThreadCleanup<TContext, TMessage, TCallbackQuery>({
+    captureTemporaryThreadAuthority,
+    deps,
+    hasPendingRerouteForTemporaryCleanup,
+    retireSpentTemporaryReroutes,
+    isRerouteTargetProtected,
+    closeReroutedUnboundTopic,
+    cancelTemporaryThreadCleanup,
+    temporaryCleanupTimers,
+    restoreSettlementTasks,
+  });
   const {
     finalizePendingReroute,
     isTemporaryThreadForwardIssued,
@@ -4259,6 +4433,7 @@ export function createTelegramThreadRerouteRuntime<
     promptEnqueue,
     dismissRerouteChooserMessage,
     removePendingReroute,
+    scheduleTemporaryThreadCleanup,
     deps,
     deleteAllTabCopies,
     findCreatedTemporaryThread,
@@ -4267,17 +4442,6 @@ export function createTelegramThreadRerouteRuntime<
     cloneTelegramMessagesForThread,
     isTemporaryReroute,
   });
-  const temporaryCleanupTimers = new Map<
-    string,
-    { timer: ReturnType<typeof setTimeout>; settle: () => void }
-  >();
-  const cancelTemporaryThreadCleanup = (token: string): void => {
-    const scheduled = temporaryCleanupTimers.get(token);
-    if (!scheduled) return;
-    clearTimeout(scheduled.timer);
-    temporaryCleanupTimers.delete(token);
-    scheduled.settle();
-  };
   const {
     sendAllTabTemporaryInputChooser,
     implicitThreadCreations,
@@ -4297,20 +4461,6 @@ export function createTelegramThreadRerouteRuntime<
     moveAllTabSourceIntoTab,
     removePendingReroute,
     reportHeldRoutingInput,
-  });
-  const {
-    scheduleTemporaryThreadCleanup,
-    wakeTemporaryThreadCleanup,
-    runTemporaryThreadCleanup,
-  } = createTelegramTemporaryThreadCleanup<TContext, TMessage, TCallbackQuery>({
-    captureTemporaryThreadAuthority,
-    deps,
-    hasPendingRerouteForTarget,
-    isRerouteTargetProtected,
-    closeReroutedUnboundTopic,
-    cancelTemporaryThreadCleanup,
-    temporaryCleanupTimers,
-    restoreSettlementTasks,
   });
   // Reuse the one timer per tab for body-free metadata retries. Future retry timers do not join settlement waits;
   // only their running attempt does. A retained grant is never eligible for a recheck.
@@ -4774,6 +4924,7 @@ export function createTelegramThreadRerouteRuntime<
         pending,
         query,
         pending.phase.message,
+        ctx,
         assertExecutionCurrent,
         pending.phase.retainRecord === true,
       );
@@ -4811,6 +4962,7 @@ export function createTelegramThreadRerouteRuntime<
         pending,
         query,
         "Tab closed",
+        ctx,
         assertExecutionCurrent,
       );
       return true;
@@ -4874,9 +5026,7 @@ export function createTelegramThreadRerouteRuntime<
         );
         return true;
       }
-      await finalizePendingReroute(parsed.rerouteId, pending, query, "Sent");
-      if (sourceTarget && isTemporaryTabTarget(sourceTarget))
-        scheduleTemporaryThreadCleanup(sourceTarget, ctx);
+      await finalizePendingReroute(parsed.rerouteId, pending, query, "Sent", ctx);
       return true;
     };
     if (parsed.useNewSlot && !sourceTarget) {
@@ -5131,6 +5281,7 @@ export function createTelegramThreadRerouteRuntime<
         commandDetail
           ? `Command source disposal confirmed; ${cleanupResult ? `${cleanupResult}; delivery and follow-on effects remain independent` : commandDetail}`
           : `Input queued in the rebound Thread; ${cleanupResult ?? "old-Thread cleanup is scheduled, not confirmed"}`,
+        ctx,
         assertExecutionCurrent,
         true,
       );
@@ -5142,6 +5293,24 @@ export function createTelegramThreadRerouteRuntime<
     }
     if (!(await selectPendingDestination())) return true;
     let assertRerouteCurrent = assertExecutionCurrent;
+    // An accepted temporary Forward leaves no copy in All; consume once without delaying or vetoing chooser cleanup.
+    const consumeAllTabCopiesAfterAcceptedForward = (): void => {
+      if (!isTemporaryReroute(pending) || !pending.rerouteCopies) return;
+      const isCurrent = (): boolean => {
+        try {
+          assertRerouteCurrent();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      if (!isCurrent()) return;
+      void deleteAllTabCopies(pending, isCurrent).catch((error) => {
+        deps.recordRuntimeEvent?.("routing", error, {
+          phase: "all-tab-source-delete",
+        });
+      });
+    };
     if (isTemporaryReroute(pending)) {
       const confirmed = await publishPendingRerouteCopies(pending, record, ctx, assertExecutionCurrent,
         !!record.instanceId && record.instanceId !== currentInstanceId && !isCurrentLeaderRecord);
@@ -5175,6 +5344,7 @@ export function createTelegramThreadRerouteRuntime<
         );
         return true;
       }
+      consumeAllTabCopiesAfterAcceptedForward();
       return completeRoutedReroute();
     }
     // Local handlers and queue admission consume the same one-time group grant as follower forwarding.
@@ -5209,6 +5379,7 @@ export function createTelegramThreadRerouteRuntime<
     }
     assertRerouteCurrent();
     pending.messages = [];
+    consumeAllTabCopiesAfterAcceptedForward();
     return completeRoutedReroute();
   };
   const executeUnboundRerouteCallback = async (

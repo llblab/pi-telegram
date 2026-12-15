@@ -8840,6 +8840,44 @@ for (const scenario of ["temporary", "bound", "creating", "stale-frame", "owner-
   });
 }
 
+test("New-world forgetting retains created issued Forward cleanup and still forgets unissued tabs", async () => {
+  await fixture(async ({ store, open, auth, path }) => {
+    const target = { chatId: 7, threadId: 55 };
+    let entry = store.acknowledgeTemporaryThread(
+      store.reserveTemporaryThread(temporarySource, temporaryToken, auth)!.entry,
+      target,
+      auth,
+    )!;
+    const group = getTelegramTemporaryThreadInputs(entry)[0]!;
+    entry = store.recordTemporaryThreadForwardIssued(entry, group, auth)!;
+    entry = store.recordTemporaryThreadInputCompletion(entry, group, auth)!;
+    assert.equal(isTelegramTemporaryThreadFullyResolved(entry), true);
+    const issued = store.issueTemporaryThreadCleanup(entry, auth)!;
+    assert.equal(issued.issued, true);
+    assert.equal(issued.entry.cleanupIssued, true);
+    const unissued = store.acknowledgeTemporaryThread(
+      store.reserveTemporaryThread({ journalBindingKey: "cold", updateId: 301 }, "b".repeat(32), auth)!.entry,
+      { chatId: 7, threadId: 56 },
+      auth,
+    )!;
+    const cold = createTelegramTopicTargetStore({ path, getNowMs: () => 1000 });
+    await cold.load();
+    const restarted = open({ threadStore: cold });
+    assert.deepEqual(restarted.listTemporaryThreads(), [issued.entry, unissued]);
+    const successor = { executor: { instanceId: "successor", leaderEpoch: "new" }, operatorUserId: 7, isCurrent: () => true };
+    const forgotten = restarted.forgetPreviousWorld(successor)!;
+    assert.deepEqual(forgotten.temporaryThreads, [unissued], "Normal unissued previous-world forgetting is unchanged");
+    assert.deepEqual(restarted.listTemporaryThreads(), [issued.entry], "Issued Forward cleanup survives restart instead of reopening deletion");
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).workspaceRestore.temporaryThreads, [issued.entry],
+      "Retained issuance stays canonical");
+    assert.deepEqual(restarted.inspectTemporaryThreadTarget(issued.entry, successor), { kind: "unknown" });
+    assert.equal(restarted.issueTemporaryThreadCleanup(issued.entry, successor), undefined);
+    const adopted = restarted.adoptTemporaryThread(issued.entry, successor)!;
+    assert.equal(adopted.cleanupIssued, true);
+    assert.equal(restarted.issueTemporaryThreadCleanup(adopted, successor), undefined, "Adoption never renews delete authority");
+  });
+});
+
 test("New-world forgetting removes only this operator's previous-instance state atomically", async () => {
   await fixture(async ({ store, request, auth }) => {
     const successor = { executor: { instanceId: "successor", leaderEpoch: "new" }, operatorUserId: 7, isCurrent: () => true };
