@@ -585,6 +585,12 @@ export declare class TelegramInboundFileSizeLimitError extends Error {
     constructor(sizeBytes: number, maxBytes: number);
 }
 export declare function isTelegramInboundFileSizeLimitError(error: unknown): error is TelegramInboundFileSizeLimitError;
+/** Telegram refused getFile because its cloud-side file exceeds the Bot API download limit. */
+export declare class TelegramCloudFileTooBigError extends Error {
+    readonly kind: "cloud-file-too-big";
+    constructor();
+}
+export declare function isTelegramCloudFileTooBigError(error: unknown): error is TelegramCloudFileTooBigError;
 export declare function getTelegramApiErrorRequestTarget(error: unknown): {
     chatId: number;
     threadId: number;

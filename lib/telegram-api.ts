@@ -1127,21 +1127,31 @@ export function isTelegramApiCommitUnknownError(
   return error instanceof TelegramApiCommitUnknownError;
 }
 
+interface TelegramApiStructuredRejection {
+  readonly method: string;
+  readonly httpStatus: number;
+  readonly errorCode: number;
+  readonly description: string;
+}
+
 class TelegramApiHttpError extends Error {
   readonly status: number | undefined;
   readonly retryAfterSeconds: number | undefined;
   readonly rejectedRequestMethod: string | undefined;
+  readonly structuredRejection: TelegramApiStructuredRejection | undefined;
   requestTarget?: { chatId: number; threadId: number };
   constructor(
     message: string,
     status: number | undefined,
     retryAfterSeconds: number | undefined,
     rejectedRequestMethod?: string,
+    structuredRejection?: TelegramApiStructuredRejection,
   ) {
     super(message);
     this.status = status;
     this.retryAfterSeconds = retryAfterSeconds;
     this.rejectedRequestMethod = rejectedRequestMethod;
+    this.structuredRejection = structuredRejection;
   }
 }
 
@@ -1209,6 +1219,27 @@ export function isTelegramInboundFileSizeLimitError(
     (typeof error === "object" &&
       error !== null &&
       (error as { kind?: unknown }).kind === "inbound-file-size-limit")
+  );
+}
+
+/** Telegram refused getFile because its cloud-side file exceeds the Bot API download limit. */
+export class TelegramCloudFileTooBigError extends Error {
+  readonly kind = "cloud-file-too-big" as const;
+
+  constructor() {
+    super("Telegram API getFile failed: HTTP 400: Bad Request: file is too big");
+    this.name = "TelegramCloudFileTooBigError";
+  }
+}
+
+export function isTelegramCloudFileTooBigError(
+  error: unknown,
+): error is TelegramCloudFileTooBigError {
+  return (
+    error instanceof TelegramCloudFileTooBigError ||
+    (typeof error === "object" &&
+      error !== null &&
+      (error as { kind?: unknown }).kind === "cloud-file-too-big")
   );
 }
 
@@ -1462,6 +1493,17 @@ async function parseTelegramApiResponse<TResponse>(
     const retryAfterSeconds =
       data?.parameters?.retry_after ??
       (retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : undefined);
+    const structuredRejection =
+      data?.ok === false &&
+      typeof data.error_code === "number" &&
+      typeof data.description === "string"
+        ? {
+            method,
+            httpStatus: response.status,
+            errorCode: data.error_code,
+            description: data.description,
+          }
+        : undefined;
     throw new TelegramApiHttpError(
       `Telegram API ${method} failed: ${status}${description}`,
       response.status,
@@ -1471,6 +1513,7 @@ async function parseTelegramApiResponse<TResponse>(
         [400, 401, 403, 404, 429].includes(response.status)
         ? method
         : undefined,
+      structuredRejection,
     );
   }
   if (!data) {
@@ -2055,6 +2098,21 @@ export interface TelegramAttachmentConsumerLease {
   /** Consumer lifetime ended, not evidence that source pins cleared or files were deleted. */
   readonly ended: Promise<void>;
 }
+function isTelegramGetFileCloudTooBigError(
+  error: unknown,
+): error is TelegramApiHttpError {
+  if (!(error instanceof TelegramApiHttpError)) return false;
+  const rejection = error.structuredRejection;
+  return (
+    error.status === 400 &&
+    rejection !== undefined &&
+    rejection.method === "getFile" &&
+    rejection.httpStatus === 400 &&
+    rejection.errorCode === 400 &&
+    rejection.description === "Bad Request: file is too big"
+  );
+}
+
 export async function downloadTelegramFile(
   botToken: string | undefined,
   fileId: string,
@@ -2063,12 +2121,20 @@ export async function downloadTelegramFile(
   options?: TelegramFileDownloadOptions,
 ): Promise<string> {
   const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
-  const file = await callTelegram<TelegramGetFileResult>(
-    configuredBotToken,
-    "getFile",
-    { file_id: fileId },
-    { signal: options?.signal },
-  );
+  let file: TelegramGetFileResult;
+  try {
+    file = await callTelegram<TelegramGetFileResult>(
+      configuredBotToken,
+      "getFile",
+      { file_id: fileId },
+      { signal: options?.signal },
+    );
+  } catch (error) {
+    if (isTelegramGetFileCloudTooBigError(error)) {
+      throw new TelegramCloudFileTooBigError();
+    }
+    throw error;
+  }
   assertTelegramFileSizeWithinLimit(file.file_size, options?.maxFileSizeBytes);
   await mkdir(tempDir, { recursive: true, mode: 0o700 });
   // Names carry scope and message id, so the same message maps to the same path; publish by rename.

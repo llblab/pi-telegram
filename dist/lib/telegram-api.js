@@ -363,12 +363,14 @@ class TelegramApiHttpError extends Error {
     status;
     retryAfterSeconds;
     rejectedRequestMethod;
+    structuredRejection;
     requestTarget;
-    constructor(message, status, retryAfterSeconds, rejectedRequestMethod) {
+    constructor(message, status, retryAfterSeconds, rejectedRequestMethod, structuredRejection) {
         super(message);
         this.status = status;
         this.retryAfterSeconds = retryAfterSeconds;
         this.rejectedRequestMethod = rejectedRequestMethod;
+        this.structuredRejection = structuredRejection;
     }
 }
 function attachTelegramApiRequestTarget(error, body) {
@@ -417,6 +419,20 @@ export function isTelegramInboundFileSizeLimitError(error) {
         (typeof error === "object" &&
             error !== null &&
             error.kind === "inbound-file-size-limit"));
+}
+/** Telegram refused getFile because its cloud-side file exceeds the Bot API download limit. */
+export class TelegramCloudFileTooBigError extends Error {
+    kind = "cloud-file-too-big";
+    constructor() {
+        super("Telegram API getFile failed: HTTP 400: Bad Request: file is too big");
+        this.name = "TelegramCloudFileTooBigError";
+    }
+}
+export function isTelegramCloudFileTooBigError(error) {
+    return (error instanceof TelegramCloudFileTooBigError ||
+        (typeof error === "object" &&
+            error !== null &&
+            error.kind === "cloud-file-too-big"));
 }
 export function getTelegramApiErrorRequestTarget(error) {
     const target = error instanceof TelegramApiHttpError ||
@@ -606,11 +622,21 @@ async function parseTelegramApiResponse(response, method) {
         const retryAfterHeader = response.headers?.get("retry-after");
         const retryAfterSeconds = data?.parameters?.retry_after ??
             (retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : undefined);
+        const structuredRejection = data?.ok === false &&
+            typeof data.error_code === "number" &&
+            typeof data.description === "string"
+            ? {
+                method,
+                httpStatus: response.status,
+                errorCode: data.error_code,
+                description: data.description,
+            }
+            : undefined;
         throw new TelegramApiHttpError(`Telegram API ${method} failed: ${status}${description}`, response.status, Number.isFinite(retryAfterSeconds) ? retryAfterSeconds : undefined, data?.ok === false &&
             data.error_code === response.status &&
             [400, 401, 403, 404, 429].includes(response.status)
             ? method
-            : undefined);
+            : undefined, structuredRejection);
     }
     if (!data) {
         throw new TelegramApiMalformedSuccessError(method, "returned invalid JSON");
@@ -1017,9 +1043,29 @@ async function callTelegramBlobMultipart(configuredBotToken, method, fields, fil
         throw error;
     }
 }
+function isTelegramGetFileCloudTooBigError(error) {
+    if (!(error instanceof TelegramApiHttpError))
+        return false;
+    const rejection = error.structuredRejection;
+    return (error.status === 400 &&
+        rejection !== undefined &&
+        rejection.method === "getFile" &&
+        rejection.httpStatus === 400 &&
+        rejection.errorCode === 400 &&
+        rejection.description === "Bad Request: file is too big");
+}
 export async function downloadTelegramFile(botToken, fileId, suggestedName, tempDir, options) {
     const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
-    const file = await callTelegram(configuredBotToken, "getFile", { file_id: fileId }, { signal: options?.signal });
+    let file;
+    try {
+        file = await callTelegram(configuredBotToken, "getFile", { file_id: fileId }, { signal: options?.signal });
+    }
+    catch (error) {
+        if (isTelegramGetFileCloudTooBigError(error)) {
+            throw new TelegramCloudFileTooBigError();
+        }
+        throw error;
+    }
     assertTelegramFileSizeWithinLimit(file.file_size, options?.maxFileSizeBytes);
     await mkdir(tempDir, { recursive: true, mode: 0o700 });
     // Names carry scope and message id, so the same message maps to the same path; publish by rename.
