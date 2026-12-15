@@ -1,7 +1,7 @@
 /**
  * Bundled Telegram skill discovery
  * Zones: pi agent, telegram guidance
- * Owns checkout discovery and the manifest-gated Semantic Atlas fallback
+ * Owns raw checkout discovery
  */
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join, matchesGlob, resolve } from "node:path";
@@ -50,23 +50,15 @@ function isAutoCheckout(commands, root, options) {
         ? parent === resolve(options.agentDir ?? resolveAgentDir(), "extensions")
         : info.scope === "project" && parent === resolve(options.cwd ?? process.cwd(), ".pi", "extensions");
 }
-// Dynamic paths do not go through Pi's static resource filters. Let Pi select
-// the explicit-only handoff skill; never reconstruct package selection here.
+// Managed packages rely on static discovery. Only raw checkouts need this hook.
 export function registerTelegramSkillDiscovery(pi, modulePath = TELEGRAM_SKILLS_MODULE_PATH, options = {}) {
     const root = getTelegramExtensionPackageRoot(modulePath);
-    const gate = join(root, "dist", "skills", "semantic-atlas", "SKILL.md");
-    const atlas = join(root, "vendor", "semantic-atlas", "SKILL.md");
     pi.on("resources_discover", (event) => {
         if (process.argv.some(arg => arg === "--no-skills" || arg === "-ns"))
             return;
         const commands = pi.getCommands();
         const loaded = (name) => commands.find(command => command.source === "skill" && command.name === `skill:${name}`);
-        const handoff = loaded("telegram-atlas");
-        const enabled = handoff?.sourceInfo?.path && sameFile(handoff.sourceInfo.path, gate);
-        const raw = !enabled && isAutoCheckout(commands, root, {
-            ...options, cwd: options.cwd ?? event.cwd,
-        });
-        if (!raw && !enabled)
+        if (!isAutoCheckout(commands, root, { ...options, cwd: options.cwd ?? event.cwd }))
             return;
         const skillPaths = [];
         const filters = pi.getSettings().skills ?? [];
@@ -85,16 +77,11 @@ export function registerTelegramSkillDiscovery(pi, modulePath = TELEGRAM_SKILLS_
             }
             return blocked && !included;
         };
-        if (raw) {
-            for (const name of ["telegram-bridge", "generative-apps"]) {
-                const file = join(root, "skills", name, "SKILL.md");
-                if (!loaded(name) && existsSync(file) && !excluded(name, file))
-                    skillPaths.push(file);
-            }
+        for (const name of ["telegram-bridge", "generative-apps"]) {
+            const file = join(root, "skills", name, "SKILL.md");
+            if (!loaded(name) && existsSync(file) && !excluded(name, file))
+                skillPaths.push(file);
         }
-        if (!loaded("semantic-atlas") && !excluded("semantic-atlas", atlas) &&
-            existsSync(atlas) && existsSync(join(dirname(atlas), "scripts", "atlas.mjs")))
-            skillPaths.push(atlas);
         if (skillPaths.length)
             return { skillPaths };
     });

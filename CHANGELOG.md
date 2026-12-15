@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## 0.65.0: Performance And Scalability
+
+- `State footprint`: Runtime state is stored as compact JSON without indentation, shrinking large profiles' state files. Background "typing" activity stays in memory only: it skips Workspace admission and retirement checks while still verifying authority, and failures show only in diagnostics without restoring or rebinding a target. Other actions keep durable admission.
+- `Peer liveness`: Pruning checks each peer process once per pass instead of once per entry, in both standalone and consolidated ledgers. On macOS, foreign peer probes are batched into one bounded call per pruning pass; missing, malformed, duplicate or failed output stays unverifiable and never marks a peer dead.
+- `Read-only state`: Read-only status and ownership queries reuse already-parsed state instead of re-reading files. Replacement, corruption, deletion or changed scope forces a fresh read; transactions and mutations always read fresh and fail closed on missing or damaged state.
+- `Pressure index`: Capacity protection scans each Telegram source and target once per occupancy snapshot, sharing one index across candidates instead of rescanning per candidate. The index never outlives the snapshot or crosses a mutation; protected evidence wins over unknown, and unknown never allows deletion.
+- `Skill ownership`: Removes the bundled Semantic Atlas snapshot, its Telegram handoff command and fallback discovery. Install authoring tools separately; Telegram still handles file delivery.
+
 ## 0.64.4
 
 - `Routing cleanup`: Completing a Forward on a temporary Routing tab now retires the tab automatically without a second tap or settlement wake, even when the chooser message could not be deleted; that failure answers plain `Sent`. Retained `All` originals are consumed once after accepted Forward without delaying or vetoing cleanup. Recipient custody, new tab input, bound Threads, unknown source evidence and issued deletions still block cleanup or prevent repeats.

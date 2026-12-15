@@ -1437,13 +1437,14 @@ test("Bus leader migrates a reloaded follower from generation to stable identity
   }
 });
 
-test("Bus leader API proxy forwards supported methods and recovers stale targets", async () => {
+test("Bus leader API proxy forwards supported methods and recovers stale non-typing targets", async () => {
   const calls: unknown[] = [];
   const recovered: unknown[] = [];
   const proxy = createTelegramBusLeaderApiProxy({
     async call(method, body, options) {
       calls.push({ kind: "call", method, body, options });
       if (method === "sendMessage") throw new Error("stale topic");
+      if (method === "sendChatAction") throw new Error("stale chat action target");
       return { ok: true };
     },
     async callMultipart(
@@ -1477,6 +1478,14 @@ test("Bus leader API proxy forwards supported methods and recovers stale targets
     () => proxy("call", ["sendMessage", { chat_id: 1 }, { maxAttempts: 1 }]),
     /stale topic/,
   );
+  await assert.rejects(
+    () => proxy("call", ["sendChatAction", { chat_id: 1, message_thread_id: 42, action: "typing" }]),
+    /stale chat action target/,
+  );
+  await assert.rejects(
+    () => proxy("call", ["sendChatAction", { chat_id: 1, message_thread_id: 42, action: "record_voice" }]),
+    /stale chat action target/,
+  );
   assert.deepEqual(
     await proxy("callMultipart", [
       "sendDocument",
@@ -1491,6 +1500,7 @@ test("Bus leader API proxy forwards supported methods and recovers stale targets
   assert.equal(await proxy("downloadFile", ["file-id", "/tmp"]), "/tmp/file");
   assert.deepEqual(recovered, [
     { apiBody: { chat_id: 1 }, message: "stale topic" },
+    { apiBody: { chat_id: 1, message_thread_id: 42, action: "record_voice" }, message: "stale chat action target" },
   ]);
   assert.deepEqual(calls, [
     {
@@ -1498,6 +1508,18 @@ test("Bus leader API proxy forwards supported methods and recovers stale targets
       method: "sendMessage",
       body: { chat_id: 1 },
       options: { maxAttempts: 1 },
+    },
+    {
+      kind: "call",
+      method: "sendChatAction",
+      body: { chat_id: 1, message_thread_id: 42, action: "typing" },
+      options: undefined,
+    },
+    {
+      kind: "call",
+      method: "sendChatAction",
+      body: { chat_id: 1, message_thread_id: 42, action: "record_voice" },
+      options: undefined,
     },
     {
       kind: "multipart",

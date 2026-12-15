@@ -691,6 +691,120 @@ async function withLiveRebindStoreFixture(role: "leader" | "follower", layout: "
   }, role);
 }
 
+test("Workspace read-only projections reuse identity-checked snapshots without stale or aliased answers", async () => {
+  await withLiveRebindStoreFixture("leader", "consolidated", async f => {
+    let live = (await f.store.commitLiveRebind(f.request, recipient("leader"), f.auth, { holdInput: true }))!;
+    live = f.store.advanceLiveRebind(live, "release", f.auth)!;
+    live = f.store.advanceLiveRebind(live, "issue-cleanup", f.auth)!;
+    assert.ok(f.store.registerImplicitTemporaryThread({ journalBindingKey: "temp-source", updateIds: [800] },
+      { chatId: 7, threadId: 55 }, "b".repeat(32), f.auth));
+    const expected = {
+      temporary: [{ chatId: 7, threadId: 55 }],
+      protectedOld: [f.request.binding.target],
+      requirements: { preDispatchRebind: true, cancelledOrphanIntent: false, cancelledOrphanCleanup: false },
+    };
+    const readAll = () => ({
+      temporary: f.threads.listTemporaryThreadTargets(),
+      protectedOld: f.threads.listProtectedLiveRebindTargets(),
+      requirements: f.threads.getWorkspaceReaderRequirements(),
+    });
+    assert.deepEqual(readAll(), expected);
+    const originalBytes = await readFile(f.path, "utf8");
+    const warmed = readAll();
+    assert.deepEqual(warmed, expected, "Repeated warm reads reuse the validated projection");
+    warmed.temporary[0]!.threadId = 99; warmed.temporary.push({ chatId: 7, threadId: 56 });
+    warmed.protectedOld[0]!.threadId = 99; warmed.protectedOld.push({ chatId: 7, threadId: 57 });
+    warmed.requirements.preDispatchRebind = false;
+    assert.deepEqual(readAll(), expected, "Caller mutation never aliases the warm projection");
+    assert.equal(await readFile(f.path, "utf8"), originalBytes);
+
+    const current = readTelegramRuntimeState(f.path).profiles.default?.workspace;
+    assert.ok(current && typeof current === "object");
+    const replacement = structuredClone(current) as Record<string, any>;
+    delete replacement.workspaceRestore.liveRebindings;
+    replacement.workspaceRestore.revision += 1;
+    const temporary = replacement.workspaceRestore.temporaryThreads[0];
+    temporary.target.threadId = 66;
+    temporary.revision += 1;
+    mutateTelegramRuntimeStateSection(f.path, "default", "workspace",
+      () => ({ value: replacement, result: true }), { isCurrent: () => true });
+    const replacedBytes = await readFile(f.path, "utf8");
+    const replacedExpected = {
+      temporary: [{ chatId: 7, threadId: 66 }],
+      protectedOld: [],
+      requirements: { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false },
+    };
+    assert.deepEqual(readAll(), replacedExpected, "Warm reads observe an atomic source replacement");
+    assert.deepEqual(f.threads.observeWorkspaceSnapshot(readAll), replacedExpected,
+      "Fresh snapshots observe the original read instead of the warm reuse slot");
+    assert.equal(await readFile(f.path, "utf8"), replacedBytes);
+
+    const result = await runNodeEval(`
+      import * as fs from "node:fs";
+      import { mock } from "node:test";
+      const path = ${JSON.stringify(f.path)};
+      const originalOpen = fs.openSync;
+      let opens = 0, counting = false;
+      const { default: defaultFs, ...namedFs } = fs;
+      mock.module("node:fs", { defaultExport: { ...defaultFs }, namedExports: { ...namedFs,
+        openSync(...args) {
+          if (counting && String(args[0]) === path && args[1] === "r") opens++;
+          return originalOpen(...args);
+        },
+      } });
+      const { createTelegramTopicTargetStore } = await import(${JSON.stringify(new URL("../lib/threads.ts", import.meta.url).href)});
+      const store = createTelegramTopicTargetStore({ path, telegramProfile: "default",
+        consolidated: { captureAuthority: () => undefined, publishIfOwned: () => ({ committed: false }) } });
+      counting = true;
+      store.listTemporaryThreadTargets();
+      store.listProtectedLiveRebindTargets();
+      store.getWorkspaceReaderRequirements();
+      const warmOpens = opens;
+      opens = 0;
+      for (let index = 0; index < 8; index++) {
+        store.listTemporaryThreadTargets();
+        store.listProtectedLiveRebindTargets();
+        store.getWorkspaceReaderRequirements();
+      }
+      const repeatedOpens = opens;
+      opens = 0;
+      const observed = store.observeWorkspaceSnapshot(() => store.listTemporaryThreadTargets());
+      const freshOpens = opens;
+      opens = 0;
+      store.listTemporaryThreadTargets();
+      const warmAfterFreshOpens = opens;
+      console.log(JSON.stringify({ warmOpens, repeatedOpens, freshOpens, warmAfterFreshOpens, observed }));
+    `, { nodeArgs: ["--experimental-test-module-mocks"], timeoutMs: 12000 });
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+    assert.equal(result.signal, null);
+    const measured = JSON.parse(result.stdout.trim()) as {
+      warmOpens: number; repeatedOpens: number; freshOpens: number; warmAfterFreshOpens: number; observed: unknown;
+    };
+    assert.equal(measured.warmOpens, 1, "The first warm read validates one source snapshot");
+    assert.equal(measured.repeatedOpens, 0, "Repeated mixed warm reads require no additional opens");
+    assert.ok(measured.freshOpens >= 1, "observeWorkspaceSnapshot performs a fresh original read");
+    assert.equal(measured.warmAfterFreshOpens, 0, "Fresh observation leaves warm reuse intact");
+    assert.deepEqual(measured.observed, [{ chatId: 7, threadId: 66 }]);
+
+    await rm(f.path);
+    const empty = {
+      temporary: [], protectedOld: [],
+      requirements: { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false },
+    };
+    assert.deepEqual(readAll(), empty, "Deleted state is not served from the warm snapshot");
+    assert.equal(existsSync(f.path), false, "Warm reads never recreate a deleted state file");
+    await writeFile(f.path, replacedBytes, { mode: 0o600 });
+    assert.deepEqual(readAll(), replacedExpected, "A restored source repopulates the warm projection");
+    await writeFile(f.path, "{", { mode: 0o600 });
+    for (const read of [() => f.threads.listTemporaryThreadTargets(),
+      () => f.threads.listProtectedLiveRebindTargets(), () => f.threads.getWorkspaceReaderRequirements()])
+      assert.throws(read, /Telegram runtime state is unreadable/u,
+        "Corrupted state is never served from the warm snapshot");
+    assert.equal(await readFile(f.path, "utf8"), "{", "Read-only projections never repair canonical evidence");
+    await writeFile(f.path, replacedBytes, { mode: 0o600 });
+  });
+});
+
 for (const targetKind of ["old", "new", "unrelated"] as const) for (const boundary of ["before", "after-grant"] as const) {
   test(`Live Restore rechecks late provisioning recovery (${targetKind}, ${boundary})`, async () => {
     await fixture(async f => {

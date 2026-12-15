@@ -46,11 +46,7 @@ export function captureTelegramWorkspaceJournalProtectionSources(input) {
     let complete = input.binding.journalBindingsComplete === true ||
         input.discovery?.complete === true;
     const capture = (scope, resolve) => {
-        const sharedKey = scope.kind === "shared"
-            ? "shared"
-            : scope.kind === "discovered"
-                ? `discovered:${scope.path}`
-                : undefined;
+        const sharedKey = getSharedSourceScopeKey(scope);
         let source = sharedKey === undefined
             ? undefined
             : input.sharedSourceReads?.get(sharedKey);
@@ -103,6 +99,13 @@ export function captureTelegramWorkspaceJournalProtectionSources(input) {
     }
     return { sources, complete };
 }
+function getSharedSourceScopeKey(scope) {
+    if (scope.kind === "shared")
+        return "shared";
+    if (scope.kind === "discovered")
+        return `discovered:${scope.path}`;
+    return undefined;
+}
 function getJournalUpdateTarget(update) {
     if (!update || typeof update !== "object" || Array.isArray(update))
         return undefined;
@@ -130,8 +133,55 @@ function getJournalUpdateTarget(update) {
         ...(typeof threadId === "number" ? { threadId } : {}),
     };
 }
-export function resolveTelegramWorkspaceAcceptedWorkProtection(input) {
-    if (input.localAcceptedTargets.some((target) => sameTarget(target, input.binding.target))) {
+function getTelegramJournalTargetIndex(entries, cache) {
+    const cached = cache?.get(entries);
+    if (cached)
+        return cached;
+    const index = {
+        entries,
+        entryCount: entries.length,
+        targets: new Map(),
+        unknown: false,
+        cursor: 0,
+    };
+    cache?.set(entries, index);
+    return index;
+}
+function journalSourceProtectsTarget(index, target) {
+    const chatId = target.chatId;
+    const threadId = target.threadId;
+    if (!Number.isNaN(chatId) &&
+        !Number.isNaN(threadId) &&
+        (index.targets.get(chatId)?.has(threadId) ?? false))
+        return true;
+    while (index.cursor < index.entryCount) {
+        const extracted = getJournalUpdateTarget(index.entries[index.cursor].update);
+        index.cursor++;
+        if (!extracted) {
+            index.unknown = true;
+            continue;
+        }
+        let threads = index.targets.get(extracted.chatId);
+        if (!threads) {
+            threads = new Set();
+            index.targets.set(extracted.chatId, threads);
+        }
+        threads.add(extracted.threadId);
+        if (sameTarget(extracted, target))
+            return true;
+    }
+    return false;
+}
+function resolveAcceptedWorkProtectionWithCache(input, targetCache) {
+    let bindingTarget;
+    const getBindingTarget = () => {
+        if (!bindingTarget) {
+            const { target } = input.binding;
+            bindingTarget = { chatId: target.chatId, threadId: target.threadId };
+        }
+        return bindingTarget;
+    };
+    if (input.localAcceptedTargets.some((target) => sameTarget(target, getBindingTarget()))) {
         return "protected";
     }
     let unknown = !input.sourcesComplete;
@@ -144,20 +194,23 @@ export function resolveTelegramWorkspaceAcceptedWorkProtection(input) {
             unknown = true;
             continue;
         }
-        if (source.scope.kind === "binding" && source.entries.length > 0) {
-            return "protected";
-        }
-        for (const entry of source.entries) {
-            const target = getJournalUpdateTarget(entry.update);
-            if (!target) {
-                unknown = true;
-                continue;
-            }
-            if (sameTarget(target, input.binding.target))
+        if (source.scope.kind === "binding") {
+            if (source.entries.length > 0)
                 return "protected";
+            continue;
         }
+        const index = getTelegramJournalTargetIndex(source.entries, targetCache);
+        if (index.entryCount === 0)
+            continue;
+        if (journalSourceProtectsTarget(index, getBindingTarget()))
+            return "protected";
+        if (index.unknown)
+            unknown = true;
     }
     return unknown ? "unknown" : "clear";
+}
+export function resolveTelegramWorkspaceAcceptedWorkProtection(input) {
+    return resolveAcceptedWorkProtectionWithCache(input);
 }
 export async function pruneTelegramWorkspaceJournalEvidence(input) {
     const operation = async () => {
@@ -261,6 +314,9 @@ export async function pruneTelegramWorkspaceJournalEvidence(input) {
     });
 }
 export function captureTelegramWorkspaceExternalProtection(input) {
+    return captureTelegramWorkspaceExternalProtectionWithCache(input);
+}
+function captureTelegramWorkspaceExternalProtectionWithCache(input, targetCache) {
     let liveOwner = "unknown";
     let acceptedWork = "unknown";
     let deliveryAuthority = "unknown";
@@ -273,12 +329,12 @@ export function captureTelegramWorkspaceExternalProtection(input) {
     try {
         const journals = input.captureJournalSources(input.binding);
         const local = input.getLocalAcceptedTargets(input.binding);
-        acceptedWork = resolveTelegramWorkspaceAcceptedWorkProtection({
+        acceptedWork = resolveAcceptedWorkProtectionWithCache({
             binding: input.binding,
             localAcceptedTargets: local.targets,
             journalSources: journals.sources,
             sourcesComplete: journals.complete && local.complete,
-        });
+        }, targetCache);
     }
     catch {
         // Unavailable queue or journal evidence must not clear accepted work.
@@ -316,7 +372,7 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
     const withSnapshot = (run) => {
         if (snapshot)
             return run();
-        snapshot = { reads: new Map() };
+        snapshot = { reads: new Map(), targets: new Map() };
         try {
             return run();
         }
@@ -368,7 +424,7 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
         });
     };
     const captureOne = function (binding) {
-        return captureTelegramWorkspaceExternalProtection({
+        return captureTelegramWorkspaceExternalProtectionWithCache({
             binding,
             getLiveOwnerProtection(candidate) {
                 if (deps
@@ -413,7 +469,7 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
                     getDeliveryAuthorityProtection: deps.getDeliveryAuthorityProtection,
                 }
                 : {}),
-        });
+        }, snapshot?.targets);
     };
     return {
         capture: Object.assign(captureOne, { withSnapshot }),

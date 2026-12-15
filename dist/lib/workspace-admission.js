@@ -9,7 +9,7 @@ import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, } from "
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { mutateTelegramRuntimeStateSection, readTelegramRuntimeState, renameTelegramPathWithRetry, TelegramRuntimeStateError, withTelegramFileTransaction, } from "./locks.js";
-import { getTelegramProcessLiveness, } from "./process-identity.js";
+import { getTelegramProcessLiveness, getTelegramProcessLivenessBatch, } from "./process-identity.js";
 import { areTelegramTargetsEqual as areTargetsEqual, } from "./target.js";
 import { isWireRecord as isRecord, isNonNegativeWireInteger as isSafeTimestamp, } from "./wire.js";
 const TELEGRAM_WORKSPACE_ADMISSION_VERSION = 1;
@@ -274,6 +274,29 @@ function cloneLease(lease) {
         scope: cloneScope(lease.scope),
         owner: { ...lease.owner },
     };
+}
+/** One pruning pass reuses liveness only for the exact process identity, never across transactions. */
+function pruneDeadLeases(leases, getProcessLiveness, getProcessLivenessBatch) {
+    const uniqueOwners = [];
+    const ownerIndexByKey = new Map();
+    const ownerIndexByLease = [];
+    for (const lease of leases) {
+        const key = JSON.stringify([
+            lease.owner.processId,
+            lease.owner.processBirthId,
+        ]);
+        let ownerIndex = ownerIndexByKey.get(key);
+        if (ownerIndex === undefined) {
+            ownerIndex = uniqueOwners.length;
+            ownerIndexByKey.set(key, ownerIndex);
+            uniqueOwners.push(lease.owner);
+        }
+        ownerIndexByLease.push(ownerIndex);
+    }
+    const liveness = getProcessLivenessBatch
+        ? getProcessLivenessBatch(uniqueOwners)
+        : uniqueOwners.map((owner) => getProcessLiveness(owner));
+    return leases.filter((_lease, index) => liveness[ownerIndexByLease[index]] !== "dead");
 }
 export function resolveTelegramWorkspaceDestructiveFenceKind(fence) {
     return fence.destructiveKind ?? "pressure-retirement";
@@ -748,6 +771,9 @@ export function createTelegramWorkspaceAdmissionLedger(options) {
     const getNowMs = options.getNowMs ?? Date.now;
     const getProcessLiveness = options.getProcessLiveness ??
         ((owner) => getTelegramProcessLiveness(owner));
+    const getProcessLivenessBatch = options.getProcessLiveness === undefined
+        ? getTelegramProcessLivenessBatch
+        : undefined;
     const transactionPath = `${options.path}.transaction`;
     const path = options.path, profileKey = options.profileKey, stateProfile = options.stateProfile, boundOwner = { ...options.owner };
     const publication = {
@@ -769,7 +795,7 @@ export function createTelegramWorkspaceAdmissionLedger(options) {
             try {
                 return mutateTelegramRuntimeStateSection(path, stateProfile, "admission", (current) => {
                     const state = normalizeAdmissionState(current, profileKey, stateProfile);
-                    const retained = state.leases.filter((lease) => getProcessLiveness(lease.owner) !== "dead");
+                    const retained = pruneDeadLeases(state.leases, getProcessLiveness, getProcessLivenessBatch);
                     const pruned = retained.length !== state.leases.length;
                     state.leases = retained;
                     const outcome = operation(state);
@@ -795,7 +821,7 @@ export function createTelegramWorkspaceAdmissionLedger(options) {
         }
         return withTelegramFileTransaction(transactionPath, () => {
             const state = readState(options.path, options.profileKey);
-            const retainedLeases = state.leases.filter((lease) => getProcessLiveness(lease.owner) !== "dead");
+            const retainedLeases = pruneDeadLeases(state.leases, getProcessLiveness, getProcessLivenessBatch);
             const pruned = retainedLeases.length !== state.leases.length;
             if (pruned)
                 state.leases = retainedLeases;

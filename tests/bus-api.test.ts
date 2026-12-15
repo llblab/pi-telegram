@@ -1615,7 +1615,7 @@ for (const direct of [true, false]) {
   });
 }
 
-test("Direct bus delivery invalidates only exact still-current stale request targets without replay", async () => {
+test("Direct bus delivery invalidates only exact still-current stale request targets without replay, excluding diagnostic-only typing activity", async () => {
   const originalFetch = globalThis.fetch;
   try {
     for (const surface of ["reply", "menu", "activity", "multipart"] as const) {
@@ -1671,9 +1671,11 @@ test("Direct bus delivery invalidates only exact still-current stale request tar
           return runtime.callMultipart("sendDocument", { chat_id: "100", message_thread_id: "42" }, "document", "/unused", "unused");
         });
         assert.equal(requests, 1, `${surface}/${race}: replay`);
-        assert.equal(invalidations, race === "none" ? 1 : 0, `${surface}/${race}: invalidation`);
+        const expectedInvalidations = surface === "activity" ? 0 : race === "none" ? 1 : 0;
+        assert.equal(invalidations, expectedInvalidations, `${surface}/${race}: invalidation`);
         assert.equal(recovered, invalidations);
-        if (race === "none") assert.equal(state["target-bindings"]?.status, "suspect");
+        if (surface === "activity") assert.deepEqual(state, {});
+        else if (race === "none") assert.equal(state["target-bindings"]?.status, "suspect");
       }
     }
   } finally {

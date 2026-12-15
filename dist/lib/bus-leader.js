@@ -12,7 +12,7 @@ import { TELEGRAM_ARTIFACT_MAX_BYTES } from "./wire.js";
 import { escapeHtml } from "./rendering.js";
 import * as Sync from "./sync.js";
 import { areTelegramTargetsEqual, parseTelegramIntegerId as asInteger, } from "./target.js";
-import { getTelegramApiErrorRequestTarget, isTelegramApiCommitUnknownError, TelegramApiAuthorityError, TelegramApiCommitUnknownError, isTelegramApiRequestRejected, } from "./telegram-api.js";
+import { getTelegramApiErrorRequestTarget, isTelegramApiCommitUnknownError, isTelegramTypingChatAction, TelegramApiAuthorityError, TelegramApiCommitUnknownError, isTelegramApiRequestRejected, } from "./telegram-api.js";
 import { createTelegramThreadDisplayReconciler, resolveTelegramInitialWorkspaceDisplayName, resolveTelegramLiveWorkspaceBindingKeys, } from "./thread-display.js";
 import * as ThreadNaming from "./thread-naming.js";
 import * as ThreadReconciler from "./thread-reconciler.js";
@@ -1857,7 +1857,8 @@ export function createTelegramBusLeaderApiProxy(deps) {
                 return await deps.call(args[0], body, args[2]);
             }
             catch (error) {
-                await deps.recoverStaleTargetError?.(body, error);
+                if (!isTelegramTypingChatAction(args[0], body))
+                    await deps.recoverStaleTargetError?.(body, error);
                 throw error;
             }
         }

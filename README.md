@@ -28,7 +28,7 @@ From git:
 pi install git:github.com/llblab/pi-telegram
 ```
 
-Pi filters bundled Skills through the package manifest, even for packages inside `extensions/`. Automatically discovered checkouts still load their source Skills without extra setup. For explanations, the bridge uses an already loaded `semantic-atlas` or supplies its own offline copy when enabled. No global installation or extra setup is required. Ask for an inline explanation, one HTML page, or an editable atlas. See [Skill discovery and filters](./docs/public-api.md#semantic-atlas-discovery).
+Pi loads Telegram Skills through its package manifest. [Raw checkouts](./docs/public-api.md#skill-discovery) can contribute missing bridge Skills. Explanations and HTML artifacts remain supported through independently installed tools; Telegram delivers requested files.
 
 The extension requires Pi `1.0.0` or newer, matching the package's peer dependencies. Its Activity API uses the public `agent_settled` lifecycle event to keep retries/continuations under one activity identity and release that identity only after the run fully settles.
 

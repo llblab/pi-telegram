@@ -4,7 +4,6 @@
  */
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -268,15 +267,8 @@ test("Pi resolver preserves checkout Skills and package filters with package pro
     const owner = { source: "extension", name: "telegram-connect", sourceInfo: info };
     commands.push(owner);
     assert.deepEqual(resourceHook?.(), { skillPaths: [checkoutSkill] });
-    const checkoutAtlas = join(checkoutRoot, "vendor", "semantic-atlas", "SKILL.md");
-    await mkdir(dirname(checkoutAtlas), { recursive: true });
-    await writeFile(checkoutAtlas, "---\nname: semantic-atlas\ndescription: offline\n---\n");
-    await mkdir(join(dirname(checkoutAtlas), "scripts"));
-    await writeFile(join(dirname(checkoutAtlas), "scripts", "atlas.mjs"), "");
-    commands.push({ source: "prompt", name: "skill:semantic-atlas" });
-    assert.deepEqual(resourceHook?.()?.skillPaths, [checkoutSkill, checkoutAtlas]);
-    commands.push({ source: "skill", name: "skill:semantic-atlas" });
-    assert.deepEqual(resourceHook?.()?.skillPaths, [checkoutSkill]);
+    commands.push({ source: "skill", name: "skill:telegram-bridge" });
+    assert.equal(resourceHook?.(), undefined);
     commands.pop();
     for (const override of [{ origin: "package" }, { scope: "temporary" }, { source: "local" },
       { path: checkoutSkill }, { scope: "project" }]) {
@@ -287,14 +279,12 @@ test("Pi resolver preserves checkout Skills and package filters with package pro
     commands.push({ ...owner, name: "telegram-connect:2" });
     assert.equal(resourceHook?.(), undefined, "Ambiguous owners do not authorize a checkout");
     commands.pop();
-    filters.push("-/elsewhere/semantic-atlas/SKILL.md");
-    assert.deepEqual(resourceHook?.()?.skillPaths, [checkoutSkill, checkoutAtlas]);
-    filters.push("!**/semantic-atlas/**");
+    filters.push("!**/telegram-bridge/**");
+    assert.equal(resourceHook?.(), undefined);
+    filters.push("+skills/telegram-bridge");
     assert.deepEqual(resourceHook?.()?.skillPaths, [checkoutSkill]);
-    filters.push("+skills/semantic-atlas");
-    assert.deepEqual(resourceHook?.()?.skillPaths, [checkoutSkill, checkoutAtlas]);
-    filters.push("-skills/semantic-atlas");
-    assert.deepEqual(resourceHook?.()?.skillPaths, [checkoutSkill]);
+    filters.push("-skills/telegram-bridge");
+    assert.equal(resourceHook?.(), undefined);
     process.argv.push("--no-skills");
     try { assert.equal(resourceHook?.(), undefined); } finally { process.argv.pop(); }
 
@@ -305,7 +295,7 @@ test("Pi resolver preserves checkout Skills and package filters with package pro
     process.env.HOME = root;
     try {
       const scenarios: [import("@earendil-works/pi-coding-agent").PackageSource[], boolean, boolean, string[]][] = [
-        [[], false, false, ["semantic-atlas", "telegram-bridge"]],
+        [[], false, false, ["telegram-bridge"]],
         [[{ source: checkoutRoot, skills: [] }], false, false, []],
         [[{ source: checkoutRoot, skills: ["telegram-bridge"] }], false, false, ["telegram-bridge"]],
         [[checkoutRoot], true, false, []],
@@ -328,7 +318,10 @@ test("Pi resolver preserves checkout Skills and package filters with package pro
           await session.bindExtensions({ onError: e => errors.push(e.error) });
           assert.deepEqual(errors, []);
           assert.deepEqual(loader.getSkills().skills.map(skill => skill.name).sort(), expected);
-          if (expected.length === 1) assert.match(loader.getSkills().skills[0]!.description, /dist fixture/);
+          if (expected.length === 1) {
+            const fromPackage = typeof packages[0] === "object";
+            assert.match(loader.getSkills().skills[0]!.description, fromPackage ? /dist fixture/ : /source fixture/);
+          }
         } finally { await session.dispose(); }
       }
     } finally {
@@ -369,76 +362,6 @@ test("Pi resolver preserves checkout Skills and package filters with package pro
   }
 });
 
-test("Pi applies package filters before Atlas discovery and keeps an existing provider on reload", async () => {
-  const { DefaultResourceLoader, SettingsManager, formatSkillsForPrompt, createAgentSession, SessionManager } = await import("@earendil-works/pi-coding-agent");
-  const root = await mkdtemp(join(tmpdir(), "pi-atlas-"));
-  const packageRoot = dirname(TELEGRAM_SKILLS_PATH);
-  const modulePath = join(packageRoot, "dist", "lib", "skills.js");
-  const atlas = join(packageRoot, "vendor", "semantic-atlas", "SKILL.md");
-  const global = join(root, ".agents", "skills", "semantic-atlas", "SKILL.md");
-  const previousHome = process.env.HOME;
-  process.env.HOME = root;
-  const cwd = join(root, "cwd"), agentDir = join(root, "agent");
-  try {
-    await mkdir(cwd);
-    await mkdir(dirname(global), { recursive: true });
-    for (const [filters, disabled, expected] of [
-      [undefined, false, true], [[], false, false], [["!semantic-atlas"], false, false],
-      [["telegram-bridge"], false, false], [["semantic-atlas"], false, true],
-      [["-dist/skills/semantic-atlas/SKILL.md"], false, false], [undefined, true, false],
-    ] as const) {
-      const settingsManager = SettingsManager.inMemory({
-        packages: [{ source: packageRoot, extensions: [], ...(filters ? { skills: [...filters] } : {}) }],
-      });
-      const loader = new DefaultResourceLoader({
-        cwd, agentDir, settingsManager, noSkills: disabled,
-        noThemes: true, noContextFiles: true, noPromptTemplates: true,
-        extensionFactories: [pi => registerTelegramSkillDiscovery(pi, modulePath, { cwd, agentDir })],
-      });
-      const reload = async (winner?: string) => {
-        await loader.reload();
-        const { session } = await createAgentSession({
-          cwd, agentDir, resourceLoader: loader, settingsManager, sessionManager: SessionManager.inMemory(cwd), tools: [],
-        });
-        try {
-          const errors: unknown[] = [];
-          await session.bindExtensions({ onError: error => errors.push(error) });
-          assert.deepEqual(errors, []);
-          const { skills, diagnostics } = loader.getSkills();
-          assert.deepEqual(skills.filter(s => s.name === "semantic-atlas").map(s => s.filePath), winner ? [winner] : []);
-          assert.equal(diagnostics.some(d => d.type === "collision" && d.message.includes("semantic-atlas")), false);
-          assert.doesNotMatch(formatSkillsForPrompt(skills), /<name>telegram-atlas<\/name>/u);
-        } finally { await session.dispose(); }
-      };
-      await reload(expected ? atlas : undefined);
-      if (!filters && !disabled) {
-        await writeFile(global, "---\nname: semantic-atlas\ndescription: preferred fixture\n---\n");
-        await reload(global);
-        await rm(global);
-        await reload(atlas);
-      }
-    }
-  } finally {
-    if (previousHome === undefined) delete process.env.HOME;
-    else process.env.HOME = previousHome;
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("Bundled Atlas builds editable sources offline without global files", async () => {
-  const skill = join(dirname(TELEGRAM_SKILLS_PATH), "vendor", "semantic-atlas");
-  const dir = await mkdtemp(join(tmpdir(), "atlas-author-"));
-  try {
-    const run = (...args: string[]) => execFileSync(process.execPath, [join(skill, "scripts", "atlas.mjs"), ...args],
-      { cwd: dir, timeout: 15_000, encoding: "utf8" });
-    run("init", "guide", "--lang", "ru");
-    run("build", "guide", "--strict");
-    assert.match(await readFile(join(dir, "guide", "index.md"), "utf8"), /okf_version/);
-    assert.match(await readFile(join(dir, "guide", "index.html"), "utf8"), /<html/i);
-    assert.match(await readFile(join(skill, "references", "telegram-surfaces.md"), "utf8"), /editable OKF sources/u);
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
 test("Package metadata publishes only Pi-supported compiled resources", async () => {
   const packageRoot = dirname(TELEGRAM_SKILLS_PATH);
   const manifest = JSON.parse(
@@ -449,7 +372,6 @@ test("Package metadata publishes only Pi-supported compiled resources", async ()
   };
 
   assert.ok(manifest.files?.includes("skills/"));
-  assert.ok(manifest.files?.includes("vendor/semantic-atlas/"));
   assert.ok(manifest.files?.includes("dist/"));
   assert.deepEqual(manifest.pi?.extensions, ["./dist/pi-telegram/index.js"]);
   assert.deepEqual(manifest.pi?.skills, ["./dist/skills"]);

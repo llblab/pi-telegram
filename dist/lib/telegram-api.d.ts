@@ -446,6 +446,7 @@ export declare class TelegramApiWorkspaceAdmissionError extends Error {
     readonly code: "blocked" | "unavailable" | "release-lost" | "duplicate-operation";
     constructor(code: TelegramApiWorkspaceAdmissionError["code"], message: string);
 }
+export declare function isTelegramTypingChatAction(method: string, body: Record<string, unknown>): boolean;
 export declare function getTelegramApiWorkspaceAdmissionScope(body: Record<string, unknown>): TelegramApiWorkspaceAdmissionScopeLike | undefined;
 export declare function createTelegramApiWorkspaceAdmissionClient(client: TelegramApiClient, admission: TelegramApiWorkspaceAdmissionPort | (() => TelegramApiWorkspaceAdmissionPort | undefined), options?: {
     onReleaseError?: (error: unknown, method: string) => void;

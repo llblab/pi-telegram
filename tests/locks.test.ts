@@ -17,6 +17,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -350,6 +351,7 @@ test("Consolidated runtime state publishes only the selected section and profile
     publish("default", "workspace", { binding: { sessionId: "s", threadId: 55 }, restoreIssued: true });
     publish("other", "admission", { leases: [{ operationId: "busy" }], fence: "deletion-issued" });
     const before = readTelegramRuntimeState(path);
+    assert.equal(readFileSync(path, "utf8"), `${JSON.stringify(before)}\n`, "Consolidated state stays compact with one trailing newline");
     mutateTelegramRuntimeStateSection(path, "default", "runtime", (_, observed) => {
       (observed.transport as { leaderEpoch: string }).leaderEpoch = "forged";
       return { value: { polling: true }, result: 42 };
@@ -615,6 +617,170 @@ test("Consolidated transport lifecycle preserves custody, other sections and oth
     assert.equal(successor.getJournalPath(), "/sessions/owner/inbox.json#1");
     assert.equal(journalCreations, 1, "Ownership transfer never creates a second polling journal");
     assert.deepEqual(readdirSync(temp.dir).sort(), ["runtime", "state.json"]);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Ownership snapshot reuse revalidates same-size replacement, corruption, deletion and profile scope", () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  let profile = "default";
+  const owner = createTelegramLockRuntime({ statePath: path, key: () => profile, instanceId: "owner", pid: 10, isProcessAlive: () => true });
+  try {
+    assert.equal(owner.acquire({ cwd: "/repo" }).ok, true);
+    assert.equal(owner.owns({ cwd: "/repo" }), true);
+    const sharedTime = new Date(Math.floor(Date.now() / 1000) * 1000 - 1000);
+    utimesSync(path, sharedTime, sharedTime);
+    assert.equal(owner.owns({ cwd: "/repo" }), true, "Warm reuse at the replacement timestamp");
+    const original = readFileSync(path, "utf8"), replacementPath = join(temp.dir, "replacement.json");
+    const replacement = readTelegramRuntimeState(path);
+    const transport = replacement.profiles.default!.transport as { pid: number };
+    assert.equal(transport.pid, 10);
+    transport.pid = 20;
+    const replacementText = `${JSON.stringify(replacement)}\n`;
+    assert.equal(replacementText.length, original.length, "Replacement preserves exact byte length");
+    writeFileSync(replacementPath, replacementText, { mode: 0o600 });
+    utimesSync(replacementPath, sharedTime, sharedTime);
+    const before = statSync(path, { bigint: true }), candidate = statSync(replacementPath, { bigint: true });
+    assert.equal(candidate.size, before.size);
+    assert.equal(candidate.mtimeNs, before.mtimeNs, "Replacement preserves modification time");
+    renameSync(replacementPath, path);
+    assert.equal(owner.owns({ cwd: "/repo" }), false, "Same-size same-time replacement invalidates reuse");
+
+    writeFileSync(path, original, { mode: 0o600 });
+    assert.equal(owner.owns({ cwd: "/repo" }), true);
+    if (process.platform !== "win32") {
+      chmodSync(path, 0o644);
+      assert.equal(owner.owns({ cwd: "/repo" }), false, "Warm non-private mode skips reuse and fails strict validation");
+      chmodSync(path, 0o600);
+      assert.equal(owner.owns({ cwd: "/repo" }), true, "Restored private mode revalidates strictly");
+    }
+    const linkedPath = join(temp.dir, "state-link.json");
+    linkSync(path, linkedPath);
+    assert.equal(owner.owns({ cwd: "/repo" }), false, "Warm hardlink skips reuse and fails strict validation");
+    rmSync(linkedPath);
+    assert.equal(owner.owns({ cwd: "/repo" }), true, "Restored single-link identity revalidates strictly");
+    writeFileSync(path, "{", { mode: 0o600 });
+    assert.equal(owner.owns({ cwd: "/repo" }), false);
+    assert.equal(owner.getState().kind, "inactive");
+    writeFileSync(path, original, { mode: 0o600 });
+    assert.equal(owner.owns({ cwd: "/repo" }), true);
+    rmSync(path);
+    assert.equal(owner.owns({ cwd: "/repo" }), false, "Deletion invalidates reuse");
+    assert.equal(owner.getState().kind, "inactive");
+
+    writeFileSync(path, original, { mode: 0o600 });
+    mutateTelegramRuntimeStateSection(path, "broken", "transport", () => ({ value: { pid: "wrong" }, result: true }), { isCurrent: () => true });
+    assert.equal(owner.owns({ cwd: "/repo" }), true);
+    profile = "broken";
+    assert.equal(owner.owns(), false, "Changed profile validates its transport instead of reusing another profile's decision");
+    assert.equal(owner.getState().kind, "inactive");
+    profile = "default";
+    assert.equal(owner.owns({ cwd: "/repo" }), true);
+
+    const otherPath = join(temp.dir, "other-state.json");
+    const other = createTelegramLockRuntime({ statePath: otherPath, instanceId: "other", pid: 20, isProcessAlive: () => true });
+    assert.equal(other.acquire({ cwd: "/other" }).ok, true);
+    assert.equal(other.owns({ cwd: "/other" }), true);
+    assert.equal(owner.owns({ cwd: "/repo" }), true, "Different exact paths retain independent snapshots");
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Ownership reuse never substitutes for fresh mutation and authority-gate reads", () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  const owner = createTelegramLockRuntime({ statePath: path, instanceId: "owner", pid: 10, isProcessAlive: () => true });
+  try {
+    const acquired = owner.acquire({ cwd: "/repo" });
+    assert.equal(acquired.ok, true);
+    const ownerLock = acquired.ok ? acquired.lock : undefined;
+    assert.ok(ownerLock);
+    assert.equal(owner.owns({ cwd: "/repo" }), true);
+    const scope = owner.captureFollowerRegistrationScope(ownerLock);
+    assert.equal(scope(), true);
+    const successor = createTelegramLockRuntime({ statePath: path, instanceId: "successor", pid: 20, isProcessAlive: () => true });
+    assert.equal(successor.acquire({ cwd: "/new" }, { force: true, expectedOwner: ownerLock }).ok, true);
+    assert.equal(owner.owns({ cwd: "/repo" }), false);
+    assert.equal(scope(), false);
+    assert.equal(owner.getOwnedLeaderEpoch(), undefined);
+    let calls = 0;
+    assert.equal(owner.withOwnedTransport(() => { calls++; return "stale"; }), undefined);
+    assert.equal(owner.commitIfOwned(() => { calls++; }), false);
+    assert.equal(owner.publishStateSectionIfOwned!("workspace", () => ({ value: { hit: true }, result: true }), { isCurrent: () => true }).committed, false);
+    assert.equal(owner.refresh({ cwd: "/repo" }), false);
+    assert.equal(calls, 0);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Ownership reads reuse identity-checked snapshots without repeated opens", async () => {
+  const temp = createTempLockPath(), statePath = join(temp.dir, "state.json");
+  const moduleUrl = new URL("../lib/locks.ts", import.meta.url).href;
+  try {
+    const result = await runNodeEval(`
+      import assert from "node:assert/strict";
+      import * as fs from "node:fs";
+      import { mock } from "node:test";
+      const statePath = ${JSON.stringify(statePath)};
+      let opens = 0, stats = 0, counting = false;
+      const { default: defaultFs, ...namedFs } = fs;
+      mock.module("node:fs", { defaultExport: { ...defaultFs }, namedExports: { ...namedFs,
+        openSync(...args) { if (counting) opens++; return fs.openSync(...args); },
+        lstatSync(...args) {
+          if (counting && args[0] === statePath) stats++;
+          return fs.lstatSync(...args);
+        },
+      } });
+      const { createTelegramLockRuntime } = await import(${JSON.stringify(moduleUrl)});
+      const state = createTelegramLockRuntime({ statePath, instanceId: "state-owner", pid: 10, isProcessAlive: () => true });
+      const acquired = state.acquire({ cwd: "/repo" });
+      assert.equal(acquired.ok, true);
+      assert.ok(acquired.ok);
+      counting = true;
+      opens = 0; stats = 0;
+      assert.equal(state.owns({ cwd: "/repo" }), true);
+      const warmOpens = opens;
+      assert.equal(warmOpens, 1, "Warm reuse populates one validated snapshot");
+      opens = 0; stats = 0;
+      for (let n = 0; n < 25; n++) {
+        assert.equal(state.owns({ cwd: "/repo" }), true);
+        assert.notEqual(state.getOwnedLeaderEpoch(), undefined);
+        state.getJournalPath();
+        assert.equal(state.getState().kind, "active-here");
+      }
+      assert.equal(opens, 0, "Verified identity reuse serves repeated ownership reads without opens");
+      assert.ok(stats >= 25 * 4, "Every reused ownership read observes strict file identity");
+      const view = state.getState();
+      assert.equal(view.kind, "active-here");
+      if (view.kind === "active-here") {
+        view.lock.pid = 999;
+        const next = state.getState();
+        assert.equal(next.kind, "active-here");
+        if (next.kind === "active-here") assert.equal(next.lock.pid, 10, "Callers never receive a mutable alias to cached ownership");
+      }
+      opens = 0;
+      const scope = state.captureFollowerRegistrationScope(acquired.lock);
+      assert.equal(scope(), true);
+      const scopeOpens = opens;
+      assert.ok(scopeOpens >= 1, "Follower scope gate reads fresh despite reuse");
+      opens = 0;
+      assert.equal(state.withOwnedTransport(() => "owned"), "owned");
+      const transportOpens = opens;
+      assert.ok(transportOpens >= 1, "Owned transport gate reads fresh despite reuse");
+      opens = 0;
+      const published = state.publishStateSectionIfOwned("runtime", current => ({ value: current, result: "unchanged" }), { isCurrent: () => true });
+      assert.deepEqual(published, { committed: true, result: "unchanged" });
+      const publicationOpens = opens;
+      assert.ok(publicationOpens >= 1, "Section publication gate reads fresh despite reuse");
+      opens = 0;
+      assert.equal(state.owns({ cwd: "/repo" }), true);
+      assert.equal(opens, 0, "Unchanged fresh gates do not disturb the reuse slot");
+      state.release();
+      opens = 0;
+      assert.equal(state.getState().kind, "inactive");
+      const releaseOpens = opens;
+      assert.ok(releaseOpens >= 1, "Local consolidated mutation invalidates cached ownership");
+      console.log(JSON.stringify({ warmOpens, freshGates: scopeOpens >= 1 && transportOpens >= 1 && publicationOpens >= 1, releaseOpens: releaseOpens >= 1 }));
+    `, { nodeArgs: ["--experimental-test-module-mocks"] });
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+    assert.equal(result.signal, null);
+    assert.deepEqual(JSON.parse(result.stdout.trim()), { warmOpens: 1, freshGates: true, releaseOpens: true });
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 

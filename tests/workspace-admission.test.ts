@@ -228,6 +228,122 @@ test("Consolidated admission keeps unverifiable leases and prunes only positivel
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
+for (const backend of ["standalone", "consolidated"] as const) {
+  test(`Admission pruning reuses exact-owner liveness per pass and refreshes each transaction (${backend})`, () => {
+    const temp = createTempPath();
+    try {
+      const makeLedger = (input: Parameters<typeof createLedger>[0]) =>
+        backend === "consolidated" ? createStateLedger(input) : createLedger(input);
+      const liveOwner = { processId: 201, processBirthId: "201:start:live" };
+      const formerBirthOwner = { processId: 201, processBirthId: "201:start:former" };
+      const unknownOwner = { processId: 301, processBirthId: "301:start:unknown" };
+      for (const { leaseOwner, operationIds } of [
+        { leaseOwner: liveOwner, operationIds: ["live-a", "live-b"] },
+        { leaseOwner: formerBirthOwner, operationIds: ["former-a"] },
+        { leaseOwner: unknownOwner, operationIds: ["unknown-a"] },
+      ]) {
+        const writer = makeLedger({ path: temp.path, owner: leaseOwner });
+        for (const operationId of operationIds)
+          assert.equal(writer.acquireAdmission({ operationId, operationKind: "send", scope: { kind: "target", target } }).kind, "acquired");
+      }
+      const ownerKey = (candidate: TelegramWorkspaceAdmissionOwner) =>
+        JSON.stringify([candidate.processId, candidate.processBirthId]);
+      const outcomes = new Map<string, "alive" | "dead" | "unverifiable">([
+        [ownerKey(liveOwner), "alive"],
+        [ownerKey(formerBirthOwner), "dead"],
+        [ownerKey(unknownOwner), "unverifiable"],
+      ]);
+      const probes: string[] = [];
+      const observer = makeLedger({
+        path: temp.path,
+        owner: { processId: 404, processBirthId: "404:start:observer" },
+        getProcessLiveness(candidate) {
+          probes.push(ownerKey(candidate));
+          return outcomes.get(ownerKey(candidate))!;
+        },
+      });
+      const request = { operationId: "prune-check", retirementIntentId: "intent", bindingKey: "binding", slot: "A", target, leaderEpoch: 1, retirementRequestedAtMs: 1 };
+      assert.equal(observer.acquireRetirementFence(request).kind, "blocked");
+      assert.deepEqual(probes.sort(), [ownerKey(liveOwner), ownerKey(formerBirthOwner), ownerKey(unknownOwner)].sort());
+      assert.deepEqual(observer.read().leases.map((lease) => lease.operationId).sort(), ["live-a", "live-b", "unknown-a"]);
+
+      probes.length = 0;
+      outcomes.set(ownerKey(unknownOwner), "dead");
+      assert.equal(observer.acquireRetirementFence(request).kind, "blocked");
+      assert.deepEqual(probes.sort(), [ownerKey(liveOwner), ownerKey(unknownOwner)].sort());
+      assert.deepEqual(observer.read().leases.map((lease) => lease.operationId).sort(), ["live-a", "live-b"]);
+
+      probes.length = 0;
+      outcomes.set(ownerKey(liveOwner), "dead");
+      assert.equal(observer.acquireRetirementFence(request).kind, "acquired");
+      assert.deepEqual(probes, [ownerKey(liveOwner)]);
+      assert.deepEqual(observer.read().leases, []);
+    } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+  });
+}
+
+test("Production Darwin admission batches foreign peer probes once per pruning transaction", async () => {
+  const temp = createTempPath();
+  try {
+    const moduleUrl = new URL("../lib/workspace-admission.ts", import.meta.url).href;
+    const source = `
+      import assert from "node:assert/strict";
+      import { createHash } from "node:crypto";
+      import { createRequire, syncBuiltinESMExports } from "node:module";
+      const child = createRequire(import.meta.url)("node:child_process");
+      const os = createRequire(import.meta.url)("node:os");
+      os.platform = () => "darwin";
+      process.kill = () => true;
+      const pidA = process.pid + 10001, pidB = process.pid + 10002;
+      let startA = "Wed Jul 29 16:19:07 2026";
+      const startB = "Thu Jul 30 10:00:00 2026";
+      const calls = [];
+      child.execFileSync = (command, args) => {
+        assert.equal(command, "/bin/ps");
+        assert.deepEqual(args.slice(0, 5), ["-o", "pid=", "-o", "lstart=", "-p"]);
+        calls.push([...args]);
+        return args[5].split(",").map(pid => {
+          if (pid === String(pidA)) return "  " + pid + " " + startA;
+          if (pid === String(pidB)) return "  " + pid + " " + startB;
+          throw new Error("unexpected pid");
+        }).join("\\n") + "\\n";
+      };
+      syncBuiltinESMExports();
+      const Admission = await import(${JSON.stringify(moduleUrl)});
+      const profileKey = "profile:test";
+      const birth = (pid, start) => pid + ":start:" + createHash("sha256").update(start).digest("hex").slice(0, 16);
+      const liveOwner = { processId: pidA, processBirthId: birth(pidA, startA) };
+      const formerOwner = { processId: pidB, processBirthId: birth(pidB, "old other birth") };
+      const makeWriter = (owner) => Admission.createTelegramWorkspaceAdmissionLedger({
+        path: process.env.LEDGER_PATH, profileKey, owner, getProcessLiveness: () => "alive",
+      });
+      const liveWriter = makeWriter(liveOwner);
+      const target = { chatId: 100, threadId: 10 };
+      for (const operationId of ["live-a", "live-b"])
+        assert.equal(liveWriter.acquireAdmission({ operationId, operationKind: "send", scope: { kind: "target", target } }).kind, "acquired");
+      assert.equal(makeWriter(formerOwner).acquireAdmission({ operationId: "former-a", operationKind: "send", scope: { kind: "chat", chatId: 200 } }).kind, "acquired");
+      const observer = Admission.createTelegramWorkspaceAdmissionLedger({
+        path: process.env.LEDGER_PATH, profileKey,
+        owner: { processId: 999, processBirthId: "999:start:observer" },
+      });
+      const request = { operationId: "prune-check", retirementIntentId: "intent", bindingKey: "binding", slot: "A", target, leaderEpoch: 1, retirementRequestedAtMs: 1 };
+      assert.equal(observer.acquireRetirementFence(request).kind, "blocked");
+      assert.equal(calls.length, 1);
+      assert.deepEqual(calls[0], ["-o", "pid=", "-o", "lstart=", "-p", [pidA, pidB].join(",")]);
+      assert.deepEqual(observer.read().leases.map(lease => lease.operationId).sort(), ["live-a", "live-b"]);
+      startA = "Fri Jul 31 11:11:11 2026";
+      assert.equal(observer.acquireRetirementFence(request).kind, "acquired");
+      assert.equal(calls.length, 2, "next transaction must probe freshly");
+      assert.deepEqual(calls[1], ["-o", "pid=", "-o", "lstart=", "-p", [pidA].join(",")]);
+      assert.deepEqual(observer.read().leases, []);
+    `;
+    const child = await runNodeEval(source, { env: { LEDGER_PATH: temp.path } });
+    assert.equal(child.code, 0, child.stdout + child.stderr);
+  } finally {
+    rmSync(temp.dir, { recursive: true, force: true });
+  }
+});
+
 test("Consolidated admission preserves closure and exact custody-v3 writer protocol fences", () => {
   const temp = createTempPath();
   try {

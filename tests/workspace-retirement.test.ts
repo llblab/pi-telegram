@@ -1170,6 +1170,238 @@ test("One occupancy snapshot reads binding-independent journal evidence once; se
   assert.equal(inspections, 3, "direct probes outside a snapshot are never cached");
 });
 
+test("One occupancy snapshot extracts shared and discovered targets once per source entry and recaptures after mutation", () => {
+  const store = createTelegramTopicTargetStore({ path: join(tmpdir(), "pi-snapshot-target-extraction-unpersisted.json") });
+  for (let index = 0; index < 5; index++) {
+    store.upsertWorkspaceBinding({
+      ...createTelegramWorkspaceBindingIdentity(`/repo/${index}`, 0)!,
+      target: { chatId: 7, threadId: 40 + index },
+      slot: String.fromCharCode(65 + index),
+      threadName: `Workspace${index}`,
+      inactiveSinceMs: index === 4 ? undefined : 1,
+      updatedAtMs: 100,
+      journalBindingsComplete: true,
+      journalBindingKeys: index === 2 ? ["binding-c"] : [],
+    });
+  }
+  const traversals = new Map<string, { length: number; index: number; update: number }>();
+  const countsFor = (label: string) => {
+    let counts = traversals.get(label);
+    if (!counts) {
+      counts = { length: 0, index: 0, update: 0 };
+      traversals.set(label, counts);
+    }
+    return counts;
+  };
+  const countedEntries = <T extends { update: unknown }>(label: string, entries: T[]) =>
+    new Proxy(entries, {
+      get(target, property, receiver) {
+        if (property === "length") countsFor(label).length++;
+        else if (typeof property === "string" && /^(?:0|[1-9]\d*)$/u.test(property))
+          countsFor(label).index++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+  const countedEntry = (label: string, update: unknown) => ({
+    entry: { get update() { countsFor(label).update++; return update; } },
+    setUpdate(next: unknown) { update = next; },
+  });
+  const shared = countedEntry("shared", { update_id: 1, message: { message_thread_id: 99, chat: { id: 7 } } });
+  const exact = countedEntry("a", { update_id: 2, message: { message_thread_id: 41, chat: { id: 7 } } });
+  const unrelated = countedEntry("b", { update_id: 3, message: { message_thread_id: 98, chat: { id: 7 } } });
+  const sharedEntries = countedEntries("shared", [shared.entry]);
+  const exactEntries = countedEntries("a", [exact.entry]);
+  const unrelatedEntries = countedEntries("b", [unrelated.entry]);
+  const reads = new Map<string, number>(), count = (key: string) => reads.set(key, (reads.get(key) ?? 0) + 1);
+  const reader = (key: string, entries: () => { update: unknown }[]) =>
+    () => ({ journal: { read: () => { count(key); return { entries: entries(), exists: true }; } } });
+  const observer = createTelegramWorkspaceProtectionObserver({
+    listFollowers: () => [], getActiveTurnTarget: () => undefined, getQueuedItems: () => [],
+    resolveLeaderJournal: reader("leader", () => sharedEntries),
+    createFollowerJournalResolver: key => key === "binding-c"
+      ? reader(key, () => [{ update: { update_id: 4, message: { message_thread_id: 77, chat: { id: 7 } } } }])
+      : () => undefined,
+    createJournalPathResolver: path => reader(path, () => path === "/ns/a.json" ? exactEntries : unrelatedEntries),
+    getJournalWriterProtection: () => "clear", getDeliveryAuthorityProtection: () => "clear",
+    inspectJournalNamespace() {
+      return { sources: [{ role: "polling", path: "/ns/inbox.json", evidence: { kind: "present" } },
+        { role: "session", path: "/ns/a.json", evidence: { kind: "present" } },
+        { role: "session", path: "/ns/b.json", evidence: { kind: "present" } }],
+        accounting: { directoryEntries: 0, files: 0, bytes: 0, work: 0 } } as never;
+    },
+  });
+  const traversalCounts = () => Object.fromEntries(
+    ["shared", "a", "b"].map(label => [label, { ...countsFor(label) }]),
+  );
+  const expectedTraversals = {
+    shared: { length: 1, index: 1, update: 1 },
+    a: { length: 1, index: 1, update: 1 },
+    b: { length: 1, index: 1, update: 1 },
+  };
+  const occupied = store.captureWorkspaceSlotOccupancy(observer.capture);
+  assert.deepEqual(occupied.bindings.map(({ slot, protection }) => ({ slot, protection })), [
+    { slot: "a", protection: "eligible" },
+    { slot: "b", protection: "protected" },
+    { slot: "c", protection: "protected" },
+    { slot: "d", protection: "eligible" },
+    { slot: "e", protection: "unknown" },
+  ]);
+  assert.deepEqual(traversalCounts(), expectedTraversals,
+    "each source array is traversed and each entry extracted once per synchronous snapshot");
+  assert.deepEqual(Object.fromEntries(reads), { leader: 1, "binding-c": 1, "/ns/a.json": 1, "/ns/b.json": 1 });
+  shared.setUpdate({ update_id: 5, message: { message_thread_id: 40, chat: { id: 7 } } });
+  traversals.clear(); reads.clear();
+  const fresh = store.captureWorkspaceSlotOccupancy(observer.capture);
+  assert.deepEqual(fresh.bindings.map(({ slot, protection }) => ({ slot, protection })), [
+    { slot: "a", protection: "protected" },
+    { slot: "b", protection: "protected" },
+    { slot: "c", protection: "protected" },
+    { slot: "d", protection: "eligible" },
+    { slot: "e", protection: "unknown" },
+  ], "a fresh snapshot observes mutated shared evidence and keeps unknown and binding protection");
+  assert.deepEqual(traversalCounts(), expectedTraversals,
+    "a fresh snapshot re-traverses and re-extracts source evidence once per source entry");
+  assert.deepEqual(Object.fromEntries(reads), { leader: 1, "binding-c": 1, "/ns/a.json": 1, "/ns/b.json": 1 });
+});
+
+test("Snapshot source target indexing work scales with entries, not candidate bindings", () => {
+  const measure = (entryCount: number, candidateCount: number) => {
+    const operations = { length: 0, index: 0, update: 0, target: 0 };
+    const entries = new Proxy(
+      Array.from({ length: entryCount }, (_, index) => ({
+        get update() {
+          operations.update++;
+          return { update_id: index + 1, message: { message_thread_id: 90 + index, chat: { id: 7 } } };
+        },
+      })),
+      {
+        get(target, property, receiver) {
+          if (property === "length") operations.length++;
+          else if (typeof property === "string" && /^(?:0|[1-9]\d*)$/u.test(property))
+            operations.index++;
+          return Reflect.get(target, property, receiver);
+        },
+      },
+    );
+    let reads = 0;
+    const observer = createTelegramWorkspaceProtectionObserver({
+      listFollowers: () => [], getActiveTurnTarget: () => undefined, getQueuedItems: () => [],
+      resolveLeaderJournal: () => ({ journal: { read: () => { reads++; return { entries }; } } }),
+      createFollowerJournalResolver: () => () => undefined,
+      getJournalWriterProtection: () => "clear", getDeliveryAuthorityProtection: () => "clear",
+    });
+    const bindings = Array.from({ length: candidateCount }, (_, index) => ({
+      ...createTelegramWorkspaceBindingIdentity(`/repo/${index}`, 0)!,
+      target: {
+        get chatId() { operations.target++; return 7; },
+        get threadId() { operations.target++; return 40 + index; },
+      },
+      slot: String.fromCharCode(65 + index),
+      threadName: `Workspace${index}`,
+      inactiveSinceMs: 1,
+      updatedAtMs: 100,
+      journalBindingsComplete: true as const,
+    }));
+    const results = observer.capture.withSnapshot!(() => bindings.map(binding => observer.capture(binding)));
+    assert.equal(results.length, candidateCount);
+    assert.ok(results.every(result => result.acceptedWork === "clear"));
+    assert.equal(reads, 1, "candidate bindings share one snapshot source read");
+    return operations;
+  };
+  const cases = [
+    { entryCount: 4, candidateCount: 5 },
+    { entryCount: 40, candidateCount: 5 },
+    { entryCount: 4, candidateCount: 25 },
+    { entryCount: 40, candidateCount: 25 },
+  ];
+  const measured = cases.map(({ entryCount, candidateCount }) => ({
+    entryCount,
+    candidateCount,
+    operations: measure(entryCount, candidateCount),
+  }));
+  for (const { entryCount, operations } of measured) {
+    assert.equal(operations.length, 1, "source entries length is read once per snapshot");
+    assert.equal(operations.index, entryCount, "each source entry is visited once per snapshot");
+    assert.equal(operations.update, entryCount, "each source update is extracted once per snapshot");
+  }
+  const targetWork = (entryCount: number, candidateCount: number) =>
+    measured.find(
+      entry => entry.entryCount === entryCount && entry.candidateCount === candidateCount,
+    )!.operations.target;
+  assert.ok(targetWork(4, 5) > 0, "candidate targets are observed during the snapshot");
+  assert.equal(targetWork(40, 5), targetWork(4, 5),
+    "candidate work at 5 bindings does not grow with source entry count");
+  assert.equal(targetWork(40, 25), targetWork(4, 25),
+    "candidate work at 25 bindings does not grow with source entry count");
+});
+
+for (const tail of ["malformed", "throwing"] as const) {
+  test(`Snapshot target indexing keeps early protection lazy over a ${tail} tail`, () => {
+    let tailReads = 0;
+    const entries = [
+      { get update() { return { update_id: 1, message: { message_thread_id: 40, chat: { id: 7 } } }; } },
+      { get update() {
+        tailReads++;
+        if (tail === "throwing") throw new Error("tail must stay lazy");
+        return { update_id: 2, message_reaction: { chat: { id: 7 }, message_id: 1 } };
+      } },
+    ];
+    const observer = createTelegramWorkspaceProtectionObserver({
+      listFollowers: () => [], getActiveTurnTarget: () => undefined, getQueuedItems: () => [],
+      resolveLeaderJournal: () => ({ journal: { read: () => ({ entries }) } }),
+      createFollowerJournalResolver: () => () => undefined,
+      getJournalWriterProtection: () => "clear", getDeliveryAuthorityProtection: () => "clear",
+    });
+    const bindingFor = (index: number) => ({
+      ...createTelegramWorkspaceBindingIdentity(`/repo/${index}`, 0)!,
+      target: { chatId: 7, threadId: 40 + index },
+      slot: String.fromCharCode(65 + index),
+      inactiveSinceMs: 1,
+      updatedAtMs: 100,
+      journalBindingsComplete: true as const,
+    });
+    const [protectedResult, unknownResult] = observer.capture.withSnapshot!(() => [
+      observer.capture(bindingFor(0)),
+      observer.capture(bindingFor(1)),
+    ]);
+    assert.equal(protectedResult.acceptedWork, "protected");
+    assert.equal(unknownResult.acceptedWork, "unknown");
+    assert.equal(tailReads, 1, "only a later non-matching candidate reaches the tail");
+  });
+}
+
+test("Snapshot target indexing keeps a throwing tail unread and still serves cached matches", () => {
+  let tailReads = 0;
+  const entries = [
+    { get update() { return { update_id: 1, message: { message_thread_id: 40, chat: { id: 7 } } }; } },
+    { get update() { tailReads++; throw new Error("tail unavailable"); } },
+  ];
+  const observer = createTelegramWorkspaceProtectionObserver({
+    listFollowers: () => [], getActiveTurnTarget: () => undefined, getQueuedItems: () => [],
+    resolveLeaderJournal: () => ({ journal: { read: () => ({ entries }) } }),
+    createFollowerJournalResolver: () => () => undefined,
+    getJournalWriterProtection: () => "clear", getDeliveryAuthorityProtection: () => "clear",
+  });
+  const bindingFor = (threadId: number, index: number) => ({
+    ...createTelegramWorkspaceBindingIdentity(`/repo/${index}`, 0)!,
+    target: { chatId: 7, threadId },
+    slot: String.fromCharCode(65 + index),
+    inactiveSinceMs: 1,
+    updatedAtMs: 100,
+    journalBindingsComplete: true as const,
+  });
+  const [firstMiss, secondMiss, cachedMatch] = observer.capture.withSnapshot!(() => [
+    observer.capture(bindingFor(43, 0)),
+    observer.capture(bindingFor(44, 1)),
+    observer.capture(bindingFor(40, 2)),
+  ]);
+  assert.equal(firstMiss.acceptedWork, "unknown");
+  assert.equal(secondMiss.acceptedWork, "unknown",
+    "a skipped throwing entry cannot turn a later miss into a clear result");
+  assert.equal(cachedMatch.acceptedWork, "protected");
+  assert.equal(tailReads, 2, "misses retry the unread tail while a cached match does not touch it");
+});
+
 test("Dead-owner reclamation refuses replacement and partial custody, then resumes interrupted exact groups", async (t) => {
   const binding: TelegramWorkspaceThreadBinding = {
     ...createTelegramWorkspaceBindingIdentity("/repo/dead-owner")!,

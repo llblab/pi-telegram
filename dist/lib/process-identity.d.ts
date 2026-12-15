@@ -22,5 +22,13 @@ export declare function getTelegramProcessLiveness(owner: {
     processId: number;
     processBirthId: string;
 }, options?: TelegramProcessLivenessOptions): TelegramProcessLiveness;
+/**
+ * Batched liveness for one admission pruning pass. Production Darwin batches live foreign PIDs into one
+ * bounded ps; local self-proof caching, injected ports and other platforms keep their existing paths.
+ */
+export declare function getTelegramProcessLivenessBatch(owners: readonly {
+    processId: number;
+    processBirthId: string;
+}[], options?: TelegramProcessLivenessOptions): TelegramProcessLiveness[];
 export declare function getTelegramProcessBirthIdentityLiveness(processBirthId: string, options?: TelegramProcessLivenessOptions): TelegramProcessLiveness;
 export {};

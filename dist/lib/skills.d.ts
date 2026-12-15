@@ -1,7 +1,7 @@
 /**
  * Bundled Telegram skill discovery
  * Zones: pi agent, telegram guidance
- * Owns checkout discovery and the manifest-gated Semantic Atlas fallback
+ * Owns raw checkout discovery
  */
 import type { ExtensionAPI } from "./pi.ts";
 export declare function getTelegramExtensionPackageRoot(modulePath: string): string;

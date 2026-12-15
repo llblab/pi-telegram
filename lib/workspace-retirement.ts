@@ -157,12 +157,7 @@ export function captureTelegramWorkspaceJournalProtectionSources(input: {
     scope: TelegramWorkspaceJournalProtectionSource["scope"],
     resolve: () => TelegramWorkspaceJournalReader | undefined,
   ): void => {
-    const sharedKey =
-      scope.kind === "shared"
-        ? "shared"
-        : scope.kind === "discovered"
-          ? `discovered:${scope.path}`
-          : undefined;
+    const sharedKey = getSharedSourceScopeKey(scope);
     let source =
       sharedKey === undefined
         ? undefined
@@ -229,6 +224,14 @@ export function captureTelegramWorkspaceJournalProtectionSources(input: {
   return { sources, complete };
 }
 
+function getSharedSourceScopeKey(
+  scope: TelegramWorkspaceJournalProtectionSource["scope"],
+): string | undefined {
+  if (scope.kind === "shared") return "shared";
+  if (scope.kind === "discovered") return `discovered:${scope.path}`;
+  return undefined;
+}
+
 export type TelegramWorkspaceJournalProtectionSource =
   | {
       kind: "available";
@@ -286,15 +289,87 @@ function getJournalUpdateTarget(
   };
 }
 
-export function resolveTelegramWorkspaceAcceptedWorkProtection(input: {
-  binding: TelegramWorkspaceThreadBinding;
-  localAcceptedTargets: readonly { chatId: number; threadId?: number }[];
-  journalSources: readonly TelegramWorkspaceJournalProtectionSource[];
-  sourcesComplete: boolean;
-}): TelegramWorkspaceProtectionState {
+interface TelegramWorkspaceJournalTargetIndex {
+  entries: readonly { update: unknown }[];
+  entryCount: number;
+  targets: Map<number, Set<number | undefined>>;
+  unknown: boolean;
+  cursor: number;
+}
+type TelegramWorkspaceJournalTargetIndexCache = Map<
+  readonly { update: unknown }[],
+  TelegramWorkspaceJournalTargetIndex
+>;
+
+function getTelegramJournalTargetIndex(
+  entries: readonly { update: unknown }[],
+  cache: TelegramWorkspaceJournalTargetIndexCache | undefined,
+): TelegramWorkspaceJournalTargetIndex {
+  const cached = cache?.get(entries);
+  if (cached) return cached;
+  const index: TelegramWorkspaceJournalTargetIndex = {
+    entries,
+    entryCount: entries.length,
+    targets: new Map(),
+    unknown: false,
+    cursor: 0,
+  };
+  cache?.set(entries, index);
+  return index;
+}
+
+function journalSourceProtectsTarget(
+  index: TelegramWorkspaceJournalTargetIndex,
+  target: TelegramTarget,
+): boolean {
+  const chatId = target.chatId;
+  const threadId = target.threadId;
+  if (
+    !Number.isNaN(chatId) &&
+    !Number.isNaN(threadId) &&
+    (index.targets.get(chatId)?.has(threadId) ?? false)
+  )
+    return true;
+  while (index.cursor < index.entryCount) {
+    const extracted = getJournalUpdateTarget(
+      index.entries[index.cursor]!.update,
+    );
+    index.cursor++;
+    if (!extracted) {
+      index.unknown = true;
+      continue;
+    }
+    let threads = index.targets.get(extracted.chatId);
+    if (!threads) {
+      threads = new Set();
+      index.targets.set(extracted.chatId, threads);
+    }
+    threads.add(extracted.threadId);
+    if (sameTarget(extracted, target)) return true;
+  }
+  return false;
+}
+
+function resolveAcceptedWorkProtectionWithCache(
+  input: {
+    binding: TelegramWorkspaceThreadBinding;
+    localAcceptedTargets: readonly { chatId: number; threadId?: number }[];
+    journalSources: readonly TelegramWorkspaceJournalProtectionSource[];
+    sourcesComplete: boolean;
+  },
+  targetCache?: TelegramWorkspaceJournalTargetIndexCache,
+): TelegramWorkspaceProtectionState {
+  let bindingTarget: TelegramTarget | undefined;
+  const getBindingTarget = (): TelegramTarget => {
+    if (!bindingTarget) {
+      const { target } = input.binding;
+      bindingTarget = { chatId: target.chatId, threadId: target.threadId };
+    }
+    return bindingTarget;
+  };
   if (
     input.localAcceptedTargets.some((target) =>
-      sameTarget(target, input.binding.target),
+      sameTarget(target, getBindingTarget()),
     )
   ) {
     return "protected";
@@ -309,19 +384,26 @@ export function resolveTelegramWorkspaceAcceptedWorkProtection(input: {
       unknown = true;
       continue;
     }
-    if (source.scope.kind === "binding" && source.entries.length > 0) {
+    if (source.scope.kind === "binding") {
+      if (source.entries.length > 0) return "protected";
+      continue;
+    }
+    const index = getTelegramJournalTargetIndex(source.entries, targetCache);
+    if (index.entryCount === 0) continue;
+    if (journalSourceProtectsTarget(index, getBindingTarget()))
       return "protected";
-    }
-    for (const entry of source.entries) {
-      const target = getJournalUpdateTarget(entry.update);
-      if (!target) {
-        unknown = true;
-        continue;
-      }
-      if (sameTarget(target, input.binding.target)) return "protected";
-    }
+    if (index.unknown) unknown = true;
   }
   return unknown ? "unknown" : "clear";
+}
+
+export function resolveTelegramWorkspaceAcceptedWorkProtection(input: {
+  binding: TelegramWorkspaceThreadBinding;
+  localAcceptedTargets: readonly { chatId: number; threadId?: number }[];
+  journalSources: readonly TelegramWorkspaceJournalProtectionSource[];
+  sourcesComplete: boolean;
+}): TelegramWorkspaceProtectionState {
+  return resolveAcceptedWorkProtectionWithCache(input);
 }
 
 export type TelegramWorkspaceJournalPruneResult =
@@ -523,6 +605,13 @@ export function captureTelegramWorkspaceExternalProtection(input: {
     binding: TelegramWorkspaceThreadBinding,
   ) => TelegramWorkspaceProtectionState;
 }): TelegramWorkspaceExternalProtectionEvidence {
+  return captureTelegramWorkspaceExternalProtectionWithCache(input);
+}
+
+function captureTelegramWorkspaceExternalProtectionWithCache(
+  input: Parameters<typeof captureTelegramWorkspaceExternalProtection>[0],
+  targetCache?: TelegramWorkspaceJournalTargetIndexCache,
+): TelegramWorkspaceExternalProtectionEvidence {
   let liveOwner: TelegramWorkspaceProtectionState = "unknown";
   let acceptedWork: TelegramWorkspaceProtectionState = "unknown";
   let deliveryAuthority: TelegramWorkspaceProtectionState = "unknown";
@@ -534,12 +623,15 @@ export function captureTelegramWorkspaceExternalProtection(input: {
   try {
     const journals = input.captureJournalSources(input.binding);
     const local = input.getLocalAcceptedTargets(input.binding);
-    acceptedWork = resolveTelegramWorkspaceAcceptedWorkProtection({
-      binding: input.binding,
-      localAcceptedTargets: local.targets,
-      journalSources: journals.sources,
-      sourcesComplete: journals.complete && local.complete,
-    });
+    acceptedWork = resolveAcceptedWorkProtectionWithCache(
+      {
+        binding: input.binding,
+        localAcceptedTargets: local.targets,
+        journalSources: journals.sources,
+        sourcesComplete: journals.complete && local.complete,
+      },
+      targetCache,
+    );
   } catch {
     // Unavailable queue or journal evidence must not clear accepted work.
   }
@@ -610,6 +702,7 @@ export function createTelegramWorkspaceProtectionObserver(
     | {
         namespace?: { value?: TelegramJournalNamespaceInspection; error?: unknown };
         reads: Map<string, TelegramWorkspaceJournalProtectionSource>;
+        targets: TelegramWorkspaceJournalTargetIndexCache;
       }
     | undefined;
   const inspectNamespace = (): TelegramJournalNamespaceInspection | undefined => {
@@ -626,7 +719,7 @@ export function createTelegramWorkspaceProtectionObserver(
   };
   const withSnapshot = <T>(run: () => T): T => {
     if (snapshot) return run();
-    snapshot = { reads: new Map() };
+    snapshot = { reads: new Map(), targets: new Map() };
     try {
       return run();
     } finally {
@@ -695,53 +788,59 @@ export function createTelegramWorkspaceProtectionObserver(
   const captureOne = function (
     binding: TelegramWorkspaceThreadBinding,
   ): TelegramWorkspaceExternalProtectionEvidence {
-    return captureTelegramWorkspaceExternalProtection({
-      binding,
-      getLiveOwnerProtection(candidate) {
-        if (
-          deps
-            .listFollowers()
-            .some(
-              (follower) =>
-                !!follower.target &&
-                sameTarget(follower.target, candidate.target),
-            )
-        )
-          return "protected";
-        if (!deps.getJournalWriterProtection) return "unknown";
-        let unknown = candidate.journalBindingsComplete !== true;
-        const writerKeys = new Set([
-          ...(candidate.journalBindingKeys ?? []),
-          ...(candidate.journalSources ?? []).map(
-            (source) => source.recipientBindingKey,
-          ),
-        ]);
-        for (const journalBindingKey of writerKeys) {
-          const protection = deps.getJournalWriterProtection(journalBindingKey);
-          if (protection === "protected") return "protected";
-          if (protection === "unknown") unknown = true;
-        }
-        return unknown ? "unknown" : "clear";
-      },
-      getLocalAcceptedTargets(candidate) {
-        const items = deps.getQueuedItems();
-        const targets: TelegramTarget[] = [];
-        const activeTarget = deps.getActiveTurnTarget();
-        if (activeTarget) targets.push(activeTarget);
-        let complete = true;
-        for (const item of items) {
-          if (item.target) targets.push(item.target);
-          else if (item.chatId === candidate.target.chatId) complete = false;
-        }
-        return { targets, complete };
-      },
-      captureJournalSources,
-      ...(deps.getDeliveryAuthorityProtection
-        ? {
-            getDeliveryAuthorityProtection: deps.getDeliveryAuthorityProtection,
+    return captureTelegramWorkspaceExternalProtectionWithCache(
+      {
+        binding,
+        getLiveOwnerProtection(candidate) {
+          if (
+            deps
+              .listFollowers()
+              .some(
+                (follower) =>
+                  !!follower.target &&
+                  sameTarget(follower.target, candidate.target),
+              )
+          )
+            return "protected";
+          if (!deps.getJournalWriterProtection) return "unknown";
+          let unknown = candidate.journalBindingsComplete !== true;
+          const writerKeys = new Set([
+            ...(candidate.journalBindingKeys ?? []),
+            ...(candidate.journalSources ?? []).map(
+              (source) => source.recipientBindingKey,
+            ),
+          ]);
+          for (const journalBindingKey of writerKeys) {
+            const protection = deps.getJournalWriterProtection(
+              journalBindingKey,
+            );
+            if (protection === "protected") return "protected";
+            if (protection === "unknown") unknown = true;
           }
-        : {}),
-    });
+          return unknown ? "unknown" : "clear";
+        },
+        getLocalAcceptedTargets(candidate) {
+          const items = deps.getQueuedItems();
+          const targets: TelegramTarget[] = [];
+          const activeTarget = deps.getActiveTurnTarget();
+          if (activeTarget) targets.push(activeTarget);
+          let complete = true;
+          for (const item of items) {
+            if (item.target) targets.push(item.target);
+            else if (item.chatId === candidate.target.chatId) complete = false;
+          }
+          return { targets, complete };
+        },
+        captureJournalSources,
+        ...(deps.getDeliveryAuthorityProtection
+          ? {
+              getDeliveryAuthorityProtection:
+                deps.getDeliveryAuthorityProtection,
+            }
+          : {}),
+      },
+      snapshot?.targets,
+    );
   };
   return {
     capture: Object.assign(captureOne, { withSnapshot }),

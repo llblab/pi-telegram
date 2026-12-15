@@ -12,7 +12,7 @@ import { parseTelegramIntegerId as asInteger, getTelegramTargetKey as getTargetR
 import { isTelegramApiCommitUnknownError, TelegramApiCommitUnknownError, } from "./telegram-api.js";
 import { getTelegramTopicName as buildTelegramTopicName, chooseTelegramThreadName, getTelegramManualThreadDisplayNameValidationError, getTelegramThreadNameLeadingSlot, getTelegramTopicIdentityName, getTelegramTopicTitleForThreadName, isTelegramTopicThreadNameValidForSlot, normalizeTelegramTopicTargetThreadName, } from "./thread-naming.js";
 import { isWireRecord as restoreObject, isNonEmptyWireString as restoreText, } from "./wire.js";
-import { renameTelegramPathWithRetry, isTelegramOwnerPrivate, TELEGRAM_STRICT_READ_FLAGS, readTelegramRuntimeState, withTelegramFileTransaction, withTelegramRuntimeStateTransaction, } from "./locks.js";
+import { renameTelegramPathWithRetry, isTelegramOwnerPrivate, TELEGRAM_STRICT_READ_FLAGS, createTelegramRuntimeStateReadCache, readTelegramRuntimeState, withTelegramFileTransaction, withTelegramRuntimeStateTransaction, } from "./locks.js";
 import { resolveTelegramProfileTempFilePath } from "./paths.js";
 import { createTelegramRuntimeProjectionStore } from "./status.js";
 import * as ThreadReconciler from "./thread-reconciler.js";
@@ -1544,19 +1544,19 @@ export function resolveTelegramWorkspaceProvisionRecoveryPath(statePath, profile
 export function createTelegramConsolidatedWorkspaceStorage(options) {
     const { getPath, getProfile, captureAuthority, publishIfOwned } = options;
     const profileName = () => getProfile() ?? "default";
-    const readRaw = () => {
+    const readValidated = () => {
         const path = getPath(), profile = profileName(), root = readTelegramRuntimeState(path);
         const raw = Object.hasOwn(root.profiles, profile)
             ? root.profiles[profile]?.workspace
             : undefined;
-        parseTelegramWorkspaceStateSection(raw, profile);
+        const parsed = parseTelegramWorkspaceStateSection(raw, profile);
         if (path !== getPath() || profile !== profileName())
             throw new Error("Workspace storage scope changed during observation.");
-        return raw;
+        return { raw, parsed };
     };
     return {
-        readRaw,
-        read: () => parseTelegramWorkspaceStateSection(readRaw(), profileName()),
+        readRaw: () => readValidated().raw,
+        read: () => readValidated().parsed,
         capturePublication() {
             const path = getPath(), profile = profileName(), authority = captureAuthority();
             if (!authority)
@@ -2860,6 +2860,7 @@ export function createTelegramTopicTargetStore(options) {
         })
         : undefined;
     let workspaceFrame;
+    let workspaceFreshReadDepth = 0;
     const readStoreSnapshot = (path, requirePrivate = true, asynchronous = false) => {
         if (!workspaceIO)
             return readWorkspaceSnapshot(path, requirePrivate, asynchronous);
@@ -2920,6 +2921,16 @@ export function createTelegramTopicTargetStore(options) {
         return workspaceIO && !workspaceFrame
             ? (consolidated?.stateTransaction ?? withTelegramRuntimeStateTransaction)(path, sample, { recoverAbandoned: false })
             : sample();
+    };
+    const readWorkspaceReadOnlyOnce = (path) => parseTopicTargetFile(readStoreSnapshot(path, false) ?? { version: 1, records: [] });
+    const readWorkspaceReadOnlyCached = createTelegramRuntimeStateReadCache(readWorkspaceReadOnlyOnce);
+    const readWorkspaceReadOnlyProjection = () => {
+        const path = getPath(), profile = activeProfile(), file = !workspaceIO || workspaceFrame || workspaceFreshReadDepth > 0
+            ? readWorkspaceReadOnlyOnce(path)
+            : readWorkspaceReadOnlyCached(path, profile);
+        if (path !== getPath() || profile !== activeProfile())
+            throw new Error("Workspace storage scope changed during observation.");
+        return file;
     };
     const getRecoveryPath = (path) => consolidated
         ? resolveTelegramWorkspaceProvisionRecoveryPath(path, activeProfile(), "consolidated")
@@ -3854,7 +3865,7 @@ export function createTelegramTopicTargetStore(options) {
         },
         commitWorkspaceRestoreRegistration: withRestoreRegistration,
         listTemporaryThreadTargets() {
-            const file = parseTopicTargetFile(readStoreSnapshot(getPath(), false) ?? { version: 1, records: [] });
+            const file = readWorkspaceReadOnlyProjection();
             return (file.workspaceRestore?.temporaryThreads ?? []).flatMap((entry) => entry.target ? [{ ...entry.target }] : []);
         },
         withWorkspaceRestoreSnapshot(expected, observe) {
@@ -3873,24 +3884,32 @@ export function createTelegramTopicTargetStore(options) {
             });
         },
         withWorkspaceLiveRebindSnapshot(expected, observe) {
-            const path = getPath(), profile = activeProfile();
-            // A synchronous read-only grant is safe both before and inside an owned publication frame; no nested transaction.
-            const file = parseTopicTargetFile(readStoreSnapshot(path, false));
-            if (!scopeMatches(path, profile) ||
-                !matchesRetainedLiveRebind(file.workspaceRestore?.liveRebindings, expected))
-                throw new Error("Workspace live-rebind observation changed.");
-            assertWorkspaceRestoreBindingProtection(file);
-            assertRestoreRecoveryProtection(path, provisioningProtectionIntents(file.workspaceRestore), file.pendingProvisions ?? []);
-            observe({
-                threads: file.threads,
-                workspaceBindings: file.workspaceBindings,
-            });
-            if (!scopeMatches(path, profile) ||
-                !isDeepStrictEqual(parseTopicTargetFile(readStoreSnapshot(path, false)), file))
-                throw new Error("Workspace live-rebind observation changed.");
+            const path = getPath(), profile = activeProfile(), freshRead = !!workspaceIO && !workspaceFrame;
+            if (freshRead)
+                workspaceFreshReadDepth += 1;
+            try {
+                // A synchronous read-only grant is safe both before and inside an owned publication frame; no nested transaction.
+                const file = parseTopicTargetFile(readStoreSnapshot(path, false));
+                if (!scopeMatches(path, profile) ||
+                    !matchesRetainedLiveRebind(file.workspaceRestore?.liveRebindings, expected))
+                    throw new Error("Workspace live-rebind observation changed.");
+                assertWorkspaceRestoreBindingProtection(file);
+                assertRestoreRecoveryProtection(path, provisioningProtectionIntents(file.workspaceRestore), file.pendingProvisions ?? []);
+                observe({
+                    threads: file.threads,
+                    workspaceBindings: file.workspaceBindings,
+                });
+                if (!scopeMatches(path, profile) ||
+                    !isDeepStrictEqual(parseTopicTargetFile(readStoreSnapshot(path, false)), file))
+                    throw new Error("Workspace live-rebind observation changed.");
+            }
+            finally {
+                if (freshRead)
+                    workspaceFreshReadDepth -= 1;
+            }
         },
         getWorkspaceReaderRequirements() {
-            const file = parseTopicTargetFile(readStoreSnapshot(getPath(), false) ?? { version: 1, records: [] });
+            const file = readWorkspaceReadOnlyProjection();
             return {
                 preDispatchRebind: file.workspaceRestore?.liveRebindings?.some(value => value.inputRelease !== undefined) === true,
                 cancelledOrphanIntent: file.workspaceRestore?.temporaryThreads?.some(value => value.phase === "orphan-cancelled") === true,
@@ -3898,7 +3917,7 @@ export function createTelegramTopicTargetStore(options) {
             };
         },
         listProtectedLiveRebindTargets() {
-            const file = parseTopicTargetFile(readStoreSnapshot(getPath(), false) ?? { version: 1, records: [] });
+            const file = readWorkspaceReadOnlyProjection();
             return protectedLiveRebindOldTargets(file.workspaceRestore);
         },
         isWorkspaceLiveRebindCleanupTargetProtected(input) {

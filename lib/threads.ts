@@ -52,6 +52,7 @@ import {
   renameTelegramPathWithRetry,
   isTelegramOwnerPrivate,
   TELEGRAM_STRICT_READ_FLAGS,
+  createTelegramRuntimeStateReadCache,
   readTelegramRuntimeState,
   withTelegramFileTransaction,
   withTelegramRuntimeStateTransaction,
@@ -3012,21 +3013,24 @@ export function createTelegramConsolidatedWorkspaceStorage(
 ) {
   const { getPath, getProfile, captureAuthority, publishIfOwned } = options;
   const profileName = (): string => getProfile() ?? "default";
-  const readRaw = (): unknown => {
+  const readValidated = (): {
+    raw: unknown;
+    parsed: TelegramTopicTargetFile | undefined;
+  } => {
     const path = getPath(),
       profile = profileName(),
       root = readTelegramRuntimeState(path);
     const raw = Object.hasOwn(root.profiles, profile)
       ? root.profiles[profile]?.workspace
       : undefined;
-    parseTelegramWorkspaceStateSection(raw, profile);
+    const parsed = parseTelegramWorkspaceStateSection(raw, profile);
     if (path !== getPath() || profile !== profileName())
       throw new Error("Workspace storage scope changed during observation.");
-    return raw;
+    return { raw, parsed };
   };
   return {
-    readRaw,
-    read: () => parseTelegramWorkspaceStateSection(readRaw(), profileName()),
+    readRaw: () => readValidated().raw,
+    read: () => readValidated().parsed,
     capturePublication(): TelegramWorkspaceStatePublication | undefined {
       const path = getPath(),
         profile = profileName(),
@@ -4813,6 +4817,7 @@ export function createTelegramTopicTargetStore(
       })
     : undefined;
   let workspaceFrame: TelegramWorkspaceStorageFrame | undefined;
+  let workspaceFreshReadDepth = 0;
   const readStoreSnapshot = (
     path: string,
     requirePrivate = true,
@@ -4878,6 +4883,27 @@ export function createTelegramTopicTargetStore(
     return workspaceIO && !workspaceFrame
       ? (consolidated?.stateTransaction ?? withTelegramRuntimeStateTransaction)(path, sample, { recoverAbandoned: false })
       : sample();
+  };
+  const readWorkspaceReadOnlyOnce = (
+    path: string,
+  ): TelegramTopicTargetFile =>
+    parseTopicTargetFile(
+      readStoreSnapshot(path, false) ?? { version: 1, records: [] },
+    );
+  const readWorkspaceReadOnlyCached =
+    createTelegramRuntimeStateReadCache<TelegramTopicTargetFile>(
+      readWorkspaceReadOnlyOnce,
+    );
+  const readWorkspaceReadOnlyProjection = (): TelegramTopicTargetFile => {
+    const path = getPath(),
+      profile = activeProfile(),
+      file =
+        !workspaceIO || workspaceFrame || workspaceFreshReadDepth > 0
+          ? readWorkspaceReadOnlyOnce(path)
+          : readWorkspaceReadOnlyCached(path, profile);
+    if (path !== getPath() || profile !== activeProfile())
+      throw new Error("Workspace storage scope changed during observation.");
+    return file;
   };
   const getRecoveryPath = (path: string) =>
     consolidated
@@ -6061,9 +6087,7 @@ export function createTelegramTopicTargetStore(
     },
     commitWorkspaceRestoreRegistration: withRestoreRegistration,
     listTemporaryThreadTargets() {
-      const file = parseTopicTargetFile(
-        readStoreSnapshot(getPath(), false) ?? { version: 1, records: [] },
-      );
+      const file = readWorkspaceReadOnlyProjection();
       return (file.workspaceRestore?.temporaryThreads ?? []).flatMap((entry) =>
         entry.target ? [{ ...entry.target }] : [],
       );
@@ -6085,35 +6109,41 @@ export function createTelegramTopicTargetStore(
     },
     withWorkspaceLiveRebindSnapshot(expected, observe) {
       const path = getPath(),
-        profile = activeProfile();
-      // A synchronous read-only grant is safe both before and inside an owned publication frame; no nested transaction.
-      const file = parseTopicTargetFile(readStoreSnapshot(path, false));
-      if (
-        !scopeMatches(path, profile) ||
-        !matchesRetainedLiveRebind(file.workspaceRestore?.liveRebindings, expected)
-      )
-        throw new Error("Workspace live-rebind observation changed.");
-      assertWorkspaceRestoreBindingProtection(file);
-      assertRestoreRecoveryProtection(
-        path,
-        provisioningProtectionIntents(file.workspaceRestore!),
-        file.pendingProvisions ?? [],
-      );
-      observe({
-        threads: file.threads,
-        workspaceBindings: file.workspaceBindings,
-      });
-      if (
-        !scopeMatches(path, profile) ||
-        !isDeepStrictEqual(
-          parseTopicTargetFile(readStoreSnapshot(path, false)),
-          file,
+        profile = activeProfile(),
+        freshRead = !!workspaceIO && !workspaceFrame;
+      if (freshRead) workspaceFreshReadDepth += 1;
+      try {
+        // A synchronous read-only grant is safe both before and inside an owned publication frame; no nested transaction.
+        const file = parseTopicTargetFile(readStoreSnapshot(path, false));
+        if (
+          !scopeMatches(path, profile) ||
+          !matchesRetainedLiveRebind(file.workspaceRestore?.liveRebindings, expected)
         )
-      )
-        throw new Error("Workspace live-rebind observation changed.");
+          throw new Error("Workspace live-rebind observation changed.");
+        assertWorkspaceRestoreBindingProtection(file);
+        assertRestoreRecoveryProtection(
+          path,
+          provisioningProtectionIntents(file.workspaceRestore!),
+          file.pendingProvisions ?? [],
+        );
+        observe({
+          threads: file.threads,
+          workspaceBindings: file.workspaceBindings,
+        });
+        if (
+          !scopeMatches(path, profile) ||
+          !isDeepStrictEqual(
+            parseTopicTargetFile(readStoreSnapshot(path, false)),
+            file,
+          )
+        )
+          throw new Error("Workspace live-rebind observation changed.");
+      } finally {
+        if (freshRead) workspaceFreshReadDepth -= 1;
+      }
     },
     getWorkspaceReaderRequirements() {
-      const file = parseTopicTargetFile(readStoreSnapshot(getPath(), false) ?? { version: 1, records: [] });
+      const file = readWorkspaceReadOnlyProjection();
       return {
         preDispatchRebind: file.workspaceRestore?.liveRebindings?.some(value => value.inputRelease !== undefined) === true,
         cancelledOrphanIntent: file.workspaceRestore?.temporaryThreads?.some(value => value.phase === "orphan-cancelled") === true,
@@ -6121,7 +6151,7 @@ export function createTelegramTopicTargetStore(
       };
     },
     listProtectedLiveRebindTargets() {
-      const file = parseTopicTargetFile(readStoreSnapshot(getPath(), false) ?? { version: 1, records: [] });
+      const file = readWorkspaceReadOnlyProjection();
       return protectedLiveRebindOldTargets(file.workspaceRestore);
     },
     isWorkspaceLiveRebindCleanupTargetProtected(input) {

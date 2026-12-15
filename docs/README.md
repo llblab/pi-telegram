@@ -14,7 +14,6 @@ Living index of project documentation in `/docs`.
 - [activity.md](./activity.md) — Normalized Pi lifecycle API for extension-owned reasoning, intermediate prose, tool activity, source identity, delivery contexts, and consumer policy examples
 - [../.agents/skills/telegram-bot/SKILL.md](../.agents/skills/telegram-bot/SKILL.md) — Agent-facing Telegram Bot API lookup skill backed by a local full Bot API reference
 - [../.agents/skills/domain-dag/SKILL.md](../.agents/skills/domain-dag/SKILL.md) — Project-local Domain DAG architecture skill and validator guidance
-- [../vendor/semantic-atlas/SKILL.md](../vendor/semantic-atlas/SKILL.md) — Portable explanations, offline HTML and editable atlases; [discovery and filtering](./public-api.md#semantic-atlas-discovery)
 - [command-templates.md](./command-templates.md) — Bridge adapters and the portable execution standard
 - [Agent Experience](../.agents/skills/agent-experience/references/standard.md) — Portable AX presentation profile for operator and agent output; see [public API](./public-api.md) for the local status command
 - [inbound.md](./inbound.md) — Local `pi-telegram` inbound text/media handler bus, programmatic inbound handlers, registered STT provider fallbacks, legacy `attachmentHandlers` compatibility, placeholders, and fallbacks
