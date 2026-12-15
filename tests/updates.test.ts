@@ -103,6 +103,7 @@ import { createTelegramJournalSourceSerialization,
   type TelegramUpdateJournalQueueOwner,
   type TelegramUpdateJournalStore,
 } from "../lib/journal.ts";
+import { downloadTelegramMessageFiles, type TelegramMediaMessage } from "../lib/media.ts";
 import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
 
 for (const fault of ["normal", "refused", "authority", "context", "binding", "owner", "changed", "missing", "reported",
@@ -9205,6 +9206,169 @@ test("Update worker retries indefinitely with delay capped at the maximum", asyn
   assert.equal(worker.getState().retryWaitCount, 1);
   assert.equal(worker.getState().failedCount, 0);
   await worker.stop();
+});
+
+// Bounded baseline observation: proves only that these observed attempts stay retry-wait
+// and an independent update drains; it does not claim a terminal outcome for endless failure.
+test("Attachment download retry diagnostic: transient recovery, bounded persistent retry-wait, independent update served", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-attachment-diagnostic-"));
+  let nowMs = 1_000;
+  const journal = createTelegramUpdateJournalStore({
+    path: join(dir, "journal.json"),
+    profileName: "default",
+    botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "attachment-diagnostic" }),
+    getNowMs: () => nowMs,
+  });
+  const attachmentUpdate = (updateId: number, fileId: string) => ({
+    update_id: updateId,
+    message: {
+      message_id: 100 + updateId,
+      chat: { id: 7, type: "private" },
+      from: { id: 7, is_bot: false },
+      document: {
+        file_id: fileId,
+        file_name: `${fileId}.bin`,
+        mime_type: "application/octet-stream",
+        file_size: 10,
+      },
+    },
+  });
+  const textUpdate = (updateId: number) => ({
+    update_id: updateId,
+    message: {
+      message_id: 100 + updateId,
+      chat: { id: 7, type: "private" },
+      from: { id: 7, is_bot: false },
+      text: "independent update",
+    },
+  });
+  type ScheduledRetry = { callback: () => void; delayMs: number; cancelled: boolean };
+  let scheduled: ScheduledRetry | undefined;
+  const executions: number[] = [];
+  const downloadAttempts: Array<{ updateId: number; outcome: "success" | "failure"; error?: string }> = [];
+  const sources: Array<{ fileId: string; fileName: string; source: unknown }> = [];
+  let transientAttempts = 0;
+  let persistentSizeAttempts = 0;
+  const worker = createTelegramUpdateWorkerRuntime<string>({
+    journal,
+    hasAuthority: () => true,
+    getNowMs: () => nowMs,
+    scheduleRetry(callback, delayMs) {
+      scheduled = { callback, delayMs, cancelled: false };
+      return scheduled;
+    },
+    cancelRetry(handle) {
+      (handle as ScheduledRetry).cancelled = true;
+    },
+    async executeUpdate(update) {
+      executions.push(update.update_id);
+      const message = update.message as TelegramMediaMessage;
+      try {
+        const files = await downloadTelegramMessageFiles([message], {
+          async downloadFile(fileId, fileName, source) {
+            sources.push({ fileId, fileName, source });
+            if (fileId === "transient-file") {
+              transientAttempts += 1;
+              if (transientAttempts === 1) {
+                throw new Error("Failed to download Telegram file: 503");
+              }
+            }
+            if (fileId === "oversize-file") {
+              persistentSizeAttempts += 1;
+              throw new Error("Telegram file exceeds size limit (10 bytes > 5 bytes)");
+            }
+            return `/offline/${fileName}`;
+          },
+        });
+        if (message.document) {
+          assert.deepEqual(files.map((file) => file.path), [`/offline/${message.document.file_name}`]);
+        }
+        downloadAttempts.push({ updateId: update.update_id, outcome: "success" });
+        return { kind: "complete" as const };
+      } catch (error) {
+        downloadAttempts.push({
+          updateId: update.update_id,
+          outcome: "failure",
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
+    },
+  });
+  try {
+    journal.appendBatch([attachmentUpdate(1, "transient-file")]);
+    worker.start("attachment-diagnostic");
+    await worker.waitForDrain();
+    let entry = journal.read().entries.find((candidate) => candidate.updateId === 1);
+    assert.equal(entry?.state, "retry-wait");
+    assert.equal(entry?.failure?.attemptCount, 1);
+    assert.equal(entry?.nextRetryAtMs, 2_000);
+    assert.equal(scheduled?.delayMs, 1_000);
+    assert.deepEqual(downloadAttempts, [{ updateId: 1, outcome: "failure", error: "Failed to download Telegram file: 503" }]);
+
+    nowMs = entry.nextRetryAtMs!;
+    scheduled!.callback();
+    await worker.waitForDrain();
+    assert.deepEqual(executions, [1, 1]);
+    assert.deepEqual(journal.read().entries, []);
+    assert.equal(worker.getState().lastCompletedUpdateId, 1);
+    assert.equal(downloadAttempts.at(-1)?.outcome, "success");
+
+    journal.appendBatch([attachmentUpdate(2, "oversize-file")]);
+    worker.signal();
+    await worker.waitForDrain();
+    entry = journal.read().entries.find((candidate) => candidate.updateId === 2);
+    assert.equal(entry?.state, "retry-wait");
+    assert.equal(entry?.failure?.attemptCount, 1);
+    assert.equal(entry?.nextRetryAtMs, 3_000);
+    assert.equal(scheduled?.delayMs, 1_000);
+    assert.equal(persistentSizeAttempts, 1);
+    assert.equal(downloadAttempts.at(-1)?.error, "Telegram file exceeds size limit (10 bytes > 5 bytes)");
+    assert.deepEqual(sources.at(-1), {
+      fileId: "oversize-file",
+      fileName: "oversize-file.bin",
+      source: {
+        kind: "document",
+        messageId: 102,
+        userFileName: "oversize-file.bin",
+        chat: { id: 7, type: "private" },
+      },
+    });
+
+    journal.appendBatch([textUpdate(3)]);
+    worker.signal();
+    await worker.waitForDrain();
+    assert.deepEqual(executions, [1, 1, 2, 3]);
+    assert.deepEqual(journal.read().entries.map((candidate) => candidate.updateId), [2]);
+    assert.equal(journal.read().entries[0]?.state, "retry-wait");
+    assert.equal(worker.getState().lastCompletedUpdateId, 3);
+
+    nowMs = entry.nextRetryAtMs!;
+    scheduled!.callback();
+    await worker.waitForDrain();
+    entry = journal.read().entries.find((candidate) => candidate.updateId === 2);
+    assert.equal(entry?.failure?.attemptCount, 2);
+    assert.equal(entry?.nextRetryAtMs, 5_000);
+    assert.equal(scheduled?.delayMs, 2_000);
+
+    nowMs = entry.nextRetryAtMs!;
+    scheduled!.callback();
+    await worker.waitForDrain();
+    entry = journal.read().entries.find((candidate) => candidate.updateId === 2);
+    assert.equal(entry?.state, "retry-wait");
+    assert.equal(entry?.failure?.attemptCount, 3);
+    assert.equal(entry?.nextRetryAtMs, 9_000);
+    assert.equal(scheduled?.delayMs, 4_000);
+    assert.equal(entry?.terminalAtMs, undefined);
+    assert.equal(entry?.terminalReason, undefined);
+    assert.equal(entry?.terminalFailureId, undefined);
+    assert.equal(worker.getState().failedCount, 0);
+    assert.equal(worker.getState().retryWaitCount, 1);
+    assert.equal(persistentSizeAttempts, 3, "bounded observation stops after three persistent size failures");
+  } finally {
+    await worker.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("Update worker preserves retry wait across runtime restart", async () => {
