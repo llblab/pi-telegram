@@ -367,6 +367,24 @@ export class TelegramApiFollowerNotAllowedError extends Error {
         this.rejectedRequestMethod = rejectedRequestMethod;
     }
 }
+/** Deterministic local inbound limit: a valid known byte count exceeds the configured cap. */
+export class TelegramInboundFileSizeLimitError extends Error {
+    kind = "inbound-file-size-limit";
+    sizeBytes;
+    maxBytes;
+    constructor(sizeBytes, maxBytes) {
+        super(`Telegram file exceeds size limit (${sizeBytes} bytes > ${maxBytes} bytes)`);
+        this.name = "TelegramInboundFileSizeLimitError";
+        this.sizeBytes = sizeBytes;
+        this.maxBytes = maxBytes;
+    }
+}
+export function isTelegramInboundFileSizeLimitError(error) {
+    return (error instanceof TelegramInboundFileSizeLimitError ||
+        (typeof error === "object" &&
+            error !== null &&
+            error.kind === "inbound-file-size-limit"));
+}
 export function getTelegramApiErrorRequestTarget(error) {
     const target = error instanceof TelegramApiHttpError ||
         error instanceof TelegramApiStaleTargetError
@@ -474,6 +492,13 @@ function assertTelegramFileSizeWithinLimit(size, maxFileSizeBytes) {
         return;
     if (size <= maxFileSizeBytes)
         return;
+    if (typeof size === "number" &&
+        Number.isSafeInteger(size) &&
+        size >= 0 &&
+        Number.isSafeInteger(maxFileSizeBytes) &&
+        maxFileSizeBytes >= 0) {
+        throw new TelegramInboundFileSizeLimitError(size, maxFileSizeBytes);
+    }
     throw new Error(`Telegram file exceeds size limit (${size} bytes > ${maxFileSizeBytes} bytes)`);
 }
 function createTelegramDownloadLimitTransform(maxFileSizeBytes) {

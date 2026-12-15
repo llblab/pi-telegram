@@ -567,6 +567,14 @@ export declare class TelegramApiFollowerNotAllowedError extends Error {
         threadId: number;
     }, rejectedRequestMethod?: string);
 }
+/** Deterministic local inbound limit: a valid known byte count exceeds the configured cap. */
+export declare class TelegramInboundFileSizeLimitError extends Error {
+    readonly kind: "inbound-file-size-limit";
+    readonly sizeBytes: number;
+    readonly maxBytes: number;
+    constructor(sizeBytes: number, maxBytes: number);
+}
+export declare function isTelegramInboundFileSizeLimitError(error: unknown): error is TelegramInboundFileSizeLimitError;
 export declare function getTelegramApiErrorRequestTarget(error: unknown): {
     chatId: number;
     threadId: number;
