@@ -54,6 +54,7 @@ export declare function updateTelegramPromptTurnText(options: {
     turn: PendingTelegramTurn;
     telegramPrefix: string;
     rawText: string;
+    editedText?: string;
     statusText?: string;
 }): PendingTelegramTurn;
 export declare function updateQueuedTelegramPromptTurnText<TContext = unknown>(options: {
@@ -67,6 +68,7 @@ export declare function updateQueuedTelegramPromptTurnText<TContext = unknown>(o
     pendingDispatch?: boolean;
     telegramPrefix: string;
     rawText: string;
+    editedText?: string;
     statusText?: string;
 }): {
     items: TelegramQueueItem<TContext>[];

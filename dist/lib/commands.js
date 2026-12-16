@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { isDeepStrictEqual, types } from "node:util";
 import { pairTelegramUserIfNeeded, TELEGRAM_DEFAULT_PROFILE_NAME, } from "./config.js";
-import { extractFirstTelegramMessageText, isTelegramForwardedMessage, } from "./media.js";
+import { extractFirstTelegramMessageText, isTelegramForwardedMessage, stripCrossTabTelegramReplyContext, } from "./media.js";
 import { getExtensionContextSessionId, isPiStaleContextError } from "./pi.js";
 import { createTelegramControlItemBuilder, createTelegramControlQueueController, createTelegramQueueAdmissionReceipt, } from "./queue.js";
 import { escapeHtml } from "./rendering.js";
@@ -2106,13 +2106,16 @@ export function createTelegramCommandHandler(deps) {
                     }
                 };
                 const sameTarget = carrier.message_thread_id === input.message.message_thread_id;
-                const message = carryTelegramUpdateExecutionFence(carrier, {
+                const projected = {
                     ...carrier,
                     ...input.message,
                     pi_telegram_source_update_id: source.updateId,
                     ...(template ? { text: template.expanded, caption: undefined } : {}),
-                    ...(sameTarget ? {} : { message_id: 0, reply_to_message: undefined }),
-                });
+                    ...(sameTarget ? {} : { message_id: 0 }),
+                };
+                const message = carryTelegramUpdateExecutionFence(carrier, (sameTarget
+                    ? projected
+                    : stripCrossTabTelegramReplyContext(projected)));
                 const completionSha256 = createHash("sha256")
                     .update(JSON.stringify([
                     "held-command-v1",

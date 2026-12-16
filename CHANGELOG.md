@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `Inbound replies`: Partial text quotes (`message.quote`, including Rich Message `rich_texts`) surface as `[quote|from:…]` ahead of `[reply|from:…]`, omitting duplicate `[reply]` text when identical. Cross-chat/cross-topic `external_reply` preserves origin/chat attribution and non-downloaded media summaries in prompts across private, group, guest, edit, and reroute paths (with quote/origin metadata in group history), without weakening addressing, blocking, or download fences. Closes #423.
+
 ## 0.66.0: Resilience and Recovery
 
 - `Workspace capacity`: Only an explicit new connection at full A–Z capacity can trigger eviction. The leader’s own slot is excluded, and active Telegram work or an in-progress queue handoff protects a candidate. No victim ACK is required, regardless of status; silence is not proof of safety. Reuse requires proven inactivity, clear custody and confirmed Thread removal with durable retirement. If no candidate is safe, the connection is refused without reassigning a letter.

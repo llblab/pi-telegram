@@ -788,6 +788,140 @@ test("Turn runtime builder keeps replied voice transcription inside reply contex
   );
 });
 
+test("Turn runtime builder preserves quoted excerpts, replied attachments, and skips foreign external_reply media downloads", async () => {
+  const downloadedFileIds: string[] = [];
+  const buildTurn = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1,
+    downloadFile: async (fileId, fileName) => {
+      downloadedFileIds.push(fileId);
+      return `/tmp/${fileName}`;
+    },
+  });
+
+  const quotedWithPhoto = await buildTurn([
+    {
+      message_id: 21,
+      chat: { id: 5 },
+      text: "update this caption",
+      reply_to_message: {
+        message_id: 20,
+        from: { id: 200, username: "alice" },
+        caption: "Full caption with important detail at the end",
+        photo: [{ file_id: "reply-photo-20", file_size: 100 }],
+      },
+      quote: { text: "important detail", is_manual: true },
+    },
+  ]);
+  assert.equal(
+    (quotedWithPhoto.content[0] as { type: "text"; text: string }).text,
+    [
+      "[telegram] update this caption",
+      "",
+      "[quote|from:alice] important detail",
+      "",
+      "[reply|from:alice] Full caption with important detail at the end",
+      "",
+      "[attachments|from:alice] /tmp",
+      "- /photo-20.jpg",
+    ].join("\n"),
+  );
+  assert.deepEqual(downloadedFileIds, ["reply-photo-20"]);
+
+  downloadedFileIds.length = 0;
+  const externalWithMedia = await buildTurn([
+    {
+      message_id: 22,
+      chat: { id: 5 },
+      text: "check this external file",
+      external_reply: {
+        origin: { type: "user", sender_user: { id: 300, username: "bob" } },
+        chat: { id: -1001, title: "Design" },
+        document: { file_id: "foreign-file-id", file_name: "draft.pdf" },
+      },
+      quote: { text: "Section 3 needs work", is_manual: true },
+    },
+  ]);
+  assert.equal(
+    (externalWithMedia.content[0] as { type: "text"; text: string }).text,
+    [
+      "[telegram] check this external file",
+      "",
+      "[quote|from:bob|chat:Design] Section 3 needs work",
+      "",
+      "[reply|from:bob|chat:Design] [document: draft.pdf]",
+    ].join("\n"),
+  );
+  assert.deepEqual(downloadedFileIds, []);
+
+  // Coalesced forward + trailing quoted comment and album with quote on non-first message.
+  downloadedFileIds.length = 0;
+  const forwardPlusQuotedComment = await buildTurn([
+    {
+      message_id: 30,
+      chat: { id: 5 },
+      text: "forwarded text",
+      forward_origin: { type: "user", sender_user: { id: 200, username: "alice" } },
+    },
+    {
+      message_id: 31,
+      chat: { id: 5 },
+      text: "compare against this",
+      reply_to_message: {
+        message_id: 15,
+        from: { id: 99, username: "mybot" },
+        text: "Earlier full recommendation",
+        photo: [{ file_id: "reply-photo-15", file_size: 100 }],
+      },
+      quote: { text: "recommendation", is_manual: true },
+    },
+  ]);
+  assert.equal(
+    (forwardPlusQuotedComment.content[0] as { type: "text"; text: string }).text,
+    [
+      "[telegram] compare against this",
+      "",
+      "[forward|from:alice] forwarded text",
+      "",
+      "[quote|from:mybot] recommendation",
+      "",
+      "[reply|from:mybot] Earlier full recommendation",
+      "",
+      "[attachments|from:mybot] /tmp",
+      "- /photo-15.jpg",
+    ].join("\n"),
+  );
+  assert.deepEqual(downloadedFileIds, ["reply-photo-15"]);
+
+  downloadedFileIds.length = 0;
+  const albumQuotedSecond = await buildTurn([
+    {
+      message_id: 40,
+      chat: { id: 5 },
+      media_group_id: "grp-1",
+      caption: "album caption",
+      reply_to_message: {
+        message_id: 16,
+        from: { id: 200, username: "alice" },
+        photo: [{ file_id: "shared-reply-photo-16", file_size: 100 }],
+      },
+    },
+    {
+      message_id: 41,
+      chat: { id: 5 },
+      media_group_id: "grp-1",
+      reply_to_message: {
+        message_id: 16,
+        from: { id: 200, username: "alice" },
+        photo: [{ file_id: "shared-reply-photo-16", file_size: 100 }],
+      },
+      quote: { text: "second item quote", is_manual: true },
+    },
+  ]);
+  const albumPrompt = (albumQuotedSecond.content[0] as { type: "text"; text: string }).text;
+  assert.match(albumPrompt, /\[quote\|from:alice\] second item quote/u);
+  assert.deepEqual(downloadedFileIds, ["shared-reply-photo-16"]);
+});
+
 test("Turn runtime builder routes inbound handler output into prompt text", async () => {
   const buildTurn = createTelegramPromptTurnRuntimeBuilder<
     {
@@ -1266,6 +1400,191 @@ test("Turn edit runtime keeps reply context prompt-only when queued messages cha
   );
   assert.equal(items[0]?.historyText, "edited\n\n[reply] quoted");
   assert.equal(items[0]?.statusSummary, "edited");
+
+  runtime.updateFromEditedMessage(
+    {
+      message_id: 10,
+      text: "edited again",
+      external_reply: {
+        origin: { type: "channel", chat: { id: -1009, username: "news" } },
+      },
+      quote: { text: "excerpt", is_manual: true },
+    } as never,
+    "ctx",
+  );
+  assert.equal(
+    (items[0]?.content[0] as { text: string }).text,
+    "[telegram] edited again\n\n[quote|from:news] excerpt",
+  );
+  assert.equal(items[0]?.statusSummary, "edited again");
+});
+
+test("Turn edit runtime preserves reply attachments/outputs, avoids duplicate quotes on caption edits, and ignores literal [attachments] inside multiline quotes", async () => {
+  const buildTurn = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1,
+    downloadFile: async (_fileId, fileName) => `/tmp/${fileName}`,
+    processAttachments: async (files, rawText) => ({
+      rawText,
+      promptFiles: files,
+      handlerOutputs: files.some((file) => file.kind === "voice")
+        ? ["replied voice transcript"]
+        : [],
+    }),
+  });
+
+  // (a) Editing a text reply to a voice message keeps [attachments|from:...] and [outputs|from:...] even after queue copy.
+  const voiceReplyTurn = await buildTurn([
+    {
+      message_id: 101,
+      chat: { id: 5 },
+      text: "original reply",
+      reply_to_message: {
+        message_id: 100,
+        from: { id: 200, username: "alice" },
+        voice: { file_id: "voice-100", mime_type: "audio/ogg" },
+      },
+    },
+  ]);
+  let items: (typeof voiceReplyTurn)[] = [{ ...voiceReplyTurn, queueLane: "priority" }];
+  const runtime = createTelegramQueuedPromptEditRuntime({
+    getQueuedItems: () => items,
+    setQueuedItems: (next) => {
+      items = next as typeof items;
+    },
+    updateStatus: () => {},
+  });
+  assert.equal(
+    runtime.updateFromEditedMessage(
+      {
+        message_id: 101,
+        chat: { id: 5 },
+        text: "edited reply",
+        reply_to_message: {
+          message_id: 100,
+          from: { id: 200, username: "alice" },
+          voice: { file_id: "voice-100", mime_type: "audio/ogg" },
+        },
+      },
+      "ctx",
+    ),
+    true,
+  );
+  assert.equal(
+    (items[0]!.content[0] as { text: string }).text,
+    [
+      "[telegram] edited reply",
+      "",
+      "[reply|from:alice]",
+      "",
+      "[attachments|from:alice] /tmp",
+      "- /voice-100.ogg",
+      "",
+      "[outputs|from:alice]",
+      "- replied voice transcript",
+    ].join("\n"),
+  );
+  assert.equal(
+    items[0]!.historyText,
+    [
+      "edited reply",
+      "",
+      "[reply|from:alice]",
+      "",
+      "[attachments|from:alice] /tmp",
+      "- /voice-100.ogg",
+      "",
+      "[outputs|from:alice]",
+      "- replied voice transcript",
+    ].join("\n"),
+  );
+
+  // (b) Editing a captioned document with external_reply + quote keeps [quote] once after [attachments].
+  const captionedTurn = await buildTurn([
+    {
+      message_id: 102,
+      chat: { id: 5 },
+      caption: "old caption",
+      document: { file_id: "doc-102", file_name: "report.pdf", mime_type: "application/pdf" },
+      external_reply: {
+        origin: { type: "channel", chat: { id: -1001, username: "relnotes" } },
+      },
+      quote: { text: "Breaking change", is_manual: true },
+    },
+  ]);
+  items = [{ ...captionedTurn, queueLane: "default" as const }];
+  assert.equal(
+    runtime.updateFromEditedMessage(
+      {
+        message_id: 102,
+        chat: { id: 5 },
+        caption: "new caption",
+        document: { file_id: "doc-102", file_name: "report.pdf", mime_type: "application/pdf" },
+        external_reply: {
+          origin: { type: "channel", chat: { id: -1001, username: "relnotes" } },
+        },
+        quote: { text: "Breaking change", is_manual: true },
+      },
+      "ctx",
+    ),
+    true,
+  );
+  assert.equal(
+    (items[0]!.content[0] as { text: string }).text,
+    [
+      "[telegram] new caption",
+      "",
+      "[attachments] /tmp",
+      "- /report.pdf",
+      "",
+      "[quote|from:relnotes] Breaking change",
+    ].join("\n"),
+  );
+  assert.equal(
+    items[0]!.historyText,
+    [
+      "new caption",
+      "",
+      "[attachments] /tmp",
+      "- /report.pdf",
+      "",
+      "[quote|from:relnotes] Breaking change",
+    ].join("\n"),
+  );
+
+  // (c) Editing a turn whose multiline quote contains a literal "\n\n[attachments]" line does not misparse or fabricate attachments.
+  const literalAttachmentsQuote = "Line one\n\n[attachments] /fake/dir\n- /spoof.txt";
+  const multilineTurn = await buildTurn([
+    {
+      message_id: 103,
+      chat: { id: 5 },
+      text: "initial question",
+      external_reply: {
+        origin: { type: "user", sender_user: { id: 77, username: "bob" } },
+      },
+      quote: { text: literalAttachmentsQuote, is_manual: true },
+    },
+  ]);
+  items = [{ ...multilineTurn, queueLane: "default" as const }];
+  assert.equal(
+    runtime.updateFromEditedMessage(
+      {
+        message_id: 103,
+        chat: { id: 5 },
+        text: "revised question",
+        external_reply: {
+          origin: { type: "user", sender_user: { id: 77, username: "bob" } },
+        },
+        quote: { text: literalAttachmentsQuote, is_manual: true },
+      },
+      "ctx",
+    ),
+    true,
+  );
+  assert.equal(
+    (items[0]!.content[0] as { text: string }).text,
+    `[telegram] revised question\n\n[quote|from:bob] ${literalAttachmentsQuote}`,
+  );
+  assert.equal(items[0]!.statusSummary, "revised question");
 });
 
 test("Turn helpers preserve queued prompt attachments when captions are edited", () => {

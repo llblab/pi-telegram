@@ -7,6 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as Bus from "./bus.js";
 import * as Commands from "./commands.js";
+import * as Media from "./media.js";
 import * as TelegramApi from "./telegram-api.js";
 import * as ThreadNaming from "./thread-naming.js";
 import * as ThreadReconciler from "./thread-reconciler.js";
@@ -1054,13 +1055,13 @@ function createTelegramLiveRebindSelectionPreparation(context) {
         // Each selected owner gets a fresh fenced copy of the original, retargeted to the new Thread. These stay
         // closures because `source` is reassigned after a held selection is frozen.
         const retargetedOriginal = () => [
-            Updates.carryTelegramUpdateExecutionFence(original, {
-                ...original,
-                message_thread_id: target.threadId,
-                ...(original.message_thread_id === target.threadId
-                    ? {}
-                    : { message_id: 0, reply_to_message: undefined }),
-            }),
+            Updates.carryTelegramUpdateExecutionFence(original, (original.message_thread_id === target.threadId
+                ? { ...original, message_thread_id: target.threadId }
+                : Media.stripCrossTabTelegramReplyContext({
+                    ...original,
+                    message_thread_id: target.threadId,
+                    message_id: 0,
+                }))),
         ];
         const selectedPorts = (label) => ({
             assertSourceCurrent() {

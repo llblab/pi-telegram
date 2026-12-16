@@ -4,6 +4,7 @@
  * Owns bounded in-memory group message buffering, deny-list filtering, privacy-mode inference, and turn-locked history queries
  */
 import { type TelegramProfileAccessConfig } from "./config.ts";
+import { type TelegramExternalReplyInfo, type TelegramTextQuote } from "./media.ts";
 import type { ExtensionAPI } from "./pi.ts";
 export declare const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_MESSAGES = 512;
 export declare const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_AGE_MS: number;
@@ -65,6 +66,8 @@ export interface TelegramGroupHistoryMessageLike extends TelegramGroupMessageAdd
             username?: string;
         };
     };
+    external_reply?: TelegramExternalReplyInfo;
+    quote?: TelegramTextQuote;
     photo?: unknown;
     voice?: unknown;
     video_note?: unknown;
@@ -90,6 +93,8 @@ export interface TelegramGroupHistoryEntry {
     senderLabel: string;
     isBot?: boolean;
     replyToMessageId?: number;
+    externalReplyFrom?: string;
+    quotedText?: string;
     text: string;
     edited?: boolean;
 }
