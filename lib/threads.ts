@@ -77,7 +77,6 @@ import {
 } from "./workspace-identity.ts";
 import {
   planTelegramWorkspaceSlotAllocation,
-  selectTelegramWorkspaceReusableSlot,
   TELEGRAM_WORKSPACE_SLOTS,
   TelegramWorkspaceSlotUnavailableError,
   type TelegramWorkspaceSlotOccupancy,
@@ -225,7 +224,37 @@ export interface TelegramWorkspaceThreadBinding {
   showSlotSuffix?: boolean;
   /** First continuously proven no-owner transition; absent means active or unproven. */
   inactiveSinceMs?: number;
+  /**
+   * Last explicit meaningful Telegram use for this exact binding. Distinct from heartbeat,
+   * typing, and metadata `updatedAtMs`; absent on legacy records rather than fabricated.
+   */
+  lastMeaningfulUseAtMs?: number;
+  /** Non-destructive eviction suppression; written atomically with owner detachment, not deletion authority. */
+  eviction?: TelegramWorkspaceBindingEviction;
   updatedAtMs: number;
+}
+
+export interface TelegramWorkspaceBindingEviction {
+  /** Exact eviction operation that detached the binding; retained until explicit reconnect. */
+  operationId: string;
+  requestedAtMs: number;
+  revokedWriter?: TelegramWorkspaceRevokedWriter;
+}
+
+/** Caller-attested revocation of one exact session journal writer, not journal-wide closure. */
+export interface TelegramWorkspaceRevokedWriter {
+  instanceId: string;
+  registrationGeneration: string;
+  registrationIncarnation: string;
+  profileKey: string;
+  sessionId: string;
+  bindingKey: string;
+  target: TelegramTarget & { threadId: number };
+}
+
+export interface TelegramWorkspaceOwnerDetachOptions {
+  /** Exact eviction operation being published atomically with this detachment. */
+  eviction?: Pick<TelegramWorkspaceBindingEviction, "operationId" | "revokedWriter">;
 }
 
 export type TelegramWorkspaceDisplayBinding = Pick<
@@ -586,6 +615,16 @@ export interface TelegramSessionReplacementIntent {
   sourceInstanceId?: string;
 }
 
+/** Negative admission evidence only: no target, slot, or journal authority. */
+interface RetiredWorkspaceEviction {
+  cwd: string;
+  sessionId?: string;
+  workspaceKey: string;
+  instanceSlot: string;
+  bindingKey: string;
+  retirementId: string;
+}
+
 export interface TelegramTopicTargetFile {
   version: 1;
   source: "snapshot";
@@ -595,6 +634,7 @@ export interface TelegramTopicTargetFile {
   identities?: TelegramThreadIdentityRecord[];
   workspaceBindings?: TelegramWorkspaceThreadBinding[];
   workspaceRetirements?: TelegramWorkspaceRetirementIntent[];
+  retiredWorkspaceEvictions?: RetiredWorkspaceEviction[];
   workspaceRestore?: TelegramWorkspaceRestoreSnapshot;
   sessionReplacement?: TelegramSessionReplacementIntent;
   reservations?: TelegramThreadReservation[];
@@ -680,6 +720,7 @@ export interface TelegramTopicTargetStore {
   detachTargetOwner: (
     expected: TelegramTopicTargetRecord,
     isCurrent: () => boolean,
+    options?: TelegramWorkspaceOwnerDetachOptions,
   ) => Promise<boolean>;
   /** Caller holds Workspace admission; publication uses this store's exact transport-owner fence. */
   workspaceRestore: (
@@ -718,7 +759,7 @@ export interface TelegramTopicTargetStore {
   ) => void;
   /** Current live-origin ownership veto; effect callers still require Workspace admission. False is not work/recipient/deletion authority. */
   /** Codec requirements from one canonical snapshot; neither execution readiness nor permission to mutate it. */
-  getWorkspaceReaderRequirements: () => { preDispatchRebind: boolean; cancelledOrphanIntent: boolean; cancelledOrphanCleanup: boolean };
+  getWorkspaceReaderRequirements: () => { preDispatchRebind: boolean; cancelledOrphanIntent: boolean; cancelledOrphanCleanup: boolean; bindingEviction: boolean };
   listProtectedLiveRebindTargets: () => TelegramTarget[];
   isWorkspaceLiveRebindCleanupTargetProtected: (
     expected: TelegramWorkspaceLiveRebindIntent,
@@ -842,19 +883,15 @@ export interface TelegramTopicTargetStore {
     getExternalProtection: TelegramWorkspaceExternalProtectionCapture,
     options?: { expectedRetirement?: TelegramWorkspaceRetirementIntent },
   ) => TelegramWorkspaceSlotOccupancySnapshot;
-  /**
-   * Fallback for a full A-Z pool: strips the display letter from the least recently used
-   * binding (and its current Thread record) and persists, so a fresh allocation can take it.
-   * Metadata only: the Thread, journals and accepted work stay untouched, and a binding or
-   * letter held by a claim, reservation, provision, cleanup or retirement is never chosen.
-   */
-  reuseLeastRecentlyUsedWorkspaceSlot: (
-    isCurrent: () => boolean,
-  ) => Promise<
-    | { kind: "free" }
-    | { kind: "reused"; bindingKey: string; slot: string }
-    | undefined
-  >;
+  /** Read-only follower admission proof; call inside the journal lease, not as a cached readiness check. */
+  hasPublishedFollowerBinding: (expected: {
+    instanceId: string;
+    profileKey: string;
+    sessionId: string;
+    cwd: string;
+    target: TelegramTarget;
+    slot: string;
+  }) => boolean;
   hasWorkspaceBinding: (cwd: string, sessionId?: string) => boolean;
   setWorkspaceDisplayTitle: (
     expected: TelegramWorkspaceThreadBinding,
@@ -864,12 +901,26 @@ export interface TelegramTopicTargetStore {
     target: TelegramTarget,
     inactiveSinceMs?: number,
   ) => boolean;
-  markWorkspaceBindingActiveByTarget: (target: TelegramTarget) => boolean;
+  markWorkspaceBindingActiveByTarget: (
+    target: TelegramTarget,
+    options?: { explicitReconnect?: boolean },
+  ) => boolean;
+  /**
+   * Record one explicit meaningful Telegram use for this exact binding under the caller's fence.
+   * A supplied admission time makes duplicate or older use a successful no-op.
+   * Heartbeat, typing, status, and metadata refreshes never call it; legacy records stay unknown.
+   */
+  recordWorkspaceBindingMeaningfulUse: (
+    expected: TelegramWorkspaceThreadBinding,
+    isCurrent: () => boolean,
+    admittedAtMs?: number,
+  ) => Promise<boolean>;
   getWorkspaceBinding: (
     cwd: string,
     instanceSlot?: string,
     sessionId?: string,
   ) => TelegramWorkspaceThreadBinding | undefined;
+  allowsWorkspaceProvision: (bindingKey: string, instanceId: string) => boolean;
   claimWorkspaceIdentity: (
     cwd: string,
     instanceId: string,
@@ -880,6 +931,8 @@ export interface TelegramTopicTargetStore {
       provisionProfileKey?: string;
       /** Explicit same-process session handoff from `previousInstanceId`; never inferred. */
       sessionHandoff?: boolean;
+      /** Exact explicit operator reconnect may reclaim an evicted binding; never clears its marker. */
+      explicitReconnect?: boolean;
       onCapacityUnavailable?: () => void;
     },
   ) => TelegramWorkspaceBindingIdentity | undefined;
@@ -897,6 +950,7 @@ export interface TelegramTopicTargetStore {
   upsertWorkspaceBinding: (
     binding: TelegramWorkspaceThreadBinding,
     claimInstanceId?: string,
+    assignment?: "fresh-explicit",
   ) => TelegramWorkspaceThreadBinding | undefined;
   upsert: (record: TelegramTopicTargetRecord) => TelegramTopicTargetRecord;
   markOfflineByInstanceId: (instanceId: string) => number;
@@ -1088,6 +1142,7 @@ export interface TelegramTopicTargetProvisionerDeps {
     | "markStaleByTarget"
     | "allocateSlot"
     | "claimReusableTarget"
+    | "allowsWorkspaceProvision"
     | "listWorkspaceBindings"
     | "listPendingProvisions"
     | "upsertPendingProvision"
@@ -1190,6 +1245,8 @@ export function commitTelegramWorkspaceProvisionBinding(input: {
   instanceId: string;
   profileKey: string;
   displayTitle?: string;
+  /** Only for a newly provisioned target from current explicit operator demand. */
+  assignment?: "fresh-explicit";
 }): TelegramWorkspaceThreadBinding {
   assertTelegramPendingTopicRecoveryAllowed(input.store, input.binding.target);
   const pending = input.store
@@ -1214,6 +1271,7 @@ export function commitTelegramWorkspaceProvisionBinding(input: {
   const committed = input.store.upsertWorkspaceBinding(
     input.binding,
     input.instanceId,
+    input.assignment,
   );
   if (!committed) throw new Error("Telegram Workspace binding claim changed.");
   if (
@@ -1605,6 +1663,66 @@ function normalizeWorkspaceJournalSources(
   return Array.from(sources.values());
 }
 
+function normalizeWorkspaceRevokedWriter(value: unknown): TelegramWorkspaceRevokedWriter | undefined {
+  if (!restoreObject(value) || Object.keys(value).some(key => ![
+    "instanceId", "registrationGeneration", "registrationIncarnation", "profileKey",
+    "sessionId", "bindingKey", "target",
+  ].includes(key))) return undefined;
+  const { instanceId, registrationGeneration, registrationIncarnation, profileKey, sessionId, bindingKey, target } = value;
+  const validId = (id: unknown): id is string =>
+    typeof id === "string" && id.length > 0 && id.length <= 512 && id.trim() === id;
+  if (!validId(instanceId) || !validId(registrationGeneration) ||
+    typeof registrationIncarnation !== "string" || !/^[a-f0-9]{48}$/u.test(registrationIncarnation) ||
+    !validId(profileKey) || !validId(sessionId) || normalizeTelegramSessionId(sessionId) !== sessionId ||
+    !validId(bindingKey) || !restoreObject(target) ||
+    Object.keys(target).some(key => key !== "chatId" && key !== "threadId") ||
+    typeof target.chatId !== "number" || !Number.isSafeInteger(target.chatId) || target.chatId <= 0 ||
+    typeof target.threadId !== "number" || !Number.isSafeInteger(target.threadId) || target.threadId <= 0)
+    return undefined;
+  const owner = getTelegramThreadOwnerFromProfileKey(profileKey);
+  if (owner.kind !== "manual-follower" || !validId(owner.instanceId) ||
+    getTelegramThreadOwnerKey(owner) !== profileKey) return undefined;
+  return { instanceId, registrationGeneration, registrationIncarnation, profileKey, sessionId, bindingKey,
+    target: { chatId: target.chatId, threadId: target.threadId } };
+}
+
+function revokedWriterMatchesBinding(
+  writer: TelegramWorkspaceRevokedWriter,
+  binding: Pick<TelegramWorkspaceThreadBinding, "sessionId" | "bindingKey" | "target" | "journalSources">,
+): boolean {
+  return writer.sessionId === binding.sessionId && writer.bindingKey === binding.bindingKey &&
+    targetMatches(writer.target, binding.target) && binding.journalSources?.some(source =>
+      source.sessionId === writer.sessionId && source.recipientBindingKey === writer.profileKey) === true;
+}
+
+function normalizeWorkspaceBindingEviction(
+  value: unknown,
+): TelegramWorkspaceBindingEviction | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    Object.keys(record).some(
+      (key) => key !== "operationId" && key !== "requestedAtMs" && key !== "revokedWriter",
+    ) ||
+    typeof record.operationId !== "string" ||
+    !record.operationId ||
+    record.operationId.length > 512 ||
+    record.operationId.trim() !== record.operationId ||
+    typeof record.requestedAtMs !== "number" ||
+    !Number.isFinite(record.requestedAtMs) ||
+    record.requestedAtMs < 0
+  )
+    return undefined;
+  const revokedWriter = normalizeWorkspaceRevokedWriter(record.revokedWriter);
+  if (record.revokedWriter !== undefined && !revokedWriter) return undefined;
+  return {
+    operationId: record.operationId,
+    requestedAtMs: record.requestedAtMs,
+    ...(revokedWriter ? { revokedWriter } : {}),
+  };
+}
+
 function normalizeWorkspaceBindingRecord(
   value: unknown,
 ): TelegramWorkspaceThreadBinding | undefined {
@@ -1632,13 +1750,7 @@ function normalizeWorkspaceBindingRecord(
   const expectedSessionKey = sessionId
     ? createTelegramSessionKey(sessionId)
     : undefined;
-  const legacyBindingKey =
-    record.instanceSlot === "a"
-      ? record.workspaceKey
-      : `${record.workspaceKey}${record.instanceSlot}`;
-  const expectedBindingKey = expectedSessionKey
-    ? `${legacyBindingKey}-s-${expectedSessionKey}`
-    : legacyBindingKey;
+  const expectedBindingKey = getExpectedWorkspaceBindingKey(record.workspaceKey, record.instanceSlot, expectedSessionKey);
   if (
     !cwd ||
     cwd !== record.cwd ||
@@ -1686,6 +1798,31 @@ function normalizeWorkspaceBindingRecord(
       ? undefined
       : normalizeWorkspaceJournalSources(record.journalSources);
   if (record.journalSources !== undefined && !journalSources) return undefined;
+  const inactiveSinceMs =
+    typeof record.inactiveSinceMs === "number" &&
+    Number.isFinite(record.inactiveSinceMs) &&
+    record.inactiveSinceMs >= 0
+      ? record.inactiveSinceMs
+      : undefined;
+  const eviction =
+    record.eviction === undefined
+      ? undefined
+      : normalizeWorkspaceBindingEviction(record.eviction);
+  if (
+    record.eviction !== undefined &&
+    (!eviction || inactiveSinceMs === undefined || (eviction.revokedWriter &&
+      !revokedWriterMatchesBinding(eviction.revokedWriter, {
+        sessionId, bindingKey: record.bindingKey, journalSources,
+        target: { chatId: target.chatId, threadId: target.threadId },
+      })))
+  )
+    return undefined;
+  const lastMeaningfulUseAtMs =
+    typeof record.lastMeaningfulUseAtMs === "number" &&
+    Number.isFinite(record.lastMeaningfulUseAtMs) &&
+    record.lastMeaningfulUseAtMs >= 0
+      ? record.lastMeaningfulUseAtMs
+      : undefined;
   return {
     cwd,
     workspaceKey: record.workspaceKey,
@@ -1696,11 +1833,11 @@ function normalizeWorkspaceBindingRecord(
     ...(typeof record.displayTitle === "string" && record.displayTitle.trim()
       ? { displayTitle: record.displayTitle }
       : {}),
-    ...(typeof record.inactiveSinceMs === "number" &&
-    Number.isFinite(record.inactiveSinceMs) &&
-    record.inactiveSinceMs >= 0
-      ? { inactiveSinceMs: record.inactiveSinceMs }
+    ...(inactiveSinceMs !== undefined ? { inactiveSinceMs } : {}),
+    ...(lastMeaningfulUseAtMs !== undefined
+      ? { lastMeaningfulUseAtMs }
       : {}),
+    ...(eviction ? { eviction } : {}),
     ...(journalBindingKeys ? { journalBindingKeys } : {}),
     ...(journalSources ? { journalSources } : {}),
     ...(record.journalBindingsComplete === true &&
@@ -1721,6 +1858,7 @@ function cloneWorkspaceBinding(
   return {
     ...binding,
     target: { ...binding.target },
+    ...(binding.eviction ? { eviction: structuredClone(binding.eviction) } : {}),
     ...(binding.journalBindingKeys
       ? { journalBindingKeys: [...binding.journalBindingKeys] }
       : {}),
@@ -1842,6 +1980,36 @@ function normalizeWorkspaceRetirementIntent(
     leaderEpoch: record.leaderEpoch,
     requestedAtMs: record.requestedAtMs,
   };
+}
+
+function getExpectedWorkspaceBindingKey(workspaceKey: string, instanceSlot: string, sessionKey?: string): string {
+  const legacyKey = instanceSlot === "a" ? workspaceKey : `${workspaceKey}${instanceSlot}`;
+  return sessionKey ? `${legacyKey}-s-${sessionKey}` : legacyKey;
+}
+
+function parseRetiredWorkspaceEvictions(value: unknown): RetiredWorkspaceEviction[] {
+  if (!Array.isArray(value)) throw new Error("Invalid retired Workspace eviction evidence.");
+  const keys = new Set<string>();
+  return value.map((entry) => {
+    if (!restoreObject(entry) ||
+      Object.keys(entry).some(key => !["cwd", "sessionId", "workspaceKey", "instanceSlot", "bindingKey", "retirementId"].includes(key)) ||
+      typeof entry.cwd !== "string" || !entry.cwd || normalizeTelegramWorkspacePath(entry.cwd) !== entry.cwd ||
+      (entry.sessionId !== undefined && (typeof entry.sessionId !== "string" || !entry.sessionId || normalizeTelegramSessionId(entry.sessionId) !== entry.sessionId)) ||
+      typeof entry.workspaceKey !== "string" || !entry.workspaceKey ||
+      typeof entry.instanceSlot !== "string" || !/^[a-z]+$/u.test(entry.instanceSlot) ||
+      typeof entry.bindingKey !== "string" || !entry.bindingKey || keys.has(entry.bindingKey) ||
+      typeof entry.retirementId !== "string" || !entry.retirementId)
+      throw new Error("Invalid retired Workspace eviction evidence.");
+    const sessionKey = entry.sessionId ? createTelegramSessionKey(entry.sessionId) : undefined;
+    if (entry.bindingKey !== getExpectedWorkspaceBindingKey(entry.workspaceKey, entry.instanceSlot, sessionKey))
+      throw new Error("Invalid retired Workspace eviction identity.");
+    keys.add(entry.bindingKey);
+    return {
+      cwd: entry.cwd, ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+      workspaceKey: entry.workspaceKey, instanceSlot: entry.instanceSlot,
+      bindingKey: entry.bindingKey, retirementId: entry.retirementId,
+    };
+  });
 }
 
 function cloneWorkspaceRetirementIntent(
@@ -2870,13 +3038,12 @@ function parseTopicTargetFile(value: unknown): TelegramTopicTargetFile {
     workspaceBindings: Array.isArray(file.workspaceBindings)
       ? file.workspaceBindings.flatMap((binding) => {
           const normalized = normalizeWorkspaceBindingRecord(binding);
-          if (
-            !normalized &&
-            binding &&
-            typeof binding === "object" &&
-            "journalSources" in binding
-          )
-            throw new Error("Invalid Workspace session journal evidence.");
+          if (!normalized && binding && typeof binding === "object") {
+            if ("journalSources" in binding)
+              throw new Error("Invalid Workspace session journal evidence.");
+            if ("eviction" in binding)
+              throw new Error("Invalid Workspace eviction evidence.");
+          }
           return normalized ? [normalized] : [];
         })
       : [],
@@ -2886,6 +3053,9 @@ function parseTopicTargetFile(value: unknown): TelegramTopicTargetFile {
           return normalized ? [normalized] : [];
         })
       : [],
+    ...(file.retiredWorkspaceEvictions === undefined ? {} : {
+      retiredWorkspaceEvictions: parseRetiredWorkspaceEvictions(file.retiredWorkspaceEvictions),
+    }),
     ...(workspaceRestore ? { workspaceRestore } : {}),
     sessionReplacement: normalizeTelegramSessionReplacementIntent(
       file.sessionReplacement,
@@ -2959,6 +3129,12 @@ export function parseTelegramWorkspaceStateSection(
       parsed.workspaceRestore.profileName !== profile) ||
     (parsed.sessionReplacement &&
       parsed.sessionReplacement.profileName !== profile) ||
+    parsed.workspaceBindings?.some(binding => {
+      const writer = binding.eviction?.revokedWriter;
+      if (!writer) return false;
+      const owner = getTelegramThreadOwnerFromProfileKey(writer.profileKey);
+      return owner.kind === "manual-follower" && owner.telegramProfile !== undefined && owner.telegramProfile !== profile;
+    }) ||
     parsed.threads.some(
       (record) =>
         record.owner &&
@@ -3213,7 +3389,16 @@ type TelegramTopicTargetSnapshotTransition = {
   isCurrent: () => boolean;
 } & (
   | { kind: "invalidate"; lastSyncError: string }
-  | { kind: "detach"; owner: TelegramTopicTargetRecord }
+  | {
+      kind: "meaningful-use";
+      binding: TelegramWorkspaceThreadBinding;
+      admittedAtMs?: number;
+    }
+  | {
+      kind: "detach";
+      owner: TelegramTopicTargetRecord;
+      eviction?: TelegramWorkspaceOwnerDetachOptions["eviction"];
+    }
   | ({
       kind: "manual-name";
       owner: TelegramTopicTargetRecord;
@@ -3239,11 +3424,13 @@ type TelegramTopicTargetSnapshotPersist = (
   transition?: TelegramTopicTargetSnapshotTransition,
   isCurrentPublication?: () => boolean,
   resetProvisions?: readonly TelegramThreadPendingProvision[],
+  reconnects?: ReadonlyMap<RetiredWorkspaceEviction, TelegramWorkspaceThreadBinding>,
 ) => Promise<boolean>;
 
 interface TelegramWorkspaceClaim {
   identity: TelegramWorkspaceBindingIdentity;
   instanceId: string;
+  explicitEvictionReconnect?: RetiredWorkspaceEviction;
 }
 
 interface TelegramWorkspaceStorageFrame {
@@ -4556,6 +4743,8 @@ export function createTelegramTopicTargetStore(
   let identities = new Map<string, TelegramThreadIdentityRecord>();
   let workspaceBindings = new Map<string, TelegramWorkspaceThreadBinding>();
   let workspaceRetirements: TelegramWorkspaceRetirementIntent[] = [];
+  let retiredWorkspaceEvictions: RetiredWorkspaceEviction[] = [];
+  const reconnectPublications = new Map<RetiredWorkspaceEviction, TelegramWorkspaceThreadBinding>();
   let workspaceRestore: TelegramWorkspaceRestoreSnapshot | undefined;
   let sessionReplacement: TelegramSessionReplacementIntent | undefined;
   let workspaceRetirementCommitInFlight = false;
@@ -4563,7 +4752,6 @@ export function createTelegramTopicTargetStore(
     bindingKey?: string;
     cwd?: string;
     target?: TelegramTarget;
-    slot?: string;
   }): boolean =>
     workspaceRetirements.some(
       (intent) =>
@@ -4571,8 +4759,7 @@ export function createTelegramTopicTargetStore(
           intent.binding.bindingKey === input.bindingKey) ||
         (input.cwd !== undefined && intent.binding.cwd === input.cwd) ||
         (input.target !== undefined &&
-          targetMatches(intent.binding.target, input.target)) ||
-        (input.slot !== undefined && intent.binding.slot === input.slot),
+          targetMatches(intent.binding.target, input.target)),
     );
   let workspaceClaims = new Map<string, TelegramWorkspaceClaim>();
   let reservations: TelegramThreadReservation[] = [];
@@ -4996,6 +5183,8 @@ export function createTelegramTopicTargetStore(
     identities = new Map();
     workspaceBindings = new Map();
     workspaceRetirements = [];
+    retiredWorkspaceEvictions = [];
+    reconnectPublications.clear();
     workspaceRestore = undefined;
     sessionReplacement = undefined;
     workspaceRetirementCommitInFlight = false;
@@ -5081,6 +5270,8 @@ export function createTelegramTopicTargetStore(
       identities = new Map();
       workspaceBindings = new Map();
       workspaceRetirements = [];
+      retiredWorkspaceEvictions = [];
+      reconnectPublications.clear();
       workspaceRestore = undefined;
       sessionReplacement = undefined;
       workspaceRetirementCommitInFlight = false;
@@ -5127,6 +5318,8 @@ export function createTelegramTopicTargetStore(
     workspaceRetirements = (file.workspaceRetirements ?? []).map(
       cloneWorkspaceRetirementIntent,
     );
+    retiredWorkspaceEvictions = file.retiredWorkspaceEvictions ?? [];
+    reconnectPublications.clear();
     workspaceRestore = structuredClone(file.workspaceRestore);
     sessionReplacement = file.sessionReplacement
       ? cloneSessionReplacementIntent(file.sessionReplacement)
@@ -5208,6 +5401,7 @@ export function createTelegramTopicTargetStore(
     transition,
     isCurrentPublication,
     resetProvisions,
+    reconnects,
   ) => {
     const submittedPath = getPath(),
       submittedProfile = activeProfile();
@@ -5268,6 +5462,40 @@ export function createTelegramTopicTargetStore(
           isDeepStrictEqual(bindings, transition.bindings)
         );
       };
+      const meaningfulUseMatches = (
+        snapshot: Pick<
+          TelegramTopicTargetFile,
+          "workspaceBindings" | "workspaceRetirements"
+        >,
+      ) => {
+        if (transition?.kind !== "meaningful-use") return true;
+        const expected = transition.binding;
+        const bindings = (snapshot.workspaceBindings ?? []).filter(
+          (binding) =>
+            getWorkspaceBindingMapKey(binding) ===
+            getWorkspaceBindingMapKey(expected),
+        );
+        return (
+          bindings.length === 1 &&
+          isDeepStrictEqual(bindings[0], expected) &&
+          !(snapshot.workspaceRetirements ?? []).some(
+            (intent) =>
+              intent.binding.bindingKey === expected.bindingKey ||
+              intent.binding.cwd === expected.cwd ||
+              targetMatches(intent.binding.target, expected.target),
+          )
+        );
+      };
+      if (
+        transition?.kind === "meaningful-use" &&
+        (!Number.isFinite(nowMs) ||
+          nowMs < 0 ||
+          (transition.admittedAtMs !== undefined &&
+            (!Number.isSafeInteger(transition.admittedAtMs) ||
+              transition.admittedAtMs < 0 ||
+              transition.admittedAtMs > nowMs)))
+      )
+        return false;
       if (transition?.kind === "detach") {
         const owners = currentRecords.filter((record) =>
           targetMatches(record.target, transition.target),
@@ -5277,16 +5505,56 @@ export function createTelegramTopicTargetStore(
           !isDeepStrictEqual(normalizeRecord(owners[0]), transition.owner)
         )
           return false;
+        if (transition.eviction) {
+          const bindings = Array.from(workspaceBindings.values()).filter(
+            (binding) => targetMatches(binding.target, transition.target),
+          );
+          const binding = bindings[0];
+          if (
+            transition.owner.status !== "active" ||
+            !transition.owner.instanceId ||
+            bindings.length !== 1 ||
+            !binding ||
+            !binding.slot ||
+            !/^[A-Z]$/.test(binding.slot) ||
+            binding.slot !== transition.owner.slot ||
+            hasWorkspaceRetirementConflict({
+              bindingKey: binding.bindingKey,
+              target: binding.target,
+            }) ||
+            (binding.eviction !== undefined && (
+              binding.eviction.operationId !== transition.eviction.operationId ||
+              !isDeepStrictEqual(binding.eviction.revokedWriter, transition.eviction.revokedWriter))) ||
+            (transition.eviction.revokedWriter !== undefined && (
+              transition.owner.owner?.kind !== "manual-follower" ||
+              getTelegramThreadOwnerKey(transition.owner.owner) !== transition.eviction.revokedWriter.profileKey ||
+              transition.owner.instanceId !== transition.eviction.revokedWriter.instanceId ||
+              transition.owner.profileKey !== transition.eviction.revokedWriter.profileKey ||
+              !revokedWriterMatchesBinding(transition.eviction.revokedWriter, binding)))
+          )
+            return false;
+        }
       }
       if (
         !manualNameMatches({
           threads: currentRecords,
           workspaceBindings: Array.from(workspaceBindings.values()),
         }) ||
+        !meaningfulUseMatches({
+          workspaceBindings: Array.from(workspaceBindings.values()),
+          workspaceRetirements,
+        }) ||
         (transition?.kind === "manual-name" &&
           hasWorkspaceRetirementConflict({ target: transition.target }))
       )
         return false;
+      if (
+        transition?.kind === "meaningful-use" &&
+        transition.admittedAtMs !== undefined &&
+        transition.binding.lastMeaningfulUseAtMs !== undefined &&
+        transition.admittedAtMs <= transition.binding.lastMeaningfulUseAtMs
+      )
+        return transition.isCurrent() && isCurrentPublication?.() !== false;
       if (transition?.kind === "live-rebind") {
         const { binding, owner, nextTarget } = transition;
         const request = transition.restore.liveRebindings?.at(-1)?.request;
@@ -5422,11 +5690,22 @@ export function createTelegramTopicTargetStore(
           );
         assertWorkspaceRestoreBindingProtection(disk);
       };
+      const completedReconnects = new Set(
+        Array.from(reconnects ?? []).flatMap(([eviction, binding]) =>
+          workspaceBindings.get(getWorkspaceBindingMapKey(binding)) === binding ? [eviction] : [],
+        ),
+      );
+      const remainingEvictions = retiredWorkspaceEvictions.filter(value => !completedReconnects.has(value));
+      const acknowledgeReconnects = () => {
+        if (!scopeMatches(submittedPath, submittedProfile)) return;
+        retiredWorkspaceEvictions = retiredWorkspaceEvictions.filter(value => !completedReconnects.has(value));
+      };
       const file = {
         version: 1,
         source: "snapshot",
         writtenAtMs: nowMs,
         bot: botState,
+        ...(remainingEvictions.length ? { retiredWorkspaceEvictions: remainingEvictions } : {}),
         identities: Array.from(identities.values()).map(cloneIdentityRecord),
         workspaceBindings: Array.from(workspaceBindings.values()).map(
           cloneWorkspaceBinding,
@@ -5461,7 +5740,20 @@ export function createTelegramTopicTargetStore(
           return serialized;
         }),
       };
-      if (transition) {
+      if (transition?.kind === "meaningful-use") {
+        const expected = transition.binding;
+        const binding = file.workspaceBindings.find(
+          (candidate) =>
+            getWorkspaceBindingMapKey(candidate) ===
+            getWorkspaceBindingMapKey(expected),
+        );
+        if (!binding || !isDeepStrictEqual(binding, expected)) return false;
+        binding.lastMeaningfulUseAtMs = Math.max(
+          binding.lastMeaningfulUseAtMs ?? 0,
+          transition.admittedAtMs ?? nowMs,
+        );
+        binding.updatedAtMs = Math.max(binding.updatedAtMs, nowMs);
+      } else if (transition) {
         const record = file.threads.find((record) =>
           targetMatches(record.target, transition.target),
         );
@@ -5498,6 +5790,7 @@ export function createTelegramTopicTargetStore(
             (value) => value.bindingKey === transition.binding.bindingKey,
           )!;
           binding.target = { ...transition.nextTarget };
+          if (binding.eviction) delete binding.eviction.revokedWriter;
           binding.updatedAtMs = nowMs;
           delete binding.displayTitle;
           record.target = { ...transition.nextTarget };
@@ -5535,11 +5828,24 @@ export function createTelegramTopicTargetStore(
             (candidate) => candidate !== record,
           );
           for (const binding of file.workspaceBindings) {
-            if (
-              targetMatches(binding.target, transition.target) &&
-              binding.inactiveSinceMs === undefined
-            ) {
+            if (!targetMatches(binding.target, transition.target)) continue;
+            // Preserve actual prior inactivity for cross-class elapsed ranking.
+            if (binding.inactiveSinceMs === undefined)
               binding.inactiveSinceMs = nowMs;
+            if (transition.kind === "detach" && transition.eviction) {
+              if (
+                binding.eviction !== undefined &&
+                binding.eviction.operationId !==
+                  transition.eviction.operationId
+              )
+                return false;
+              if (binding.eviction === undefined) {
+                binding.eviction = {
+                  ...transition.eviction,
+                  requestedAtMs: nowMs,
+                };
+                binding.updatedAtMs = nowMs;
+              }
             }
           }
           if (transition.kind === "invalidate") {
@@ -5619,7 +5925,8 @@ export function createTelegramTopicTargetStore(
           !outcome.committed ||
           !outcome.result ||
           isCurrentPublication?.() === false ||
-          (transition?.kind === "manual-name" &&
+          ((transition?.kind === "manual-name" ||
+            transition?.kind === "meaningful-use") &&
             mutationRevision !== persistedRevision)
         )
           return false;
@@ -5627,6 +5934,7 @@ export function createTelegramTopicTargetStore(
         loadedProfile = submittedProfile;
         loaded = true;
         observedWorkspaceSemantic = getTelegramStateSemanticSnapshot(wire);
+        acknowledgeReconnects();
         if (resetProvisions) { pendingProvisions = file.pendingProvisions; mutationRevision += 1; }
         if (transition) {
           records = new Map(
@@ -5641,7 +5949,11 @@ export function createTelegramTopicTargetStore(
           mutationRevision += 1;
         }
         dirty = false;
-        return transition?.kind !== "manual-name" || transition.isCurrent();
+        return (
+          (transition?.kind !== "manual-name" &&
+            transition?.kind !== "meaningful-use") ||
+          transition.isCurrent()
+        );
       }
       let persistedSemanticSnapshot: Record<string, unknown> | undefined;
       try {
@@ -5663,6 +5975,7 @@ export function createTelegramTopicTargetStore(
         if (isCurrentPublication?.() === false) return false;
         loadedPath = path;
         loaded = true;
+        acknowledgeReconnects();
         dirty = false;
         return true;
       }
@@ -5723,7 +6036,7 @@ export function createTelegramTopicTargetStore(
                 ),
               )!;
               records.set(getRecordOwnerKey(renamed), cloneRecord(renamed));
-            } else {
+            } else if (transition.kind !== "meaningful-use") {
               records = new Map(
                 Array.from(records).filter(
                   ([, record]) =>
@@ -5747,7 +6060,9 @@ export function createTelegramTopicTargetStore(
           if (!applied) await unlink(tempPath).catch(() => undefined);
           return (
             applied &&
-            (transition.kind !== "manual-name" || transition.isCurrent())
+            ((transition.kind !== "manual-name" &&
+              transition.kind !== "meaningful-use") ||
+              transition.isCurrent())
           );
         }
         if (commitPersist) {
@@ -5792,6 +6107,7 @@ export function createTelegramTopicTargetStore(
         if (mutationRevision !== persistedRevision) return false;
         pendingProvisions = file.pendingProvisions;
       }
+      acknowledgeReconnects();
       if (mutationRevision === persistedRevision) dirty = false;
       return true;
     });
@@ -5936,6 +6252,8 @@ export function createTelegramTopicTargetStore(
     sessionId: string,
     target: TelegramTarget,
   ): boolean => {
+    if (retiredWorkspaceEvictions.some(value => value.cwd === cwd &&
+      (value.sessionId === sourceSessionId || value.sessionId === sessionId))) return false;
     const sourceEntry = Array.from(workspaceBindings.entries()).find(
       ([, binding]) =>
         binding.cwd === cwd &&
@@ -5956,8 +6274,10 @@ export function createTelegramTopicTargetStore(
       if (binding.cwd === cwd && binding.sessionId === sessionId) return false;
     }
     workspaceBindings.delete(sourceKey);
+    const successor = cloneWorkspaceBinding(sourceBinding);
+    if (successor.eviction) delete successor.eviction.revokedWriter;
     workspaceBindings.set(destinationKey, {
-      ...sourceBinding,
+      ...successor,
       ...replacementIdentity,
       updatedAtMs: getNowMs(),
     });
@@ -6058,11 +6378,40 @@ export function createTelegramTopicTargetStore(
     },
     observeWorkspaceSnapshot,
     async persist(isCurrent) {
-      const committed = await persistSnapshot(undefined, isCurrent);
+      // A refused reconnect publication must not clear eviction on a later unrelated write.
+      const reconnects = new Map(reconnectPublications);
+      reconnectPublications.clear();
+      const committed = await persistSnapshot(undefined, isCurrent, undefined, reconnects);
       if ((workspaceIO || isCurrent) && (!committed || isCurrent?.() === false))
         throw new Error(
           "Workspace snapshot lost captured publication authority.",
         );
+    },
+    async recordWorkspaceBindingMeaningfulUse(expected, isCurrent, admittedAtMs) {
+      const normalized = normalizeWorkspaceBindingRecord(expected);
+      if (
+        !normalized ||
+        !isDeepStrictEqual(normalized, expected) ||
+        normalized.inactiveSinceMs !== undefined ||
+        normalized.eviction !== undefined
+      )
+        return false;
+      const expectedBinding = cloneWorkspaceBinding(normalized);
+      const path = getPath(),
+        profile = activeProfile();
+      const current = () =>
+        scopeMatches(path, profile) &&
+        isCurrent() &&
+        !hasWorkspaceRetirementConflict(expectedBinding);
+      if (!current()) return false;
+      const published = await persistSnapshot({
+        kind: "meaningful-use",
+        binding: expectedBinding,
+        admittedAtMs,
+        target: { ...expectedBinding.target },
+        isCurrent: current,
+      });
+      return published && current();
     },
     invalidateTarget(target, isCurrent, lastSyncError) {
       return persistSnapshot({
@@ -6072,14 +6421,30 @@ export function createTelegramTopicTargetStore(
         lastSyncError,
       });
     },
-    detachTargetOwner(expected, isCurrent) {
+    detachTargetOwner(expected, isCurrent, options) {
       const owner = normalizeRecord(expected);
       if (!owner) return Promise.resolve(false);
+      let eviction: TelegramWorkspaceOwnerDetachOptions["eviction"];
+      if (options?.eviction !== undefined) {
+        const operationId = options.eviction?.operationId;
+        if (
+          typeof operationId !== "string" ||
+          !operationId ||
+          operationId.length > 512 ||
+          operationId.trim() !== operationId
+        )
+          return Promise.resolve(false);
+        const value = options.eviction.revokedWriter;
+        const revokedWriter = normalizeWorkspaceRevokedWriter(value);
+        if (value !== undefined && !revokedWriter) return Promise.resolve(false);
+        eviction = { operationId, ...(revokedWriter ? { revokedWriter } : {}) };
+      }
       return persistSnapshot({
         kind: "detach",
         owner,
         target: owner.target,
         isCurrent,
+        ...(eviction ? { eviction } : {}),
       });
     },
     assertWorkspaceRestoreRegistration(candidate) {
@@ -6142,12 +6507,56 @@ export function createTelegramTopicTargetStore(
         if (freshRead) workspaceFreshReadDepth -= 1;
       }
     },
+    hasPublishedFollowerBinding(expected) {
+      try {
+        const path = getPath(), profile = activeProfile();
+        const { instanceId, profileKey, sessionId, cwd, target, slot } = expected;
+        if (!workspaceIO || !instanceId || !profileKey || !sessionId || !cwd ||
+            target.threadId === undefined || !/^[A-Z]$/.test(slot))
+          return false;
+        // Bypass both the read cache and any in-progress publication frame. The
+        // journal lease already owns serialization; observe only published bytes.
+        const file = workspaceIO.read();
+        if (!file || !scopeMatches(path, profile)) return false;
+        const owners = file.threads.filter((row) =>
+          row.instanceId === instanceId || row.profileKey === profileKey ||
+          row.slot === slot || targetMatches(row.target, target),
+        );
+        const owner = owners[0];
+        if (owners.length !== 1 || !owner || owner.status !== "active" ||
+            owner.syncStatus === "deleted" || owner.owner?.kind !== "manual-follower" ||
+            getTelegramThreadOwnerKey(owner.owner) !== profileKey || owner.instanceId !== instanceId ||
+            owner.profileKey !== profileKey || owner.slot !== slot ||
+            !targetMatches(owner.target, target))
+          return false;
+        const workspaceBindings = file.workspaceBindings ?? [];
+        const bindings = workspaceBindings.filter((row) =>
+          row.slot === slot || targetMatches(row.target, target),
+        );
+        const binding = bindings[0];
+        return bindings.length === 1 && !!binding &&
+          !workspaceBindings.some((row) => row !== binding && row.bindingKey === binding.bindingKey) &&
+          binding.cwd === cwd && binding.sessionId === sessionId &&
+          binding.slot === slot && targetMatches(binding.target, target) &&
+          binding.inactiveSinceMs === undefined && binding.eviction === undefined &&
+          !file.workspaceRetirements?.some(({ binding: retired }) =>
+            retired.bindingKey === binding.bindingKey || retired.slot === slot ||
+            targetMatches(retired.target, target),
+          ) &&
+          !file.retiredWorkspaceEvictions?.some((retired) =>
+            retired.cwd === cwd && retired.sessionId === sessionId,
+          );
+      } catch {
+        return false;
+      }
+    },
     getWorkspaceReaderRequirements() {
       const file = readWorkspaceReadOnlyProjection();
       return {
         preDispatchRebind: file.workspaceRestore?.liveRebindings?.some(value => value.inputRelease !== undefined) === true,
         cancelledOrphanIntent: file.workspaceRestore?.temporaryThreads?.some(value => value.phase === "orphan-cancelled") === true,
         cancelledOrphanCleanup: file.workspaceRestore?.temporaryThreads?.some(value => value.phase === "orphan-cancelled" && value.cleanupIssued) === true,
+        bindingEviction: !!file.retiredWorkspaceEvictions?.length || file.workspaceBindings?.some(value => value.eviction !== undefined) === true,
       };
     },
     listProtectedLiveRebindTargets() {
@@ -6680,6 +7089,10 @@ export function createTelegramTopicTargetStore(
       if (sources.length)
         next.journalSources = sources.map((source) => ({ ...source }));
       else delete next.journalSources;
+      if (next.eviction?.revokedWriter && !revokedWriterMatchesBinding(next.eviction.revokedWriter, next)) {
+        const { operationId, requestedAtMs } = next.eviction;
+        next.eviction = { operationId, requestedAtMs };
+      }
       if (complete) next.journalBindingsComplete = true;
       else delete next.journalBindingsComplete;
       workspaceBindings.set(key, next);
@@ -6923,11 +7336,24 @@ export function createTelegramTopicTargetStore(
       const previousRetirements = workspaceRetirements.map(
         cloneWorkspaceRetirementIntent,
       );
+      const retiredEviction: RetiredWorkspaceEviction | undefined = binding.eviction && {
+        cwd: binding.cwd,
+        ...(binding.sessionId ? { sessionId: binding.sessionId } : {}),
+        workspaceKey: binding.workspaceKey,
+        instanceSlot: binding.instanceSlot,
+        bindingKey: binding.bindingKey,
+        retirementId: normalized.id,
+      };
+      const previousEvictions = retiredWorkspaceEvictions;
       workspaceRetirementCommitInFlight = true;
       workspaceBindings.delete(mapKey);
       workspaceRetirements.splice(intentIndex, 1);
+      if (retiredEviction) retiredWorkspaceEvictions = [
+        ...previousEvictions.filter(value => value.bindingKey !== retiredEviction.bindingKey), retiredEviction,
+      ];
       markDirty();
       const restoreInMemory = () => {
+        retiredWorkspaceEvictions = previousEvictions;
         workspaceBindings.set(mapKey, cloneWorkspaceBinding(binding));
         workspaceRetirements = previousRetirements.map(
           cloneWorkspaceRetirementIntent,
@@ -6954,6 +7380,7 @@ export function createTelegramTopicTargetStore(
         }
         const committed =
           !workspaceBindings.has(mapKey) &&
+          (!retiredEviction || retiredWorkspaceEvictions.some(value => isDeepStrictEqual(value, retiredEviction))) &&
           !workspaceRetirements.some(
             (candidate) => candidate.id === normalized.id,
           );
@@ -7046,150 +7473,6 @@ export function createTelegramTopicTargetStore(
         : [...localReservedSlots, "invalid"];
       return { bindings, reservedSlots };
     },
-    async reuseLeastRecentlyUsedWorkspaceSlot(isCurrent) {
-      if (workspaceRetirementCommitInFlight || !isCurrent()) return undefined;
-      const external = captureExternalReservedSlots();
-      if (!external) return undefined;
-      const nowMs = getNowMs();
-      const currentRecords = Array.from(records.values()).filter(
-        ThreadReconciler.isCurrentThreadRecord,
-      );
-      const held = new Set<string>(
-        [
-          ...external,
-          ...Array.from(workspaceClaims.values()).map(
-            (claim) => claim.identity.slot,
-          ),
-          ...reservations
-            .filter(
-              (reservation) =>
-                reservation.expiresAtMs === undefined ||
-                reservation.expiresAtMs > nowMs,
-            )
-            .map((reservation) => reservation.slot),
-          ...pendingProvisions
-            .filter((provision) =>
-              isPendingProvisionLiveOrTargeted(provision, nowMs),
-            )
-            .map((provision) => provision.slot),
-        ].filter((slot): slot is string => !!slot),
-      );
-      const occupied = new Set<string>([
-        ...held,
-        ...Array.from(workspaceBindings.values()).flatMap((binding) =>
-          binding.slot ? [binding.slot] : [],
-        ),
-        ...currentRecords.flatMap((record) => (record.slot ? [record.slot] : [])),
-      ]);
-      if (
-        Array.from(TELEGRAM_WORKSPACE_SLOTS, (slot) => slot.toUpperCase()).some(
-          (slot) => !occupied.has(slot),
-        )
-      )
-        return { kind: "free" };
-      const claimedKeys = new Set(
-        Array.from(workspaceClaims.values()).map(
-          (claim) => claim.identity.bindingKey,
-        ),
-      );
-      const candidates = Array.from(workspaceBindings.values()).flatMap(
-        (binding) => {
-          const slot = binding.slot;
-          if (
-            !slot ||
-            !/^[A-Z]$/u.test(slot) ||
-            held.has(slot) ||
-            claimedKeys.has(binding.bindingKey) ||
-            hasWorkspaceRetirementConflict({
-              bindingKey: binding.bindingKey,
-              target: binding.target,
-              slot,
-            }) ||
-            pendingCleanups.some((intent) =>
-              targetMatches(intent.target, binding.target),
-            ) ||
-            // Another Thread already holding the letter is unresolved duplication, not reusable metadata.
-            currentRecords.some(
-              (record) =>
-                record.slot === slot && !targetMatches(record.target, binding.target),
-            )
-          )
-            return [];
-          const live = currentRecords.some((record) =>
-            targetMatches(record.target, binding.target),
-          );
-          return [
-            {
-              bindingKey: binding.bindingKey,
-              slot,
-              live,
-              lastUsedMs:
-                !live && binding.inactiveSinceMs !== undefined
-                  ? binding.inactiveSinceMs
-                  : binding.updatedAtMs,
-            },
-          ];
-        },
-      );
-      const selected = selectTelegramWorkspaceReusableSlot(candidates);
-      if (!selected) return undefined;
-      const mapKey = Array.from(workspaceBindings.entries()).find(
-        ([, binding]) => binding.bindingKey === selected.bindingKey,
-      )?.[0];
-      const binding = mapKey ? workspaceBindings.get(mapKey) : undefined;
-      if (!mapKey || !binding) return undefined;
-      const affected = currentRecords.filter(
-        (record) =>
-          record.slot === selected.slot && targetMatches(record.target, binding.target),
-      );
-      const previousBinding = cloneWorkspaceBinding(binding);
-      const previousRecords = affected.map((record) => ({
-        key: getRecordOwnerKey(record),
-        record: cloneRecord(record),
-        identity: identities.get(getRecordOwnerKey(record)),
-      }));
-      const { slot: _slot, ...slotless } = previousBinding;
-      workspaceRetirementCommitInFlight = true;
-      workspaceBindings.set(mapKey, slotless);
-      for (const record of affected) {
-        delete record.slot;
-        const key = getRecordOwnerKey(record);
-        const identity = identities.get(key);
-        if (identity?.slot === selected.slot) {
-          const { slot: _identitySlot, ...rest } = identity;
-          identities.set(key, rest);
-        }
-      }
-      markDirty();
-      const restoreInMemory = () => {
-        workspaceBindings.set(mapKey, cloneWorkspaceBinding(previousBinding));
-        for (const previous of previousRecords) {
-          records.set(previous.key, cloneRecord(previous.record));
-          if (previous.identity) identities.set(previous.key, previous.identity);
-        }
-        markDirty();
-      };
-      try {
-        if (!isCurrent() || !(await persistSnapshot())) {
-          restoreInMemory();
-          return undefined;
-        }
-        return {
-          kind: "reused" as const,
-          bindingKey: selected.bindingKey,
-          slot: selected.slot,
-        };
-      } catch (error) {
-        try {
-          await loadFromDisk();
-        } catch {
-          restoreInMemory();
-        }
-        throw error;
-      } finally {
-        workspaceRetirementCommitInFlight = false;
-      }
-    },
     hasWorkspaceBinding(cwd, sessionId) {
       const normalizedCwd = normalizeTelegramWorkspacePath(cwd);
       const normalizedSessionId =
@@ -7222,14 +7505,31 @@ export function createTelegramTopicTargetStore(
       return true;
     },
     markWorkspaceBindingInactiveByTarget,
-    markWorkspaceBindingActiveByTarget(target) {
+    markWorkspaceBindingActiveByTarget(target, options) {
       if (hasWorkspaceRetirementConflict({ target })) return false;
       for (const [key, binding] of workspaceBindings) {
-        if (
-          !targetMatches(binding.target, target) ||
-          binding.inactiveSinceMs === undefined
-        )
-          continue;
+        if (!targetMatches(binding.target, target)) continue;
+        const retired = retiredWorkspaceEvictions.find(value => value.bindingKey === binding.bindingKey &&
+          value.cwd === binding.cwd && value.sessionId === binding.sessionId);
+        if (retired && options?.explicitReconnect !== true) return false;
+        if (binding.eviction !== undefined || retired) {
+          if (options?.explicitReconnect !== true) return false;
+          if (
+            hasWorkspaceRetirementConflict({
+              bindingKey: binding.bindingKey,
+              target: binding.target,
+            })
+          )
+            return false;
+          const next = { ...binding };
+          delete next.eviction;
+          delete next.inactiveSinceMs;
+          workspaceBindings.set(key, next);
+          if (retired) reconnectPublications.set(retired, next);
+          markDirty();
+          return true;
+        }
+        if (binding.inactiveSinceMs === undefined) continue;
         const next = { ...binding };
         delete next.inactiveSinceMs;
         workspaceBindings.set(key, next);
@@ -7283,6 +7583,14 @@ export function createTelegramTopicTargetStore(
         target,
       );
     },
+    allowsWorkspaceProvision(bindingKey, instanceId) {
+      if (workspaceRetirementCommitInFlight || hasWorkspaceRetirementConflict({ bindingKey })) return false;
+      const retired = retiredWorkspaceEvictions.find(value => value.bindingKey === bindingKey);
+      return !retired || Array.from(workspaceClaims.values()).some(claim =>
+        claim.identity.bindingKey === bindingKey && claim.instanceId === instanceId &&
+        isDeepStrictEqual(claim.explicitEvictionReconnect, retired),
+      );
+    },
     claimWorkspaceIdentity(cwd, instanceId, previousInstanceId, options) {
       if (workspaceRetirementCommitInFlight) return undefined;
       const normalizedCwd = normalizeTelegramWorkspacePath(cwd);
@@ -7295,6 +7603,23 @@ export function createTelegramTopicTargetStore(
         !instanceId ||
         (options?.sessionId !== undefined && !normalizedSessionId) ||
         hasWorkspaceRetirementConflict({ cwd: normalizedCwd })
+      )
+        return undefined;
+      const retiredEviction = retiredWorkspaceEvictions.find(value =>
+        value.cwd === normalizedCwd && value.sessionId === normalizedSessionId,
+      );
+      const evictedBinding = Array.from(workspaceBindings.values()).find(
+        (binding) =>
+          binding.cwd === normalizedCwd &&
+          binding.sessionId === normalizedSessionId &&
+          binding.eviction !== undefined,
+      );
+      if (
+        (evictedBinding || retiredEviction) &&
+        !(
+          options?.explicitReconnect === true &&
+          options.existingBindingOnly !== true
+        )
       )
         return undefined;
       let replacementPreviousInstanceId: string | undefined;
@@ -7346,6 +7671,7 @@ export function createTelegramTopicTargetStore(
         if (
           claim.identity.cwd !== normalizedCwd ||
           claim.identity.sessionId !== normalizedSessionId ||
+          (retiredEviction && !isDeepStrictEqual(claim.explicitEvictionReconnect, retiredEviction)) ||
           !claim.identity.slot ||
           externalReservedSlotKeys.includes(claim.identity.slot.toLowerCase())
         ) {
@@ -7385,7 +7711,7 @@ export function createTelegramTopicTargetStore(
           if (existingClaim.instanceId === instanceId) {
             return { ...existingClaim.identity };
           }
-          if (existingClaim.instanceId !== effectivePreviousInstanceId)
+          if (retiredEviction || existingClaim.instanceId !== effectivePreviousInstanceId)
             return undefined;
           workspaceClaims.set(mapKey, {
             identity: existingClaim.identity,
@@ -7394,6 +7720,14 @@ export function createTelegramTopicTargetStore(
           return { ...existingClaim.identity };
         }
         const binding = workspaceBindings.get(mapKey);
+        if (
+          binding?.eviction !== undefined &&
+          !(
+            options?.explicitReconnect === true &&
+            options?.existingBindingOnly !== true
+          )
+        )
+          return undefined;
         const liveRecord = binding ? isWorkspaceTargetLive(binding) : undefined;
         if (
           liveRecord &&
@@ -7511,9 +7845,17 @@ export function createTelegramTopicTargetStore(
         workspaceClaims.set(mapKey, {
           identity: claimedIdentity,
           instanceId,
+          ...(retiredEviction ? { explicitEvictionReconnect: retiredEviction } : {}),
         });
         return { ...claimedIdentity };
       };
+      if (retiredEviction) {
+        const { retirementId: _retirementId, ...identity } = retiredEviction;
+        const sessionKey = identity.sessionId ? createTelegramSessionKey(identity.sessionId) : undefined;
+        const claimed = claimIdentity({ ...identity, ...(sessionKey ? { sessionKey } : {}) });
+        if (!claimed && capacityUnavailable) options?.onCapacityUnavailable?.();
+        return claimed;
+      }
       // A free earlier ordinal is not a reason to give a returning session a second tab.
       if (normalizedSessionId || options?.existingBindingOnly) {
         const candidates = Array.from(workspaceBindings.values())
@@ -7593,13 +7935,18 @@ export function createTelegramTopicTargetStore(
       }
       return released;
     },
-    upsertWorkspaceBinding(binding, claimInstanceId) {
+    upsertWorkspaceBinding(binding, claimInstanceId, assignment) {
       if (workspaceRetirementCommitInFlight) return undefined;
       const next = normalizeWorkspaceBindingRecord(binding);
       if (next && hasWorkspaceRetirementConflict(next)) return undefined;
       if (!next || protectedLiveRebindOldTargets(workspaceRestore).some(old => targetMatches(old, next.target))) return undefined;
       const nextMapKey = getWorkspaceBindingMapKey(next);
       let claim = workspaceClaims.get(nextMapKey);
+      const retired = retiredWorkspaceEvictions.find(value => value.cwd === next.cwd && value.sessionId === next.sessionId);
+      if (retired && (
+        retired.bindingKey !== next.bindingKey || !claimInstanceId ||
+        claim?.instanceId !== claimInstanceId || !isDeepStrictEqual(claim.explicitEvictionReconnect, retired)
+      )) return undefined;
       const replacedTargetBinding = Array.from(workspaceBindings.values()).find(
         (existing) =>
           existing.bindingKey !== next.bindingKey &&
@@ -7692,6 +8039,31 @@ export function createTelegramTopicTargetStore(
         if (previous.inactiveSinceMs !== undefined)
           next.inactiveSinceMs = previous.inactiveSinceMs;
       }
+      if (previous) {
+        if (previous.lastMeaningfulUseAtMs !== undefined)
+          next.lastMeaningfulUseAtMs = previous.lastMeaningfulUseAtMs;
+        else delete next.lastMeaningfulUseAtMs;
+      }
+      const evictionSource =
+        previous?.eviction !== undefined
+          ? previous
+          : replacedTargetBinding?.eviction !== undefined
+            ? replacedTargetBinding
+            : undefined;
+      if (next.eviction !== undefined) {
+        if (
+          !evictionSource?.eviction ||
+          !isDeepStrictEqual(next.eviction, evictionSource.eviction)
+        )
+          return undefined;
+      }
+      if (evictionSource) {
+        if (evictionSource.inactiveSinceMs === undefined) return undefined;
+        next.eviction = structuredClone(evictionSource.eviction!);
+        if (next.eviction.revokedWriter && !revokedWriterMatchesBinding(next.eviction.revokedWriter, next))
+          delete next.eviction.revokedWriter;
+        next.inactiveSinceMs = evictionSource.inactiveSinceMs;
+      }
       if (claimInstanceId) {
         if (claim?.instanceId !== claimInstanceId) return undefined;
         if (next.slot !== undefined && claim.identity.slot !== next.slot)
@@ -7705,6 +8077,11 @@ export function createTelegramTopicTargetStore(
         if (targetMatches(existing.target, next.target)) {
           workspaceBindings.delete(key);
         }
+      }
+      if (assignment === "fresh-explicit" && claimInstanceId &&
+          !previous && !replacedTargetBinding &&
+          Number.isFinite(next.updatedAtMs) && next.updatedAtMs >= 0) {
+        next.lastMeaningfulUseAtMs = next.updatedAtMs;
       }
       workspaceBindings.set(nextMapKey, next);
       if (claim) workspaceClaims.delete(nextMapKey);
@@ -9519,7 +9896,12 @@ export function createTelegramTopicTargetProvisioner(
         );
       }
     };
+    const assertWorkspaceProvisionAllowed = () => {
+      if (request.workspaceBindingKey && !deps.store.allowsWorkspaceProvision(request.workspaceBindingKey, request.instanceId))
+        throw new Error("Telegram Workspace provisioning requires explicit reconnect after eviction.");
+    };
     assertLeaderEpoch("start");
+    assertWorkspaceProvisionAllowed();
     const isManualFollowerRequest = request.owner?.kind === "manual-follower";
     const identity = deps.store.getIdentityByProfileKey(request.profileKey);
     const nowMs = getNowMs();
@@ -9782,6 +10164,7 @@ export function createTelegramTopicTargetProvisioner(
     deps.store.upsertPendingProvision(pendingBase);
     await deps.store.persist();
     assertLeaderEpoch("after-pending-intent");
+    assertWorkspaceProvisionAllowed();
     let threadId: number | undefined;
     try {
       assertLeaderEpoch("before-createForumTopic");

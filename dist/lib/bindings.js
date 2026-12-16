@@ -25,6 +25,7 @@ import * as Replies from "./replies.js";
 import * as Routing from "./routing.js";
 import * as Runtime from "./runtime.js";
 import * as Setup from "./setup.js";
+import { isTelegramThreadTarget } from "./target.js";
 import * as TelegramApi from "./telegram-api.js";
 /** Compose any registered held command over captured recipient effects; no ordinary follower API fallback. */
 export function createTelegramFollowerSelectedCommandBinding(deps) {
@@ -141,6 +142,30 @@ export function createTelegramQueueBindingRuntime(deps) {
         updateStatus: deps.updateStatus,
         recordRuntimeEvent: deps.recordRuntimeEvent,
     });
+    const acquireActiveTurnProtection = (target) => {
+        const ports = deps.followerTurnProtection;
+        if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target) || ports.ownsDirect())
+            return;
+        const isRegistrationCurrent = ports.captureRegistrationAuthority(target);
+        const ledger = ports.getLedger();
+        if (!ledger || !isRegistrationCurrent) {
+            throw new Error("Telegram active turn requires exact follower registration and Workspace admission.");
+        }
+        const admission = ledger.acquireActiveTurn(target);
+        if (admission.kind !== "acquired") {
+            throw new Error(`Telegram Workspace admission refused active-turn protection: ${admission.reason}.`);
+        }
+        try {
+            if (!isRegistrationCurrent()) {
+                throw new Error("Telegram follower registration is no longer published for the active turn.");
+            }
+        }
+        catch (error) {
+            admission.release();
+            throw error;
+        }
+        return admission.release;
+    };
     const dispatch = Queue.createTelegramQueueDispatchRuntime({
         ...deps.store,
         isCompactionInProgress: deps.lifecycle.isCompactionInProgress,
@@ -187,6 +212,7 @@ export function createTelegramQueueBindingRuntime(deps) {
         reconcileNextDispatchAnnouncementReplyOwnership: deps.reconcileNextDispatchAnnouncementReplyOwnership,
         recordRuntimeEvent: deps.recordRuntimeEvent,
         ...deps.promptDispatch,
+        acquireActiveTurnProtection,
         onPromptDispatchStart: (ctx, chatId, target, item) => {
             deps.activeToolFence?.narrowForTurn(item);
             deps.promptDispatch.onPromptDispatchStart(ctx, chatId, target);
@@ -203,6 +229,7 @@ export function createTelegramQueueBindingRuntime(deps) {
     });
     const steer = Queue.createTelegramSteerBoundaryRuntime({
         ...deps.store,
+        acquireActiveTurnProtection,
         getGeneration: deps.deferredDispatch.getGeneration,
         isContextCurrent: (ctx) => !deps.isShutdownRequested?.() && deps.isContextCurrent?.(ctx) === true,
         isBlocked: (ctx) => deps.isShutdownRequested?.() === true || deps.isContextAborted?.(ctx) !== false || !deps.deferredDispatch.isBound() ||
@@ -226,6 +253,7 @@ export function createTelegramQueueBindingRuntime(deps) {
     return {
         mutation,
         onTurnEnd: steer.onTurnEnd,
+        releaseNativeSteerProtection: steer.releaseNativeSteerProtection,
         dispatchNext: dispatch.dispatchNext,
         requestNextDispatchAnnouncement: dispatch.requestNextDispatchAnnouncement,
         cancelNextDispatchAnnouncement: dispatch.cancelNextDispatchAnnouncement,
@@ -826,7 +854,7 @@ export function registerTelegramCommandsAndTools({ pi, handleInternalAction, age
         },
     });
 }
-export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, activityRuntime, activityVerbosityRuntime, diagnostics, assistantOutputRuntime, sessionLifecycleRuntime, configStore, abort, typing, lifecycle, activeTurnRuntime, telegramQueueStore, modelSwitchController, previewRuntime, promptDispatchRuntime, deferredQueueDispatchRuntime, modelContextAvailabilityRuntime, disconnectOnQuit, shutdownGenerativeAppLiveSurfaces, resolveAutomaticThreadCleanupEnabled, buttonActionStore, callMultipart, sendChatAction, sendRecordVoiceAction, sendMarkdownReply, sendTextReply, dispatchNextQueuedTelegramTurn, onSteerTurnEnd, onPromptHandedOff, answerGuestQuery, editGuestInlineMessage, deleteMessage, sendGuestReply, editGuestReply, stopGuestPlaceholder, stopGroupPlaceholder, deleteGroupPlaceholder, activeToolFence, preparePreviewDelivery, finalizeMarkdownPreview, proactivePushTargetGetter, getAssistantRenderingMode, recordMessageOwnership, canSendAgentActivity, isSessionContextActive = () => true, getSessionGeneration, isTurnTransportActive, updateStatus, recordRuntimeEvent, onSessionSettled, }) {
+export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, activityRuntime, activityVerbosityRuntime, diagnostics, assistantOutputRuntime, sessionLifecycleRuntime, configStore, abort, typing, lifecycle, activeTurnRuntime, telegramQueueStore, modelSwitchController, previewRuntime, promptDispatchRuntime, deferredQueueDispatchRuntime, modelContextAvailabilityRuntime, disconnectOnQuit, shutdownGenerativeAppLiveSurfaces, resolveAutomaticThreadCleanupEnabled, buttonActionStore, callMultipart, sendChatAction, sendRecordVoiceAction, sendMarkdownReply, sendTextReply, dispatchNextQueuedTelegramTurn, onSteerTurnEnd, releaseNativeSteerProtection, onPromptHandedOff, answerGuestQuery, editGuestInlineMessage, deleteMessage, sendGuestReply, editGuestReply, stopGuestPlaceholder, stopGroupPlaceholder, deleteGroupPlaceholder, activeToolFence, preparePreviewDelivery, finalizeMarkdownPreview, proactivePushTargetGetter, getAssistantRenderingMode, recordMessageOwnership, canSendAgentActivity, isSessionContextActive = () => true, getSessionGeneration, isTurnTransportActive, updateStatus, recordRuntimeEvent, onSessionSettled, }) {
     const baseAgentEndResetter = Runtime.createTelegramAgentEndResetter({
         abort,
         typing,
@@ -946,9 +974,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
             phase: "agent-end-background-delivery",
         });
     };
-    const scheduleActiveTurnDelivery = (task) => {
-        void publicationRuntime.enqueue(task).catch(recordPublicationFailure);
-    };
+    const scheduleActiveTurnDelivery = (task) => publicationRuntime.enqueue(task).catch(recordPublicationFailure);
     const agentHookDeps = {
         setAbortHandler: Runtime.createTelegramContextAbortHandlerSetter(abort),
         getQueuedItems: telegramQueueStore.getQueuedItems,
@@ -994,9 +1020,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
                 pending?.reservation?.cancel();
             const reservation = (matches ? pending?.reservation : undefined) ?? publicationRuntime.reserve();
             return {
-                schedule: (task) => {
-                    void reservation.publish(task).catch(recordPublicationFailure);
-                },
+                schedule: (task) => reservation.publish(task).catch(recordPublicationFailure),
                 cancel: reservation.cancel,
             };
         },
@@ -1077,7 +1101,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
         };
     };
     const sendCompactionNotice = (text, ctx) => {
-        scheduleActiveTurnDelivery(prepareCompactionNotice(text, ctx));
+        void scheduleActiveTurnDelivery(prepareCompactionNotice(text, ctx));
     };
     const compactionObserver = Lifecycle.createTelegramCompactionObserverRuntime({
         isContextActive: isSessionContextActive,
@@ -1133,6 +1157,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
             const isCurrent = () => (!getSessionGeneration || Object.is(getSessionGeneration(), generation)) && isSessionContextActive(ctx);
             if (!isCurrent())
                 return;
+            releaseNativeSteerProtection?.(deferredQueueDispatchRuntime.getGeneration());
             activeToolFence?.restore();
             buttonActionStore.clear?.();
             const buttonsStopped = buttonActionStore.waitForPublicationIdle?.();
@@ -1338,6 +1363,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
         async onAgentSettled(event, ctx) {
             if (!isSessionContextActive(ctx))
                 return;
+            releaseNativeSteerProtection?.(deferredQueueDispatchRuntime.getGeneration());
             const pending = pendingFinalPublication;
             try {
                 await agentLifecycleHooks.onAgentSettled(event, ctx);

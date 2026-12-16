@@ -14,7 +14,7 @@ import { type TelegramApiCallOptions, type TelegramBridgeApiRuntime } from "./te
 import * as ThreadReconciler from "./thread-reconciler.ts";
 import * as Threads from "./threads.ts";
 import { type TelegramWorkspaceAdmissionLedger } from "./workspace-admission.ts";
-import { type TelegramWorkspaceCapacityRunner, type TelegramWorkspaceOperationRunner, type TelegramWorkspaceSlotRotationPorts } from "./workspace-retirement.ts";
+import { type TelegramWorkspaceCapacityRunner, type TelegramWorkspaceOperationRunner, type TelegramWorkspaceSlotRotationPorts, type TelegramWorkspaceProtectionObserver } from "./workspace-retirement.ts";
 export declare const TELEGRAM_BUS_FOLLOWER_STALE_AFTER_MS = 15000;
 export type TelegramBusWorkspaceAdmissionRunner = TelegramWorkspaceOperationRunner;
 export interface TelegramBusLeaderRuntime<TContext> {
@@ -25,7 +25,7 @@ export interface TelegramBusLeaderRuntime<TContext> {
     }>;
     setThreadDisplayMode?: (mode: TelegramThreadDisplayMode) => Promise<void>;
     renameLeaderThread?: (threadName: string, expectedTarget?: Threads.TelegramTopicTargetRecord["target"], assertRecipientAuthority?: () => void) => Promise<Threads.TelegramTopicTargetRecord>;
-    startPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
+    startPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void>;
     stopPolling: () => Promise<void>;
     routeQueueHandoff: (input: TelegramBusLeaderQueueHandoffOffer) => Promise<TelegramBusEnvelope>;
 }
@@ -37,6 +37,16 @@ export interface TelegramBusFollowerLifecycleAnnouncement {
     parseMode: "HTML";
 }
 type TelegramConnectedNoticePublisher = (instanceId: string, notice: TelegramBusFollowerLifecycleAnnouncement, options?: TelegramApiCallOptions) => Promise<void>;
+export interface TelegramConnectedNoticeDeferralInput {
+    instanceId: string;
+    notice: TelegramBusFollowerLifecycleAnnouncement;
+    registrationGeneration?: string;
+    profileKey?: string;
+    slot?: string;
+    bindingKey?: string;
+    /** Only a fresh rate-limited notice supplies this; adopting an existing deferral keeps its deadline. */
+    retryAfterMs?: number;
+}
 export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<TelegramBusFollowerTargetProvisionerDeps, "getLiveFollowers" | "isFollowerProcessAlive"> {
     getAllowedUserId: () => number | undefined;
     instanceId: string;
@@ -69,6 +79,8 @@ export interface TelegramBusFollowerTargetProvisionerDeps {
     getLiveFollowers?: () => readonly TelegramBusFollowerView[];
     isFollowerProcessAlive?: (pid: number) => boolean;
     publishConnectedNotice?: TelegramConnectedNoticePublisher;
+    deferConnectedNotice?: (input: TelegramConnectedNoticeDeferralInput) => void;
+    isConnectedNoticeDeferred?: (target: TelegramTarget) => boolean;
     topicTargetStore: Threads.TelegramTopicTargetStore;
     callApi: <TResponse>(method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions) => Promise<TResponse>;
     getCurrentLeaderEpoch?: () => number | string | undefined;
@@ -122,7 +134,7 @@ export interface TelegramBusLeaderRuntimeAssemblyDeps<TContext> {
     onProvisioningStart?: () => void;
     onProvisioningEnd?: () => void;
     recordRuntimeEvent: NonNullable<TelegramBusLeaderRuntimeDeps<TContext>["recordRuntimeEvent"]>;
-    captureWorkspaceExternalProtection?: (binding: Threads.TelegramWorkspaceThreadBinding) => Threads.TelegramWorkspaceExternalProtectionEvidence;
+    captureWorkspaceExternalProtection?: TelegramWorkspaceProtectionObserver["capture"];
     getWorkspaceAdmission?: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission"> | undefined;
     runWorkspaceOperation?: TelegramBusWorkspaceAdmissionRunner;
     workspaceRotation?: TelegramWorkspaceSlotRotationPorts;
@@ -137,6 +149,77 @@ export declare function createTelegramBusFollowerSessionReplacementAuthority(dep
     publish: TelegramBusFollowerSessionReplacementOperation;
     settle: TelegramBusFollowerSessionReplacementOperation;
 };
+export interface TelegramBusFollowerConnectionRevocationRegistration {
+    instanceId: string;
+    registrationGeneration: string;
+    registrationIncarnation: string;
+}
+export interface TelegramBusFollowerConnectionRevocationSubject {
+    operationId: string;
+    leaderEpoch: number | string;
+    record: Threads.TelegramTopicTargetRecord;
+    binding: Threads.TelegramWorkspaceThreadBinding;
+    target: TelegramTarget & {
+        threadId: number;
+    };
+    slot: string;
+    registration: TelegramBusFollowerConnectionRevocationRegistration;
+}
+export interface TelegramBusFollowerConnectionRevocationInput {
+    operationId: string;
+    leaderEpoch: number | string;
+    /** Exact preselected active nonleader record. */
+    record: Threads.TelegramTopicTargetRecord;
+    /** Exact preselected active Workspace binding for that record target. */
+    binding: Threads.TelegramWorkspaceThreadBinding;
+    /** Exact current registry registration; a replacement generation is never revoked. */
+    registration: TelegramBusFollowerConnectionRevocationRegistration;
+    /** True only while the caller still owns the exact gate, admission and request scope. */
+    isCurrent: () => boolean;
+}
+export type TelegramBusFollowerConnectionRevocationRefusal = "invalid-request" | "leader-excluded" | "authority-changed" | "state-changed" | "activity-changed" | "registration-changed" | "reader-incompatible" | "work-not-proven-clear" | "publication-refused";
+export type TelegramBusFollowerConnectionRevocationResult = {
+    kind: "revoked";
+    operationId: string;
+    instanceId: string;
+    bindingKey: string;
+    target: TelegramTarget & {
+        threadId: number;
+    };
+    slot: string;
+} | {
+    kind: "refused";
+    reason: TelegramBusFollowerConnectionRevocationRefusal;
+};
+type TelegramBusPrunedFollowerObservation = {
+    follower: TelegramBusFollowerView;
+    isCurrent: () => boolean;
+    release: () => void;
+};
+export interface TelegramBusFollowerConnectionRevocationDeps {
+    /** Current leader session instance, excluded by role from connection revocation. */
+    leaderInstanceId: string;
+    protocolIdentity: TelegramBusProtocolIdentity;
+    followerRegistry: TelegramBusFollowerRegistry;
+    topicTargetStore: Threads.TelegramTopicTargetStore;
+    getCurrentLeaderEpoch: () => number | string | undefined;
+    /** Exact, non-routing observation from this leader's prune lifetime. */
+    prunedRegistration?: TelegramBusPrunedFollowerObservation;
+    /**
+     * Required independent proof that the exact binding has no accepted, queued,
+     * retained or in-flight work. Only literal true permits revocation; silence,
+     * heartbeat, elapsed time and unknown outcomes are not proof.
+     */
+    proveClearWork: (subject: TelegramBusFollowerConnectionRevocationSubject, revokedWriter?: Threads.TelegramWorkspaceRevokedWriter) => boolean;
+}
+/**
+ * Leader-owned unilateral central revocation for one preselected nonleader active
+ * record and binding. The caller holds its shared gate/admission; this function
+ * rechecks exact scope and publishes only the eviction marker + owner detach
+ * before revoking the exact registry generation. It performs no follower IPC,
+ * requires no victim ACK and never deletes a Telegram Thread.
+ */
+export declare function revokeTelegramBusFollowerConnection(deps: TelegramBusFollowerConnectionRevocationDeps, request: TelegramBusFollowerConnectionRevocationInput): Promise<TelegramBusFollowerConnectionRevocationResult>;
 export declare function createTelegramBusLeaderRuntimeAssembly<TContext>(deps: TelegramBusLeaderRuntimeAssemblyDeps<TContext>): TelegramBusLeaderRuntime<TContext> & {
     renameLeaderThread: NonNullable<TelegramBusLeaderRuntime<TContext>["renameLeaderThread"]>;
     renameLeaderThreadAdmitted: (threadName: string, expectedTarget?: Threads.TelegramTopicTargetRecord["target"], assertRecipientAuthority?: () => void) => Promise<Threads.TelegramTopicTargetRecord>;
@@ -164,7 +247,7 @@ export interface TelegramBusLeaderRuntimeDeps<TContext> extends Omit<TelegramBus
     commitEndpointPublication?: (commit: () => void) => boolean;
     startPolling: (ctx: TContext) => void | Promise<void>;
     stopPolling: () => void | Promise<void>;
-    provisionLeaderTarget?: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void> | void;
+    provisionLeaderTarget?: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void> | void;
     followerPruneIntervalMs?: number;
     /** Leader housekeeping after each current prune pass; throttling is the callee's concern. */
     afterFollowerPrune?: () => void;
@@ -186,13 +269,14 @@ export declare function createTelegramBusInstanceLifecycleAnnouncement(input: {
 export declare function createTelegramBusFollowerTargetProvisioner(deps: TelegramBusFollowerTargetProvisionerDeps): (registration: TelegramBusInstanceRegistration, options?: {
     existingWorkspaceBindingOnly?: boolean;
     recoverConnection?: boolean;
+    explicitReconnect?: boolean;
 }) => Promise<(TelegramTarget & {
     slot?: string;
     threadName?: string;
 }) | undefined>;
 export declare function createTelegramBusFollowerDisconnectHandler(deps: TelegramBusFollowerDisconnectHandlerDeps): (follower: TelegramBusFollowerView) => Promise<void>;
 export declare function createTelegramBusFollowerConfirmedDeadHandler(deps: TelegramBusFollowerDisconnectHandlerDeps): (follower: TelegramBusFollowerView) => Promise<void>;
-export declare function createTelegramBusLeaderTargetProvisioner<TContext>(deps: TelegramBusLeaderTargetProvisionerDeps<TContext>): (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
+export declare function createTelegramBusLeaderTargetProvisioner<TContext>(deps: TelegramBusLeaderTargetProvisionerDeps<TContext>): (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void>;
 export declare function createTelegramBusLeaderApiProxy(deps: TelegramBusLeaderApiProxyDeps): (method: string, args: unknown[]) => Promise<unknown>;
 type TelegramBusFollowerMutationRunner = <T>(follower: {
     instanceId: string;
@@ -255,6 +339,7 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
     provisionFollowerTarget?: (registration: TelegramBusInstanceRegistration, options?: {
         existingWorkspaceBindingOnly?: boolean;
         recoverConnection?: boolean;
+        explicitReconnect?: boolean;
     }) => Promise<(TelegramTarget & {
         slot?: string;
         threadName?: string;
@@ -296,5 +381,7 @@ export declare function createTelegramBusArtifactAuthorityCapture(deps: Telegram
     kind: "follower.callApi";
 }>) => (() => boolean) | undefined;
 export declare function createTelegramBusLeaderEnvelopeHandler(deps: TelegramBusLeaderEnvelopeHandlerDeps): (envelope: TelegramBusEnvelope) => Promise<TelegramBusEnvelope> | TelegramBusEnvelope;
-export declare function createTelegramBusLeaderRuntime<TContext>(deps: TelegramBusLeaderRuntimeDeps<TContext>): TelegramBusLeaderRuntime<TContext>;
+export declare function createTelegramBusLeaderRuntime<TContext>(deps: TelegramBusLeaderRuntimeDeps<TContext>): TelegramBusLeaderRuntime<TContext> & {
+    getPrunedFollower: (instanceId: string) => TelegramBusPrunedFollowerObservation | undefined;
+};
 export {};

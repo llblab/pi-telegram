@@ -69,6 +69,60 @@ test(`Orphan issued-state reader support is negotiated independently (${artifact
   assert.equal(cleanup?.() === true, localV2 && remoteV2, "Equal builds or V1 do not certify the issued codec");
 });
 
+test("Binding-eviction marker reader capability is distinct from orphan and live-eviction contracts", () => {
+  const capability = TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER;
+  assert.equal(capability, "workspace-binding-eviction-reader-v1");
+  assert.notEqual(capability, TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER);
+  assert.notEqual(capability, TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER);
+  assert.notEqual(capability, TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION);
+  assert.equal(createTelegramCurrentBusProtocolIdentity().capabilities.includes(capability), false);
+  const rich = createTelegramBusProtocolIdentity({ runtimeBuild: "same-build", capabilities: [
+    TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER, TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER,
+    TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION] });
+  const reader = createTelegramBusProtocolIdentity({ runtimeBuild: "same-build", capabilities: [capability] });
+  assert.equal(hasTelegramBusBindingEvictionReaderCompatibility(rich, []), false);
+  assert.equal(hasTelegramBusBindingEvictionReaderCompatibility(reader, []), true);
+  assert.equal(hasTelegramBusBindingEvictionReaderCompatibility(rich, [{ registrationGeneration: "g1", protocol: reader }]), false);
+  assert.equal(hasTelegramBusBindingEvictionReaderCompatibility(reader, [{ registrationGeneration: "g1", protocol: rich }]), false);
+  assert.equal(hasTelegramBusBindingEvictionReaderCompatibility(reader, [
+    { registrationGeneration: "g1", protocol: reader },
+    { registrationGeneration: "g2", protocol: reader },
+  ]), true, "All current readers must support the marker codec");
+});
+
+for (const mode of ["empty", "supported", "legacy", "local-legacy", "no-generation", "second-legacy",
+  "heartbeat", "replacement", "add-remove", "remove", "clear", "prune", "provider", "local-loss", "remove-absent"] as const)
+test(`Native binding-eviction reader capture owns all current readers (${mode})`, () => {
+  const registry = createTelegramBusFollowerRegistry(), capability = TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER;
+  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "same-build", capabilities: [capability] });
+  const legacy = createTelegramBusProtocolIdentity({ runtimeBuild: "same-build", capabilities: [
+    TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER, TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION] });
+  const local = createTelegramBusProtocolIdentity({ runtimeBuild: "same-build", capabilities: mode === "local-legacy" ? [] : [capability] });
+  const row = { instanceId: "reader", profileKey: "manual:reader", registrationGeneration: "g1", connectedAtMs: 1, protocol };
+  if (mode !== "empty") registry.register({ ...row, ...(mode === "no-generation" ? { registrationGeneration: undefined } : {}),
+    ...(mode === "legacy" ? { protocol: legacy } : {}) });
+  if (mode === "second-legacy") registry.register({ ...row, instanceId: "legacy", profileKey: "manual:legacy", protocol: legacy });
+  assert.equal(typeof registry.captureWorkspaceBindingEvictionReaderCompatibility, "function");
+  const current = registry.captureWorkspaceBindingEvictionReaderCompatibility!(local);
+  if (["legacy", "local-legacy", "no-generation", "second-legacy"].includes(mode)) {
+    assert.equal(current, undefined, "Equal builds and unrelated capabilities do not certify the marker codec");
+    return;
+  }
+  assert.ok(current); assert.equal(current(), true);
+  if (mode === "heartbeat") registry.heartbeat("reader", 2000);
+  if (mode === "remove-absent") registry.remove("absent");
+  if (mode === "replacement") registry.register(row);
+  if (mode === "add-remove") { registry.register({ ...row, instanceId: "transient", profileKey: "manual:transient" }); registry.remove("transient"); }
+  if (mode === "remove") registry.remove("reader");
+  if (mode === "clear") registry.clear();
+  if (mode === "prune") registry.pruneStale(10000, 1);
+  if (mode === "provider") { const list = registry.list; registry.list = () => []; assert.equal(current(), false); registry.list = list; }
+  if (mode === "local-loss") { local.capabilities = []; assert.equal(current(), false); local.capabilities = [capability]; }
+  const live = ["empty", "supported", "heartbeat", "remove-absent"].includes(mode);
+  assert.equal(current(), live);
+  if (!live) { registry.clear(); registry.register(row); assert.equal(current(), false, "Equal restored roster/provider fields cannot revive a spent capture"); }
+});
+
 test("The retired Attachment wire field refuses instead of downgrading an API call", () => {
   const envelope = { kind: "follower.callApi", requestId: "publication", instanceId: "follower", registrationGeneration: "g1",
     apiRegistrationIncarnation: "b".repeat(48), method: "call", args: ["sendMessage", {}], sentAtMs: 1 };
@@ -83,6 +137,8 @@ import {
   createTelegramCurrentBusProtocolIdentity,
   TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER,
   TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER,
+  TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER,
+  hasTelegramBusBindingEvictionReaderCompatibility,
   parseTelegramBusArtifactDocument,
   createTelegramBusFollowerDeliveryIdentity,
   createTelegramBusForwardOwnershipValidator,
@@ -90,6 +146,8 @@ import {
   type TelegramBusEnvelope,
   createTelegramBusProtocolIdentity,
   createTelegramBusLiveRebindController,
+  hasTelegramBusLiveConnectionEvictionCapability,
+  supportsTelegramBusLiveConnectionEviction,
   createTelegramBusForeignOwnedUpdateForwarder,
   createTelegramFollowerApiCallAuthorizer,
   createTelegramBusLocalServer,
@@ -122,6 +180,7 @@ import {
   TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
   TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT,
   TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
+  TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
 } from "../lib/bus.ts";
 import { getTelegramProcessBirthIdentityLiveness } from "../lib/process-identity.ts";
 import {
@@ -420,6 +479,46 @@ test("Explicit connection recovery is a register-only true wire flag", () => {
     assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...envelope, recoverConnection })), undefined);
   }
   assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...envelope, kind: "follower.restoreWorkspace" })), undefined);
+});
+
+test("Live connection eviction capability is optional and requires both peers", () => {
+  const capability = TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION;
+  assert.equal(capability, "live-connection-eviction-v1");
+  assert.equal(createTelegramCurrentBusProtocolIdentity().capabilities.includes(capability), false);
+  const without = createTelegramBusProtocolIdentity({ runtimeBuild: "build" });
+  const withCapability = createTelegramBusProtocolIdentity({ runtimeBuild: "build", capabilities: [capability] });
+  assert.equal(hasTelegramBusLiveConnectionEvictionCapability(undefined), false);
+  assert.equal(hasTelegramBusLiveConnectionEvictionCapability(without), false);
+  assert.equal(hasTelegramBusLiveConnectionEvictionCapability(withCapability), true);
+  assert.equal(supportsTelegramBusLiveConnectionEviction(withCapability, withCapability), true);
+  assert.equal(supportsTelegramBusLiveConnectionEviction(withCapability, without), false);
+  assert.equal(supportsTelegramBusLiveConnectionEviction(without, withCapability), false);
+  assert.equal(supportsTelegramBusLiveConnectionEviction(withCapability, undefined), false);
+});
+
+test("Explicit new-connection demand is distinct, register-only and capability-gated", () => {
+  const protocol = createTelegramBusProtocolIdentity({
+    runtimeBuild: "build", capabilities: [TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION],
+  });
+  const registration = { instanceId: "follower", connectedAtMs: 1, protocol };
+  const demand = { kind: "follower.register", requestId: "connect", registration, demandNewConnection: true };
+  const parsed = parseTelegramBusEnvelope(JSON.stringify(demand));
+  assert.equal(parsed?.kind, "follower.register");
+  assert.equal(parsed?.kind === "follower.register" && parsed.demandNewConnection, true);
+  assert.equal(parsed?.kind === "follower.register" && parsed.recoverConnection, undefined);
+  const recoveryOnly = parseTelegramBusEnvelope(JSON.stringify({ ...demand, demandNewConnection: undefined, recoverConnection: true }));
+  assert.equal(recoveryOnly?.kind === "follower.register" && recoveryOnly.recoverConnection, true);
+  assert.equal(recoveryOnly?.kind === "follower.register" && recoveryOnly.demandNewConnection, undefined);
+  const both = parseTelegramBusEnvelope(JSON.stringify({ ...demand, recoverConnection: true }));
+  assert.equal(both?.kind === "follower.register" && both.recoverConnection, true);
+  assert.equal(both?.kind === "follower.register" && both.demandNewConnection, true);
+  for (const demandNewConnection of [false, "true", 1, null])
+    assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...demand, demandNewConnection })), undefined);
+  assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...demand, kind: "follower.restoreWorkspace" })), undefined);
+  assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...demand, registration: { ...registration, protocol: undefined } })), undefined);
+  assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...demand, registration: {
+    ...registration, protocol: createTelegramBusProtocolIdentity({ runtimeBuild: "build" }),
+  } })), undefined);
 });
 
 test("Bus envelopes classify bootstrap, fenced traffic, and responses", () => {
@@ -2945,6 +3044,89 @@ test("Bus durable follower forwarding classifies negative ACKs as retryable", as
         delivery,
       },
     );
+  } finally {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Bus accepted activity evidence survives leader replacement and observer failure never changes settlement", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-bus-accepted-activity-"));
+  const socketPath = join(dir, "bus.sock");
+  const received: unknown[] = [];
+  let mode: "matching" | "negative" | "late" = "matching";
+  let current = true;
+  const server = createTelegramBusLocalServer({
+    socketPath,
+    handleEnvelope: (envelope) => {
+      received.push(envelope);
+      if (mode === "late") current = false;
+      if (mode === "negative") {
+        return { kind: "bus.ack", requestId: envelope.requestId, ok: false, message: "rejected" };
+      }
+      if (envelope.kind !== "leader.forwardMessage") throw new Error("Unexpected probe request");
+      return {
+        kind: "bus.ack",
+        requestId: envelope.requestId,
+        ok: true,
+        result: { deliveryId: envelope.delivery.deliveryId, sourceUpdateId: envelope.delivery.sourceUpdateId },
+      };
+    },
+  });
+  let observerFailure: "sync" | "async" | undefined;
+  const notifications: unknown[] = [];
+  const events: Array<{ category: string; error: unknown; details?: Record<string, unknown> }> = [];
+  const createForwarder = (leader: string, nowMs: number) => createTelegramBusForeignOwnedUpdateForwarder({
+    socketPath,
+    createRequestId: () => `${leader}:${received.length + 1}`,
+    getNowMs: () => nowMs,
+    validateForwardOwnership: () => current,
+    onAcceptedActivity: (ownership, evidence) => {
+      notifications.push({ ownership, evidence });
+      if (observerFailure === "sync") throw new Error("observer failed");
+      if (observerFailure === "async") return Promise.reject(new Error("observer rejected"));
+    },
+    recordRuntimeEvent: (category, error, details) => {
+      events.push({ category, error, details });
+      if (details?.phase === "foreign-update-forward-accepted-activity-failed")
+        throw new Error("diagnostics failed too");
+    },
+  });
+  let forwarder = createForwarder("leader-a", 1_000);
+  const ownership = {
+    instanceId: "inst-b",
+    ownerGeneration: "registration-b",
+    recipientBindingKey: "manual:owner-b",
+  };
+  const send = () => forwarder.forwardMessage({
+    message: { message_id: 8, pi_telegram_source_update_id: 44 },
+    ownership,
+    ctx: "ctx",
+  });
+  try {
+    await server.start();
+    const accepted = await send();
+    assert.equal(accepted.status, "accepted");
+    const observation = { ownership, evidence: accepted.delivery };
+    assert.deepEqual(notifications, [observation]);
+    mode = "negative";
+    assert.equal((await send()).status, "retryable");
+    assert.equal(notifications.length, 1);
+    mode = "matching";
+    forwarder = createForwarder("leader-b", 90_000);
+    for (const failure of ["sync", "async"] as const) {
+      observerFailure = failure;
+      assert.deepEqual(await send(), accepted);
+    }
+    assert.deepEqual(notifications, [observation, observation, observation]);
+    assert.equal(received.length, 4, "Observer failure never replays the accepted forward");
+    assert.equal(events.filter(({ category, details }) => category === "bus" &&
+      details?.phase === "foreign-update-forward-accepted-activity-failed").length, 2);
+    observerFailure = undefined;
+    mode = "late";
+    assert.equal((await send()).status, "retryable");
+    assert.equal(notifications.length, 3, "Late ownership loss never notifies accepted activity");
+    assert.equal(received.length, 5);
   } finally {
     await server.stop();
     rmSync(dir, { recursive: true, force: true });

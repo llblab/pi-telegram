@@ -240,7 +240,9 @@ export function createTelegramApiWorkspaceAdmissionClient(client, admission, opt
                 scope,
             });
             if (acquired.kind === "blocked") {
-                throw new TelegramApiWorkspaceAdmissionError("blocked", "Telegram API target is temporarily unavailable during Workspace retirement.");
+                throw new TelegramApiWorkspaceAdmissionError("blocked", acquired.reason === "retirement-fenced"
+                    ? "Telegram API target is temporarily unavailable during Workspace retirement."
+                    : `Telegram API Workspace admission blocked: ${acquired.reason}.`);
             }
             try {
                 return await operation();
@@ -438,6 +440,21 @@ export function isTelegramCloudFileTooBigError(error) {
         (typeof error === "object" &&
             error !== null &&
             error.kind === "cloud-file-too-big"));
+}
+/**
+ * Telegram permanently rejected getFile because a nonempty file_id could not be
+ * decoded and validated locally by TDLib (pinned tdlib/telegram-bot-api@5df614c
+ * Client.cpp L7989-8007, L9576, L17810 and tdlib/td@f10611e Requests.cpp L3005).
+ */
+export class TelegramFileIdInvalidError extends Error {
+    kind = "file-id-invalid";
+    constructor() {
+        super("Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id");
+        this.name = "TelegramFileIdInvalidError";
+    }
+}
+export function isTelegramFileIdInvalidError(error) {
+    return error instanceof TelegramFileIdInvalidError;
 }
 export function getTelegramApiErrorRequestTarget(error) {
     const target = error instanceof TelegramApiHttpError ||
@@ -1059,6 +1076,17 @@ function isTelegramGetFileCloudTooBigError(error) {
         rejection.errorCode === 400 &&
         rejection.description === "Bad Request: file is too big");
 }
+function isTelegramGetFileInvalidFileIdError(error, fileId) {
+    if (fileId.length === 0 || !(error instanceof TelegramApiHttpError))
+        return false;
+    const rejection = error.structuredRejection;
+    return (error.status === 400 &&
+        rejection !== undefined &&
+        rejection.method === "getFile" &&
+        rejection.httpStatus === 400 &&
+        rejection.errorCode === 400 &&
+        rejection.description === "Bad Request: invalid file_id");
+}
 export async function downloadTelegramFile(botToken, fileId, suggestedName, tempDir, options) {
     const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
     let file;
@@ -1068,6 +1096,9 @@ export async function downloadTelegramFile(botToken, fileId, suggestedName, temp
     catch (error) {
         if (isTelegramGetFileCloudTooBigError(error)) {
             throw new TelegramCloudFileTooBigError();
+        }
+        if (isTelegramGetFileInvalidFileIdError(error, fileId)) {
+            throw new TelegramFileIdInvalidError();
         }
         throw error;
     }

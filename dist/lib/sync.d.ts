@@ -24,6 +24,8 @@ export type TelegramSyncWorkspaceOperationRunner = <T>(input: {
 }, operation: () => Promise<T>) => Promise<T>;
 export interface TelegramLeaderThreadSyncDeps {
     automaticStartup?: TelegramAutomaticStartup;
+    /** Attempt-scoped proof of an explicit operator connect, not provisioning recovery. */
+    explicitReconnect?: boolean;
     deadWorkspacePredecessor?: (cwd: string, sessionId: string) => string | undefined;
     getAllowedUserId: () => number | undefined;
     instanceId: string;

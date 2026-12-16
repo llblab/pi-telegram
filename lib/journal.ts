@@ -82,6 +82,8 @@ const TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_TOKEN_MIN_LENGTH = 32;
 const TELEGRAM_UPDATE_JOURNAL_QUEUE_HANDOFF_TOKEN_MAX_LENGTH = 256;
 export const TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH = 128;
 export const TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH = 512;
+export const TELEGRAM_UPDATE_JOURNAL_LOW_CURSOR_STOP_VERSION = 1 as const;
+const TELEGRAM_UPDATE_JOURNAL_LOW_CURSOR_STOP_MAX_BYTES = 4 * 1024;
 
 export interface TelegramFollowerJournalDiscovery {
   paths: string[];
@@ -645,6 +647,8 @@ export interface TelegramUpdateJournalQueueHandoffInput {
   expectedOwner: TelegramUpdateJournalQueueOwner;
   recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
   handoffToken: string;
+  /** Synchronous authority check for fresh offers and acceptances, not exact duplicates. */
+  isCurrent?: () => boolean;
 }
 
 export interface TelegramUpdateJournalQueueHandoffOfferResult {
@@ -888,9 +892,29 @@ export interface TelegramRoutingInputJournal {
   ): TelegramRoutingInputExpiryEvidence[] | undefined;
 }
 
+/** Bounded, redacted evidence that polling stopped at the exact saved cursor; never a reset or replay grant. */
+export interface TelegramUpdateJournalLowCursorStop {
+  savedCursor: number;
+  first: number;
+  last: number;
+  count: number;
+}
+
+export interface TelegramUpdateJournalLowCursorStopInput
+  extends TelegramUpdateJournalLowCursorStop {
+  /** Caller proves the exact current polling owner still holds authority through publication. */
+  isCurrent: () => boolean;
+}
+
 export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> {
   routingInputs?: TelegramRoutingInputJournal;
   read(): TelegramUpdateJournalSnapshot<V>;
+  /** Strict write-once stop evidence for this journal's stable profile+bot polling source scope. Throws on corrupt/unreadable evidence. */
+  readLowCursorStop(): TelegramUpdateJournalLowCursorStop | undefined;
+  /** Publish the stop once, fenced by the exact current owner and current saved cursor; never releases or replaces it. */
+  recordLowCursorStop(
+    input: TelegramUpdateJournalLowCursorStopInput,
+  ): TelegramUpdateJournalLowCursorStop;
   /** Read-only protection evidence for this snapshot entry, never commit/execution authority. */
   inspectPendingRetention(
     entry: TelegramUpdateJournalEntry,
@@ -898,9 +922,14 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
   abandonPending(
     input: TelegramUpdateJournalPendingAbandonmentInput,
   ): TelegramUpdateJournalPendingAbandonmentResult;
+  /**
+   * @param isCurrent Synchronous check of caller-captured authority under append
+   * admission and serialization. Only true permits admission.
+   */
   appendBatch<TUpdate extends TelegramUpdateJournalInput>(
     updates: readonly TUpdate[],
     acceptedThroughUpdateId?: number,
+    isCurrent?: () => boolean,
   ): TelegramUpdateJournalAppendResult;
   markQueued(
     receipt: TelegramUpdateJournalQueueReceipt,
@@ -4133,6 +4162,332 @@ function writeJournalFile(
   }
 }
 
+function getTelegramUpdateJournalLowCursorStopRoot(path: string): string {
+  if (!isNonEmptyString(path)) {
+    throw new Error("Telegram low-cursor stop requires a journal path.");
+  }
+  const absolute = resolve(path);
+  const parent = dirname(absolute);
+  const grandparent = dirname(parent);
+  return basename(grandparent) === "sessions" &&
+    decodeTelegramSessionDirectoryName(basename(parent)) !== undefined
+    ? dirname(grandparent)
+    : parent;
+}
+
+/** Stable profile+bot polling source scope; independent of the current polling host path or session folder. */
+export function getTelegramUpdateJournalLowCursorStopPath(input: {
+  path: string;
+  profileName?: string;
+  botIdentity: TelegramUpdateJournalBotIdentity;
+}): string {
+  if (!isNonEmptyString(input.path)) {
+    throw new Error("Telegram low-cursor stop requires a journal path.");
+  }
+  const profile = input.profileName ?? TELEGRAM_DEFAULT_PROFILE_NAME;
+  if (!isNonEmptyString(profile)) {
+    throw new Error("Telegram low-cursor stop requires a profile.");
+  }
+  const botIdentity = validateBotIdentity(input.botIdentity, input.path);
+  const profileHash = createHash("sha256").update(profile).digest("hex");
+  return join(
+    getTelegramUpdateJournalLowCursorStopRoot(input.path),
+    "journals",
+    `low-cursor-stop.${profileHash}.${botIdentity.tokenSha256}.json`,
+  );
+}
+
+function validateLowCursorStopShape(
+  value: unknown,
+  path: string,
+): TelegramUpdateJournalLowCursorStop {
+  if (
+    !isRecord(value) ||
+    !isSafeNonNegativeInteger(value.savedCursor) ||
+    !isSafeNonNegativeInteger(value.first) ||
+    !isSafeNonNegativeInteger(value.last) ||
+    !isSafePositiveInteger(value.count) ||
+    value.first > value.last ||
+    value.first > value.savedCursor ||
+    value.count > value.last - value.first + 1
+  ) {
+    throw createJournalError("invalid", path, "has invalid low-cursor stop evidence");
+  }
+  return {
+    savedCursor: value.savedCursor,
+    first: value.first,
+    last: value.last,
+    count: value.count,
+  };
+}
+
+function validateLowCursorStopInput(
+  value: unknown,
+  path: string,
+): TelegramUpdateJournalLowCursorStopInput {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, ["savedCursor", "first", "last", "count", "isCurrent"]) ||
+    typeof value.isCurrent !== "function"
+  ) {
+    throw createJournalError("invalid", path, "received an invalid low-cursor stop input");
+  }
+  return {
+    ...validateLowCursorStopShape(value, path),
+    isCurrent: value.isCurrent as () => boolean,
+  };
+}
+
+function parseLowCursorStopRecord(
+  value: unknown,
+  path: string,
+  expectedProfile: string,
+  expectedTokenSha256: string,
+): TelegramUpdateJournalLowCursorStop {
+  if (!isRecord(value)) {
+    throw createJournalError("invalid", path, "has a malformed low-cursor stop schema");
+  }
+  if (Number.isSafeInteger(value.version) && value.version !== TELEGRAM_UPDATE_JOURNAL_LOW_CURSOR_STOP_VERSION) {
+    throw createJournalError(
+      "unsupported-version",
+      path,
+      `uses unsupported low-cursor stop version ${String(value.version)}`,
+    );
+  }
+  if (
+    !hasOnlyKeys(value, [
+      "version",
+      "profile",
+      "tokenSha256",
+      "savedCursor",
+      "first",
+      "last",
+      "count",
+    ]) ||
+    value.version !== TELEGRAM_UPDATE_JOURNAL_LOW_CURSOR_STOP_VERSION ||
+    !isNonEmptyString(value.profile) ||
+    typeof value.tokenSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(value.tokenSha256)
+  ) {
+    throw createJournalError("invalid", path, "has a malformed low-cursor stop schema");
+  }
+  if (value.profile !== expectedProfile || value.tokenSha256 !== expectedTokenSha256) {
+    throw createJournalError(
+      "identity-mismatch",
+      path,
+      "low-cursor stop belongs to another exact polling source scope",
+    );
+  }
+  return validateLowCursorStopShape(value, path);
+}
+
+function readLowCursorStopEvidence(
+  guardPath: string,
+  root: string,
+  expectedProfile: string,
+  expectedTokenSha256: string,
+): TelegramUpdateJournalLowCursorStop | undefined {
+  const directory = (target: string): boolean => {
+    let stat: BigIntStats;
+    try {
+      stat = lstatSync(target, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw createJournalError("io", target, "could not be inspected", error);
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw createJournalError(
+        "invalid",
+        target,
+        "has an unexpected low-cursor stop directory type",
+      );
+    }
+    return true;
+  };
+  if (!directory(root) || !directory(dirname(guardPath))) return undefined;
+  let before: BigIntStats;
+  try {
+    before = lstatSync(guardPath, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw createJournalError("io", guardPath, "could not be inspected", error);
+  }
+  if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1n) {
+    throw createJournalError(
+      "invalid",
+      guardPath,
+      "has an unexpected low-cursor stop file type",
+    );
+  }
+  if (before.size > BigInt(TELEGRAM_UPDATE_JOURNAL_LOW_CURSOR_STOP_MAX_BYTES)) {
+    throw createJournalError(
+      "capacity",
+      guardPath,
+      "low-cursor stop exceeds its byte limit",
+    );
+  }
+  const same = (left: BigIntStats, right: BigIntStats): boolean =>
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.mode === right.mode &&
+    left.nlink === right.nlink &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs;
+  let buffer: Buffer;
+  try {
+    const fd = openSync(guardPath, TELEGRAM_STRICT_READ_FLAGS);
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (!opened.isFile() || !same(before, opened)) {
+        throw createJournalError(
+          "invalid",
+          guardPath,
+          "changed before low-cursor stop read",
+        );
+      }
+      const length = Number(opened.size);
+      buffer = Buffer.alloc(length);
+      let offset = 0;
+      while (offset < length) {
+        const count = readSync(fd, buffer, offset, length - offset, offset);
+        if (!count) {
+          throw createJournalError(
+            "invalid",
+            guardPath,
+            "shrank during low-cursor stop read",
+          );
+        }
+        offset += count;
+      }
+      if (
+        readSync(fd, Buffer.alloc(1), 0, 1, length) !== 0 ||
+        !same(opened, fstatSync(fd, { bigint: true }))
+      ) {
+        throw createJournalError(
+          "invalid",
+          guardPath,
+          "changed during low-cursor stop read",
+        );
+      }
+      let after: BigIntStats | undefined;
+      try {
+        after = lstatSync(guardPath, { bigint: true });
+      } catch {
+        after = undefined;
+      }
+      if (!after || !same(opened, after)) {
+        throw createJournalError(
+          "invalid",
+          guardPath,
+          "changed path during low-cursor stop read",
+        );
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    if (error instanceof TelegramUpdateJournalError) throw error;
+    throw createJournalError(
+      "io",
+      guardPath,
+      "could not read strict low-cursor stop evidence",
+      error,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer),
+    );
+  } catch (error) {
+    throw createJournalError("invalid", guardPath, "contains invalid JSON", error);
+  }
+  return parseLowCursorStopRecord(
+    parsed,
+    guardPath,
+    expectedProfile,
+    expectedTokenSha256,
+  );
+}
+
+function prepareLowCursorStopDirectory(root: string): void {
+  let rootExists = true;
+  try {
+    lstatSync(root, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") rootExists = false;
+    else throw createJournalError("io", root, "could not be inspected", error);
+  }
+  if (!rootExists) {
+    try {
+      mkdirSync(root, { recursive: true, mode: 0o700 });
+    } catch (error) {
+      throw createJournalError("io", root, "could not be created", error);
+    }
+  }
+  let rootStat: BigIntStats;
+  try {
+    rootStat = lstatSync(root, { bigint: true });
+  } catch (error) {
+    throw createJournalError("io", root, "could not be inspected", error);
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw createJournalError("invalid", root, "has an unexpected low-cursor stop root type");
+  }
+  const journals = join(root, "journals");
+  let journalsExist = true;
+  try {
+    lstatSync(journals, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") journalsExist = false;
+    else throw createJournalError("io", journals, "could not be inspected", error);
+  }
+  if (!journalsExist) {
+    try {
+      mkdirSync(journals, { mode: 0o700 });
+    } catch (error) {
+      throw createJournalError("io", journals, "could not be created", error);
+    }
+  }
+  let journalsStat: BigIntStats;
+  try {
+    journalsStat = lstatSync(journals, { bigint: true });
+  } catch (error) {
+    throw createJournalError("io", journals, "could not be inspected", error);
+  }
+  if (journalsStat.isSymbolicLink() || !journalsStat.isDirectory()) {
+    throw createJournalError(
+      "invalid",
+      journals,
+      "has an unexpected low-cursor stop directory type",
+    );
+  }
+}
+
+function serializeLowCursorStopRecord(input: {
+  profile: string;
+  tokenSha256: string;
+  savedCursor: number;
+  first: number;
+  last: number;
+  count: number;
+}): string {
+  return `${JSON.stringify(
+    {
+      version: TELEGRAM_UPDATE_JOURNAL_LOW_CURSOR_STOP_VERSION,
+      profile: input.profile,
+      tokenSha256: input.tokenSha256,
+      savedCursor: input.savedCursor,
+      first: input.first,
+      last: input.last,
+      count: input.count,
+    },
+    null,
+    2,
+  )}\n`;
+}
+
 export function createTelegramUpdateQueueHandoffToken(): string {
   return randomBytes(32).toString("base64url");
 }
@@ -5035,6 +5390,7 @@ interface TelegramJournalOperationContext {
   readonly getQueueProcessLiveness: typeof getTelegramProcessLiveness;
   readonly onPublicationBoundary: TelegramUpdateJournalStoreOptions["onPublicationBoundary"];
   readonly runMutation: TelegramJournalRunMutation;
+  readonly runHandoffMutation: TelegramJournalRunMutation;
   /** Serialized like `runMutation` but outside the optional writer admission. */
   readonly runMutationCore: TelegramJournalRunMutation;
   readonly readCurrentStrict: (
@@ -5075,8 +5431,14 @@ function createTelegramJournalQueueReceiptOperations(
     onPublicationBoundary,
     getNowMs,
     getQueueProcessLiveness,
+    runHandoffMutation,
     runMutationCore,
   } = context;
+  const assertCurrentHandoff = (input: TelegramUpdateJournalQueueHandoffInput) => {
+    if (input.isCurrent && !input.isCurrent()) {
+      throw createJournalError("conflict", path, "queue handoff authority is no longer current");
+    }
+  };
   const validateQueueHandoffInput = (
     input: TelegramUpdateJournalQueueHandoffInput,
     operation: "offer" | "accept" | "cancel",
@@ -5503,7 +5865,7 @@ function createTelegramJournalQueueReceiptOperations(
       });
     },
     offerQueuedHandoff(input) {
-      return runMutation((readCurrent) => {
+      return runHandoffMutation((readCurrent) => {
         const { expectedOwner, recipientOwner, requestedIds, handoffId } =
           validateQueueHandoffInput(input, "offer");
         if (
@@ -5574,6 +5936,7 @@ function createTelegramJournalQueueReceiptOperations(
           offeredAtMs,
           recipientOwner,
         };
+        assertCurrentHandoff(input);
         const published = publishMutation(
           current,
           current.file.entries.map((entry) =>
@@ -5594,7 +5957,7 @@ function createTelegramJournalQueueReceiptOperations(
       });
     },
     acceptQueuedHandoff(input) {
-      return runMutation((readCurrent) => {
+      return runHandoffMutation((readCurrent) => {
         const { expectedOwner, recipientOwner, requestedIds, handoffId } =
           validateQueueHandoffInput(input, "accept");
         const current = readCurrent();
@@ -5673,6 +6036,7 @@ function createTelegramJournalQueueReceiptOperations(
           acquiredAtMs,
           handoffId,
         };
+        assertCurrentHandoff(input);
         const published = publishMutation(
           current,
           current.file.entries.map((entry) =>
@@ -7500,6 +7864,18 @@ export function createTelegramUpdateJournalStore(
       ? options.withWriterAdmission(() => runMutationCore(operation))
       : runMutationCore(operation);
 
+  const runHandoffMutation: TelegramJournalRunMutation = (operation) => {
+    if (!workspaceAdmission) return runMutation(operation);
+    const admitted = () => runWithTelegramWorkspaceAdmissions({
+      ledger: workspaceAdmission,
+      operationId: `journal-handoff:${randomUUID()}`,
+      operationKind: "queue.handoff",
+      scopes: [{ kind: "profile" }],
+      operation: () => runMutationCore(operation),
+    });
+    return options.withWriterAdmission ? options.withWriterAdmission(admitted) : admitted();
+  };
+
   const assertSourceResources = (
     files: number,
     bytes: number,
@@ -7987,6 +8363,7 @@ export function createTelegramUpdateJournalStore(
     getQueueProcessLiveness,
     onPublicationBoundary,
     runMutation,
+    runHandoffMutation,
     runMutationCore,
     readCurrentStrict,
     publishMutation,
@@ -8011,7 +8388,131 @@ export function createTelegramUpdateJournalStore(
         ? projectRead(current)
         : runMutation((readCurrent) => projectRead(readCurrent()));
     },
-    appendBatch(updates, requestedAcceptedThroughUpdateId) {
+    readLowCursorStop() {
+      const root = getTelegramUpdateJournalLowCursorStopRoot(path);
+      const guardPath = getTelegramUpdateJournalLowCursorStopPath({
+        path,
+        profileName: profile,
+        botIdentity: expectedIdentity,
+      });
+      const readEvidence = () => {
+        // Validate live source authority without entering journal staging or recovery.
+        acquireSource();
+        return readLowCursorStopEvidence(
+          guardPath,
+          root,
+          profile,
+          expectedIdentity.tokenSha256,
+        );
+      };
+      const readSerialized = () => withSourceSerialization
+        ? withSourceSerialization(readEvidence)
+        : readEvidence();
+      return options.withWriterAdmission
+        ? options.withWriterAdmission(readSerialized)
+        : readSerialized();
+    },
+    recordLowCursorStop(input) {
+      const validated = validateLowCursorStopInput(input, path);
+      const stop: TelegramUpdateJournalLowCursorStop = {
+        savedCursor: validated.savedCursor,
+        first: validated.first,
+        last: validated.last,
+        count: validated.count,
+      };
+      const root = getTelegramUpdateJournalLowCursorStopRoot(path);
+      const guardPath = getTelegramUpdateJournalLowCursorStopPath({
+        path,
+        profileName: profile,
+        botIdentity: expectedIdentity,
+      });
+      return runMutation((readCurrent) => {
+        const assertCurrent = (): void => {
+          if (!validated.isCurrent()) {
+            throw createJournalError(
+              "conflict",
+              guardPath,
+              "low-cursor stop authority ended",
+            );
+          }
+        };
+        assertCurrent();
+        const current = sourceAccess ? readCurrent() : readCurrentStrict(false);
+        if (current.file.acceptedThroughUpdateId !== stop.savedCursor) {
+          throw createJournalError(
+            "conflict",
+            guardPath,
+            "low-cursor stop does not match the current saved cursor",
+          );
+        }
+        const existing = readLowCursorStopEvidence(
+          guardPath,
+          root,
+          profile,
+          expectedIdentity.tokenSha256,
+        );
+        if (existing !== undefined) {
+          throw createJournalError(
+            "conflict",
+            guardPath,
+            "low-cursor stop is already recorded",
+          );
+        }
+        assertCurrent();
+        prepareLowCursorStopDirectory(root);
+        assertCurrent();
+        const serialized = serializeLowCursorStopRecord({
+          profile,
+          tokenSha256: expectedIdentity.tokenSha256,
+          ...stop,
+        });
+        try {
+          writeFileSync(guardPath, serialized, {
+            encoding: "utf8",
+            flag: "wx",
+            mode: 0o600,
+          });
+          chmodSync(guardPath, 0o600);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+            throw createJournalError(
+              "conflict",
+              guardPath,
+              "low-cursor stop is already recorded",
+              error,
+            );
+          }
+          throw createJournalError(
+            "io",
+            guardPath,
+            "could not be written",
+            error,
+          );
+        }
+        assertCurrent();
+        const recorded = readLowCursorStopEvidence(
+          guardPath,
+          root,
+          profile,
+          expectedIdentity.tokenSha256,
+        );
+        assertCurrent();
+        if (recorded === undefined || !isDeepStrictEqual(recorded, stop)) {
+          throw createJournalError(
+            "conflict",
+            guardPath,
+            "low-cursor stop changed during publication",
+          );
+        }
+        return recorded;
+      });
+    },
+    appendBatch(updates, requestedAcceptedThroughUpdateId, isCurrent) {
+      const assertAppendAuthority = () => {
+        if (isCurrent !== undefined && isCurrent() !== true) {
+          throw createJournalError("conflict", path, "append authority is no longer current");
+        }
+      };
       const canonicalUpdates = updates.map((update) =>
         normalizeIncomingJournaledUpdate(update, path),
       );
@@ -8039,6 +8540,8 @@ export function createTelegramUpdateJournalStore(
       }
       const transactionalAppendWithEvidence = (preApprovalExcluded?: boolean) =>
         runJournalTransaction((readCurrent) => {
+          // A refused append must not enter the recovery-capable read path.
+          assertAppendAuthority();
           if (
             withPairingAdmission &&
             (typeof preApprovalExcluded !== "boolean" ||
@@ -8151,6 +8654,8 @@ export function createTelegramUpdateJournalStore(
           const acceptedThroughUpdateId =
             requestedAcceptedThroughUpdateId ?? previousAcceptedThroughUpdateId;
           const contentChanged = addedUpdateIds.length > 0;
+          // Duplicates still acknowledge admission to the caller.
+          assertAppendAuthority();
           const published = publishMutation(
             current,
             contentChanged

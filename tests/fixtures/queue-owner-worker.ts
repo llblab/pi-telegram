@@ -24,6 +24,7 @@ import {
   TelegramUpdateJournalError,
 } from "../../lib/journal.ts";
 import { createTelegramLockRuntime } from "../../lib/locks.ts";
+import { areTelegramTargetsEqual } from "../../lib/target.ts";
 import { getTelegramProcessBirthIdentity, isProcessAlive } from "../../lib/process-identity.ts";
 import {
   createTelegramQueueHandoffStagingRuntime,
@@ -233,8 +234,24 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     },
   });
   let handoffCount = 0;
-  const acceptQueueHandoff = createTelegramQueueHandoffRecipientRuntime({
+  const acceptQueueHandoff = createTelegramQueueHandoffRecipientRuntime<string>({
     staging,
+    captureRegistrationAuthority(ctx, generation, target) {
+      if (ctx !== "recipient-context" ||
+          generation !== input.recipientRegistrationGeneration ||
+          !areTelegramTargetsEqual(target, input.target)) return undefined;
+      const registered = registry.get(input.recipientInstanceId);
+      const current = registry.captureRegistration?.(input.recipientInstanceId, generation);
+      const epoch = lock.getOwnedLeaderEpoch();
+      if (!current || !registered?.target ||
+          !areTelegramTargetsEqual(registered.target, target) || epoch === undefined)
+        return undefined;
+      return () => {
+        const liveTarget = registry.get(input.recipientInstanceId)?.target;
+        return current() && lock.getOwnedLeaderEpoch() === epoch && !!liveTarget &&
+          areTelegramTargetsEqual(liveTarget, target);
+      };
+    },
     getRecipientOwner: () => recipientOwner,
     getLifecycleForBinding(binding) {
       return lifecycle.ownsJournalBinding(binding) ? lifecycle : undefined;

@@ -14,6 +14,7 @@ declare const TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION: 4;
 export declare const TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH = 256;
 export declare const TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH = 128;
 export declare const TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH = 512;
+export declare const TELEGRAM_UPDATE_JOURNAL_LOW_CURSOR_STOP_VERSION: 1;
 export interface TelegramFollowerJournalDiscovery {
     paths: string[];
     complete: boolean;
@@ -293,6 +294,8 @@ export interface TelegramUpdateJournalQueueHandoffInput {
     expectedOwner: TelegramUpdateJournalQueueOwner;
     recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
     handoffToken: string;
+    /** Synchronous authority check for fresh offers and acceptances, not exact duplicates. */
+    isCurrent?: () => boolean;
 }
 export interface TelegramUpdateJournalQueueHandoffOfferResult {
     handoff: TelegramUpdateJournalQueueHandoff;
@@ -442,13 +445,32 @@ export interface TelegramRoutingInputJournal {
     inspectExpiry(updateId: number): TelegramRoutingInputExpiryEvidence | undefined;
     inspectGroupExpiry(updateIds: readonly number[]): TelegramRoutingInputExpiryEvidence[] | undefined;
 }
+/** Bounded, redacted evidence that polling stopped at the exact saved cursor; never a reset or replay grant. */
+export interface TelegramUpdateJournalLowCursorStop {
+    savedCursor: number;
+    first: number;
+    last: number;
+    count: number;
+}
+export interface TelegramUpdateJournalLowCursorStopInput extends TelegramUpdateJournalLowCursorStop {
+    /** Caller proves the exact current polling owner still holds authority through publication. */
+    isCurrent: () => boolean;
+}
 export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> {
     routingInputs?: TelegramRoutingInputJournal;
     read(): TelegramUpdateJournalSnapshot<V>;
+    /** Strict write-once stop evidence for this journal's stable profile+bot polling source scope. Throws on corrupt/unreadable evidence. */
+    readLowCursorStop(): TelegramUpdateJournalLowCursorStop | undefined;
+    /** Publish the stop once, fenced by the exact current owner and current saved cursor; never releases or replaces it. */
+    recordLowCursorStop(input: TelegramUpdateJournalLowCursorStopInput): TelegramUpdateJournalLowCursorStop;
     /** Read-only protection evidence for this snapshot entry, never commit/execution authority. */
     inspectPendingRetention(entry: TelegramUpdateJournalEntry): TelegramUpdateJournalPendingRetentionEvidence | undefined;
     abandonPending(input: TelegramUpdateJournalPendingAbandonmentInput): TelegramUpdateJournalPendingAbandonmentResult;
-    appendBatch<TUpdate extends TelegramUpdateJournalInput>(updates: readonly TUpdate[], acceptedThroughUpdateId?: number): TelegramUpdateJournalAppendResult;
+    /**
+     * @param isCurrent Synchronous check of caller-captured authority under append
+     * admission and serialization. Only true permits admission.
+     */
+    appendBatch<TUpdate extends TelegramUpdateJournalInput>(updates: readonly TUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean): TelegramUpdateJournalAppendResult;
     markQueued(receipt: TelegramUpdateJournalQueueReceipt): TelegramUpdateJournalQueueResult;
     markExecutionFailure(input: TelegramUpdateJournalFailureInput): TelegramUpdateJournalFailureResult;
     applyOperatorDisposition(input: TelegramUpdateJournalOperatorDispositionInput): TelegramUpdateJournalOperatorDispositionResult;
@@ -708,6 +730,12 @@ export declare function recoverTelegramThreadCleanupDeadQueueOwners(input: Param
     getQueueProcessLiveness?: TelegramUpdateJournalStoreOptions["getQueueProcessLiveness"];
 }): number;
 export declare function publishTelegramUpdateJournalSegment(path: string, segment: TelegramUpdateJournalSegment): TelegramUpdateJournalSegmentPublicationResult;
+/** Stable profile+bot polling source scope; independent of the current polling host path or session folder. */
+export declare function getTelegramUpdateJournalLowCursorStopPath(input: {
+    path: string;
+    profileName?: string;
+    botIdentity: TelegramUpdateJournalBotIdentity;
+}): string;
 export declare function createTelegramUpdateQueueHandoffToken(): string;
 export declare function createTelegramUpdateJournalBotIdentity(input: {
     botToken: string;

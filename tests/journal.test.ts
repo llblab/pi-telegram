@@ -52,6 +52,7 @@ import { createTelegramJournalSourceSerialization,
   createTelegramUpdateJournalRuntimeBindingResolver,
   createTelegramUpdateJournalReferenceRegistry,
   getTelegramUpdateJournalBindingPath,
+  getTelegramUpdateJournalLowCursorStopPath,
   publishTelegramUpdateJournalSegment,
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_BYTES,
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_COUNT,
@@ -2162,6 +2163,7 @@ test("Live source refuses references and retained authority before journal stagi
         for (const method of Object.keys(store) as (keyof typeof store)[]) {
           if (method === "routingInputs") continue;
           assert.throws(() => method === "appendBatch" ? store.appendBatch([{ update_id: 1 }])
+            : method === "recordLowCursorStop" ? store.recordLowCursorStop({ savedCursor: 2, first: 1, last: 1, count: 1, isCurrent: () => true })
             : (store[method] as (input: never) => unknown)({} as never), (error) => error instanceof TelegramUpdateJournalError);
         }
         for (const method of ["arm", "select"] as const) assert.throws(() => store.routingInputs![method]({} as never), error => error instanceof TelegramUpdateJournalError);
@@ -2542,6 +2544,7 @@ for (const liveSource of [false, true]) test(`Real journal namespace contention 
         const before = contentions;
         try {
           if (method === 'appendBatch') store[method]([{ update_id: 1 }]);
+          else if (method === 'recordLowCursorStop') store[method]({ savedCursor: 2, first: 1, last: 1, count: 1, isCurrent: () => true });
           else if (method.startsWith('routingInputs.')) store.routingInputs[method.split('.')[1]](method.endsWith('.expire')
             ? { journalBindingKey: 'fixture', operatorUserId: 7, isCurrent: () => true,
               entry: { updateId: 1, update: { update_id: 1 }, admittedAtMs: 0, state: 'pending',
@@ -2563,7 +2566,7 @@ for (const liveSource of [false, true]) test(`Real journal namespace contention 
       assert.equal(child.status, 0, child.stderr);
       const result = JSON.parse(child.stdout);
       assert.ok(result.contentions > 0, "Actual failed acquisitions, not a pre-attempt marker");
-      assert.deepEqual(result.methods.sort(), ["read", "appendBatch", "abandonPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
+      assert.deepEqual(result.methods.sort(), ["read", "readLowCursorStop", "recordLowCursorStop", "appendBatch", "abandonPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
         "offerQueuedHandoff", "acceptQueuedHandoff", "cancelQueuedHandoff", "completeQueued", "completeQueuedExact", "discardQueued", "recoverDeadQueueOwner", "removeCompleted", "removeCompletedExact", "inspectSourceCompletion", "inspectQueuedReceipt", "routingInputs.arm", "routingInputs.select", "routingInputs.expire", "routingInputs.inspectExpiry", "routingInputs.inspectGroupExpiry"].sort());
       assert.equal(fs.readFileSync(path, "utf8"), evidence);
       assert.equal(existsSync(`${path}.transaction`), false);
@@ -2641,9 +2644,26 @@ for (const liveSource of [false, true]) test(`Paired v1 journal holds Workspace/
     await peer.load();
     peer.activateProfile("work");
     await peer.persistAllowedUserId(7);
-    assert.deepEqual(store.appendBatch([delivery(20)]).addedUpdateIds, [20]);
+    let receiverGeneration = 1;
+    const capturedGeneration = receiverGeneration;
+    const isCurrent = () => {
+      assert.equal(held, true);
+      assert.ok(ledger.read().leases.some((lease) => lease.operationKind === "journal.append"));
+      assert.equal(existsSync(join(dir, "journals.transaction")), true);
+      assert.equal(existsSync(`${path}.transaction`), true);
+      return receiverGeneration === capturedGeneration;
+    };
+    assert.deepEqual(store.appendBatch([delivery(20)], undefined, isCurrent).addedUpdateIds, [20]);
+    assert.deepEqual(store.appendBatch([delivery(20)], undefined, isCurrent).duplicateUpdateIds, [20]);
+    receiverGeneration++;
+    const beforeRefusal = publications;
+    for (const id of [40, 20]) {
+      assert.throws(() => store.appendBatch([delivery(id)], undefined, isCurrent),
+        (error) => isJournalError(error, "conflict"));
+      assert.deepEqual(ledger.read().leases, []);
+    }
+    assert.equal(publications, beforeRefusal);
     assert.deepEqual(store.appendBatch([delivery(10)]).addedUpdateIds, [10]);
-    assert.deepEqual(store.appendBatch([delivery(20)]).duplicateUpdateIds, [20]);
     let normalizations = 0;
     store.appendBatch([{
       update_id: 30, message: { chat: { id: 999 }, from: { id: 999 } },
@@ -5942,6 +5962,114 @@ test("Update journal persists queue ownership and fences exact receipt completio
   });
 });
 
+test("Update journal handoff and live revocation exclude each other without losing accepted custody", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const recipientIdentity = {
+      instanceId: "recipient",
+      processId: process.pid + 1,
+      processBirthId: `${process.pid + 1}:recipient-birth`,
+      sessionGeneration: 4,
+    };
+    const ledger = (owner: { processId: number; processBirthId: string }) =>
+      createTelegramWorkspaceAdmissionLedger({
+        path: join(dir, "admission.json"),
+        profileKey: "profile:journal",
+        owner,
+        getProcessLiveness: () => "alive",
+      });
+    const revoker = ledger({ processId: process.pid + 2, processBirthId: `${process.pid + 2}:revoker-birth` });
+    const tryRevoke = () => revoker.acquireAdmission({
+      operationId: "revoke-follower",
+      operationKind: "workspace.revoke-live-follower",
+      scope: { kind: "target", target: { chatId: 99, threadId: 10 } },
+    });
+    const revoke = (operation: () => void) => {
+      const admission = tryRevoke();
+      assert.equal(admission.kind, "acquired");
+      try {
+        operation();
+      } finally {
+        revoker.releaseAdmission(admission.lease);
+      }
+    };
+    let expectHandoffLease = false;
+    const withSourceSerialization: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]> = (operation) => {
+      if (expectHandoffLease) assert.equal(tryRevoke().kind, "blocked");
+      return operation();
+    };
+    const donor = createStore(path, {
+      workspaceAdmission: ledger(queueOwnerIdentity),
+      withSourceSerialization,
+    });
+    const openRecipient = () => createTelegramUpdateJournalStore({
+      path,
+      profileName: "work",
+      botIdentity: identity,
+      queueRuntimeIdentity: recipientIdentity,
+      workspaceAdmission: ledger(recipientIdentity),
+      withSourceSerialization,
+    });
+    const recipient = openRecipient();
+    donor.appendBatch([{ update_id: 1 }, { update_id: 2 }]);
+    const receipt = { queueKind: "prompt" as const, receiptId: "handoff", sourceUpdateIds: [1, 2] };
+    const donorOwner = donor.markQueued({ ...receipt, owner: queueOwnerIdentity }).queueOwner!;
+    let current = true;
+    let checks = 0;
+    const handoff = {
+      ...receipt,
+      expectedOwner: donorOwner,
+      recipientOwner: recipientIdentity,
+      handoffToken: createTelegramUpdateQueueHandoffToken(),
+      isCurrent: () => {
+        checks++;
+        assert.equal(tryRevoke().kind, "blocked");
+        return current;
+      },
+    };
+    const blocked = (error: unknown) =>
+      error instanceof TelegramWorkspaceAdmissionError && error.code === "admission-blocked";
+    const runHandoff = <T>(operation: () => T): T => {
+      expectHandoffLease = true;
+      try {
+        return operation();
+      } finally {
+        expectHandoffLease = false;
+      }
+    };
+    const queued = donor.read();
+    revoke(() => assert.throws(() => donor.offerQueuedHandoff(handoff), blocked));
+    assert.equal(checks, 0);
+    current = false;
+    assert.throws(() => runHandoff(() => donor.offerQueuedHandoff(handoff)),
+      (error) => isJournalError(error, "conflict"));
+    assert.deepEqual(donor.read(), queued);
+    current = true;
+    const offer = runHandoff(() => donor.offerQueuedHandoff(handoff));
+    const offered = donor.read();
+    revoke(() => {
+      assert.throws(() => recipient.acceptQueuedHandoff(handoff), blocked);
+      current = false;
+    });
+    assert.throws(() => runHandoff(() => recipient.acceptQueuedHandoff(handoff)),
+      (error) => isJournalError(error, "conflict"));
+    assert.deepEqual(donor.read(), offered);
+    assert.equal(runHandoff(() => donor.offerQueuedHandoff(handoff)).duplicate, true);
+
+    current = true;
+    runHandoff(() => recipient.acceptQueuedHandoff(handoff)); // Drop the ACK.
+    const accepted = donor.read();
+    revoke(() => { current = false; });
+    const replay = runHandoff(() => openRecipient().acceptQueuedHandoff(handoff));
+    assert.equal(replay.duplicate, true);
+    assert.equal(replay.queueOwner.handoffId, offer.handoff.handoffId);
+    assert.equal(checks, 4, "duplicates do not consult current mutation authority");
+    assert.deepEqual(openRecipient().read(), accepted);
+    assert.throws(() => donor.cancelQueuedHandoff(handoff),
+      (error) => isJournalError(error, "conflict"));
+    assert.deepEqual(accepted.entries.map((entry) => entry.queueOwner), [replay.queueOwner, replay.queueOwner]);
+  });
+});
+
 test("Update journal live handoff retains donor authority until exact recipient acceptance", async () => {
   await withJournalTempDir(async ({ path }) => {
     const donorStore = createStore(path, { nowMs: 2_000 });
@@ -6874,4 +7002,138 @@ test("Routing clocks record their chooser location once and reject malformed loc
     assert.deepEqual(createTelegramUpdateJournalStore(options).read().entries[0]!.routingInput, armed!.routingInput,
       "the location survives a cold reload");
   });
+});
+
+
+test("Session low-cursor stop is shared across canonical session paths per profile and bot and isolated otherwise", async () => {
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-low-cursor-shared-")));
+  const directory = join(agentDir, "tmp", "pi-telegram");
+  const pathA = resolveTelegramSessionJournalPath("session-a", "manual:recipient", agentDir, "work");
+  const pathB = resolveTelegramSessionJournalPath("session-b", "manual:recipient", agentDir, "work");
+  const otherBot = createTelegramUpdateJournalBotIdentity({ botToken: "456:other-bot", botId: 43 });
+  try {
+    const storeA = createStore(pathA), storeB = createStore(pathB);
+    storeA.appendBatch([], 20);
+    storeB.appendBatch([], 20);
+    const stop = storeA.recordLowCursorStop({ savedCursor: 20, first: 18, last: 20, count: 2, isCurrent: () => true });
+    assert.deepEqual(stop, { savedCursor: 20, first: 18, last: 20, count: 2 });
+    const guardPath = getTelegramUpdateJournalLowCursorStopPath({ path: pathA, profileName: "work", botIdentity: identity });
+    assert.equal(guardPath, getTelegramUpdateJournalLowCursorStopPath({ path: pathB, profileName: "work", botIdentity: identity }));
+    assert.deepEqual(await readdir(join(directory, "journals")), [basename(guardPath)]);
+    assert.deepEqual(storeB.readLowCursorStop(), stop, "A later session reuses the stable profile+bot hold");
+    assert.throws(() => storeB.recordLowCursorStop({
+      savedCursor: 20, first: 18, last: 20, count: 2, isCurrent: () => true,
+    }), error => isJournalError(error, "conflict"));
+    const otherProfile = createTelegramUpdateJournalStore({ path: pathA, profileName: "other", botIdentity: identity });
+    const otherBotStore = createTelegramUpdateJournalStore({ path: pathA, profileName: "work", botIdentity: otherBot });
+    assert.equal(otherProfile.readLowCursorStop(), undefined, "A different profile never observes the hold");
+    assert.equal(otherBotStore.readLowCursorStop(), undefined, "A different bot never observes the hold");
+  } finally { await rm(agentDir, { recursive: true, force: true }); }
+});
+
+test("Low-cursor stop refuses a stale owner or mismatched saved cursor without writing", async () => {
+  await withJournalTempDir(async ({ path }) => {
+    const store = createStore(path);
+    store.appendBatch([], 20);
+    const before = await readFile(path);
+    const guardPath = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: "work", botIdentity: identity });
+    assert.throws(() => store.recordLowCursorStop({
+      savedCursor: 20, first: 18, last: 20, count: 2, isCurrent: () => false,
+    }), error => isJournalError(error, "conflict"));
+    assert.equal(store.readLowCursorStop(), undefined);
+    assert.throws(() => store.recordLowCursorStop({
+      savedCursor: 19, first: 18, last: 20, count: 2, isCurrent: () => true,
+    }), error => isJournalError(error, "conflict"));
+    assert.equal(store.readLowCursorStop(), undefined);
+    assert.equal(existsSync(guardPath), false);
+    assert.deepEqual(await readFile(path), before);
+  });
+});
+
+test("Low-cursor stop is an immutable original that survives restart and leaves receipt settlement unchanged", async () => {
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-low-cursor-restart-")));
+  const path = resolveTelegramSessionJournalPath("session-receipt", "manual:recipient", agentDir, "work");
+  try {
+    const store = createStore(path);
+    store.appendBatch([{ update_id: 18 }, { update_id: 20 }], 20);
+    const receipt = { queueKind: "prompt" as const, receiptId: "low-cursor-receipt", sourceUpdateIds: [18, 20] };
+    const queued = store.markQueued({ ...receipt, owner: queueOwnerIdentity });
+    assert.ok(queued.queueOwner);
+    const beforeJournal = await readFile(path);
+    const input = { savedCursor: 20, first: 18, last: 20, count: 2, isCurrent: () => true };
+    const recorded = store.recordLowCursorStop(input);
+    const guardPath = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: "work", botIdentity: identity });
+    const originalHold = await readFile(guardPath, "utf8");
+    assert.deepEqual(await readFile(path), beforeJournal, "Recording the stop never changes the original journal");
+    input.savedCursor = 21;
+    input.first = 1;
+    recorded.count = 1;
+    assert.deepEqual(store.readLowCursorStop(), { savedCursor: 20, first: 18, last: 20, count: 2 });
+    assert.equal(await readFile(guardPath, "utf8"), originalHold, "Caller-local mutation never rewrites durable evidence");
+    const restarted = createStore(path);
+    assert.deepEqual(restarted.readLowCursorStop(), { savedCursor: 20, first: 18, last: 20, count: 2 });
+    assert.deepEqual(restarted.read().entries.map(entry => entry.updateId), [18, 20]);
+    assert.deepEqual(restarted.completeQueued([{ ...receipt, queueOwner: queued.queueOwner }]).removedUpdateIds, [18, 20]);
+    assert.equal(restarted.read().acceptedThroughUpdateId, 20);
+    assert.deepEqual(restarted.read().entries, []);
+    assert.deepEqual(restarted.readLowCursorStop(), { savedCursor: 20, first: 18, last: 20, count: 2 });
+    assert.equal(await readFile(guardPath, "utf8"), originalHold);
+    assert.throws(() => restarted.recordLowCursorStop({
+      savedCursor: 20, first: 19, last: 20, count: 1, isCurrent: () => true,
+    }), error => isJournalError(error, "conflict"));
+    assert.equal(await readFile(guardPath, "utf8"), originalHold, "Write-once evidence refuses replacement");
+  } finally { await rm(agentDir, { recursive: true, force: true }); }
+});
+
+test("Corrupted low-cursor stop evidence is refused without repair or replacement", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const store = createStore(path);
+    store.appendBatch([], 20);
+    const guardPath = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: "work", botIdentity: identity });
+    await mkdir(join(dir, "journals"), { recursive: true });
+    const otherToken = createTelegramUpdateJournalBotIdentity({ botToken: "456:other-bot", botId: 43 }).tokenSha256;
+    const record = (overrides: Record<string, unknown> = {}) => JSON.stringify({
+      version: 1, profile: "work", tokenSha256: identity.tokenSha256,
+      savedCursor: 20, first: 18, last: 20, count: 2, ...overrides,
+    });
+    const scenarios: Array<[string, string, "invalid" | "identity-mismatch" | "unsupported-version"]> = [
+      ["invalid-json", "{broken", "invalid"],
+      ["malformed-shape", record({ first: 25 }), "invalid"],
+      ["wrong-profile", record({ profile: "other" }), "identity-mismatch"],
+      ["wrong-token", record({ tokenSha256: otherToken }), "identity-mismatch"],
+      ["unsupported-version", record({ version: 2 }), "unsupported-version"],
+    ];
+    const originalJournal = await readFile(path, "utf8");
+    for (const [label, serialized, code] of scenarios) {
+      await writeFile(guardPath, serialized);
+      assert.throws(() => store.readLowCursorStop(), error => isJournalError(error, code), label);
+      assert.throws(() => store.recordLowCursorStop({
+        savedCursor: 20, first: 18, last: 20, count: 2, isCurrent: () => true,
+      }), error => isJournalError(error, code), `${label} replacement`);
+      assert.equal(await readFile(guardPath, "utf8"), serialized, `${label} remains untouched`);
+      assert.equal(await readFile(path, "utf8"), originalJournal);
+    }
+  });
+});
+
+test("Production session namespace preserves recorded low-cursor stop evidence", async () => {
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-low-cursor-namespace-")));
+  const directory = join(agentDir, "tmp", "pi-telegram");
+  const path = resolveTelegramSessionJournalPath("session-namespace", "manual:recipient", agentDir, "work");
+  try {
+    const store = createStore(path);
+    store.appendBatch([], 20);
+    store.recordLowCursorStop({ savedCursor: 20, first: 18, last: 20, count: 2, isCurrent: () => true });
+    const guardPath = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: "work", botIdentity: identity });
+    const holdBefore = await readFile(guardPath, "utf8");
+    const before = await readJournalFixtureTree(agentDir);
+    const result = inspectTelegramSessionJournalNamespace({
+      directory, profile: "work", botIdentity: identity,
+      limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 },
+    });
+    assert.ok(result.sources.some(source => source.path === path && source.evidence.kind === "present"));
+    assert.equal(result.sources.some(source => source.path === guardPath), false, "Stop evidence is never a journal source");
+    assert.equal(await readFile(guardPath, "utf8"), holdBefore);
+    assert.deepEqual(await readJournalFixtureTree(agentDir), before, "Namespace inspection preserves original evidence");
+  } finally { await rm(agentDir, { recursive: true, force: true }); }
 });

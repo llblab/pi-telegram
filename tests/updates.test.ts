@@ -105,6 +105,7 @@ import { createTelegramJournalSourceSerialization,
 } from "../lib/journal.ts";
 import { downloadTelegramMessageFiles, type TelegramMediaMessage } from "../lib/media.ts";
 import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
+import { createTelegramWorkspaceAdmissionLedger } from "../lib/workspace-admission.ts";
 
 for (const fault of ["normal", "refused", "authority", "context", "binding", "owner", "changed", "missing", "reported",
   "cold", "stop", "before-publication", "after-publication", "lost-before", "lost-after", "bad-ack", "no-exact", "observer-replaced"] as const) {
@@ -5731,6 +5732,24 @@ test(`Admission runtime assembly fences source I/O on reference admission (${rol
   } finally { await runtimeBinding.onSessionShutdown(); }
 });
 
+test("Admission lifecycle forwards append authority to the journal", async () => {
+  await withLiveInputWorker(1, async f => {
+    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+      resolveBinding: () => ({ runtimeKey: "append-runtime", recoveryKey: f.scope.binding, journal: f.journal }),
+      createWorker: () => f.worker,
+    });
+    try {
+      await lifecycle.onSessionStart(TEST_CONTEXT);
+      await f.worker.waitForDrain();
+      assert.throws(() => lifecycle.appendBatch([{ update_id: 1 }], 1, () => false), /append authority/);
+      assert.deepEqual(f.journal.read().entries, []);
+      assert.deepEqual(lifecycle.appendBatch([{ update_id: 1 }], 1, () => true).nonExcludedUpdateIds, [1]);
+    } finally {
+      await lifecycle.onSessionShutdown();
+    }
+  });
+});
+
 test("Admission live preparation uses a retained source reference without pausing ordinary work or adopting leader originals", async () => {
   await withLiveInputWorker(1, async f => {
     let references = 0;
@@ -6360,7 +6379,7 @@ test("Queue handoff coordinator surfaces post-acceptance donor removal failure",
 });
 
 test("Steer handoff reconciler gates custody before offer and rechecks negotiation before staging", async () => {
-  for (const mode of ["compatible", "legacy", "capability-lost", "frozen", "pending", "offered"] as const) {
+  for (const mode of ["compatible", "legacy", "capability-lost", "frozen", "pending", "offered", "retargeted"] as const) {
     const receipt = Queue.createTelegramQueueAdmissionReceipt({ queueKind: "prompt", sourceUpdateIds: [1, 2],
       scope: JSON.stringify({ version: 1, path: "/donor-journal", receiptScope: "donor" }) })!;
     const owner = { instanceId: "donor", processId: 10, processBirthId: "10:start:donor", sessionGeneration: 1,
@@ -6374,6 +6393,7 @@ test("Steer handoff reconciler gates custody before offer and rechecks negotiati
       profileKey: "recipient", registrationGeneration: "registration", target: item.target, connectedAtMs: 1, lastHeartbeatMs: 1 };
     const events: string[] = []; let capReads = 0;
     const reconcile = createTelegramQueueHandoffReconciler<string>({
+      captureDonorAuthority: () => () => true,
       ownsDirect: () => true, isFollowerRegistered: () => false, isBusEnabled: () => true,
       canHandoffSteerWithRecipient: () => { capReads += 1; return mode !== "legacy" && (mode !== "capability-lost" || capReads === 1); },
       hasPendingDispatch: () => mode === "pending", listFollowers: () => [recipient],
@@ -6382,7 +6402,11 @@ test("Steer handoff reconciler gates custody before offer and rechecks negotiati
         assert.ok(!["legacy", "frozen", "pending"].includes(mode), "Unsupported/protected items never inspect or mutate custody");
         return mode === "offered" ? undefined : owner;
       },
-      getLifecycleForReceipt: () => ({ offerQueueReceiptHandoff: () => { events.push("offer"); },
+      getLifecycleForReceipt: () => ({ offerQueueReceiptHandoff(input: { isCurrent: () => boolean }) {
+        if (mode === "retargeted") recipient.target!.threadId = 21;
+        if (!input.isCurrent()) throw new Error("stale handoff authority");
+        events.push("offer");
+      },
         cancelQueueReceiptHandoff: () => { events.push("cancel"); } }) as never,
       createHandoffToken: () => "x".repeat(32), createRequestId: () => "handoff", donorInstanceId: "donor",
       stageThroughFollower: () => assert.fail("Direct donor uses leader routing"),
@@ -6395,7 +6419,8 @@ test("Steer handoff reconciler gates custody before offer and rechecks negotiati
       },
       removeDonorItem: exact => { assert.deepEqual(exact.sourceUpdateIds, [1, 2]); events.push("remove"); return true; },
     });
-    await reconcile("ctx");
+    if (mode === "retargeted") await assert.rejects(reconcile("ctx"), /stale handoff authority/);
+    else await reconcile("ctx");
     assert.deepEqual(events, mode === "compatible" ? ["offer", "stage", "remove"] :
       mode === "capability-lost" ? ["offer", "cancel"] : []);
     assert.equal(item.queueLane, "steer"); assert.equal(item.queueOrder, 1);
@@ -6548,6 +6573,11 @@ for (const sessionId of ["recipient-session", undefined]) test(`Queue handoff re
     cancelQueueReceiptHandoff: () => assert.fail("must not cancel"),
   };
   const reconcile = createTelegramQueueHandoffReconciliationRuntimeAssembly({
+    captureDonorAuthority(ctx, role) {
+      assert.equal(ctx, "ctx");
+      assert.equal(role, "follower");
+      return () => true;
+    },
     ownsDirect: () => false,
     isFollowerRegistered: () => true,
     isBusEnabled: () => true,
@@ -6613,7 +6643,7 @@ for (const sessionId of ["recipient-session", undefined]) test(`Queue handoff re
     "An unknown recipient session cannot offer, stage or remove donor custody");
 });
 
-test("Queue handoff recipient selects the exact journal binding", async () => {
+for (const stale of [false, true]) test(`Queue handoff recipient selects the exact journal binding (stale: ${stale})`, async () => {
   const receipt = {
     queueKind: "prompt" as const,
     receiptId: "binding-receipt",
@@ -6638,14 +6668,25 @@ test("Queue handoff recipient selects the exact journal binding", async () => {
     handoffId: "handoff-id",
   };
   const selectedBindings: string[] = [];
+  let generation = "recipient-generation";
   const accept = createTelegramQueueHandoffRecipientRuntime<string>({
     staging,
+    captureRegistrationAuthority(ctx, expectedGeneration, target) {
+      assert.equal(ctx, "ctx");
+      assert.equal(generation, expectedGeneration);
+      assert.deepEqual(target, { chatId: 7, threadId: 20 });
+      return () => generation === expectedGeneration;
+    },
     getRecipientOwner: () => recipientOwner,
     getLifecycleForBinding(binding) {
       selectedBindings.push(binding);
       return binding === "journal-b"
         ? ({
-            acceptQueueReceiptHandoff: () => ({ queueOwner: acceptedOwner }),
+            acceptQueueReceiptHandoff(input: { isCurrent: () => boolean }) {
+              if (stale) generation = "replacement";
+              if (!input.isCurrent()) throw new Error("stale handoff authority");
+              return { queueOwner: acceptedOwner };
+            },
             publishAcceptedQueueReceipt: async () => undefined,
           } as never)
         : undefined;
@@ -6653,7 +6694,7 @@ test("Queue handoff recipient selects the exact journal binding", async () => {
     isTransportStampActive: () => true,
     dispatchNext: () => undefined,
   });
-  const result = await accept({
+  const result = accept({
     kind: "leader.offerQueueHandoff",
     requestId: "binding:1",
     recipientInstanceId: "recipient",
@@ -6684,7 +6725,12 @@ test("Queue handoff recipient selects the exact journal binding", async () => {
     sentAtMs: 1,
   }, "ctx");
   assert.deepEqual(selectedBindings, ["journal-b"]);
-  assert.deepEqual(result, {
+  if (stale) {
+    await assert.rejects(result, /stale handoff authority/);
+    assert.deepEqual(liveStore.getQueuedItems(), []);
+    return;
+  }
+  assert.deepEqual(await result, {
     status: "staged",
     receiptId: receipt.receiptId,
     sourceUpdateIds: [1],
@@ -6848,6 +6894,71 @@ test("Admission lifecycle exposes exact live queue handoff operations", async ()
   lifecycle.cancelQueueReceiptHandoff(handoffInput);
   assert.deepEqual(calls, ["offer", "accept", "cancel"]);
   await lifecycle.onSessionShutdown();
+});
+
+test("Admission lifecycle handoff checks fresh authority under the Workspace lease without fencing exact duplicates", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "telegram-handoff-lease-"));
+  const owner = { instanceId: "donor", processId: process.pid,
+    processBirthId: `${process.pid}:handoff-donor`, sessionGeneration: 1 };
+  const admission = createTelegramWorkspaceAdmissionLedger({
+    path: join(dir, "admission.json"), profileKey: "profile:handoff",
+    owner: { processId: owner.processId, processBirthId: owner.processBirthId },
+    getProcessLiveness: () => "alive",
+  });
+  const resolveBinding = createTelegramUpdateJournalRuntimeBindingResolver({
+    getProfileName: () => "default", getBotToken: () => "fixture",
+    getBotId: () => 1, getJournalPath: () => join(dir, "inbox.json"),
+    getWorkspaceAdmission: () => admission,
+  });
+  const createLifecycle = () => createTelegramUpdateAdmissionLifecycleRuntime<string>({
+    resolveBinding,
+    createWorker: journal => createTelegramUpdateWorkerRuntime({
+      journal, hasAuthority: () => false, executeUpdate: () => assert.fail("unexpected execution"),
+    }),
+  });
+  const donor = createLifecycle();
+  const recipient = createLifecycle();
+  try {
+    const { journal } = resolveBinding()!;
+    journal.appendBatch([{ update_id: 1 }]);
+    const receipt = { queueKind: "prompt" as const, receiptId: "handoff", sourceUpdateIds: [1] };
+    const expectedOwner = journal.markQueued({ ...receipt, owner }).queueOwner!;
+    await donor.onSessionStart("donor");
+    await recipient.onSessionStart("recipient");
+    let current = false;
+    let checks = 0;
+    const input = {
+      ...receipt, expectedOwner, handoffToken: "x".repeat(32),
+      recipientOwner: { instanceId: "recipient", processId: process.pid + 1,
+        processBirthId: `${process.pid + 1}:handoff-recipient`, sessionGeneration: 2 },
+      isCurrent() {
+        checks++;
+        assert.ok(admission.read().leases.some(lease =>
+          lease.operationKind === "queue.handoff" && lease.scope.kind === "profile"));
+        return current;
+      },
+    };
+    assert.throws(() => donor.offerQueueReceiptHandoff(input), /handoff authority/);
+    assert.equal(journal.read().entries[0]?.queueHandoff, undefined);
+    current = true;
+    donor.offerQueueReceiptHandoff(input);
+    current = false;
+    assert.equal(donor.offerQueueReceiptHandoff(input).duplicate, true);
+    assert.throws(() => recipient.acceptQueueReceiptHandoff(input), /handoff authority/);
+    assert.deepEqual(journal.read().entries[0]?.queueOwner, expectedOwner);
+    current = true;
+    const accepted = recipient.acceptQueueReceiptHandoff(input);
+    current = false;
+    const duplicate = recipient.acceptQueueReceiptHandoff(input);
+    assert.equal(duplicate.duplicate, true);
+    assert.deepEqual(duplicate.queueOwner, accepted.queueOwner);
+    assert.equal(checks, 4);
+    assert.deepEqual(admission.read().leases, []);
+  } finally {
+    await donor.onSessionShutdown();
+    await recipient.onSessionShutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("Admission lifecycle preserves queue authority owned by another live process", async () => {

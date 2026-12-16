@@ -108,7 +108,7 @@ type TelegramWorkspaceAdmissionAcquireResult = {
     resumed: boolean;
 } | {
     kind: "blocked";
-    reason: "retirement-fenced";
+    reason: "retirement-fenced" | "live-follower-revocation-conflict";
 };
 type TelegramWorkspaceRetirementFenceAcquireResult = {
     kind: "acquired";
@@ -176,6 +176,19 @@ export interface TelegramWorkspaceAdmissionLedger {
         scope: TelegramWorkspaceAdmissionScope;
     }) => TelegramWorkspaceAdmissionAcquireResult;
     releaseAdmission: (expected: TelegramWorkspaceAdmissionLease) => boolean;
+    /** Acquire before dispatch; hold through exact turn settlement. */
+    acquireActiveTurn: (target: TelegramTarget & {
+        threadId: number;
+    }) => {
+        kind: "acquired";
+        release: () => void;
+    } | Extract<TelegramWorkspaceAdmissionAcquireResult, {
+        kind: "blocked";
+    }>;
+    /** Selector hint only; revocation must still acquire exact-target admission. */
+    hasActiveTurn: (target: TelegramTarget & {
+        threadId: number;
+    }) => boolean;
     acquireJournalWriterClosure: (input: {
         operationId: string;
         recoveryKey: string;

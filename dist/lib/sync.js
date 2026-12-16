@@ -481,11 +481,13 @@ export async function ensureTelegramLeaderThreadBinding(deps) {
     // A retained row alone cannot authorize automatic takeover from a different process.
     const previousInstanceId = deadPredecessor ?? (!deps.automaticStartup ||
         isSameTelegramProcessInstance(legacyLeaderRecord?.instanceId, deps.instanceId) ? legacyLeaderRecord?.instanceId : undefined);
+    const explicitReconnect = deps.explicitReconnect === true && !deps.automaticStartup;
     let capacityUnavailable = false;
     const workspaceIdentity = normalizedLeaderCwd
         ? deps.topicTargetStore.claimWorkspaceIdentity(normalizedLeaderCwd, deps.instanceId, previousInstanceId, {
             sessionId: deps.sessionId,
             existingBindingOnly: !!deps.automaticStartup,
+            ...(explicitReconnect ? { explicitReconnect: true } : {}),
             provisionProfileKey: leaderProfileKey,
             onCapacityUnavailable() {
                 capacityUnavailable = true;
@@ -507,6 +509,9 @@ export async function ensureTelegramLeaderThreadBinding(deps) {
             instanceId: deps.instanceId,
             profileKey: leaderProfileKey,
             displayTitle: result.displayTitle,
+            ...(explicitReconnect && result.reused === false
+                ? { assignment: "fresh-explicit" }
+                : {}),
             binding: {
                 ...workspaceIdentity,
                 target: { ...result.target },
@@ -517,9 +522,12 @@ export async function ensureTelegramLeaderThreadBinding(deps) {
                 updatedAtMs: deps.getNowMs?.() ?? Date.now(),
             },
         });
-        deps.topicTargetStore.markWorkspaceBindingActiveByTarget(result.target);
         assertLeaderEpoch("before-workspace-persist");
-        await deps.topicTargetStore.persist();
+        deps.topicTargetStore.markWorkspaceBindingActiveByTarget(result.target, explicitReconnect ? { explicitReconnect: true } : undefined);
+        await deps.topicTargetStore.persist(explicitReconnect ? () => {
+            assertLeaderEpoch("workspace-persist");
+            return true;
+        } : undefined);
         assertLeaderEpoch("after-workspace-persist");
         const { target: _target, slot: _slot, threadName: _threadName, displayTitle: _displayTitle, ...rest } = result;
         return {

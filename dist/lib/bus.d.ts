@@ -40,6 +40,10 @@ export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF: "queue-handoff-v1";
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
 export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_STEER: "queue-steer-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY: "explicit-connect-recovery-v1";
+/** Optional demand-driven live connection eviction contract; unadvertised until every participant is wired. */
+export declare const TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION: "live-connection-eviction-v1";
+/** Shared Workspace readers understand the retained non-destructive binding-eviction marker; no write or live eviction grant. */
+export declare const TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER: "workspace-binding-eviction-reader-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME: "workspace-thread-rename-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE: "thread-display-mode-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT: "directory-display-format-v1";
@@ -189,6 +193,11 @@ export declare function createTelegramBusProtocolIdentity(input: {
 export declare function createTelegramCurrentBusProtocolIdentity(capabilities?: readonly string[]): TelegramBusProtocolIdentity;
 export declare function hasTelegramBusCapability(identity: TelegramBusProtocolIdentity | undefined, capability: string): boolean;
 export declare function hasTelegramBusSteerQueueHandoffCapability(identity: TelegramBusProtocolIdentity | undefined): boolean;
+export declare function hasTelegramBusLiveConnectionEvictionCapability(identity: TelegramBusProtocolIdentity | undefined): boolean;
+/** Both peers must advertise the optional eviction contract; one-sided or absent support refuses. */
+export declare function supportsTelegramBusLiveConnectionEviction(local: TelegramBusProtocolIdentity, remote: TelegramBusProtocolIdentity | undefined): boolean;
+/** All current live readers (local and every registered follower) must understand the eviction marker before its first write. */
+export declare function hasTelegramBusBindingEvictionReaderCompatibility(local: TelegramBusProtocolIdentity, followers: readonly Pick<TelegramBusFollowerView, "registrationGeneration" | "protocol">[]): boolean;
 /** Both peers advertise every required capability over a compatible protocol; reads only the two identities. */
 export declare function hasTelegramBusSharedCapabilities(local: TelegramBusProtocolIdentity, remote: TelegramBusProtocolIdentity | undefined, required: readonly string[]): boolean;
 export declare function getTelegramBusProtocolCompatibility(input: {
@@ -297,10 +306,23 @@ export declare function createTelegramBusFollowerDeliveryIdentity(input: {
     recipientBindingKey: string;
     sourceUpdateId: number;
 }): TelegramBusFollowerDeliveryIdentity;
+/** Exact live connection identity for one capability-gated eviction operation. */
+export interface TelegramBusLiveConnectionEvictionScope {
+    operationId: string;
+    recipientInstanceId: string;
+    recipientRegistrationGeneration: string;
+    recipientRegistrationIncarnation: string;
+    target: TelegramTarget & {
+        threadId: number;
+    };
+    slot: string;
+}
 export type TelegramBusEnvelope = ({
     kind: "follower.register";
     requestId: string;
     recoverConnection?: true;
+    /** Explicit new-connection demand distinct from recovery; grants no restore or automatic eviction. */
+    demandNewConnection?: true;
     registration: TelegramBusInstanceRegistration;
 } | {
     kind: "follower.restoreWorkspace";
@@ -595,6 +617,8 @@ interface TelegramBusForeignOwnedForwarderDeps<TMessage = unknown> {
     getForwardCommentBatchPosition?: (message: TMessage) => "comment" | "forward" | undefined;
     localProtocolIdentity?: TelegramBusProtocolIdentity;
     validateForwardOwnership?: (ownership: TelegramBusForwardOwnership) => boolean;
+    /** Best-effort notification after an exact durable ACK, including on replay. */
+    onAcceptedActivity?: (ownership: TelegramBusForwardOwnership, evidence: Readonly<TelegramBusFollowerDeliveryIdentity>) => void | Promise<void>;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
 export interface TelegramBusForwardOwnership {
@@ -696,6 +720,8 @@ export interface TelegramBusFollowerRegistry {
     captureArtifactRegistration?: (instanceId: string, incarnation: string) => (() => boolean) | undefined;
     /** Native whole-roster codec compatibility; membership churn spends the capture, heartbeat alone does not. Not a write grant. */
     captureOrphanIntentReaderCompatibility?: (local: TelegramBusProtocolIdentity, mode?: "intent" | "cleanup") => (() => boolean) | undefined;
+    /** Native all-current-readers compatibility for the first binding-eviction marker write; membership churn spends it. */
+    captureWorkspaceBindingEvictionReaderCompatibility?: (local: TelegramBusProtocolIdentity) => (() => boolean) | undefined;
     heartbeat: (instanceId: string, nowMs: number) => TelegramBusFollowerView | undefined;
     /** Name projection is not a new registration or a membership change. */
     setThreadName: (expected: Pick<TelegramBusFollowerView, "instanceId" | "registrationGeneration" | "registrationIncarnation">, threadName: string) => boolean;

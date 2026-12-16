@@ -7,8 +7,9 @@
 import type { TelegramJournalNamespaceInspection, TelegramUpdateJournalDeadQueueOwnerRecoveryInput, TelegramUpdateJournalDeadQueueOwnerRecoveryResult, TelegramUpdateJournalEntry, TelegramUpdateJournalQueueOwnerIdentity } from "./journal.ts";
 import { type TelegramTarget } from "./target.ts";
 import { type TelegramWorkspaceThreadDeletionTransport } from "./telegram-api.ts";
-import type { TelegramTopicTargetStore, TelegramWorkspaceExternalProtectionEvidence, TelegramWorkspaceJournalSource, TelegramWorkspaceProtectionState, TelegramWorkspaceRetirementIntent, TelegramWorkspaceThreadBinding } from "./threads.ts";
+import { type TelegramTopicTargetStore, type TelegramWorkspaceExternalProtectionEvidence, type TelegramWorkspaceJournalSource, type TelegramWorkspaceProtectionState, type TelegramWorkspaceRetirementIntent, type TelegramWorkspaceRevokedWriter, type TelegramWorkspaceThreadBinding } from "./threads.ts";
 import { type TelegramWorkspaceAdmissionLedger, type TelegramWorkspaceAdmissionScope, type TelegramWorkspaceDeletionPermit } from "./workspace-admission.ts";
+import { type TelegramWorkspaceSlotTargetIdentity } from "./workspace-slots.ts";
 export interface TelegramWorkspaceOperationGate {
     runExclusive: <T>(operation: () => Promise<T>) => Promise<T>;
 }
@@ -29,19 +30,18 @@ export interface TelegramWorkspaceJournalProtectionCapture {
     sources: TelegramWorkspaceJournalProtectionSource[];
     complete: boolean;
 }
+type TelegramWorkspaceProtectionEntry = {
+    update: unknown;
+} & Partial<Pick<TelegramUpdateJournalEntry, "queueHandoff" | "queueOwner">>;
 interface TelegramWorkspaceJournalReader {
     recoveryKey?: string;
     journal: {
         read: () => {
-            entries: readonly {
-                update: unknown;
-            }[];
+            entries: readonly TelegramWorkspaceProtectionEntry[];
         };
     };
     readForProtection?: () => {
-        entries: readonly {
-            update: unknown;
-        }[];
+        entries: readonly TelegramWorkspaceProtectionEntry[];
     };
 }
 export declare function captureTelegramWorkspaceJournalProtectionSources(input: {
@@ -71,9 +71,7 @@ export type TelegramWorkspaceJournalProtectionSource = {
         kind: "discovered";
         path: string;
     };
-    entries: readonly {
-        update: unknown;
-    }[];
+    entries: readonly TelegramWorkspaceProtectionEntry[];
 } | {
     kind: "unknown";
     scope: {
@@ -132,6 +130,11 @@ export declare function captureTelegramWorkspaceExternalProtection(input: {
 interface TelegramWorkspaceProtectionObserverDeps {
     listFollowers: () => readonly {
         target?: TelegramTarget;
+        instanceId?: string;
+        profileKey?: string;
+        pid?: number;
+        processBirthId?: string;
+        sessionGeneration?: number;
     }[];
     getActiveTurnTarget: () => TelegramTarget | undefined;
     getQueuedItems: () => readonly {
@@ -155,6 +158,11 @@ interface TelegramWorkspaceProtectionObserverDeps {
 export interface TelegramWorkspaceProtectionObserver {
     capture: ((binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceExternalProtectionEvidence) & {
         withSnapshot?: <T>(capture: () => T) => T;
+        /** Selection only: caller must hold exclusive revocation admission and independently
+         * validate the exact pruned registration, custody, and delivery before detaching. */
+        getPrunedWriterProtection?: (binding: TelegramWorkspaceThreadBinding, writer: TelegramWorkspaceRevokedWriter) => TelegramWorkspaceProtectionState;
+        captureJournalSources?: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceJournalProtectionCapture;
+        getJournalWriterProtection?: (journalBindingKey: string) => TelegramWorkspaceProtectionState;
     };
     captureJournalSources: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceJournalProtectionCapture;
     getJournalWriterProtection: (journalBindingKey: string) => TelegramWorkspaceProtectionState;
@@ -275,6 +283,11 @@ export type TelegramWorkspaceRetirementPreparation = {
     kind: "blocked";
     reason: "invalid-state" | "protected-capacity" | "state-changed" | "existing-intent-conflict" | "stale-intent";
 };
+export interface TelegramWorkspaceRetirementExpectedVictim {
+    bindingKey: string;
+    slot: string;
+    target: TelegramWorkspaceSlotTargetIdentity;
+}
 export interface TelegramWorkspaceRetirementPreparationDeps {
     store: Pick<TelegramTopicTargetStore, "captureWorkspaceSlotOccupancy" | "listWorkspaceBindings" | "listWorkspaceRetirementIntents" | "upsertWorkspaceRetirementIntent" | "removeWorkspaceRetirementIntent" | "persist">;
     getExternalProtection: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceExternalProtectionEvidence;
@@ -282,7 +295,10 @@ export interface TelegramWorkspaceRetirementPreparationDeps {
     getProfileKey: () => string;
     isCurrent?: () => boolean;
     getNowMs?: () => number;
+    expectedVictim?: TelegramWorkspaceRetirementExpectedVictim;
 }
+/** Detachment proves eligibility; it does not refresh genuine slot-use history. */
+export declare function getTelegramWorkspaceDetachedVictimRankMs(binding: TelegramWorkspaceThreadBinding, nowMs: number): number | undefined;
 export declare function prepareTelegramWorkspaceRetirement(deps: TelegramWorkspaceRetirementPreparationDeps): Promise<TelegramWorkspaceRetirementPreparation>;
 export type TelegramWorkspaceRetirementLifecycleResult = TelegramWorkspaceRetirementExecution | Extract<TelegramWorkspaceRetirementPreparation, {
     kind: "not-needed";
@@ -298,6 +314,7 @@ export declare function runTelegramWorkspaceRetirementLifecycle(input: {
     getProfileKey: () => string;
     isCurrent?: () => boolean;
     getNowMs?: () => number;
+    expectedVictim?: TelegramWorkspaceRetirementExpectedVictim;
     runExclusive: <T>(operation: () => Promise<T>) => Promise<T>;
     admission: Parameters<typeof executeTelegramWorkspaceRetirement>[0]["admission"];
     deleteForumTopic: Parameters<typeof executeTelegramWorkspaceRetirement>[0]["deleteForumTopic"];
@@ -307,6 +324,8 @@ export type TelegramWorkspaceCapacityRunner = <T>(operation: () => Promise<T>) =
 export interface TelegramWorkspaceSlotRotationPorts extends TelegramWorkspaceOperationGate {
     getAdmission: () => TelegramWorkspaceAdmissionLedger | undefined;
     deleteThread: TelegramWorkspaceThreadDeletionTransport;
+    /** Returns the exact revoked victim; undefined leaves ordinary detached rotation in charge. */
+    selectAndRevokeLiveVictim?: (isCurrent: () => boolean) => Promise<TelegramWorkspaceRetirementExpectedVictim | undefined>;
     pruneJournalEvidence?: (binding: TelegramWorkspaceThreadBinding, isCurrent: () => boolean) => Promise<TelegramWorkspaceJournalPruneResult>;
     reclaimDeadOwnerQueuedWork?: (binding: TelegramWorkspaceThreadBinding, isCurrent: () => boolean) => Promise<TelegramWorkspaceDeadQueueReclamation>;
 }
@@ -314,8 +333,7 @@ export interface TelegramWorkspaceSlotRotationPorts extends TelegramWorkspaceOpe
 export declare function createTelegramWorkspaceSlotRotation(input: TelegramWorkspaceSlotRotationPorts & {
     store: TelegramTopicTargetStore;
     getLeaderEpoch: () => number | string | undefined;
-    getExternalProtection: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceExternalProtectionEvidence;
+    getExternalProtection: TelegramWorkspaceProtectionObserver["capture"];
     recordEvent: (message: string, details: Record<string, unknown>) => void;
-    onSlotReused?: (bindingKey: string, isCurrent: () => boolean) => Promise<void>;
 }): TelegramWorkspaceCapacityRunner;
 export {};

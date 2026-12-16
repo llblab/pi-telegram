@@ -322,6 +322,10 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<
       acceptedThroughUpdateId?: number,
     ) => { nonExcludedUpdateIds: readonly number[] };
     getAcceptedThroughUpdateId: () => number | undefined;
+    readLowCursorStop: () => TelegramPollingLowCursorStop | undefined;
+    recordLowCursorStop: (
+      input: TelegramPollingLowCursorStopInput,
+    ) => TelegramPollingLowCursorStop;
     prepareCursorCutover?: () => MaybePromise<void>;
     getEntryCount: () => number;
     signalWorker: () => void;
@@ -370,6 +374,8 @@ export function createTelegramDurablePollingRuntimeAssembly<
       return result;
     },
     getAcceptedThroughUpdateId: deps.journal.getAcceptedThroughUpdateId,
+    readLowCursorStop: deps.journal.readLowCursorStop,
+    recordLowCursorStop: deps.journal.recordLowCursorStop,
     getJournalEntryCount: deps.journal.getEntryCount,
     signalUpdateWorker: deps.journal.signalWorker,
   });
@@ -456,6 +462,8 @@ export function createTelegramPollingControllerRuntime<
       onFirstUpdateBatch: deps.onFirstUpdateBatch,
       appendUpdateBatch: deps.appendUpdateBatch,
       getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
+      readLowCursorStop: deps.readLowCursorStop,
+      recordLowCursorStop: deps.recordLowCursorStop,
       getJournalEntryCount: deps.getJournalEntryCount,
       signalUpdateWorker: deps.signalUpdateWorker,
       updateStatus: deps.updateStatus,
@@ -843,7 +851,7 @@ export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
 export interface TelegramThreadAwarePollingControls<TContext, TOwner> {
   startClassicPolling: (ctx: TContext) => MaybePromise<void>;
   stopClassicPolling: () => Promise<void>;
-  startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
+  startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void>;
   stopBusLeaderPolling: () => Promise<void>;
   startLeaderHealth: () => void;
   stopLeaderHealth: () => void;
@@ -1188,6 +1196,8 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
     ctx: TContext,
     options?: TelegramPollingStartOptions,
   ): Promise<void> => {
+    const automaticStartup = options?.automaticStartup;
+    const explicitReconnect = !automaticStartup && options?.forceFreshLeaderThread === true;
     const expectedGeneration = ++generation;
     deps.lifecycle?.invalidate();
     const isLifecycleCurrent = deps.lifecycle?.capture() ?? (() => true);
@@ -1208,10 +1218,10 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
     if (!isCurrent()) return;
     const knownClassic = startupThreadCapability === false ||
       startupThreadCapability === undefined && deps.topicTargetStore.getBotState().threadMode === "disabled";
-    const exactThreadOnly = options?.automaticStartup === "exact-thread";
+    const exactThreadOnly = automaticStartup === "exact-thread";
     if (exactThreadOnly && startupThreadCapability !== true)
       throw new Error("Telegram remembered Thread restore requires confirmed Threaded Mode.");
-    if (options?.automaticStartup && !knownClassic && !deps.hasRememberedWorkspaceBinding?.(ctx)) {
+    if (automaticStartup && !knownClassic && !deps.hasRememberedWorkspaceBinding?.(ctx)) {
       deps.recordEvent("bus", "Telegram automatic Thread startup refused: session binding is unavailable.", {
         phase: "leader-auto-connect-skip", reason: "session-binding-unavailable",
       });
@@ -1222,10 +1232,8 @@ export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
       deps.setTopicModeUnavailable(false);
       try {
         deps.setPollingStartedWithTelegramBus(true);
-        deps.setForceFreshLeaderThreadOnNextStart(
-          !!options?.forceFreshLeaderThread,
-        );
-        await deps.startBusLeaderPolling(ctx, options?.automaticStartup);
+        deps.setForceFreshLeaderThreadOnNextStart(explicitReconnect);
+        await deps.startBusLeaderPolling(ctx, automaticStartup, explicitReconnect ? true : undefined);
         if (!isCurrent()) return;
         deps.startLeaderHealth();
         return;
@@ -1565,6 +1573,102 @@ export class TelegramPollingBatchValidationError extends Error {
   }
 }
 
+/**
+ * The saved cursor changed while the request was in flight. This is an ordinary validation/stale
+ * refusal, not a low-cursor anomaly: no batch classification, journal append or worker signal runs.
+ */
+export class TelegramPollingBatchStaleCursorError extends TelegramPollingBatchValidationError {
+  readonly requestedCursor: number | undefined;
+  readonly currentCursor: number | undefined;
+
+  constructor(
+    requestedCursor: number | undefined,
+    currentCursor: number | undefined,
+  ) {
+    super(
+      `Telegram polling saved cursor changed while getUpdates was in flight (requested ${String(requestedCursor)}, current ${String(currentCursor)}).`,
+    );
+    this.name = "TelegramPollingBatchStaleCursorError";
+    this.requestedCursor = requestedCursor;
+    this.currentCursor = currentCursor;
+  }
+}
+
+/**
+ * A structurally valid, strictly increasing response whose first update is at or below the exact
+ * saved cursor used for the request. Carries only redacted numeric evidence for guarded diagnosis.
+ */
+export class TelegramPollingBatchCursorRegressionError extends TelegramPollingBatchValidationError {
+  readonly first: number;
+  readonly last: number;
+  readonly count: number;
+  readonly savedCursor: number;
+
+  constructor(
+    first: number,
+    last: number,
+    count: number,
+    savedCursor: number,
+  ) {
+    super(
+      `Telegram getUpdates returned a strictly increasing batch from ${first} to ${last} (${count} updates) at or below saved cursor ${savedCursor}.`,
+    );
+    this.name = "TelegramPollingBatchCursorRegressionError";
+    this.first = first;
+    this.last = last;
+    this.count = count;
+    this.savedCursor = savedCursor;
+  }
+}
+
+/** Bounded, redacted evidence that polling stopped at the exact saved cursor; never a reset or replay grant. */
+export interface TelegramPollingLowCursorStop {
+  savedCursor: number;
+  first: number;
+  last: number;
+  count: number;
+}
+
+export interface TelegramPollingLowCursorStopInput
+  extends TelegramPollingLowCursorStop {
+  /** Caller proves the exact current polling owner still holds authority through publication. */
+  isCurrent: () => boolean;
+}
+
+export type TelegramPollingLowCursorStopFailureReason =
+  | "existing-stop"
+  | "unreadable-stop-evidence"
+  | "record-failed";
+
+/** Terminal low-cursor stop refusal; the underlying journal or regression error stays available as `cause`. */
+export class TelegramPollingLowCursorStopError extends Error {
+  readonly reason: TelegramPollingLowCursorStopFailureReason;
+  readonly savedCursor: number | undefined;
+  readonly first: number | undefined;
+  readonly last: number | undefined;
+  readonly count: number | undefined;
+
+  constructor(
+    reason: TelegramPollingLowCursorStopFailureReason,
+    message: string,
+    options: {
+      stop?: TelegramPollingLowCursorStop;
+      cause?: unknown;
+    } = {},
+  ) {
+    super(
+      message,
+      options.cause === undefined ? undefined : { cause: options.cause },
+    );
+    this.name = "TelegramPollingLowCursorStopError";
+    this.reason = reason;
+    this.savedCursor = options.stop?.savedCursor;
+    this.first = options.stop?.first;
+    this.last = options.stop?.last;
+    this.count = options.stop?.count;
+  }
+}
+
 export class TelegramPollingCursorBootstrapError extends Error {
   constructor(message: string) {
     super(message);
@@ -1612,6 +1716,8 @@ export interface TelegramPollingBatchAdmissionDeps<
     acceptedThroughUpdateId?: number,
   ) => MaybePromise<unknown>;
   getAcceptedThroughUpdateId?: () => number | undefined;
+  /** Exact saved cursor captured before the request await; the live cursor must still match it. */
+  getRequestedSavedCursor?: () => number | undefined;
   signalWorker: () => void;
   onPhaseChange?: (
     phase: TelegramPollingWorkPhase,
@@ -1619,11 +1725,12 @@ export interface TelegramPollingBatchAdmissionDeps<
   ) => void;
 }
 
-function validateTelegramPollingBatch(
+function validateTelegramPollingBatchStructure(
   updates: readonly TelegramUpdate[],
-  lastUpdateId?: number,
 ): void {
-  let previousUpdateId = lastUpdateId;
+  // Structural and internal ordering failures remain the public base error. Only a fully valid
+  // strictly increasing batch below the exact requested saved cursor is a typed cursor anomaly.
+  let previousUpdateId: number | undefined;
   for (const update of updates) {
     if (
       !Number.isSafeInteger(update.update_id) ||
@@ -1638,14 +1745,65 @@ function validateTelegramPollingBatch(
   }
 }
 
+function validateTelegramPollingBatchCursor(
+  updates: readonly TelegramUpdate[],
+  lastUpdateId?: number,
+): void {
+  const first = updates[0]?.update_id;
+  const last = updates.at(-1)?.update_id;
+  if (
+    lastUpdateId !== undefined &&
+    Number.isSafeInteger(lastUpdateId) &&
+    lastUpdateId >= 0 &&
+    first !== undefined &&
+    last !== undefined &&
+    first <= lastUpdateId
+  ) {
+    throw new TelegramPollingBatchCursorRegressionError(
+      first,
+      last,
+      updates.length,
+      lastUpdateId,
+    );
+  }
+}
+
+function assertTelegramPollingBatchCursorUnchanged(
+  updates: readonly TelegramUpdate[],
+  requestedCursor: number | undefined,
+  currentCursor: number | undefined,
+): void {
+  if (requestedCursor === currentCursor) return;
+  // Genuine malformed payloads stay ordinary validation failures even when the cursor also moved.
+  validateTelegramPollingBatchStructure(updates);
+  throw new TelegramPollingBatchStaleCursorError(requestedCursor, currentCursor);
+}
+
+function validateTelegramPollingBatch(
+  updates: readonly TelegramUpdate[],
+  lastUpdateId?: number,
+): void {
+  validateTelegramPollingBatchStructure(updates);
+  validateTelegramPollingBatchCursor(updates, lastUpdateId);
+}
+
 export async function admitTelegramPollingUpdateBatch<
   TUpdate extends TelegramUpdate,
 >(
   deps: TelegramPollingBatchAdmissionDeps<TUpdate>,
 ): Promise<TelegramPollingBatchAdmissionResult> {
-  if (deps.updates.length === 0) return { updateCount: 0 };
   const acceptedThroughUpdateId = deps.getAcceptedThroughUpdateId?.();
-  validateTelegramPollingBatch(deps.updates, acceptedThroughUpdateId);
+  const validationCursor = deps.getRequestedSavedCursor
+    ? deps.getRequestedSavedCursor()
+    : acceptedThroughUpdateId;
+  validateTelegramPollingBatchStructure(deps.updates);
+  assertTelegramPollingBatchCursorUnchanged(
+    deps.updates,
+    validationCursor,
+    acceptedThroughUpdateId,
+  );
+  validateTelegramPollingBatchCursor(deps.updates, validationCursor);
+  if (deps.updates.length === 0) return { updateCount: 0 };
   const latestUpdateId = getLatestTelegramUpdateId(deps.updates);
   if (latestUpdateId === undefined) return { updateCount: 0 };
   reportTelegramPollingPhase(
@@ -1739,6 +1897,12 @@ export interface TelegramPollLoopTransportPorts<
     acceptedThroughUpdateId?: number,
   ) => MaybePromise<unknown>;
   getAcceptedThroughUpdateId?: () => number | undefined;
+  /** Strict write-once stop evidence for this source scope; unreadable evidence stops polling. */
+  readLowCursorStop?: () => TelegramPollingLowCursorStop | undefined;
+  /** Publish stop evidence once, fenced by the exact current polling generation; failures stop polling. */
+  recordLowCursorStop?: (
+    input: TelegramPollingLowCursorStopInput,
+  ) => TelegramPollingLowCursorStop;
   getJournalEntryCount: () => number;
   signalUpdateWorker: () => void;
   onPhaseChange?: (
@@ -1812,6 +1976,8 @@ export function createTelegramPollLoopRunner<
       onFirstUpdateBatch: deps.onFirstUpdateBatch,
       appendUpdateBatch: deps.appendUpdateBatch,
       getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
+      readLowCursorStop: deps.readLowCursorStop,
+      recordLowCursorStop: deps.recordLowCursorStop,
       getJournalEntryCount: deps.getJournalEntryCount,
       signalUpdateWorker: deps.signalUpdateWorker,
       onErrorStatus: (message) => {
@@ -1942,11 +2108,183 @@ async function requestTelegramUpdatesWithinBudget<
   }
 }
 
+function isTelegramPollingLowCursorStop(
+  value: unknown,
+): value is TelegramPollingLowCursorStop {
+  if (!value || typeof value !== "object") return false;
+  const stop = value as Record<string, unknown>;
+  const isNonNegative = (field: unknown): field is number =>
+    typeof field === "number" &&
+    Number.isSafeInteger(field) &&
+    field >= 0;
+  const isPositive = (field: unknown): field is number =>
+    typeof field === "number" &&
+    Number.isSafeInteger(field) &&
+    field > 0;
+  return (
+    isNonNegative(stop.savedCursor) &&
+    isNonNegative(stop.first) &&
+    isNonNegative(stop.last) &&
+    isPositive(stop.count) &&
+    stop.first <= stop.last &&
+    stop.first <= stop.savedCursor &&
+    stop.count <= stop.last - stop.first + 1
+  );
+}
+
+function readTelegramPollingLowCursorStop(
+  deps: Pick<TelegramPollLoopTransportPorts<TelegramUpdate>, "readLowCursorStop">,
+):
+  | { kind: "none" }
+  | { kind: "present"; stop: TelegramPollingLowCursorStop }
+  | { kind: "failed"; error: unknown } {
+  if (!deps.readLowCursorStop) return { kind: "none" };
+  try {
+    const evidence = deps.readLowCursorStop();
+    if (evidence === undefined) return { kind: "none" };
+    if (!isTelegramPollingLowCursorStop(evidence)) {
+      return {
+        kind: "failed",
+        error: new Error("Telegram low-cursor stop evidence has an invalid shape."),
+      };
+    }
+    return {
+      kind: "present",
+      stop: {
+        savedCursor: evidence.savedCursor,
+        first: evidence.first,
+        last: evidence.last,
+        count: evidence.count,
+      },
+    };
+  } catch (error) {
+    return { kind: "failed", error };
+  }
+}
+
+function reportTelegramPollingLowCursorStop(
+  deps: TelegramRuntimeEventRecorderPort & {
+    onErrorStatus?: (message: string) => void;
+  },
+  error: unknown,
+  details: Record<string, unknown>,
+): void {
+  try {
+    deps.recordRuntimeEvent?.("polling", error, {
+      phase: "low-cursor-stop",
+      ...details,
+    });
+  } catch {
+    // Diagnostics cannot prevent the terminal stop.
+  }
+  try {
+    deps.onErrorStatus?.(getTelegramPollingErrorMessage(error));
+  } catch {
+    // Polling status can outlive its context.
+  }
+}
+
+function createTelegramPollingGenerationCurrentCheck<
+  TUpdate extends TelegramUpdate,
+  TContext,
+>(deps: TelegramPollLoopDeps<TUpdate, TContext>): () => boolean {
+  const signal = deps.signal;
+  const config = deps.config;
+  const botToken = config.botToken;
+  const ctx = deps.ctx;
+  return () =>
+    !signal.aborted &&
+    deps.signal === signal &&
+    deps.config === config &&
+    deps.config.botToken === botToken &&
+    deps.ctx === ctx;
+}
+
+function stopTelegramPollingForLowCursorRegression<
+  TUpdate extends TelegramUpdate,
+  TContext,
+>(
+  deps: TelegramPollLoopDeps<TUpdate, TContext>,
+  error: TelegramPollingBatchCursorRegressionError,
+  isCurrent: () => boolean,
+): TelegramPollingBatchCursorRegressionError | TelegramPollingLowCursorStopError {
+  const stop: TelegramPollingLowCursorStop = {
+    savedCursor: error.savedCursor,
+    first: error.first,
+    last: error.last,
+    count: error.count,
+  };
+  const record = deps.recordLowCursorStop;
+  if (!record) {
+    const failure = new TelegramPollingLowCursorStopError(
+      "record-failed",
+      `Telegram polling stopped: durable low-cursor stop recorder is unavailable (saved cursor ${stop.savedCursor}, observed ${stop.first}..${stop.last}, ${stop.count} updates).`,
+      { stop, cause: error },
+    );
+    reportTelegramPollingLowCursorStop(deps, failure, {
+      reason: failure.reason,
+      ...stop,
+    });
+    return failure;
+  }
+  try {
+    record({
+      savedCursor: stop.savedCursor,
+      first: stop.first,
+      last: stop.last,
+      count: stop.count,
+      isCurrent,
+    });
+  } catch (recordError) {
+    const failure = new TelegramPollingLowCursorStopError(
+      "record-failed",
+      `Telegram polling stopped: durable low-cursor stop evidence could not be recorded (saved cursor ${stop.savedCursor}, observed ${stop.first}..${stop.last}, ${stop.count} updates).`,
+      { stop, cause: recordError },
+    );
+    reportTelegramPollingLowCursorStop(deps, failure, {
+      reason: failure.reason,
+      ...stop,
+    });
+    return failure;
+  }
+  reportTelegramPollingLowCursorStop(deps, error, {
+    reason: "cursor-regression",
+    ...stop,
+  });
+  return error;
+}
+
 export async function runTelegramPollLoop<
   TUpdate extends TelegramUpdate,
   TContext = unknown,
 >(deps: TelegramPollLoopDeps<TUpdate, TContext>): Promise<void> {
   if (!deps.config.botToken) return;
+  const initialCursor = deps.getAcceptedThroughUpdateId?.();
+  const initialLowCursorStop = readTelegramPollingLowCursorStop(deps);
+  if (initialLowCursorStop.kind === "failed") {
+    const error = new TelegramPollingLowCursorStopError(
+      "unreadable-stop-evidence",
+      "Telegram polling stopped: durable low-cursor stop evidence could not be read.",
+      { cause: initialLowCursorStop.error },
+    );
+    reportTelegramPollingLowCursorStop(deps, error, {
+      reason: error.reason,
+    });
+    throw error;
+  }
+  if (initialLowCursorStop.kind === "present") {
+    const stop = initialLowCursorStop.stop;
+    const error = new TelegramPollingLowCursorStopError(
+      "existing-stop",
+      `Telegram polling stopped: durable low-cursor stop evidence is present (saved cursor ${stop.savedCursor}, observed ${stop.first}..${stop.last}, ${stop.count} updates).`,
+      { stop },
+    );
+    reportTelegramPollingLowCursorStop(deps, error, {
+      reason: error.reason,
+      ...stop,
+    });
+    throw error;
+  }
   let consecutiveGetUpdatesConflicts = 0;
   let consecutiveFailures = 0;
   const retryConflict = async () => {
@@ -1971,19 +2309,21 @@ export async function runTelegramPollLoop<
   } catch {
     // ignore
   }
-  if (
-    deps.getAcceptedThroughUpdateId?.() === undefined &&
-    deps.getJournalEntryCount() > 0
-  ) {
+  if (initialCursor === undefined && deps.getJournalEntryCount() > 0) {
     throw new TelegramPollingCursorBootstrapError(
       "Telegram polling cursor is missing while the durable update journal is non-empty.",
     );
   }
-  if (deps.getAcceptedThroughUpdateId?.() === undefined) {
+  if (initialCursor === undefined) {
     try {
       const request = buildTelegramInitialSyncRequest();
       reportTelegramPollingPhase(deps, "long-poll");
       const updates = await requestTelegramUpdatesWithinBudget(deps, request);
+      assertTelegramPollingBatchCursorUnchanged(
+        updates,
+        initialCursor,
+        deps.getAcceptedThroughUpdateId?.(),
+      );
       reportTelegramPollingResponse(deps, updates.length);
       const lastUpdateId = getLatestTelegramUpdateId(updates);
       if (lastUpdateId !== undefined) {
@@ -2010,7 +2350,9 @@ export async function runTelegramPollLoop<
     }
   }
   let currentUpdateId: number | undefined;
+  let lowCursorStopHandled = false;
   while (!deps.signal.aborted) {
+    lowCursorStopHandled = false;
     try {
       currentUpdateId = undefined;
       const requestedAfterUpdateId = deps.getAcceptedThroughUpdateId?.();
@@ -2025,12 +2367,45 @@ export async function runTelegramPollLoop<
       const observedPort = Object.getOwnPropertyDescriptor(deps, "onFirstUpdateBatch");
       if ((observedPort && !Object.hasOwn(observedPort, "value")) || observedPort?.value !== observe)
         throw new Error("Telegram polling first-observation port changed.");
-      if (observe && owner) observeFirstTelegramPollingBatch(updates, requestedAfterUpdateId, observe, () => {
+      const assertFirstObservationOwner = () => {
+        if (!owner) throw new Error("Telegram polling first-observation owner changed.");
         const fields = Object.getOwnPropertyDescriptors(deps), credential = Object.getOwnPropertyDescriptor(owner.config, "botToken");
         if (owner.signal.aborted || !credential || !Object.hasOwn(credential, "value") || credential.value !== token ||
           Object.entries(owner).some(([key, value]) => fields[key] ? !Object.hasOwn(fields[key], "value") || fields[key].value !== value : value !== undefined))
           throw new Error("Telegram polling first-observation owner changed.");
-      });
+      };
+      // Preserve first-observation ownership before reading the live cursor or classifying the response.
+      if (observe && owner) assertFirstObservationOwner();
+      assertTelegramPollingBatchCursorUnchanged(
+        updates,
+        requestedAfterUpdateId,
+        deps.getAcceptedThroughUpdateId?.(),
+      );
+      let cursorRegression: TelegramPollingBatchCursorRegressionError | undefined;
+      try {
+        validateTelegramPollingBatch(updates, requestedAfterUpdateId);
+      } catch (error) {
+        if (error instanceof TelegramPollingBatchCursorRegressionError) {
+          cursorRegression = error;
+        } else {
+          throw error;
+        }
+      }
+      if (cursorRegression) {
+        const isCurrent = createTelegramPollingGenerationCurrentCheck(deps);
+        if (!isCurrent()) {
+          throw new Error(
+            "Telegram polling owner changed before low-cursor stop classification.",
+          );
+        }
+        lowCursorStopHandled = true;
+        throw stopTelegramPollingForLowCursorRegression(
+          deps,
+          cursorRegression,
+          isCurrent,
+        );
+      }
+      if (observe && owner) observeFirstTelegramPollingBatch(updates, requestedAfterUpdateId, observe, assertFirstObservationOwner);
       reportTelegramPollingResponse(deps, updates.length);
       consecutiveGetUpdatesConflicts = 0;
       currentUpdateId = updates[0]?.update_id;
@@ -2038,6 +2413,8 @@ export async function runTelegramPollLoop<
         updates,
         appendBatch: deps.appendUpdateBatch,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
+        // Admission rechecks exact cursor equality before classifying or journaling the response.
+        getRequestedSavedCursor: () => requestedAfterUpdateId,
         signalWorker: deps.signalUpdateWorker,
         onPhaseChange: deps.onPhaseChange,
         recordRuntimeEvent: deps.recordRuntimeEvent,
@@ -2045,6 +2422,7 @@ export async function runTelegramPollLoop<
       consecutiveFailures = 0;
       currentUpdateId = undefined;
     } catch (error) {
+      if (lowCursorStopHandled) throw error;
       if (shouldStopTelegramPolling(deps.signal.aborted, error)) return;
       reportTelegramPollingPhase(deps, "retrying", currentUpdateId);
       if (isTelegramGetUpdatesConflictError(error)) {

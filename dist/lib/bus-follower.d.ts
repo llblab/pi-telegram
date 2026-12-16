@@ -6,14 +6,15 @@
  * It must not spawn Pi processes or create hidden Telegram-originated instances.
  */
 import type { TelegramPreparedHeldCommand } from "./commands.ts";
-import type { TelegramWorkspaceRestoreExecutor } from "./threads.ts";
-import type { TelegramLiveSourceCompletionReadiness, TelegramUpdateAdmissionLifecycleRuntime } from "./updates.ts";
-import { TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusEnvelope, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
+import type { TelegramTopicTargetStore, TelegramWorkspaceRestoreExecutor } from "./threads.ts";
+import type { TelegramLiveSourceCompletionReadiness, TelegramUpdateAdmissionLifecycleRuntime, TelegramFollowerStartSource } from "./updates.ts";
+import { TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusEnvelope, type TelegramBusFollowerDeliveryIdentity, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusFollowerRegistry, type TelegramBusForwardOwnership, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
-import { type TelegramLockEntry, type TelegramLockState } from "./locks.ts";
+import { type TelegramLockEntry, type TelegramLockContext, type TelegramLockRuntime, type TelegramLockState } from "./locks.ts";
 import * as Machine from "./machine.ts";
 import { type TelegramFollowerReadiness } from "./polling.ts";
 import type { TelegramQueueHandoffStageResult } from "./queue.ts";
+import type { TelegramWorkspaceOperationRuntime } from "./workspace-retirement.ts";
 import { type TelegramTarget } from "./target.ts";
 import { type TelegramApiCallOptions } from "./telegram-api.ts";
 import * as Threads from "./threads.ts";
@@ -134,6 +135,49 @@ export interface TelegramBusFollowerRegistrationState {
         readonly isCurrent: () => boolean;
     };
 }
+export declare function createTelegramBusQueueJournalAuthority<TContext, TStamp>(deps: {
+    instanceId: string;
+    registrationState: Pick<TelegramBusFollowerRegistrationState, "capturePublicationRegistration" | "getTarget" | "getSlot" | "getGeneration" | "getSessionId">;
+    session: {
+        getGeneration: () => number;
+        isCurrent: (ctx: TContext, generation: number) => boolean;
+    };
+    transport: {
+        getStamp: () => TStamp;
+        isActive: (stamp: TStamp) => boolean;
+    };
+    getSessionId: (ctx: TContext) => string | undefined;
+    getWorkspaceCwd: (ctx: TContext) => string | undefined;
+    getFollowerProfileKey: () => string | undefined;
+    getAdmissionProfileKey: () => string | undefined;
+    getCurrentLeaderEpoch: TelegramLockRuntime<TelegramLockContext>["getOwnedLeaderEpoch"];
+    hasPublishedFollowerBinding: TelegramTopicTargetStore["hasPublishedFollowerBinding"];
+    recreatedStart?: {
+        ownsTransport: () => boolean;
+        getActiveJournalBindingKey: () => string | undefined;
+        resolveJournalBindingKey: () => string | undefined;
+    };
+}): {
+    captureRegistrationAuthority: (ctx: TContext, registrationGeneration: string, expectedTarget: TelegramTarget) => (() => boolean) | undefined;
+    captureAppendAuthority: (ctx: TContext, generation: string) => (() => boolean) | undefined;
+    captureDonorAuthority: (ctx: TContext, role: "leader" | "follower") => (() => boolean) | undefined;
+    captureRecreatedFollowerStartRecipient: (source: TelegramFollowerStartSource, ctx: TContext) => "unavailable" | "unchanged" | "unrelated" | (() => boolean);
+};
+export declare function createTelegramBusAcceptedFollowerActivity<TStamp>(deps: {
+    registry: Pick<TelegramBusFollowerRegistry, "get" | "captureRegistration">;
+    validateForwardOwnership: (ownership: TelegramBusForwardOwnership) => boolean;
+    getCurrentLeaderEpoch: TelegramLockRuntime<TelegramLockContext>["getOwnedLeaderEpoch"];
+    transport: {
+        getStamp: () => TStamp;
+        isActive: (stamp: TStamp) => boolean;
+    };
+    getActiveProfileKey: () => string | undefined;
+    getSessionGeneration: () => number;
+    workspaceOperation: Pick<TelegramWorkspaceOperationRuntime, "run">;
+    createOperationId: () => string;
+    readSourceAdmittedAtMs: (sourceUpdateId: number) => number | undefined;
+    threadStore: Pick<TelegramTopicTargetStore, "getWorkspaceBindingByTarget" | "getByProfileKey" | "recordWorkspaceBindingMeaningfulUse">;
+}): (ownership: TelegramBusForwardOwnership, evidence: Readonly<TelegramBusFollowerDeliveryIdentity>) => Promise<void>;
 export interface TelegramBusForwardedUpdateReceiverRuntime {
     start: (assertAuthority?: () => void) => Promise<void>;
     stop: () => Promise<void>;
@@ -145,7 +189,7 @@ export interface TelegramBusFollowerDurableAdmissionResult {
 export interface TelegramBusFollowerDurableAdmissionPort<TContext> {
     admit: (envelope: Extract<TelegramBusEnvelope, {
         kind: "leader.forwardCallback" | "leader.forwardReaction" | "leader.forwardMessage" | "leader.forwardEditedMessage";
-    }>, ctx: TContext) => Promise<TelegramBusFollowerDurableAdmissionResult>;
+    }>, ctx: TContext, isCurrent?: () => boolean, recipient?: Omit<TelegramFollowerStartSource, "threadId" | "updateId">) => Promise<TelegramBusFollowerDurableAdmissionResult>;
 }
 export interface TelegramBusFollowerClientRuntimeDeps<TMessage = unknown> {
     getLocalProtocol?: TelegramBusFollowerApiCallerDeps["getLocalProtocol"];
@@ -159,6 +203,7 @@ export interface TelegramBusFollowerClientRuntimeDeps<TMessage = unknown> {
     waitForRegistrationGeneration?: (timeoutMs?: number) => Promise<string | undefined>;
     getForwardCommentBatchPosition?: (message: TMessage) => "comment" | "forward" | undefined;
     validateForwardOwnership?: (ownership: TelegramBusForwardOwnership) => boolean;
+    onAcceptedActivity?: (ownership: TelegramBusForwardOwnership, evidence: Readonly<TelegramBusFollowerDeliveryIdentity>) => void | Promise<void>;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
     timeoutMs?: number;
 }
@@ -303,6 +348,9 @@ export interface TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext> {
     getAuthSecret?: () => string | undefined;
     getRegistrationGeneration: () => string | undefined;
     getRecipientBindingKey: () => string | undefined;
+    /** Synchronously capture the original registration owner, target and session for a journal append; undefined refuses. */
+    captureAppendAuthority?: (ctx: TContext, registrationGeneration: string) => (() => boolean) | undefined;
+    getConfirmedRecipientTarget?: () => TelegramTarget | undefined;
     /** Live preparation names the current journal, not the stable forwarding/profile identity. */
     getLiveRebindJournalBindingKey?: () => string | undefined;
     durableAdmission: TelegramBusFollowerDurableAdmissionPort<TContext>;
@@ -326,7 +374,7 @@ export interface TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext> {
     isLiveRebindCommandSetEnabled?: () => boolean;
     handleLiveRebindSave?: (envelope: Extract<TelegramBusEnvelope, {
         kind: "leader.prepareLiveRebind";
-    }>, ctx: TContext, isCurrent: () => boolean) => TelegramBusLiveRebindSaveObservation | Promise<TelegramBusLiveRebindSaveObservation>;
+    }>, ctx: TContext, isCurrent: () => boolean, isAppendAuthorityCurrent?: () => boolean) => TelegramBusLiveRebindSaveObservation | Promise<TelegramBusLiveRebindSaveObservation>;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
 export interface TelegramBusFollowerRuntimeAssembly<TContext> {
@@ -575,7 +623,7 @@ export declare function createTelegramBusFollowerLiveRebindRuntime<TContext>(dep
 }): {
     save(envelope: Extract<TelegramBusEnvelope, {
         kind: "leader.prepareLiveRebind";
-    }>, ctx: TContext, isCurrent: () => boolean): TelegramBusLiveRebindSaveObservation;
+    }>, ctx: TContext, isCurrent: () => boolean, isAppendAuthorityCurrent?: () => boolean): TelegramBusLiveRebindSaveObservation;
     apply(envelope: Extract<TelegramBusEnvelope, {
         kind: "leader.applyLiveRebind";
     }>, ctx: TContext, isCurrent: () => boolean): Promise<TelegramBusLiveRebindApplyObservation>;
@@ -587,7 +635,7 @@ export declare function createTelegramBusFollowerDurableAdmissionRuntime<TContex
     journal: {
         appendBatch(updates: readonly ({
             update_id: number;
-        } & Record<string, unknown>)[]): unknown;
+        } & Record<string, unknown>)[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean): unknown;
     };
     signalWorker: (ctx: TContext) => void;
     getNowMs?: () => number;

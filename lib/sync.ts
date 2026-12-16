@@ -50,6 +50,8 @@ export type TelegramSyncWorkspaceOperationRunner = <T>(
 
 export interface TelegramLeaderThreadSyncDeps {
   automaticStartup?: TelegramAutomaticStartup;
+  /** Attempt-scoped proof of an explicit operator connect, not provisioning recovery. */
+  explicitReconnect?: boolean;
   deadWorkspacePredecessor?: (cwd: string, sessionId: string) => string | undefined;
   getAllowedUserId: () => number | undefined;
   instanceId: string;
@@ -849,6 +851,7 @@ export async function ensureTelegramLeaderThreadBinding(
   // A retained row alone cannot authorize automatic takeover from a different process.
   const previousInstanceId = deadPredecessor ?? (!deps.automaticStartup ||
     isSameTelegramProcessInstance(legacyLeaderRecord?.instanceId, deps.instanceId) ? legacyLeaderRecord?.instanceId : undefined);
+  const explicitReconnect = deps.explicitReconnect === true && !deps.automaticStartup;
   let capacityUnavailable = false;
   const workspaceIdentity = normalizedLeaderCwd
     ? deps.topicTargetStore.claimWorkspaceIdentity(
@@ -858,6 +861,7 @@ export async function ensureTelegramLeaderThreadBinding(
         {
           sessionId: deps.sessionId,
           existingBindingOnly: !!deps.automaticStartup,
+          ...(explicitReconnect ? { explicitReconnect: true } : {}),
           provisionProfileKey: leaderProfileKey,
           onCapacityUnavailable() {
             capacityUnavailable = true;
@@ -879,6 +883,9 @@ export async function ensureTelegramLeaderThreadBinding(
       instanceId: deps.instanceId,
       profileKey: leaderProfileKey,
       displayTitle: result.displayTitle,
+      ...(explicitReconnect && result.reused === false
+        ? { assignment: "fresh-explicit" }
+        : {}),
       binding: {
         ...workspaceIdentity,
         target: { ...result.target },
@@ -889,9 +896,15 @@ export async function ensureTelegramLeaderThreadBinding(
         updatedAtMs: deps.getNowMs?.() ?? Date.now(),
       },
     });
-    deps.topicTargetStore.markWorkspaceBindingActiveByTarget(result.target);
     assertLeaderEpoch("before-workspace-persist");
-    await deps.topicTargetStore.persist();
+    deps.topicTargetStore.markWorkspaceBindingActiveByTarget(
+      result.target,
+      explicitReconnect ? { explicitReconnect: true } : undefined,
+    );
+    await deps.topicTargetStore.persist(explicitReconnect ? () => {
+      assertLeaderEpoch("workspace-persist");
+      return true;
+    } : undefined);
     assertLeaderEpoch("after-workspace-persist");
     const {
       target: _target,

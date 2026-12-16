@@ -7011,6 +7011,52 @@ test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-c
   }
 }, 60_000);
 
+test("Started extension leader advertises both live eviction capabilities over bus.probe", async t => {
+  await isolateRetainedRuntimeAgentFixture(t);
+  const agentDir = await ensureRuntimeAgentDir();
+  const config = await createRuntimeTelegramConfigFixture(agentDir);
+  const { handlers, commands, pi } = createRuntimePiHarness();
+  const ctx = createRuntimeExtensionContext({ cwd: agentDir });
+  let polls = 0;
+  const restoreFetch = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input);
+    if (method === "getMe") return createRuntimeTelegramApiResponse({ id: 123, has_topics_enabled: true });
+    if (method === "createForumTopic") return createRuntimeTelegramApiResponse({ message_thread_id: 42 });
+    if (method === "getUpdates" && ++polls === 1) return createRuntimeTelegramApiResponse([]);
+    if (method === "getUpdates") return await new Promise<Response>((_resolve, reject) => {
+      const abort = () => reject(new DOMException("fixture stop", "AbortError"));
+      if (init?.signal?.aborted) abort(); else init?.signal?.addEventListener("abort", abort, { once: true });
+    });
+    if (["deleteWebhook", "setMyCommands", "sendMessage", "editForumTopic"].includes(method)) return createRuntimeTelegramApiResponse(true);
+    throw new Error(`Unexpected Telegram API method: ${method}`);
+  });
+  try {
+    await config.write({ botToken: "123:fixture-eviction-probe", botId: 123, allowedUserId: 77,
+      threads: { automaticCleanup: false } });
+    (await getRuntimeTelegramExtension())(pi);
+    await handlers.get("session_start")?.({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    const owner = Locks.parseTelegramLockEntry((await readRuntimeTelegramLocks()).default);
+    const auth = owner?.busSecret;
+    assert.ok(auth, "Expected the local leader's bus secret");
+    const socketPath = Bus.getTelegramBusSocketPath(agentDir, process.platform, undefined, "consolidated");
+    const envelope = { kind: "bus.probe", requestId: "fixture:live-eviction-probe", auth } satisfies Bus.TelegramBusEnvelope;
+    const ack = await Bus.sendTelegramBusLocalEnvelope({ socketPath, envelope });
+    assert.ok(ack?.kind === "bus.ack" && ack.ok && ack.protocol);
+    assert.equal(ack.requestId, envelope.requestId);
+    const required = ["live-connection-eviction-v1", "workspace-binding-eviction-reader-v1"] as const;
+    const { capabilities } = ack.protocol;
+    assert.deepEqual(required.filter(capability => !capabilities.includes(capability)), [], "Missing live eviction capabilities");
+  } finally {
+    try {
+      await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx);
+    } finally {
+      restoreFetch();
+      await rm(agentDir, { recursive: true, force: true });
+    }
+  }
+}, 20_000);
+
 test("Graceful preserved leader quit publishes inactivity and restores its intact Workspace", async () => {
   const config = await createRuntimeTelegramConfigFixture();
   const { handlers, commands, pi } = createRuntimePiHarness();
@@ -8805,6 +8851,154 @@ test("Source composition root wires Artifact Delivery to actual owned classic na
   }
 }, 15000);
 
+test("Source composition protects follower dispatch and native Steer for their exact lifetimes", async (t) => {
+  await isolateRetainedRuntimeAgentFixture(t);
+  const config = await createRuntimeTelegramConfigFixture();
+  const statePath = Paths.resolveTelegramStatePath(await ensureRuntimeAgentDir());
+  const leases = () => {
+    const admission = Locks.readTelegramRuntimeState(statePath).profiles.default?.admission as
+      | { leases: Array<{ operationKind: string; scope: unknown }> }
+      | undefined;
+    return (admission?.leases ?? []).filter(lease => lease.operationKind === "turn.active");
+  };
+  async function observe<T>(promise: Promise<T>, checkpoint: string): Promise<T> {
+    const timer = new AbortController();
+    try {
+      return await Promise.race([promise, waitForTimeout(3000, undefined, { signal: timer.signal }).then(() => assert.fail(`Missing ${checkpoint}`))]);
+    } finally { timer.abort(); }
+  }
+  const leaderDispatch = Promise.withResolvers<ReturnType<typeof leases>>();
+  const followerDispatch = Promise.withResolvers<ReturnType<typeof leases>>();
+  const leader = createRuntimePiHarness({ sendUserMessage: () => leaderDispatch.resolve(leases()) });
+  let followerDispatches = 0;
+  const follower = createRuntimePiHarness({ sendUserMessage: () => {
+    followerDispatches++;
+    followerDispatch.resolve(leases());
+  } });
+  const leaderCtx = createRuntimeExtensionContext({ cwd: "/turn-protection-leader" });
+  let followerIdle = true;
+  const followerCtx = createRuntimeExtensionContext({ cwd: "/turn-protection-follower", isIdle: () => followerIdle });
+  let nativeReplies = 0;
+  const replyStarted = Promise.withResolvers<unknown>();
+  const reply = createRuntimeDeferredResponse();
+  let nextThread = 42;
+  let polls = 0;
+  let nextPoll: ((response: Response) => void) | undefined;
+  const restoreFetch = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input);
+    if (method === "getMe") return createRuntimeTelegramApiResponse({ id: 123, username: "fixture_bot", has_topics_enabled: true });
+    if (method === "createForumTopic") return createRuntimeTelegramApiResponse({ message_thread_id: nextThread++, name: "Fixture" });
+    if (method === "getUpdates" && ++polls === 1) return createRuntimeTelegramApiResponse([]);
+    if (method === "getUpdates") return new Promise<Response>((resolve, reject) => {
+      nextPoll = response => { nextPoll = undefined; resolve(response); };
+      const abort = () => { nextPoll = undefined; reject(new DOMException("stop", "AbortError")); };
+      if (init?.signal?.aborted) abort(); else init?.signal?.addEventListener("abort", abort, { once: true });
+    });
+    if (method === "sendRichMessage" || method === "sendMessage") {
+      const body = parseJsonRequestBody(init);
+      if (JSON.stringify(body).includes("TUI-only final answer")) nativeReplies++;
+      if (JSON.stringify(body).includes("Protected final answer")) {
+        replyStarted.resolve(body?.message_thread_id);
+        return reply.promise;
+      }
+      return createRuntimeTelegramApiResponse({ message_id: 90 });
+    }
+    if (["deleteWebhook", "setMyCommands", "editForumTopic", "sendChatAction"].includes(method)) return createRuntimeTelegramApiResponse(true);
+    throw new Error(`Unexpected Telegram API method: ${method}`);
+  });
+  const update = async (value: unknown) => {
+    await waitForCondition(() => !!nextPoll);
+    nextPoll!(createRuntimeTelegramApiResponse([value]));
+  };
+  const prompt = (id: number, threadId: number) => update({ update_id: id, message: {
+    message_id: id, message_thread_id: threadId, chat: { id: 77, type: "private" },
+    from: { id: 77, is_bot: false }, text: `Fixture prompt ${id}`,
+  } });
+  try {
+    await config.write({ botToken: "123:abc", botId: 123, allowedUserId: 77, lastUpdateId: 0,
+      threads: { automaticCleanup: false }, assistant: { activity: "quiet" } });
+    await writeRuntimeTelegramLocks({});
+    const { default: extension } = await import("../lib/extension.ts");
+    extension(leader.pi);
+    await leader.handlers.get("session_start")?.({}, leaderCtx);
+    await leader.commands.get("telegram-connect")!.handler("", leaderCtx);
+    extension(follower.pi);
+    await follower.handlers.get("session_start")?.({}, followerCtx);
+    await follower.commands.get("telegram-connect")!.handler("", followerCtx);
+
+    await follower.handlers.get("input")?.({ source: "interactive" }, followerCtx);
+    await follower.handlers.get("agent_start")?.({}, followerCtx);
+    assert.deepEqual(leases(), [], "Local Pi work is not a follower Telegram dispatch");
+    await follower.handlers.get("agent_end")?.({ messages: [] }, followerCtx);
+    await follower.handlers.get("agent_settled")?.({}, followerCtx);
+
+    await prompt(101, 42);
+    assert.deepEqual(await observe(leaderDispatch.promise, "leader dispatch"), [], "The direct owner does not take a follower lease");
+    await leader.handlers.get("agent_start")?.({}, leaderCtx);
+    await leader.handlers.get("agent_end")?.({ messages: [] }, leaderCtx);
+    await leader.handlers.get("agent_settled")?.({}, leaderCtx);
+
+    await prompt(102, 43);
+    const acquired = await observe(followerDispatch.promise, "follower dispatch");
+    assert.equal(acquired.length, 1);
+    assert.deepEqual(acquired[0].scope, { kind: "target", target: { chatId: 77, threadId: 43 } });
+    await follower.handlers.get("agent_start")?.({}, followerCtx);
+    assert.deepEqual(leases(), acquired);
+    await follower.handlers.get("agent_end")?.({ messages: [{ role: "assistant",
+      content: [{ type: "text", text: "Protected final answer" }] }] }, followerCtx);
+    await follower.handlers.get("agent_settled")?.({}, followerCtx);
+    assert.equal(await observe(replyStarted.promise, "final reply"), 43);
+    assert.deepEqual(leases(), acquired, "Delivery still owns the lease while Telegram's reply is pending");
+    reply.resolve(createRuntimeTelegramApiResponse({ message_id: 91, message_thread_id: 43, chat: { id: 77 } }));
+    await waitForCondition(() => leases().length === 0);
+
+    const otherCtx = createRuntimeExtensionContext({ cwd: followerCtx.cwd });
+    for (const [id, terminal] of [[103, "agent_settled"], [105, "session_shutdown"]] as const) {
+      await follower.handlers.get("input")!({ source: "interactive" }, followerCtx);
+      followerIdle = false;
+      await follower.handlers.get("agent_start")!({}, followerCtx);
+      await prompt(id, 43);
+      await update({ update_id: id + 1, message_reaction: {
+        chat: { id: 77, type: "private" }, message_thread_id: 43, message_id: id,
+        user: { id: 77, is_bot: false }, date: 1,
+        old_reaction: [], new_reaction: [{ type: "emoji", emoji: "🔥" }],
+      } });
+      const boundary = { turnIndex: 1, outcome: "completed", entries: [] };
+      let result: unknown;
+      await waitForAsyncCondition(async () => {
+        result = await follower.handlers.get("turn_end")!(boundary, followerCtx);
+        return !!result;
+      });
+      const insertion = result as { continue: boolean; entries: Array<{ customType: string; content: unknown }> };
+      assert.equal(insertion.continue, true);
+      assert.deepEqual(insertion.entries.map(({ customType, content }) => ({ customType, content })), [{
+        customType: "telegram-steer", content: [{ type: "text", text: `[telegram|thread:B] Fixture prompt ${id}` }],
+      }]);
+      assert.equal(followerDispatches, 1, "Native Steer continues the TUI run without dispatching a Telegram turn");
+      const nativeLease = leases();
+      assert.equal(nativeLease.length, 1);
+      assert.deepEqual(nativeLease[0].scope, acquired[0].scope);
+      await follower.handlers.get(terminal)!({ reason: "reload" }, otherCtx);
+      assert.deepEqual(leases(), nativeLease, "A different session cannot release this lease");
+      if (terminal === "agent_settled") {
+        followerIdle = true;
+        await follower.handlers.get("agent_end")!({ messages: [{ role: "assistant",
+          content: [{ type: "text", text: "TUI-only final answer" }] }] }, followerCtx);
+        assert.deepEqual(leases(), nativeLease, "Agent end alone does not release native Steer protection");
+      }
+      await follower.handlers.get(terminal)!({ reason: "reload" }, { ...followerCtx });
+      assert.deepEqual(leases(), [], `${terminal} releases the exact session's lease`);
+    }
+    assert.equal(nativeReplies, 0, "Native Steer does not assign the TUI answer a Telegram reply owner");
+  } finally {
+    reply.resolve(createRuntimeTelegramApiResponse({ message_id: 91 }));
+    await follower.handlers.get("session_shutdown")?.({ reason: "reload" }, followerCtx);
+    await leader.handlers.get("session_shutdown")?.({ reason: "reload" }, leaderCtx);
+    restoreFetch();
+    await config.restore();
+  }
+}, 15_000);
+
 test("Public activity delivery reaches the classic instance without blocking agent start", async () => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const { handlers, commands, pi } = createRuntimePiHarness();
@@ -9452,7 +9646,7 @@ for (const drift of ["none", "context", "generation", "epoch", "owner", "profile
   });
 }
 
-test("Journaled start after follower Thread re-creation keeps reply, menu and ownership on the recipient", async () => {
+for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThreadId} → 43 → 44 keeps reply, menu and ownership on the recipient`, async () => {
   const result = await runNodeEval(`
     import assert from "node:assert/strict";
     import { mkdtemp, realpath, writeFile, rm } from "node:fs/promises";
@@ -9469,21 +9663,41 @@ test("Journaled start after follower Thread re-creation keeps reply, menu and ow
     const { spawn } = await import("node:child_process");
     let handlersEntered = 0, effects = 0;
     const sourceTargets = [], sourceCopies = [], menuErrors = [], menus = [], ownership = [], sends = [];
-    let sourceJournal;
+    let sourceJournal, followerAdmission, heldSignals = 0, holdSignal = false;
+    const unownedStarts = [];
+    const updatesUrl = new URL("lib/updates.js", base), updatesModule = await import(updatesUrl.href);
+    mock.module(updatesUrl.href, { namedExports: { ...updatesModule,
+      createTelegramUpdateAdmissionRuntimeAssembly(...args) {
+        const actual = updatesModule.createTelegramUpdateAdmissionRuntimeAssembly(...args);
+        followerAdmission = actual.follower;
+        return { ...actual, follower: { ...actual.follower, signal() {
+          if (holdSignal) heldSignals++;
+          else actual.follower.signal();
+        } } };
+      },
+    } });
     const commandsUrl = new URL("lib/commands.js", base), commandsModule = await import(commandsUrl.href);
     mock.module(commandsUrl.href, { namedExports: { ...commandsModule,
       createTelegramCommandHandlerTargetRuntime(deps) {
         const record = deps.recordRuntimeEvent;
         const actual = commandsModule.createTelegramCommandHandlerTargetRuntime({ ...deps,
+          async handleForumBootstrap(message, ...args) {
+            const result = await deps.handleForumBootstrap?.(message, ...args);
+            if (message.message_id === 501) effects++;
+            return result;
+          },
           recordRuntimeEvent(category, error, detail) {
             if (category === "telegram-command" && detail?.command === "start" && detail.phase === "menu-render") menuErrors.push(String(error));
             record?.(category, error, detail);
           },
         });
         return Object.assign(async (...args) => {
-          if (args[0] === "start" && args[1].message_id === 501) {
-            handlersEntered++; effects++; sourceTargets.push(args[1].message_thread_id);
-            sourceCopies.push(structuredClone(sourceJournal.read().entries.find(entry => entry.updateId === 901)?.update));
+          if (args[0] === "start") {
+            if (args[1].message_id === 500) unownedStarts.push(args[1].message_thread_id);
+            if (args[1].message_id === 501) {
+              handlersEntered++; sourceTargets.push(args[1].message_thread_id);
+              sourceCopies.push(structuredClone(sourceJournal.read().entries.find(entry => entry.updateId === 901)?.update));
+            }
           }
           return actual(...args);
         }, actual);
@@ -9516,11 +9730,23 @@ test("Journaled start after follower Thread re-creation keeps reply, menu and ow
       protocolIdentity: Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [
         Bus.TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, Bus.TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
         Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
-        Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY] }),
-      provisionFollowerTarget: () => ({ chatId: 77, threadId: currentThread, slot: "A" }),
+        Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
+        Bus.TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER] }),
+      provisionFollowerTarget(registration, options) {
+        return new Promise((resolve, reject) => {
+          const onExit = () => reject(new Error("Leader fixture exited during provisioning"));
+          leaderChild.once("exit", onExit);
+          leaderChild.once("message", ({ target, error }) => {
+            leaderChild.off("exit", onExit);
+            if (target) resolve(target);
+            else { provisioningErrors.push(error); reject(new Error(error)); }
+          });
+          leaderChild.send({ registration, options, currentThread });
+        });
+      },
       authorizeFollowerApiCall(input) {
         const body = input.args[1];
-        if (handlersEntered && input.method === "call" && input.args[0] === "sendMessage" &&
+        if (sourceJournal && input.method === "call" && input.args[0] === "sendMessage" &&
           body?.reply_markup?.inline_keyboard?.flat().some(button => button.callback_data === "menu:model"))
           replyAttempts.push([body.message_thread_id, body[Bus.TELEGRAM_BUS_CROSS_TARGET_DELIVERY_FIELD]]);
         return authorize(input);
@@ -9536,16 +9762,18 @@ test("Journaled start after follower Thread re-creation keeps reply, menu and ow
     const registry = { refresh() {}, getAvailable: () => [model], isUsingOAuth: () => false };
     const followerCtx = createRuntimeExtensionContext({ cwd: "/reply-follower", model, modelRegistry: registry, getContextUsage: () => undefined });
     followerCtx.sessionManager.getEntries = () => [];
+    const provisioningErrors = [], sourceReplies = [];
     let nextMessage = 100, followerStarted = false;
     const response = result => ({ json: async () => ({ ok: true, result }) });
     globalThis.fetch = async (input, init) => {
       const method = String(input).split("/").at(-1), body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (body.reply_parameters?.message_id === 501) sourceReplies.push({ method, threadId: body.message_thread_id, text: body.text });
       if (method === "getMe") return response({ id: 123, username: "fixture_bot", has_topics_enabled: true });
       if (method === "getUpdates" || method === "createForumTopic" || method === "deleteForumTopic")
         throw new Error("The recipient must remain a passive follower: " + method);
       if (method === "sendMessage" || method === "sendRichMessage") {
         const messageId = ++nextMessage;
-        if (handlersEntered && body.reply_markup?.inline_keyboard?.flat().some(button => button.callback_data === "menu:model"))
+        if (sourceJournal && body.reply_markup?.inline_keyboard?.flat().some(button => button.callback_data === "menu:model"))
           sends.push({ body: structuredClone(body), messageId });
         return response({ message_id: messageId });
       }
@@ -9555,7 +9783,7 @@ test("Journaled start after follower Thread re-creation keeps reply, menu and ow
     const until = async predicate => {
       const deadline = Date.now() + 10000;
       while (!predicate()) {
-        if (Date.now() > deadline) throw new Error(JSON.stringify({ handlersEntered, effects, sends, menuErrors, currentThread }));
+        if (Date.now() > deadline) throw new Error(JSON.stringify({ handlersEntered, effects, sends, menuErrors, currentThread, sourceReplies, pending: sourceJournal.read().entries.map(entry => entry.updateId) }));
         await wait(10);
       }
     };
@@ -9563,15 +9791,33 @@ test("Journaled start after follower Thread re-creation keeps reply, menu and ow
       await writeFile(join(dir, "telegram.json"), JSON.stringify({ botToken: "123:reply-recipient", botId: 123, allowedUserId: 77,
         threads: { automaticCleanup: false }, assistant: { activity: "quiet", timeInjection: "hidden" } }), { mode: 0o600 });
       const leaderSource = [
+        "import * as Leader from " + JSON.stringify(new URL("lib/bus-leader.js", base).href) + ";",
         "import * as Locks from " + JSON.stringify(new URL("lib/locks.js", base).href) + ";",
         "import * as Threads from " + JSON.stringify(new URL("lib/threads.js", base).href) + ";",
         "const owner = Locks.createTelegramLockRuntime({ statePath: " + JSON.stringify(Paths.resolveTelegramStatePath(dir)) + ", instanceId: 'fixture-leader', busSocketPath: " + JSON.stringify(socketPath) + ", busSecret: 'fixture-secret' });",
         "if (!owner.acquire({ cwd: '/reply-leader' }).ok) throw new Error('Leader fixture acquisition failed');",
         "const store = Threads.createTelegramTopicTargetStore({ path: " + JSON.stringify(Paths.resolveTelegramStatePath(dir)) + ", consolidated: { captureAuthority: () => owner.owns, publishIfOwned: owner.publishStateSectionIfOwned } });",
         "await store.load(); store.setBotState({ threadMode: 'enabled' }); await store.persist();",
+        "let syncState = {}, nextThread, previousTarget;",
+        "const provision = Leader.createTelegramBusFollowerTargetProvisioner({ topicTargetStore: store, getAllowedUserId: () => 77,",
+        "  getCurrentLeaderEpoch: owner.getOwnedLeaderEpoch, getSyncState: () => syncState, setSyncState: state => { syncState = state; },",
+        "  async publishConnectedNotice(_instanceId, notice) {",
+        "    if (notice.target.threadId !== nextThread) throw Object.assign(new Error('message thread not found'), { status: 400 });",
+        "  },",
+        "  async callApi(method) { return method === 'createForumTopic' ? { message_thread_id: nextThread } : true; }, recordRuntimeEvent() {}, });",
+        "process.on('message', async ({ registration, options, currentThread }) => {",
+        "  try {",
+        "    nextThread = currentThread;",
+        "    if (previousTarget && previousTarget.threadId !== nextThread) {",
+        "      store.markStaleByTarget(previousTarget, 'deleted', 'message thread not found'); await store.persist();",
+        "    }",
+        "    previousTarget = await provision(registration, options);",
+        "    process.send({ target: previousTarget });",
+        "  } catch (error) { process.send({ error: String(error) }); }",
+        "});",
         "const timer = setInterval(() => owner.refresh(), 1000); process.on('SIGTERM', () => { clearInterval(timer); owner.release(); process.exit(0); }); console.log('READY');",
       ].join("\\n");
-      leaderChild = spawn(process.execPath, ["--input-type=module", "--eval", leaderSource], { stdio: ["ignore", "pipe", "pipe"] });
+      leaderChild = spawn(process.execPath, ["--input-type=module", "--eval", leaderSource], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
       leaderExit = new Promise(resolve => leaderChild.once("exit", resolve));
       await new Promise((resolve, reject) => {
         let output = "", errors = "";
@@ -9589,28 +9835,68 @@ test("Journaled start after follower Thread re-creation keeps reply, menu and ow
       assert.equal(firstRegistration.target.threadId, 43);
       assert.ok(firstRegistration.sessionId && firstRegistration.profileKey);
       const journalPath = Paths.resolveTelegramSessionJournalPath(firstRegistration.sessionId, firstRegistration.profileKey, dir);
-      sourceJournal = Journal.createTelegramUpdateJournalStore({ path: journalPath, profileName: "default",
-        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:reply-recipient", botId: 123 }) });
-      const original = { update_id: 901, message: { message_id: 501, chat: { id: 77, type: "private" },
-        from: { id: 77, is_bot: false }, message_thread_id: 41, text: "/start" } };
-      sourceJournal.appendBatch([original]);
-      assert.deepEqual(sourceJournal.read().entries.find(entry => entry.updateId === 901)?.update, original);
+      const journalIdentity = { path: journalPath, profileName: "default",
+        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:reply-recipient", botId: 123 }) };
+      sourceJournal = Journal.createTelegramUpdateJournalStore(journalIdentity);
+      const message = { message_id: 501, chat: { id: 77, type: "private" },
+        from: { id: 77, is_bot: false }, message_thread_id: ${sourceThreadId}, text: "/start", pi_telegram_source_update_id: 901 };
+      const original = { update_id: 901, message };
+      holdSignal = true;
+      const delivery = Bus.createTelegramBusFollowerDeliveryIdentity({ kind: "leader.forwardMessage",
+        recipientBindingKey: firstRegistration.profileKey, sourceUpdateId: 901 });
+      const forwarder = Bus.createTelegramBusForeignOwnedUpdateForwarder({
+        socketPath: Bus.getTelegramBusFollowerSocketPath(firstRegistration.instanceId, dir, process.platform, undefined, "consolidated"),
+        createRequestId: () => "fixture:start:901",
+        getAuthSecret: () => "fixture-secret",
+        validateForwardOwnership(owner) {
+          const live = followers.get(owner.instanceId);
+          return live?.registrationGeneration === owner.ownerGeneration && live?.profileKey === owner.recipientBindingKey &&
+            live?.target.chatId === 77 && live?.target.threadId === 43;
+        },
+      });
+      const settlement = await forwarder.forwardMessage({ message, ctx: followerCtx,
+        ownership: { instanceId: firstRegistration.instanceId, ownerGeneration: firstRegistration.registrationGeneration,
+          recipientBindingKey: firstRegistration.profileKey },
+      });
+      assert.deepEqual(settlement, { status: "accepted", delivery });
+      assert.equal(heldSignals, 1);
+      const accepted = sourceJournal.read().entries.find(entry => entry.updateId === 901);
+      assert.equal(accepted?.state, "pending");
+      const persisted = structuredClone(accepted.update);
+      const { pi_telegram_follower_start_source: proof, ...carrier } = persisted;
+      assert.deepEqual(carrier, original, "Admission leaves the command message untouched");
+      assert.deepEqual(proof, { sessionId: firstRegistration.sessionId,
+        journalBindingKey: Journal.createTelegramUpdateJournalBindingKey(journalIdentity),
+        registrationGeneration: firstRegistration.registrationGeneration,
+        chatId: 77, threadId: ${sourceThreadId}, recipientThreadId: 43, updateId: 901 });
+      assert.equal(handlersEntered, 0, "The exact carrier was accepted on 43 but has not entered the handler");
+      assert.equal(followers.list()[0].target.threadId, 43);
       currentThread = 44;
       await follower.commands.get("telegram-connect").handler("", followerCtx);
       const current = followers.list()[0];
-      assert.equal(current.target.threadId, 44, "The replacement Thread is acknowledged by a fresh real registration");
+      assert.equal(current.target.threadId, 44, "The replacement Thread is acknowledged by a fresh real registration: " + JSON.stringify(provisioningErrors));
       assert.deepEqual([current.instanceId, current.sessionId, current.profileKey, current.cwd],
         [firstRegistration.instanceId, firstRegistration.sessionId, firstRegistration.profileKey, firstRegistration.cwd]);
       assert.notEqual(current.registrationGeneration, firstRegistration.registrationGeneration);
-      await until(() => menuErrors.length || sends.length && menus[0]?.getState(sends[0].messageId, 77));
-      assert.equal(sends.length, 1, JSON.stringify({ menuErrors, handlersEntered, sourceTargets }));
+      const raw = { update_id: 902, message: { message_id: 500, chat: message.chat, from: message.from,
+        message_thread_id: 41, text: "/start", pi_telegram_source_update_id: 902,
+        pi_telegram_follower_start_source: { ...proof, threadId: 41, updateId: 902 } } };
+      sourceJournal.appendBatch([raw]);
+      holdSignal = false;
+      followerAdmission.signal();
+      await until(() => !sourceJournal.read().entries.some(entry => entry.updateId === 902));
+      assert.deepEqual(unownedStarts, [], "Raw input from never-owned Thread 41 cannot authorize /start");
+      await until(() => menuErrors.length || (!handlersEntered && !sourceJournal.read().entries.some(entry => entry.updateId === 901)) ||
+        sends.length && menus[0]?.getState(sends[0].messageId, 77));
+      assert.equal(sends.length, 1, JSON.stringify({ menuErrors, handlersEntered, sourceTargets, sourceReplies }));
       assert.deepEqual(replyAttempts, [[44, undefined]], "One ordinary authorized send, not a cross-target permission or refused-send retry");
-      assert.deepEqual([handlersEntered, effects], [1, 1], "No whole-handler replay after an earlier command effect");
-      assert.deepEqual(sourceTargets, [41], "Command input retains its original target");
-      assert.deepEqual(sourceCopies, [original], "Delivery must not rewrite the journaled original");
+      assert.deepEqual([handlersEntered, effects], [1, 1], "The cold source executes exactly once");
+      assert.deepEqual(sourceTargets, [${sourceThreadId}], "Command input retains its original target");
+      assert.deepEqual(sourceCopies, [persisted], "Replay must not rewrite the journaled update or its source proof");
       const sent = sends[0], target = { chatId: 77, threadId: 44 };
       assert.equal(sent.body.message_thread_id, 44);
       assert.equal(sent.body.reply_parameters, undefined, "No stale reply anchor in the replacement Thread");
+      assert.deepEqual(sourceReplies, [], "No separate reply anchored to the old source either");
       const state = menus[0].getState(sent.messageId, 77);
       assert.deepEqual([state.chatId, state.threadId, state.messageId], [77, 44, sent.messageId]);
       assert.equal(ownership.length, 1, "Observe the real follower's local ownership runtime as well as the leader's");
@@ -10719,12 +11005,13 @@ test(`Production Root Restore chooser separates native source ACK from issued me
   assert.equal(result.code, 0, result.stdout + result.stderr); assert.match(result.stdout, /actual-root-producer-pass/u);
 }, 20000);
 
-for (const peer of ["legacy", "capable", "status", "abort", "stop", "next", "continue"] as const) test(`Production follower root advertises unified live-rebind capabilities but preserves recipient gates (${peer})`, async () => {
+for (const peer of ["legacy", "unpublished", "capable", "status", "abort", "stop", "next", "continue"] as const) test(`Production follower root advertises unified live-rebind capabilities but preserves recipient gates (${peer})`, async () => {
   const extension = await getRuntimeTelegramExtension(), previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pt-live-ports-")));
   const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "prepared-peer", capabilities: [...REGISTRATION_CAPABILITIES,
     Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
-    Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY,
+    Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
+    Bus.TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER,
     ...(peer !== "legacy" ? [Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
       Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET,
       Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] : [])] });
@@ -10738,9 +11025,19 @@ for (const peer of ["legacy", "capable", "status", "abort", "stop", "next", "con
   const target = { chatId: 77, threadId: 43 };
   const server = Bus.createTelegramBusLocalServer({ socketPath: leaderSocket,
     handleEnvelope: BusLeader.createTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry, protocolIdentity: protocol,
-      authSecret: "fixture-secret", provisionFollowerTarget: (_registration, options) => {
+      authSecret: "fixture-secret", async provisionFollowerTarget(registration, options) {
         assert.equal(options?.recoverConnection, true, "The public connect command carries explicit recovery intent");
-        return { ...target, slot: "A" };
+        const child = leaderChild!;
+        return await new Promise<typeof target & { slot: string; threadName?: string }>((resolve, reject) => {
+          const onExit = () => reject(new Error("Leader fixture exited during provisioning"));
+          child.once("exit", onExit);
+          child.once("message", (response: { target?: typeof target & { slot: string }; error?: string }) => {
+            child.off("exit", onExit);
+            if (response.target) resolve(response.target);
+            else reject(new Error(response.error ?? "Leader fixture did not provision a target"));
+          });
+          child.send({ registration, options });
+        });
       },
       callApi(method) { return method === "getMe" ? { id: 123, has_topics_enabled: true } : true; },
     }) });
@@ -10755,6 +11052,7 @@ for (const peer of ["legacy", "capable", "status", "abort", "stop", "next", "con
     await writeFile(join(agentDir, "telegram.json"), JSON.stringify({ botToken: "123:prepared-ports", botId: 123, allowedUserId: 77,
       threads: { automaticCleanup: false }, assistant: { activity: "quiet" } }), { mode: 0o600 });
     const leaderSource = `
+      import * as Leader from ${JSON.stringify(new URL("../lib/bus-leader.ts", import.meta.url).href)};
       import * as Locks from ${JSON.stringify(new URL("../lib/locks.ts", import.meta.url).href)};
       import * as Threads from ${JSON.stringify(new URL("../lib/threads.ts", import.meta.url).href)};
       const owner = Locks.createTelegramLockRuntime({ statePath: ${JSON.stringify(Paths.resolveTelegramStatePath(agentDir))},
@@ -10764,11 +11062,24 @@ for (const peer of ["legacy", "capable", "status", "abort", "stop", "next", "con
         captureAuthority: () => owner.owns, publishIfOwned: owner.publishStateSectionIfOwned,
       } });
       await store.load(); store.setBotState({ threadMode: "enabled" }); await store.persist();
+      let syncState = {};
+      const provision = Leader.createTelegramBusFollowerTargetProvisioner({
+        topicTargetStore: store, getAllowedUserId: () => ${target.chatId}, getCurrentLeaderEpoch: owner.getOwnedLeaderEpoch,
+        getSyncState: () => syncState, setSyncState: state => { syncState = state; },
+        async callApi(method) { return method === "createForumTopic" ? { message_thread_id: ${target.threadId} } : true; },
+        recordRuntimeEvent() {},
+      });
+      process.on("message", async ({ registration, options }) => {
+        try {
+          const target = ${peer === "unpublished"} ? ${JSON.stringify({ ...target, slot: "A" })} : await provision(registration, options);
+          process.send({ target });
+        } catch (error) { process.send({ error: String(error) }); }
+      });
       const timer = setInterval(() => owner.refresh(), 1000);
       process.on("SIGTERM", () => { clearInterval(timer); owner.release(); process.exit(0); });
       process.stdout.write("READY\\n");
     `;
-    leaderChild = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", leaderSource], { stdio: ["ignore", "pipe", "pipe"] });
+    leaderChild = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", leaderSource], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
     leaderExit = new Promise(resolve => leaderChild!.once("exit", code => resolve(code)));
     await new Promise<void>((resolve, reject) => {
       let output = "", errors = "";
@@ -10793,7 +11104,7 @@ for (const peer of ["legacy", "capable", "status", "abort", "stop", "next", "con
     const journal = Journal.createTelegramUpdateJournalStore({ path, profileName: "default",
       botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:prepared-ports", botId: 123 }) });
     const before = journal.read();
-    const selectedCommand = peer === "legacy" || peer === "capable" ? undefined : { name: peer, target: { chatId: 77, threadId: 42 } };
+    const selectedCommand = peer === "legacy" || peer === "capable" ? undefined : { name: peer === "unpublished" ? "status" : peer, target: { chatId: 77, threadId: 42 } };
     const envelope = { requestId: "activated-save", auth: "fixture-secret", recipientInstanceId: follower.instanceId,
       recipientRegistrationGeneration: follower.registrationGeneration, recipientSessionId: follower.sessionId,
       recipientBindingKey: bindingKey, operationId: "unprepared-operation", sentAtMs: 1, ...(selectedCommand ? { selectedCommand } : {}) };
@@ -10806,9 +11117,13 @@ for (const peer of ["legacy", "capable", "status", "abort", "stop", "next", "con
           : kind === "leader.applyLiveRebind" ? { kind, mode: "apply", sourceUpdateIds: [100] }
             : { kind, mode: "release", sourceUpdateIds: [100] }) } });
       assert.equal(ack?.kind, "bus.ack");
-      const saved = peer !== "legacy" && kind === "leader.prepareLiveRebind";
+      const saved = peer !== "legacy" && peer !== "unpublished" && kind === "leader.prepareLiveRebind";
       assert.equal(ack?.kind === "bus.ack" && ack.ok, saved, JSON.stringify(ack));
-      if (!saved) assert.match(ack?.kind === "bus.ack" ? ack.message ?? "" : "", /capability|authority|operation|binding|released|canonical|retained|context|intent/iu);
+      if (peer === "unpublished" && kind === "leader.prepareLiveRebind") {
+        assert.match(ack?.message ?? "", /append authority is unavailable/iu);
+        break; // No prepared command source exists to send to apply or settle.
+      }
+      if (!saved) assert.match(ack?.message ?? "", /capability|authority|operation|binding|released|canonical|retained|context|intent/iu);
       if (saved) {
         if (selectedCommand) {
           assert.ok(ack?.kind === "bus.ack" && ack.result && typeof ack.result === "object");
@@ -10818,7 +11133,7 @@ for (const peer of ["legacy", "capable", "status", "abort", "stop", "next", "con
         assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [100], "A negotiated production save retains its genuine held original");
       }
     }
-    if (peer === "legacy") assert.deepEqual(journal.read(), before, "Missing peer capability cannot borrow the activated local feature");
+    if (peer === "legacy" || peer === "unpublished") assert.deepEqual(journal.read(), before, "Negotiation and published binding authority are both required to append");
     else assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [100], "Unprepared apply/release cannot consume the saved source");
     assert.deepEqual(registry.get(follower.instanceId)?.target, follower.target);
   } finally {
@@ -13586,11 +13901,19 @@ test(`Production separate OS startup converges through original admission (${art
       const state = Locks.readTelegramRuntimeState(statePath);
       const journalPath = Locks.readTelegramLockJournalPath(state.profiles[selected]?.transport);
       assert.ok(journalPath);
+      const serializeSource = Journal.createTelegramJournalSourceSerialization(
+        () => join(Paths.resolveTelegramRuntimeDir(agentDir), "journals.transaction"),
+      );
       const inspectAbandonment = createTestSourceAbandonmentInspector(Journal, {
         path: journalPath,
         profileName: selected,
         botToken: bot.botToken,
         botId: bot.botId,
+        // Replacing state.json changes the shared root observed by strict journal reads.
+        // Match transport-owned clearance: state guard outside source serialization.
+        withSourceSerialization: operation => Locks.withTelegramRuntimeStateTransaction(
+          statePath, () => serializeSource(operation), { recoverAbandoned: false },
+        ),
       });
       const inject = async (command: string) => {
         await waitForAsyncCondition(async () => (await inspect()).canInject);
@@ -14342,6 +14665,8 @@ test(`Production original registration separates mode publication, IPC and ACK (
     const LockModel: typeof Locks = await import(lockUrl.href);
     const stores: Threads.TelegramTopicTargetStore[] = [], configs: Array<ReturnType<typeof ConfigModel.createTelegramConfigStore>> = [];
     let entered = false, heldCompletions = 0, clockOffset = 0, received = 0, prepared = 0, returned = 0, leaderStarts = 0, leaderReady = false, startupDelayed = false, registrationCalls = 0, issued = 0;
+    let probeIssued = 0, probeReceived = 0, probeConfirmed = 0;
+    const probeAttempts: Array<{ requestId: string; timeoutMs: number }> = [];
     let release!: () => void, receiverEndpoint: string | undefined;
     const gate = new Promise<void>(resolve => { release = resolve; });
     async function hold() { entered = true; await gate; heldCompletions++; }
@@ -14372,7 +14697,21 @@ test(`Production original registration separates mode publication, IPC and ACK (
     } } });
     mock.module(busUrl.href, { namedExports: { ...BusModel,
     sendTelegramBusLocalEnvelope(options: Parameters<typeof BusModel.sendTelegramBusLocalEnvelope>[0]) {
+      if (options.envelope.kind === "bus.probe" && options.envelope.requestId.startsWith("demand-probe:")) {
+        const { requestId } = options.envelope;
+        probeAttempts.push({ requestId, timeoutMs: options.timeoutMs! });
+        assert.equal(probeIssued, 0, "An issued demand probe must not be replayed");
+        assert.equal(registrationCalls, 0, "Preflight precedes effectful registration");
+        return BusModel.sendTelegramBusLocalEnvelope({ ...options, onRequestIssued() {
+          probeIssued++;
+          options.onRequestIssued?.();
+        } }).then(response => {
+          if (response?.kind === "bus.ack" && response.ok && response.requestId === requestId) probeConfirmed++;
+          return response;
+        });
+      }
       if (options.envelope.kind !== "follower.register") return BusModel.sendTelegramBusLocalEnvelope(options);
+      assert.equal(probeConfirmed, 1, "Registration follows the correlated native demand-probe ACK");
       registrationCalls++;
       if (phase.startsWith("connect")) connectCall.resolve(performance.now());
       const issuedCallback = options.onRequestIssued;
@@ -14412,6 +14751,7 @@ test(`Production original registration separates mode publication, IPC and ACK (
           await hold();
         }
       }, async handleEnvelope(request) {
+        if (leaderServer && request.kind === "bus.probe" && request.requestId.startsWith("demand-probe:")) probeReceived++;
         if (!leaderServer || request.kind !== "follower.register") return options.handleEnvelope(request);
         received++;
         const response = await options.handleEnvelope(request);
@@ -14490,7 +14830,7 @@ test(`Production original registration separates mode publication, IPC and ACK (
       }
       following = follower.commands.get("telegram-connect")!.handler(profile ?? "", followerCtx).finally(() => { followerSettled = true; });
       if (phase === "publication") await waitForAsyncCondition(async () => (await events()).some(row => row.details?.phase === "follower-readiness-wait"));
-      if (phase.startsWith("ipc")) await waitForAsyncCondition(async () => (await events()).some(row => row.details?.phase === "follower-register-client-retry"));
+      if (phase.startsWith("ipc")) await waitForCondition(() => probeAttempts.length >= 2);
       if (phase === "ack" || phase === "ack-scope-loss") await waitForCondition(() => prepared === 1 && entered);
       if (phase.startsWith("receiver")) await waitForCondition(() => entered);
       if (phase.startsWith("connect")) {
@@ -14503,7 +14843,7 @@ test(`Production original registration separates mode publication, IPC and ACK (
       }
       checkpoint("producer-held");
       assert.equal(followerSettled, false); assert.equal(heldCompletions, 0, "The actual producer boundary has not drained");
-      assert.equal(registrationCalls, phase === "publication" || phase.startsWith("receiver") ? 0 : 1);
+      assert.equal(registrationCalls, phase === "publication" || phase.startsWith("ipc") || phase.startsWith("receiver") ? 0 : 1);
       assert.equal(issued, phase === "ack" || phase === "ack-scope-loss" ? 1 : 0);
       assert.equal(takeovers, 0); assert.equal(deletes, 0);
       await assert.rejects(follower.tools.get("telegram_message")!.execute("held-phase", { text: "phasefixture held", chat_id: 77, thread_id: 999 }));
@@ -14513,6 +14853,7 @@ test(`Production original registration separates mode publication, IPC and ACK (
         const workspace = ThreadModel.parseTelegramWorkspaceStateSection(Locks.readTelegramRuntimeState(statePath).profiles[profile ?? "default"]?.workspace, profile ?? "default");
         assert.notEqual(workspace?.bot.threadMode, "enabled", "The held persistence has not published capability");
       } else if (phase.startsWith("ipc")) {
+        assert.deepEqual({ probeIssued, probeReceived, probeConfirmed }, { probeIssued: 0, probeReceived: 0, probeConfirmed: 0 });
         assert.equal(leaderStarts, 1); assert.equal(polls, 0); assert.equal(topics, 41); assert.equal(received, 0);
         assert.equal(ThreadModel.parseTelegramWorkspaceStateSection(Locks.readTelegramRuntimeState(statePath).profiles[profile ?? "default"]?.workspace, profile ?? "default")?.bot.threadMode, "enabled");
       } else if (phase.startsWith("connect")) {
@@ -14541,12 +14882,12 @@ test(`Production original registration separates mode publication, IPC and ACK (
       if (phase === "ipc-delayed") {
         await new Promise(resolve => setTimeout(resolve, 1700));
         assert.equal(followerSettled, false, "Original connection waiting outlives the old ten-attempt window without renewing its budget");
-        assert.equal(received, 0); assert.equal(issued, 0); assert.equal(registrationCalls, 1);
+        assert.equal(received, 0); assert.equal(issued, 0); assert.equal(registrationCalls, 0); assert.equal(probeIssued, 0);
       }
       if (phase === "ipc-timeout") {
         clockOffset = 8001;
         await following;
-        assert.equal(received, 0); assert.equal(issued, 0); assert.equal(registrationCalls, 1); assert.equal(topics, 41);
+        assert.equal(received, 0); assert.equal(issued, 0); assert.equal(registrationCalls, 0); assert.equal(topics, 41);
       }
       release(); await connecting; await following;
       checkpoint("commands-returned");
@@ -14558,7 +14899,17 @@ test(`Production original registration separates mode publication, IPC and ACK (
       const receiverRefused = phase.startsWith("receiver-");
       const failed = phase === "ipc-timeout" || phase === "ack-scope-loss" || receiverRefused || phase.startsWith("connect-");
       const noPacket = phase === "ipc-timeout" || receiverRefused || connectUnissued || phase === "connect-reentry";
-      assert.equal(registrationCalls, receiverRefused ? 0 : 1, "Only completed original receiver startup reaches the native client");
+      const preflightCompleted = phase !== "ipc-timeout" && !receiverRefused;
+      const expectedProbes = preflightCompleted ? 1 : 0;
+      assert.deepEqual({ probeIssued, probeReceived, probeConfirmed },
+        { probeIssued: expectedProbes, probeReceived: expectedProbes, probeConfirmed: expectedProbes });
+      assert.equal(registrationCalls, expectedProbes, "Only a confirmed preflight reaches the registration client");
+      assert.equal(new Set(probeAttempts.map(attempt => attempt.requestId)).size, receiverRefused ? 0 : 1);
+      if (phase.startsWith("ipc")) {
+        assert.ok(probeAttempts[0]!.timeoutMs <= 8000);
+        assert.ok(probeAttempts.every((attempt, index) => index === 0 || attempt.timeoutMs < probeAttempts[index - 1]!.timeoutMs),
+          "Pre-issuance connect retries consume the original observation budget");
+      }
       assert.equal(issued, phase === "ipc-timeout" || receiverRefused || connectUnissued ? 0 : 1, "The conservative issuance marker is not proof of a write");
       assert.equal(wireReceipts, noPacket ? 0 : 1);
       assert.equal(received, noPacket ? 0 : 1, "The native leader receives the written request; auth/protocol refusal grants no binding");
@@ -14595,7 +14946,7 @@ test(`Production original registration separates mode publication, IPC and ACK (
         const failure = { version: 1, artifact, profile: profile ?? "default", phase, stage: "before-cleanup", pid: process.pid,
           error: error instanceof Error ? { name: error.name, message: error.message, stack: error.stack } : String(error),
           counters: { entered, followerSettled, heldCompletions, registrationCalls, nativeConnects, nativeWrites, wireReceipts,
-            received, prepared, returned, leaderStarts, leaderReady, startupDelayed, issued, polls, topics, sends, deletes, takeovers } };
+            probeAttempts, probeIssued, probeReceived, probeConfirmed, received, prepared, returned, leaderStarts, leaderReady, startupDelayed, issued, polls, topics, sends, deletes, takeovers } };
         console.log("registration-phases-failure", JSON.stringify(failure));
         const logPath = Paths.resolveTelegramRuntimeLogPath(agentDir);
         const runtimeLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : undefined;
@@ -15080,6 +15431,157 @@ test("Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
   assert.match(promptBlock.text ?? "", /^\[telegram\] hello from telegram$/);
   completed = true;
 });
+
+test("Extension polling stops on equal or lower strictly increasing getUpdates ids without retry, drains accepted work, and blocks restart", async t => {
+  const extension = await getRuntimeTelegramExtension();
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  for (const scenario of [
+    { label: "equal", savedCursor: 20, first: 20, last: 21 },
+    { label: "lower", savedCursor: 20, first: 18, last: 19 },
+  ] as const) {
+    const savedCursor = scenario.savedCursor;
+    const updates = [scenario.first, scenario.last];
+    const botToken = `123:low-cursor-${scenario.label}-${process.pid}`;
+    const sessionId = `low-cursor-${scenario.label}`;
+    const agentDir = await realpath(await mkdtemp(join(tmpdir(), `pt-low-cursor-${scenario.label}-`)));
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const telegramConfig = await createRuntimeTelegramConfigFixture(agentDir);
+    const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
+    const journalPath = Paths.resolveTelegramSessionPollingJournalPath(sessionId, agentDir);
+    const journal = Journal.createTelegramUpdateJournalStore({ path: journalPath, botIdentity });
+    const acceptedText = `accepted before ${scenario.label} cursor anomaly`;
+    const secret = `PRIVATE_CURSOR_${scenario.label}_PAYLOAD`;
+    const dispatched: RuntimeHarnessMessage[] = [];
+    const { handlers, commands, pi } = createRuntimePiHarness({
+      sendUserMessage: (content) => dispatched.push(content),
+    });
+    const ctx = createRuntimeExtensionContext({
+      cwd: `/repo/low-cursor-${scenario.label}`,
+      sessionManager: { getSessionId: () => sessionId },
+    });
+    let getUpdatesCalls = 0, deleteWebhookCalls = 0;
+    const restoreFetch = setTestFetch(async (input, init) => {
+      const method = getRuntimeTelegramApiMethod(input);
+      if (method === "getMe") {
+        return createRuntimeTelegramApiResponse({ id: 123, username: "cursor_fixture_bot", has_topics_enabled: false });
+      }
+      if (method === "deleteWebhook") {
+        deleteWebhookCalls += 1;
+        return createRuntimeTelegramApiResponse(true);
+      }
+      if (method === "setMyCommands") return createRuntimeTelegramApiResponse(true);
+      if (method === "getUpdates") {
+        getUpdatesCalls += 1;
+        assert.equal(getUpdatesCalls, 1, "Low-cursor refusal must never retry getUpdates");
+        assert.equal(parseJsonRequestBody(init)?.offset, savedCursor + 1);
+        return createRuntimeTelegramApiResponse(updates.map(updateId => ({
+          update_id: updateId,
+          message: {
+            message_id: updateId,
+            chat: { id: 77, type: "private" },
+            from: { id: 77, is_bot: false, first_name: "Owner" },
+            text: `${secret}:${updateId}`,
+          },
+        })));
+      }
+      if (method === "sendMessage" || method === "sendRichMessage") {
+        return createRuntimeTelegramApiResponse({ message_id: 500 });
+      }
+      if (method === "sendChatAction") return createRuntimeTelegramApiResponse(true);
+      throw new Error(`Unexpected Telegram API method in low-cursor fixture: ${method}`);
+    });
+    let primaryShutdown = false;
+    let restartHandlers: ReturnType<typeof createRuntimePiHarness>["handlers"] | undefined;
+    let restartCtx: ReturnType<typeof createRuntimeExtensionContext> | undefined;
+    let restartShutdown = false;
+    try {
+      await telegramConfig.write({
+        botToken, botId: 123, allowedUserId: 77, lastUpdateId: 0,
+        threads: { automaticCleanup: false },
+        assistant: { activity: "quiet" },
+      });
+      await writeRuntimeTelegramLocks({});
+      journal.appendBatch([{
+        update_id: savedCursor - 1,
+        message: {
+          message_id: savedCursor - 1,
+          chat: { id: 77, type: "private" },
+          from: { id: 77, is_bot: false, first_name: "Owner" },
+          text: acceptedText,
+        },
+      }], savedCursor);
+      assert.equal(journal.readLowCursorStop(), undefined);
+      extension(pi);
+      await handlers.get("session_start")?.({}, ctx);
+      await commands.get("telegram-connect")?.handler("", ctx);
+      await waitForCondition(() => journal.readLowCursorStop() !== undefined, 5000, t.signal);
+      await waitForCondition(() => dispatched.length === 1 && journal.read().entries.length === 0, 5000, t.signal);
+      assert.equal(getUpdatesCalls, 1);
+      assert.equal(deleteWebhookCalls, 1);
+      const stop = { savedCursor, first: scenario.first, last: scenario.last, count: updates.length };
+      assert.deepEqual(journal.readLowCursorStop(), stop);
+      assert.equal(journal.read().acceptedThroughUpdateId, savedCursor, "Accepted cursor stays at its saved value");
+      assert.match(getRuntimeHarnessMessageText(dispatched[0]!), new RegExp(acceptedText, "u"));
+      assert.equal(JSON.stringify(dispatched).includes(secret), false, "Below-cursor payloads never execute");
+      const logPath = Paths.resolveTelegramRuntimeLogPath(agentDir);
+      await waitForAsyncCondition(async () => {
+        const log = await readFile(logPath, "utf8").catch(() => "");
+        return log.includes('"phase":"low-cursor-stop"') && log.includes('"reason":"cursor-regression"');
+      }, 5000);
+      const log = await readFile(logPath, "utf8");
+      assert.equal(log.includes(secret), false);
+      assert.equal(log.includes(botToken), false);
+      const stopEvent = log.split("\n").filter(Boolean).map(line => JSON.parse(line) as TelegramRuntimeEvent).find(event =>
+        event.category === "polling" && event.details?.phase === "low-cursor-stop" && event.details?.reason === "cursor-regression");
+      assert.ok(stopEvent, "Low-cursor stop publishes an attributable redacted diagnostic");
+      assert.deepEqual({
+        savedCursor: stopEvent.details?.savedCursor,
+        first: stopEvent.details?.first,
+        last: stopEvent.details?.last,
+        count: stopEvent.details?.count,
+      }, stop);
+      const stopPath = Journal.getTelegramUpdateJournalLowCursorStopPath({ path: journalPath, botIdentity });
+      const stopBytes = await readFile(stopPath);
+      await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
+      primaryShutdown = true;
+      assert.deepEqual(await readFile(stopPath), stopBytes, "Shutdown preserves stop evidence");
+      const restartDispatched: RuntimeHarnessMessage[] = [];
+      const restarted = createRuntimePiHarness({ sendUserMessage: (content) => restartDispatched.push(content) });
+      restartHandlers = restarted.handlers;
+      restartCtx = createRuntimeExtensionContext({ cwd: ctx.cwd, sessionManager: { getSessionId: () => sessionId } });
+      extension(restarted.pi);
+      await restartHandlers.get("session_start")?.({}, restartCtx);
+      await restarted.commands.get("telegram-connect")?.handler("", restartCtx);
+      await waitForAsyncCondition(async () => {
+        const text = await readFile(logPath, "utf8").catch(() => "");
+        return text.includes('"phase":"low-cursor-stop"') && text.includes('"reason":"existing-stop"');
+      }, 5000);
+      assert.equal(getUpdatesCalls, 1, "Restart refuses before any getUpdates request");
+      assert.equal(deleteWebhookCalls, 1, "Restart refuses before deleteWebhook");
+      assert.deepEqual(journal.readLowCursorStop(), stop);
+      assert.equal(journal.read().acceptedThroughUpdateId, savedCursor);
+      assert.deepEqual(journal.read().entries, []);
+      assert.deepEqual(restartDispatched, [], "Restart never replays accepted work");
+      await restartHandlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, restartCtx);
+      restartShutdown = true;
+      assert.deepEqual(await readFile(stopPath), stopBytes);
+    } finally {
+      try {
+        if (restartHandlers && restartCtx && !restartShutdown) await restartHandlers.get("session_shutdown")?.({}, restartCtx);
+      } finally {
+        try {
+          if (!primaryShutdown) await handlers.get("session_shutdown")?.({}, ctx);
+        } finally {
+          restoreFetch();
+          await telegramConfig.restore();
+          if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+          else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+          await rm(agentDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        }
+      }
+    }
+  }
+}, 20_000);
 
 for (const scenario of ["acknowledged", "lost-registration-reply"] as const) {
 strictFileTest(`Telegram new gateway composes follower suspension, session registration and predecessor pending adoption (${scenario})`, async () => {
@@ -15909,7 +16411,15 @@ test("Transport takeover hands one live-owned prompt to one exact recipient jour
       sessionGeneration: 1,
       connectedAtMs: Date.now(),
     });
+    const donorContext = "donor-context";
+    let donorRegistration = { context: donorContext, owner: donorOwnerIdentity };
+    let replaceRegistrationBeforeOffer = true;
     const reconcile = Updates.createTelegramQueueHandoffReconciler<string>({
+      captureDonorAuthority(ctx, role) {
+        const captured = donorRegistration;
+        if (role !== "follower" || ctx !== captured.context || captured.owner !== donorOwnerIdentity) return;
+        return () => donorRegistration === captured;
+      },
       ownsDirect: () => false,
       isFollowerRegistered: () => true,
       isBusEnabled: () => true,
@@ -15928,7 +16438,14 @@ test("Transport takeover hands one live-owned prompt to one exact recipient jour
         assert.equal(receipt.journalBindingKey, donorJournalBindingKey);
         return donorLifecycle;
       },
-      createHandoffToken: Journal.createTelegramUpdateQueueHandoffToken,
+      createHandoffToken() {
+        if (replaceRegistrationBeforeOffer) {
+          replaceRegistrationBeforeOffer = false;
+          // Re-register the same owner/session after capture, before the journal offer.
+          donorRegistration = { ...donorRegistration };
+        }
+        return Journal.createTelegramUpdateQueueHandoffToken();
+      },
       createRequestId: () => "transport-handoff:1",
       donorInstanceId,
       async stageThroughFollower(input) {
@@ -16010,7 +16527,13 @@ test("Transport takeover hands one live-owned prompt to one exact recipient jour
         throw error;
       },
     });
-    await reconcile("donor-context");
+    const donorEntries = journal.read().entries;
+    await assert.rejects(reconcile(donorContext), /queue handoff authority is no longer current/);
+    assert.deepEqual(journal.read().entries, donorEntries);
+    assert.equal(donorQueue.getQueuedItems().length, 1);
+    assert.equal(authenticatedHandoffs, 0);
+
+    await reconcile(donorContext);
 
     assert.equal(registry.list().length, 1);
     assert.deepEqual(registry.list()[0]?.target, target);
