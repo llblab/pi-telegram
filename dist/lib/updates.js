@@ -5,6 +5,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { stripCrossTabTelegramReplyContext, } from "./media.js";
 import { withoutTelegramTurnReplyAnchor } from "./turns.js";
 import { isSameTelegramBusFollowerRegistration, } from "./bus.js";
 import { createTelegramUserPairingRuntime, evaluateTelegramSenderAccess, getTelegramAuthorizationState, } from "./config.js";
@@ -5515,9 +5516,9 @@ export function createTelegramUpdateAdmissionWorkerRuntime(deps) {
             // Journal/source evidence remains the original; only the warm released handler projection changes destination.
             const projectTo = (destination) => ({ ...prepared,
                 ...(prepared.message ? { message: prepared.message.message_thread_id === destination.threadId ? { ...prepared.message }
-                        : withoutTelegramTurnReplyAnchor({ ...prepared.message, message_thread_id: destination.threadId, reply_to_message: undefined }) } : {}),
+                        : withoutTelegramTurnReplyAnchor(stripCrossTabTelegramReplyContext({ ...prepared.message, message_thread_id: destination.threadId })) } : {}),
                 ...(prepared.edited_message ? { edited_message: prepared.edited_message.message_thread_id === destination.threadId ? { ...prepared.edited_message }
-                        : withoutTelegramTurnReplyAnchor({ ...prepared.edited_message, message_thread_id: destination.threadId, reply_to_message: undefined }) } : {}),
+                        : withoutTelegramTurnReplyAnchor(stripCrossTabTelegramReplyContext({ ...prepared.edited_message, message_thread_id: destination.threadId })) } : {}),
             });
             const routed = target ? projectTo(target) : prepared;
             try {

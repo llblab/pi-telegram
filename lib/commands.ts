@@ -22,6 +22,7 @@ import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
 import {
   extractFirstTelegramMessageText,
   isTelegramForwardedMessage,
+  stripCrossTabTelegramReplyContext,
   type TelegramMediaMessage,
 } from "./media.ts";
 import type * as Pi from "./pi.ts";
@@ -3633,13 +3634,19 @@ export function createTelegramCommandHandler<
         };
         const sameTarget =
           carrier.message_thread_id === input.message.message_thread_id;
-        const message = carryTelegramUpdateExecutionFence(carrier, {
+        const projected = {
           ...carrier,
           ...input.message,
           pi_telegram_source_update_id: source.updateId,
           ...(template ? { text: template.expanded, caption: undefined } : {}),
-          ...(sameTarget ? {} : { message_id: 0, reply_to_message: undefined }),
-        } as TMessage);
+          ...(sameTarget ? {} : { message_id: 0 }),
+        };
+        const message = carryTelegramUpdateExecutionFence(
+          carrier,
+          (sameTarget
+            ? projected
+            : stripCrossTabTelegramReplyContext(projected)) as TMessage,
+        );
         const completionSha256 = createHash("sha256")
           .update(
             JSON.stringify([

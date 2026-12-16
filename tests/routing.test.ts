@@ -16323,3 +16323,202 @@ test("Opt-in group routing, Guest Mode allowlist attribution, and group UI Kit c
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("Group Mode and Guest Mode surface partial quotes and cross-chat external replies without weakening addressing or peer identity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-quoted-replies-"));
+  try {
+    const store = Config.createTelegramConfigStore({
+      agentDir: dir,
+      configPath: join(dir, "telegram.json"),
+      initialConfig: {
+        profiles: {
+          default: {
+            botToken: "123:quotes",
+            botId: 99,
+            botUsername: "my_bot",
+            allowedUserId: 7,
+            access: {
+              allowUsers: [{ userId: 42, label: "@alice", scope: "all", addedAtMs: 1 }],
+              groups: [{ chatId: -100777, label: "Dev", enabled: true, members: "allowlist" }],
+            },
+          },
+        },
+      },
+    });
+    await store.persist();
+    const downloads: string[] = [];
+    const harness = createRouteHarness({
+      configStore: store,
+      accessControls: Config.createTelegramConfigControls(store),
+      downloadFile: async (fileId, fileName) => {
+        downloads.push(fileId);
+        return `/tmp/${fileName}`;
+      },
+      sendTextReply: async () => 801,
+    });
+    const groupChat = { id: -100777, type: "supergroup", title: "Dev" };
+    const alice = { id: 42, is_bot: false, username: "alice" };
+    const guestChat = { id: 98, type: "private", username: "counterparty" };
+    const owner = { id: 7, is_bot: false, username: "owner" };
+    const runAndRead = async (update: Record<string, unknown>): Promise<string | undefined> => {
+      harness.telegramQueueStore.setQueuedItems([]);
+      await harness.routeRuntime.handleUpdate(update as Parameters<typeof harness.routeRuntime.handleUpdate>[0], { cwd: "/repo" });
+      const turn = harness.telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn | undefined;
+      return turn?.content[0]?.type === "text" ? turn.content[0].text : undefined;
+    };
+
+    const cases: ReadonlyArray<{ label: string; update: Record<string, unknown>; expected?: string }> = [
+      {
+        label: "Group Mode: external_reply originating from bot without @mention does not address bot",
+        update: {
+          message: {
+            message_id: 1, chat: groupChat, from: alice, text: "not mentioning the bot",
+            external_reply: { origin: { type: "user", sender_user: { id: 99, is_bot: true, username: "my_bot" } } },
+            quote: { text: "earlier DM line" },
+          },
+        },
+        expected: undefined,
+      },
+      {
+        label: "Group Mode: reply to bot with partial quote includes [quote] and [reply]",
+        update: {
+          message: {
+            message_id: 2, chat: groupChat, from: alice, text: "expand this point",
+            reply_to_message: { message_id: 1, from: { id: 99, is_bot: true, username: "my_bot" }, text: "Full bot answer containing key sentence" },
+            quote: { text: "key sentence", is_manual: true },
+          },
+        },
+        expected: [
+          "[telegram|group:Dev|from:@alice|trust:allowed] expand this point",
+          "", "[quote|from:@my_bot] key sentence",
+          "", "[reply|from:@my_bot] Full bot answer containing key sentence",
+          "", Turns.TELEGRAM_GROUP_TURN_NOTE,
+          "", Turns.TELEGRAM_ALLOWED_USER_TURN_NOTE,
+        ].join("\n"),
+      },
+      {
+        label: "Group Mode: @mention with external_reply + quote preserves origin and container chat",
+        update: {
+          message: {
+            message_id: 3, chat: groupChat, from: alice, text: "@my_bot verify this",
+            entities: [{ type: "mention", offset: 0, length: 7 }],
+            external_reply: { origin: { type: "user", sender_user: { id: 55, username: "carol" } }, chat: { id: -100888, title: "Announcements" } },
+            quote: { text: "Rollout starts Monday", is_manual: true },
+          },
+        },
+        expected: [
+          "[telegram|group:Dev|from:@alice|trust:allowed] verify this",
+          "", "[quote|from:@carol|chat:Announcements] Rollout starts Monday",
+          "", Turns.TELEGRAM_GROUP_TURN_NOTE,
+          "", Turns.TELEGRAM_ALLOWED_USER_TURN_NOTE,
+        ].join("\n"),
+      },
+      {
+        label: "Guest Mode: partial quote keeps reply context and peer identity",
+        update: {
+          guest_message: {
+            guest_query_id: "gq-quote-1", chat: guestChat, from: owner, text: "@my_bot is 17:00 realistic?",
+            reply_to_message: { message_id: 30, chat: guestChat, from: { id: 98, is_bot: false, username: "counterparty" }, text: "Flight lands at 14:30. Meet at 17:00." },
+            quote: { text: "17:00", is_manual: true },
+          },
+        },
+        expected: [
+          "[telegram|guest:counterparty] @my_bot is 17:00 realistic?",
+          "", "[quote|from:counterparty] 17:00",
+          "", "[reply|from:counterparty] Flight lands at 14:30. Meet at 17:00.",
+          "", TELEGRAM_GUEST_TURN_NOTE,
+        ].join("\n"),
+      },
+      {
+        label: "Guest Mode: external_reply keeps peer identity and skips foreign media downloads",
+        update: {
+          guest_message: {
+            guest_query_id: "gq-ext-1", chat: guestChat, from: owner, text: "@my_bot summarize",
+            external_reply: { origin: { type: "channel", chat: { id: -100999, username: "techfeed" } }, chat: { id: -100999, username: "techfeed" }, photo: [{ file_id: "foreign-guest-photo" }] },
+            quote: { text: "New release ships today", is_manual: true },
+          },
+        },
+        expected: [
+          "[telegram|guest:counterparty] @my_bot summarize",
+          "", "[quote|from:techfeed] New release ships today",
+          "", "[reply|from:techfeed] [photo]",
+          "", TELEGRAM_GUEST_TURN_NOTE,
+        ].join("\n"),
+      },
+      {
+        label: "Guest Mode: attribution-only reply_to_message preserves [reply|from:...] header",
+        update: {
+          guest_message: {
+            guest_query_id: "gq-attr-1", chat: guestChat, from: owner, text: "@my_bot comment on this poll",
+            reply_to_message: { message_id: 31, chat: guestChat, from: { id: 55, is_bot: false, username: "david" }, poll: { question: "Lunch?" } },
+          },
+        },
+        expected: [
+          "[telegram|guest:counterparty] @my_bot comment on this poll",
+          "", "[reply|from:david]",
+          "", TELEGRAM_GUEST_TURN_NOTE,
+        ].join("\n"),
+      },
+    ];
+    for (const testCase of cases) {
+      assert.equal(await runAndRead(testCase.update), testCase.expected, testCase.label);
+    }
+    assert.deepEqual(downloads, []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Threaded Mode All reroute strips same-tab reply/quote while preserving cross-chat external_reply/quote", async () => {
+  for (const mode of ["external-reply", "same-tab-reply"] as const) {
+    await fixture(async (frame) => {
+      const f = await createAllCommandFixture("cancel", frame);
+      f.worker.start({ cwd: "/repo" });
+      await f.worker.waitForDrain();
+      try {
+        f.journal.appendBatch([
+          {
+            update_id: mode === "external-reply" ? 223 : 224,
+            message: {
+              message_id: 22,
+              chat: { id: 7, type: "private" },
+              from: { id: 7, is_bot: false },
+              text: "analyze this quote",
+              ...(mode === "external-reply"
+                ? {
+                    external_reply: {
+                      origin: { type: "channel", chat: { id: -10050, username: "changelog" } },
+                      chat: { id: -10050, username: "changelog" },
+                    },
+                    quote: { text: "Deprecates legacy API", is_manual: true },
+                  }
+                : {
+                    reply_to_message: {
+                      message_id: 21,
+                      from: { id: 99, is_bot: true, username: "mybot" },
+                      text: "Old All message with secret excerpt",
+                    },
+                    quote: { text: "secret excerpt", is_manual: true },
+                  }),
+            },
+          },
+        ]);
+        f.worker.signal();
+        await f.worker.waitForDrain();
+        const root = JSON.parse(f.choosers[0]!.markup).inline_keyboard;
+        await f.click(root[0][0].callback_data);
+        await f.click(f.routeOf(0));
+        const queued = f.harness.telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+        assert.ok(queued);
+        const prompt = (queued.content[0] as { text: string }).text;
+        if (mode === "external-reply") {
+          assert.match(prompt, /\[quote\|from:changelog\] Deprecates legacy API/u);
+        } else {
+          assert.doesNotMatch(prompt, /\[quote|\[reply|secret excerpt/u);
+        }
+      } finally {
+        await f.stop();
+      }
+    });
+  }
+});
