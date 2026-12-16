@@ -731,6 +731,99 @@ test(`Confirmed quit fences actual completion dispatch before SDK calls and uses
 });
 }
 
+test("Queue binding fences follower Thread dispatch with exact Workspace admission", async () => {
+  for (const mode of ["active", "reset", "blocked", "missing", "revoked", "check-error", "send-error", "direct", "classic", "guest"] as const) {
+    const store = Queue.createTelegramQueueStore<string>();
+    const deferredDispatch = Queue.createTelegramDeferredQueueDispatchRuntime<string>();
+    deferredDispatch.bind("ctx");
+    const events: string[] = [];
+    let pending = false;
+    const active = Queue.createTelegramActiveTurnStore();
+    const target = mode === "guest" ? undefined : mode === "classic" ? { chatId: 7 } : { chatId: 7, threadId: 42 };
+    const binding = createTelegramQueueBindingRuntime({
+      store, deferredDispatch, queue: { allocateItemOrder: () => 1 },
+      lifecycle: { isCompactionInProgress: () => false, hasDispatchPending: () => pending },
+      activeTurn: active, transportStamp: { isActive: () => true },
+      admission: { getSettlement: () => undefined, hasPendingQueueMutationForItem: () => false },
+      followerTurnProtection: {
+        ownsDirect: () => mode === "direct",
+        captureRegistrationAuthority(expected) {
+          assert.deepEqual(expected, target);
+          events.push("capture");
+          if (mode === "missing") return;
+          return () => {
+            events.push("check");
+            if (mode === "check-error") throw new Error("Unverifiable publication");
+            return mode !== "revoked";
+          };
+        },
+        getLedger: () => ({
+          acquireActiveTurn(expected) {
+            assert.deepEqual(expected, target);
+            events.push("acquire");
+            return mode === "blocked"
+              ? { kind: "blocked", reason: "retirement-fenced" }
+              : { kind: "acquired", release: () => { events.push("release"); } };
+          },
+        }),
+      },
+      promptDispatch: { startTypingLoop() {}, onPromptDispatchStart() { pending = true; }, onPromptDispatchFailure() { pending = false; } },
+      isIdle: () => true, hasPendingMessages: () => false, updateStatus() {}, sendTextReply: async () => {},
+      sendUserMessage() {
+        events.push("submit");
+        if (mode === "send-error") throw new Error("Submission failed");
+      },
+    });
+    binding.mutation.append({
+      kind: "prompt", chatId: target?.chatId ?? 0, target, replyToMessageId: 1, sourceMessageIds: [1],
+      ...(mode === "guest" ? { surface: "guest", guestQueryId: "guest" } as const : {}),
+      queueOrder: 1, queueLane: "default", laneOrder: 1, queuedAttachments: [],
+      content: [{ type: "text", text: "work" }], historyText: "", statusSummary: "work",
+    }, "ctx");
+    const before = store.getQueuedItems();
+    binding.dispatchNext("ctx");
+    assert.deepEqual(events, {
+      active: ["capture", "acquire", "check", "submit"], reset: ["capture", "acquire", "check", "submit"],
+      blocked: ["capture", "acquire"], missing: ["capture"],
+      revoked: ["capture", "acquire", "check", "release"], "check-error": ["capture", "acquire", "check", "release"],
+      "send-error": ["capture", "acquire", "check", "submit", "release"], direct: ["submit"],
+      classic: ["submit"], guest: ["submit"],
+    }[mode], mode);
+    if (!events.includes("submit")) assert.deepEqual(store.getQueuedItems(), before, mode);
+    if (mode === "active" || mode === "reset") {
+      Queue.handleTelegramAgentStartRuntime({
+        ...store, queuedItems: store.getQueuedItems(), hasPendingDispatch: pending, hasActiveTurn: false,
+        resetToolExecutions() {}, resetPendingModelSwitch() {}, clearDispatchPending() { pending = false; },
+        setFoldQueuedPromptsIntoHistory() {}, setActiveTurn: active.set,
+        createPreviewState() {}, startTypingLoop() {}, updateStatus() {},
+      });
+      const publication = Activity.createTelegramActivityPublicationRuntime();
+      let unblock!: () => void;
+      const earlier = new Promise<void>(resolve => { unblock = resolve; });
+      void publication.enqueue(() => earlier);
+      const end = Queue.createTelegramAgentEndHook({
+        getActiveTurn: active.get, extractAssistant: () => ({ text: "done" }),
+        getFoldQueuedPromptsIntoHistory: () => false, resetRuntimeState: active.clear,
+        reserveActiveTurnDelivery() {
+          const { publish, cancel } = publication.reserve();
+          return { schedule: publish, cancel };
+        },
+        updateStatus() {}, dispatchNextQueuedTelegramTurn() {}, requestDeferredDispatchNextQueuedTelegramTurn() {},
+        clearPreview: async () => {}, setPreviewPendingText() {}, finalizeMarkdownPreview: async () => false,
+        sendMarkdownReply: async () => { events.push("publish"); }, sendTextReply: async () => {}, sendQueuedAttachments: async () => {},
+      });
+      await end({ messages: [] }, "ctx");
+      assert.equal(active.has(), false);
+      assert.equal(events.at(-1), "submit", "Protection survives active-turn reset and an earlier publication");
+      if (mode === "reset") publication.reset();
+      unblock();
+      // Let the old-generation reservation settle even when reset detached its tail.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(events.slice(4), mode === "active" ? ["publish", "release"] : ["release"]);
+    }
+  }
+});
+
 test("Queue binding requires durable handoff for every burst item and fails closed on missing settlement", () => {
   for (const mode of ["success", "missing", "uncompleted", "shutdown"] as const) {
     const store = Queue.createTelegramQueueStore<string>();
@@ -797,11 +890,15 @@ test("Queue binding requires durable handoff for every burst item and fails clos
 });
 
 test("Steer binding commits a whole receipt portfolio once and retains uncertain prefixes", () => {
-  for (const mode of ["success", "partial", "missing", "native", "compaction", "pending", "aborted", "wrong-profile", "mutation", "shutdown"] as const) {
+  for (const mode of ["success", "partial", "missing", "native", "compaction", "pending", "aborted", "wrong-profile", "mutation", "shutdown", "retirement-fenced", "registration-revoked"] as const) {
     const store = Queue.createTelegramQueueStore<string>();
     const deferred = Queue.createTelegramDeferredQueueDispatchRuntime<string>();
     deferred.bind("ctx");
     let calls = 0, normalSends = 0, idle = false, discardAllowed = false;
+    const active = Queue.createTelegramActiveTurnStore();
+    const target = { chatId: 7, threadId: 10 };
+    const protectionEvents: string[] = [];
+    const generation = deferred.getGeneration();
     const committed: number[] = [];
     const receipt1 = Queue.createTelegramQueueAdmissionReceipt({ queueKind: "prompt", scope: "one", sourceUpdateIds: [1, 2] })!;
     const receipt2 = Queue.createTelegramQueueAdmissionReceipt({ queueKind: "prompt", scope: "two", sourceUpdateIds: [3] })!;
@@ -813,6 +910,7 @@ test("Steer binding commits a whole receipt portfolio once and retains uncertain
       },
       onPromptHandedOff(item: TelegramQueueAdmissionItemLike) {
         calls++;
+        assert.deepEqual(protectionEvents, ["capture", "acquire", "check"]);
         assert.deepEqual(item.admissionReceipts, [receipt1, receipt2]);
         assert.strictEqual(item.admissionReceipts![0], receipt1);
         committed.push(1);
@@ -824,7 +922,22 @@ test("Steer binding commits a whole receipt portfolio once and retains uncertain
     const runtime = createTelegramQueueBindingRuntime({ store, deferredDispatch: deferred,
       queue: { allocateItemOrder: () => 4 },
       lifecycle: { isCompactionInProgress: () => mode === "compaction", hasDispatchPending: () => mode === "pending" },
-      activeTurn: { has: () => false }, transportStamp: { isActive: () => mode !== "wrong-profile" },
+      activeTurn: active, transportStamp: { isActive: () => mode !== "wrong-profile" },
+      followerTurnProtection: {
+        ownsDirect: () => false,
+        captureRegistrationAuthority(expected) {
+          assert.deepEqual(expected, target);
+          protectionEvents.push("capture");
+          return () => { protectionEvents.push("check"); return mode !== "registration-revoked"; };
+        },
+        getLedger: () => ({ acquireActiveTurn(expected) {
+          assert.deepEqual(expected, target);
+          protectionEvents.push("acquire");
+          return mode === "retirement-fenced"
+            ? { kind: "blocked", reason: "retirement-fenced" }
+            : { kind: "acquired", release: () => { protectionEvents.push("release"); } };
+        } }),
+      },
       admission: { getSettlement: () => mode === "missing" ? undefined : settlement,
         hasPendingQueueMutationForItem: () => mode === "mutation" },
       promptDispatch: { startTypingLoop: () => assert.fail("Steer cannot start a new Telegram turn"),
@@ -835,7 +948,7 @@ test("Steer binding commits a whole receipt portfolio once and retains uncertain
       updateStatus: () => {}, sendTextReply: async () => undefined, sendUserMessage: () => { normalSends++; },
     });
     for (const [index, receipt] of [receipt1, receipt2].entries()) runtime.mutation.append({
-      kind: "prompt", chatId: 7, target: { chatId: 7, threadId: 10 }, replyToMessageId: index + 1,
+      kind: "prompt", chatId: 7, target, replyToMessageId: index + 1,
       queueOrder: index + 1, queueLane: "steer", laneOrder: index + 1, sourceMessageIds: [index + 1],
       queuedAttachments: [], content: [{ type: "text", text: `steer-${index}` }], historyText: "", statusSummary: "steer",
       admissionReceipts: [receipt],
@@ -844,8 +957,25 @@ test("Steer binding commits a whole receipt portfolio once and retains uncertain
     assert.equal(result?.continue, mode === "success" ? true : undefined, mode);
     assert.equal(calls, mode === "success" || mode === "partial" ? 1 : 0, mode);
     assert.equal(normalSends, 0);
-    if (mode === "success") assert.equal(store.getQueuedItems().length, 0);
-    else assert.equal(store.getQueuedItems().length, 2);
+    assert.equal(active.get(), undefined, "Native Steer does not claim Telegram reply ownership");
+    if (mode === "success") {
+      assert.equal(store.getQueuedItems().length, 0);
+      const entry = result?.entries?.[0];
+      assert.ok(entry?.type === "custom_message");
+      assert.equal(entry.customType, "telegram-steer");
+      assert.deepEqual(entry.details, { boundaryTurnIndex: 1, queueOrders: [1, 2] });
+      deferred.unbind();
+      deferred.bind("replacement");
+      runtime.releaseNativeSteerProtection(deferred.getGeneration());
+      assert.deepEqual(protectionEvents, ["capture", "acquire", "check"]);
+      runtime.releaseNativeSteerProtection(generation);
+      runtime.releaseNativeSteerProtection(generation);
+      assert.deepEqual(protectionEvents, ["capture", "acquire", "check", "release"]);
+    } else assert.equal(store.getQueuedItems().length, 2);
+    if (mode === "retirement-fenced") assert.deepEqual(protectionEvents, ["capture", "acquire"]);
+    if (mode === "registration-revoked" || mode === "partial") {
+      assert.deepEqual(protectionEvents, ["capture", "acquire", "check", "release"]);
+    }
     if (mode === "partial") {
       assert.deepEqual(committed, [1]);
       assert.equal(runtime.onTurnEnd({ turnIndex: 2, outcome: "completed" }, "ctx"), undefined);
@@ -2246,7 +2376,17 @@ test("Lifecycle binding routes native typing, previews, and normalized activity"
     updateStatus: () => {},
     recordRuntimeEvent: () => {},
   } as unknown as Parameters<typeof registerTelegramLifecycleRuntimeHooks>[0];
+  let nativeProtections = 0;
   const steerBinding = createTelegramQueueBindingRuntime({ store: steerStore, deferredDispatch: deferred,
+    followerTurnProtection: {
+      ownsDirect: () => false,
+      captureRegistrationAuthority: () => () => true,
+      getLedger: () => ({ acquireActiveTurn(target) {
+        assert.deepEqual(target, active.target);
+        nativeProtections++;
+        return { kind: "acquired", release: () => { nativeProtections--; } };
+      } }),
+    },
     queue: runtime.queue, lifecycle: runtime.lifecycle, activeTurn: deps.activeTurnRuntime,
     admission: { getSettlement: () => undefined, hasPendingQueueMutationForItem: () => false },
     transportStamp: { isActive: () => true }, isIdle: () => false, hasPendingMessages: () => nativePending,
@@ -2256,6 +2396,8 @@ test("Lifecycle binding routes native typing, previews, and normalized activity"
     sendUserMessage: () => assert.fail("An active packet cannot issue an idle user prompt"), sendTextReply: async () => undefined,
     updateStatus() {} });
   deps.onSteerTurnEnd = steerBinding.onTurnEnd;
+  deps.releaseNativeSteerProtection = steerBinding.releaseNativeSteerProtection;
+  deps.deferredQueueDispatchRuntime = deferred;
   registerTelegramLifecycleRuntimeHooks(deps);
 
   const beforeStart = getRequiredBindingHandler(harness.handlers, "before_agent_start");
@@ -2430,4 +2572,19 @@ test("Lifecycle binding routes native typing, previews, and normalized activity"
   runtime.lifecycle.setDispatchPending(true);
   await getRequiredBindingHandler(harness.handlers, "agent_start")({ type: "agent_start" }, sameContext);
   assert.deepEqual(typingEnsures, [false, true], "Queued handoff replaces the owner before ordinary activity ensures it");
+
+  activeTurn = false;
+  for (const stop of ["agent_settled", "session_shutdown"] as const) {
+    await getRequiredBindingHandler(harness.handlers, "agent_start")({ type: "agent_start" }, steerContext);
+    steerStore.setQueuedItems([{ ...active, queueLane: "steer" }]);
+    const resets = previewResets;
+    const nativeProposal = await boundary({ ...event, result: undefined }, steerContext) as TurnEndEventResult;
+    assert.equal(nativeProposal.continue, true);
+    assert.equal(nativeProposal.entries?.at(-1)?.type, "custom_message");
+    assert.equal(nativeProtections, 1);
+    assert.equal(deps.activeTurnRuntime.get(), undefined);
+    assert.equal(previewResets, resets);
+    await getRequiredBindingHandler(harness.handlers, stop)({ type: stop }, steerContext);
+    assert.equal(nativeProtections, 0, `${stop} releases the native packet's exact protection`);
+  }
 });

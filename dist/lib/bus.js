@@ -53,6 +53,10 @@ export const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF = "queue-handoff-v1";
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
 export const TELEGRAM_BUS_CAPABILITY_QUEUE_STEER = "queue-steer-v1";
 export const TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY = "explicit-connect-recovery-v1";
+/** Optional demand-driven live connection eviction contract; unadvertised until every participant is wired. */
+export const TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION = "live-connection-eviction-v1";
+/** Shared Workspace readers understand the retained non-destructive binding-eviction marker; no write or live eviction grant. */
+export const TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER = "workspace-binding-eviction-reader-v1";
 export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME = "workspace-thread-rename-v1";
 export const TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE = "thread-display-mode-v1";
 export const TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT = "directory-display-format-v1";
@@ -193,6 +197,21 @@ export function hasTelegramBusCapability(identity, capability) {
 export function hasTelegramBusSteerQueueHandoffCapability(identity) {
     return hasTelegramBusCapability(identity, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF) &&
         hasTelegramBusCapability(identity, TELEGRAM_BUS_CAPABILITY_QUEUE_STEER);
+}
+export function hasTelegramBusLiveConnectionEvictionCapability(identity) {
+    return hasTelegramBusCapability(identity, TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION);
+}
+/** Both peers must advertise the optional eviction contract; one-sided or absent support refuses. */
+export function supportsTelegramBusLiveConnectionEviction(local, remote) {
+    return hasTelegramBusSharedCapabilities(local, remote, [
+        TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
+    ]);
+}
+/** All current live readers (local and every registered follower) must understand the eviction marker before its first write. */
+export function hasTelegramBusBindingEvictionReaderCompatibility(local, followers) {
+    return hasTelegramBusCapability(local, TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER) &&
+        followers.every(follower => Boolean(follower.registrationGeneration) &&
+            hasTelegramBusCapability(follower.protocol, TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER));
 }
 /** Both peers advertise every required capability over a compatible protocol; reads only the two identities. */
 export function hasTelegramBusSharedCapabilities(local, remote, required) {
@@ -1012,6 +1031,38 @@ export function createTelegramBusForeignOwnedUpdateForwarder(deps) {
                 ownership,
                 delivery: envelope.delivery,
             });
+        }
+        if (deps.validateForwardOwnership && !deps.validateForwardOwnership(ownership))
+            return reject({
+                status: "retryable",
+                failureClass: "recipient-ownership-stale",
+                message: "Telegram follower ownership changed before forwarding acceptance.",
+                envelopeKind: envelope.kind,
+                ownership,
+                delivery: envelope.delivery,
+            });
+        const observe = deps.onAcceptedActivity;
+        if (observe) {
+            // ACKs carry no observation clock. The exact key survives leader replacement;
+            // sourceUpdateId orders input only within a proven common source sequence epoch.
+            const evidence = { ...envelope.delivery };
+            const report = (error) => {
+                try {
+                    deps.recordRuntimeEvent?.("bus", error, {
+                        phase: "foreign-update-forward-accepted-activity-failed",
+                        recipientInstanceId: ownership.instanceId,
+                        deliveryId: envelope.delivery.deliveryId,
+                        sourceUpdateId: envelope.delivery.sourceUpdateId,
+                    });
+                }
+                catch { /* Diagnostics cannot affect accepted custody. */ }
+            };
+            try {
+                void Promise.resolve(observe(ownership, evidence)).catch(report);
+            }
+            catch (error) {
+                report(error);
+            }
         }
         return { status: "accepted", delivery: envelope.delivery };
     };
@@ -2110,6 +2161,19 @@ export function createTelegramBusFollowerRegistry() {
             };
             return current() ? current : undefined;
         },
+        captureWorkspaceBindingEvictionReaderCompatibility(local) {
+            const born = membership, protocol = structuredClone(local);
+            const keys = ["captureWorkspaceBindingEvictionReaderCompatibility", "list", "get", "register", "remove", "clear", "pruneStale"];
+            const methods = keys.map(key => registry[key]);
+            let lost = false;
+            if (!hasTelegramBusBindingEvictionReaderCompatibility(protocol, [...followers.values()]))
+                return undefined;
+            const current = () => {
+                lost ||= membership !== born || !isDeepStrictEqual(local, protocol) || keys.some((key, index) => registry[key] !== methods[index]);
+                return !lost;
+            };
+            return current() ? current : undefined;
+        },
         captureRegistration(instanceId, generation) {
             const owned = followers.get(instanceId);
             return owned?.registrationGeneration === generation ? captureLifetime(owned) : undefined;
@@ -2259,10 +2323,19 @@ function parseRegisterEnvelope(value, requestId, kind) {
     if (value.recoverConnection !== undefined &&
         (kind !== "follower.register" || value.recoverConnection !== true))
         return undefined;
+    if (value.demandNewConnection !== undefined &&
+        (kind !== "follower.register" || value.demandNewConnection !== true))
+        return undefined;
     const registration = parseRegistration(value.registration);
-    return registration ? { kind, requestId, registration,
+    if (!registration)
+        return undefined;
+    if (value.demandNewConnection === true &&
+        !hasTelegramBusLiveConnectionEvictionCapability(registration.protocol))
+        return undefined;
+    return { kind, requestId, registration,
         ...(kind === "follower.register" && value.recoverConnection === true ? { recoverConnection: true } : {}),
-    } : undefined;
+        ...(kind === "follower.register" && value.demandNewConnection === true ? { demandNewConnection: true } : {}),
+    };
 }
 function parseFollowerPresenceEnvelope(value, requestId, kind) {
     return typeof value.instanceId === "string" &&

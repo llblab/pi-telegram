@@ -242,12 +242,38 @@ function getTelegramQueueLaneRank(lane) {
 function isPendingTelegramTurn(item) {
     return item.kind === "prompt";
 }
+const pendingTurnProtections = new WeakMap();
+const activeTurnProtections = new WeakMap();
+function takeTurnProtection(owners, turn) {
+    const protection = owners.get(turn);
+    owners.delete(turn);
+    return protection;
+}
+function createTurnProtection(release) {
+    let references = 0;
+    const retain = () => {
+        references++;
+        let held = true;
+        return () => {
+            if (!held)
+                return;
+            held = false;
+            if (--references === 0)
+                release();
+        };
+    };
+    return { retain, release: retain() };
+}
 export function createTelegramQueueStore(initialItems = []) {
     let queuedItems = initialItems;
     return {
         getQueuedItems: () => queuedItems,
         setQueuedItems: (items) => {
+            const previousHead = queuedItems[0];
             queuedItems = items;
+            if (previousHead?.kind === "prompt" && pendingTurnProtections.has(previousHead) && !items.includes(previousHead)) {
+                takeTurnProtection(pendingTurnProtections, previousHead)?.release();
+            }
         },
         hasQueuedItems: () => queuedItems.length > 0,
     };
@@ -303,10 +329,19 @@ export function createTelegramActiveTurnStore() {
         get: () => activeTurn,
         has: () => !!activeTurn,
         set: (turn) => {
+            const previous = activeTurn;
             activeTurn = { ...turn };
+            const protection = takeTurnProtection(activeTurnProtections, turn);
+            if (protection)
+                activeTurnProtections.set(activeTurn, protection);
+            if (previous)
+                takeTurnProtection(activeTurnProtections, previous)?.release();
         },
         clear: () => {
+            const previous = activeTurn;
             activeTurn = undefined;
+            if (previous)
+                takeTurnProtection(activeTurnProtections, previous)?.release();
         },
         markNextAbortAnnouncement: () => {
             if (!activeTurn)
@@ -902,6 +937,7 @@ function isSameTelegramPromptNamespace(left, right) {
 }
 /** One publication attempt; journal ACK is source disposition, never SDK/model-use confirmation. */
 export function createTelegramSteerBoundaryRuntime(deps) {
+    const nativeProtections = new Map();
     const updateStatus = (ctx) => {
         try {
             if (deps.isContextCurrent(ctx))
@@ -923,9 +959,28 @@ export function createTelegramSteerBoundaryRuntime(deps) {
         catch { /* Diagnostics cannot replay input. */ }
         updateStatus(ctx);
     };
+    const releaseProtection = (release) => {
+        try {
+            release();
+        }
+        catch (error) {
+            try {
+                deps.recordRuntimeEvent?.("queue", error, { phase: "steer-protection-release" });
+            }
+            catch { /* Continue releasing other targets. */ }
+        }
+    };
     return {
+        // Settlement and teardown must pass the generation they own, not look up its replacement.
+        releaseNativeSteerProtection(generation) {
+            const protections = nativeProtections.get(generation);
+            nativeProtections.delete(generation);
+            for (const release of protections?.values() ?? [])
+                releaseProtection(release);
+        },
         onTurnEnd(event, ctx) {
             const generation = deps.getGeneration();
+            let releaseUnpublished;
             const current = () => deps.isContextCurrent(ctx) && generation === deps.getGeneration();
             const blocked = () => !current() || event.outcome !== "completed" || deps.isBlocked(ctx);
             try {
@@ -959,9 +1014,20 @@ export function createTelegramSteerBoundaryRuntime(deps) {
                         type: "custom_message", customType: "telegram-steer", content, display: true,
                         details: { boundaryTurnIndex: event.turnIndex, queueOrders: packet.map(item => item.queueOrder) },
                     };
-                    if (packet.some(item => !ready(item)) ||
-                        packet.some(item => !deps.getQueuedItems().includes(item)) || blocked())
+                    const active = deps.getActiveTurn();
+                    const canCommit = () => !packet.some(item => !ready(item) || !deps.getQueuedItems().includes(item)) &&
+                        !blocked() && deps.getActiveTurn() === active;
+                    if (!canCommit())
                         return;
+                    const first = packet[0];
+                    const target = first.target ?? { chatId: first.chatId };
+                    const protectionKey = JSON.stringify([target.chatId, target.threadId,
+                        first.transportStamp?.profile, first.transportStamp?.generation]);
+                    if (!active && deps.acquireActiveTurnProtection && !nativeProtections.get(generation)?.has(protectionKey)) {
+                        releaseUnpublished = deps.acquireActiveTurnProtection({ ...target });
+                        if (!canCommit())
+                            return;
+                    }
                     // Keep the same Queue objects/receipts: a refused prefix cannot become a new attempt.
                     for (const item of packet)
                         item.steerAttempted = true;
@@ -977,15 +1043,26 @@ export function createTelegramSteerBoundaryRuntime(deps) {
                     const selected = new Set(packet);
                     deps.setQueuedItems(deps.getQueuedItems().filter(item => !selected.has(item)));
                     updateStatus(ctx);
-                    if (!current() || deps.isBlocked(ctx)) {
+                    if (!current() || deps.isBlocked(ctx) || deps.getActiveTurn() !== active) {
                         report(new Error("Steer publication was refused after source disposition."), "steer-publication-refused", ctx);
                         return;
+                    }
+                    if (releaseUnpublished) {
+                        let protections = nativeProtections.get(generation);
+                        if (!protections)
+                            nativeProtections.set(generation, protections = new Map());
+                        protections.set(protectionKey, releaseUnpublished);
+                        releaseUnpublished = undefined;
                     }
                     return { entries: [draft], continue: true };
                 }
             }
             catch (error) {
                 report(error, "steer-attempt-failed", ctx);
+            }
+            finally {
+                if (releaseUnpublished)
+                    releaseProtection(releaseUnpublished);
             }
             return undefined;
         },
@@ -1052,12 +1129,31 @@ export function handleTelegramAgentStartRuntime(deps) {
     if (startPlan.shouldClearAbortHistory) {
         deps.setFoldQueuedPromptsIntoHistory(false);
     }
-    deps.setQueuedItems(startPlan.remainingItems);
-    if (startPlan.shouldClearDispatchPending)
-        deps.clearDispatchPending();
+    const pendingHead = deps.queuedItems[0];
+    const protection = startPlan.shouldClearDispatchPending && pendingHead?.kind === "prompt"
+        ? takeTurnProtection(pendingTurnProtections, pendingHead)
+        : undefined;
+    let transferred = false;
+    try {
+        deps.setQueuedItems(startPlan.remainingItems);
+        if (startPlan.shouldClearDispatchPending)
+            deps.clearDispatchPending();
+        if (startPlan.activeTurn) {
+            if (protection)
+                activeTurnProtections.set(startPlan.activeTurn, protection);
+            deps.setActiveTurn(startPlan.activeTurn);
+            transferred = true;
+        }
+    }
+    finally {
+        if (!transferred && protection) {
+            if (startPlan.activeTurn)
+                activeTurnProtections.delete(startPlan.activeTurn);
+            protection.release();
+        }
+    }
     if (startPlan.activeTurn) {
         const activeTurn = startPlan.activeTurn;
-        deps.setActiveTurn(activeTurn);
         try {
             deps.onPromptHandedOff?.(activeTurn);
         }
@@ -1242,6 +1338,8 @@ export function createTelegramAgentEndHook(deps) {
             ? deps.reserveActiveTurnDelivery?.()
             : undefined;
         const scheduleDelivery = reservation?.schedule ?? deps.scheduleActiveTurnDelivery;
+        const protection = turn && activeTurnProtections.get(turn);
+        const releaseEndProtection = protection?.retain();
         try {
             await deps.loadConfig?.();
             if (deps.isSessionActive?.(ctx) === false ||
@@ -1261,11 +1359,27 @@ export function createTelegramAgentEndHook(deps) {
                     deps.requestDeferredDispatchNextQueuedTelegramTurn(deps.dispatchNextQueuedTelegramTurn);
                 },
                 scheduleActiveTurnDelivery: scheduleDelivery
-                    ? (task) => scheduleDelivery(async () => {
-                        if (deps.isSessionActive?.(ctx) === false)
-                            return;
-                        await task();
-                    })
+                    ? (task) => {
+                        const releasePublication = protection?.retain();
+                        try {
+                            const settlement = scheduleDelivery(async () => {
+                                try {
+                                    if (deps.isSessionActive?.(ctx) !== false)
+                                        await task();
+                                }
+                                finally {
+                                    releasePublication?.();
+                                }
+                            });
+                            // A generation reset can skip the task altogether.
+                            if (settlement && releasePublication)
+                                void settlement.then(releasePublication, releasePublication);
+                        }
+                        catch (error) {
+                            releasePublication?.();
+                            throw error;
+                        }
+                    }
                     : undefined,
                 preparePreviewDelivery: deps.preparePreviewDelivery,
                 preparePreviewClear: deps.preparePreviewClear,
@@ -1290,7 +1404,12 @@ export function createTelegramAgentEndHook(deps) {
             });
         }
         finally {
-            reservation?.cancel();
+            try {
+                reservation?.cancel();
+            }
+            finally {
+                releaseEndProtection?.();
+            }
         }
     };
 }
@@ -2326,6 +2445,7 @@ export function createTelegramQueueDispatchRuntime(deps) {
         sendUserMessage: deps.sendUserMessage,
         onPromptDispatchFailure: deps.onPromptDispatchFailure,
         reconcileNextDispatchAnnouncementReplyOwnership: deps.reconcileNextDispatchAnnouncementReplyOwnership,
+        acquireActiveTurnProtection: deps.acquireActiveTurnProtection,
         steerDispatch: deps.steerDispatch,
         isQueueItemTransportActive: deps.isQueueItemTransportActive,
         hasPendingInboundQueueMutationForItem: deps.hasPendingInboundQueueMutationForItem,
@@ -2511,6 +2631,58 @@ export function createTelegramQueueDispatchController(deps) {
                 return true;
             };
             const executePlan = () => {
+                const prompt = dispatchPlan.kind === "prompt" || dispatchPlan.kind === "steer" ? dispatchPlan.item : undefined;
+                let protection;
+                if (prompt && deps.acquireActiveTurnProtection) {
+                    if (pendingTurnProtections.has(prompt))
+                        return;
+                    try {
+                        const release = deps.acquireActiveTurnProtection({ ...(prompt.target ?? { chatId: prompt.chatId }) });
+                        if (release)
+                            protection = createTurnProtection(() => {
+                                try {
+                                    release();
+                                }
+                                catch (error) {
+                                    try {
+                                        deps.recordRuntimeEvent?.("dispatch", error, { phase: "active-turn-protection-release" });
+                                    }
+                                    catch { /* Diagnostics cannot change the disposition of native work. */ }
+                                }
+                            });
+                    }
+                    catch (error) {
+                        deps.recordRuntimeEvent?.("dispatch", error, { phase: "active-turn-protection-acquire" });
+                        deps.updateStatus(ctx);
+                        return;
+                    }
+                }
+                let handedOff = false;
+                const submit = (...args) => {
+                    if (!prompt || !protection)
+                        return deps.sendUserMessage(...args);
+                    pendingTurnProtections.set(prompt, protection);
+                    handedOff = true;
+                    try {
+                        deps.sendUserMessage(...args);
+                    }
+                    catch (error) {
+                        // A synchronous agent_start, if already observed, owns the handle now.
+                        if (pendingTurnProtections.get(prompt) === protection) {
+                            takeTurnProtection(pendingTurnProtections, prompt)?.release();
+                        }
+                        throw error;
+                    }
+                };
+                try {
+                    executeProtectedPlan(submit);
+                }
+                finally {
+                    if (!handedOff)
+                        protection?.release();
+                }
+            };
+            const executeProtectedPlan = (submit) => {
                 if (!commitDispatchPlan())
                     return;
                 if (dispatchPlan.kind === "steer") {
@@ -2557,7 +2729,7 @@ export function createTelegramQueueDispatchController(deps) {
                             refuse("Steer packet authority changed before submission.");
                             return;
                         }
-                        deps.sendUserMessage(content);
+                        submit(content);
                     }
                     catch (error) {
                         refuse(getTelegramQueueErrorMessage(error));
@@ -2605,7 +2777,7 @@ export function createTelegramQueueDispatchController(deps) {
                     commitPromptDispatch: deps.commitPromptDispatch
                         ? (item) => deps.commitPromptDispatch(item, ctx)
                         : undefined,
-                    sendUserMessage: deps.sendUserMessage,
+                    sendUserMessage: submit,
                     onPromptDispatchFailure: (message) => {
                         deps.onPromptDispatchFailure(ctx, message);
                     },

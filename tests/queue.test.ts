@@ -638,6 +638,7 @@ test("Steer boundary publishes one whole packet without consuming active reply o
   const runtime = createTelegramSteerBoundaryRuntime({ ...store, getGeneration: () => 1,
     isContextCurrent: () => true, isBlocked: () => false, isItemCurrent: () => true,
     isItemReady: () => true, getActiveTurn: () => active, updateStatus: () => {}, discardItem: () => true,
+    acquireActiveTurnProtection: () => assert.fail("Telegram active turn already owns its protection"),
     commitPacket(items) {
       commits++;
       assert.deepEqual(items, [first, second]);
@@ -660,16 +661,67 @@ test("Steer boundary publishes one whole packet without consuming active reply o
   assert.equal(commits, 1);
 });
 
+test("Native Steer protects the target before settlement and releases only the captured generation", () => {
+  for (const releaseOldFirst of [true, false]) {
+    const target = { chatId: 8, threadId: 10 };
+    const makeTurn = () => createQueueTestPromptTurn({ chatId: target.chatId, target, queueLane: "steer" });
+    const first = makeTurn();
+    const store = createTelegramQueueStore([first]);
+    const live = new Set<number>();
+    const releases: number[] = [];
+    let generation = 1, commits = 0, refused = true;
+    const runtime = createTelegramSteerBoundaryRuntime({ ...store, getGeneration: () => generation,
+      isContextCurrent: () => true, isBlocked: () => false, isItemCurrent: () => true,
+      isItemReady: () => true, getActiveTurn: () => undefined, updateStatus: () => {}, discardItem: () => true,
+      acquireActiveTurnProtection(requested) {
+        assert.deepEqual(requested, target);
+        if (refused) throw new Error("Workspace admission refused");
+        const acquired = generation;
+        assert.ok(!live.has(acquired), "do not acquire a second lease for this native run and target");
+        live.add(acquired);
+        return () => { assert.ok(live.delete(acquired)); releases.push(acquired); };
+      },
+      commitPacket() { assert.ok(live.has(generation)); commits++; return true; },
+    });
+    const step = () => runtime.onTurnEnd({ turnIndex: commits, outcome: "completed" }, "ctx");
+    assert.equal(step(), undefined);
+    assert.strictEqual(store.getQueuedItems()[0], first);
+    assert.equal(first.steerAttempted, undefined);
+    assert.equal(commits, 0);
+    refused = false;
+    assert.equal(step()?.continue, true);
+    assert.equal(step(), undefined); // Local work alone does not acquire a lease.
+    store.setQueuedItems([makeTurn()]);
+    assert.equal(step()?.continue, true);
+    if (releaseOldFirst) runtime.releaseNativeSteerProtection(1);
+    generation++;
+    store.setQueuedItems([makeTurn()]);
+    assert.equal(step()?.continue, true);
+    runtime.releaseNativeSteerProtection(1);
+    runtime.releaseNativeSteerProtection(1);
+    assert.deepEqual([...live], [2]);
+    runtime.releaseNativeSteerProtection(2);
+    runtime.releaseNativeSteerProtection(2);
+    assert.deepEqual(releases, [1, 2]);
+    assert.equal(commits, 3);
+  }
+});
+
 test("Steer boundary withholds blocked or stale work before any source disposition", () => {
-  for (const mode of ["blocked", "stale", "aborted", "error", "changed-during-read", "wrong-active-target"] as const) {
+  for (const mode of ["blocked", "stale", "aborted", "error", "changed-during-read", "changed-during-acquire", "wrong-active-target"] as const) {
     const turn = createQueueTestPromptTurn({ queueLane: "steer" });
     const store = createTelegramQueueStore([turn]);
-    let generation = 1, reads = 0;
+    let generation = 1, reads = 0, releases = 0;
     const runtime = createTelegramSteerBoundaryRuntime({ ...store, getGeneration: () => generation,
       isContextCurrent: () => mode !== "stale", isBlocked: () => mode === "blocked",
       isItemCurrent: () => true,
       isItemReady: () => { if (mode === "changed-during-read" && ++reads === 1) generation++; return true; },
       getActiveTurn: () => mode === "wrong-active-target" ? createQueueTestPromptTurn({ chatId: 9 }) : undefined,
+      acquireActiveTurnProtection: () => {
+        assert.equal(mode, "changed-during-acquire");
+        generation++;
+        return () => { releases++; };
+      },
       updateStatus: () => {}, discardItem: () => { assert.fail("no discard"); },
       commitPacket: () => { assert.fail("no commit"); },
     });
@@ -677,6 +729,7 @@ test("Steer boundary withholds blocked or stale work before any source dispositi
     assert.equal(runtime.onTurnEnd({ turnIndex: 1, outcome }, "ctx"), undefined, mode);
     assert.equal(turn.steerAttempted, undefined, mode);
     assert.strictEqual(store.getQueuedItems()[0], turn);
+    assert.equal(releases, mode === "changed-during-acquire" ? 1 : 0);
   }
 });
 
@@ -685,11 +738,12 @@ test("Steer partial or failed settlement freezes exact objects and cannot replay
     const first = createQueueTestPromptTurn({ queueLane: "steer", queueOrder: 1, laneOrder: 1 });
     const second = createQueueTestPromptTurn({ queueLane: "steer", queueOrder: 2, laneOrder: 2 });
     const store = createTelegramQueueStore([first, second]);
-    let generation = 1, commits = 0, sourceCurrent = true;
+    let generation = 1, commits = 0, releases = 0, sourceCurrent = true;
     let active: PendingTelegramTurn | undefined;
     const runtime = createTelegramSteerBoundaryRuntime({ ...store, getGeneration: () => generation,
       isContextCurrent: () => true, isBlocked: () => false, isItemCurrent: () => sourceCurrent,
       isItemReady: () => true, getActiveTurn: () => active, updateStatus: () => {}, discardItem: () => true,
+      acquireActiveTurnProtection: () => () => { releases++; },
       commitPacket: () => {
         commits++;
         if (mode === "throw") throw new Error("settlement failed");
@@ -702,6 +756,8 @@ test("Steer partial or failed settlement freezes exact objects and cannot replay
     });
     assert.equal(runtime.onTurnEnd({ turnIndex: 1, outcome: "completed" }, "ctx"), undefined, mode);
     assert.ok(first.steerAttempted && second.steerAttempted);
+    runtime.releaseNativeSteerProtection(1);
+    assert.equal(releases, 1);
     assert.equal(runtime.onTurnEnd({ turnIndex: 2, outcome: "completed" }, "ctx"), undefined, mode);
     assert.equal(commits, 1);
     assert.equal(createTelegramQueueItemCountGetter(store)(), 0);
@@ -6704,6 +6760,128 @@ test("Queue dispatch scopes unresolved reaction dependencies to the governed ite
     "send",
   ]);
 });
+
+test("Active-turn protection refuses before native dispatch or idle Steer receipt settlement", () => {
+  for (const queueLane of ["default", "steer"] as const) {
+    const target = { chatId: 7, threadId: 12 };
+    const prompt = createQueueTestPromptTurn({ queueLane, chatId: target.chatId, target });
+    const store = createTelegramQueueStore<string>([prompt]);
+    let refuse = true;
+    const events: string[] = [];
+    const settle = () => { events.push("settle"); return true; };
+    const dispatch = createTelegramQueueDispatchController<string>({ ...store,
+      canDispatch: () => true, updateStatus: () => {}, sendTextReply: async () => {},
+      acquireActiveTurnProtection: (requested) => {
+        assert.deepEqual(requested, target);
+        if (refuse) throw Error("retirement fenced");
+        events.push("acquire");
+        return () => { events.push("release"); };
+      },
+      steerDispatch: { commitPacket: settle }, commitPromptDispatch: settle,
+      onPromptDispatchStart: () => { events.push("start"); },
+      onPromptDispatchFailure: () => { events.push("failed"); },
+      sendUserMessage: () => { events.push("send"); throw Error("native refusal"); },
+    });
+    dispatch.dispatchNext("ctx");
+    assert.deepEqual(events, []);
+    assert.deepEqual(store.getQueuedItems(), [prompt]);
+    assert.equal(prompt.steerAttempted, undefined);
+    refuse = false;
+    dispatch.dispatchNext("ctx");
+    assert.deepEqual(events, queueLane === "steer"
+      ? ["acquire", "settle", "start", "send", "release", "failed"]
+      : ["acquire", "start", "settle", "send", "release", "failed"]);
+  }
+});
+
+for (const outcome of ["aborted", "retry-error", "skipped-publication"] as const) {
+  test(`Active-turn protection survives ${outcome} and overlapping ownership`, async () => {
+    const target = { chatId: 7, threadId: 12 };
+    const first = createQueueTestPromptTurn({ queueLane: "steer", chatId: target.chatId, target });
+    const second = createQueueTestPromptTurn({ chatId: target.chatId, target });
+    const store = createTelegramQueueStore<string>([first, second]);
+    const active = createTelegramActiveTurnStore();
+    const live = new Set<number>();
+    let next = 0;
+    let pending = false;
+    const start = () => handleTelegramAgentStartRuntime({
+      queuedItems: store.getQueuedItems(), hasPendingDispatch: pending, hasActiveTurn: active.has(),
+      setQueuedItems: store.setQueuedItems, setActiveTurn: active.set,
+      clearDispatchPending: () => { pending = false; },
+      resetToolExecutions: () => {}, resetPendingModelSwitch: () => {},
+      setFoldQueuedPromptsIntoHistory: () => {}, createPreviewState: () => {},
+      startTypingLoop: () => {}, updateStatus: () => {},
+    });
+    let submissions = 0;
+    const dispatch = createTelegramQueueDispatchController<string>({ ...store,
+      canDispatch: () => !pending && !active.has(), updateStatus: () => {}, sendTextReply: async () => {},
+      acquireActiveTurnProtection: () => {
+        const handle = ++next;
+        live.add(handle);
+        return () => { assert.ok(live.delete(handle)); };
+      },
+      steerDispatch: { commitPacket: () => true },
+      onPromptDispatchStart: () => { pending = true; },
+      onPromptDispatchFailure: () => assert.fail("No dispatch failure expected"),
+      sendUserMessage: () => { submissions++; },
+    });
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    let publication: Promise<void> | undefined;
+    let deliveryCalls = 0;
+    const deliver = async () => {
+      deliveryCalls++;
+      await gate;
+      if (outcome === "retry-error") throw Error("delivery failed");
+    };
+    const hooks = createTelegramAgentLifecycleHooks<PendingTelegramTurn, string, string>({
+      getQueuedItems: store.getQueuedItems, hasPendingDispatch: () => pending, hasActiveTurn: active.has,
+      setQueuedItems: store.setQueuedItems, setActiveTurn: active.set, setAbortHandler: () => {},
+      clearDispatchPending: () => { pending = false; }, resetToolExecutions: () => {},
+      resetPendingModelSwitch: () => {}, setFoldQueuedPromptsIntoHistory: () => {},
+      createPreviewState: () => {}, startTypingLoop: () => {},
+      getActiveToolExecutions: () => 0, setActiveToolExecutions: () => {}, triggerPendingModelSwitchAbort: () => {},
+      getActiveTurn: active.get, extractAssistant: ([stopReason]) => ({ stopReason, text: "answer" }),
+      getFoldQueuedPromptsIntoHistory: () => false, resetRuntimeState: active.clear, updateStatus: () => {},
+      dispatchNextQueuedTelegramTurn: () => {}, requestDeferredDispatchNextQueuedTelegramTurn: () => {},
+      scheduleActiveTurnDelivery: (task) => {
+        publication = outcome === "skipped-publication" ? gate : task();
+        return publication;
+      },
+      clearPreview: async () => {}, setPreviewPendingText: () => {}, finalizeMarkdownPreview: async () => false,
+      sendMarkdownReply: deliver, sendTextReply: deliver, sendQueuedAttachments: async () => {},
+    });
+    start(); // A native start with no Telegram submission claims nothing.
+    assert.equal(active.has(), false);
+    assert.equal(next, 0);
+    dispatch.dispatchNext("ctx");
+    dispatch.dispatchNext("ctx");
+    assert.equal(submissions, 1);
+    assert.deepEqual([...live], [1]);
+    start();
+    assert.deepEqual([...live], [1]);
+    if (outcome === "aborted") active.markNextAbortAnnouncement();
+    await hooks.onAgentEnd({ messages: [outcome === "aborted" ? "aborted" : outcome === "retry-error" ? "error" : "stop"] }, "ctx");
+    if (outcome === "retry-error") {
+      assert.equal(publication, undefined);
+      assert.ok(active.has());
+      assert.deepEqual([...live], [1]);
+      await hooks.onAgentSettled({}, "ctx");
+    }
+    assert.ok(publication);
+    assert.equal(active.has(), false);
+    dispatch.dispatchNext("ctx");
+    start();
+    assert.deepEqual([...live], [1, 2]);
+    finish();
+    if (outcome === "retry-error") await assert.rejects(publication, /delivery failed/);
+    else await publication;
+    assert.equal(deliveryCalls, outcome === "skipped-publication" ? 0 : 1);
+    assert.deepEqual([...live], [2]);
+    active.clear();
+    assert.equal(live.size, 0);
+  });
+}
 
 test("Queue dispatch runtime binds readiness guards to dispatch controller", () => {
   const events: string[] = [];

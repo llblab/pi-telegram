@@ -30,6 +30,7 @@ import {
   createTelegramThreadCapabilityStateRuntime,
   type TelegramThreadCapabilityState,
   type TelegramPollingFirstObservation,
+  type TelegramPollingLowCursorStopInput,
   type TelegramPollLoopDeps,
   createTelegramThreadTargetObservationBinding,
   cutOverTelegramPollingCursor,
@@ -48,9 +49,13 @@ import {
   TELEGRAM_GET_UPDATES_CONFLICT_STOP_LIMIT,
   TelegramPersistentGetUpdatesConflictError,
   TelegramGetUpdatesTimeoutError,
+  TelegramPollingBatchCursorRegressionError,
+  TelegramPollingBatchStaleCursorError,
   TelegramPollingBatchValidationError,
   TelegramPollingCursorBootstrapError,
+  TelegramPollingLowCursorStopError,
 } from "../lib/polling.ts";
+import * as Journal from "../lib/journal.ts";
 import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
 import { createTelegramFailureRunLog } from "../lib/logging.ts";
 
@@ -128,10 +133,10 @@ test(`Native polling retains journal authority across an unverifiable source gua
   } finally { h.controller.abort(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("Polling first observation precedes response, cursor, phase, append and signal callbacks", async () => {
+test("Polling first observation verifies unchanged owner and cursor before response, phase, append and signal callbacks", async () => {
   const h = firstObservationHarness(); await h.run();
   const seen = h.events.slice(h.events.indexOf("fetch"));
-  assert.deepEqual(seen, ["fetch", "first", "response", "cursor", "persisting-journal", "append", "signal"]);
+  assert.deepEqual(seen, ["fetch", "cursor", "first", "response", "cursor", "persisting-journal", "append", "signal"]);
   assert.deepEqual(h.errors, []); assert.ok(h.scope); assert.ok(Object.isFrozen(h.scope) && Object.isFrozen(h.scope.updates));
   assert.ok(Object.isFrozen(h.scope.updates[0])); assert.notEqual(h.scope.updates[0], h.raw[0]);
   assert.equal(h.scope.requestedAfterUpdateId, 1); assert.throws(h.scope.assertCurrent);
@@ -257,12 +262,123 @@ test("Polling first observation poisons caught data-observation reentry", async 
 });
 
 test("Polling first observation rejects non-monotonic and oversized incoming packets before callbacks", async () => {
-  for (const raw of [[{ update_id: 1, message: { text: "old" } }],
+  for (const raw of [[{ update_id: 3, message: { text: "first" } }, { update_id: 2, message: { text: "descending" } }],
     Array.from({ length: 11 }, (_, i) => ({ update_id: i + 2, message: { text: "over limit" } }))]) {
     const h = firstObservationHarness(); h.deps.getUpdates = async () => raw;
     await h.run(); assert.equal(h.events.includes("first"), false); assert.equal(h.events.includes("response"), false);
-    assert.equal(h.events.includes("append"), false);
+    assert.equal(h.events.includes("append"), false); assert.equal(h.events.includes("signal"), false);
   }
+});
+
+test("Polling first observation refuses a stale owner before low-cursor classification or payload exposure", async () => {
+  const h = firstObservationHarness();
+  const secret = "private-stale-owner-payload";
+  let observations = 0;
+  h.deps.getAcceptedThroughUpdateId = () => 5;
+  h.deps.getUpdates = async () => {
+    h.deps.config.botToken = "123:changed-token-secret";
+    return [{ update_id: 5, message: { text: secret } }];
+  };
+  h.deps.onFirstUpdateBatch = () => { observations += 1; };
+  await h.run();
+  assert.equal(observations, 0);
+  assert.equal(h.events.includes("response"), false);
+  assert.equal(h.events.includes("append"), false);
+  assert.equal(h.events.includes("signal"), false);
+  assert.ok(h.events.includes("retry"));
+  assert.equal(h.errors.some(error => String(error).includes(secret)), false);
+  assert.equal(h.errors.some(error => String(error).includes("changed-token-secret")), false);
+  assert.equal(h.errors.some(error => error instanceof TelegramPollingBatchCursorRegressionError), false);
+});
+
+for (const observation of ["first-observation", "ordinary"] as const)
+for (const scenario of [
+  { name: "advances", requested: 5, current: 20, updates: [6, 7] },
+  { name: "decreases", requested: 20, current: 5, updates: [21, 22] },
+  { name: "clears to undefined", requested: 5, current: undefined, updates: [6, 7] },
+] as const)
+test(`Polling refuses a stale response when the saved cursor ${scenario.name} after await (${observation})`, async () => {
+  const h = firstObservationHarness();
+  const events: string[] = [];
+  const secret = "private-stale-cursor-payload";
+  let cursor: number | undefined = scenario.requested;
+  let observations = 0;
+  h.deps.getAcceptedThroughUpdateId = () => { events.push(`cursor:${String(cursor)}`); return cursor; };
+  h.deps.getUpdates = async (body) => {
+    assert.equal(body.offset, scenario.requested + 1);
+    cursor = scenario.current;
+    return scenario.updates.map(updateId => ({ update_id: updateId, message: { text: secret } }));
+  };
+  if (observation === "ordinary") h.deps.onFirstUpdateBatch = undefined;
+  else h.deps.onFirstUpdateBatch = () => { observations += 1; };
+  h.deps.appendUpdateBatch = () => { events.push("append"); };
+  h.deps.signalUpdateWorker = () => { events.push("signal"); h.controller.abort(); };
+  h.deps.recordRuntimeEvent = (_category, error) => {
+    events.push(`error:${error instanceof Error ? error.name : String(error)}`);
+    h.errors.push(error);
+  };
+  await h.run();
+  assert.equal(observations, 0);
+  assert.equal(h.events.includes("response"), false);
+  assert.equal(events.includes("append"), false);
+  assert.equal(events.includes("signal"), false);
+  assert.ok(h.events.includes("retry"));
+  const stale = h.errors.find(error => error instanceof TelegramPollingBatchStaleCursorError);
+  assert.ok(stale instanceof TelegramPollingBatchStaleCursorError);
+  assert.equal(stale.requestedCursor, scenario.requested);
+  assert.equal(stale.currentCursor, scenario.current);
+  assert.equal(h.errors.some(error => error instanceof TelegramPollingBatchCursorRegressionError), false);
+  assert.equal(h.errors.some(error => String(error).includes(secret)), false);
+});
+
+test("Polling refuses a bootstrap undefined cursor that changes during initial sync or long poll", async () => {
+  const initial = firstObservationHarness();
+  let initialCursor: number | undefined, initialFetches = 0;
+  initial.deps.getAcceptedThroughUpdateId = () => initialCursor;
+  initial.deps.getUpdates = async (body) => {
+    initialFetches += 1;
+    if (initialFetches === 1) {
+      assert.equal(body.offset, -1);
+      initialCursor = 5;
+      return [{ update_id: 10, message: { text: "private-bootstrap-payload" } }];
+    }
+    assert.equal(body.offset, 6);
+    initial.controller.abort();
+    throw new Error("stop");
+  };
+  await initial.run();
+  assert.equal(initialFetches, 2);
+  assert.equal(initial.events.includes("append"), false);
+  assert.equal(initial.events.includes("signal"), false);
+  assert.equal(initial.errors.some(error => error instanceof TelegramPollingBatchStaleCursorError), true);
+  assert.equal(initial.errors.some(error => error instanceof TelegramPollingBatchCursorRegressionError), false);
+  assert.equal(initial.errors.some(error => String(error).includes("private-bootstrap-payload")), false);
+
+  const poll = firstObservationHarness();
+  let pollCursor: number | undefined, pollFetches = 0, observations = 0;
+  poll.deps.getAcceptedThroughUpdateId = () => pollCursor;
+  poll.deps.getUpdates = async (body) => {
+    pollFetches += 1;
+    if (pollFetches === 1) {
+      assert.equal(body.offset, -1);
+      return [];
+    }
+    assert.equal(body.offset, undefined);
+    pollCursor = 5;
+    return [{ update_id: 6, message: { text: "private-long-poll-payload" } }];
+  };
+  poll.deps.onFirstUpdateBatch = () => { observations += 1; };
+  poll.deps.appendUpdateBatch = () => { poll.events.push("append"); };
+  poll.deps.signalUpdateWorker = () => { poll.events.push("signal"); };
+  await poll.run();
+  assert.equal(observations, 0);
+  assert.equal(pollFetches, 2);
+  assert.equal(poll.events.includes("append"), false);
+  assert.equal(poll.events.includes("signal"), false);
+  assert.ok(poll.events.includes("retry"));
+  assert.equal(poll.errors.some(error => error instanceof TelegramPollingBatchStaleCursorError), true);
+  assert.equal(poll.errors.some(error => error instanceof TelegramPollingBatchCursorRegressionError), false);
+  assert.equal(poll.errors.some(error => String(error).includes("private-long-poll-payload")), false);
 });
 
 test("Polling first observation is not minted for empty responses or historical cursor bootstrap", async () => {
@@ -460,20 +576,208 @@ test("Polling batch admission leaves cursor and worker untouched when atomic jou
   assert.equal(signalCalls, 0);
 });
 
-test("Polling batch admission fails closed on non-monotonic ids", async () => {
-  let appendCalls = 0;
-  await assert.rejects(
-    admitTelegramPollingUpdateBatch({
-      updates: [{ update_id: 7 }, { update_id: 6 }],
-      getAcceptedThroughUpdateId: () => 5,
-      appendBatch() {
-        appendCalls += 1;
+for (const scenario of [
+  { name: "malformed negative id", updates: [{ update_id: -1 }, { update_id: 6 }], savedCursor: 5, currentCursor: 5, kind: "base" },
+  { name: "malformed non-integer id", updates: [{ update_id: 1.5 }], savedCursor: 5, currentCursor: 5, kind: "base" },
+  { name: "internally descending ids", updates: [{ update_id: 7 }, { update_id: 6 }], savedCursor: 5, currentCursor: 5, kind: "base" },
+  { name: "malformed negative id with changed cursor", updates: [{ update_id: -1 }, { update_id: 6 }], savedCursor: 5, currentCursor: 20, kind: "base" },
+  { name: "equal saved cursor", updates: [{ update_id: 5 }, { update_id: 6 }], savedCursor: 5, currentCursor: 5, kind: "regression", first: 5, last: 6, count: 2 },
+  { name: "below saved cursor", updates: [{ update_id: 3 }, { update_id: 4 }, { update_id: 8 }], savedCursor: 5, currentCursor: 5, kind: "regression", first: 3, last: 8, count: 3 },
+  { name: "advanced cursor after await", updates: [{ update_id: 6 }, { update_id: 7 }], savedCursor: 5, currentCursor: 20, kind: "stale" },
+  { name: "decreased cursor after await", updates: [{ update_id: 21 }, { update_id: 22 }], savedCursor: 20, currentCursor: 5, kind: "stale" },
+  { name: "bootstrap cursor set after await", updates: [{ update_id: 5 }, { update_id: 6 }], savedCursor: undefined, currentCursor: 5, kind: "stale" },
+  { name: "ordinary batch above saved cursor", updates: [{ update_id: 6 }, { update_id: 7 }], savedCursor: 5, currentCursor: 5, kind: "accepted", first: 6, last: 7, count: 2 },
+] as const)
+test(`Polling batch admission classifies ${scenario.name} without payload leaks or side effects`, async () => {
+  const events: string[] = [];
+  const secret = "private-update-payload-0123456789";
+  const attempt = admitTelegramPollingUpdateBatch({
+    updates: scenario.updates.map(update => ({ ...update, message: { text: secret } })),
+    getAcceptedThroughUpdateId: () => scenario.currentCursor,
+    getRequestedSavedCursor: () => scenario.savedCursor,
+    appendBatch(batch, cursor) {
+      events.push(`append:${batch.length}:${cursor}`);
+    },
+    signalWorker() {
+      events.push("signal");
+    },
+    onPhaseChange(phase, updateId) {
+      events.push(`phase:${phase}:${updateId}`);
+    },
+  });
+  if (scenario.kind === "accepted") {
+    const result = await attempt;
+    assert.deepEqual(result, { updateCount: scenario.count, latestUpdateId: scenario.last });
+    assert.deepEqual(events, [
+      `phase:persisting-journal:${scenario.first}`,
+      `append:${scenario.count}:${scenario.last}`,
+      "signal",
+    ]);
+    return;
+  }
+  let caught: unknown;
+  await attempt.then(() => assert.fail("expected batch refusal"), error => { caught = error; });
+  assert.deepEqual(events, []);
+  assert.ok(caught instanceof TelegramPollingBatchValidationError);
+  assert.equal(String(caught).includes(secret), false);
+  if (scenario.kind === "base") {
+    assert.equal(caught instanceof TelegramPollingBatchCursorRegressionError, false);
+    assert.equal(caught instanceof TelegramPollingBatchStaleCursorError, false);
+    assert.equal(caught.name, "TelegramPollingBatchValidationError");
+    return;
+  }
+  if (scenario.kind === "stale") {
+    assert.ok(caught instanceof TelegramPollingBatchStaleCursorError);
+    assert.equal(caught.name, "TelegramPollingBatchStaleCursorError");
+    assert.equal(caught.requestedCursor, scenario.savedCursor);
+    assert.equal(caught.currentCursor, scenario.currentCursor);
+    assert.equal(caught instanceof TelegramPollingBatchCursorRegressionError, false);
+    return;
+  }
+  assert.ok(caught instanceof TelegramPollingBatchCursorRegressionError);
+  assert.equal(caught.name, "TelegramPollingBatchCursorRegressionError");
+  assert.equal(caught.first, scenario.first);
+  assert.equal(caught.last, scenario.last);
+  assert.equal(caught.count, scenario.count);
+  assert.equal(caught.savedCursor, scenario.savedCursor);
+  assert.deepEqual(Object.keys(caught).sort(), ["count", "first", "last", "name", "savedCursor"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(caught)), {
+    name: "TelegramPollingBatchCursorRegressionError",
+    first: scenario.first,
+    last: scenario.last,
+    count: scenario.count,
+    savedCursor: scenario.savedCursor,
+  });
+});
+
+test("Poll loop stops on one low batch, preserves custody, and guards restart before any request", async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-poll-low-cursor-"));
+  const path = join(dir, "journal.json");
+  const open = () => Journal.createTelegramUpdateJournalStore({
+    path,
+    botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:abc", botId: 77 }),
+    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.lock")),
+  });
+  try {
+    const journal = open();
+    journal.appendBatch([], 20);
+    const original = journal.read(), originalBytes = fs.readFileSync(path, "utf8");
+    const requests: number[] = [];
+    const stopWrites: TelegramPollingLowCursorStopInput[] = [];
+    const runtimeEvents: string[] = [];
+    let appended = 0, signals = 0;
+    const deps: TelegramPollLoopDeps<{ update_id: number }, string> = {
+      ctx: TEST_CONTEXT,
+      signal: new AbortController().signal,
+      config: { botToken: "123:abc" },
+      deleteWebhook: async () => {},
+      getUpdates: async (body) => {
+        requests.push(Number(body.offset));
+        return [{ update_id: 18 }, { update_id: 20 }];
       },
-      signalWorker() {},
-    }),
-    TelegramPollingBatchValidationError,
-  );
-  assert.equal(appendCalls, 0);
+      appendUpdateBatch: () => { appended += 1; },
+      getAcceptedThroughUpdateId: () => journal.read().acceptedThroughUpdateId,
+      getJournalEntryCount: () => journal.read().entries.length,
+      signalUpdateWorker: () => { signals += 1; },
+      readLowCursorStop: () => journal.readLowCursorStop(),
+      recordLowCursorStop(input) {
+        assert.equal(input.isCurrent(), true);
+        stopWrites.push(input);
+        return journal.recordLowCursorStop(input);
+      },
+      onErrorStatus: () => {},
+      onStatusReset: () => {},
+      sleep: async () => { assert.fail("low-cursor stop must not retry"); },
+      recordRuntimeEvent: (_category, error, details) => {
+        runtimeEvents.push(`${String(details?.phase)}:${String(details?.reason)}:${error instanceof Error ? error.name : String(error)}`);
+      },
+    };
+
+    await assert.rejects(runTelegramPollLoop(deps), error =>
+      error instanceof TelegramPollingBatchCursorRegressionError &&
+      error.savedCursor === 20 && error.first === 18 && error.last === 20 && error.count === 2);
+    assert.deepEqual(requests, [21]);
+    assert.equal(appended, 0);
+    assert.equal(signals, 0);
+    assert.deepEqual(journal.read(), original);
+    assert.equal(fs.readFileSync(path, "utf8"), originalBytes);
+    assert.deepEqual(journal.readLowCursorStop(), { savedCursor: 20, first: 18, last: 20, count: 2 });
+    assert.equal(stopWrites.length, 1);
+    assert.equal(stopWrites[0]?.savedCursor, 20);
+    assert.equal(stopWrites[0]?.first, 18);
+    assert.equal(stopWrites[0]?.last, 20);
+    assert.equal(stopWrites[0]?.count, 2);
+    assert.equal(typeof stopWrites[0]?.isCurrent, "function");
+    assert.deepEqual(runtimeEvents, [
+      "low-cursor-stop:cursor-regression:TelegramPollingBatchCursorRegressionError",
+    ]);
+
+    const restarted = open();
+    let restartRequests = 0, restartWebhooks = 0;
+    await assert.rejects(runTelegramPollLoop({
+      ...deps,
+      getAcceptedThroughUpdateId: () => restarted.read().acceptedThroughUpdateId,
+      getJournalEntryCount: () => restarted.read().entries.length,
+      deleteWebhook: async () => { restartWebhooks += 1; },
+      getUpdates: async () => { restartRequests += 1; throw new Error("restart must not request updates"); },
+      readLowCursorStop: () => restarted.readLowCursorStop(),
+      recordLowCursorStop: input => restarted.recordLowCursorStop(input),
+    }), error =>
+      error instanceof TelegramPollingLowCursorStopError &&
+      error.reason === "existing-stop" &&
+      error.savedCursor === 20 && error.first === 18 && error.last === 20 && error.count === 2);
+    assert.equal(restartRequests, 0);
+    assert.equal(restartWebhooks, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Poll loop stops terminally when low-cursor stop evidence cannot be written", async () => {
+  const writeFailure = new Error("fixture low-cursor stop write failed");
+  const writes: TelegramPollingLowCursorStopInput[] = [];
+  const events: string[] = [];
+  let requests = 0, sleeps = 0;
+  await assert.rejects(runTelegramPollLoop({
+    ctx: TEST_CONTEXT,
+    signal: new AbortController().signal,
+    config: { botToken: "123:abc" },
+    deleteWebhook: async () => {},
+    getUpdates: async () => {
+      requests += 1;
+      return [{ update_id: 6 }, { update_id: 7 }];
+    },
+    appendUpdateBatch: () => { events.push("append"); },
+    getAcceptedThroughUpdateId: () => 10,
+    getJournalEntryCount: () => 0,
+    signalUpdateWorker: () => { events.push("signal"); },
+    readLowCursorStop: () => undefined,
+    recordLowCursorStop(input) {
+      assert.equal(input.isCurrent(), true);
+      writes.push(input);
+      throw writeFailure;
+    },
+    onErrorStatus: () => { events.push("status"); },
+    onStatusReset: () => { events.push("reset"); },
+    sleep: async () => { sleeps += 1; },
+    recordRuntimeEvent: (_category, error, details) => {
+      events.push(`runtime:${String(details?.phase)}:${String(details?.reason)}:${error instanceof Error ? error.name : String(error)}`);
+    },
+  }), error =>
+    error instanceof TelegramPollingLowCursorStopError &&
+    error.reason === "record-failed" &&
+    error.cause === writeFailure &&
+    error.savedCursor === 10 && error.first === 6 && error.last === 7 && error.count === 2);
+  assert.equal(requests, 1);
+  assert.equal(sleeps, 0);
+  assert.equal(writes.length, 1);
+  assert.equal(events.includes("append"), false);
+  assert.equal(events.includes("signal"), false);
+  assert.equal(events.includes("reset"), false);
+  assert.deepEqual(events, [
+    "runtime:low-cursor-stop:record-failed:TelegramPollingLowCursorStopError",
+    "status",
+  ]);
 });
 
 test("Polling restart replays journal authority after offset commit but before worker signal", async () => {
@@ -856,7 +1160,8 @@ function createCapabilityLifecycleFixture(hooks: {
   ownsLock?: () => boolean;
   isFollowerRegistered?: () => boolean;
   persist?: () => Promise<void>;
-  startBus?: () => Promise<void>;
+  hasRememberedWorkspaceBinding?: () => boolean;
+  startBus?: (automaticStartup?: "same-cwd" | "exact-thread", explicitReconnect?: true) => Promise<void>;
 }) {
   const state = createTelegramThreadCapabilityStateRuntime();
   let bot: TelegramThreadCapabilityState = hooks.initialBot ?? {};
@@ -875,7 +1180,11 @@ function createCapabilityLifecycleFixture(hooks: {
     isBusRuntimeEnabled: state.isBusRuntimeEnabled,
     startClassicPolling: () => { calls.push("classic-start"); },
     stopClassicPolling: async () => { calls.push("classic-stop"); },
-    startBusLeaderPolling: async () => { calls.push("bus-start"); await hooks.startBus?.(); },
+    hasRememberedWorkspaceBinding: hooks.hasRememberedWorkspaceBinding,
+    startBusLeaderPolling: async (_ctx, automaticStartup, explicitReconnect) => {
+      calls.push("bus-start");
+      await hooks.startBus?.(automaticStartup, explicitReconnect);
+    },
     stopBusLeaderPolling: async () => { calls.push("bus-stop"); },
     startLeaderHealth: () => { calls.push("health-start"); },
     stopLeaderHealth: () => { calls.push("health-stop"); },
@@ -886,6 +1195,28 @@ function createCapabilityLifecycleFixture(hooks: {
   });
   return { runtime, state, calls, getBotState: () => bot };
 }
+
+test("Thread-aware leader polling forwards explicit reconnect only for that attempt", async () => {
+  const starts: unknown[] = [];
+  const { runtime } = createCapabilityLifecycleFixture({
+    getMe: async () => true,
+    hasRememberedWorkspaceBinding: () => true,
+    startBus: async (automaticStartup, explicitReconnect) => {
+      starts.push([automaticStartup, explicitReconnect]);
+    },
+  });
+  const { startPolling, stopPolling } = runtime.pollingPorts;
+  try {
+    await startPolling(TEST_CONTEXT, { forceFreshLeaderThread: true });
+    await stopPolling();
+    await startPolling(TEST_CONTEXT);
+    await stopPolling();
+    await startPolling(TEST_CONTEXT, { automaticStartup: "exact-thread", forceFreshLeaderThread: true });
+    assert.deepEqual(starts, [[undefined, true], [undefined, undefined], ["exact-thread", undefined]]);
+  } finally {
+    await stopPolling();
+  }
+});
 
 test("A fresh positive probe restores the bus after startup timeout with retained enabled mode", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
@@ -1840,6 +2171,8 @@ test("Durable polling assembly owns journal ports and cursor bootstrap validatio
     journal: {
       appendBatch: () => ({ nonExcludedUpdateIds: [] }),
       getAcceptedThroughUpdateId: () => undefined,
+      readLowCursorStop: () => undefined,
+      recordLowCursorStop: () => { throw new Error("unexpected low-cursor stop write"); },
       getEntryCount: () => 0,
       signalWorker: () => undefined,
       getBootstrapEntryCount: () => bootstrapEntryCount,
@@ -1894,6 +2227,8 @@ test("Durable polling prepares only admitted non-excluded runs before any microt
           return { nonExcludedUpdateIds: included };
         },
         getAcceptedThroughUpdateId: () => cursor,
+        readLowCursorStop: () => undefined,
+        recordLowCursorStop: () => { throw new Error("unexpected low-cursor stop write"); },
         getEntryCount: () => 0, getBootstrapEntryCount: () => 0,
         signalWorker: () => { events.push("signal"); }, onSessionStart: async () => {},
       },

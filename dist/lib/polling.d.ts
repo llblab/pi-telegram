@@ -122,6 +122,8 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUp
             nonExcludedUpdateIds: readonly number[];
         };
         getAcceptedThroughUpdateId: () => number | undefined;
+        readLowCursorStop: () => TelegramPollingLowCursorStop | undefined;
+        recordLowCursorStop: (input: TelegramPollingLowCursorStopInput) => TelegramPollingLowCursorStop;
         prepareCursorCutover?: () => MaybePromise<void>;
         getEntryCount: () => number;
         signalWorker: () => void;
@@ -270,7 +272,7 @@ export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
 export interface TelegramThreadAwarePollingControls<TContext, TOwner> {
     startClassicPolling: (ctx: TContext) => MaybePromise<void>;
     stopClassicPolling: () => Promise<void>;
-    startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup) => Promise<void>;
+    startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void>;
     stopBusLeaderPolling: () => Promise<void>;
     startLeaderHealth: () => void;
     stopLeaderHealth: () => void;
@@ -317,6 +319,50 @@ export declare function createTelegramThreadCapabilityMonitor<TContext>(deps: Te
 export declare class TelegramPollingBatchValidationError extends Error {
     constructor(message: string);
 }
+/**
+ * The saved cursor changed while the request was in flight. This is an ordinary validation/stale
+ * refusal, not a low-cursor anomaly: no batch classification, journal append or worker signal runs.
+ */
+export declare class TelegramPollingBatchStaleCursorError extends TelegramPollingBatchValidationError {
+    readonly requestedCursor: number | undefined;
+    readonly currentCursor: number | undefined;
+    constructor(requestedCursor: number | undefined, currentCursor: number | undefined);
+}
+/**
+ * A structurally valid, strictly increasing response whose first update is at or below the exact
+ * saved cursor used for the request. Carries only redacted numeric evidence for guarded diagnosis.
+ */
+export declare class TelegramPollingBatchCursorRegressionError extends TelegramPollingBatchValidationError {
+    readonly first: number;
+    readonly last: number;
+    readonly count: number;
+    readonly savedCursor: number;
+    constructor(first: number, last: number, count: number, savedCursor: number);
+}
+/** Bounded, redacted evidence that polling stopped at the exact saved cursor; never a reset or replay grant. */
+export interface TelegramPollingLowCursorStop {
+    savedCursor: number;
+    first: number;
+    last: number;
+    count: number;
+}
+export interface TelegramPollingLowCursorStopInput extends TelegramPollingLowCursorStop {
+    /** Caller proves the exact current polling owner still holds authority through publication. */
+    isCurrent: () => boolean;
+}
+export type TelegramPollingLowCursorStopFailureReason = "existing-stop" | "unreadable-stop-evidence" | "record-failed";
+/** Terminal low-cursor stop refusal; the underlying journal or regression error stays available as `cause`. */
+export declare class TelegramPollingLowCursorStopError extends Error {
+    readonly reason: TelegramPollingLowCursorStopFailureReason;
+    readonly savedCursor: number | undefined;
+    readonly first: number | undefined;
+    readonly last: number | undefined;
+    readonly count: number | undefined;
+    constructor(reason: TelegramPollingLowCursorStopFailureReason, message: string, options?: {
+        stop?: TelegramPollingLowCursorStop;
+        cause?: unknown;
+    });
+}
 export declare class TelegramPollingCursorBootstrapError extends Error {
     constructor(message: string);
 }
@@ -341,6 +387,8 @@ export interface TelegramPollingBatchAdmissionDeps<TUpdate extends TelegramUpdat
     updates: readonly TUpdate[];
     appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number) => MaybePromise<unknown>;
     getAcceptedThroughUpdateId?: () => number | undefined;
+    /** Exact saved cursor captured before the request await; the live cursor must still match it. */
+    getRequestedSavedCursor?: () => number | undefined;
     signalWorker: () => void;
     onPhaseChange?: (phase: TelegramPollingWorkPhase, currentUpdateId?: number) => void;
 }
@@ -361,6 +409,10 @@ export interface TelegramPollLoopTransportPorts<TUpdate extends TelegramUpdate> 
     onFirstUpdateBatch?: (scope: Readonly<TelegramPollingFirstObservation<TUpdate>>) => void;
     appendUpdateBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number) => MaybePromise<unknown>;
     getAcceptedThroughUpdateId?: () => number | undefined;
+    /** Strict write-once stop evidence for this source scope; unreadable evidence stops polling. */
+    readLowCursorStop?: () => TelegramPollingLowCursorStop | undefined;
+    /** Publish stop evidence once, fenced by the exact current polling generation; failures stop polling. */
+    recordLowCursorStop?: (input: TelegramPollingLowCursorStopInput) => TelegramPollingLowCursorStop;
     getJournalEntryCount: () => number;
     signalUpdateWorker: () => void;
     onPhaseChange?: (phase: TelegramPollingWorkPhase, currentUpdateId?: number) => void;

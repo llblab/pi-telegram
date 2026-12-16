@@ -4,6 +4,16 @@
 
 ## Unreleased
 
+## 0.66.0: Resilience and Recovery
+
+- `Workspace capacity`: Only an explicit new connection at full A–Z capacity can trigger eviction. The leader’s own slot is excluded, and active Telegram work or an in-progress queue handoff protects a candidate. No victim ACK is required, regardless of status; silence is not proof of safety. Reuse requires proven inactivity, clear custody and confirmed Thread removal with durable retirement. If no candidate is safe, the connection is refused without reassigning a letter.
+- `Follower registration`: A Telegram 429 can defer an optional visibility notice only for an already confirmed active binding. A rate-limited required probe still refuses registration and leaves the target non-routable.
+- `Polling`: A valid batch starting at or below the saved cursor stops polling without admitting that batch. Accepted work can drain independently. A durable stop record blocks polling on restart; it does not reset the cursor or enable replay.
+- `Inbound files`: An exact Telegram `getFile` rejection of `invalid file_id` on an eligible direct-private single-file message gets a reply. The source settles only after the reply is acknowledged; an uncertain acknowledgement keeps it retryable and may result in a duplicate notice.
+- `Journal inspection`: Capacity checks share a read-only journal prefilter across candidates, then recheck the selected candidate with fresh evidence before deletion. Complete binding records do not eliminate namespace inspection, and incomplete or uncertain evidence cannot authorize deletion.
+- `CI readiness`: The cross-process queue handoff fixture now checks the recipient registration, exact target and leader epoch before accepting a handoff, exercising the same authority requirements as the runtime. The readiness signal is emitted before the rename to avoid racing the original connection notice, without extending the timeout.
+- `Follower replies`: After cold Thread re-creation, an authenticated, journaled private `/start` keeps its original source and accepting recipient distinct. Its first reply and menu ownership follow the newly acknowledged recipient without a stale reply anchor. Raw entries without proven admission cannot authorize `/start`; refused sends are not replayed by this change.
+
 ## 0.65.0: Performance And Scalability
 
 - `State footprint`: Runtime state is stored as compact JSON without indentation, shrinking large profiles' state files. Background "typing" activity stays in memory only: it skips Workspace admission and retirement checks while still verifying authority, and failures show only in diagnostics without restoring or rebinding a target. Other actions keep durable admission.

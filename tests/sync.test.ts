@@ -713,6 +713,49 @@ test("Leader Workspace recovery publishes the canonical retained slot for the ex
   }
 });
 
+test("Only fresh explicit leader assignment initializes meaningful Workspace use", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-leader-assignment-use-"));
+  try {
+    for (const explicitReconnect of [false, true]) {
+      const path = join(dir, `${explicitReconnect}.json`);
+      const open = () => createTelegramTopicTargetStore({ path });
+      const target = { chatId: 7, threadId: 41 };
+      const deps = {
+        cwd: "/repo", sessionId: "session", instanceId: "42:1",
+        getAllowedUserId: () => target.chatId,
+        recordEvent() {},
+      };
+      const fresh = await ensureTelegramLeaderThreadBinding({
+        ...deps, explicitReconnect, topicTargetStore: open(), getNowMs: () => 1000,
+        async callApi<T>(method: string): Promise<T> {
+          assert.equal(method, "createForumTopic");
+          return { message_thread_id: target.threadId } as T;
+        },
+      });
+      assert.equal(fresh?.reused, false);
+      const assertPersistedUse = async () => {
+        const store = open();
+        await store.load();
+        const binding = store.getWorkspaceBinding("/repo", "a", "session");
+        assert.deepEqual(binding?.target, target);
+        assert.equal(binding?.lastMeaningfulUseAtMs, explicitReconnect ? 1000 : undefined);
+      };
+      await assertPersistedUse();
+
+      for (const automaticStartup of [undefined, "exact-thread"] as const) {
+        const reused = await ensureTelegramLeaderThreadBinding({
+          ...deps, explicitReconnect: true, automaticStartup,
+          topicTargetStore: open(), getNowMs: () => 2000,
+          async callApi<T>(): Promise<T> { return assert.fail("No fresh provisioning"); },
+        });
+        assert.equal(reused?.reused, true);
+        assert.deepEqual(reused?.target, target);
+        await assertPersistedUse();
+      }
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("Exact-thread leader resume recovers a non-first binding and never provisions on refusal", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-exact-thread-")), path = join(dir, "state.json");
   const store = createTelegramTopicTargetStore({ path });
@@ -730,6 +773,69 @@ test("Exact-thread leader resume recovers a non-first binding and never provisio
       async probeWorkspaceBinding(binding) { assert.deepEqual(binding.target, target); probes++; } });
     assert.equal(probes, 1); assert.deepEqual(result?.target, target); assert.equal(result?.slot, "B");
     assert.equal(store.listWorkspaceBindings().length, 1);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("A retired leader Workspace eviction survives restart and a refused reconnect publication", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-leader-eviction-"));
+  const path = join(dir, "state.json");
+  const open = () => createTelegramTopicTargetStore({ path });
+  const target = { chatId: 7, threadId: 41 };
+  const replacement = { chatId: 7, threadId: 42 };
+  try {
+    const store = open();
+    const binding = { ...createTelegramWorkspaceBindingIdentity("/repo", 0, "evicted")!,
+      target, slot: "A", updatedAtMs: 1 };
+    store.upsertWorkspaceBinding(binding);
+    store.upsert({ profileKey: "cwd:/repo", owner: { kind: "leader", cwd: "/repo", instanceId: "41:1" },
+      instanceId: "41:1", target, slot: "A", status: "active", createdAtMs: 1, updatedAtMs: 1 });
+    await store.persist();
+    assert.equal(await store.detachTargetOwner(store.list()[0]!, () => true,
+      { eviction: { operationId: "evict" } }), true);
+    assert.ok(store.upsertWorkspaceRetirementIntent({ id: "retire", reason: "pressure", profileKey: "default",
+      binding: store.getWorkspaceBinding("/repo", "a", "evicted")!, leaderEpoch: 1, requestedAtMs: Date.now() }));
+    await store.persist();
+    assert.equal(await store.commitWorkspaceRetirement(store.listWorkspaceRetirementIntents()[0]!, () => true), true);
+
+    let creates = 0;
+    const deps = { getAllowedUserId: () => 7, cwd: "/repo", sessionId: "evicted", instanceId: "42:2",
+      async callApi<T>(method: string): Promise<T> {
+        assert.equal(method, "createForumTopic");
+        creates++;
+        return { message_thread_id: replacement.threadId } as T;
+      }, recordEvent() {} };
+    for (const options of [{}, { forceFreshUnnamed: true },
+      { automaticStartup: "exact-thread", explicitReconnect: true },
+      { automaticStartup: "same-cwd", explicitReconnect: true }] as const) {
+      await assert.rejects(ensureTelegramLeaderThreadBinding({ ...deps, ...options, topicTargetStore: open() }),
+        /identity is already claimed|remembered session binding is unavailable/);
+    }
+    assert.equal(creates, 0);
+
+    const refused = createTelegramTopicTargetStore({ path, commitPersist(commit) {
+      if (refused.getWorkspaceBinding("/repo", "a", "evicted")) return false;
+      commit();
+      return true;
+    } });
+    const reconnect = { ...deps, explicitReconnect: true, forceFreshUnnamed: true };
+    await assert.rejects(ensureTelegramLeaderThreadBinding({ ...reconnect, topicTargetStore: refused }),
+      /lost exact transport ownership/);
+    assert.equal(creates, 1);
+    const cold = open();
+    await cold.load();
+    assert.equal(cold.getWorkspaceReaderRequirements().bindingEviction, true);
+    await assert.rejects(ensureTelegramLeaderThreadBinding({ ...deps, topicTargetStore: cold }), /identity is already claimed/);
+
+    const result = await ensureTelegramLeaderThreadBinding({ ...reconnect, topicTargetStore: cold });
+    assert.deepEqual(result?.target, replacement);
+    assert.equal(result?.reused, true);
+    assert.equal(creates, 1, "Reconnect reused the exact known pending target");
+    const reopened = open();
+    await reopened.load();
+    assert.equal(reopened.getWorkspaceReaderRequirements().bindingEviction, false);
+    const rebound = reopened.getWorkspaceBinding("/repo", "a", "evicted");
+    assert.deepEqual(rebound?.target, replacement);
+    assert.equal(rebound?.lastMeaningfulUseAtMs, undefined);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

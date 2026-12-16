@@ -368,6 +368,8 @@ test("Pre-journal group history batch filter keeps background chatter in RAM onl
             return journal.appendBatch(batch, id);
           },
           getAcceptedThroughUpdateId: () => journal.read().acceptedThroughUpdateId,
+          readLowCursorStop: () => undefined,
+          recordLowCursorStop: () => { throw new Error("unexpected low-cursor stop write"); },
           getEntryCount: () => journal.read().entries.length,
           signalWorker: () => { signals++; }, getBootstrapEntryCount: () => 0, onSessionStart: async () => {},
         },

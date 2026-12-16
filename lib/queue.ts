@@ -544,6 +544,43 @@ function isPendingTelegramTurn<TContext = unknown>(
   return item.kind === "prompt";
 }
 
+type TelegramTurnProtectionRelease = () => void;
+/** Return undefined only where protection does not apply; a refused acquisition must throw. */
+export type TelegramAcquireActiveTurnProtection = (
+  target: TelegramQueueTarget,
+) => TelegramTurnProtectionRelease | undefined;
+
+interface TelegramTurnProtection {
+  retain: () => TelegramTurnProtectionRelease;
+  release: TelegramTurnProtectionRelease;
+}
+
+const pendingTurnProtections = new WeakMap<PendingTelegramTurn, TelegramTurnProtection>();
+const activeTurnProtections = new WeakMap<PendingTelegramTurn, TelegramTurnProtection>();
+
+function takeTurnProtection(
+  owners: WeakMap<PendingTelegramTurn, TelegramTurnProtection>,
+  turn: PendingTelegramTurn,
+): TelegramTurnProtection | undefined {
+  const protection = owners.get(turn);
+  owners.delete(turn);
+  return protection;
+}
+
+function createTurnProtection(release: TelegramTurnProtectionRelease): TelegramTurnProtection {
+  let references = 0;
+  const retain = () => {
+    references++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      if (--references === 0) release();
+    };
+  };
+  return { retain, release: retain() };
+}
+
 export function createTelegramQueueStore<TContext = unknown>(
   initialItems: TelegramQueueItem<TContext>[] = [],
 ): TelegramQueueStateStore<TContext> {
@@ -551,7 +588,11 @@ export function createTelegramQueueStore<TContext = unknown>(
   return {
     getQueuedItems: () => queuedItems,
     setQueuedItems: (items) => {
+      const previousHead = queuedItems[0];
       queuedItems = items;
+      if (previousHead?.kind === "prompt" && pendingTurnProtections.has(previousHead) && !items.includes(previousHead)) {
+        takeTurnProtection(pendingTurnProtections, previousHead)?.release();
+      }
     },
     hasQueuedItems: () => queuedItems.length > 0,
   };
@@ -632,10 +673,16 @@ export function createTelegramActiveTurnStore<
     get: () => activeTurn,
     has: () => !!activeTurn,
     set: (turn) => {
+      const previous = activeTurn;
       activeTurn = { ...turn };
+      const protection = takeTurnProtection(activeTurnProtections, turn);
+      if (protection) activeTurnProtections.set(activeTurn, protection);
+      if (previous) takeTurnProtection(activeTurnProtections, previous)?.release();
     },
     clear: () => {
+      const previous = activeTurn;
       activeTurn = undefined;
+      if (previous) takeTurnProtection(activeTurnProtections, previous)?.release();
     },
     markNextAbortAnnouncement: () => {
       if (!activeTurn) return false;
@@ -1494,6 +1541,7 @@ export interface TelegramSteerBoundaryRuntimeDeps<TContext> extends TelegramQueu
   isItemReady: (item: TelegramQueueItem<TContext>, ctx: TContext) => boolean;
   isItemCurrent: (item: PendingTelegramTurn, ctx: TContext) => boolean;
   getActiveTurn: () => PendingTelegramTurn | undefined;
+  acquireActiveTurnProtection?: TelegramAcquireActiveTurnProtection;
   commitPacket: (items: readonly PendingTelegramTurn[], ctx: TContext) => boolean;
   discardItem: (item: PendingTelegramTurn, ctx: TContext) => boolean;
   updateStatus: (ctx: TContext) => void;
@@ -1502,6 +1550,7 @@ export interface TelegramSteerBoundaryRuntimeDeps<TContext> extends TelegramQueu
 
 /** One publication attempt; journal ACK is source disposition, never SDK/model-use confirmation. */
 export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteerBoundaryRuntimeDeps<TContext>) {
+  const nativeProtections = new Map<number, Map<string, TelegramTurnProtectionRelease>>();
   const updateStatus = (ctx: TContext): void => {
     try { if (deps.isContextCurrent(ctx)) deps.updateStatus(ctx); } catch (error) {
       if (!isPiStaleContextError(error)) {
@@ -1513,9 +1562,21 @@ export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteer
     try { deps.recordRuntimeEvent?.("queue", error, { phase }); } catch { /* Diagnostics cannot replay input. */ }
     updateStatus(ctx);
   };
+  const releaseProtection = (release: TelegramTurnProtectionRelease): void => {
+    try { release(); } catch (error) {
+      try { deps.recordRuntimeEvent?.("queue", error, { phase: "steer-protection-release" }); } catch { /* Continue releasing other targets. */ }
+    }
+  };
   return {
+    // Settlement and teardown must pass the generation they own, not look up its replacement.
+    releaseNativeSteerProtection(generation: number): void {
+      const protections = nativeProtections.get(generation);
+      nativeProtections.delete(generation);
+      for (const release of protections?.values() ?? []) releaseProtection(release);
+    },
     onTurnEnd(event: Pick<TurnEndEvent, "turnIndex" | "outcome">, ctx: TContext): TurnEndEventResult | undefined {
       const generation = deps.getGeneration();
+      let releaseUnpublished: TelegramTurnProtectionRelease | undefined;
       const current = () => deps.isContextCurrent(ctx) && generation === deps.getGeneration();
       const blocked = () => !current() || event.outcome !== "completed" || deps.isBlocked(ctx);
       try {
@@ -1545,8 +1606,18 @@ export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteer
             type: "custom_message", customType: "telegram-steer", content, display: true,
             details: { boundaryTurnIndex: event.turnIndex, queueOrders: packet.map(item => item.queueOrder) },
           };
-          if (packet.some(item => !ready(item)) ||
-              packet.some(item => !deps.getQueuedItems().includes(item)) || blocked()) return;
+          const active = deps.getActiveTurn();
+          const canCommit = () => !packet.some(item => !ready(item) || !deps.getQueuedItems().includes(item)) &&
+            !blocked() && deps.getActiveTurn() === active;
+          if (!canCommit()) return;
+          const first = packet[0]!;
+          const target = first.target ?? { chatId: first.chatId };
+          const protectionKey = JSON.stringify([target.chatId, target.threadId,
+            first.transportStamp?.profile, first.transportStamp?.generation]);
+          if (!active && deps.acquireActiveTurnProtection && !nativeProtections.get(generation)?.has(protectionKey)) {
+            releaseUnpublished = deps.acquireActiveTurnProtection({ ...target });
+            if (!canCommit()) return;
+          }
           // Keep the same Queue objects/receipts: a refused prefix cannot become a new attempt.
           for (const item of packet) item.steerAttempted = true;
           if (!deps.commitPacket(packet, ctx)) {
@@ -1561,14 +1632,22 @@ export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteer
           const selected = new Set<TelegramQueueItem<TContext>>(packet);
           deps.setQueuedItems(deps.getQueuedItems().filter(item => !selected.has(item)));
           updateStatus(ctx);
-          if (!current() || deps.isBlocked(ctx)) {
+          if (!current() || deps.isBlocked(ctx) || deps.getActiveTurn() !== active) {
             report(new Error("Steer publication was refused after source disposition."), "steer-publication-refused", ctx);
             return;
+          }
+          if (releaseUnpublished) {
+            let protections = nativeProtections.get(generation);
+            if (!protections) nativeProtections.set(generation, protections = new Map());
+            protections.set(protectionKey, releaseUnpublished);
+            releaseUnpublished = undefined;
           }
           return { entries: [draft], continue: true };
         }
       } catch (error) {
         report(error, "steer-attempt-failed", ctx);
+      } finally {
+        if (releaseUnpublished) releaseProtection(releaseUnpublished);
       }
       return undefined;
     },
@@ -1721,11 +1800,27 @@ export function handleTelegramAgentStartRuntime<
   if (startPlan.shouldClearAbortHistory) {
     deps.setFoldQueuedPromptsIntoHistory(false);
   }
-  deps.setQueuedItems(startPlan.remainingItems);
-  if (startPlan.shouldClearDispatchPending) deps.clearDispatchPending();
+  const pendingHead = deps.queuedItems[0];
+  const protection = startPlan.shouldClearDispatchPending && pendingHead?.kind === "prompt"
+    ? takeTurnProtection(pendingTurnProtections, pendingHead)
+    : undefined;
+  let transferred = false;
+  try {
+    deps.setQueuedItems(startPlan.remainingItems);
+    if (startPlan.shouldClearDispatchPending) deps.clearDispatchPending();
+    if (startPlan.activeTurn) {
+      if (protection) activeTurnProtections.set(startPlan.activeTurn, protection);
+      deps.setActiveTurn(startPlan.activeTurn as TTurn);
+      transferred = true;
+    }
+  } finally {
+    if (!transferred && protection) {
+      if (startPlan.activeTurn) activeTurnProtections.delete(startPlan.activeTurn);
+      protection.release();
+    }
+  }
   if (startPlan.activeTurn) {
     const activeTurn = startPlan.activeTurn as TTurn;
-    deps.setActiveTurn(activeTurn);
     try {
       deps.onPromptHandedOff?.(activeTurn);
     } catch (error) {
@@ -1944,7 +2039,8 @@ export interface TelegramAgentEndRuntimeDeps<
   waitForActivityIdle?: () => Promise<void>;
   updateStatus: () => void;
   dispatchNextQueuedTelegramTurn: () => void;
-  scheduleActiveTurnDelivery?: (task: () => Promise<void>) => void;
+  /** Return publication settlement (including skipped tasks) when using active-turn protection. */
+  scheduleActiveTurnDelivery?: (task: () => Promise<void>) => void | Promise<void>;
   preparePreviewDelivery?: (
     isDeliveryActive: () => boolean,
   ) =>
@@ -2073,7 +2169,7 @@ export interface TelegramAgentEndHookRuntimeDeps<
     TReplyMarkup
   >["scheduleActiveTurnDelivery"];
   reserveActiveTurnDelivery?: () => {
-    schedule: (task: () => Promise<void>) => void;
+    schedule: NonNullable<TelegramAgentEndRuntimeDeps<TTurn, TReplyMarkup>["scheduleActiveTurnDelivery"]>;
     cancel: () => void;
   };
   preparePreviewDelivery?: TelegramAgentEndRuntimeDeps<
@@ -2231,6 +2327,8 @@ export function createTelegramAgentEndHook<
         : undefined;
     const scheduleDelivery =
       reservation?.schedule ?? deps.scheduleActiveTurnDelivery;
+    const protection = turn && activeTurnProtections.get(turn);
+    const releaseEndProtection = protection?.retain();
     try {
       await deps.loadConfig?.();
       if (
@@ -2254,11 +2352,23 @@ export function createTelegramAgentEndHook<
           );
         },
         scheduleActiveTurnDelivery: scheduleDelivery
-          ? (task) =>
-              scheduleDelivery(async () => {
-                if (deps.isSessionActive?.(ctx) === false) return;
-                await task();
-              })
+          ? (task) => {
+              const releasePublication = protection?.retain();
+              try {
+                const settlement = scheduleDelivery(async () => {
+                  try {
+                    if (deps.isSessionActive?.(ctx) !== false) await task();
+                  } finally {
+                    releasePublication?.();
+                  }
+                });
+                // A generation reset can skip the task altogether.
+                if (settlement && releasePublication) void settlement.then(releasePublication, releasePublication);
+              } catch (error) {
+                releasePublication?.();
+                throw error;
+              }
+            }
           : undefined,
         preparePreviewDelivery: deps.preparePreviewDelivery,
         preparePreviewClear: deps.preparePreviewClear,
@@ -2282,7 +2392,8 @@ export function createTelegramAgentEndHook<
         recordRuntimeEvent: deps.recordRuntimeEvent,
       });
     } finally {
-      reservation?.cancel();
+      try { reservation?.cancel(); }
+      finally { releaseEndProtection?.(); }
     }
   };
 }
@@ -3766,6 +3877,7 @@ export interface TelegramQueueDispatchControllerDeps<
   reconcileNextDispatchAnnouncementReplyOwnership?: (
     item: PendingTelegramTurn,
   ) => void;
+  acquireActiveTurnProtection?: TelegramAcquireActiveTurnProtection;
   steerDispatch?: {
     commitPacket: (items: readonly PendingTelegramTurn[], ctx: TContext) => boolean;
     isContextCurrent?: (ctx: TContext) => boolean;
@@ -3847,6 +3959,7 @@ export function createTelegramQueueDispatchRuntime<TContext = unknown>(
     onPromptDispatchFailure: deps.onPromptDispatchFailure,
     reconcileNextDispatchAnnouncementReplyOwnership:
       deps.reconcileNextDispatchAnnouncementReplyOwnership,
+    acquireActiveTurnProtection: deps.acquireActiveTurnProtection,
     steerDispatch: deps.steerDispatch,
     isQueueItemTransportActive: deps.isQueueItemTransportActive,
     hasPendingInboundQueueMutationForItem:
@@ -4063,6 +4176,46 @@ export function createTelegramQueueDispatchController<TContext = unknown>(
         return true;
       };
       const executePlan = (): void => {
+        const prompt = dispatchPlan.kind === "prompt" || dispatchPlan.kind === "steer" ? dispatchPlan.item : undefined;
+        let protection: TelegramTurnProtection | undefined;
+        if (prompt && deps.acquireActiveTurnProtection) {
+          if (pendingTurnProtections.has(prompt)) return;
+          try {
+            const release = deps.acquireActiveTurnProtection({ ...(prompt.target ?? { chatId: prompt.chatId }) });
+            if (release) protection = createTurnProtection(() => {
+              try { release(); } catch (error) {
+                try { deps.recordRuntimeEvent?.("dispatch", error, { phase: "active-turn-protection-release" }); }
+                catch { /* Diagnostics cannot change the disposition of native work. */ }
+              }
+            });
+          } catch (error) {
+            deps.recordRuntimeEvent?.("dispatch", error, { phase: "active-turn-protection-acquire" });
+            deps.updateStatus(ctx);
+            return;
+          }
+        }
+        let handedOff = false;
+        const submit: TelegramDispatchRuntimeDeps<TContext>["sendUserMessage"] = (...args) => {
+          if (!prompt || !protection) return deps.sendUserMessage(...args);
+          pendingTurnProtections.set(prompt, protection);
+          handedOff = true;
+          try {
+            deps.sendUserMessage(...args);
+          } catch (error) {
+            // A synchronous agent_start, if already observed, owns the handle now.
+            if (pendingTurnProtections.get(prompt) === protection) {
+              takeTurnProtection(pendingTurnProtections, prompt)?.release();
+            }
+            throw error;
+          }
+        };
+        try {
+          executeProtectedPlan(submit);
+        } finally {
+          if (!handedOff) protection?.release();
+        }
+      };
+      const executeProtectedPlan = (submit: TelegramDispatchRuntimeDeps<TContext>["sendUserMessage"]): void => {
         if (!commitDispatchPlan()) return;
         if (dispatchPlan.kind === "steer") {
           const { packet, item: first } = dispatchPlan;
@@ -4103,7 +4256,7 @@ export function createTelegramQueueDispatchController<TContext = unknown>(
               refuse("Steer packet authority changed before submission.");
               return;
             }
-            deps.sendUserMessage(content);
+            submit(content);
           } catch (error) {
             refuse(getTelegramQueueErrorMessage(error));
           } finally {
@@ -4150,7 +4303,7 @@ export function createTelegramQueueDispatchController<TContext = unknown>(
           commitPromptDispatch: deps.commitPromptDispatch
             ? (item) => deps.commitPromptDispatch!(item, ctx)
             : undefined,
-          sendUserMessage: deps.sendUserMessage,
+          sendUserMessage: submit,
           onPromptDispatchFailure: (message) => {
             deps.onPromptDispatchFailure(ctx, message);
           },

@@ -8,8 +8,9 @@ import { isDeepStrictEqual } from "node:util";
 import { areTelegramTargetsEqual as sameTarget, } from "./target.js";
 import { getTelegramApiErrorRequestTarget, isTelegramApiRequestRejected, } from "./telegram-api.js";
 import { isTelegramTopicDeletedErrorMessage, isTelegramTopicDeletionConfirmed, } from "./thread-reconciler.js";
+import { getTelegramThreadOwnerFromProfileKey, getTelegramThreadOwnerKey, } from "./threads.js";
 import { createTelegramWorkspaceAdmissionOperationId, isTelegramWorkspaceRetirementFence, runWithTelegramWorkspaceAdmissionsAsync, } from "./workspace-admission.js";
-import { planTelegramWorkspaceSlotAllocation, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
+import { compareTelegramWorkspaceEligibleVictims, planTelegramWorkspaceSlotAllocation, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
 export function createTelegramWorkspaceOperationGate() {
     let tail = Promise.resolve();
     return {
@@ -133,6 +134,46 @@ function getJournalUpdateTarget(update) {
         ...(typeof threadId === "number" ? { threadId } : {}),
     };
 }
+/** Pure negative custody test shared by the reclaimer and read-only prefilter. */
+function isTelegramWorkspaceDeadQueueEntryReclaimable(entry) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry))
+        return false;
+    const record = entry;
+    const owner = record.queueOwner;
+    return (record.state === "queued" &&
+        (record.queueKind === "prompt" || record.queueKind === "control") &&
+        typeof record.queueReceiptId === "string" &&
+        record.queueReceiptId.length > 0 &&
+        !!owner &&
+        // The original target is not authority to reclaim a transferred receipt.
+        owner.handoffId === undefined &&
+        !record.queueHandoff);
+}
+function hasTelegramWorkspaceDeadQueueReclaimCandidate(binding, capture) {
+    if (!capture.complete)
+        return false;
+    let found = false;
+    for (const source of capture.sources) {
+        if (source.kind !== "available")
+            return false;
+        if (source.scope.kind === "binding" &&
+            source.scope.bindingKey !== binding.bindingKey)
+            continue;
+        const bindingScoped = source.scope.kind === "binding";
+        for (const entry of source.entries) {
+            const target = getJournalUpdateTarget(entry.update);
+            if (!target || !sameTarget(target, binding.target)) {
+                if (bindingScoped)
+                    return false;
+                continue;
+            }
+            if (!isTelegramWorkspaceDeadQueueEntryReclaimable(entry))
+                return false;
+            found = true;
+        }
+    }
+    return found;
+}
 function getTelegramJournalTargetIndex(entries, cache) {
     const cached = cache?.get(entries);
     if (cached)
@@ -147,19 +188,17 @@ function getTelegramJournalTargetIndex(entries, cache) {
     cache?.set(entries, index);
     return index;
 }
-function journalSourceProtectsTarget(index, target) {
+function journalSourceProtectsTarget(index, target, resolveHandoffTarget) {
     const chatId = target.chatId;
     const threadId = target.threadId;
     if (!Number.isNaN(chatId) &&
         !Number.isNaN(threadId) &&
         (index.targets.get(chatId)?.has(threadId) ?? false))
         return true;
-    while (index.cursor < index.entryCount) {
-        const extracted = getJournalUpdateTarget(index.entries[index.cursor].update);
-        index.cursor++;
+    const record = (extracted) => {
         if (!extracted) {
             index.unknown = true;
-            continue;
+            return false;
         }
         let threads = index.targets.get(extracted.chatId);
         if (!threads) {
@@ -167,12 +206,24 @@ function journalSourceProtectsTarget(index, target) {
             index.targets.set(extracted.chatId, threads);
         }
         threads.add(extracted.threadId);
-        if (sameTarget(extracted, target))
+        return sameTarget(extracted, target);
+    };
+    while (index.cursor < index.entryCount) {
+        const entry = index.entries[index.cursor];
+        const originalMatches = record(getJournalUpdateTarget(entry.update));
+        // Acceptance clears the offer but leaves its digest on the new owner in the
+        // donor journal. Neither form persists the recipient's Workspace address.
+        const offered = entry.queueHandoff?.recipientOwner;
+        const offeredMatches = offered ? record(resolveHandoffTarget?.(offered)) : false;
+        const accepted = entry.queueOwner?.handoffId ? entry.queueOwner : undefined;
+        const acceptedMatches = accepted ? record(resolveHandoffTarget?.(accepted)) : false;
+        index.cursor++;
+        if (originalMatches || offeredMatches || acceptedMatches)
             return true;
     }
     return false;
 }
-function resolveAcceptedWorkProtectionWithCache(input, targetCache) {
+function resolveAcceptedWorkProtectionWithCache(input, targetCache, resolveHandoffTarget) {
     let bindingTarget;
     const getBindingTarget = () => {
         if (!bindingTarget) {
@@ -202,7 +253,7 @@ function resolveAcceptedWorkProtectionWithCache(input, targetCache) {
         const index = getTelegramJournalTargetIndex(source.entries, targetCache);
         if (index.entryCount === 0)
             continue;
-        if (journalSourceProtectsTarget(index, getBindingTarget()))
+        if (journalSourceProtectsTarget(index, getBindingTarget(), resolveHandoffTarget))
             return "protected";
         if (index.unknown)
             unknown = true;
@@ -211,6 +262,54 @@ function resolveAcceptedWorkProtectionWithCache(input, targetCache) {
 }
 export function resolveTelegramWorkspaceAcceptedWorkProtection(input) {
     return resolveAcceptedWorkProtectionWithCache(input);
+}
+function selectTelegramWorkspaceJournalPrune(input) {
+    const address = (key, sessionId) => JSON.stringify([sessionId ?? null, key]);
+    const keys = input.binding.journalBindingKeys ?? [];
+    const sessions = input.binding.journalSources ?? [];
+    const expected = [
+        ...keys.map((key) => address(key)),
+        ...sessions.map((source) => address(source.recipientBindingKey, source.sessionId)),
+    ];
+    const shared = input.capture.sources.filter((source) => source.scope.kind === "shared");
+    const bindingSources = input.capture.sources.filter((source) => source.scope.kind === "binding" &&
+        source.scope.bindingKey === input.binding.bindingKey);
+    const sourceByAddress = new Map(bindingSources.flatMap((source) => source.scope.kind === "binding"
+        ? [
+            [
+                address(source.scope.journalBindingKey, source.scope.sessionId),
+                source,
+            ],
+        ]
+        : []));
+    if (!input.capture.complete ||
+        shared.length !== 1 ||
+        shared[0]?.kind !== "available" ||
+        bindingSources.length !== expected.length ||
+        sourceByAddress.size !== expected.length ||
+        expected.some((key) => sourceByAddress.get(key)?.kind !== "available")) {
+        return { kind: "blocked", reason: "incomplete-evidence" };
+    }
+    const empty = new Set(expected.filter((key) => {
+        const source = sourceByAddress.get(key);
+        return source?.kind === "available" && source.entries.length === 0;
+    }));
+    const emptyWriterKeys = new Set([
+        ...keys.filter((key) => empty.has(address(key))),
+        ...sessions
+            .filter((source) => empty.has(address(source.recipientBindingKey, source.sessionId)))
+            .map((source) => source.recipientBindingKey),
+    ]);
+    const quiescent = new Set([...emptyWriterKeys].filter((key) => input.getJournalWriterProtection(key) === "clear"));
+    const removedKeys = keys.filter((key) => empty.has(address(key)) && quiescent.has(key));
+    const removedSources = sessions.filter((source) => empty.has(address(source.recipientBindingKey, source.sessionId)) &&
+        quiescent.has(source.recipientBindingKey));
+    if (empty.size > 0 &&
+        removedKeys.length === 0 &&
+        removedSources.length === 0) {
+        return { kind: "blocked", reason: "writer-not-quiescent" };
+    }
+    return { kind: "selected", removedKeys, removedSources };
 }
 export async function pruneTelegramWorkspaceJournalEvidence(input) {
     const operation = async () => {
@@ -230,51 +329,16 @@ export async function pruneTelegramWorkspaceJournalEvidence(input) {
         catch {
             return { kind: "blocked", reason: "incomplete-evidence" };
         }
-        const address = (key, sessionId) => JSON.stringify([sessionId ?? null, key]);
+        const selection = selectTelegramWorkspaceJournalPrune({
+            binding: input.binding,
+            capture,
+            getJournalWriterProtection: input.getJournalWriterProtection,
+        });
+        if (selection.kind === "blocked")
+            return selection;
         const keys = input.binding.journalBindingKeys ?? [];
         const sessions = input.binding.journalSources ?? [];
-        const expected = [
-            ...keys.map((key) => address(key)),
-            ...sessions.map((source) => address(source.recipientBindingKey, source.sessionId)),
-        ];
-        const shared = capture.sources.filter((source) => source.scope.kind === "shared");
-        const bindingSources = capture.sources.filter((source) => source.scope.kind === "binding" &&
-            source.scope.bindingKey === input.binding.bindingKey);
-        const sourceByAddress = new Map(bindingSources.flatMap((source) => source.scope.kind === "binding"
-            ? [
-                [
-                    address(source.scope.journalBindingKey, source.scope.sessionId),
-                    source,
-                ],
-            ]
-            : []));
-        if (!capture.complete ||
-            shared.length !== 1 ||
-            shared[0]?.kind !== "available" ||
-            bindingSources.length !== expected.length ||
-            sourceByAddress.size !== expected.length ||
-            expected.some((key) => sourceByAddress.get(key)?.kind !== "available")) {
-            return { kind: "blocked", reason: "incomplete-evidence" };
-        }
-        const empty = new Set(expected.filter((key) => {
-            const source = sourceByAddress.get(key);
-            return source?.kind === "available" && source.entries.length === 0;
-        }));
-        const emptyWriterKeys = new Set([
-            ...keys.filter((key) => empty.has(address(key))),
-            ...sessions
-                .filter((source) => empty.has(address(source.recipientBindingKey, source.sessionId)))
-                .map((source) => source.recipientBindingKey),
-        ]);
-        const quiescent = new Set([...emptyWriterKeys].filter((key) => input.getJournalWriterProtection(key) === "clear"));
-        const removedKeys = keys.filter((key) => empty.has(address(key)) && quiescent.has(key));
-        const removedSources = sessions.filter((source) => empty.has(address(source.recipientBindingKey, source.sessionId)) &&
-            quiescent.has(source.recipientBindingKey));
-        if (empty.size > 0 &&
-            removedKeys.length === 0 &&
-            removedSources.length === 0) {
-            return { kind: "blocked", reason: "writer-not-quiescent" };
-        }
+        const { removedKeys, removedSources } = selection;
         const retainedKeys = keys.filter((key) => !removedKeys.includes(key));
         const retainedSources = sessions.filter((source) => !removedSources.includes(source));
         if (!isCurrent()) {
@@ -316,7 +380,7 @@ export async function pruneTelegramWorkspaceJournalEvidence(input) {
 export function captureTelegramWorkspaceExternalProtection(input) {
     return captureTelegramWorkspaceExternalProtectionWithCache(input);
 }
-function captureTelegramWorkspaceExternalProtectionWithCache(input, targetCache) {
+function captureTelegramWorkspaceExternalProtectionWithCache(input, targetCache, resolveHandoffTarget) {
     let liveOwner = "unknown";
     let acceptedWork = "unknown";
     let deliveryAuthority = "unknown";
@@ -334,7 +398,7 @@ function captureTelegramWorkspaceExternalProtectionWithCache(input, targetCache)
             localAcceptedTargets: local.targets,
             journalSources: journals.sources,
             sourcesComplete: journals.complete && local.complete,
-        }, targetCache);
+        }, targetCache, resolveHandoffTarget);
     }
     catch {
         // Unavailable queue or journal evidence must not clear accepted work.
@@ -423,30 +487,79 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
             ...(snapshot ? { sharedSourceReads: snapshot.reads } : {}),
         });
     };
+    const createHandoffTargetResolver = () => {
+        const key = (owner) => JSON.stringify([
+            owner.instanceId, owner.processId, owner.processBirthId, owner.sessionGeneration,
+        ]);
+        let targets;
+        return (owner) => {
+            if (!targets) {
+                const registrations = new Map();
+                for (const follower of deps.listFollowers()) {
+                    const { instanceId, pid, processBirthId, sessionGeneration, target } = follower;
+                    if (!instanceId || pid === undefined || !processBirthId || sessionGeneration === undefined)
+                        continue;
+                    const id = key({ instanceId, processId: pid, processBirthId, sessionGeneration });
+                    const previous = registrations.get(id);
+                    const unambiguous = !registrations.has(id) ||
+                        (previous && target && sameTarget(previous, target));
+                    registrations.set(id, unambiguous && target?.threadId !== undefined
+                        ? { ...target }
+                        : undefined);
+                }
+                targets = registrations;
+            }
+            // A replacement registration cannot conclusively locate cold custody.
+            return targets.get(key(owner));
+        };
+    };
+    const getJournalWriterProtection = deps.getJournalWriterProtection ?? (() => "unknown");
+    const getLiveOwnerProtection = (binding, writer, requireExact = false) => {
+        const owner = writer && getTelegramThreadOwnerFromProfileKey(writer.profileKey);
+        // The manual owner key identifies the original role, not the Pi runtime registration.
+        const exact = writer && owner?.kind === "manual-follower" &&
+            owner.instanceId && getTelegramThreadOwnerKey(owner) === writer.profileKey && writer.instanceId &&
+            writer.registrationGeneration && writer.registrationIncarnation &&
+            writer.bindingKey === binding.bindingKey && writer.sessionId === binding.sessionId &&
+            writer.target.threadId !== undefined && sameTarget(writer.target, binding.target) &&
+            binding.journalBindingsComplete === true &&
+            binding.journalSources?.some(source => source.sessionId === writer.sessionId && source.recipientBindingKey === writer.profileKey)
+            ? writer
+            : undefined;
+        if (deps.listFollowers().some(follower => (follower.target && sameTarget(follower.target, binding.target)) ||
+            (exact && (follower.instanceId === exact.instanceId || follower.profileKey === exact.profileKey))))
+            return "protected";
+        if (!deps.getJournalWriterProtection || (requireExact && !exact))
+            return "unknown";
+        let unknown = binding.journalBindingsComplete !== true;
+        // Keep an unqualified reference or another session with the same writer key in
+        // the ordinary liveness check. Exact revocation is never key-wide closure.
+        const writerKeys = new Set([
+            ...(binding.journalBindingKeys ?? []),
+            ...(binding.journalSources ?? [])
+                .filter(source => !exact || source.sessionId !== exact.sessionId ||
+                source.recipientBindingKey !== exact.profileKey)
+                .map(source => source.recipientBindingKey),
+        ]);
+        for (const key of writerKeys) {
+            const protection = getJournalWriterProtection(key);
+            if (protection === "protected")
+                return "protected";
+            if (protection === "unknown")
+                unknown = true;
+        }
+        if (exact && !writerKeys.has(exact.profileKey) &&
+            getJournalWriterProtection(exact.profileKey) === "unknown")
+            unknown = true;
+        return unknown ? "unknown" : "clear";
+    };
     const captureOne = function (binding) {
         return captureTelegramWorkspaceExternalProtectionWithCache({
             binding,
             getLiveOwnerProtection(candidate) {
-                if (deps
-                    .listFollowers()
-                    .some((follower) => !!follower.target &&
-                    sameTarget(follower.target, candidate.target)))
-                    return "protected";
-                if (!deps.getJournalWriterProtection)
-                    return "unknown";
-                let unknown = candidate.journalBindingsComplete !== true;
-                const writerKeys = new Set([
-                    ...(candidate.journalBindingKeys ?? []),
-                    ...(candidate.journalSources ?? []).map((source) => source.recipientBindingKey),
-                ]);
-                for (const journalBindingKey of writerKeys) {
-                    const protection = deps.getJournalWriterProtection(journalBindingKey);
-                    if (protection === "protected")
-                        return "protected";
-                    if (protection === "unknown")
-                        unknown = true;
-                }
-                return unknown ? "unknown" : "clear";
+                return getLiveOwnerProtection(candidate, candidate.inactiveSinceMs !== undefined
+                    ? candidate.eviction?.revokedWriter
+                    : undefined);
             },
             getLocalAcceptedTargets(candidate) {
                 const items = deps.getQueuedItems();
@@ -469,12 +582,28 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
                     getDeliveryAuthorityProtection: deps.getDeliveryAuthorityProtection,
                 }
                 : {}),
-        }, snapshot?.targets);
+        }, snapshot?.targets, snapshot
+            ? (snapshot.resolveHandoffTarget ??= createHandoffTargetResolver())
+            : createHandoffTargetResolver());
     };
     return {
-        capture: Object.assign(captureOne, { withSnapshot }),
+        capture: Object.assign(captureOne, {
+            withSnapshot,
+            getPrunedWriterProtection(binding, writer) {
+                if (binding.eviction || binding.inactiveSinceMs !== undefined)
+                    return "unknown";
+                try {
+                    return getLiveOwnerProtection(binding, writer, true);
+                }
+                catch {
+                    return "unknown";
+                }
+            },
+            captureJournalSources,
+            getJournalWriterProtection,
+        }),
         captureJournalSources,
-        getJournalWriterProtection: deps.getJournalWriterProtection ?? (() => "unknown"),
+        getJournalWriterProtection,
     };
 }
 /** Callable protection view retained for callers that need no metadata observation ports. */
@@ -598,11 +727,7 @@ export function createTelegramWorkspaceDeadOwnerQueueReclaimer(deps) {
                 return { kind: "blocked", reason: "unsupported-custody" };
             const seen = new Set();
             for (const entry of relevant) {
-                if (entry.state !== "queued" ||
-                    (entry.queueKind !== "prompt" && entry.queueKind !== "control") ||
-                    !entry.queueReceiptId ||
-                    !entry.queueOwner ||
-                    entry.queueHandoff) {
+                if (!isTelegramWorkspaceDeadQueueEntryReclaimable(entry)) {
                     return { kind: "blocked", reason: "unsupported-custody" };
                 }
                 if (seen.has(entry.queueReceiptId))
@@ -615,6 +740,7 @@ export function createTelegramWorkspaceDeadOwnerQueueReclaimer(deps) {
                             candidate.queueKind !== entry.queueKind ||
                             !candidate.queueOwner ||
                             candidate.queueHandoff !== undefined ||
+                            candidate.queueOwner.handoffId !== undefined ||
                             !isDeepStrictEqual(candidate.queueOwner, entry.queueOwner) ||
                             !target ||
                             !sameTarget(target, binding.target));
@@ -980,12 +1106,45 @@ export async function executeTelegramWorkspaceRetirement(input) {
         };
     });
 }
-function findEligibleCandidate(occupancy, reservedSlots, nowMs) {
-    const allocation = planTelegramWorkspaceSlotAllocation({
+function matchesTelegramWorkspaceRetirementExpectedVictim(expected, victim) {
+    return (typeof expected.slot === "string" &&
+        typeof victim.slot === "string" &&
+        expected.bindingKey === victim.bindingKey &&
+        expected.slot.toLowerCase() === victim.slot.toLowerCase() &&
+        sameTarget(expected.target, victim.target));
+}
+/** Detachment proves eligibility; it does not refresh genuine slot-use history. */
+export function getTelegramWorkspaceDetachedVictimRankMs(binding, nowMs) {
+    const inactive = binding.inactiveSinceMs;
+    if (inactive === undefined || !Number.isFinite(inactive) || inactive < 0 || inactive > nowMs)
+        return undefined;
+    const rank = binding.lastMeaningfulUseAtMs ?? inactive;
+    return Number.isFinite(rank) && rank >= 0 && rank <= nowMs ? rank : undefined;
+}
+function planDetachedWorkspaceSlotAllocation(snapshot, bindings) {
+    const byKey = new Map(bindings.map((binding) => [binding.bindingKey, binding]));
+    return planTelegramWorkspaceSlotAllocation({
+        ...snapshot,
+        bindings: snapshot.bindings.map((entry) => {
+            if (entry.protection !== "eligible")
+                return entry;
+            const binding = byKey.get(entry.bindingKey);
+            if (!binding || binding.inactiveSinceMs !== entry.inactiveSinceMs ||
+                binding.slot?.toLowerCase() !== entry.slot)
+                return { ...entry, protection: "unknown" };
+            return {
+                ...entry,
+                inactiveSinceMs: getTelegramWorkspaceDetachedVictimRankMs(binding, snapshot.nowMs),
+            };
+        }),
+    });
+}
+function findEligibleCandidate(occupancy, reservedSlots, nowMs, bindings) {
+    const allocation = planDetachedWorkspaceSlotAllocation({
         bindings: occupancy,
         reservedSlots,
         nowMs,
-    });
+    }, bindings);
     if (allocation.kind === "free") {
         return { kind: "not-needed", reason: "free-capacity" };
     }
@@ -1009,6 +1168,10 @@ export async function prepareTelegramWorkspaceRetirement(deps) {
     }
     if (existing.length === 1) {
         const intent = existing[0];
+        if (deps.expectedVictim &&
+            !matchesTelegramWorkspaceRetirementExpectedVictim(deps.expectedVictim, intent.binding)) {
+            return { kind: "blocked", reason: "existing-intent-conflict" };
+        }
         const binding = deps.store
             .listWorkspaceBindings()
             .find((candidate) => candidate.bindingKey === intent.binding.bindingKey);
@@ -1030,16 +1193,19 @@ export async function prepareTelegramWorkspaceRetirement(deps) {
     }
     const nowMs = getNowMs();
     const snapshot = deps.store.captureWorkspaceSlotOccupancy(deps.getExternalProtection);
-    const selection = findEligibleCandidate(snapshot.bindings, snapshot.reservedSlots, nowMs);
+    const bindings = deps.store.listWorkspaceBindings();
+    const selection = findEligibleCandidate(snapshot.bindings, snapshot.reservedSlots, nowMs, bindings);
     if (selection.kind !== "candidate")
         return selection;
     const selected = selection.candidate;
-    const binding = deps.store
-        .listWorkspaceBindings()
-        .find((candidate) => candidate.bindingKey === selected.bindingKey);
+    const binding = bindings.find((candidate) => candidate.bindingKey === selected.bindingKey);
     if (!binding?.slot ||
         binding.slot.toLowerCase() !== selected.slot ||
-        binding.inactiveSinceMs !== selected.inactiveSinceMs) {
+        getTelegramWorkspaceDetachedVictimRankMs(binding, nowMs) !== selected.inactiveSinceMs) {
+        return { kind: "blocked", reason: "state-changed" };
+    }
+    if (deps.expectedVictim &&
+        !matchesTelegramWorkspaceRetirementExpectedVictim(deps.expectedVictim, binding)) {
         return { kind: "blocked", reason: "state-changed" };
     }
     const intent = {
@@ -1074,6 +1240,19 @@ export async function prepareTelegramWorkspaceRetirement(deps) {
 export async function runTelegramWorkspaceRetirementLifecycle(input) {
     let intent = input.store.listWorkspaceRetirementIntents()[0];
     const retainedFence = input.admission.read().fence;
+    if (input.expectedVictim &&
+        ((intent &&
+            !matchesTelegramWorkspaceRetirementExpectedVictim(input.expectedVictim, intent.binding)) ||
+            (!intent &&
+                retainedFence &&
+                isTelegramWorkspaceRetirementFence(retainedFence) &&
+                !matchesTelegramWorkspaceRetirementExpectedVictim(input.expectedVictim, retainedFence)))) {
+        return {
+            kind: "blocked",
+            stage: "adoption",
+            reason: "existing-intent-conflict",
+        };
+    }
     if (retainedFence &&
         isTelegramWorkspaceRetirementFence(retainedFence) &&
         retainedFence.phase === "deletion-rejected") {
@@ -1177,6 +1356,7 @@ export async function runTelegramWorkspaceRetirementLifecycle(input) {
             getProfileKey: input.getProfileKey,
             isCurrent: input.isCurrent,
             getNowMs: input.getNowMs,
+            expectedVictim: input.expectedVictim,
         });
         if (preparation.kind === "not-needed")
             return preparation;
@@ -1216,7 +1396,7 @@ export function createTelegramWorkspaceSlotRotation(input) {
         return requests.runExclusive(async () => {
             if (!isCurrent())
                 throw new Error("Telegram Workspace allocation lost leader authority.");
-            const rotate = async (options) => {
+            const rotate = async (expectedVictim) => {
                 const result = await input.runExclusive(async () => {
                     if (!isCurrent())
                         throw new Error("Telegram Workspace rotation lost leader authority.");
@@ -1230,6 +1410,7 @@ export function createTelegramWorkspaceSlotRotation(input) {
                         getLeaderEpoch: input.getLeaderEpoch,
                         getProfileKey: () => profileKey,
                         isCurrent,
+                        expectedVictim,
                         // This entire lifecycle already owns the shared gate, without an admission lease.
                         runExclusive: async (action) => action(),
                         deleteForumTopic(permit, body) {
@@ -1261,54 +1442,6 @@ export function createTelegramWorkspaceSlotRotation(input) {
                         },
                     });
                 });
-                if (options?.reuseWhenProtected &&
-                    result.kind === "blocked" &&
-                    result.stage === "preparation" &&
-                    result.reason === "protected-capacity") {
-                    // Every letter is protected, so deleting a Thread is off the table: reassign the
-                    // least recently used letter as metadata and keep its Thread, journals and work.
-                    const reused = await input.runExclusive(async () => {
-                        if (!isCurrent())
-                            throw new Error("Telegram Workspace slot reuse lost leader authority.");
-                        await input.store.load();
-                        if (!isCurrent())
-                            throw new Error("Telegram Workspace slot reuse lost leader authority.");
-                        return input.store.reuseLeastRecentlyUsedWorkspaceSlot(isCurrent);
-                    });
-                    if (!isCurrent())
-                        throw new Error("Telegram Workspace rotation lost leader authority.");
-                    if (reused) {
-                        if (reused.kind === "reused") {
-                            // The store commit is final. Await display repair before the next allocation,
-                            // but never roll back or repeat a published reuse after a transport failure.
-                            try {
-                                await input.onSlotReused?.(reused.bindingKey, isCurrent);
-                            }
-                            catch (error) {
-                                try {
-                                    input.recordEvent("Telegram Workspace slot display update failed.", {
-                                        slot: reused.slot,
-                                        error: error instanceof Error ? error.message : String(error),
-                                    });
-                                }
-                                catch {
-                                    /* A diagnostic failure grants no rollback or another display attempt. */
-                                }
-                            }
-                            if (!isCurrent())
-                                throw new Error("Telegram Workspace rotation lost leader authority.");
-                            try {
-                                input.recordEvent("Telegram Workspace slot reused.", {
-                                    slot: reused.slot,
-                                });
-                            }
-                            catch {
-                                /* Diagnostics cannot turn a published reassignment into another attempt. */
-                            }
-                        }
-                        return { kind: "reused" };
-                    }
-                }
                 if (result.kind !== "retired" &&
                     result.kind !== "not-needed" &&
                     result.kind !== "cancelled") {
@@ -1350,81 +1483,178 @@ export function createTelegramWorkspaceSlotRotation(input) {
             catch (error) {
                 if (!(error instanceof TelegramWorkspaceSlotUnavailableError))
                     throw error;
+                if (input.selectAndRevokeLiveVictim) {
+                    if (!isCurrent())
+                        throw new Error("Telegram Workspace rotation lost leader authority.");
+                    // Revocation acquires its own admission and shared gate.
+                    const victim = await input.selectAndRevokeLiveVictim(isCurrent);
+                    if (!isCurrent())
+                        throw new Error("Telegram Workspace rotation lost leader authority.");
+                    if (victim) {
+                        const result = await rotate({ ...victim, target: { ...victim.target } });
+                        if (result.kind !== "retired")
+                            throw new Error(`Telegram Workspace pinned retirement did not complete (${result.kind}).`);
+                        return operation();
+                    }
+                }
                 if (input.pruneJournalEvidence || input.reclaimDeadOwnerQueuedWork) {
+                    const withSnapshot = input.getExternalProtection.withSnapshot ??
+                        ((capture) => capture());
                     const candidates = await input.runExclusive(async () => {
                         await input.store.load();
                         if (!isCurrent())
                             throw new Error("Telegram Workspace reclamation lost leader authority.");
-                        const snapshot = input.store.captureWorkspaceSlotOccupancy(input.getExternalProtection);
-                        const allocation = planTelegramWorkspaceSlotAllocation({
-                            ...snapshot,
-                            nowMs: Date.now(),
+                        return withSnapshot(() => {
+                            const snapshot = input.store.captureWorkspaceSlotOccupancy(input.getExternalProtection);
+                            const nowMs = Date.now();
+                            const bindings = input.store.listWorkspaceBindings();
+                            const allocation = planDetachedWorkspaceSlotAllocation({
+                                ...snapshot,
+                                nowMs,
+                            }, bindings);
+                            if (allocation.kind === "free" ||
+                                (allocation.kind === "blocked" &&
+                                    allocation.reason !== "protected-capacity"))
+                                return [];
+                            if (allocation.kind === "reclaim" && !input.pruneJournalEvidence)
+                                return [];
+                            const captureJournalSources = input.getExternalProtection.captureJournalSources;
+                            const getJournalWriterProtection = input.getExternalProtection.getJournalWriterProtection;
+                            const journalCaptures = new Map();
+                            const captureForPrefilter = (binding) => {
+                                if (!captureJournalSources)
+                                    return undefined;
+                                const cached = journalCaptures.get(binding.bindingKey);
+                                if (cached !== undefined)
+                                    return cached ?? undefined;
+                                try {
+                                    const capture = captureJournalSources(binding);
+                                    journalCaptures.set(binding.bindingKey, capture);
+                                    return capture;
+                                }
+                                catch {
+                                    journalCaptures.set(binding.bindingKey, null);
+                                    return undefined;
+                                }
+                            };
+                            // A slotless binding holds no letter, so pruning it cannot release capacity.
+                            const ordered = bindings.flatMap((binding) => {
+                                const inactiveSinceMs = getTelegramWorkspaceDetachedVictimRankMs(binding, nowMs);
+                                return binding.slot && inactiveSinceMs !== undefined &&
+                                    (allocation.kind !== "reclaim" || binding.bindingKey === allocation.candidate.bindingKey)
+                                    ? [{ binding, bindingKey: binding.bindingKey, inactiveSinceMs }]
+                                    : [];
+                            }).sort(compareTelegramWorkspaceEligibleVictims);
+                            const selected = [];
+                            for (const { binding } of ordered) {
+                                const needsPrune = (() => {
+                                    if (!input.pruneJournalEvidence ||
+                                        !captureJournalSources ||
+                                        !getJournalWriterProtection)
+                                        return false;
+                                    const capture = captureForPrefilter(binding);
+                                    if (!capture)
+                                        return false;
+                                    try {
+                                        const selection = selectTelegramWorkspaceJournalPrune({
+                                            binding,
+                                            capture,
+                                            getJournalWriterProtection,
+                                        });
+                                        return (selection.kind === "selected" &&
+                                            selection.removedKeys.length +
+                                                selection.removedSources.length >
+                                                0);
+                                    }
+                                    catch {
+                                        return false;
+                                    }
+                                })();
+                                const needsReclaim = (() => {
+                                    if (!input.reclaimDeadOwnerQueuedWork)
+                                        return false;
+                                    try {
+                                        const evidence = input.getExternalProtection(binding);
+                                        if (evidence.liveOwner !== "clear" ||
+                                            evidence.acceptedWork !== "protected" ||
+                                            evidence.deliveryAuthority !== "clear")
+                                            return false;
+                                        if (!captureJournalSources)
+                                            return true;
+                                        const capture = captureForPrefilter(binding);
+                                        return (!!capture &&
+                                            hasTelegramWorkspaceDeadQueueReclaimCandidate(binding, capture));
+                                    }
+                                    catch {
+                                        return false;
+                                    }
+                                })();
+                                if (needsPrune || needsReclaim)
+                                    selected.push({ binding, prune: needsPrune, reclaim: needsReclaim });
+                            }
+                            return selected;
                         });
-                        if (allocation.kind === "free" ||
-                            (allocation.kind === "blocked" &&
-                                allocation.reason !== "protected-capacity"))
-                            return [];
-                        if (allocation.kind === "reclaim" && !input.pruneJournalEvidence)
-                            return [];
-                        // A slotless binding holds no letter, so pruning it cannot release capacity.
-                        return input.store
-                            .listWorkspaceBindings()
-                            .filter((binding) => !!binding.slot &&
-                            (allocation.kind !== "reclaim" ||
-                                binding.bindingKey === allocation.candidate.bindingKey) &&
-                            typeof binding.inactiveSinceMs === "number" &&
-                            Number.isFinite(binding.inactiveSinceMs) &&
-                            binding.inactiveSinceMs >= 0)
-                            .sort((left, right) => left.inactiveSinceMs - right.inactiveSinceMs ||
-                            (left.slot ?? "").localeCompare(right.slot ?? ""));
                     });
-                    for (const original of candidates) {
-                        let binding = original;
-                        if (input.pruneJournalEvidence &&
-                            (binding.journalBindingKeys?.length ?? 0) +
-                                (binding.journalSources?.length ?? 0) >
-                                0) {
+                    for (const selected of candidates) {
+                        if (!isCurrent())
+                            throw new Error("Telegram Workspace reclamation lost leader authority.");
+                        let binding = selected.binding;
+                        let permitReclaim = selected.reclaim;
+                        let progressed = false;
+                        let stop = false;
+                        if (selected.prune && input.pruneJournalEvidence) {
                             const pruned = await input.pruneJournalEvidence(binding, isCurrent);
                             if (!isCurrent())
                                 throw new Error("Telegram Workspace pruning lost leader authority.");
-                            if (pruned.kind !== "committed")
-                                continue;
-                            binding = pruned.binding;
-                            const removed = pruned.removedKeys.length +
-                                (pruned.removedSources?.length ?? 0);
-                            if (removed > 0) {
+                            if (pruned.kind !== "committed") {
+                                permitReclaim = false;
+                                if (pruned.reason === "publication-refused")
+                                    stop = true;
+                            }
+                            else {
+                                binding = pruned.binding;
+                                const removed = pruned.removedKeys.length +
+                                    (pruned.removedSources?.length ?? 0);
+                                if (removed > 0) {
+                                    progressed = true;
+                                    try {
+                                        input.recordEvent("Telegram Workspace journal evidence pruned.", { slot: binding.slot, removed });
+                                    }
+                                    catch {
+                                        /* Diagnostics cannot revoke a published metadata subset. */
+                                    }
+                                }
+                            }
+                        }
+                        if (permitReclaim && input.reclaimDeadOwnerQueuedWork) {
+                            const reclaimed = await input.reclaimDeadOwnerQueuedWork(binding, isCurrent);
+                            if (!isCurrent())
+                                throw new Error("Telegram Workspace reclamation lost leader authority.");
+                            if (reclaimed.kind === "recovered") {
+                                progressed = true;
                                 try {
-                                    input.recordEvent("Telegram Workspace journal evidence pruned.", { slot: binding.slot, removed });
+                                    input.recordEvent("Telegram Workspace dead-owner queue reclaimed.", {
+                                        slot: binding.slot,
+                                        receipts: reclaimed.receipts,
+                                        updateCount: reclaimed.updateIds.length,
+                                    });
                                 }
                                 catch {
-                                    /* Diagnostics cannot revoke a published metadata subset. */
+                                    /* Diagnostics cannot revoke journal-owned recovery. */
                                 }
                             }
+                            else if (reclaimed.kind === "blocked" &&
+                                (reclaimed.reason === "authority-changed" ||
+                                    reclaimed.reason === "mutation-refused" ||
+                                    reclaimed.reason === "protection-retained")) {
+                                stop = true;
+                            }
                         }
-                        if (!input.reclaimDeadOwnerQueuedWork)
-                            continue;
-                        const evidence = input.getExternalProtection(binding);
-                        if (evidence.liveOwner !== "clear" ||
-                            evidence.acceptedWork !== "protected" ||
-                            evidence.deliveryAuthority !== "clear")
-                            continue;
-                        const reclaimed = await input.reclaimDeadOwnerQueuedWork(binding, isCurrent);
-                        if (reclaimed.kind === "recovered") {
-                            try {
-                                input.recordEvent("Telegram Workspace dead-owner queue reclaimed.", {
-                                    slot: binding.slot,
-                                    receipts: reclaimed.receipts,
-                                    updateCount: reclaimed.updateIds.length,
-                                });
-                            }
-                            catch {
-                                /* Diagnostics cannot revoke journal-owned recovery. */
-                            }
+                        if (stop || progressed)
                             break;
-                        }
                     }
                 }
-                await rotate({ reuseWhenProtected: true });
+                await rotate();
                 return operation();
             }
         });

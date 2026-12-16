@@ -32,6 +32,7 @@ import {
   TelegramWorkspaceAdmissionError,
   type TelegramWorkspaceAdmissionLedger,
   type TelegramWorkspaceAdmissionOwner,
+  type TelegramWorkspaceAdmissionScope,
   type TelegramWorkspaceDeletionFenceKind,
   type TelegramWorkspaceRetirementFence,
 } from "../lib/workspace-admission.ts";
@@ -78,6 +79,156 @@ function createLedger(input: {
     authorizeJournalWriterProtocolClosure: input.authorizeJournalWriterProtocolClosure,
   });
 }
+
+test("live follower revocation excludes overlapping writers in either admission order", () => {
+  const exact: TelegramWorkspaceAdmissionScope = { kind: "target", target };
+  const otherThread: TelegramWorkspaceAdmissionScope = {
+    kind: "target", target: { ...target, threadId: target.threadId + 1 },
+  };
+  const chat: TelegramWorkspaceAdmissionScope = { kind: "chat", chatId: target.chatId };
+  const profile: TelegramWorkspaceAdmissionScope = { kind: "profile" };
+  const revocation = "workspace.revoke-live-follower";
+  const { dir, path } = createTempPath();
+  try {
+    const ledger = createStateLedger({ path });
+    const cases = [
+      { revokeScope: exact, writerScope: exact, blocked: true },
+      { revokeScope: exact, writerScope: chat, blocked: true },
+      { revokeScope: exact, writerScope: profile, blocked: true },
+      { revokeScope: profile, writerScope: otherThread, blocked: true },
+      { revokeScope: exact, writerScope: otherThread, blocked: false },
+      { revokeScope: exact, writerScope: { kind: "chat", chatId: target.chatId + 1 } as const, blocked: false },
+    ];
+    for (const writer of ["journal.append", "queue.handoff"]) {
+      for (const { revokeScope, writerScope, blocked } of cases) {
+        const revokeInput = { operationId: "revoke", operationKind: revocation, scope: revokeScope };
+        const writerInput = { operationId: "write", operationKind: writer, scope: writerScope };
+        for (const [first, second] of [[revokeInput, writerInput], [writerInput, revokeInput]] as const) {
+          const held = ledger.acquireAdmission(first);
+          assert.equal(held.kind, "acquired");
+          const concurrent = ledger.acquireAdmission(second);
+          if (blocked) {
+            assert.deepEqual(concurrent, { kind: "blocked", reason: "live-follower-revocation-conflict" });
+          } else {
+            assert.equal(concurrent.kind, "acquired");
+            assert.equal(ledger.releaseAdmission(concurrent.lease), true);
+          }
+          assert.equal(ledger.releaseAdmission(held.lease), true);
+          const afterRelease = ledger.acquireAdmission(second);
+          assert.equal(afterRelease.kind, "acquired");
+          assert.equal(ledger.releaseAdmission(afterRelease.lease), true);
+        }
+      }
+    }
+
+    const held = ledger.acquireAdmission({ operationId: "revoke", operationKind: revocation, scope: exact });
+    assert.equal(held.kind, "acquired");
+    const ordinary = ledger.acquireAdmission({ operationId: "ordinary", operationKind: "workspace.register", scope: profile });
+    assert.equal(ordinary.kind, "acquired");
+    assert.equal(ledger.releaseAdmission(ordinary.lease), true);
+    assert.equal(ledger.releaseAdmission(held.lease), true);
+    const append = ledger.acquireAdmission({ operationId: "append", operationKind: "journal.append", scope: exact });
+    const handoff = ledger.acquireAdmission({ operationId: "handoff", operationKind: "queue.handoff", scope: exact });
+    assert.equal(append.kind, "acquired");
+    assert.equal(handoff.kind, "acquired");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("active turns and exact revocation exclude each other across ledger instances", () => {
+  const { dir, path } = createTempPath();
+  try {
+    const follower = createStateLedger({ path });
+    const leader = createStateLedger({ path, owner: { processId: 102, processBirthId: "102:leader" } });
+    const otherThread = { ...target, threadId: target.threadId + 1 };
+    const revoke = (candidate: typeof target) => leader.acquireAdmission({
+      operationId: `revoke:${candidate.threadId}`,
+      operationKind: "workspace.revoke-live-follower",
+      scope: { kind: "target", target: candidate },
+    });
+    const blocked = { kind: "blocked", reason: "live-follower-revocation-conflict" };
+    const first = follower.acquireActiveTurn(target);
+    const second = follower.acquireActiveTurn(target);
+    assert.equal(first.kind, "acquired");
+    assert.equal(second.kind, "acquired");
+    assert.equal(leader.hasActiveTurn(target), true);
+    assert.equal(leader.hasActiveTurn(otherThread), false);
+    const unrelated = revoke(otherThread);
+    assert.equal(unrelated.kind, "acquired");
+    assert.deepEqual(follower.acquireActiveTurn(otherThread), blocked);
+    assert.deepEqual(revoke(target), blocked);
+    first.release();
+    first.release();
+    assert.deepEqual(revoke(target), blocked);
+    second.release();
+    assert.equal(leader.hasActiveTurn(target), false);
+    const revocation = revoke(target);
+    assert.equal(revocation.kind, "acquired");
+    assert.deepEqual(follower.acquireActiveTurn(target), blocked);
+    assert.equal(leader.releaseAdmission(revocation.lease), true);
+    const next = follower.acquireActiveTurn(target);
+    assert.equal(next.kind, "acquired");
+    first.release();
+    assert.deepEqual(revoke(target), blocked);
+    next.release();
+    assert.equal(leader.releaseAdmission(unrelated.lease), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("active turn survives ledger reopen and is ignored only after owner death is proven", () => {
+  const { dir, path } = createTempPath();
+  try {
+    const follower = createStateLedger({ path });
+    assert.equal(follower.acquireActiveTurn(target).kind, "acquired");
+    let liveness: "alive" | "unverifiable" | "dead" = "alive";
+    const reopened = createStateLedger({
+      path,
+      owner: { processId: owner.processId, processBirthId: "101:replacement" },
+      getProcessLiveness: (candidate) => candidate.processBirthId === owner.processBirthId ? liveness : "alive",
+    });
+    const revocation = {
+      operationId: "revoke",
+      operationKind: "workspace.revoke-live-follower",
+      scope: { kind: "target", target } as const,
+    };
+    for (const status of ["alive", "unverifiable"] as const) {
+      liveness = status;
+      assert.equal(reopened.hasActiveTurn(target), true);
+      assert.equal(reopened.acquireAdmission(revocation).kind, "blocked");
+    }
+    liveness = "dead";
+    assert.equal(reopened.hasActiveTurn(target), false);
+    assert.equal(reopened.read().leases.length, 1, "selector read must not mutate custody");
+    assert.equal(reopened.acquireAdmission(revocation).kind, "acquired");
+    assert.deepEqual(reopened.read().leases.map((lease) => lease.operationKind), [revocation.operationKind]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reopened admission retains revocation exclusion until owner death is proven", () => {
+  const { dir, path } = createTempPath();
+  try {
+    const scope = { kind: "target", target } as const;
+    const ledger = createStateLedger({ path });
+    assert.equal(ledger.acquireAdmission({ operationId: "revoke", operationKind: "workspace.revoke-live-follower", scope }).kind, "acquired");
+    let liveness: "unverifiable" | "dead" = "unverifiable";
+    const reopened = createStateLedger({
+      path,
+      owner: { processId: 102, processBirthId: "102:start:successor" },
+      getProcessLiveness: (candidate) => candidate.processId === owner.processId ? liveness : "alive",
+    });
+    const append = { operationId: "append", operationKind: "journal.append", scope };
+    assert.deepEqual(reopened.acquireAdmission(append), { kind: "blocked", reason: "live-follower-revocation-conflict" });
+    liveness = "dead";
+    assert.equal(reopened.acquireAdmission(append).kind, "acquired");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function acquireFence(
   ledger: TelegramWorkspaceAdmissionLedger,

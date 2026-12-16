@@ -34,8 +34,9 @@ import * as Routing from "./routing.ts";
 import * as Runtime from "./runtime.ts";
 import * as Setup from "./setup.ts";
 import * as Status from "./status.ts";
-import type { TelegramTarget } from "./target.ts";
+import { isTelegramThreadTarget, type TelegramTarget } from "./target.ts";
 import * as TelegramApi from "./telegram-api.ts";
+import type { TelegramWorkspaceAdmissionLedger } from "./workspace-admission.ts";
 
 /** Compose any registered held command over captured recipient effects; no ordinary follower API fallback. */
 export function createTelegramFollowerSelectedCommandBinding<
@@ -212,6 +213,7 @@ export interface TelegramQueueBindingRuntime<TContext> {
   requestNextDispatchAnnouncement: () => void;
   cancelNextDispatchAnnouncement: () => void;
   watchdog: Queue.TelegramQueueDispatchWatchdogRuntime<TContext>;
+  releaseNativeSteerProtection: (capturedGeneration: number) => void;
   onTurnEnd: (
     event: Pick<Pi.TurnEndEvent, "turnIndex" | "outcome">,
     ctx: TContext,
@@ -254,6 +256,11 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
     "isBound" | "getGeneration" | "isGenerationActive"
   >;
   promptDispatch: Runtime.TelegramPromptDispatchRuntime<TContext>;
+  followerTurnProtection?: {
+    ownsDirect: () => boolean;
+    captureRegistrationAuthority: (target: TelegramTarget) => (() => boolean) | undefined;
+    getLedger: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireActiveTurn"> | undefined;
+  };
   isIdle: (ctx: TContext) => boolean;
   hasPendingMessages: (ctx: TContext) => boolean;
   isContextCurrent?: (ctx: TContext) => boolean;
@@ -301,6 +308,28 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
     updateStatus: deps.updateStatus,
     recordRuntimeEvent: deps.recordRuntimeEvent,
   });
+  const acquireActiveTurnProtection: Queue.TelegramAcquireActiveTurnProtection = (target) => {
+    const ports = deps.followerTurnProtection;
+    if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target) || ports.ownsDirect()) return;
+    const isRegistrationCurrent = ports.captureRegistrationAuthority(target);
+    const ledger = ports.getLedger();
+    if (!ledger || !isRegistrationCurrent) {
+      throw new Error("Telegram active turn requires exact follower registration and Workspace admission.");
+    }
+    const admission = ledger.acquireActiveTurn(target);
+    if (admission.kind !== "acquired") {
+      throw new Error(`Telegram Workspace admission refused active-turn protection: ${admission.reason}.`);
+    }
+    try {
+      if (!isRegistrationCurrent()) {
+        throw new Error("Telegram follower registration is no longer published for the active turn.");
+      }
+    } catch (error) {
+      admission.release();
+      throw error;
+    }
+    return admission.release;
+  };
   const dispatch = Queue.createTelegramQueueDispatchRuntime({
     ...deps.store,
     isCompactionInProgress: deps.lifecycle.isCompactionInProgress,
@@ -348,6 +377,7 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
       deps.reconcileNextDispatchAnnouncementReplyOwnership,
     recordRuntimeEvent: deps.recordRuntimeEvent,
     ...deps.promptDispatch,
+    acquireActiveTurnProtection,
     onPromptDispatchStart: (ctx, chatId, target, item) => {
       deps.activeToolFence?.narrowForTurn(item);
       deps.promptDispatch.onPromptDispatchStart(ctx, chatId, target);
@@ -360,6 +390,7 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
   });
   const steer = Queue.createTelegramSteerBoundaryRuntime({
     ...deps.store,
+    acquireActiveTurnProtection,
     getGeneration: deps.deferredDispatch.getGeneration,
     isContextCurrent: (ctx: TContext) => !deps.isShutdownRequested?.() && deps.isContextCurrent?.(ctx) === true,
     isBlocked: (ctx: TContext) =>
@@ -384,6 +415,7 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
   return {
     mutation,
     onTurnEnd: steer.onTurnEnd,
+    releaseNativeSteerProtection: steer.releaseNativeSteerProtection,
     dispatchNext: dispatch.dispatchNext,
     requestNextDispatchAnnouncement: dispatch.requestNextDispatchAnnouncement,
     cancelNextDispatchAnnouncement: dispatch.cancelNextDispatchAnnouncement,
@@ -1377,6 +1409,7 @@ interface TelegramLifecycleBindingDeps {
     NonNullable<OutboundHandlers.TelegramVoiceReplySenderDeps["sendTextReply"]>;
   dispatchNextQueuedTelegramTurn: (ctx: Pi.ExtensionContext) => void;
   onSteerTurnEnd?: TelegramQueueBindingRuntime<Pi.ExtensionContext>["onTurnEnd"];
+  releaseNativeSteerProtection?: TelegramQueueBindingRuntime<Pi.ExtensionContext>["releaseNativeSteerProtection"];
   onPromptHandedOff?: (
     turn: Queue.PendingTelegramTurn,
     ctx: Pi.ExtensionContext,
@@ -1471,6 +1504,7 @@ export function registerTelegramLifecycleRuntimeHooks({
   sendTextReply,
   dispatchNextQueuedTelegramTurn,
   onSteerTurnEnd,
+  releaseNativeSteerProtection,
   onPromptHandedOff,
   answerGuestQuery,
   editGuestInlineMessage,
@@ -1656,9 +1690,8 @@ export function registerTelegramLifecycleRuntimeHooks({
       phase: "agent-end-background-delivery",
     });
   };
-  const scheduleActiveTurnDelivery = (task: () => Promise<void>): void => {
-    void publicationRuntime.enqueue(task).catch(recordPublicationFailure);
-  };
+  const scheduleActiveTurnDelivery = (task: () => Promise<void>): Promise<void> =>
+    publicationRuntime.enqueue(task).catch(recordPublicationFailure);
   const agentHookDeps: Queue.TelegramAgentLifecycleHooksRuntimeDeps<
     Queue.PendingTelegramTurn,
     Pi.ExtensionContext,
@@ -1711,9 +1744,7 @@ export function registerTelegramLifecycleRuntimeHooks({
       if (!matches) pending?.reservation?.cancel();
       const reservation = (matches ? pending?.reservation : undefined) ?? publicationRuntime.reserve();
       return {
-        schedule: (task) => {
-          void reservation.publish(task).catch(recordPublicationFailure);
-        },
+        schedule: (task) => reservation.publish(task).catch(recordPublicationFailure),
         cancel: reservation.cancel,
       };
     },
@@ -1806,7 +1837,7 @@ export function registerTelegramLifecycleRuntimeHooks({
     text: string,
     ctx: Pi.ExtensionContext,
   ): void => {
-    scheduleActiveTurnDelivery(prepareCompactionNotice(text, ctx));
+    void scheduleActiveTurnDelivery(prepareCompactionNotice(text, ctx));
   };
   const compactionObserver = Lifecycle.createTelegramCompactionObserverRuntime({
     isContextActive: isSessionContextActive,
@@ -1863,6 +1894,7 @@ export function registerTelegramLifecycleRuntimeHooks({
       const generation = getSessionGeneration?.();
       const isCurrent = () => (!getSessionGeneration || Object.is(getSessionGeneration(), generation)) && isSessionContextActive(ctx);
       if (!isCurrent()) return;
+      releaseNativeSteerProtection?.(deferredQueueDispatchRuntime.getGeneration());
       activeToolFence?.restore();
       buttonActionStore.clear?.();
       const buttonsStopped = buttonActionStore.waitForPublicationIdle?.();
@@ -2045,6 +2077,7 @@ export function registerTelegramLifecycleRuntimeHooks({
     },
     async onAgentSettled(event, ctx) {
       if (!isSessionContextActive(ctx)) return;
+      releaseNativeSteerProtection?.(deferredQueueDispatchRuntime.getGeneration());
       const pending = pendingFinalPublication;
       try {
         await agentLifecycleHooks.onAgentSettled(event, ctx);

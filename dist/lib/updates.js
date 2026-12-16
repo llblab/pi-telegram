@@ -6,6 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { withoutTelegramTurnReplyAnchor } from "./turns.js";
+import { isSameTelegramBusFollowerRegistration, } from "./bus.js";
 import { createTelegramUserPairingRuntime, evaluateTelegramSenderAccess, getTelegramAuthorizationState, } from "./config.js";
 import { TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_VERSION, areTelegramUpdateJournalQueueOwnersEqual, createTelegramUpdateJournalEntryDigest, doesTelegramJournalUpdateNameThread, isTelegramJournalLoneCallbackUpdate, getTelegramUpdateJournalBindingPath, isTelegramUpdateJournalLegacyFamilyVersion, isTelegramUpdateJournalQueueOwnerProcess, parseTelegramUpdateJournalQueueOwner, } from "./journal.js";
 import { isPiStaleContextError } from "./pi.js";
@@ -201,11 +202,15 @@ const TELEGRAM_HELD_SOURCE_INSPECTION_LIMIT = 20;
 function bindTelegramUpdateAdmissionCarrier(value, binding) {
     if (!value || typeof value !== "object")
         return value;
-    return {
+    const carrier = {
         ...value,
         pi_telegram_source_update_id: binding.sourceUpdateId,
         [TELEGRAM_UPDATE_ADMISSION_BINDING]: binding,
     };
+    const source = followerStartSources.get(value);
+    if (source?.updateId === binding.sourceUpdateId && source.journalBindingKey === binding.journalBindingKey)
+        followerStartSources.set(carrier, source);
+    return carrier;
 }
 function getTelegramUpdateAdmissionBinding(value) {
     if (!value || typeof value !== "object")
@@ -277,7 +282,34 @@ export function collectTelegramAdmissionSourceUpdateIds(values) {
     }
     return [...sourceUpdateIds].sort((left, right) => left - right);
 }
-/** Internal exact callback/source namespace correlation; never an acceptance or completion grant. */
+const followerStartSources = new WeakMap();
+/** Exact ordinary private /start carrier, not a command projected from media, guest or business input. */
+export function isTelegramFollowerStartCarrier(value, source) {
+    if (!isTelegramUpdateAdmissionRecord(value))
+        return false;
+    const { chat, from, text } = value;
+    return isTelegramUpdateAdmissionRecord(chat) && chat.type === "private" &&
+        chat.id === source.chatId && isTelegramUpdateAdmissionRecord(from) &&
+        from.id === chat.id && from.is_bot === false &&
+        Number.isSafeInteger(source.threadId) && source.threadId > 0 &&
+        value.message_thread_id === source.threadId &&
+        value.pi_telegram_source_update_id === source.updateId &&
+        typeof value.message_id === "number" && Number.isSafeInteger(value.message_id) && value.message_id > 0 &&
+        // Do not use Unicode case folding: it would admit /ſtart as /start.
+        typeof text === "string" && /^\/start(?:@[a-z0-9_]+)?(?:\s|$)/i.test(text.trim()) &&
+        !["business_connection_id", "guest_query_id", "sender_chat", "media_group_id", "caption"].some((key) => key in value);
+}
+/** Only follower journal preparation projects the durable receipt onto the original carrier. */
+export function bindTelegramFollowerStartSource(value, source) {
+    followerStartSources.set(value, Object.freeze({ ...source }));
+}
+export function getTelegramFollowerStartSource(value) {
+    const source = followerStartSources.get(value);
+    const execution = getTelegramUpdateExecutionFence(value);
+    return source && execution?.isCurrent() && execution.updateId === source.updateId &&
+        getTelegramUpdateSourceJournalBinding(value) === source.journalBindingKey &&
+        isTelegramFollowerStartCarrier(value, source) ? source : undefined;
+}
 export function getTelegramUpdateSourceJournalBinding(value) {
     return getTelegramUpdateExecutionFence(value)?.isCurrent() === true
         ? getTelegramUpdateAdmissionBinding(value)?.journalBindingKey : undefined;
@@ -4707,7 +4739,7 @@ export async function coordinateTelegramQueueHandoff(input) {
         recipientOwner: input.recipientOwner,
         handoffToken: input.handoffToken,
     };
-    input.lifecycle.offerQueueReceiptHandoff(handoffInput);
+    input.lifecycle.offerQueueReceiptHandoff({ ...handoffInput, isCurrent: input.isCurrent });
     let stage;
     try {
         stage = await input.stageRemote({
@@ -4768,6 +4800,8 @@ export function createTelegramQueueHandoffReconciliationBinding(recordFailure) {
 }
 export function createTelegramQueueHandoffRecipientRuntime(deps) {
     return async (envelope, ctx) => {
+        const target = envelope.payload.target && { ...envelope.payload.target };
+        const isCurrent = target && deps.captureRegistrationAuthority?.(ctx, envelope.recipientRegistrationGeneration, target);
         const stage = deps.staging.stage(envelope.payload);
         const receipt = envelope.payload.admissionReceipts[0];
         if (!receipt || envelope.payload.admissionReceipts.length !== 1) {
@@ -4810,6 +4844,7 @@ export function createTelegramQueueHandoffRecipientRuntime(deps) {
                 expectedOwner: donorOwner,
                 recipientOwner: deps.getRecipientOwner(),
                 handoffToken: envelope.handoffToken,
+                isCurrent: () => isCurrent?.() === true,
             });
             await lifecycle.publishAcceptedQueueReceipt({
                 receipt,
@@ -4831,6 +4866,7 @@ export function createTelegramQueueHandoffRecipientRuntime(deps) {
 /** Own queue-handoff projections over journals, admission, IPC, and live queue state. */
 export function createTelegramQueueHandoffReconciliationRuntimeAssembly(deps) {
     return createTelegramQueueHandoffReconciler({
+        captureDonorAuthority: deps.captureDonorAuthority,
         canHandoffSteerWithRecipient: deps.canHandoffSteerWithRecipient,
         hasPendingDispatch: deps.hasPendingDispatch,
         ownsDirect: deps.ownsDirect,
@@ -4895,16 +4931,22 @@ export function createTelegramQueueHandoffReconciler(deps) {
             (followerRegistered && deps.canHandoffWithLeader?.() === false)) {
             return;
         }
+        const donorIsCurrent = deps.captureDonorAuthority?.(ctx, followerRegistered ? "follower" : "leader");
         const followers = deps
             .listFollowers()
-            .filter((follower) => follower.instanceId !== deps.donorInstanceId);
+            .filter((follower) => follower.instanceId !== deps.donorInstanceId)
+            .map((follower) => ({
+            ...follower,
+            target: follower.target && { ...follower.target },
+            protocol: follower.protocol && structuredClone(follower.protocol),
+        }));
         if (followers.length === 0)
             return;
         for (const item of [...deps.getQueuedItems()]) {
             if ((deps.hasPendingDispatch?.() && deps.getQueuedItems()[0] === item) ||
                 (item.kind === "prompt" && (item.steerAttempted || item.steerPacketTail !== undefined || item.steerPacketSourceOrders !== undefined)))
                 continue;
-            const target = item.target;
+            const target = item.target && { ...item.target };
             const recipient = target
                 ? followers.find((candidate) => candidate.target?.chatId === target.chatId &&
                     candidate.target?.threadId === target.threadId)
@@ -4938,6 +4980,13 @@ export function createTelegramQueueHandoffReconciler(deps) {
             const result = await coordinateTelegramQueueHandoff({
                 item,
                 steerSupported,
+                isCurrent: () => donorIsCurrent?.() === true &&
+                    item.target?.chatId === target?.chatId &&
+                    item.target?.threadId === target?.threadId &&
+                    deps.listFollowers().some((live) => live.registrationIncarnation === recipient.registrationIncarnation &&
+                        live.target?.chatId === target?.chatId &&
+                        live.target?.threadId === target?.threadId &&
+                        isSameTelegramBusFollowerRegistration(live, recipient)),
                 expectedOwner,
                 recipientOwner: {
                     instanceId: recipient.instanceId,
@@ -5278,11 +5327,11 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
             else
                 await stopCurrent(true);
         }),
-        appendBatch(updates, acceptedThroughUpdateId) {
+        appendBatch(updates, acceptedThroughUpdateId, isCurrent) {
             if (!journal || !worker) {
                 throw new Error("Telegram update admission worker is not active.");
             }
-            return journal.appendBatch(updates, acceptedThroughUpdateId);
+            return journal.appendBatch(updates, acceptedThroughUpdateId, isCurrent);
         },
         discardQueueReceipt(input) {
             if (!journal || !worker || !journal.discardQueued) {

@@ -211,6 +211,9 @@ export declare function createTelegramQueueAdmissionReceipt(options: {
 export declare function getTelegramQueueLaneContract(lane: TelegramQueueLane): TelegramQueueLaneContract;
 export declare function isTelegramQueueItemAdmissionValid(item: Pick<TelegramQueueItem, "kind" | "queueLane">): boolean;
 export declare function assertTelegramQueueItemAdmissionValid(item: Pick<TelegramQueueItem, "kind" | "queueLane" | "admissionReceipts">): void;
+type TelegramTurnProtectionRelease = () => void;
+/** Return undefined only where protection does not apply; a refused acquisition must throw. */
+export type TelegramAcquireActiveTurnProtection = (target: TelegramQueueTarget) => TelegramTurnProtectionRelease | undefined;
 export declare function createTelegramQueueStore<TContext = unknown>(initialItems?: TelegramQueueItem<TContext>[]): TelegramQueueStateStore<TContext>;
 export declare function createTelegramTransportStampRuntime(deps: {
     getProfileName(): string | undefined;
@@ -355,6 +358,7 @@ export interface TelegramSteerBoundaryRuntimeDeps<TContext> extends TelegramQueu
     isItemReady: (item: TelegramQueueItem<TContext>, ctx: TContext) => boolean;
     isItemCurrent: (item: PendingTelegramTurn, ctx: TContext) => boolean;
     getActiveTurn: () => PendingTelegramTurn | undefined;
+    acquireActiveTurnProtection?: TelegramAcquireActiveTurnProtection;
     commitPacket: (items: readonly PendingTelegramTurn[], ctx: TContext) => boolean;
     discardItem: (item: PendingTelegramTurn, ctx: TContext) => boolean;
     updateStatus: (ctx: TContext) => void;
@@ -362,6 +366,7 @@ export interface TelegramSteerBoundaryRuntimeDeps<TContext> extends TelegramQueu
 }
 /** One publication attempt; journal ACK is source disposition, never SDK/model-use confirmation. */
 export declare function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteerBoundaryRuntimeDeps<TContext>): {
+    releaseNativeSteerProtection(generation: number): void;
     onTurnEnd(event: Pick<TurnEndEvent, "turnIndex" | "outcome">, ctx: TContext): TurnEndEventResult | undefined;
 };
 export declare function planNextTelegramQueueAction<TContext = unknown>(items: TelegramQueueItem<TContext>[], canDispatch: boolean): TelegramQueueDispatchAction<TContext>;
@@ -485,7 +490,8 @@ export interface TelegramAgentEndRuntimeDeps<TTurn extends PendingTelegramTurn, 
     waitForActivityIdle?: () => Promise<void>;
     updateStatus: () => void;
     dispatchNextQueuedTelegramTurn: () => void;
-    scheduleActiveTurnDelivery?: (task: () => Promise<void>) => void;
+    /** Return publication settlement (including skipped tasks) when using active-turn protection. */
+    scheduleActiveTurnDelivery?: (task: () => Promise<void>) => void | Promise<void>;
     preparePreviewDelivery?: (isDeliveryActive: () => boolean) => Pick<TelegramAgentEndRuntimeDeps<TTurn, TReplyMarkup>, "clearPreview" | "setPreviewPendingText" | "finalizeMarkdownPreview"> | undefined;
     preparePreviewClear?: (chatId: number, options?: {
         target?: TelegramQueueTarget;
@@ -566,7 +572,7 @@ export interface TelegramAgentEndHookRuntimeDeps<TTurn extends PendingTelegramTu
     requestDeferredDispatchNextQueuedTelegramTurn: (dispatch: (ctx: TContext) => void) => void;
     scheduleActiveTurnDelivery?: TelegramAgentEndRuntimeDeps<TTurn, TReplyMarkup>["scheduleActiveTurnDelivery"];
     reserveActiveTurnDelivery?: () => {
-        schedule: (task: () => Promise<void>) => void;
+        schedule: NonNullable<TelegramAgentEndRuntimeDeps<TTurn, TReplyMarkup>["scheduleActiveTurnDelivery"]>;
         cancel: () => void;
     };
     preparePreviewDelivery?: TelegramAgentEndRuntimeDeps<TTurn, TReplyMarkup>["preparePreviewDelivery"];
@@ -832,6 +838,7 @@ export interface TelegramQueueDispatchControllerDeps<TContext = unknown> extends
     sendUserMessage: TelegramDispatchRuntimeDeps<TContext>["sendUserMessage"];
     onPromptDispatchFailure: (ctx: TContext, message: string) => void;
     reconcileNextDispatchAnnouncementReplyOwnership?: (item: PendingTelegramTurn) => void;
+    acquireActiveTurnProtection?: TelegramAcquireActiveTurnProtection;
     steerDispatch?: {
         commitPacket: (items: readonly PendingTelegramTurn[], ctx: TContext) => boolean;
         isContextCurrent?: (ctx: TContext) => boolean;
@@ -853,3 +860,4 @@ export declare function executeTelegramQueueDispatchPlan<TContext = unknown>(pla
 export type TelegramQueueDispatchRuntimeDeps<TContext = unknown> = Omit<TelegramQueueDispatchControllerDeps<TContext>, "canDispatch"> & TelegramDispatchReadinessDeps<TContext>;
 export declare function createTelegramQueueDispatchRuntime<TContext = unknown>(deps: TelegramQueueDispatchRuntimeDeps<TContext>): TelegramQueueDispatchController<TContext>;
 export declare function createTelegramQueueDispatchController<TContext = unknown>(deps: TelegramQueueDispatchControllerDeps<TContext>): TelegramQueueDispatchController<TContext>;
+export {};

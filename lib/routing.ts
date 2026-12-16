@@ -480,6 +480,11 @@ export interface TelegramInboundRouteRuntimeDeps<
 > extends ThreadReroute.TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext> {
   privateDeliveryReplies?: TelegramPrivateDeliveryReplyPorts;
   notifyRoutingHold?: (ctx: TContext, message: string) => void;
+  /** Only a proven unrelated recipient may fall through to unbound routing; missing authority must retry. */
+  captureRecreatedFollowerStartRecipient?: (
+    source: Updates.TelegramFollowerStartSource,
+    ctx: TContext,
+  ) => (() => boolean) | "unchanged" | "unrelated" | "unavailable";
   getCommandReplyTarget?:
     Commands.TelegramCommandTargetRuntimeDeps<TContext>["getReplyTarget"];
   getMessageOwnership?: Updates.TelegramMessageOwnershipLookup;
@@ -2161,16 +2166,18 @@ export function createTelegramInboundRouteRuntime<
     threadNameDialog,
     getThreadNameDialogScope,
   });
-  const isObservedOversizeDownloadError = (
+  type ObservedTerminalFileDownloadError =
+    | TelegramApi.TelegramInboundFileSizeLimitError
+    | TelegramApi.TelegramCloudFileTooBigError
+    | TelegramApi.TelegramFileIdInvalidError;
+  const isObservedTerminalFileDownloadError = (
     error: unknown,
-  ): error is
-    | TelegramApi.TelegramInboundFileSizeLimitError
-    | TelegramApi.TelegramCloudFileTooBigError =>
+  ): error is ObservedTerminalFileDownloadError =>
     error instanceof TelegramApi.TelegramInboundFileSizeLimitError ||
-    error instanceof TelegramApi.TelegramCloudFileTooBigError;
-  const observedOversizeFileDownloads = new WeakMap<
-    | TelegramApi.TelegramInboundFileSizeLimitError
-    | TelegramApi.TelegramCloudFileTooBigError,
+    error instanceof TelegramApi.TelegramCloudFileTooBigError ||
+    error instanceof TelegramApi.TelegramFileIdInvalidError;
+  const observedTerminalFileDownloads = new WeakMap<
+    ObservedTerminalFileDownloadError,
     { fileId: string; source?: Media.TelegramAttachmentSource }
   >();
   const downloadPromptTurnFile: typeof deps.downloadFile = async (
@@ -2181,8 +2188,8 @@ export function createTelegramInboundRouteRuntime<
     try {
       return await deps.downloadFile(fileId, fileName, source);
     } catch (error) {
-      if (isObservedOversizeDownloadError(error)) {
-        observedOversizeFileDownloads.set(error, { fileId, source });
+      if (isObservedTerminalFileDownloadError(error)) {
+        observedTerminalFileDownloads.set(error, { fileId, source });
       }
       throw error;
     }
@@ -2191,7 +2198,12 @@ export function createTelegramInboundRouteRuntime<
     "⚠️",
     "File is too large to download.",
   );
-  type OversizeNoticeCandidate = {
+  const TELEGRAM_INVALID_FILE_ID_NOTICE =
+    Commands.formatTelegramInformationHeading(
+      "❌",
+      "File reference is invalid.",
+    );
+  type TerminalFileNoticeCandidate = {
     message: TMessage;
     messageId: number;
     target: { chatId: number; threadId?: number };
@@ -2200,9 +2212,9 @@ export function createTelegramInboundRouteRuntime<
     leaderEpoch: number | string;
     execution: Updates.TelegramUpdateExecutionFence | undefined;
   };
-  const captureOversizeNoticeCandidate = (
+  const captureTerminalFileNoticeCandidate = (
     messages: readonly TMessage[],
-  ): OversizeNoticeCandidate | undefined => {
+  ): TerminalFileNoticeCandidate | undefined => {
     if (messages.length !== 1) return undefined;
     const message = messages[0]!;
     const messageId = message.message_id;
@@ -2265,12 +2277,12 @@ export function createTelegramInboundRouteRuntime<
       execution,
     };
   };
-  const notifyDirectPrivateSingleFileOversize = async (
-    candidate: OversizeNoticeCandidate,
+  const notifyDirectPrivateSingleFileTerminalFailure = async (
+    candidate: TerminalFileNoticeCandidate,
     error: unknown,
   ): Promise<boolean> => {
-    const observed = isObservedOversizeDownloadError(error)
-      ? observedOversizeFileDownloads.get(error)
+    const observed = isObservedTerminalFileDownloadError(error)
+      ? observedTerminalFileDownloads.get(error)
       : undefined;
     if (
       !observed ||
@@ -2294,15 +2306,23 @@ export function createTelegramInboundRouteRuntime<
         replyToMessageId: candidate.messageId,
       });
     };
+    const isInvalidFileId = error instanceof TelegramApi.TelegramFileIdInvalidError;
+    const noticeText = isInvalidFileId
+      ? TELEGRAM_INVALID_FILE_ID_NOTICE
+      : TELEGRAM_OVERSIZE_FILE_NOTICE;
+    const noticePhase = isInvalidFileId
+      ? "inbound-invalid-file-id-notice"
+      : "inbound-oversize-notice";
+    const noticeLabel = isInvalidFileId ? "invalid file_id notice" : "oversize notice";
     const assertAuthority = (): void => {
       if (deps.getCurrentLeaderEpoch?.() !== candidate.leaderEpoch)
         throw new Error(
-          "Telegram oversize notice lost direct transport authority.",
+          `Telegram ${noticeLabel} lost direct transport authority.`,
         );
       if (candidate.execution) {
         if (!candidate.execution.isCurrent())
           throw new Error(
-            "Telegram oversize notice lost source execution authority.",
+            `Telegram ${noticeLabel} lost source execution authority.`,
           );
       } else {
         Updates.assertTelegramUpdateExecutionCurrent(candidate.message);
@@ -2317,7 +2337,7 @@ export function createTelegramInboundRouteRuntime<
           candidate.target,
         )
       )
-        throw new Error("Telegram oversize notice lost its exact source target.");
+        throw new Error(`Telegram ${noticeLabel} lost its exact source target.`);
     };
     let noticeMessageId: number | undefined;
     try {
@@ -2325,7 +2345,7 @@ export function createTelegramInboundRouteRuntime<
       noticeMessageId = await deps.sendTextReply(
         candidate.target.chatId,
         candidate.messageId,
-        TELEGRAM_OVERSIZE_FILE_NOTICE,
+        noticeText,
         TelegramApi.withTelegramInternalDirectOversizeNoticeIntent({
           parseMode: "HTML" as const,
           target: candidate.target,
@@ -2334,8 +2354,8 @@ export function createTelegramInboundRouteRuntime<
       );
       assertAuthority();
     } catch (noticeError) {
-      recordNoticeFailure("inbound-oversize-notice", noticeError);
-      // The notice is secondary to the primary oversize failure: its stale-target
+      recordNoticeFailure(noticePhase, noticeError);
+      // The notice is secondary to the primary terminal failure: its stale-target
       // rejection must not terminal-settle the admitted source or invalidate the
       // Thread binding. Recheck authority, then keep the primary typed failure.
       const isStaleNotice =
@@ -2350,9 +2370,9 @@ export function createTelegramInboundRouteRuntime<
       noticeMessageId <= 0
     ) {
       const ackError = new Error(
-        "Telegram inbound oversize notice did not return a positive safe message id.",
+        `Telegram inbound ${noticeLabel} did not return a positive safe message id.`,
       );
-      recordNoticeFailure("inbound-oversize-notice-ack", ackError);
+      recordNoticeFailure(`${noticePhase}-ack`, ackError);
       throw ackError;
     }
     return true;
@@ -2426,12 +2446,15 @@ export function createTelegramInboundRouteRuntime<
       args,
       getPromptTemplateCommands(),
     );
+  const recreatedStartRecipients = new WeakMap<TMessage, () => boolean>();
   const commandHandler = Commands.createTelegramCommandHandlerTargetRuntime<
     TMessage,
     TContext
   >({
     assertExecutionCurrent(message) {
       Updates.assertTelegramUpdateExecutionCurrent(message);
+      if (recreatedStartRecipients.get(message)?.() === false)
+        throw new Error("Recreated Telegram /start recipient changed.");
     },
     hasAbortHandler: deps.bridgeRuntime.abort.hasHandler,
     clearPendingModelSwitch: deps.modelSwitchController.clearPendingSwitch,
@@ -2975,15 +2998,15 @@ export function createTelegramInboundRouteRuntime<
           caption: undefined,
         } as TMessage),
       enqueueTurn: async (messages, ctx) => {
-        const oversizeNoticeCandidate =
-          captureOversizeNoticeCandidate(messages);
+        const terminalFileNoticeCandidate =
+          captureTerminalFileNoticeCandidate(messages);
         try {
           await promptEnqueue(messages, ctx);
         } catch (error) {
           if (
-            oversizeNoticeCandidate &&
-            (await notifyDirectPrivateSingleFileOversize(
-              oversizeNoticeCandidate,
+            terminalFileNoticeCandidate &&
+            (await notifyDirectPrivateSingleFileTerminalFailure(
+              terminalFileNoticeCandidate,
               error,
             ))
           )
@@ -3487,7 +3510,38 @@ export function createTelegramInboundRouteRuntime<
     },
     handleAuthorizedTelegramEditedMessage: editRuntime.updateFromEditedMessage,
     handleAuthorizedTelegramGuestMessage,
-    handleUnboundTelegramTopicMessage: (message, ctx) => {
+    handleUnboundTelegramTopicMessage: async (message, ctx) => {
+      // Sender admission and foreign routing have already run. The Forward source need not be
+      // the admitted recipient's Thread; the existing command path resolves the live reply target.
+      const source = Updates.getTelegramFollowerStartSource(message);
+      if (source && source.chatId === deps.configStore.getAllowedUserId()) {
+        const addressedBot = message.text?.trim().split(/\s/u, 1)[0]?.split("@")[1];
+        const isAddressedHere = () => !addressedBot ||
+          addressedBot.toLowerCase() === deps.configStore.get().botUsername?.toLowerCase();
+        const command = Commands.parseTelegramCommand(message.text!);
+        if (command?.name === "start" && isAddressedHere()) {
+          const recipient = deps.captureRecreatedFollowerStartRecipient?.(source, ctx) ?? "unavailable";
+          if (recipient === "unavailable")
+            throw new Error("Journaled Telegram /start recipient is unavailable.");
+          if (recipient === "unchanged") {
+            await textDispatch.handleMessage(message as TMessage, ctx);
+            return;
+          }
+          if (typeof recipient === "function") {
+            const execution = Updates.getTelegramUpdateExecutionFence(message)!;
+            const isCurrent = () => execution.isCurrent() &&
+              Updates.getTelegramUpdateExecutionFence(message) === execution &&
+              Updates.getTelegramFollowerStartSource(message) === source &&
+              source.chatId === deps.configStore.getAllowedUserId() && isAddressedHere() && recipient();
+            if (!isCurrent()) throw new Error("Recreated Telegram /start recipient changed.");
+            recreatedStartRecipients.set(message as TMessage, isCurrent);
+            // Effect guards fence delivery. A handled command does not regain replay authority when they go stale.
+            if (!await commandHandler(command.name, message as TMessage, ctx, command.args))
+              throw new Error("Recreated Telegram /start was not handled.");
+            return;
+          }
+        }
+      }
       const operation = async (): Promise<void> => {
         const assertExecutionCurrent =
           Updates.createTelegramUpdateExecutionFenceGuard(message);

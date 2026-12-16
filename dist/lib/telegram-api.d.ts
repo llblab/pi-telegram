@@ -6,6 +6,7 @@
  * multipart sending, runtime transport binding, and Telegram temp-file lifecycle.
  */
 import { type TelegramAttachmentRequestCandidate, type TelegramAttachmentSource } from "./media.ts";
+import type { TelegramWorkspaceAdmissionLedger, TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
 export declare const TELEGRAM_FILE_MAX_BYTES: number;
 /** First positive safe-integer byte limit among ordered env names, else the caller's default. */
 export declare function getTelegramByteLimitFromEnv(env: NodeJS.ProcessEnv, names: readonly string[], defaultValue: number): number;
@@ -404,50 +405,13 @@ export declare function createTelegramApiTargetActivityRuntime(deps?: {
     captureDrain?: () => (() => void) | undefined;
 }): TelegramApiTargetActivityRuntime;
 export declare function createTelegramApiTargetTrackingClient(client: TelegramApiClient, activity: TelegramApiTargetActivityRuntime): TelegramApiClient;
-export type TelegramApiWorkspaceAdmissionScopeLike = {
-    kind: "target";
-    target: {
-        chatId: number;
-        threadId: number;
-    };
-} | {
-    kind: "chat";
-    chatId: number;
-} | {
-    kind: "profile";
-};
-export interface TelegramApiWorkspaceAdmissionLeaseLike {
-    operationId: string;
-    operationKind: string;
-    profileKey: string;
-    scope: TelegramApiWorkspaceAdmissionScopeLike;
-    owner: {
-        processId: number;
-        processBirthId: string;
-    };
-    acquiredAtMs: number;
-}
-export interface TelegramApiWorkspaceAdmissionPort {
-    acquireAdmission: (input: {
-        operationId: string;
-        operationKind: string;
-        scope: TelegramApiWorkspaceAdmissionScopeLike;
-    }) => {
-        kind: "acquired";
-        lease: TelegramApiWorkspaceAdmissionLeaseLike;
-        resumed: boolean;
-    } | {
-        kind: "blocked";
-        reason: "retirement-fenced";
-    };
-    releaseAdmission: (expected: TelegramApiWorkspaceAdmissionLeaseLike) => boolean;
-}
+export type TelegramApiWorkspaceAdmissionPort = Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission">;
 export declare class TelegramApiWorkspaceAdmissionError extends Error {
     readonly code: "blocked" | "unavailable" | "release-lost" | "duplicate-operation";
     constructor(code: TelegramApiWorkspaceAdmissionError["code"], message: string);
 }
 export declare function isTelegramTypingChatAction(method: string, body: Record<string, unknown>): boolean;
-export declare function getTelegramApiWorkspaceAdmissionScope(body: Record<string, unknown>): TelegramApiWorkspaceAdmissionScopeLike | undefined;
+export declare function getTelegramApiWorkspaceAdmissionScope(body: Record<string, unknown>): TelegramWorkspaceAdmissionScope | undefined;
 export declare function createTelegramApiWorkspaceAdmissionClient(client: TelegramApiClient, admission: TelegramApiWorkspaceAdmissionPort | (() => TelegramApiWorkspaceAdmissionPort | undefined), options?: {
     onReleaseError?: (error: unknown, method: string) => void;
     createOperationId?: () => string;
@@ -592,6 +556,16 @@ export declare class TelegramCloudFileTooBigError extends Error {
     constructor();
 }
 export declare function isTelegramCloudFileTooBigError(error: unknown): error is TelegramCloudFileTooBigError;
+/**
+ * Telegram permanently rejected getFile because a nonempty file_id could not be
+ * decoded and validated locally by TDLib (pinned tdlib/telegram-bot-api@5df614c
+ * Client.cpp L7989-8007, L9576, L17810 and tdlib/td@f10611e Requests.cpp L3005).
+ */
+export declare class TelegramFileIdInvalidError extends Error {
+    readonly kind: "file-id-invalid";
+    constructor();
+}
+export declare function isTelegramFileIdInvalidError(error: unknown): error is TelegramFileIdInvalidError;
 export declare function getTelegramApiErrorRequestTarget(error: unknown): {
     chatId: number;
     threadId: number;

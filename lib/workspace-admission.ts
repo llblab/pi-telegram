@@ -251,7 +251,7 @@ type TelegramWorkspaceAdmissionAcquireResult =
       lease: TelegramWorkspaceAdmissionLease;
       resumed: boolean;
     }
-  | { kind: "blocked"; reason: "retirement-fenced" };
+  | { kind: "blocked"; reason: "retirement-fenced" | "live-follower-revocation-conflict" };
 
 type TelegramWorkspaceRetirementFenceAcquireResult =
   | {
@@ -348,6 +348,12 @@ export interface TelegramWorkspaceAdmissionLedger {
     scope: TelegramWorkspaceAdmissionScope;
   }) => TelegramWorkspaceAdmissionAcquireResult;
   releaseAdmission: (expected: TelegramWorkspaceAdmissionLease) => boolean;
+  /** Acquire before dispatch; hold through exact turn settlement. */
+  acquireActiveTurn: (target: TelegramTarget & { threadId: number }) =>
+    | { kind: "acquired"; release: () => void }
+    | Extract<TelegramWorkspaceAdmissionAcquireResult, { kind: "blocked" }>;
+  /** Selector hint only; revocation must still acquire exact-target admission. */
+  hasActiveTurn: (target: TelegramTarget & { threadId: number }) => boolean;
   acquireJournalWriterClosure: (input: {
     operationId: string;
     recoveryKey: string;
@@ -510,6 +516,7 @@ function normalizeLease(
     !isBoundedText(value.operationKind) ||
     value.profileKey !== profileKey ||
     !scope ||
+    (value.operationKind === "turn.active" && scope.kind !== "target") ||
     !owner ||
     !isSafeTimestamp(value.acquiredAtMs)
   ) {
@@ -914,6 +921,21 @@ function scopesConflict(
   return areTargetsEqual(scope.target, target);
 }
 
+function admissionScopesOverlap(
+  left: TelegramWorkspaceAdmissionScope,
+  right: TelegramWorkspaceAdmissionScope,
+): boolean {
+  if (left.kind === "target") return scopesConflict(right, left.target);
+  if (right.kind === "target") return scopesConflict(left, right.target);
+  return left.kind === "profile" || right.kind === "profile" || left.chatId === right.chatId;
+}
+
+function isLiveFollowerRevocationConflict(left: string, right: string): boolean {
+  const writer = left === "workspace.revoke-live-follower" ? right :
+    right === "workspace.revoke-live-follower" ? left : undefined;
+  return writer === "journal.append" || writer === "queue.handoff" || writer === "turn.active";
+}
+
 function areOwnersEqual(
   left: TelegramWorkspaceAdmissionOwner,
   right: TelegramWorkspaceAdmissionOwner,
@@ -1253,7 +1275,9 @@ function acquireTelegramWorkspaceAdmittedScopes(
     if (result.kind === "blocked") {
       throw new TelegramWorkspaceAdmissionError(
         "admission-blocked",
-        "Telegram Workspace operation is blocked by retirement.",
+        result.reason === "retirement-fenced"
+          ? "Telegram Workspace operation is blocked by retirement."
+          : "Telegram Workspace live follower revocation conflicts with journal or queue handoff work.",
       );
     }
     acquired.push(result.lease);
@@ -1500,6 +1524,8 @@ export function createTelegramWorkspaceAdmissionLedger(
       invalidInput("Telegram Workspace admission operation kind is invalid.");
     }
     validateScope(input.scope);
+    if (input.operationKind === "turn.active" && input.scope.kind !== "target")
+      invalidInput("Telegram Workspace active turn requires exact target scope.");
     return transact<TelegramWorkspaceAdmissionAcquireResult>((state) => {
       const journalOperation =
         input.operationKind === "journal-write" ||
@@ -1547,6 +1573,16 @@ export function createTelegramWorkspaceAdmissionLedger(
       ) {
         return {
           result: { kind: "blocked", reason: "retirement-fenced" },
+          changed: false,
+        };
+      }
+      // Check the durable leases in the acquisition transaction, even for the same owner.
+      if (state.leases.some((lease) =>
+        isLiveFollowerRevocationConflict(input.operationKind, lease.operationKind) &&
+        admissionScopesOverlap(input.scope, lease.scope)
+      )) {
+        return {
+          result: { kind: "blocked", reason: "live-follower-revocation-conflict" },
           changed: false,
         };
       }
@@ -2330,6 +2366,31 @@ export function createTelegramWorkspaceAdmissionLedger(
     read,
     acquireAdmission,
     releaseAdmission,
+    acquireActiveTurn(target) {
+      const admission = acquireAdmission({
+        operationId: createTelegramWorkspaceAdmissionOperationId(),
+        operationKind: "turn.active",
+        scope: { kind: "target", target },
+      });
+      if (admission.kind === "blocked") return admission;
+      let released = false;
+      return {
+        kind: "acquired",
+        release() {
+          if (released) return;
+          releaseAdmission(admission.lease);
+          released = true;
+        },
+      };
+    },
+    hasActiveTurn(target) {
+      validateScope({ kind: "target", target });
+      const matching = read().leases.filter((lease) =>
+        lease.operationKind === "turn.active" &&
+        lease.scope.kind === "target" && areTargetsEqual(lease.scope.target, target)
+      );
+      return pruneDeadLeases(matching, getProcessLiveness, getProcessLivenessBatch).length > 0;
+    },
     acquireJournalWriterClosure,
     releaseJournalWriterClosure,
     installJournalWriterProtocolMode,

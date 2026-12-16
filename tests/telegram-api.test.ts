@@ -45,6 +45,7 @@ import {
   isTelegramApiCommitUnknownError,
   isTelegramApiRequestRejected,
   isTelegramCloudFileTooBigError,
+  isTelegramFileIdInvalidError,
   isTelegramInboundFileSizeLimitError,
   isTelegramMessageNotModifiedError,
   setTelegramApiHttpsFetchForTesting,
@@ -53,6 +54,7 @@ import {
   TelegramApiWorkspaceAdmissionError,
   TelegramApiAuthorityError,
   TelegramCloudFileTooBigError,
+  TelegramFileIdInvalidError,
   TelegramInboundFileSizeLimitError,
   type TelegramApiCallOptions,
   type TelegramApiClient,
@@ -554,6 +556,48 @@ test("API Workspace fence blocks issuance and failed requests still release leas
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("API admission revocation conflict blocks target mutations without blocking typing", async () => {
+  const calls: string[] = [];
+  let acquisitions = 0;
+  let releases = 0;
+  const admitted = createTelegramApiWorkspaceAdmissionClient(
+    {
+      async call<TResponse>(method: string) {
+        calls.push(method);
+        return true as TResponse;
+      },
+      async callMultipart<TResponse>(method: string) {
+        calls.push(method);
+        return true as TResponse;
+      },
+      async downloadFile() { throw new Error("unexpected download"); },
+      async answerCallbackQuery() { throw new Error("unexpected callback"); },
+    },
+    {
+      acquireAdmission() {
+        acquisitions += 1;
+        return { kind: "blocked", reason: "live-follower-revocation-conflict" };
+      },
+      releaseAdmission() {
+        releases += 1;
+        return true;
+      },
+    },
+  );
+  const target = { chat_id: 7, message_thread_id: 42 };
+  const isBlocked = (error: unknown) =>
+    error instanceof TelegramApiWorkspaceAdmissionError && error.code === "blocked";
+  await assert.rejects(admitted.call("sendMessage", { ...target, text: "blocked" }), isBlocked);
+  await assert.rejects(
+    admitted.callMultipart("sendDocument", { chat_id: "7", message_thread_id: "42" }, "document", "/tmp/file", "file"),
+    isBlocked,
+  );
+  assert.equal(await admitted.call("sendChatAction", { ...target, action: "typing" }), true);
+  assert.deepEqual(calls, ["sendChatAction"]);
+  assert.equal(acquisitions, 2);
+  assert.equal(releases, 0);
 });
 
 test("API admission release failure cannot turn a settled request into replay", async () => {
@@ -2462,6 +2506,8 @@ test("Telegram download retries transient getFile 429/5xx even with oversize tex
         assert.equal(isTelegramInboundFileSizeLimitError(error), false);
         assert.equal(isTelegramCloudFileTooBigError(error), false);
         assert.equal(error instanceof TelegramCloudFileTooBigError, false);
+        assert.equal(error instanceof TelegramFileIdInvalidError, false);
+        assert.equal(isTelegramFileIdInvalidError(error), false);
         assert.equal((error as { kind?: unknown }).kind, undefined);
         assert.equal(isRetryableTelegramApiError(error), true);
         assert.equal(
@@ -2514,13 +2560,18 @@ test("Telegram getFile cloud oversize 400 is typed and permanent at the default 
       expectedMessage: "Telegram API getFile failed: HTTP 403: Bad Request: file is too big",
     },
     {
-      name: "unrelated getFile 400",
+      name: "ambiguous getFile 400 wrong file_id or temporarily unavailable",
       metadata: new Response(
-        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }),
+        JSON.stringify({
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: wrong file_id or the file is temporarily unavailable",
+        }),
         { status: 400 },
       ),
       content: undefined,
-      expectedMessage: "Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id",
+      expectedMessage:
+        "Telegram API getFile failed: HTTP 400: Bad Request: wrong file_id or the file is temporarily unavailable",
     },
     {
       name: "content 413",
@@ -2560,6 +2611,8 @@ test("Telegram getFile cloud oversize 400 is typed and permanent at the default 
           assert.equal(isTelegramInboundFileSizeLimitError(error), false, scenario.name);
           assert.equal(error instanceof TelegramCloudFileTooBigError, false, scenario.name);
           assert.equal(isTelegramCloudFileTooBigError(error), false, scenario.name);
+          assert.equal(error instanceof TelegramFileIdInvalidError, false, scenario.name);
+          assert.equal(isTelegramFileIdInvalidError(error), false, scenario.name);
           assert.equal((error as { kind?: unknown }).kind, undefined, scenario.name);
           assert.equal(
             error instanceof Error ? error.message : String(error),
@@ -2618,6 +2671,154 @@ test("Telegram getFile cloud oversize 400 is typed and permanent at the default 
         },
       );
       assert.deepEqual(requests, ["getFile"], "cloud rejection precedes content download");
+      assert.deepEqual(await readdir(tempDir), []);
+    } finally {
+      restoreFetch();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+});
+
+// Provenance: pinned tdlib/telegram-bot-api@5df614c91dab8662cfbb24a501ec89949fdcfebb
+// telegram-bot-api/Client.cpp L17810-L17816 (getFile handler), L9576-L9583
+// (check_remote_file_id local parse), L7989-8007 (fail_query_with_error default_message
+// "invalid file_id") and pinned tdlib/td@f10611ee1f03f91ddae8185483a1ccfd3d664668
+// td/telegram/Requests.cpp L3005-L3014 (getRemoteFile rejects malformed persistent ids).
+test("Telegram getFile invalid file_id 400 is typed and permanent only for exact structured nonempty-id rejections", async () => {
+  const scenarios = [
+    {
+      name: "malformed getFile 400 non-JSON body",
+      fileId: "invalid-file-id",
+      metadata: new Response("Bad Request: invalid file_id", { status: 400 }),
+      expectedMessage: "Telegram API getFile failed: HTTP 400",
+    },
+    {
+      name: "mismatched getFile 400 ok:true body",
+      fileId: "invalid-file-id",
+      metadata: new Response(
+        JSON.stringify({ ok: true, error_code: 400, description: "Bad Request: invalid file_id" }),
+        { status: 400 },
+      ),
+      expectedMessage: "Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id",
+    },
+    {
+      name: "mismatched getFile 400 error_code",
+      fileId: "invalid-file-id",
+      metadata: new Response(
+        JSON.stringify({ ok: false, error_code: 403, description: "Bad Request: invalid file_id" }),
+        { status: 400 },
+      ),
+      expectedMessage: "Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id",
+    },
+    {
+      name: "mismatched getFile 403 HTTP status",
+      fileId: "invalid-file-id",
+      metadata: new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }),
+        { status: 403 },
+      ),
+      expectedMessage: "Telegram API getFile failed: HTTP 403: Bad Request: invalid file_id",
+    },
+    {
+      name: "ambiguous getFile 400 wrong file_id or temporarily unavailable",
+      fileId: "invalid-file-id",
+      metadata: new Response(
+        JSON.stringify({
+          ok: false,
+          error_code: 400,
+          description: "Bad Request: wrong file_id or the file is temporarily unavailable",
+        }),
+        { status: 400 },
+      ),
+      expectedMessage:
+        "Telegram API getFile failed: HTTP 400: Bad Request: wrong file_id or the file is temporarily unavailable",
+    },
+    {
+      name: "empty file_id is not typed even with exact description",
+      fileId: "",
+      metadata: new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }),
+        { status: 400 },
+      ),
+      expectedMessage: "Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id",
+    },
+  ] as const;
+  for (const scenario of scenarios) {
+    const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-invalid-file-id-"));
+    const requests: string[] = [];
+    const restoreFetch = setTestFetch(async (input) => {
+      const url = getApiTestFetchUrl(input);
+      assert.ok(url.includes("/getFile"), scenario.name);
+      requests.push(url);
+      return scenario.metadata;
+    });
+    try {
+      await assert.rejects(
+        () =>
+          downloadTelegramFile("123:abc", scenario.fileId, "demo.txt", tempDir, {
+            maxFileSizeBytes: TELEGRAM_FILE_MAX_BYTES,
+          }),
+        (error: unknown) => {
+          assert.equal(error instanceof TelegramFileIdInvalidError, false, scenario.name);
+          assert.equal(isTelegramFileIdInvalidError(error), false, scenario.name);
+          assert.equal(error instanceof TelegramCloudFileTooBigError, false, scenario.name);
+          assert.equal((error as { kind?: unknown }).kind, undefined, scenario.name);
+          assert.equal(
+            error instanceof Error ? error.message : String(error),
+            scenario.expectedMessage,
+            scenario.name,
+          );
+          return true;
+        },
+      );
+      assert.equal(requests.length, 1, scenario.name);
+      assert.deepEqual(await readdir(tempDir), [], scenario.name);
+    } finally {
+      restoreFetch();
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+  assert.equal(isTelegramFileIdInvalidError({ kind: "file-id-invalid" }), false);
+  {
+    const tempDir = await mkdtemp(join(tmpdir(), "pi-telegram-download-invalid-file-id-"));
+    const requests: string[] = [];
+    const restoreFetch = setTestFetch(async (input) => {
+      const url = getApiTestFetchUrl(input);
+      assert.ok(url.includes("/getFile"));
+      requests.push("getFile");
+      return new Response(
+        JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }),
+        { status: 400 },
+      );
+    });
+    try {
+      await assert.rejects(
+        () =>
+          downloadTelegramFile("123:abc", "invalid-file-id", "demo.txt", tempDir, {
+            maxFileSizeBytes: TELEGRAM_FILE_MAX_BYTES,
+          }),
+        (error: unknown) => {
+          assert.ok(
+            error instanceof TelegramFileIdInvalidError,
+            "invalid file_id rejects with its concrete typed error",
+          );
+          assert.equal(error.name, "TelegramFileIdInvalidError");
+          assert.equal(error.kind, "file-id-invalid");
+          assert.equal(isTelegramFileIdInvalidError(error), true);
+          assert.equal(
+            error.message,
+            "Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id",
+          );
+          assert.equal(error instanceof TelegramCloudFileTooBigError, false);
+          assert.equal(isRetryableTelegramApiError(error), false, "invalid file_id is permanent");
+          for (const field of ["sizeBytes", "maxBytes", "byteLength", "fileSizeBytes"]) {
+            assert.equal(field in error, false, `no invented ${field}`);
+          }
+          assert.doesNotMatch(error.message, /\b\d[\d,]*\s*(?:bytes?|KiB|MiB)\b/iu, "no invented byte count");
+          return true;
+        },
+      );
+      assert.deepEqual(requests, ["getFile"], "invalid file_id rejection precedes content download");
       assert.deepEqual(await readdir(tempDir), []);
     } finally {
       restoreFetch();

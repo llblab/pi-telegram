@@ -4950,6 +4950,15 @@ const classicOversizeNoticeNegativeCases: Array<{
     expectedError: "Telegram API getFile failed: HTTP 400: Bad Request: file is too big",
   },
   {
+    label: "unobserved typed invalid file_id plugin error",
+    downloadFile: async () => "/tmp/huge.bin",
+    processInbound: async () => {
+      throw new TelegramApi.TelegramFileIdInvalidError();
+    },
+    expectedDownloads: ["oversize-document"],
+    expectedError: "Telegram API getFile failed: HTTP 400: Bad Request: invalid file_id",
+  },
+  {
     label: "no leader authority",
     leaderAuthority: false,
     expectedDownloads: ["oversize-document"],
@@ -4994,6 +5003,8 @@ async function withDirectPrivateThreadOversizeNotice(
     label: string;
     sendMessage: () => Response | Promise<Response>;
     oversizeDownload?: "local-limit" | "production-cloud";
+    productionDownload?: "cloud-too-big" | "invalid-file-id" | "ambiguous-file-id";
+    downloadFile?: RouteHarnessOptions["downloadFile"];
     getNowMs?: () => number;
     scheduleRetry?: (callback: () => void, delayMs: number) => unknown;
     cancelRetry?: (handle: unknown) => void;
@@ -5071,12 +5082,21 @@ async function withDirectPrivateThreadOversizeNotice(
       apiRequests.push({ method, body });
       if (method === "sendMessage") return options.sendMessage();
       if (method === "getFile") {
-        assert.equal(options.oversizeDownload, "production-cloud");
+        assert.ok(
+          options.oversizeDownload === "production-cloud" ||
+            options.productionDownload !== undefined,
+        );
+        const description =
+          options.productionDownload === "invalid-file-id"
+            ? "Bad Request: invalid file_id"
+            : options.productionDownload === "ambiguous-file-id"
+              ? "Bad Request: wrong file_id or the file is temporarily unavailable"
+              : "Bad Request: file is too big";
         return new Response(
           JSON.stringify({
             ok: false,
             error_code: 400,
-            description: "Bad Request: file is too big",
+            description,
           }),
           { status: 400, headers: { "content-type": "application/json" } },
         );
@@ -5152,9 +5172,15 @@ async function withDirectPrivateThreadOversizeNotice(
         diagnostics.push({ category, phase: details?.phase, error: String(error) });
         callOrder.push(`routing:${category}:${String(details?.phase ?? "")}`);
       },
-      downloadFile: async (fileId, fileName) => {
+      downloadFile: async (fileId, fileName, source) => {
         assert.equal(fileId, "oversize-document");
-        if (options.oversizeDownload === "production-cloud") {
+        if (options.downloadFile) {
+          return options.downloadFile(fileId, fileName, source);
+        }
+        if (
+          options.oversizeDownload === "production-cloud" ||
+          options.productionDownload !== undefined
+        ) {
           return TelegramApi.downloadTelegramFile(
             `123:${botToken}`,
             fileId,
@@ -5245,6 +5271,217 @@ async function withDirectPrivateThreadOversizeNotice(
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+for (const kind of ["inbound-file-size-limit", "cloud-file-too-big", "file-id-invalid"] as const) {
+test(`Direct private Thread kind-only ${kind} download rejection stays retryable without terminal notice`, async () => {
+  const rejection = Object.assign(new Error(`kind-only ${kind} rejection`), { kind });
+  await withDirectPrivateThreadOversizeNotice({
+    label: `kind-only-${kind}`,
+    downloadFile: async () => {
+      throw rejection;
+    },
+    sendMessage: () => new Response(
+      JSON.stringify({ ok: true, result: { message_id: 777 } }),
+      { headers: { "content-type": "application/json" } },
+    ),
+  }, async ({ journal, diagnostics, apiRequests, harness, staleSettlementErrors, appendOversizeSource, drain }) => {
+    appendOversizeSource();
+    await drain();
+
+    assert.equal(
+      apiRequests.some((request) => request.method === "sendMessage" || request.method === "getFile"),
+      false,
+      "a kind-only rejection is not an observed typed terminal download",
+    );
+    assert.deepEqual(diagnostics, []);
+    assert.equal(staleSettlementErrors.length, 1);
+    assert.equal(staleSettlementErrors[0], rejection);
+    assert.deepEqual(
+      journal.read().entries.map((entry) => ({ updateId: entry.updateId, state: entry.state })),
+      [{ updateId: 412, state: "retry-wait" }],
+      "the admitted source stays retryable instead of settling terminally",
+    );
+    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
+    assert.equal(harness.events.some((event) => event === "dispatch" || event.startsWith("user:")), false);
+  });
+});
+}
+
+test("Direct private Thread invalid file_id actual download sends its truthful notice and settles only on confirmed ACK", async () => {
+  await withDirectPrivateThreadOversizeNotice({
+    label: "invalid-file-id-confirmed",
+    productionDownload: "invalid-file-id",
+    sendMessage: () => new Response(
+      JSON.stringify({ ok: true, result: { message_id: 777 } }),
+      { headers: { "content-type": "application/json" } },
+    ),
+  }, async ({ journal, diagnostics, apiRequests, harness, staleSettlementErrors, appendOversizeSource, drain }) => {
+    appendOversizeSource();
+    await drain();
+
+    assert.deepEqual(
+      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
+      [{ file_id: "oversize-document" }],
+      "production getFile receives the exact nonempty invalid file_id",
+    );
+    const sendMessageCalls = apiRequests.filter((request) => request.method === "sendMessage");
+    assert.equal(sendMessageCalls.length, 1);
+    assert.deepEqual(
+      {
+        chatId: sendMessageCalls[0]!.body.chat_id,
+        threadId: sendMessageCalls[0]!.body.message_thread_id,
+        parseMode: sendMessageCalls[0]!.body.parse_mode,
+        text: sendMessageCalls[0]!.body.text,
+      },
+      {
+        chatId: 7,
+        threadId: 42,
+        parseMode: "HTML",
+        text: "<b>❌ File reference is invalid.</b>",
+      },
+    );
+    assert.deepEqual(diagnostics, []);
+    assert.deepEqual(staleSettlementErrors, []);
+    assert.deepEqual(
+      journal.read().entries,
+      [],
+      "a confirmed terminal notice settles and removes the exact source",
+    );
+    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
+    assert.equal(
+      harness.events.some((event) => event === "dispatch" || event.startsWith("user:")),
+      false,
+    );
+  });
+});
+
+test("Direct private Thread ambiguous wrong file_id getFile 400 stays retryable without notice", async () => {
+  await withDirectPrivateThreadOversizeNotice({
+    label: "ambiguous-file-id",
+    productionDownload: "ambiguous-file-id",
+    sendMessage: () => new Response(
+      JSON.stringify({ ok: true, result: { message_id: 777 } }),
+      { headers: { "content-type": "application/json" } },
+    ),
+  }, async ({ journal, diagnostics, apiRequests, harness, staleSettlementErrors, appendOversizeSource, drain }) => {
+    appendOversizeSource();
+    await drain();
+
+    assert.deepEqual(
+      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
+      [{ file_id: "oversize-document" }],
+    );
+    assert.equal(
+      apiRequests.some((request) => request.method === "sendMessage"),
+      false,
+      "the ambiguous getFile 400 never sends a terminal notice",
+    );
+    assert.deepEqual(diagnostics, []);
+    assert.equal(staleSettlementErrors.length, 1);
+    assert.equal(
+      staleSettlementErrors[0] instanceof Error ? staleSettlementErrors[0].message : String(staleSettlementErrors[0]),
+      "Telegram API getFile failed: HTTP 400: Bad Request: wrong file_id or the file is temporarily unavailable",
+    );
+    assert.deepEqual(
+      journal.read().entries.map((entry) => ({ updateId: entry.updateId, state: entry.state })),
+      [{ updateId: 412, state: "retry-wait" }],
+      "the ambiguous source stays retained for retry",
+    );
+    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
+    assert.equal(
+      harness.events.some((event) => event === "dispatch" || event.startsWith("user:")),
+      false,
+    );
+  });
+});
+
+test("Direct private Thread invalid file_id notice lost ACK preserves the source and retries until confirmed", async () => {
+  let now = 1000;
+  let sendAttempts = 0;
+  let confirmedSends = 0;
+  const timers: Array<{ callback: () => void; delayMs: number; cancelled: boolean }> = [];
+  await withDirectPrivateThreadOversizeNotice({
+    label: "invalid-file-id-lost-ack",
+    productionDownload: "invalid-file-id",
+    getNowMs: () => now,
+    scheduleRetry(callback, delayMs) {
+      const timer = { callback, delayMs, cancelled: false };
+      timers.push(timer);
+      return timer;
+    },
+    cancelRetry(handle) {
+      (handle as (typeof timers)[number]).cancelled = true;
+    },
+    sendMessage: () => {
+      sendAttempts += 1;
+      if (sendAttempts === 1) {
+        throw Object.assign(new Error("fixture sendMessage ACK lost after commit"), {
+          code: "ECONNRESET",
+        });
+      }
+      confirmedSends += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
+        headers: { "content-type": "application/json" },
+      });
+    },
+  }, async ({ journal, diagnostics, apiRequests, harness, staleSettlementErrors, appendOversizeSource, drain }) => {
+    appendOversizeSource();
+    await drain();
+
+    assert.equal(sendAttempts, 1);
+    assert.equal(confirmedSends, 0);
+    assert.deepEqual(
+      apiRequests.filter((request) => request.method === "sendMessage").map((request) => request.body.text),
+      ["<b>❌ File reference is invalid.</b>"],
+    );
+    assert.deepEqual(
+      journal.read().entries.map((entry) => ({
+        updateId: entry.updateId,
+        state: entry.state,
+        nextRetryAtMs: entry.nextRetryAtMs,
+      })),
+      [{ updateId: 412, state: "retry-wait", nextRetryAtMs: now + 1000 }],
+      "an unacknowledged invalid file_id notice keeps the same source retained for retry",
+    );
+    assert.equal(staleSettlementErrors.length, 1);
+    assert.ok(
+      diagnostics.some(
+        (entry) =>
+          entry.category === "routing" &&
+          entry.phase === "inbound-invalid-file-id-notice",
+      ),
+      JSON.stringify(diagnostics),
+    );
+    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
+    assert.equal(
+      harness.events.some((event) => event === "dispatch" || event.startsWith("user:")),
+      false,
+    );
+    const retryTimer = timers.find((timer) => !timer.cancelled);
+    assert.ok(retryTimer);
+    assert.equal(retryTimer.delayMs, 1000);
+
+    now += retryTimer.delayMs;
+    retryTimer.callback();
+    await drain();
+    assert.equal(sendAttempts, 2);
+    assert.equal(confirmedSends, 1);
+    assert.deepEqual(
+      apiRequests.filter((request) => request.method === "sendMessage").map((request) => request.body.text),
+      ["<b>❌ File reference is invalid.</b>", "<b>❌ File reference is invalid.</b>"],
+    );
+    assert.deepEqual(
+      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
+      [{ file_id: "oversize-document" }, { file_id: "oversize-document" }],
+    );
+    assert.deepEqual(journal.read().entries, []);
+    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
+    assert.equal(
+      harness.events.some((event) => event === "dispatch" || event.startsWith("user:")),
+      false,
+    );
+  });
+});
 
 for (const oversizeDownload of ["local-limit", "production-cloud"] as const) {
 test(`Direct private Thread oversize notice HTTP 400 stale failure never completes without notice ACK (${oversizeDownload})`, async () => {
@@ -5756,18 +5993,18 @@ function unboundTopicUpdate(text = "hello"): TestUpdate {
   };
 }
 
-test("Routing runtime silently completes journal replay from a confirmed deleted thread", async () => {
+test("Deleted Thread replay retains only a genuine addressed journaled /start with unavailable recipient", async () => {
   await withTopicStore(async (threadStore, path) => {
     threadStore.upsert({
       profileKey: "old",
-      target: { chatId: 100, threadId: 42 },
+      target: { chatId: 7, threadId: 42 },
       status: "active",
       createdAtMs: 1000,
       updatedAtMs: 1000,
       instanceId: "old-leader",
     });
     threadStore.markStaleByTarget(
-      { chatId: 100, threadId: 42 },
+      { chatId: 7, threadId: 42 },
       "deleted",
     );
     await threadStore.persist();
@@ -5778,17 +6015,53 @@ test("Routing runtime silently completes journal replay from a confirmed deleted
     await writeFile(path, `${JSON.stringify(snapshot)}\n`, "utf8");
     await threadStore.load();
     const apiCalls: unknown[] = [];
-    const { routeRuntime, telegramQueueStore } = createRouteHarness({
+    let current = true, menus = 0;
+    const { routeRuntime, routingDeps, telegramQueueStore } = createRouteHarness({
       threadStore,
+      config: { botUsername: "DemoBot" },
+      async sendStatusMessage() {
+        menus++;
+        current = false;
+      },
       callApi: async (method, body) => {
         apiCalls.push({ method, body });
         return {} as never;
       },
     });
 
-    await routeRuntime.handleUpdate(unboundTopicUpdate("replayed"), {
-      cwd: "/repo",
+    const ctx = { cwd: "/repo" };
+    const journalBindingKey = "journal";
+    const admit = Updates.createTelegramUpdateAdmissionHandle<TestUpdate & { update_id: number }, TestContext>({
+      getJournalBindingKey: () => journalBindingKey,
+      defaultHandle: routeRuntime.handleUpdate,
     });
+    for (const [text, proof, disposition] of [
+      ["replayed", false, "ordinary"],
+      ["/start", false, "ordinary"],
+      ["/ſtart", true, "ordinary"],
+      ["/start@AnotherBot", true, "ordinary"],
+      ["/START payload", true, "unavailable"],
+      ["/start@demobot payload", true, "unavailable"],
+      ["/start", true, "unrelated"],
+      ["/start", true, "unchanged"],
+      ["/start", true, "recreated"],
+    ] as const) {
+      current = true;
+      const previousMenus = menus;
+      routingDeps.captureRecreatedFollowerStartRecipient = () => {
+        if (disposition === "ordinary") assert.fail("Ordinary replay cannot capture a replacement recipient");
+        return disposition === "recreated" ? () => current : disposition;
+      };
+      const source = { sessionId: "session", journalBindingKey, registrationGeneration: "original",
+        chatId: 7, threadId: 42, recipientThreadId: 43, updateId: 91 };
+      const message = { ...unboundTopicUpdate(text).message!, chat: { id: 7, type: "private" as const },
+        pi_telegram_source_update_id: source.updateId };
+      if (proof) Updates.bindTelegramFollowerStartSource(message, source);
+      const pending = admit({ message, update_id: source.updateId }, ctx, new AbortController().signal);
+      if (disposition === "unavailable") await assert.rejects(pending, /journaled Telegram \/start recipient is unavailable/i);
+      else assert.equal((await pending).kind, "complete");
+      assert.equal(menus - previousMenus, disposition === "unchanged" || disposition === "recreated" ? 1 : 0);
+    }
 
     assert.deepEqual(apiCalls, []);
     assert.deepEqual(telegramQueueStore.getQueuedItems(), []);

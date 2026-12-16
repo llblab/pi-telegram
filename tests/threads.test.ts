@@ -701,7 +701,7 @@ test("Workspace read-only projections reuse identity-checked snapshots without s
     const expected = {
       temporary: [{ chatId: 7, threadId: 55 }],
       protectedOld: [f.request.binding.target],
-      requirements: { preDispatchRebind: true, cancelledOrphanIntent: false, cancelledOrphanCleanup: false },
+      requirements: { preDispatchRebind: true, cancelledOrphanIntent: false, cancelledOrphanCleanup: false, bindingEviction: false },
     };
     const readAll = () => ({
       temporary: f.threads.listTemporaryThreadTargets(),
@@ -732,7 +732,7 @@ test("Workspace read-only projections reuse identity-checked snapshots without s
     const replacedExpected = {
       temporary: [{ chatId: 7, threadId: 66 }],
       protectedOld: [],
-      requirements: { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false },
+      requirements: { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false, bindingEviction: false },
     };
     assert.deepEqual(readAll(), replacedExpected, "Warm reads observe an atomic source replacement");
     assert.deepEqual(f.threads.observeWorkspaceSnapshot(readAll), replacedExpected,
@@ -789,7 +789,7 @@ test("Workspace read-only projections reuse identity-checked snapshots without s
     await rm(f.path);
     const empty = {
       temporary: [], protectedOld: [],
-      requirements: { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false },
+      requirements: { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false, bindingEviction: false },
     };
     assert.deepEqual(readAll(), empty, "Deleted state is not served from the warm snapshot");
     assert.equal(existsSync(f.path), false, "Warm reads never recreate a deleted state file");
@@ -1104,7 +1104,7 @@ for (const layout of ["standalone", "consolidated"] as const) {
           ...(layout === "consolidated" ? { consolidated: { captureAuthority: () => undefined, publishIfOwned: () => ({ committed: false as const }) } } : {}) });
         const protectedTargets = cleanup === "unknown" ? [f.request.binding.target] : [];
         assert.deepEqual(cold.listProtectedLiveRebindTargets(), protectedTargets, "Protection reads canonical state without warm loading");
-        assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: true, cancelledOrphanIntent: false, cancelledOrphanCleanup: false });
+        assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: true, cancelledOrphanIntent: false, cancelledOrphanCleanup: false, bindingEviction: false });
         const protect = createTelegramCleanupTargetProtection(cold);
         const action = { kind: "close-delete-unbound-topic", target: f.request.binding.target } as Parameters<typeof protect>[1];
         assert.equal(protect(f.request.binding.target, action), cleanup === "unknown");
@@ -2741,6 +2741,411 @@ test("Owner detachment reconciles memory even when the desired snapshot is alrea
   }
 });
 
+test("Eviction retains only exact session-scoped revoked writer evidence", async () => {
+  const root = await mkdtemp(join(tmpdir(), "telegram-eviction-writer-"));
+  const path = join(root, "state.json");
+  const open = () => createTelegramTopicTargetStore({ path, getNowMs: () => 1000 });
+  const target = { chatId: 7, threadId: 42 };
+  const identity = createTelegramWorkspaceBindingIdentity("/repo", 0, "current")!;
+  const profileKey = "profile:default:manual:stable-owner";
+  const revokedWriter = {
+    instanceId: "runtime", registrationGeneration: "generation",
+    registrationIncarnation: "a".repeat(48), profileKey,
+    sessionId: "current", bindingKey: identity.bindingKey, target,
+  };
+  const eviction = { operationId: "evict", revokedWriter };
+  try {
+    const store = open();
+    const binding = { ...identity, target, slot: "A", updatedAtMs: 1,
+      journalBindingKeys: [profileKey],
+      journalSources: [{ sessionId: "previous", recipientBindingKey: profileKey }],
+    };
+    store.upsertWorkspaceBinding(binding);
+    store.upsert({ profileKey, instanceId: "runtime", target,
+      owner: { kind: "manual-follower", instanceId: "stable-owner", telegramProfile: "default" },
+      status: "active", slot: "A", createdAtMs: 1, updatedAtMs: 1 });
+    await store.persist();
+    const owner = store.list()[0]!;
+    assert.equal(await store.detachTargetOwner(owner, () => true, { eviction }), false);
+    store.upsertWorkspaceBinding({ ...binding, journalSources: [...binding.journalSources,
+      { sessionId: "current", recipientBindingKey: profileKey }] });
+    await store.persist();
+    for (const mismatch of [
+      { instanceId: "stale-runtime" }, { profileKey: "manual:other" },
+      { sessionId: "previous" }, { bindingKey: "other-binding" },
+      { target: { ...target, threadId: 43 } },
+      { registrationGeneration: "" }, { registrationIncarnation: "invalid" },
+    ]) {
+      assert.equal(await store.detachTargetOwner(owner, () => true,
+        { eviction: { ...eviction, revokedWriter: { ...revokedWriter, ...mismatch } } }), false);
+    }
+    assert.equal(await store.detachTargetOwner(owner, () => false, { eviction }), false);
+    assert.equal(await store.detachTargetOwner(owner, () => true, { eviction }), true);
+
+    const cold = open();
+    await cold.load();
+    const retained = cold.getWorkspaceBinding("/repo", "a", "current")!;
+    assert.deepEqual(retained.eviction, { ...eviction, requestedAtMs: 1000 });
+    assert.equal(cold.upsertWorkspaceBinding({ ...retained, eviction: { ...retained.eviction!,
+      revokedWriter: { ...revokedWriter, registrationGeneration: "forged" } } }), undefined);
+
+    const wire = JSON.parse(await readFile(path, "utf8"));
+    for (const mismatch of [{ registrationIncarnation: "invalid" }, { sessionId: "previous" },
+      { profileKey: "manual:unknown-writer" }]) {
+      wire.workspaceBindings[0].eviction.revokedWriter = { ...revokedWriter, ...mismatch };
+      assert.throws(() => parseTelegramWorkspaceStateSection(wire, "default"), /Invalid Workspace .* evidence/);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Eviction detachment requires exact active binding authority and preserves an operation marker idempotently", async () => {
+  const root = await mkdtemp(join(tmpdir(), "telegram-binding-eviction-detach-"));
+  const path = join(root, "state.json");
+  const target = { chatId: 7, threadId: 42 };
+  let nowMs = 1000;
+  const store = createTelegramTopicTargetStore({ path, getNowMs: () => nowMs });
+  try {
+    const binding = { ...createTelegramWorkspaceBindingIdentity("/repo", 0, "session")!,
+      target, slot: "A", inactiveSinceMs: 500, updatedAtMs: 1 };
+    store.upsert({ profileKey: "manual:old", instanceId: "old", target,
+      owner: { kind: "manual-follower", instanceId: "old" },
+      status: "active", slot: "A", createdAtMs: 1, updatedAtMs: 1 });
+    store.upsertWorkspaceBinding(binding);
+    await store.persist();
+    const expected = store.list()[0]!;
+    const before = await readFile(path, "utf8");
+    for (const operationId of ["", " evict", "evict ".repeat(100), 1 as unknown as string]) {
+      assert.equal(await store.detachTargetOwner(expected, () => true,
+        { eviction: { operationId } }), false);
+    }
+    assert.deepEqual(store.list(), [expected]);
+    assert.deepEqual(store.getWorkspaceBinding("/repo", "a", "session"), binding);
+    assert.equal(store.getWorkspaceReaderRequirements().bindingEviction, false);
+    assert.equal(await readFile(path, "utf8"), before);
+
+    assert.equal(await store.detachTargetOwner(expected, () => true,
+      { eviction: { operationId: "evict-1" } }), true);
+    assert.deepEqual(store.list(), []);
+    assert.deepEqual(store.getWorkspaceBinding("/repo", "a", "session"), {
+      ...binding, inactiveSinceMs: 500, updatedAtMs: 1000,
+      eviction: { operationId: "evict-1", requestedAtMs: 1000 },
+    });
+    assert.equal(store.getWorkspaceReaderRequirements().bindingEviction, true);
+
+    store.upsert({ profileKey: "manual:new", instanceId: "new", target,
+      owner: { kind: "manual-follower", instanceId: "new" },
+      status: "active", slot: "A", createdAtMs: 2, updatedAtMs: 2 });
+    nowMs = 2000;
+    const nextOwner = store.list()[0]!;
+    const marked = store.getWorkspaceBinding("/repo", "a", "session")!;
+    assert.equal(await store.detachTargetOwner(nextOwner, () => true,
+      { eviction: { operationId: "evict-2" } }), false);
+    assert.deepEqual(store.list(), [nextOwner]);
+    assert.deepEqual(store.getWorkspaceBinding("/repo", "a", "session"), marked);
+    assert.equal(await store.detachTargetOwner(nextOwner, () => true,
+      { eviction: { operationId: "evict-1" } }), true);
+    assert.deepEqual(store.list(), []);
+    assert.deepEqual(store.getWorkspaceBinding("/repo", "a", "session")?.eviction,
+      { operationId: "evict-1", requestedAtMs: 1000 },
+      "Repeated detach with the same operation id retains its original request time");
+
+    const inactivePath = join(root, "inactive.json");
+    const inactiveStore = createTelegramTopicTargetStore({ path: inactivePath });
+    inactiveStore.upsert({ profileKey: "manual:stale", instanceId: "stale", target,
+      owner: { kind: "manual-follower", instanceId: "stale" },
+      status: "pending", slot: "A", createdAtMs: 1, updatedAtMs: 1 });
+    inactiveStore.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/repo", 0, "session")!,
+      target, slot: "A", updatedAtMs: 1 });
+    await inactiveStore.persist();
+    const inactiveOwner = inactiveStore.list()[0]!;
+    assert.equal(await inactiveStore.detachTargetOwner(inactiveOwner, () => true,
+      { eviction: { operationId: "evict-stale" } }), false);
+    assert.equal(inactiveStore.list()[0]?.instanceId, "stale");
+    assert.equal(inactiveStore.getWorkspaceBinding("/repo")?.eviction, undefined);
+    assert.equal(await inactiveStore.detachTargetOwner(inactiveOwner, () => true), true);
+    assert.equal(inactiveStore.getWorkspaceBinding("/repo")?.eviction, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Ordinary detachment restarts non-destructively while eviction persists until explicit reconnect", async () => {
+  const root = await mkdtemp(join(tmpdir(), "telegram-binding-eviction-restart-"));
+  const target = { chatId: 7, threadId: 42 };
+  const identity = createTelegramWorkspaceBindingIdentity("/repo", 0, "session")!;
+  const seed = (store: ReturnType<typeof createTelegramTopicTargetStore>, slot = "A") => {
+    store.upsert({ profileKey: "manual:old", instanceId: "old", target,
+      owner: { kind: "manual-follower", instanceId: "old" },
+      status: "active", slot, createdAtMs: 1, updatedAtMs: 1 });
+    store.upsertWorkspaceBinding({ ...identity, target, slot, updatedAtMs: 1 });
+  };
+  try {
+    const ordinaryPath = join(root, "ordinary.json");
+    const ordinary = createTelegramTopicTargetStore({ path: ordinaryPath, getNowMs: () => 1000 });
+    seed(ordinary);
+    await ordinary.persist();
+    assert.equal(await ordinary.detachTargetOwner(ordinary.list()[0]!, () => true), true);
+    const ordinaryBinding = ordinary.getWorkspaceBinding("/repo", "a", "session")!;
+    assert.equal(ordinaryBinding.inactiveSinceMs, 1000);
+    assert.equal(ordinaryBinding.eviction, undefined);
+    assert.equal(ordinary.getWorkspaceReaderRequirements().bindingEviction, false);
+    const ordinaryCold = createTelegramTopicTargetStore({ path: ordinaryPath });
+    assert.equal(ordinaryCold.getWorkspaceReaderRequirements().bindingEviction, false);
+    await ordinaryCold.load();
+    assert.equal(ordinaryCold.getWorkspaceBinding("/repo", "a", "session")?.inactiveSinceMs, 1000);
+    assert.equal(ordinaryCold.getWorkspaceBinding("/repo", "a", "session")?.eviction, undefined);
+    const ordinaryReclaim = ordinaryCold.claimWorkspaceIdentity("/repo", "returner", undefined,
+      { sessionId: "session" });
+    assert.equal(ordinaryReclaim?.slot, "A");
+    assert.equal(ordinaryCold.releaseWorkspaceClaim("returner"), true);
+    assert.equal(ordinaryCold.markWorkspaceBindingActiveByTarget(target), true);
+    assert.equal(ordinaryCold.getWorkspaceBinding("/repo", "a", "session")?.inactiveSinceMs, undefined);
+
+    const evictionPath = join(root, "eviction.json");
+    const eviction = createTelegramTopicTargetStore({ path: evictionPath, getNowMs: () => 1000 });
+    seed(eviction);
+    await eviction.persist();
+    assert.equal(await eviction.detachTargetOwner(eviction.list()[0]!, () => true,
+      { eviction: { operationId: "evict-1" } }), true);
+    assert.equal(eviction.getWorkspaceReaderRequirements().bindingEviction, true);
+    const cold = createTelegramTopicTargetStore({ path: evictionPath });
+    assert.deepEqual(cold.getWorkspaceReaderRequirements(), {
+      preDispatchRebind: false, cancelledOrphanIntent: false,
+      cancelledOrphanCleanup: false, bindingEviction: true,
+    });
+    await cold.load();
+    const retained = cold.getWorkspaceBinding("/repo", "a", "session")!;
+    assert.deepEqual(retained.eviction, { operationId: "evict-1", requestedAtMs: 1000 });
+    assert.equal(retained.inactiveSinceMs, 1000);
+    assert.equal(cold.getWorkspaceReaderRequirements().bindingEviction, true);
+
+    const updated = { ...retained, updatedAtMs: 2 };
+    delete updated.eviction;
+    const preserved = cold.upsertWorkspaceBinding(updated)!;
+    assert.deepEqual(preserved.eviction, retained.eviction);
+    assert.equal(preserved.inactiveSinceMs, 1000, "Generic binding updates cannot clear eviction");
+    assert.equal(cold.upsertWorkspaceBinding({ ...retained,
+      eviction: { operationId: "forged", requestedAtMs: 5 } }), undefined);
+    assert.deepEqual(cold.getWorkspaceBinding("/repo", "a", "session")?.eviction,
+      retained.eviction);
+
+    assert.equal(cold.markWorkspaceBindingActiveByTarget(target), false);
+    assert.deepEqual(cold.getWorkspaceBinding("/repo", "a", "session")?.eviction,
+      retained.eviction);
+    assert.equal(cold.claimWorkspaceIdentity("/repo", "automatic", undefined,
+      { sessionId: "session" }), undefined);
+    assert.equal(cold.claimWorkspaceIdentity("/repo", "restore", undefined,
+      { sessionId: "session", existingBindingOnly: true, explicitReconnect: true }), undefined);
+    const explicit = cold.claimWorkspaceIdentity("/repo", "explicit", undefined,
+      { sessionId: "session", explicitReconnect: true });
+    assert.equal(explicit?.slot, "A");
+    assert.equal(cold.releaseWorkspaceClaim("explicit"), true);
+    assert.equal(cold.markWorkspaceBindingActiveByTarget(target, { explicitReconnect: true }), true);
+    assert.equal(cold.getWorkspaceBinding("/repo", "a", "session")?.eviction, undefined);
+    assert.equal(cold.getWorkspaceBinding("/repo", "a", "session")?.inactiveSinceMs, undefined);
+    await cold.persist();
+    assert.equal(cold.getWorkspaceReaderRequirements().bindingEviction, false);
+    const reclaimed = createTelegramTopicTargetStore({ path: evictionPath });
+    assert.equal(reclaimed.getWorkspaceReaderRequirements().bindingEviction, false);
+    await reclaimed.load();
+    assert.equal(reclaimed.getWorkspaceBinding("/repo", "a", "session")?.eviction, undefined);
+    assert.equal(reclaimed.claimWorkspaceIdentity("/repo", "normal", undefined,
+      { sessionId: "session" })?.slot, "A");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Follower admission proves the exact published binding without cache, repair, or publication", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-follower-proof-"));
+  const path = join(dir, "state.json"), profile = "work";
+  const expected = { instanceId: "runtime", profileKey: "profile:work:manual:stable-owner",
+    cwd: "/repo", sessionId: "session", target: { chatId: 7, threadId: 42 }, slot: "A" };
+  const identity = createTelegramWorkspaceBindingIdentity(expected.cwd, 0, expected.sessionId)!;
+  const binding = { ...identity, target: expected.target, slot: expected.slot, updatedAtMs: 1 };
+  const owner = { owner: { kind: "manual-follower", instanceId: "stable-owner", telegramProfile: profile },
+    instanceId: expected.instanceId, target: expected.target, slot: expected.slot,
+    status: "active", createdAtMs: 1, updatedAtMs: 1 };
+  const workspace = { version: 1, source: "snapshot", writtenAtMs: 1,
+    bot: { threadMode: "enabled" }, threads: [owner], workspaceBindings: [binding] };
+  const root = (value: unknown) => JSON.stringify({ version: 2, profiles: { [profile]: { workspace: value } } });
+  const store = createTelegramTopicTargetStore({ path, telegramProfile: profile, consolidated: {
+    captureAuthority: () => { assert.fail("No read-side authority capture"); },
+    publishIfOwned: () => { assert.fail("No read-side publication"); },
+    stateTransaction: () => { assert.fail("No nested state transaction"); },
+  } });
+  try {
+    assert.equal(store.hasPublishedFollowerBinding(expected), false);
+    assert.equal(existsSync(path), false);
+    await writeFile(path, root(workspace), { mode: 0o600 });
+    assert.equal(store.hasPublishedFollowerBinding(expected), true);
+    for (const mismatch of [{ instanceId: "stable-owner" }, { profileKey: "manual:stable-owner" },
+      { cwd: "/other" }, { sessionId: "old" }, { slot: "B" }, { target: { chatId: 7 } },
+      { target: { chatId: 8, threadId: 42 } }, { target: { chatId: 7, threadId: 43 } }])
+      assert.equal(store.hasPublishedFollowerBinding({ ...expected, ...mismatch }), false);
+    for (const [label, bytes] of Object.entries({
+      missingProfile: '{"version":2,"profiles":{}}',
+      missingBinding: root({ ...workspace, workspaceBindings: [] }),
+      missingOwner: root({ ...workspace, threads: [] }),
+      stale: root({ ...workspace, threads: [{ ...owner, status: "stale" }] }),
+      replacedRuntime: root({ ...workspace, threads: [{ ...owner, instanceId: "another" }] }),
+      replacedStableOwner: root({ ...workspace, threads: [{ ...owner,
+        owner: { ...owner.owner, instanceId: "another" } }] }),
+      detached: root({ ...workspace, workspaceBindings: [{ ...binding, inactiveSinceMs: 1 }] }),
+      evicted: root({ ...workspace, workspaceBindings: [{ ...binding, inactiveSinceMs: 1,
+        eviction: { operationId: "evict", requestedAtMs: 1 } }] }),
+      retired: root({ ...workspace, retiredWorkspaceEvictions: [{ cwd: binding.cwd,
+        sessionId: binding.sessionId, workspaceKey: binding.workspaceKey, instanceSlot: binding.instanceSlot,
+        bindingKey: binding.bindingKey, retirementId: "retired" }] }),
+      ambiguousBinding: root({ ...workspace, workspaceBindings: [binding, binding] }),
+      ambiguousOwner: root({ ...workspace, threads: [owner, { ...owner, target: { chatId: 7, threadId: 43 } }] }),
+      unreadable: "{",
+    })) {
+      await writeFile(path, bytes);
+      assert.equal(store.hasPublishedFollowerBinding(expected), false, label);
+      assert.equal(await readFile(path, "utf8"), bytes, label);
+      await writeFile(path, root(workspace));
+      assert.equal(store.hasPublishedFollowerBinding(expected), true, `${label}: fresh proof restored`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const layout of ["standalone", "consolidated"] as const) {
+  test(`Committed retirement keeps only the evicted identity suppressed (${layout})`, async () => {
+    await withConsolidatedWorkspaceFixture(async f => {
+      f.owner.acquire({ cwd: "/repo" });
+      const target = { chatId: 7, threadId: 42 };
+      const identity = createTelegramWorkspaceBindingIdentity("/repo", 0, "evicted")!;
+      const ordinary = createTelegramWorkspaceBindingIdentity("/repo", 0, "ordinary")!;
+      const neighbor = createTelegramWorkspaceBindingIdentity("/repo", 0, "neighbor")!;
+      let loseAck = false;
+      const open = () => createTelegramTopicTargetStore({
+        path: layout === "consolidated" ? f.rootPath : join(f.dir, "retired-evictions.json"),
+        getNowMs: () => 1000,
+        ...(layout === "consolidated" ? { telegramProfile: "default", consolidated: f.consolidated } : {
+          commitPersist(commit) {
+            commit();
+            if (loseAck) throw new Error("Lost publication acknowledgement");
+            return true;
+          },
+        }),
+      });
+      const store = open();
+      await store.load();
+      assert.ok(store.upsertWorkspaceBinding({ ...identity, target, slot: "A", updatedAtMs: 1 }));
+      store.upsert({ owner: { kind: "manual-follower", instanceId: "old" }, profileKey: "manual:old",
+        instanceId: "old", status: "active", target, slot: "A", createdAtMs: 1, updatedAtMs: 1 });
+      assert.ok(store.upsertWorkspaceBinding({ ...ordinary, target: { ...target, threadId: 43 },
+        slot: "B", inactiveSinceMs: 10, updatedAtMs: 1 }));
+      assert.ok(store.upsertWorkspaceBinding({ ...neighbor, target: { ...target, threadId: 44 },
+        slot: "C", inactiveSinceMs: 10, updatedAtMs: 1 }));
+      await store.persist();
+      await store.load();
+      assert.equal(await store.detachTargetOwner(store.list()[0]!, () => true,
+        { eviction: { operationId: "evict" } }), true);
+      for (const [id, sessionId] of [["ordinary", "ordinary"], ["eviction", "evicted"]]) {
+        const binding = store.getWorkspaceBinding("/repo", "a", sessionId)!;
+        assert.ok(store.upsertWorkspaceRetirementIntent({ id, reason: "pressure", profileKey: "profile",
+          binding, leaderEpoch: 1, requestedAtMs: 1000 }));
+        await store.persist();
+        const intent = store.listWorkspaceRetirementIntents()[0]!;
+        loseAck = id === "eviction";
+        assert.equal(await store.commitWorkspaceRetirement(intent, () => true), true);
+        loseAck = false;
+      }
+      assert.equal(store.claimWorkspaceIdentity("/repo", "auto", undefined, { sessionId: "evicted" }), undefined);
+
+      const cold = open();
+      assert.equal(cold.getWorkspaceReaderRequirements().bindingEviction, true);
+      await cold.load();
+      assert.deepEqual(cold.listWorkspaceBindings().map(value => value.sessionId), ["neighbor"]);
+      assert.deepEqual(cold.listWorkspaceRetirementIntents(), []);
+      const claim = (instanceId: string, sessionId: string, options = {}) =>
+        cold.claimWorkspaceIdentity("/repo", instanceId, undefined, { sessionId, ...options });
+      assert.equal(claim("auto", "evicted"), undefined);
+      assert.equal(claim("restore", "evicted", { existingBindingOnly: true, explicitReconnect: true }), undefined);
+      assert.equal(claim("ordinary", "ordinary")?.slot, "A", "Ordinary retirement did not suppress this identity");
+      cold.releaseWorkspaceClaim("ordinary");
+      assert.equal(claim("neighbor", "neighbor", { existingBindingOnly: true })?.slot, "C");
+      cold.releaseWorkspaceClaim("neighbor");
+      let creates = 0;
+      const provision = createTelegramTopicTargetProvisioner({ topicChatId: 7, store: cold,
+        async callApi<T>() { creates += 1; return { message_thread_id: 45 } as T; },
+      });
+      const request = { workspaceBindingKey: identity.bindingKey, instanceId: "explicit", profileKey: "manual:explicit" };
+      await assert.rejects(provision(request), /requires explicit reconnect/);
+      assert.ok(claim("explicit", "evicted", { explicitReconnect: true }));
+      cold.releaseWorkspaceClaim("explicit");
+      await assert.rejects(provision(request), /requires explicit reconnect/);
+      const fresh = claim("explicit", "evicted", { explicitReconnect: true })!;
+      await assert.rejects(provision({ ...request, instanceId: "auto" }), /requires explicit reconnect/);
+      const result = await provision(request);
+      assert.equal(creates, 1);
+      assert.ok(cold.upsertWorkspaceBinding({ ...fresh, target: result.target, updatedAtMs: 1000 }, "explicit"));
+      assert.equal(cold.markWorkspaceBindingActiveByTarget(result.target), false);
+      assert.equal(cold.markWorkspaceBindingActiveByTarget(result.target, { explicitReconnect: true }), true);
+      assert.equal(claim("auto", "evicted"), undefined, "An uncommitted reconnect does not lift suppression");
+      assert.equal(cold.getWorkspaceReaderRequirements().bindingEviction, true);
+      await assert.rejects(cold.persist(() => false), /publication authority/);
+      await cold.persist();
+      assert.equal(cold.getWorkspaceReaderRequirements().bindingEviction, true,
+        "An unrelated write cannot complete the refused reconnect publication");
+      assert.equal(cold.markWorkspaceBindingActiveByTarget(result.target, { explicitReconnect: true }), true);
+      await cold.persist();
+      const reopened = open();
+      assert.equal(reopened.getWorkspaceReaderRequirements().bindingEviction, false);
+      await reopened.load();
+      assert.deepEqual(reopened.getWorkspaceBinding("/repo", "a", "evicted")?.target, result.target);
+    });
+  });
+}
+
+test("Malformed Workspace eviction evidence is refused without rewriting state", async () => {
+  const root = await mkdtemp(join(tmpdir(), "telegram-binding-eviction-invalid-"));
+  const path = join(root, "state.json");
+  try {
+    const store = createTelegramTopicTargetStore({ path });
+    const identity = createTelegramWorkspaceBindingIdentity("/repo", 0, "session")!;
+    const target = { chatId: 7, threadId: 42 };
+    const base = { ...identity, target, slot: "A", inactiveSinceMs: 100, updatedAtMs: 1 };
+    const invalid = [null, { operationId: "", requestedAtMs: 5 },
+      { operationId: " evict", requestedAtMs: 5 },
+      { operationId: "x".repeat(513), requestedAtMs: 5 },
+      { operationId: "evict", requestedAtMs: -1 },
+      { operationId: "evict", requestedAtMs: 5, extra: true }];
+    for (const eviction of invalid) {
+      assert.equal(store.upsertWorkspaceBinding({ ...base, eviction: eviction as never }), undefined);
+      assert.equal(store.upsertWorkspaceBinding({ ...identity, target, slot: "A", updatedAtMs: 1,
+        eviction: { operationId: "evict", requestedAtMs: 5 } }), undefined,
+        "Eviction requires persisted inactivity evidence");
+    }
+    assert.deepEqual(store.listWorkspaceBindings(), []);
+    assert.ok(store.upsertWorkspaceBinding(base));
+    await store.persist();
+    const original = JSON.parse(await readFile(path, "utf8"));
+    const cases = [...invalid, { operationId: "evict", requestedAtMs: 5 }];
+    for (const [index, eviction] of cases.entries()) {
+      const corruptPath = join(root, `corrupt-${index}.json`);
+      const snapshot = structuredClone(original);
+      snapshot.workspaceBindings[0].eviction = eviction;
+      if (index === cases.length - 1) delete snapshot.workspaceBindings[0].inactiveSinceMs;
+      const bytes = `${JSON.stringify(snapshot)}\n`;
+      await writeFile(corruptPath, bytes);
+      const cold = createTelegramTopicTargetStore({ path: corruptPath });
+      assert.throws(() => cold.getWorkspaceReaderRequirements(),
+        /Invalid Workspace eviction evidence/);
+      await assert.rejects(cold.load(), /Invalid Workspace eviction evidence/);
+      assert.equal(await readFile(corruptPath, "utf8"), bytes);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("An in-flight snapshot load cannot erase a newly admitted cleanup intent", async () => {
   const root = await mkdtemp(join(tmpdir(), "telegram-load-race-"));
   const store = createTelegramTopicTargetStore({ path: join(root, "state.json") });
@@ -2994,6 +3399,138 @@ test("Workspace inactivity persists its first proof, survives stale upserts, and
     reopened.upsertWorkspaceBinding({ ...reopened.getWorkspaceBinding("/repo")!,
       target: { chatId: 7, threadId: 42 }, updatedAtMs: 4 });
     assert.equal(reopened.getWorkspaceBinding("/repo")?.inactiveSinceMs, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Workspace publication seeds meaningful use only on a fresh explicit assignment", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-workspace-assignment-use-"));
+  const path = join(dir, "state.json");
+  try {
+    const store = createTelegramTopicTargetStore({ path });
+    const publish = (cwd: string, threadId: number, updatedAtMs: number, assignment?: "fresh-explicit", sessionId = cwd) => {
+      const identity = store.claimWorkspaceIdentity(cwd, "instance", undefined, { sessionId });
+      assert.ok(identity);
+      return commitTelegramWorkspaceProvisionBinding({
+        store, instanceId: "instance", profileKey: "manual:instance", assignment,
+        binding: { ...identity, target: { chatId: 7, threadId }, updatedAtMs },
+      });
+    };
+    assert.equal(publish("/fresh", 41, 1000, "fresh-explicit").lastMeaningfulUseAtMs, 1000);
+    assert.equal(publish("/restore", 42, 1100).lastMeaningfulUseAtMs, undefined);
+    assert.equal(publish("/restore", 42, 1200, "fresh-explicit").lastMeaningfulUseAtMs, undefined);
+    assert.equal(publish("/restore", 42, 1300, "fresh-explicit", "successor").lastMeaningfulUseAtMs, undefined);
+    const duplicate = publish("/fresh", 41, 1400, "fresh-explicit");
+    assert.equal(duplicate.lastMeaningfulUseAtMs, 1000);
+    assert.ok(store.upsertWorkspaceBinding({ ...duplicate, threadName: "Renamed", updatedAtMs: 1500 }));
+    await store.persist();
+    const reopened = createTelegramTopicTargetStore({ path });
+    await reopened.load();
+    assert.equal(reopened.getWorkspaceBinding("/fresh", "a", "/fresh")?.lastMeaningfulUseAtMs, 1000);
+    assert.equal(reopened.getWorkspaceBinding("/restore", "a", "successor")?.lastMeaningfulUseAtMs, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Meaningful binding use stays explicit, fenced, distinct from metadata, and survives detach", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-workspace-meaningful-use-"));
+  const path = join(dir, "state.json");
+  let nowMs = 1000;
+  try {
+    const store = createTelegramTopicTargetStore({ path, getNowMs: () => nowMs });
+    const target = { chatId: 7, threadId: 41 };
+    const identity = createTelegramWorkspaceBindingIdentity("/repo")!;
+    store.upsertWorkspaceBinding({ ...identity, target, slot: "A", threadName: "Anchor", updatedAtMs: 1 });
+    assert.equal(store.getWorkspaceBinding("/repo")?.lastMeaningfulUseAtMs, undefined, "legacy binding has no fabricated use history");
+    nowMs = 2000;
+    assert.equal(store.setWorkspaceDisplayTitle(store.getWorkspaceBinding("/repo")!, "repo_a"), true);
+    store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/repo")!, target, slot: "A", updatedAtMs: 2000 });
+    assert.equal(store.getWorkspaceBinding("/repo")?.lastMeaningfulUseAtMs, undefined, "metadata refresh writes no meaningful use");
+
+    const fresh = store.getWorkspaceBinding("/repo")!;
+    nowMs = 3000;
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse(fresh, () => false), false);
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse({ ...fresh, target: { chatId: 7, threadId: 99 } }, () => true), false);
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse({ ...fresh, lastMeaningfulUseAtMs: -1 }, () => true), false);
+    assert.equal(store.getWorkspaceBinding("/repo")?.lastMeaningfulUseAtMs, undefined);
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse(fresh, () => true), true);
+    const used = store.getWorkspaceBinding("/repo")!;
+    assert.equal(used.lastMeaningfulUseAtMs, 3000);
+    assert.equal(used.updatedAtMs, 3000);
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse(fresh, () => true), false, "old snapshot cannot update after meaningful use");
+
+    nowMs = 4000;
+    assert.equal(store.setWorkspaceDisplayTitle(used, "Title after use"), true);
+    store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/repo")!, target, slot: "A", threadName: "Refreshed", updatedAtMs: 4000 });
+    const refreshed = store.getWorkspaceBinding("/repo")!;
+    assert.equal(refreshed.lastMeaningfulUseAtMs, 3000);
+    assert.equal(refreshed.updatedAtMs, 4000);
+    assert.equal(refreshed.displayTitle, "Title after use");
+    nowMs = 4100;
+    store.upsertWorkspaceBinding({ ...refreshed, target: { chatId: 7, threadId: 42 }, updatedAtMs: 4100 });
+    const moved = store.getWorkspaceBinding("/repo")!;
+    assert.equal(moved.lastMeaningfulUseAtMs, 3000);
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse(refreshed, () => true), false, "stale target snapshot cannot update the replacement target");
+    assert.equal(store.getWorkspaceBinding("/repo")?.lastMeaningfulUseAtMs, 3000);
+    store.upsert({ profileKey: "manual:old", instanceId: "old", target: moved.target,
+      status: "active", slot: "A", createdAtMs: 1, updatedAtMs: 1 });
+    await store.persist();
+    const owner = store.list()[0]!;
+    nowMs = 5000;
+    assert.equal(await store.detachTargetOwner(owner, () => true), true);
+    const detached = store.getWorkspaceBinding("/repo")!;
+    assert.equal(detached.lastMeaningfulUseAtMs, 3000);
+    assert.equal(detached.inactiveSinceMs, 5000);
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse(detached, () => true), false, "detached binding has no live exact owner update path");
+
+    await store.persist();
+    const reopened = createTelegramTopicTargetStore({ path });
+    await reopened.load();
+    assert.equal(reopened.getWorkspaceBinding("/repo")?.lastMeaningfulUseAtMs, 3000);
+    const malformed = JSON.parse(await readFile(path, "utf8"));
+    malformed.workspaceBindings[0].lastMeaningfulUseAtMs = "unknown";
+    await writeFile(path, JSON.stringify(malformed));
+    const conservative = createTelegramTopicTargetStore({ path });
+    await conservative.load();
+    assert.equal(conservative.getWorkspaceBinding("/repo")?.lastMeaningfulUseAtMs, undefined);
+    assert.equal(conservative.getWorkspaceBinding("/repo")?.threadName, "Refreshed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Workspace ACK replay after cold reopen does not rewrite newer meaningful use", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-workspace-use-replay-"));
+  const path = join(dir, "state.json");
+  let nowMs = 3000;
+  const open = () => createTelegramTopicTargetStore({ path, getNowMs: () => nowMs });
+  try {
+    const store = open();
+    const binding = () => store.getWorkspaceBinding("/repo")!;
+    store.upsertWorkspaceBinding({
+      ...createTelegramWorkspaceBindingIdentity("/repo")!,
+      target: { chatId: 7, threadId: 41 }, slot: "A", updatedAtMs: 1,
+    });
+    await store.persist();
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse(binding(), () => true, 1000), true);
+    assert.equal(binding().lastMeaningfulUseAtMs, 1000);
+    assert.equal(await store.recordWorkspaceBindingMeaningfulUse(binding(), () => true, 2000), true);
+
+    nowMs = 4000;
+    const reopened = open();
+    await reopened.load();
+    const current = reopened.getWorkspaceBinding("/repo")!;
+    assert.equal(current.lastMeaningfulUseAtMs, 2000);
+    const { ino, mtimeMs } = await stat(path);
+    for (const admittedAtMs of [1000, 2000])
+      assert.equal(await reopened.recordWorkspaceBindingMeaningfulUse(current, () => true, admittedAtMs), true);
+    for (const admittedAtMs of [4001, -1, 2000.5, NaN, Number.MAX_SAFE_INTEGER + 1])
+      assert.equal(await reopened.recordWorkspaceBindingMeaningfulUse(current, () => true, admittedAtMs), false);
+    assert.deepEqual(reopened.getWorkspaceBinding("/repo"), current);
+    const after = await stat(path);
+    assert.deepEqual({ ino: after.ino, mtimeMs: after.mtimeMs }, { ino, mtimeMs });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -8028,7 +8565,7 @@ test(`Cancelled orphan registration is an original-scope unissued intent (${scen
     assert.equal(await readFile(path, "utf8"), bytes, "Duplicates and every legacy grant path are read-only refusals");
     const cold = createTelegramTopicTargetStore({ path }); await cold.load();
     assert.deepEqual(open({ threadStore: cold }).listTemporaryThreads(), [retained]);
-    assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: true, cancelledOrphanCleanup: false });
+    assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: true, cancelledOrphanCleanup: false, bindingEviction: false });
     assert.equal(await readFile(path, "utf8"), bytes, "Cold codec requirement observation never repairs or upgrades the snapshot");
   });
 });
@@ -8036,7 +8573,7 @@ test(`Cancelled orphan registration is an original-scope unissued intent (${scen
 for (const layout of ["standalone", "consolidated"] as const)
 test(`Workspace reader requirements share one strict canonical snapshot (${layout})`, async () => {
   await withLiveRebindStoreFixture("leader", layout, async f => {
-    assert.deepEqual(f.threads.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false });
+    assert.deepEqual(f.threads.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false, bindingEviction: false });
     assert.ok(await f.store.commitLiveRebind(f.request, recipient("leader"), f.auth, { holdInput: true }));
     const input = { journalBindingKey: "orphan-source", updateIds: [300] }, target = { chatId: 7, threadId: 55 };
     assert.ok(f.store.registerCancelledOrphanThread(input, target, temporaryToken, { ...f.auth, sessionGeneration: 1 }, id => ({
@@ -8046,7 +8583,7 @@ test(`Workspace reader requirements share one strict canonical snapshot (${layou
     const before = await readFile(f.path, "utf8");
     const cold = createTelegramTopicTargetStore({ path: f.path, telegramProfile: "default",
       ...(layout === "consolidated" ? { consolidated: { captureAuthority: () => undefined, publishIfOwned: () => ({ committed: false as const }) } } : {}) });
-    assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: true, cancelledOrphanIntent: true, cancelledOrphanCleanup: false });
+    assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: true, cancelledOrphanIntent: true, cancelledOrphanCleanup: false, bindingEviction: false });
     assert.equal(await readFile(f.path, "utf8"), before, "Cold mixed-reader observation changes no canonical bytes or ownership");
   });
 });
@@ -8124,7 +8661,7 @@ test(`Cancelled orphan issuance is exact fresh-scope and once-only (${artifact}/
     assert.throws(() => owner.upsertPendingProvision({ id: "collision", instanceId: "other", owner: "manual-follower", target, startedAtMs: 1 }), /Protected Workspace Restore provisioning conflict/u);
     const cold = createStore({ path }); await cold.load();
     assert.deepEqual(open({ threadStore: cold }).listTemporaryThreads(), [issued]);
-    assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: true, cancelledOrphanCleanup: true });
+    assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: true, cancelledOrphanCleanup: true, bindingEviction: false });
     const restarted = open({ threadStore: cold });
     assert.deepEqual(restarted.forgetPreviousWorld({ ...auth, executor: { instanceId: "new-runtime", leaderEpoch: "new-epoch" } })?.temporaryThreads, [],
       "A new world cannot forget an irreversible orphan hazard and reopen the target");
@@ -8142,7 +8679,7 @@ test(`Cancelled orphan issuance is exact fresh-scope and once-only (${artifact}/
         assert.deepEqual(retired, issued); assert.deepEqual(issuer.listTemporaryThreads(), []);
         assert.equal(issuer.isTemporaryThreadCleanupCurrent(issued, authority), false);
         assert.equal(issuer.retireCancelledOrphanThread(issued, { kind: "confirmed", target }, authority), undefined);
-        assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false });
+        assert.deepEqual(cold.getWorkspaceReaderRequirements(), { preDispatchRebind: false, cancelledOrphanIntent: false, cancelledOrphanCleanup: false, bindingEviction: false });
       } else { assert.equal(retired, undefined); assert.equal(await readFile(path, "utf8"), bytes); }
     }
   });

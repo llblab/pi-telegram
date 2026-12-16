@@ -1056,7 +1056,7 @@ test("Production journal writers remain scoped or lifecycle-owned", () => {
   const source = readFileSync(join(PROJECT_ROOT, "lib/extension.ts"), "utf8");
   assert.equal((source.match(/binding\.journal\.appendBatch\(/gu) ?? []).length, 1);
   assert.match(source, /withTelegramResolvedUpdateJournalReference\(\{[\s\S]*?publishJournalCursor[\s\S]*?binding\.journal\.appendBatch/u);
-  assert.match(source, /followerAdmissionLifecycleRuntime\.appendBatch\(updates\)/u);
+  assert.match(source, /appendBatch\(updates, acceptedThroughUpdateId, isCurrent\)\s*\{[^{}]*?return followerAdmissionLifecycleRuntime\.appendBatch\(\s*updates,\s*acceptedThroughUpdateId,\s*isCurrent,?\s*\)/u);
   assert.doesNotMatch(source, /createTelegram(?:Input|Update)JournalStore\(/u);
 });
 
@@ -1153,7 +1153,7 @@ test("Visible thread identity never falls back directly to bare slot labels", ()
   assert.deepEqual(violations, []);
 });
 
-test("Automatic Workspace retirement stays disconnected from production composition", () => {
+test("Production Workspace capacity rotation requires explicit demand", () => {
   const compositionSource = stripSourceTextAndComments(
     readFileSync(join(PROJECT_ROOT, "lib/extension.ts"), "utf8"),
   );
@@ -1237,7 +1237,12 @@ test("Automatic Workspace retirement stays disconnected from production composit
   assert.deepEqual(productionConsumers, []);
   assert.match(compositionSource, /workspaceRotation:\s*\{[\s\S]*?getAdmission:\s*workspaceAdmissionRuntime\.resolve,[\s\S]*?runExclusive:\s*telegramWorkspaceOperationRuntime\.runExclusive,[\s\S]*?deleteThread:\s*directTelegramApiRuntime\.deleteWorkspaceThread/u);
   assert.match(busLeaderSource, /createTelegramWorkspaceSlotRotation\s*\(/u);
-  assert.match(busLeaderSource, /!restoringWorkspace && deps\.runWithWorkspaceCapacity/u);
+  assert.match(busLeaderSource, /const restoringWorkspace\s*=\s*envelope\.kind === "follower\.restoreWorkspace";/u);
+  assert.match(busLeaderSource, /const demandNewConnection\s*=\s*envelope\.kind === "follower\.register"\s*&&\s*envelope\.demandNewConnection === true;/u);
+  assert.match(busLeaderSource, /const liveConnectionEvictionCompatible = \(\) =>\s*supportsTelegramBusLiveConnectionEviction\(\s*deps\.protocolIdentity,\s*envelope\.registration\.protocol,?\s*\)/u);
+  assert.match(busLeaderSource, /!restoringWorkspace\s*&&\s*demandNewConnection\s*&&\s*liveConnectionEvictionCompatible\(\)\s*&&\s*deps\.runWithWorkspaceCapacity\s*\?\s*deps\.runWithWorkspaceCapacity\(register\)\s*:\s*register\(\)/u);
+  assert.match(busLeaderSource, /provisionLeaderTarget: \(ctx, automaticStartup, explicitReconnect\) => \{\s*const reconnect = !automaticStartup && explicitReconnect === true;[^{}]*[\s\S]*?return reconnect && runWithWorkspaceCapacity\s*\?\s*runWithWorkspaceCapacity\(provision\)\s*:\s*provision\(\)/u);
+  assert.equal((busLeaderSource.match(/\brunWithWorkspaceCapacity\s*\(/gu) ?? []).length, 2);
 });
 
 test("Runtime state domain imports only the leaf machine runner", () => {

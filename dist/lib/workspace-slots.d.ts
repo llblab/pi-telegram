@@ -25,26 +25,74 @@ export type TelegramWorkspaceSlotAllocation = {
     kind: "blocked";
     reason: "invalid-state" | "protected-capacity";
 };
-/** A binding whose letter may be reassigned without touching its Thread, journals or accepted work. */
-export interface TelegramWorkspaceReusableSlot {
-    bindingKey: string;
-    /** Uppercase display letter currently held by the binding. */
-    slot: string;
-    /** A live owner counts as most recently used, whatever its stored clocks say. */
-    live: boolean;
-    /** Last known use: inactivity start for detached bindings, otherwise the last binding update. */
-    lastUsedMs: number;
+/** Exact target identity used only for categorical leader exclusion and victim handoff. */
+export interface TelegramWorkspaceSlotTargetIdentity {
+    chatId: number;
+    threadId?: number;
+}
+/** Any exact match categorically excludes the current leader from victim selection. */
+export interface TelegramWorkspaceSlotLeaderIdentity {
+    bindingKey?: string;
+    target?: TelegramWorkspaceSlotTargetIdentity;
+}
+export interface TelegramWorkspaceDetachedSlotCandidate extends TelegramWorkspaceSlotOccupancy {
+    kind: "detached";
+    target: TelegramWorkspaceSlotTargetIdentity;
 }
 /**
- * Metadata-only fallback for a full A-Z pool: pick the least recently used letter,
- * preferring detached bindings over live ones. Unlike pressure retirement this
- * ignores accepted-work protection because reuse deletes nothing.
- * Returns undefined for an empty or malformed candidate set.
+ * Connected follower candidate ranked on leader-observed slot-use evidence.
+ * `inactiveSinceMs` is the leader-recorded epoch ms when that use last occurred;
+ * caller protection independently represents busy, queued or unknown custody.
  */
-export declare function selectTelegramWorkspaceReusableSlot(candidates: readonly TelegramWorkspaceReusableSlot[]): TelegramWorkspaceReusableSlot | undefined;
+export interface TelegramWorkspaceLiveFollowerSlotCandidate extends TelegramWorkspaceSlotOccupancy {
+    kind: "live-follower";
+    target: TelegramWorkspaceSlotTargetIdentity;
+}
+export type TelegramWorkspaceMixedSlotCandidate = TelegramWorkspaceDetachedSlotCandidate | TelegramWorkspaceLiveFollowerSlotCandidate;
+export type TelegramWorkspaceMixedSlotSelection = {
+    kind: "free";
+    slot: string;
+} | {
+    kind: "detached";
+    bindingKey: string;
+    slot: string;
+    target: TelegramWorkspaceSlotTargetIdentity;
+    inactiveSinceMs: number;
+} | {
+    kind: "live-follower";
+    bindingKey: string;
+    slot: string;
+    target: TelegramWorkspaceSlotTargetIdentity;
+    inactiveSinceMs: number;
+} | {
+    kind: "blocked";
+    reason: "invalid-state" | "protected-capacity";
+};
+/**
+ * Total order for eligible victim candidates: longest confirmed inactivity
+ * first, then a deterministic nonalphabetical tie-break from the stable
+ * binding key. Slot letters and input order never influence the ranking.
+ * Callers must still exclude protected, unknown, reserved and unproven entries.
+ */
+export declare function compareTelegramWorkspaceEligibleVictims(left: Pick<TelegramWorkspaceSlotOccupancy, "bindingKey" | "inactiveSinceMs">, right: Pick<TelegramWorkspaceSlotOccupancy, "bindingKey" | "inactiveSinceMs">): number;
 /** Caller must recheck exact ownership and protected work before retirement. */
 export declare function planTelegramWorkspaceSlotAllocation(input: {
     bindings: readonly TelegramWorkspaceSlotOccupancy[];
     reservedSlots: readonly string[];
     nowMs: number;
 }): TelegramWorkspaceSlotAllocation;
+/**
+ * Pure mixed-class victim selection. Preserves normal first-free-letter allocation,
+ * and at full capacity ranks detached and connected candidates by the same
+ * leader-observed epoch timestamp using the shared comparator. Leader identity,
+ * reserved slots, protected/unknown custody, and missing, malformed or future
+ * timestamps are excluded without any live query or status dependency.
+ * Candidates must name every bound letter, including leader/protected/unknown entries,
+ * because their occupancy still determines whether a free letter exists.
+ */
+export declare function selectTelegramWorkspaceMixedSlot(input: {
+    candidates: readonly TelegramWorkspaceMixedSlotCandidate[];
+    reservedSlots: readonly string[];
+    leader: TelegramWorkspaceSlotLeaderIdentity;
+    nowMs: number;
+}): TelegramWorkspaceMixedSlotSelection;
