@@ -863,14 +863,21 @@ export function createTelegramWorkspaceProtectionObserver(
         throw new Error(
           "Telegram strict namespace evidence is unavailable or incomplete.",
         );
-      if (
-        namespace?.retainedInputs?.some(
-          (original) => original.state !== "committed",
-        )
-      )
-        throw new Error(
-          "Telegram namespace contains uncommitted private retention evidence.",
-        );
+      // An archived, never-routed waiting text has no recipient. Its chooser
+      // remains protected; any live copy or ambiguous origin still blocks globally.
+      const unconfirmed = namespace?.retainedInputs?.filter(original => original.state !== "committed");
+      if (namespace && unconfirmed?.length) {
+        const polling = namespace.sources.find(source => source.role === "polling");
+        const active = new Set<number>();
+        for (const { evidence } of namespace.sources)
+          if (evidence.kind === "present") for (const entry of evidence.file.entries) active.add(entry.updateId);
+        if (unconfirmed.some(original => {
+          const address = original.waitingTextAddress;
+          return !address || !polling || original.journalPath !== polling.path ||
+            active.has(original.updateId) || address.chatId !== candidate.target.chatId ||
+            address.threadId === candidate.target.threadId || candidate.target.threadId === undefined;
+        })) throw new Error("Telegram namespace contains unresolved private retention evidence.");
+      }
       const discovery = namespace
         ? {
             paths: namespace.sources
@@ -2248,6 +2255,7 @@ export type TelegramWorkspaceCapacityRunner = <T>(
 export interface TelegramWorkspaceSlotRotationPorts extends TelegramWorkspaceOperationGate {
   getAdmission: () => TelegramWorkspaceAdmissionLedger | undefined;
   deleteThread: TelegramWorkspaceThreadDeletionTransport;
+  recoverDamagedJournal?: (isCurrent: () => boolean) => Promise<boolean>;
   /** Returns the exact revoked victim; undefined leaves ordinary detached rotation in charge. */
   selectAndRevokeLiveVictim?: (
     isCurrent: () => boolean,
@@ -2383,6 +2391,17 @@ export function createTelegramWorkspaceSlotRotation(
       } catch (error) {
         if (!(error instanceof TelegramWorkspaceSlotUnavailableError))
           throw error;
+        if (input.recoverDamagedJournal && isCurrent()) {
+          const reset = await input.recoverDamagedJournal(isCurrent);
+          if (!isCurrent()) throw new Error("Telegram Workspace rotation lost leader authority.");
+          if (reset) {
+            try {
+              input.recordEvent("Damaged recipient journal reset before Workspace rotation.", {
+                phase: "journal-auto-recovery", recoveryKind: "reset",
+              });
+            } catch { /* Diagnostics do not authorize retirement. */ }
+          }
+        }
         if (input.selectAndRevokeLiveVictim) {
           if (!isCurrent())
             throw new Error("Telegram Workspace rotation lost leader authority.");

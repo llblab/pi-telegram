@@ -688,6 +688,21 @@ export interface TelegramJournalNamespaceInspection {
 export declare function inspectTelegramProfileJournalNamespace(input: TelegramJournalNamespaceInspectionInput): TelegramJournalNamespaceInspection;
 /** Read-only evidence over polling, retained flat recipients and role-neutral session journals. */
 export declare function inspectTelegramSessionJournalNamespace(input: TelegramJournalNamespaceInspectionInput): TelegramJournalNamespaceInspection;
+/** Resolve the current profile and identical inspection limits for both Workspace paths. */
+export declare function createTelegramWorkspaceJournalAccess(deps: {
+    getBotToken: () => string | undefined;
+    getBotId: () => number | undefined;
+    getProfileName: () => string | undefined;
+    getDirectory: () => string;
+    getPollingPath: (profile?: string) => string;
+    serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
+}): {
+    inspect: () => TelegramJournalNamespaceInspection;
+    recover(isCurrent: () => boolean): Promise<boolean>;
+};
+/** Explicit allocation pressure only. The caller holds profile admission and the Workspace gate.
+ * Do not turn a failed census into permission to retire: selection always takes a fresh snapshot. */
+export declare function recoverTelegramWorkspaceJournalTail(input: TelegramJournalNamespaceInspectionInput, serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>, isCurrent: () => boolean): boolean;
 /** Whether an update addresses this private-chat Thread anywhere in its payload (message, callback, reaction, …). */
 export declare function doesTelegramJournalUpdateNameThread(update: unknown, target: {
     chatId: number;

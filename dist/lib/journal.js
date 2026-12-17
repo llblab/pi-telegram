@@ -1370,6 +1370,10 @@ export function readTelegramUpdateJournalSource(input) {
         limits: { ...input.limits },
     }, version).evidence;
 }
+// Strict inspection always refuses this family. Only explicit capacity recovery may
+// consume the diagnosis under source serialization and the ordinary v1 writer lock.
+class DamagedRecipientTail extends TelegramUpdateJournalError {
+}
 function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectRetention = false, recountedAncestors = false) {
     if (selectedVersion === 5)
         inspectRetention = true;
@@ -1573,7 +1577,20 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
                 const target = join(segmentDirectory, name);
                 const metadata = observe(target, false);
                 const previousWork = work;
-                const segment = parseJournalSegment(read(target, metadata), target, file.version);
+                let rawSegment;
+                try {
+                    rawSegment = read(target, metadata);
+                }
+                catch (error) {
+                    if (error instanceof SyntaxError && inspectRetention && file.version === 1 &&
+                        /^journal\.[a-f0-9]{16}\.json$/u.test(basename(path)) &&
+                        name === names.at(-1) && Number(name.slice(0, 16)) === (file.revision ?? 0) + 1 &&
+                        !file.operatorDispositions?.length && !status(`${path}.retained`) &&
+                        !file.entries.some(entry => entry.queueOwner || entry.queueReceiptId || entry.queueHandoff || entry.inputClaim))
+                        throw new DamagedRecipientTail("invalid", path, "Invalid final recipient journal segment.", { cause: error });
+                    throw error;
+                }
+                const segment = parseJournalSegment(rawSegment, target, file.version);
                 acquiredSegments.push({
                     name,
                     bytes: Number(metadata.size),
@@ -1787,6 +1804,59 @@ export function inspectTelegramProfileJournalNamespace(input) {
 /** Read-only evidence over polling, retained flat recipients and role-neutral session journals. */
 export function inspectTelegramSessionJournalNamespace(input) {
     return inspectTelegramJournalNamespace(input, true);
+}
+/** Resolve the current profile and identical inspection limits for both Workspace paths. */
+export function createTelegramWorkspaceJournalAccess(deps) {
+    const namespace = () => {
+        const botToken = deps.getBotToken();
+        if (!botToken)
+            throw new Error("Telegram namespace inspection requires current bot identity.");
+        return {
+            directory: deps.getDirectory(),
+            profile: deps.getProfileName() ?? "default",
+            pollingPath: deps.getPollingPath(deps.getProfileName()),
+            botIdentity: createTelegramUpdateJournalBotIdentity({
+                botToken,
+                botId: deps.getBotId(),
+            }),
+            limits: {
+                maxDirectoryEntries: 10_000,
+                maxFiles: 4096,
+                maxBytes: 64 * 1024 * 1024,
+                maxEntries: 10_000,
+                maxWork: 100_000,
+            },
+        };
+    };
+    return {
+        inspect: () => inspectTelegramSessionJournalNamespace(namespace()),
+        async recover(isCurrent) {
+            return isCurrent() && recoverTelegramWorkspaceJournalTail(namespace(), deps.serialize, isCurrent);
+        },
+    };
+}
+/** Explicit allocation pressure only. The caller holds profile admission and the Workspace gate.
+ * Do not turn a failed census into permission to retire: selection always takes a fresh snapshot. */
+export function recoverTelegramWorkspaceJournalTail(input, serialize, isCurrent) {
+    return serialize(() => {
+        try {
+            inspectTelegramSessionJournalNamespace(input);
+        }
+        catch (error) {
+            if (!(error instanceof DamagedRecipientTail) || error.path === input.pollingPath ||
+                dirname(dirname(dirname(error.path))) !== input.directory ||
+                basename(dirname(dirname(error.path))) !== "sessions" || !isCurrent())
+                return false;
+            let reset = false;
+            // This ordinary store owns the family transaction, version checks and segment-first reset.
+            createTelegramUpdateJournalStore({
+                path: error.path, profileName: input.profile, botIdentity: input.botIdentity,
+                onRecovery(event) { reset = event.kind === "reset"; },
+            }).read();
+            return reset;
+        }
+        return false;
+    });
 }
 function inspectTelegramJournalNamespace(input, includeSessions) {
     const { directory, profile, limits } = input;
