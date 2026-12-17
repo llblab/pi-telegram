@@ -432,6 +432,14 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             });
         },
     };
+    const workspaceJournals = Journal.createTelegramWorkspaceJournalAccess({
+        getBotToken: configStore.getBotToken,
+        getBotId: getTelegramBotId,
+        getProfileName: configStore.getActiveProfileName,
+        getDirectory: Paths.resolveTelegramTempDir,
+        getPollingPath: telegramLeaderJournalPath.resolve,
+        serialize: withTelegramJournalSourceSerialization,
+    });
     const workspaceProtectionObserver = WorkspaceRetirement.createTelegramWorkspaceProtectionObserver({
         listFollowers: telegramBusFollowerRegistry.list,
         ...workspaceRetirementJournalPorts,
@@ -443,27 +451,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 recoveryKey: binding.recoveryKey,
             }, operation);
         },
-        inspectJournalNamespace() {
-            const botToken = configStore.getBotToken();
-            if (!botToken)
-                throw new Error("Telegram namespace inspection requires current bot identity.");
-            return Journal.inspectTelegramSessionJournalNamespace({
-                directory: Paths.resolveTelegramTempDir(),
-                profile: configStore.getActiveProfileName() ?? "default",
-                pollingPath: telegramLeaderJournalPath.resolve(configStore.getActiveProfileName()),
-                botIdentity: Journal.createTelegramUpdateJournalBotIdentity({
-                    botToken,
-                    botId: getTelegramBotId(),
-                }),
-                limits: {
-                    maxDirectoryEntries: 10_000,
-                    maxFiles: 4096,
-                    maxBytes: 64 * 1024 * 1024,
-                    maxEntries: 10_000,
-                    maxWork: 100_000,
-                },
-            });
-        },
+        inspectJournalNamespace: workspaceJournals.inspect,
         getJournalWriterProtection(journalBindingKey) {
             const owner = Threads.getTelegramThreadOwnerFromProfileKey(journalBindingKey);
             if (owner.kind !== "manual-follower")
@@ -2113,6 +2101,13 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         runWorkspaceOperation: telegramWorkspaceOperationRuntime.run,
         captureWorkspaceExternalProtection,
         workspaceRotation: {
+            recoverDamagedJournal(isCurrent) {
+                return telegramWorkspaceOperationRuntime.run({
+                    operationId: WorkspaceAdmission.createTelegramWorkspaceAdmissionOperationId(),
+                    operationKind: "workspace.recover-journal",
+                    scopes: [{ kind: "profile" }],
+                }, workspaceJournals.recover.bind(undefined, isCurrent));
+            },
             getAdmission: workspaceAdmissionRuntime.resolve,
             runExclusive: telegramWorkspaceOperationRuntime.runExclusive,
             deleteThread: directTelegramApiRuntime.deleteWorkspaceThread,

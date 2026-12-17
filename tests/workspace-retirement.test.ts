@@ -57,6 +57,8 @@ import {
   createTelegramUpdateJournalReferenceRegistry,
   inspectTelegramUpdateJournalFamily,
   inspectTelegramSessionJournalNamespace,
+  recoverTelegramWorkspaceJournalTail,
+  createTelegramJournalSourceSerialization,
   type TelegramUpdateJournalEntry,
 } from "../lib/journal.ts";
 
@@ -139,6 +141,32 @@ for (const state of ["empty", "untracked-pending", "committed-original", "uncomm
   });
 }
 
+test("Pressure recovery resets only a broken v1 recipient tail before fresh protection", async () => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "pi-pressure-tail-")));
+  const path = join(directory, "sessions", "old", "journal.aaaaaaaaaaaaaaaa.json");
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture:pressure", botId: 7 });
+  const input = { directory, profile: "default", botIdentity,
+    limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 } };
+  const serialize = createTelegramJournalSourceSerialization(() => join(directory, "journals.transaction"));
+  try {
+    await mkdir(join(directory, "sessions", "old"), { recursive: true });
+    const journal = createTelegramUpdateJournalStore({ path, botIdentity });
+    journal.appendBatch([{ update_id: 1 }]);
+    journal.appendBatch([{ update_id: 2 }]);
+    const tail = join(path + ".segments", "0000000000000001.json");
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true), false);
+    assert.equal(journal.read().entries.length, 2);
+    await writeFile(tail, "");
+    assert.throws(() => inspectTelegramSessionJournalNamespace(input));
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => false), false);
+    assert.equal(await readFile(tail, "utf8"), "");
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true), true);
+    assert.equal(inspectTelegramSessionJournalNamespace(input).sources.length, 2);
+    assert.deepEqual(journal.read().entries, []);
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true), false);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test("Strict protection observes offered and accepted handoff custody in a donor session journal", async () => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "pi-handoff-protection-")));
   try {
@@ -196,6 +224,37 @@ test("Strict protection observes offered and accepted handoff custody in a donor
     open().completeQueued([{ ...receipt, queueOwner: accepted.queueOwner }]);
     assert.equal(makeCapture(() => [])(recipient).acceptedWork, "clear");
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Only a detached waiting original in the polling archive can clear an unrelated Thread", () => {
+  const binding: TelegramWorkspaceThreadBinding = { ...createTelegramWorkspaceBindingIdentity("/recipient", 0, "session")!,
+    target: { chatId: 7, threadId: 42 }, slot: "A", updatedAtMs: 1, journalBindingsComplete: true };
+  const path = "/polling";
+  const original = { path: "/retained", journalPath: path, journalBindingKey: "polling", failureId: "archive",
+    state: "uncommitted" as const, updateId: 3, waitingTextAddress: { chatId: 7, threadId: 43, authorizedAtMs: 1 } };
+  const namespace: ReturnType<typeof inspectTelegramSessionJournalNamespace> = {
+    accounting: { directoryEntries: 1, files: 1, bytes: 1, work: 1 },
+    sources: [{ role: "polling", path, evidence: { kind: "present",
+      file: { version: 1, profile: "default", botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }), entries: [] },
+      accounting: { files: 1, bytes: 1, work: 1 } } }],
+    retainedInputs: [original],
+  };
+  const capture = createTelegramWorkspaceExternalProtectionCapture({
+    listFollowers: () => [], getActiveTurnTarget: () => undefined, getQueuedItems: () => [],
+    resolveLeaderJournal: () => ({ journal: { read: () => ({ entries: [] }) } }),
+    createFollowerJournalResolver: () => () => undefined, createJournalPathResolver: () => () => undefined,
+    inspectJournalNamespace: () => namespace,
+  });
+  assert.equal(capture(binding).acceptedWork, "clear");
+  for (const target of [{ chatId: 7, threadId: 43 }, { chatId: 8, threadId: 42 }])
+    assert.equal(capture({ ...binding, target }).acceptedWork, "unknown");
+  namespace.retainedInputs = [{ ...original, journalPath: "/other" }];
+  assert.equal(capture(binding).acceptedWork, "unknown");
+  namespace.retainedInputs = [original];
+  const evidence = namespace.sources[0]!.evidence;
+  assert.equal(evidence.kind, "present");
+  evidence.file.entries.push({ updateId: 3, state: "pending", admittedAtMs: 1, update: { update_id: 3 } });
+  assert.equal(capture(binding).acceptedWork, "unknown");
 });
 
 test("Strict namespace protection refuses a missing result or omitted polling evidence", () => {

@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.66.1: Workspace Connection Recovery
+
+- `Connection`: At full A–Z capacity, explicit connect can reset a damaged v1 session recipient journal with a malformed final segment before retrying protection checks. Pending or retrying input in that family can be lost without backup. Archived waiting texts with no live source no longer block unrelated Threads in the same chat.
+
 ## 0.66.0: Resilience and Recovery
 
 - `Workspace capacity`: Only an explicit new connection at full A–Z capacity can trigger eviction. The leader’s own slot is excluded, and active Telegram work or an in-progress queue handoff protects a candidate. No victim ACK is required, regardless of status; silence is not proof of safety. Reuse requires proven inactivity, clear custody and confirmed Thread removal with durable retirement. If no candidate is safe, the connection is refused without reassigning a letter.
