@@ -42,8 +42,8 @@ Outcome: qualify the existing [self-healing contract](./docs/architecture.md#run
 Local qualification: RC5 passed `npm run validate` and the final test-only synchronization passed 20/20 focused tests. The final integration rerun is pending. Retain the focused native regressions and before/after measurements where cost or retry behavior changed; native failure cases must prove the owning decision, wake/stop evidence, unrelated-work progress and restart custody.
 
 - [ ] **Exact-head CI and release qualification:** Require passing CI on all supported platforms for the exact release head, with reruns preserving original failure evidence. Independently review authority, freshness, custody and unknown-evidence boundaries before qualifying the release. Live acceptance and publication remain separately authorized.
+- [ ] Preserve partial attachment delivery for registered followers. Require authenticated, request-bound download failure evidence and current registration before classifying a file. Verify stale or replaced registrations, ambiguous failures and mixed albums without interpreting remote error text or relaxing leader-only checks.
 - [ ] Extend bounded polling beyond the paired Classic DM clearance gate only with complete retained Workspace and follower custody evidence. Verify disjoint sequences across leader changes, unavailable historical sources and conflicting receipts. Keep ambiguous non-empty legacy stops protected; do not assume server retention.
-- [ ] Evaluate attachment degradation for multi-file albums and file-bearing replies without duplicating handlers or weakening source ownership.
 
 ## Routing recovery for unroutable All input
 

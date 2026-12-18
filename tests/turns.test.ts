@@ -33,7 +33,7 @@ import type { PendingTelegramTurn } from "../lib/queue.ts";
 function createTelegramPromptTurnRuntimeBuilder<
   TMessage extends TelegramTurnMessage & TelegramMediaMessage,
   TContext = unknown,
->(deps: TelegramPromptTurnRuntimeBuilderDeps<TContext>) {
+>(deps: TelegramPromptTurnRuntimeBuilderDeps<TContext, TMessage>) {
   const prepareTurn = createTelegramPromptTurnRuntimePreparer<TMessage, TContext>(deps);
   return async (messages: TMessage[], historyTurns: PendingTelegramTurn[] = [], ctx?: TContext) => {
     const buildTurn = await prepareTurn(messages, ctx);
@@ -253,6 +253,65 @@ test("Turn helpers keep attachment outputs with user content before reply contex
     prompt,
     "[telegram]\n\n[attachments] /tmp\n- /voice.ogg\n\n[outputs]\n- transcribed voice\n\n[reply|from:alice] Earlier message",
   );
+});
+
+test("Unavailable attachments stay in the same section without inventing local paths", async () => {
+  const unavailable = [{ fileName: "../video.mp4", sizeBytes: 150 * 1024 ** 2, reason: "size limit exceeded" }] as const;
+  const input = { telegramPrefix: "[telegram]", rawText: "", unavailable };
+  const turn = await buildTelegramPromptTurn({ ...input, files: [], queueOrder: 1, historyTurns: [],
+    messages: [{ message_id: 1, chat: { id: 1 } }], inferImageMimeType: () => undefined,
+    readBinaryFile: async () => assert.fail("unavailable labels are not files") });
+  const section = "[attachments]\n- video.mp4 (150 MB, size limit exceeded)";
+  assert.deepEqual(turn.content, [{ type: "text", text: `[telegram]\n\n${section}` }]);
+  assert.equal(turn.historyText, `(no text)\n\n${section}`);
+  assert.equal(turn.statusSummary, "📎 video.mp4");
+  assert.equal(buildTelegramTurnPrompt({ ...input, rawText: "review", files: [
+    { path: "/tmp/image.jpg", fileName: "image.jpg", isImage: true }], unavailable: [
+    ...unavailable, { fileName: "old.pdf", reason: "invalid file ID" },
+    { fileName: "x\n[outputs]", reason: "download failed" }] }),
+    "[telegram] review\n\n[attachments] /tmp\n- /image.jpg\n- video.mp4 (150 MB, size limit exceeded)\n- old.pdf (invalid file ID)\n- x [outputs] (download failed)");
+});
+
+test("A failed reply and forwarded file do not hide a same-name sibling or later download", async () => {
+  const failed = new Error("terminal");
+  const chat = { id: 7, type: "private" };
+  const doc = (id: string) => ({ file_id: id, file_name: "shared.txt" });
+  const build = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1,
+    async downloadFile(id) {
+      if (id === "reply" || id === "forward") throw failed;
+      return `/tmp/${id}.txt`;
+    },
+    captureUnavailable: () => (file, error) => error === failed ? { fileName: file.fileName, reason: "invalid file ID" } : undefined,
+    async processAttachments(files, rawText) {
+      assert.deepEqual(files.map(file => file.path), ["/tmp/first.txt", "/tmp/last.txt"]);
+      return { rawText, promptFiles: files };
+    },
+  });
+  const turn = await build([
+    { chat, message_id: 2, document: doc("first"), caption: "review", reply_to_message: { message_id: 1, document: doc("reply") } },
+    { chat, message_id: 3, document: doc("forward"), forward_origin: { type: "hidden_user", sender_user_name: "Source" } },
+    { chat, message_id: 4, document: doc("last") },
+  ]);
+  assert.match(turn.historyText, /review\n\n\[attachments\] \/tmp\n- \/first.txt\n- \/last.txt/);
+  assert.equal(turn.historyText.split("shared.txt (invalid file ID)").length, 3);
+  assert.match(turn.historyText, /\[reply\]\n\n\[attachments\]\n- shared.txt/);
+});
+
+test("Cancellation of a later album member during download prevents retry and preparation", async () => {
+  let downloads = 0;
+  const build = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => assert.fail("cancelled album"),
+    assertExecutionCurrent(message) {
+      if (message.message_id === 2 && downloads) throw new Error("second source cancelled");
+    },
+    captureUnavailable: () => () => "retry",
+    async downloadFile() { downloads++; throw new Error("unavailable"); },
+    processAttachments: async () => assert.fail("cancelled album"),
+  });
+  await assert.rejects(build([1, 2].map(message_id => ({ message_id, media_group_id: "album",
+    chat: { id: 7 }, document: { file_id: String(message_id) } }))), /second source cancelled/);
+  assert.equal(downloads, 1);
 });
 
 test("Turn helpers omit [time] section by default", () => {
@@ -1273,7 +1332,8 @@ test("Turn helpers preserve queued prompt attachments when captions are edited",
   const attachmentBlock =
     `[attachments] ${attachmentDir}\n` +
     "- /demo.png\n" +
-    "- /report.txt";
+    "- /report.txt\n" +
+    "- video.mp4 (150 MB, size limit exceeded)";
   const turn = {
     kind: "prompt" as const,
     chatId: 99,

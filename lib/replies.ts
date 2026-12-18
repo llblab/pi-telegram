@@ -18,7 +18,6 @@ import type {
   TelegramApiCallOptions,
   TelegramApiUiAuthorityOptions,
   TelegramInputRichMessage,
-  TelegramInternalDirectOversizeNoticeIntent,
   TelegramReplyParameters,
   TelegramSendRichMessageBody,
   TelegramSentMessage,
@@ -256,8 +255,7 @@ export interface TelegramReplyDeliveryDeps<TReplyMarkup> {
 }
 
 export interface TelegramReplyTargetOptions
-  extends Pick<TelegramApiCallOptions, "assertAuthority">,
-    TelegramInternalDirectOversizeNoticeIntent {
+  extends Pick<TelegramApiCallOptions, "assertAuthority"> {
   target?: TelegramTarget;
   replyToMessageId?: number;
 }

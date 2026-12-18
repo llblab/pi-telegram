@@ -2166,251 +2166,55 @@ export function createTelegramInboundRouteRuntime<
     threadNameDialog,
     getThreadNameDialogScope,
   });
-  type ObservedTerminalFileDownloadError =
-    | TelegramApi.TelegramInboundFileSizeLimitError
-    | TelegramApi.TelegramCloudFileTooBigError
-    | TelegramApi.TelegramFileContentHttpError
-    | TelegramApi.TelegramFileIdInvalidError;
-  const isObservedTerminalFileDownloadError = (
-    error: unknown,
-  ): error is ObservedTerminalFileDownloadError =>
-    error instanceof TelegramApi.TelegramInboundFileSizeLimitError ||
-    error instanceof TelegramApi.TelegramCloudFileTooBigError ||
-    error instanceof TelegramApi.TelegramFileContentHttpError ||
-    error instanceof TelegramApi.TelegramFileIdInvalidError;
-  const observedTerminalFileDownloads = new WeakMap<
-    ObservedTerminalFileDownloadError,
-    { fileId: string; source?: Media.TelegramAttachmentSource }
-  >();
-  const downloadPromptTurnFile: typeof deps.downloadFile = async (
-    fileId,
-    fileName,
-    source,
-  ) => {
-    try {
-      return await deps.downloadFile(fileId, fileName, source);
-    } catch (error) {
-      if (isObservedTerminalFileDownloadError(error)) {
-        observedTerminalFileDownloads.set(error, { fileId, source });
-      }
-      throw error;
-    }
+  const eligibleFileHttp = (error: unknown): error is TelegramApi.TelegramFileContentHttpError =>
+    error instanceof TelegramApi.TelegramFileContentHttpError &&
+    ([404, 408, 410, 413].includes(error.status) || (error.status >= 500 && error.status < 600));
+  const resolveAttachmentFailure = (file: Media.TelegramFileInfo, error: unknown, exhausted: boolean): Media.UnavailableTelegramAttachment | "retry" | undefined => {
+    if (eligibleFileHttp(error)) return exhausted ? { fileName: file.fileName, reason: "download failed" } : "retry";
+    const fileName = file.fileName;
+    if (error instanceof TelegramApi.TelegramInboundFileSizeLimitError)
+      return { fileName, sizeBytes: error.sizeBytes, reason: "size limit exceeded" };
+    if (error instanceof TelegramApi.TelegramCloudFileTooBigError) return { fileName, reason: "size limit exceeded" };
+    if (error instanceof TelegramApi.TelegramFileIdInvalidError) return { fileName, reason: "invalid file ID" };
+    return undefined;
   };
-  const TELEGRAM_OVERSIZE_FILE_NOTICE = Commands.formatTelegramInformationHeading(
-    "⚠️",
-    "File is too large to download.",
-  );
-  const TELEGRAM_INVALID_FILE_ID_NOTICE =
-    Commands.formatTelegramInformationHeading(
-      "❌",
-      "File reference is invalid.",
-    );
-  type TerminalFileNoticeCandidate = {
-    message: TMessage;
-    messageId: number;
-    target: { chatId: number; threadId?: number };
-    fileId: string;
-    fileKind: Media.TelegramFileInfo["kind"];
-    leaderEpoch: number | string;
-    execution: Updates.TelegramUpdateExecutionFence | undefined;
-  };
-  const captureTerminalFileNoticeCandidate = (
-    messages: readonly TMessage[],
-  ): TerminalFileNoticeCandidate | undefined => {
-    if (messages.length !== 1) return undefined;
-    const message = messages[0]!;
-    const messageId = message.message_id;
-    const chat = message.chat;
-    if (
-      !chat ||
-      chat.type !== "private" ||
-      !Number.isSafeInteger(chat.id) ||
-      chat.id <= 0 ||
-      typeof messageId !== "number" ||
-      !Number.isSafeInteger(messageId) ||
-      messageId <= 0
-    )
-      return undefined;
-    if (
-      Reflect.has(message, "business_connection_id") ||
-      Reflect.has(message, "guest_query_id") ||
-      Reflect.has(message, "ephemeral_message_id") ||
-      Reflect.has(message, "direct_messages_topic") ||
-      Reflect.has(message, "direct_messages_topic_id") ||
-      message.media_group_id !== undefined
-    )
-      return undefined;
-    if (
-      message.reply_to_message &&
-      Media.collectTelegramFileInfos([
-        message.reply_to_message as Media.TelegramMediaMessage,
-      ]).length > 0
-    )
-      return undefined;
-    const files = Media.collectTelegramFileInfos([message]);
-    const file = files[0];
-    if (files.length !== 1 || !file) return undefined;
-    const target = Updates.getTelegramMessageTarget(message);
-    if (
-      !target ||
-      target.chatId !== chat.id ||
-      target.threadId !== message.message_thread_id ||
-      (target.threadId !== undefined &&
-        (!Number.isSafeInteger(target.threadId) || target.threadId <= 0))
-    )
-      return undefined;
-    const leaderEpoch = deps.getCurrentLeaderEpoch?.();
-    if (leaderEpoch === undefined) return undefined;
-    if (
-      deps.threadStore &&
-      typeof message.message_thread_id !== "number" &&
-      deps.threadStore.getBotState().threadMode !== "disabled"
-    )
-      return undefined;
-    const execution = Updates.getTelegramUpdateExecutionFence(message);
-    if (execution && !execution.isCurrent()) return undefined;
-    return {
-      message,
-      messageId,
-      target,
-      fileId: file.file_id,
-      fileKind: file.kind,
-      leaderEpoch,
-      execution,
-    };
-  };
-  const matchesDownloadFailure = (candidate: TerminalFileNoticeCandidate, error: unknown): boolean => {
-    if (error instanceof TelegramApi.TelegramFileContentHttpError &&
-        !([404, 408, 410, 413].includes(error.status) || (error.status >= 500 && error.status < 600))) return false;
-    const observed = isObservedTerminalFileDownloadError(error)
-      ? observedTerminalFileDownloads.get(error)
-      : undefined;
-    if (
-      !observed ||
-      observed.fileId !== candidate.fileId ||
-      !observed.source ||
-      observed.source.messageId !== candidate.messageId ||
-      observed.source.kind !== candidate.fileKind ||
-      observed.source.scope !== undefined ||
-      (observed.source.chat &&
-        (observed.source.chat.id !== candidate.target.chatId ||
-          observed.source.chat.type !== "private"))
-    )
-      return false;
-    return true;
-  };
-  const notifyDirectPrivateSingleFileTerminalFailure = async (
-    candidate: TerminalFileNoticeCandidate,
-    error: unknown,
-  ): Promise<boolean> => {
-    if (!matchesDownloadFailure(candidate, error)) return false;
-    if (error instanceof TelegramApi.TelegramFileContentHttpError) {
-      if (!candidate.execution?.isCurrent() || candidate.leaderEpoch !== deps.getCurrentLeaderEpoch?.()) return false;
-      if ((candidate.execution.priorFileFailureAttempts ?? 0) < 2) {
-        Updates.observeTelegramFileFailure(error, candidate.execution);
-        return false;
-      }
-    }
-    const recordNoticeFailure = (phase: string, failure: unknown): void => {
-      deps.recordRuntimeEvent?.("routing", failure, {
-        phase,
-        chatId: candidate.target.chatId,
-        ...(candidate.target.threadId !== undefined
-          ? { threadId: candidate.target.threadId }
-          : {}),
-        replyToMessageId: candidate.messageId,
-      });
-    };
-    const isInvalidFileId = error instanceof TelegramApi.TelegramFileIdInvalidError;
-    const exhausted = error instanceof TelegramApi.TelegramFileContentHttpError;
-    const noticeText = exhausted ? Commands.formatTelegramInformationHeading("⚠️", "Attachment unavailable after repeated download attempts.") : isInvalidFileId
-      ? TELEGRAM_INVALID_FILE_ID_NOTICE
-      : TELEGRAM_OVERSIZE_FILE_NOTICE;
-    const noticePhase = exhausted ? "inbound-download-unavailable-notice" : isInvalidFileId
-      ? "inbound-invalid-file-id-notice"
-      : "inbound-oversize-notice";
-    const noticeLabel = exhausted ? "attachment unavailable notice" : isInvalidFileId ? "invalid file_id notice" : "oversize notice";
-    const assertAuthority = (): void => {
-      if (deps.getCurrentLeaderEpoch?.() !== candidate.leaderEpoch)
-        throw new Error(
-          `Telegram ${noticeLabel} lost direct transport authority.`,
-        );
-      if (candidate.execution) {
-        if (!candidate.execution.isCurrent())
-          throw new Error(
-            `Telegram ${noticeLabel} lost source execution authority.`,
-          );
-      } else {
-        Updates.assertTelegramUpdateExecutionCurrent(candidate.message);
-      }
-      if (
-        candidate.message.message_id !== candidate.messageId ||
-        candidate.message.chat?.type !== "private" ||
-        candidate.message.chat?.id !== candidate.target.chatId ||
-        candidate.message.message_thread_id !== candidate.target.threadId ||
-        !isDeepStrictEqual(
-          Updates.getTelegramMessageTarget(candidate.message),
-          candidate.target,
-        )
-      )
-        throw new Error(`Telegram ${noticeLabel} lost its exact source target.`);
-    };
-    let noticeMessageId: number | undefined;
-    try {
-      assertAuthority();
-      noticeMessageId = await deps.sendTextReply(
-        candidate.target.chatId,
-        candidate.messageId,
-        noticeText,
-        TelegramApi.withTelegramInternalDirectOversizeNoticeIntent({
-          parseMode: "HTML" as const,
-          target: candidate.target,
-          assertAuthority,
-        }),
-      );
-      assertAuthority();
-    } catch (noticeError) {
-      recordNoticeFailure(noticePhase, noticeError);
-      // The notice is secondary to the primary terminal failure: its stale-target
-      // rejection must not terminal-settle the admitted source or invalidate the
-      // Thread binding. Recheck authority, then keep the primary typed failure.
-      const isStaleNotice =
-        TelegramApi.getTelegramApiErrorRequestTarget(noticeError) !== undefined &&
-        Threads.isTelegramTopicTargetStaleError(noticeError);
-      assertAuthority();
-      throw isStaleNotice ? error : noticeError;
-    }
-    if (
-      typeof noticeMessageId !== "number" ||
-      !Number.isSafeInteger(noticeMessageId) ||
-      noticeMessageId <= 0
-    ) {
-      const ackError = new Error(
-        `Telegram inbound ${noticeLabel} did not return a positive safe message id.`,
-      );
-      recordNoticeFailure(`${noticePhase}-ack`, ackError);
-      throw ackError;
-    }
-    return true;
-  };
-  const preparePromptTurn = Turns.createTelegramPromptTurnRuntimePreparer<
-    TMessage,
-    TContext
-  >({
+  const preparePromptTurn = Turns.createTelegramPromptTurnRuntimePreparer<TMessage, TContext>({
     allocateQueueOrder: deps.bridgeRuntime.queue.allocateItemOrder,
-    downloadFile: downloadPromptTurnFile,
-    captureUnavailableCaption(messages) {
-      const caption = messages[0]?.caption;
-      if (!caption?.trim() || (Updates.getTelegramUpdateExecutionFence(messages[0])?.priorFileFailureAttempts ?? 0) < 2)
-        return undefined;
-      const candidate = captureTerminalFileNoticeCandidate(messages);
-      if (!candidate) return undefined;
-      return error => {
-        if (!(error instanceof TelegramApi.TelegramFileContentHttpError) || !matchesDownloadFailure(candidate, error)) return undefined;
-        if (!candidate.execution?.isCurrent() || candidate.leaderEpoch !== deps.getCurrentLeaderEpoch?.() ||
-            candidate.message.caption !== caption || candidate.message.message_id !== candidate.messageId ||
-            !isDeepStrictEqual(Updates.getTelegramMessageTarget(candidate.message), candidate.target)) throw error;
-        return `${caption}\n\n[Attachment unavailable after repeated download attempts.]`;
+    downloadFile: deps.downloadFile,
+    captureUnavailable(messages) {
+      const first = messages[0];
+      const epoch = deps.getCurrentLeaderEpoch?.();
+      if (!first || epoch === undefined || !messages.every(message =>
+        message.chat?.type === "private" && message.chat.id > 0 && message.chat.id === first.chat.id &&
+        message.message_thread_id === first.message_thread_id && Number.isSafeInteger(message.message_id) &&
+        message.message_id > 0 && !["business_connection_id", "guest_query_id", "ephemeral_message_id",
+          "direct_messages_topic", "direct_messages_topic_id"].some(key => Reflect.has(message, key)))) return;
+      const target = Updates.getTelegramMessageTarget(first);
+      if (!target || target.chatId !== first.chat.id || target.threadId !== first.message_thread_id ||
+          (target.threadId !== undefined && (!Number.isSafeInteger(target.threadId) || target.threadId <= 0)) ||
+          (target.threadId === undefined && deps.threadStore && deps.threadStore.getBotState().threadMode !== "disabled")) return;
+      const ids = messages.map(message => message.message_id);
+      const execution = Updates.getTelegramUpdateExecutionFence(first);
+      return (file, error, reply, exhausted) => {
+        if (epoch !== deps.getCurrentLeaderEpoch?.() || !file.source || file.source.scope !== undefined ||
+            (file.source.chat && file.source.chat.id !== target.chatId) ||
+            !(reply ? first.reply_to_message?.message_id === file.source.messageId : ids.includes(file.source.messageId))) return;
+        for (const [index, message] of messages.entries()) {
+          Updates.assertTelegramUpdateExecutionCurrent(message);
+          if (message.message_id !== ids[index] || message.chat.type !== "private" ||
+              !isDeepStrictEqual(Updates.getTelegramMessageTarget(message), target)) return;
+        }
+        // A standalone source already has durable backoff. Never spend its budget on a sibling or quoted file.
+        if (eligibleFileHttp(error) && !reply && messages.length === 1 && first.media_group_id === undefined &&
+            !first.reply_to_message && Media.collectTelegramFileInfos([first]).length === 1) {
+          if (!execution?.isCurrent()) return;
+          if ((execution.priorFileFailureAttempts ?? 0) < 2) {
+            Updates.observeTelegramFileFailure(error, execution);
+            return;
+          }
+          return { fileName: file.fileName, reason: "download failed" };
+        }
+        return resolveAttachmentFailure(file, error, exhausted);
       };
     },
     processAttachments: deps.inboundHandlerRuntime.process,
@@ -2762,7 +2566,7 @@ export function createTelegramInboundRouteRuntime<
     updateStatus: deps.updateStatus,
     dispatchNextQueuedTelegramTurn: requestDispatchNextQueuedTelegramTurn,
     assertExecutionCurrent: (messages) =>
-      Updates.assertTelegramUpdateExecutionCurrent(messages[0]),
+      messages.forEach(Updates.assertTelegramUpdateExecutionCurrent),
   });
   const promptEnqueue = async (
     messages: TMessage[],
@@ -3027,23 +2831,7 @@ export function createTelegramInboundRouteRuntime<
           text,
           caption: undefined,
         } as TMessage),
-      enqueueTurn: async (messages, ctx) => {
-        const terminalFileNoticeCandidate =
-          captureTerminalFileNoticeCandidate(messages);
-        try {
-          await promptEnqueue(messages, ctx);
-        } catch (error) {
-          if (
-            terminalFileNoticeCandidate &&
-            (await notifyDirectPrivateSingleFileTerminalFailure(
-              terminalFileNoticeCandidate,
-              error,
-            ))
-          )
-            return;
-          throw error;
-        }
-      },
+      enqueueTurn: async (messages, ctx) => { await promptEnqueue(messages, ctx); },
     });
   const mediaDispatch = Media.createTelegramMediaGroupDispatchRuntime<
     TMessage,
@@ -3275,15 +3063,25 @@ export function createTelegramInboundRouteRuntime<
             fileId,
             fileName,
             source,
-          ) =>
-            deps.downloadFile(
-              fileId,
-              fileName,
-              source ? { ...source, scope: groupScope } : source,
-            );
+          ) => {
+            assertExecutionCurrent();
+            return deps.downloadFile(fileId, fileName, source ? { ...source, scope: groupScope } : source);
+          };
           const mediaMessage = message as unknown as Media.TelegramMediaMessage;
+          const unavailable: Media.UnavailableTelegramAttachment[] = [];
+          const messageId = message.message_id;
           const files = await Media.downloadTelegramMessageFiles([mediaMessage], {
             downloadFile: downloadGroupFile,
+          }, (file, error, exhausted) => {
+            assertExecutionCurrent();
+            if (file.source?.messageId !== messageId || file.source.chat?.id !== target.chatId ||
+                message.message_id !== messageId || message.from?.id !== senderId ||
+                !isDeepStrictEqual(Updates.getTelegramMessageTarget(message), target)) return false;
+            const label = resolveAttachmentFailure(file, error, exhausted);
+            if (label === "retry") return label;
+            if (!label) return false;
+            unavailable.push(label);
+            return true;
           });
           assertExecutionCurrent();
           const strippedText = addressing.strippedText ?? text;
@@ -3347,6 +3145,7 @@ export function createTelegramInboundRouteRuntime<
             promptFiles: processed.promptFiles,
             handlerOutputs: processed.handlerOutputs,
             sourceContext: sourceContext || undefined,
+            unavailable,
             groupTurn: true,
             allowedUserTurn: role === "allowed",
           }).slice(telegramPrefix.length);

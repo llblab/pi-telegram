@@ -193,7 +193,7 @@ export interface DownloadTelegramMessageFilesDeps {
 export declare function guessMediaType(path: string): string | undefined;
 export declare function extractTelegramMessageText(message: TelegramMediaMessage): string;
 export declare function extractTelegramForwardContextText(message: TelegramMediaMessage, allowedUserId?: number): string;
-export declare function buildTelegramReplyContextBlock(message: TelegramMediaMessage, replyFiles?: Pick<DownloadedTelegramFile, "path">[], replyOutputs?: readonly string[]): string;
+export declare function buildTelegramReplyContextBlock(message: TelegramMediaMessage, replyFiles?: Pick<DownloadedTelegramFile, "path">[], replyOutputs?: readonly string[], unavailable?: readonly UnavailableTelegramAttachment[]): string;
 export declare function extractTelegramMessagesText(messages: TelegramMediaMessage[]): string;
 export declare function extractTelegramMessagesPromptText(messages: TelegramMediaMessage[]): string;
 export declare function isTelegramForwardedMessage(message: Pick<TelegramMediaMessage, "forward_origin" | "forward_from" | "forward_sender_name">): boolean;
@@ -329,7 +329,16 @@ export declare function createTelegramMediaGroupController<TMessage extends Tele
 export declare function createTelegramMediaGroupDispatchRuntime<TMessage extends TelegramMediaGroupMessage, TContext>(deps: TelegramMediaGroupDispatchRuntimeDeps<TMessage, TContext>): TelegramMediaGroupDispatchRuntime<TMessage, TContext>;
 /** Pure `[title]` bullet section appended after a blank line; empty items leave text unchanged. */
 export declare function appendTelegramListSection(text: string, title: string, items: string[]): string;
-export declare function appendTelegramAttachmentSection(text: string, files: Pick<DownloadedTelegramFile, "path">[]): string;
-export declare function formatTelegramHistoryText(rawText: string, files: DownloadedTelegramFile[], handlerOutputs?: string[]): string;
-export declare function downloadTelegramMessageFiles(messages: TelegramMediaMessage[], deps: DownloadTelegramMessageFilesDeps): Promise<DownloadedTelegramMessageFile[]>;
+export interface UnavailableTelegramAttachment {
+    fileName: string;
+    sizeBytes?: number;
+    reason: "size limit exceeded" | "invalid file ID" | "download failed";
+}
+export declare function telegramAttachmentLabel(fileName: string): string;
+export declare function appendTelegramAttachmentSection(text: string, files: Pick<DownloadedTelegramFile, "path">[], options?: {
+    from?: string;
+    unavailable?: readonly UnavailableTelegramAttachment[];
+}): string;
+export declare function formatTelegramHistoryText(rawText: string, files: DownloadedTelegramFile[], handlerOutputs?: string[], unavailable?: readonly UnavailableTelegramAttachment[]): string;
+export declare function downloadTelegramMessageFiles(messages: TelegramMediaMessage[], deps: DownloadTelegramMessageFilesDeps, onFailure?: (file: TelegramFileInfo, error: unknown, exhausted: boolean) => boolean | "retry"): Promise<DownloadedTelegramMessageFile[]>;
 export declare function collectTelegramFileInfos(messages: TelegramMediaMessage[]): TelegramFileInfo[];

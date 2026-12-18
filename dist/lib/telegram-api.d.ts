@@ -293,17 +293,7 @@ export interface TelegramApiRetryWait {
 export interface TelegramArtifactReservation {
     release: () => void;
 }
-/** @internal Exact direct private oversize-notice send only; never a generic recovery or diagnostic bypass. */
-export declare const TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT: unique symbol;
-/** @internal Narrow marker carried only by the direct oversize-notice send path. */
-export interface TelegramInternalDirectOversizeNoticeIntent {
-    readonly [TELEGRAM_INTERNAL_DIRECT_OVERSIZE_NOTICE_INTENT]?: true;
-}
-/** @internal Mark one exact direct oversize-notice delivery; never a public bypass. */
-export declare function withTelegramInternalDirectOversizeNoticeIntent<T extends object>(options: T): T & TelegramInternalDirectOversizeNoticeIntent;
-/** @internal Carry only an exact own-data marker into a derived options object. */
-export declare function carryTelegramInternalDirectOversizeNoticeIntent<T extends object>(target: T, source: unknown): T & TelegramInternalDirectOversizeNoticeIntent;
-export interface TelegramApiCallOptions extends TelegramInternalDirectOversizeNoticeIntent {
+export interface TelegramApiCallOptions {
     artifactReservation?: TelegramArtifactReservation;
     /** Local per-call effect authority; independent of source completion and transport ownership. */
     assertAuthority?: () => void;
@@ -439,7 +429,7 @@ export type TelegramApiUiAuthorityOptions = ({
 }) & {
     /** @internal Data from this original native edit only, never a publication or execution grant. */
     onNativeEditResult?: (result: unknown) => void;
-} & TelegramInternalDirectOversizeNoticeIntent;
+};
 /** @internal Capture callable identity before ownership observations or asynchronous work. */
 export declare function captureTelegramUiAuthorityOptions(options?: TelegramApiUiAuthorityOptions): TelegramApiUiAuthorityOptions | undefined;
 /** The single caller-lifetime fence of a captured UI authority scope, whichever kind it carries. */

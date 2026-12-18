@@ -4,7 +4,7 @@
  * Wraps the direct Telegram Bot API runtime so follower instances can route outbound calls through the bus leader
  */
 import { markTelegramBusCrossTargetDelivery, TelegramBusArtifactIpcError, TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, hasTelegramBusCapability, parseTelegramBusSelectedMenuTextEffect, stripTelegramBusApiMetadata, } from "./bus.js";
-import { buildTelegramAnswerGuestQueryBody, assertTelegramApiCallAuthority, captureTelegramUiAuthorityOptions, carryTelegramInternalDirectOversizeNoticeIntent, isTelegramApiCommitUnknownError, isTelegramMessageNotModifiedError, TelegramApiAuthorityError, isTelegramCallbackQueryExpiredError, TelegramApiCommitUnknownError, isTelegramApiRequestRejected, } from "./telegram-api.js";
+import { buildTelegramAnswerGuestQueryBody, assertTelegramApiCallAuthority, captureTelegramUiAuthorityOptions, isTelegramApiCommitUnknownError, isTelegramMessageNotModifiedError, TelegramApiAuthorityError, isTelegramCallbackQueryExpiredError, TelegramApiCommitUnknownError, isTelegramApiRequestRejected, } from "./telegram-api.js";
 /** Capture the original session and direct/follower identity for one agent selection view. */
 export function createTelegramButtonSelectionAuthorityCapture(deps) {
     return () => {
@@ -421,7 +421,7 @@ export function createTelegramBusAwareApiRuntime(deps) {
         if (!publisher)
             return options;
         const original = options?.assertLocalAuthority ?? options?.assertAuthority;
-        return carryTelegramInternalDirectOversizeNoticeIntent({ assertLocalAuthority() { publisher(); original?.(); publisher(); } }, options);
+        return { assertLocalAuthority() { publisher(); original?.(); publisher(); } };
     };
     const callFollowerUi = async (method, body, options, assertPublisher) => {
         if (options?.assertAuthority)
