@@ -8,6 +8,14 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
+import { monitorEventLoopDelay as diagDelay } from "node:perf_hooks";
+const lag069 = diagDelay({ resolution: 20 });
+lag069.enable();
+function diag069(phase: string) {
+  console.log("PROBE069", phase, Math.round(performance.now()), Math.round(lag069.max / 1e6));
+  lag069.reset();
+}
+diag069("imports");
 import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as nativeSetTimeout } from "node:timers";
 import fs from "node:fs";
@@ -12678,14 +12686,14 @@ function launchProductionRootFixture<TStats extends { pid: number }>(role: strin
   child.on("message", raw => {
     const message = raw as { id: number; result: TStats; error?: string; fixtureCheckpoint?: string; pid?: number };
     if (message.fixtureCheckpoint && message.pid === child.pid) {
-      checkpoint = message.fixtureCheckpoint;
+      checkpoint = message.fixtureCheckpoint; diag069(role + ":" + "checkpoint" + ":" + checkpoint);
       checkpoints.push({ phase: checkpoint, elapsedMs: Math.max(0, Math.round(readClock() - launchedAt)) });
       if (checkpoints.length > 16) checkpoints.shift();
       return;
     }
     // Late bootstrap is observation, never readiness or a renewed execution clock after failure.
     if (failure) return;
-    if (message.id === 0) {
+    if (message.id === 0) { diag069(role + ":" + "ready");
       if (message.result?.pid === child.pid && readyOrdinal === undefined) readyOrdinal = ++productionRootFixtureSequence;
       clearTimeout(timer); timer = setTimeout(() => deadline("execution/drain timeout"), executionMs);
     }
@@ -13090,17 +13098,17 @@ test(witness === "original-ack"
   let complete = false, leaderObserved: Stats | undefined, followerObserved: Stats | undefined;
   try {
     const leader = launch("leader"), follower = launch("follower"); roots.push(leader, follower);
-    assert.equal((await leader.ready).pid, leader.pid); assert.equal((await follower.ready).pid, follower.pid);
+    assert.equal((await leader.ready).pid, leader.pid); assert.equal((await follower.ready).pid, follower.pid); diag069("both-ready");
     assert.notEqual(leader.pid, follower.pid);
-    await leader.request("connect"); const connectedFollower = await follower.request("connect");
+    await leader.request("connect"); const connectedFollower = await follower.request("connect"); diag069("connected");
     const registered = (await leader.request("stats")).registered!;
     assert.equal(registered.length, 1); assert.equal(registered[0]!.pid, follower.pid); assert.equal(registered[0]!.sessionId, "native-restore-follower");
     for (const capability of [...Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES]) assert.ok(registered[0]!.capabilities?.includes(capability));
     assert.equal(registered[0]!.capabilities?.includes("workspace-restore-v1"), false);
     if (witness === "ownership-read-gap") await leader.request("probe-retired-restore");
-    await leader.request("admit");
+    await leader.request("admit"); diag069("admit");
     await waitForAsyncCondition(async () => (await leader.request("progress")).restoreButton === true, 5000);
-    await leader.request("restore");
+    await leader.request("restore"); diag069("restore");
     await waitForAsyncCondition(async () => (await leader.request("progress")).followerButton === true, 5000);
     if (witness === "ownership-read-gap") {
       await leader.request("missed-restore-ownership");
@@ -13118,7 +13126,7 @@ test(witness === "original-ack"
       assert.deepEqual(first.menuRequests, []);
       assert.equal(first.dispatches, 0);
     }
-    const selected = await leader.request(witness === "ownership-read-gap" ? "retry-restore-ownership" : "choose-follower");
+    const selected = await leader.request(witness === "ownership-read-gap" ? "retry-restore-ownership" : "choose-follower"); diag069("selected");
     // The unchanged native execution/drain and outer test caps own semantic progress, not a separate latency SLA.
     for (;;) {
       t.signal.throwIfAborted();
@@ -13129,7 +13137,7 @@ test(witness === "original-ack"
       }
       await waitForTimeout(10, undefined, { signal: t.signal });
     }
-    leaderObserved = await leader.request("stats"); followerObserved = await follower.request("stats");
+    leaderObserved = await leader.request("stats"); followerObserved = await follower.request("stats"); diag069("stats");
     const before = leaderObserved, recipient = followerObserved;
     assert.equal(before.statsCalls, selected.statsCalls! + 1, "Progress polling must not repeatedly acquire the donor journal and Workspace guards");
     assert.equal(recipient.statsCalls, connectedFollower.statsCalls! + 1, "Original ACK progress is separate from the full canonical evidence capture");
@@ -19566,7 +19574,7 @@ test("Extension runtime clears queued follow-ups after a Telegram stop", async (
   }
 });
 
-test("Extension runtime handles immediate status before queued prompt after agent end", async () => {
+test("Extension runtime handles immediate status before queued prompt after agent end", async () => { diag069("start");
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const runtimeEvents: string[] = [];
   let firstDispatchResolved = false;
@@ -19621,7 +19629,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
       allowedUserId: 77,
       lastUpdateId: 0,
     });
-    (await getRuntimeTelegramExtension())(pi);
+    (await getRuntimeTelegramExtension())(pi); diag069("extension");
     const baseCtx = createRuntimeExtensionContext({
       cwd: process.cwd(),
       sessionManager: {
@@ -19643,10 +19651,10 @@ test("Extension runtime handles immediate status before queued prompt after agen
       isIdle: () => false,
     };
     shutdownCtx = idleCtx;
-    await handlers.get("session_start")?.({}, idleCtx);
-    await commands.get("telegram-connect")?.handler("", idleCtx);
-    await waitForCondition(() => firstDispatchResolved);
-    await handlers.get("agent_start")?.({}, activeCtx);
+    await handlers.get("session_start")?.({}, idleCtx); diag069("session");
+    await commands.get("telegram-connect")?.handler("", idleCtx); diag069("connect");
+    await waitForCondition(() => firstDispatchResolved); diag069("dispatch");
+    await handlers.get("agent_start")?.({}, activeCtx); diag069("agent-start");
     secondUpdates.resolve(
       createRuntimeTelegramApiResponse([
         {
@@ -19661,7 +19669,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 3);
+    await waitForCondition(() => getUpdatesCalls >= 3); diag069("poll3");
     thirdUpdates.resolve(
       createRuntimeTelegramApiResponse([
         {
@@ -19676,7 +19684,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
         },
       ]),
     );
-    await waitForCondition(() => runtimeEvents.length >= 1);
+    await waitForCondition(() => runtimeEvents.length >= 1); diag069("event1");
     await handlers.get("agent_end")?.(
       {
         messages: [
@@ -19688,7 +19696,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
       },
       idleCtx,
     );
-    await waitForCondition(() => runtimeEvents.length >= 3);
+    await waitForCondition(() => runtimeEvents.length >= 3); diag069("event3");
     assert.equal(runtimeEvents[0], "dispatch:[telegram] first request");
     assert.match(runtimeEvents[1] ?? "", /^send:<b>Pi Telegram<\/b>/);
     assert.equal(
@@ -19696,9 +19704,9 @@ test("Extension runtime handles immediate status before queued prompt after agen
       "dispatch:[telegram] follow up after status",
     );
   } finally {
-    if (shutdownCtx) await handlers.get("session_shutdown")?.({}, shutdownCtx);
+    if (shutdownCtx) await handlers.get("session_shutdown")?.({}, shutdownCtx); diag069("shutdown");
     restoreFetch();
-    await telegramConfig.restore();
+    await telegramConfig.restore(); diag069("cleanup");
   }
 });
 

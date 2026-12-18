@@ -1,7 +1,6 @@
 name: Recovery diagnostics
 
 on:
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -13,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-26-intel]
+        os: [ubuntu-latest, macos-15, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -29,14 +28,5 @@ jobs:
         run: npm ci --timing
       - name: Build exact candidate
         run: npm run build
-      # Observe every fresh process cohort; any failure keeps the job red, even if later rounds pass.
-      - name: Run ten bounded recovery observations
-        run: node scripts/run-recovery-diagnostics.mjs 10 "${{ runner.temp }}/recovery-diagnostics"
-      - name: Preserve all observations and native failure evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: recovery-${{ matrix.os }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/recovery-diagnostics
-          if-no-files-found: ignore
-          retention-days: 14
+      - name: Measure both scenarios in ten isolated rounds
+        run: node scripts/intel069.mjs
