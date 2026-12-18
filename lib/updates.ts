@@ -49,6 +49,7 @@ import {
   type TelegramUpdateJournalDeadQueueOwnerRecoveryResult,
   type TelegramUpdateJournalEntry,
   type TelegramUpdateJournalEntryDigest,
+  type TelegramUpdateJournalStore,
   type TelegramUpdateJournalInputClaim,
   type TelegramUpdateJournalOperatorDispositionInput,
   type TelegramUpdateJournalOperatorDispositionResult,
@@ -584,6 +585,11 @@ type TelegramHistoricalInputPredicate = (
 ) => boolean;
 
 /** Read-only exact-source observation by its live worker; not an acceptance or removal grant. */
+type PollingCutover = NonNullable<Parameters<TelegramUpdateJournalStore["appendBatch"]>[4]> & {
+  runtimeKey: string;
+  recoveryKey: string;
+};
+
 export interface TelegramDeferredSourceEvidence extends TelegramUpdateJournalEntryDigest {
   journalBindingKey: string;
   /** Supplied only after caller-owned acceptance publication; requires a durable removal ACK. */
@@ -2488,6 +2494,7 @@ export interface TelegramUpdateWorkerRuntimeDeps<TContext> {
     signal: AbortSignal,
     target?: TelegramTarget & { threadId: number },
     freshGroupReply?: true,
+    previousFailure?: TelegramUpdateJournalEntry["failure"],
   ) => Promise<TelegramUpdateAdmissionOutcome> | TelegramUpdateAdmissionOutcome;
   /** Native source-only binding, installed by the admission-worker assembly rather than ordinary dispatch. */
   admitPreparedLiveInput?: (
@@ -3014,9 +3021,25 @@ function normalizeTelegramUpdateFailureSummary(value: string): string {
   return normalized || "Telegram update execution failed.";
 }
 
+// Only routing can correlate a failed file request with the exact current message.
+// A plugin exception with the same Error.name cannot consume this retry budget.
+const observedFileFailures = new WeakMap<Error, TelegramUpdateExecutionFence>();
+export function observeTelegramFileFailure(error: Error, execution: TelegramUpdateExecutionFence): void {
+  execution.assertCurrent();
+  observedFileFailures.set(error, execution);
+}
+
 function classifyTelegramUpdateExecutionFailure(
   error: unknown,
+  updateId: number,
+  signal: AbortSignal,
 ): TelegramUpdateExecutionFailureClassification {
+  const observed = error instanceof Error ? observedFileFailures.get(error) : undefined;
+  if (observed && error instanceof Error) observedFileFailures.delete(error);
+  if (observed?.updateId === updateId && observed.signal === signal && !signal.aborted) {
+    return { disposition: "retryable", failureClass: observed.priorFileFailureAttempts ? "file-http:repeated" : "file-http:first",
+      summary: "Telegram attachment download failed." };
+  }
   if (error instanceof TelegramForeignUpdateSettlementError) {
     return {
       disposition:
@@ -3916,6 +3939,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
     preparedExecute?: TelegramUpdateWorkerRuntimeDeps<TContext>["executeUpdate"],
     target?: TelegramTarget & { threadId: number },
     freshGroupReply?: true,
+    previousFailure?: TelegramUpdateJournalEntry["failure"],
   ): Promise<
     | TelegramUpdateWorkerExecutionSettlement
     | typeof TELEGRAM_UPDATE_WORKER_EXECUTION_ABORTED
@@ -3955,6 +3979,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
               expectedOwner.controller.signal,
               target,
               freshGroupReply,
+              previousFailure,
             );
       },
     );
@@ -4115,7 +4140,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
     try {
       rawClassification = deps.classifyExecutionFailure
         ? deps.classifyExecutionFailure(error)
-        : classifyTelegramUpdateExecutionFailure(error);
+        : classifyTelegramUpdateExecutionFailure(error, entry.updateId, expectedOwner.controller.signal);
       if (
         (rawClassification.disposition !== "retryable" &&
           rawClassification.disposition !== "terminal") ||
@@ -4887,6 +4912,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
           prepared?.target,
           !prepared && entry.state === "pending" && !entry.failure &&
             !expectedOwner.startupUpdateIds.has(entry.updateId) ? true : undefined,
+          entry.failure,
         );
         if (execution === TELEGRAM_UPDATE_WORKER_EXECUTION_RECHECK) {
           snapshotInvalidated = true;
@@ -6812,6 +6838,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
 export type TelegramUpdateHandlerVerdict = "consume" | "pass";
 
 export interface TelegramUpdateExecutionFence {
+  readonly priorFileFailureAttempts?: number;
   readonly generation: number;
   readonly updateId: number;
   readonly signal: AbortSignal;
@@ -7131,6 +7158,7 @@ function createTelegramUpdateSourceAdmissionHandle<
   ctx: TContext,
   signal: AbortSignal,
   groupReply?: ReturnType<typeof captureTelegramGroupReplyAddress>,
+  previousFailure?: TelegramUpdateJournalEntry["failure"],
 ) => Promise<TelegramUpdateAdmissionOutcome> {
   if (deps.onLateOutcome && !deps.onLateOutcomeError) {
     throw new Error(
@@ -7139,7 +7167,7 @@ function createTelegramUpdateSourceAdmissionHandle<
   }
   const registry = deps.registry ?? getOrCreateUpdateHandlerRegistry();
   let nextExecutionGeneration = 0;
-  return async (update, ctx, signal, groupReply) => {
+  return async (update, ctx, signal, groupReply, previousFailure) => {
     const generation = ++nextExecutionGeneration;
     const journalBindingKey = deps.getJournalBindingKey?.();
     let suspended = false;
@@ -7151,6 +7179,9 @@ function createTelegramUpdateSourceAdmissionHandle<
     let routingSelectionAttempted = false;
     let routingSelectionConfirmed = false;
     const execution: TelegramUpdateExecutionFence = {
+      ...(previousFailure?.failureClass === "file-http:repeated" && previousFailure.attemptCount >= 2
+        ? { priorFileFailureAttempts: 2 } : previousFailure?.failureClass === "file-http:first"
+          ? { priorFileFailureAttempts: 1 } : {}),
       generation,
       updateId: update.update_id,
       signal,
@@ -7678,6 +7709,8 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
       updates: readonly TelegramJournaledUpdate[],
       acceptedThroughUpdateId?: number,
       isCurrent?: () => boolean,
+      pollingBatch?: TelegramUpdateJournalEntryDigest[],
+      cutover?: PollingCutover,
     ) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
     applyOperatorDisposition?: (
       input: TelegramUpdateJournalOperatorDispositionInput,
@@ -8355,6 +8388,8 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<
     updates: readonly TelegramJournaledUpdate[],
     acceptedThroughUpdateId?: number,
     isCurrent?: () => boolean,
+    pollingBatch?: TelegramUpdateJournalEntryDigest[],
+    cutover?: PollingCutover,
   ) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
   discardQueueReceipt: (input: {
     queueKind: "prompt" | "control";
@@ -8746,11 +8781,13 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
         if (ctx !== undefined) await bind(ctx, true);
         else await stopCurrent(true);
       }),
-    appendBatch(updates, acceptedThroughUpdateId, isCurrent) {
+    appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover) {
       if (!journal || !worker) {
         throw new Error("Telegram update admission worker is not active.");
       }
-      return journal.appendBatch(updates, acceptedThroughUpdateId, isCurrent);
+      if (cutover && (activeRuntimeKey !== cutover.runtimeKey || journalBindingKey !== cutover.recoveryKey))
+        throw new Error("Polling journal binding changed before cutover.");
+      return journal.appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover);
     },
     discardQueueReceipt(input) {
       if (!journal || !worker || !journal.discardQueued) {
@@ -9053,7 +9090,7 @@ export function createTelegramUpdateAdmissionWorkerRuntime<
   worker = createTelegramUpdateWorkerRuntime({
     ...deps,
     admitPreparedLiveInput,
-    async executeUpdate(update, ctx, signal, target, freshGroupReply) {
+    async executeUpdate(update, ctx, signal, target, freshGroupReply, previousFailure) {
       const typedUpdate = update as TUpdate;
       // Preparation may project or mutate the handler's update. It cannot choose a reply address.
       const groupReply = freshGroupReply && !target ? captureTelegramGroupReplyAddress(typedUpdate) : undefined;
@@ -9072,6 +9109,7 @@ export function createTelegramUpdateAdmissionWorkerRuntime<
           ctx,
           signal,
           groupReply,
+          previousFailure,
         );
       } catch (error) {
         if (await deps.settleTerminalExecutionFailure?.(error)) {

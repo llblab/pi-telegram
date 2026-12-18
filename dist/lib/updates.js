@@ -1257,7 +1257,21 @@ function normalizeTelegramUpdateFailureSummary(value) {
         .slice(0, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH);
     return normalized || "Telegram update execution failed.";
 }
-function classifyTelegramUpdateExecutionFailure(error) {
+// Only routing can correlate a failed file request with the exact current message.
+// A plugin exception with the same Error.name cannot consume this retry budget.
+const observedFileFailures = new WeakMap();
+export function observeTelegramFileFailure(error, execution) {
+    execution.assertCurrent();
+    observedFileFailures.set(error, execution);
+}
+function classifyTelegramUpdateExecutionFailure(error, updateId, signal) {
+    const observed = error instanceof Error ? observedFileFailures.get(error) : undefined;
+    if (observed && error instanceof Error)
+        observedFileFailures.delete(error);
+    if (observed?.updateId === updateId && observed.signal === signal && !signal.aborted) {
+        return { disposition: "retryable", failureClass: observed.priorFileFailureAttempts ? "file-http:repeated" : "file-http:first",
+            summary: "Telegram attachment download failed." };
+    }
     if (error instanceof TelegramForeignUpdateSettlementError) {
         return {
             disposition: error.settlement.status === "retryable" ? "retryable" : "terminal",
@@ -1915,7 +1929,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
             signal.removeEventListener("abort", cancel);
         }
     };
-    const executeWithinOwner = async (expectedOwner, update, preparedExecute, target, freshGroupReply) => {
+    const executeWithinOwner = async (expectedOwner, update, preparedExecute, target, freshGroupReply, previousFailure) => {
         const updateId = update.update_id;
         if (expectedOwner.controller.signal.aborted) {
             return TELEGRAM_UPDATE_WORKER_EXECUTION_ABORTED;
@@ -1951,7 +1965,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
                 throw new Error("Telegram update execution was cancelled before invocation.");
             return preparedExecute
                 ? preparedExecute(update, expectedOwner.ctx, expectedOwner.controller.signal)
-                : deps.executeUpdate(update, expectedOwner.ctx, expectedOwner.controller.signal, target, freshGroupReply);
+                : deps.executeUpdate(update, expectedOwner.ctx, expectedOwner.controller.signal, target, freshGroupReply, previousFailure);
         });
         const settlement = execution.then((outcome) => ({ ok: true, outcome }), (error) => ({ ok: false, error }));
         unsettledExecutions.add(settlement);
@@ -2043,7 +2057,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
         try {
             rawClassification = deps.classifyExecutionFailure
                 ? deps.classifyExecutionFailure(error)
-                : classifyTelegramUpdateExecutionFailure(error);
+                : classifyTelegramUpdateExecutionFailure(error, entry.updateId, expectedOwner.controller.signal);
             if ((rawClassification.disposition !== "retryable" &&
                 rawClassification.disposition !== "terminal") ||
                 typeof rawClassification.failureClass !== "string" ||
@@ -2612,7 +2626,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
                         return admitted.outcome;
                     }
                     : undefined, prepared?.target, !prepared && entry.state === "pending" && !entry.failure &&
-                    !expectedOwner.startupUpdateIds.has(entry.updateId) ? true : undefined);
+                    !expectedOwner.startupUpdateIds.has(entry.updateId) ? true : undefined, entry.failure);
                 if (execution === TELEGRAM_UPDATE_WORKER_EXECUTION_RECHECK) {
                     snapshotInvalidated = true;
                     break;
@@ -4284,7 +4298,7 @@ function createTelegramUpdateSourceAdmissionHandle(deps, capture) {
     }
     const registry = deps.registry ?? getOrCreateUpdateHandlerRegistry();
     let nextExecutionGeneration = 0;
-    return async (update, ctx, signal, groupReply) => {
+    return async (update, ctx, signal, groupReply, previousFailure) => {
         const generation = ++nextExecutionGeneration;
         const journalBindingKey = deps.getJournalBindingKey?.();
         let suspended = false;
@@ -4296,6 +4310,9 @@ function createTelegramUpdateSourceAdmissionHandle(deps, capture) {
         let routingSelectionAttempted = false;
         let routingSelectionConfirmed = false;
         const execution = {
+            ...(previousFailure?.failureClass === "file-http:repeated" && previousFailure.attemptCount >= 2
+                ? { priorFileFailureAttempts: 2 } : previousFailure?.failureClass === "file-http:first"
+                ? { priorFileFailureAttempts: 1 } : {}),
             generation,
             updateId: update.update_id,
             signal,
@@ -5327,11 +5344,13 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
             else
                 await stopCurrent(true);
         }),
-        appendBatch(updates, acceptedThroughUpdateId, isCurrent) {
+        appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover) {
             if (!journal || !worker) {
                 throw new Error("Telegram update admission worker is not active.");
             }
-            return journal.appendBatch(updates, acceptedThroughUpdateId, isCurrent);
+            if (cutover && (activeRuntimeKey !== cutover.runtimeKey || journalBindingKey !== cutover.recoveryKey))
+                throw new Error("Polling journal binding changed before cutover.");
+            return journal.appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover);
         },
         discardQueueReceipt(input) {
             if (!journal || !worker || !journal.discardQueued) {
@@ -5507,7 +5526,7 @@ export function createTelegramUpdateAdmissionWorkerRuntime(deps) {
     worker = createTelegramUpdateWorkerRuntime({
         ...deps,
         admitPreparedLiveInput,
-        async executeUpdate(update, ctx, signal, target, freshGroupReply) {
+        async executeUpdate(update, ctx, signal, target, freshGroupReply, previousFailure) {
             const typedUpdate = update;
             // Preparation may project or mutate the handler's update. It cannot choose a reply address.
             const groupReply = freshGroupReply && !target ? captureTelegramGroupReplyAddress(typedUpdate) : undefined;
@@ -5521,7 +5540,7 @@ export function createTelegramUpdateAdmissionWorkerRuntime(deps) {
             });
             const routed = target ? projectTo(target) : prepared;
             try {
-                return await executeUpdate(routed, ctx, signal, groupReply);
+                return await executeUpdate(routed, ctx, signal, groupReply, previousFailure);
             }
             catch (error) {
                 if (await deps.settleTerminalExecutionFailure?.(error)) {

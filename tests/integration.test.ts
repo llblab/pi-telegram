@@ -15432,15 +15432,25 @@ test("Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
   completed = true;
 });
 
-test("Extension polling stops on equal or lower strictly increasing getUpdates ids without retry, drains accepted work, and blocks restart", async t => {
+test("Extension polling stops on equal or lower IDs unless Classic admission proves safe recovery", async t => {
   const extension = await getRuntimeTelegramExtension();
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   for (const scenario of [
     { label: "equal", savedCursor: 20, first: 20, last: 21 },
     { label: "lower", savedCursor: 20, first: 18, last: 19 },
+    { label: "disjoint", savedCursor: 879582718, first: 30739881, last: 30739881 },
+    { label: "unpaired", savedCursor: 20, first: 10, last: 10 },
+    { label: "threaded", savedCursor: 20, first: 10, last: 10 },
+    { label: "migration", savedCursor: 20, first: 9, last: 9 },
   ] as const) {
     const savedCursor = scenario.savedCursor;
-    const updates = [scenario.first, scenario.last];
+    const unpaired = scenario.label === "unpaired";
+    const migration = scenario.label === "migration";
+    const threaded = scenario.label === "threaded";
+    const disjoint = scenario.label === "disjoint" || unpaired || migration || threaded;
+    let topics = 0;
+    const updates = disjoint ? [scenario.first] : [scenario.first, scenario.last];
+    const offsets: unknown[] = [];
     const botToken = `123:low-cursor-${scenario.label}-${process.pid}`;
     const sessionId = `low-cursor-${scenario.label}`;
     const agentDir = await realpath(await mkdtemp(join(tmpdir(), `pt-low-cursor-${scenario.label}-`)));
@@ -15463,8 +15473,10 @@ test("Extension polling stops on equal or lower strictly increasing getUpdates i
     const restoreFetch = setTestFetch(async (input, init) => {
       const method = getRuntimeTelegramApiMethod(input);
       if (method === "getMe") {
-        return createRuntimeTelegramApiResponse({ id: 123, username: "cursor_fixture_bot", has_topics_enabled: false });
+        return createRuntimeTelegramApiResponse({ id: 123, username: "cursor_fixture_bot", has_topics_enabled: threaded });
       }
+      if (method === "createForumTopic" && threaded)
+        return createRuntimeTelegramApiResponse({ message_thread_id: ++topics, name: "Fixture" });
       if (method === "deleteWebhook") {
         deleteWebhookCalls += 1;
         return createRuntimeTelegramApiResponse(true);
@@ -15472,8 +15484,14 @@ test("Extension polling stops on equal or lower strictly increasing getUpdates i
       if (method === "setMyCommands") return createRuntimeTelegramApiResponse(true);
       if (method === "getUpdates") {
         getUpdatesCalls += 1;
-        assert.equal(getUpdatesCalls, 1, "Low-cursor refusal must never retry getUpdates");
-        assert.equal(parseJsonRequestBody(init)?.offset, savedCursor + 1);
+        offsets.push(parseJsonRequestBody(init)?.offset);
+        if (migration && getUpdatesCalls === 1) return createRuntimeTelegramApiResponse([]);
+        if (disjoint && getUpdatesCalls > (migration ? 2 : 1)) return await new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError")), { once: true });
+        });
+        if (scenario.label === "lower" && getUpdatesCalls === 2) return createRuntimeTelegramApiResponse([{ update_id: 18 }]);
+        assert.equal(getUpdatesCalls, migration ? 2 : 1, "Low-cursor refusal must never retry getUpdates");
+        if (!disjoint) assert.equal(offsets[0], savedCursor + 1);
         return createRuntimeTelegramApiResponse(updates.map(updateId => ({
           update_id: updateId,
           message: {
@@ -15496,12 +15514,14 @@ test("Extension polling stops on equal or lower strictly increasing getUpdates i
     let restartShutdown = false;
     try {
       await telegramConfig.write({
-        botToken, botId: 123, allowedUserId: 77, lastUpdateId: 0,
+        botToken, botId: 123, ...(unpaired ? {} : { allowedUserId: 77 }), lastUpdateId: 0,
         threads: { automaticCleanup: false },
         assistant: { activity: "quiet" },
       });
       await writeRuntimeTelegramLocks({});
-      journal.appendBatch([{
+      if (migration) journal.appendBatch([], savedCursor);
+      else if (disjoint) journal.appendBatch([], savedCursor, undefined, [{ updateId: savedCursor, sourceSha256: "a".repeat(64) }]);
+      else journal.appendBatch([{
         update_id: savedCursor - 1,
         message: {
           message_id: savedCursor - 1,
@@ -15511,9 +15531,27 @@ test("Extension polling stops on equal or lower strictly increasing getUpdates i
         },
       }], savedCursor);
       assert.equal(journal.readLowCursorStop(), undefined);
+      if (migration) journal.recordLowCursorStop({ savedCursor, first: 7, last: 8, count: 2, isCurrent: () => true });
       extension(pi);
       await handlers.get("session_start")?.({}, ctx);
       await commands.get("telegram-connect")?.handler("", ctx);
+      if (disjoint) {
+        await waitForCondition(() => migration ? offsets.length >= 3 : offsets.length >= 2 || journal.readLowCursorStop() !== undefined, 5000, t.signal);
+        if (unpaired || threaded) {
+          if (threaded) assert.equal(topics, 1, "A real bound Thread is not Classic recovery authority");
+          assert.deepEqual(offsets, [undefined]);
+          assert.equal(journal.readLowCursorStop()?.savedCursor, savedCursor);
+          assert.equal(journal.read().acceptedThroughUpdateId, savedCursor);
+          assert.deepEqual(dispatched, []);
+          continue;
+        }
+        assert.deepEqual(offsets, migration ? [undefined, undefined, scenario.last + 1] : [undefined, scenario.last + 1]);
+        assert.equal(journal.readLowCursorStop(), undefined);
+        assert.equal(journal.read().acceptedThroughUpdateId, scenario.last);
+        await waitForCondition(() => dispatched.length === 1, 5000, t.signal);
+        assert.ok(getRuntimeHarnessMessageText(dispatched[0]!).includes(secret));
+        continue;
+      }
       await waitForCondition(() => journal.readLowCursorStop() !== undefined, 5000, t.signal);
       await waitForCondition(() => dispatched.length === 1 && journal.read().entries.length === 0, 5000, t.signal);
       assert.equal(getUpdatesCalls, 1);
@@ -15556,7 +15594,7 @@ test("Extension polling stops on equal or lower strictly increasing getUpdates i
         const text = await readFile(logPath, "utf8").catch(() => "");
         return text.includes('"phase":"low-cursor-stop"') && text.includes('"reason":"existing-stop"');
       }, 5000);
-      assert.equal(getUpdatesCalls, 1, "Restart refuses before any getUpdates request");
+      assert.deepEqual(offsets, scenario.label === "lower" ? [savedCursor + 1, undefined] : [savedCursor + 1]);
       assert.equal(deleteWebhookCalls, 1, "Restart refuses before deleteWebhook");
       assert.deepEqual(journal.readLowCursorStop(), stop);
       assert.equal(journal.read().acceptedThroughUpdateId, savedCursor);

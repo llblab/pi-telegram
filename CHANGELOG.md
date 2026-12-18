@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+## 0.68.0: Bounded Polling
+
+- `Polling`: An empty successful poll retires the current acknowledgement. After restart, a bounded journal window lets the leader recognize an exact redelivered suffix, including filtered updates, and admit only new work.
+- `Classic DM`: A paired leader with clear custody can accept a strictly lower, disjoint sequence from an offset-free poll. Eligible existing stops can reopen after an empty probe. Overlap, uncertain ownership and Threaded Mode retain protective stops. Addresses the polling scenario in #412 without assuming server retention.
+- `Attachments`: After three eligible file-content HTTP failures, direct private single-file messages deliver the caption with an unavailable-file note or receive a reply notice. Authorization failures, rate limits and ambiguous delivery retain retry protection.
+
 ## 0.67.0: Workspace Slot Rotation
 
 - `Workspace rotation`: At full A–Z capacity, explicit connect selects the oldest eligible slot after 24 seconds without activity. Registered followers and the leader keep their slots. If all 26 are connected, close an unused Pi instance and retry later. Active work and in-progress transfers remain protected.

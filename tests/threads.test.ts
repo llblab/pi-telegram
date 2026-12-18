@@ -691,6 +691,24 @@ async function withLiveRebindStoreFixture(role: "leader" | "follower", layout: "
   }, role);
 }
 
+test("Classic polling checks retained bindings even when the loaded map is empty", async () => {
+  await withLiveRebindStoreFixture("leader", "consolidated", async f => {
+    const binding = f.request.binding;
+    const publish = (workspaceBindings: (typeof binding)[]) =>
+      mutateTelegramRuntimeStateSection(f.path, "default", "workspace", () => ({ value: {
+        version: 1, source: "snapshot", writtenAtMs: 1000, bot: { threadMode: "disabled" },
+        threads: [], workspaceBindings,
+      }, result: true }), { isCurrent: () => true });
+    publish([]);
+    await f.threads.load();
+    assert.deepEqual(f.threads.listWorkspaceBindings(), []);
+    assert.equal(f.threads.isClassicPollingWorkspaceClear(f.store), true);
+    publish([binding]);
+    assert.deepEqual(f.threads.listWorkspaceBindings(), []);
+    assert.equal(f.threads.isClassicPollingWorkspaceClear(f.store), false);
+  });
+});
+
 test("Workspace read-only projections reuse identity-checked snapshots without stale or aliased answers", async () => {
   await withLiveRebindStoreFixture("leader", "consolidated", async f => {
     let live = (await f.store.commitLiveRebind(f.request, recipient("leader"), f.auth, { holdInput: true }))!;

@@ -336,17 +336,17 @@ test("Pre-journal group history batch filter keeps background chatter in RAM onl
   hasRawHandlers = false;
   const dir = await mkdtemp(join(tmpdir(), "pt-history-cursor-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const mode of ["background", "mixed", "failed"]) {
+  for (const mode of ["empty", "background", "mixed", "failed"]) {
     const open = () => Journal.createTelegramUpdateJournalStore({
       path: join(dir, mode + ".json"),
       botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture", botId: 99 }),
       withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.lock")),
     });
     open().appendBatch([], 9);
-    const offsets: number[] = [];
+    const offsets: unknown[] = [];
     let signals = 0;
     const appended: number[][] = [];
-    for (const restart of [false, true]) {
+    for (const restart of mode === "mixed" ? [0, 1, 2] : [0, 1]) {
       const journal = open();
       const done = Promise.withResolvers<void>();
       const assembly = createTelegramDurablePollingRuntimeAssembly<(typeof updates)[number], object>({
@@ -354,7 +354,15 @@ test("Pre-journal group history batch filter keeps background chatter in RAM onl
         getConfig: () => ({ botToken: "fixture" }), hasBotToken: () => true,
         deleteWebhook: async () => {},
         getUpdates: async request => {
-          offsets.push(Number(request.offset));
+          offsets.push(request.offset);
+          if (restart === 2 && offsets.length === 5) {
+            const reordered = Object.fromEntries(Object.entries(updates[3]!).reverse());
+            return [{ ...updates[0]!, update_id: 12 }, reordered as (typeof updates)[number]];
+          }
+          if (restart && offsets.length === 3 && mode === "background") return [updates[0]!];
+          if (restart && offsets.length === 3 && mode === "mixed")
+            return [updates[1]!, { ...updates[0]!, update_id: 12 }, updates[3]!];
+          if (offsets.length === 1 && mode === "empty") return [];
           if (offsets.length === 1) return mode === "background" ? [updates[0]!] :
             [updates[1]!, { ...updates[0]!, update_id: 12 }];
           done.resolve();
@@ -362,10 +370,11 @@ test("Pre-journal group history batch filter keeps background chatter in RAM onl
         },
         filterEphemeralUpdates: filter,
         journal: {
-          appendBatch(batch, id) {
+          getPollingSnapshot: journal.read,
+          appendBatch(batch, id, evidence) {
             appended.push(batch.map(u => u.update_id));
             if (mode === "failed") throw new Error("failed append");
-            return journal.appendBatch(batch, id);
+            return journal.appendBatch(batch, id, undefined, evidence);
           },
           getAcceptedThroughUpdateId: () => journal.read().acceptedThroughUpdateId,
           readLowCursorStop: () => undefined,
@@ -378,13 +387,17 @@ test("Pre-journal group history batch filter keeps background chatter in RAM onl
       try {
         await assembly.admission.start({});
         await done.promise;
-        if (!restart) assert.equal(signals, mode === "failed" ? 0 : 1);
+        if (!restart) assert.equal(signals, mode === "failed" || mode === "empty" ? 0 : 1);
       } finally { await assembly.admission.stop(); }
     }
-    const next = mode === "failed" ? 10 : mode === "background" ? 11 : 13;
-    assert.deepEqual(offsets, [10, next, next]);
-    assert.deepEqual(appended, [mode === "background" ? [] : [11]]);
-    assert.deepEqual(open().read().entries.map(e => e.update.update_id), mode === "mixed" ? [11] : []);
+    const next = mode === "mixed" ? 13 : mode === "background" ? 11 : 10;
+    assert.deepEqual(offsets, next === 10 ? [10, mode === "empty" ? undefined : next, next] :
+      mode === "mixed" ? [10, next, undefined, 14, undefined, 14] : [10, next, undefined, 11]);
+    assert.deepEqual(appended, mode === "empty" ? [] : mode === "background" ? [[]] : mode === "mixed" ? [[11], [13]] : [[11]]);
+    const reopened = open().read();
+    assert.deepEqual(reopened.entries.map(e => e.update.update_id), mode === "mixed" ? [11, 13] : []);
+    assert.deepEqual(reopened.pollingBatch?.map(item => item.updateId),
+      mode === "mixed" ? [11, 12, 13] : mode === "background" ? [10] : undefined);
   }
 });
 

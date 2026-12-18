@@ -2169,12 +2169,14 @@ export function createTelegramInboundRouteRuntime<
   type ObservedTerminalFileDownloadError =
     | TelegramApi.TelegramInboundFileSizeLimitError
     | TelegramApi.TelegramCloudFileTooBigError
+    | TelegramApi.TelegramFileContentHttpError
     | TelegramApi.TelegramFileIdInvalidError;
   const isObservedTerminalFileDownloadError = (
     error: unknown,
   ): error is ObservedTerminalFileDownloadError =>
     error instanceof TelegramApi.TelegramInboundFileSizeLimitError ||
     error instanceof TelegramApi.TelegramCloudFileTooBigError ||
+    error instanceof TelegramApi.TelegramFileContentHttpError ||
     error instanceof TelegramApi.TelegramFileIdInvalidError;
   const observedTerminalFileDownloads = new WeakMap<
     ObservedTerminalFileDownloadError,
@@ -2277,10 +2279,9 @@ export function createTelegramInboundRouteRuntime<
       execution,
     };
   };
-  const notifyDirectPrivateSingleFileTerminalFailure = async (
-    candidate: TerminalFileNoticeCandidate,
-    error: unknown,
-  ): Promise<boolean> => {
+  const matchesDownloadFailure = (candidate: TerminalFileNoticeCandidate, error: unknown): boolean => {
+    if (error instanceof TelegramApi.TelegramFileContentHttpError &&
+        !([404, 408, 410, 413].includes(error.status) || (error.status >= 500 && error.status < 600))) return false;
     const observed = isObservedTerminalFileDownloadError(error)
       ? observedTerminalFileDownloads.get(error)
       : undefined;
@@ -2296,6 +2297,20 @@ export function createTelegramInboundRouteRuntime<
           observed.source.chat.type !== "private"))
     )
       return false;
+    return true;
+  };
+  const notifyDirectPrivateSingleFileTerminalFailure = async (
+    candidate: TerminalFileNoticeCandidate,
+    error: unknown,
+  ): Promise<boolean> => {
+    if (!matchesDownloadFailure(candidate, error)) return false;
+    if (error instanceof TelegramApi.TelegramFileContentHttpError) {
+      if (!candidate.execution?.isCurrent() || candidate.leaderEpoch !== deps.getCurrentLeaderEpoch?.()) return false;
+      if ((candidate.execution.priorFileFailureAttempts ?? 0) < 2) {
+        Updates.observeTelegramFileFailure(error, candidate.execution);
+        return false;
+      }
+    }
     const recordNoticeFailure = (phase: string, failure: unknown): void => {
       deps.recordRuntimeEvent?.("routing", failure, {
         phase,
@@ -2307,13 +2322,14 @@ export function createTelegramInboundRouteRuntime<
       });
     };
     const isInvalidFileId = error instanceof TelegramApi.TelegramFileIdInvalidError;
-    const noticeText = isInvalidFileId
+    const exhausted = error instanceof TelegramApi.TelegramFileContentHttpError;
+    const noticeText = exhausted ? Commands.formatTelegramInformationHeading("⚠️", "Attachment unavailable after repeated download attempts.") : isInvalidFileId
       ? TELEGRAM_INVALID_FILE_ID_NOTICE
       : TELEGRAM_OVERSIZE_FILE_NOTICE;
-    const noticePhase = isInvalidFileId
+    const noticePhase = exhausted ? "inbound-download-unavailable-notice" : isInvalidFileId
       ? "inbound-invalid-file-id-notice"
       : "inbound-oversize-notice";
-    const noticeLabel = isInvalidFileId ? "invalid file_id notice" : "oversize notice";
+    const noticeLabel = exhausted ? "attachment unavailable notice" : isInvalidFileId ? "invalid file_id notice" : "oversize notice";
     const assertAuthority = (): void => {
       if (deps.getCurrentLeaderEpoch?.() !== candidate.leaderEpoch)
         throw new Error(
@@ -2383,6 +2399,20 @@ export function createTelegramInboundRouteRuntime<
   >({
     allocateQueueOrder: deps.bridgeRuntime.queue.allocateItemOrder,
     downloadFile: downloadPromptTurnFile,
+    captureUnavailableCaption(messages) {
+      const caption = messages[0]?.caption;
+      if (!caption?.trim() || (Updates.getTelegramUpdateExecutionFence(messages[0])?.priorFileFailureAttempts ?? 0) < 2)
+        return undefined;
+      const candidate = captureTerminalFileNoticeCandidate(messages);
+      if (!candidate) return undefined;
+      return error => {
+        if (!(error instanceof TelegramApi.TelegramFileContentHttpError) || !matchesDownloadFailure(candidate, error)) return undefined;
+        if (!candidate.execution?.isCurrent() || candidate.leaderEpoch !== deps.getCurrentLeaderEpoch?.() ||
+            candidate.message.caption !== caption || candidate.message.message_id !== candidate.messageId ||
+            !isDeepStrictEqual(Updates.getTelegramMessageTarget(candidate.message), candidate.target)) throw error;
+        return `${caption}\n\n[Attachment unavailable after repeated download attempts.]`;
+      };
+    },
     processAttachments: deps.inboundHandlerRuntime.process,
     resolveTimeLine: deps.resolveTimeLine,
     getAllowedUserId: deps.configStore.getAllowedUserId,

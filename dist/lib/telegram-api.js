@@ -427,6 +427,15 @@ export function isTelegramInboundFileSizeLimitError(error) {
             error !== null &&
             error.kind === "inbound-file-size-limit"));
 }
+/** Only a non-success response from the file body endpoint, never getFile or local I/O. */
+export class TelegramFileContentHttpError extends Error {
+    status;
+    constructor(status) {
+        super(`Failed to download Telegram file: ${status}`);
+        this.status = status;
+        this.name = "TelegramFileContentHttpError";
+    }
+}
 /** Telegram refused getFile because its cloud-side file exceeds the Bot API download limit. */
 export class TelegramCloudFileTooBigError extends Error {
     kind = "cloud-file-too-big";
@@ -1109,7 +1118,7 @@ export async function downloadTelegramFile(botToken, fileId, suggestedName, temp
     const partPath = `${targetPath}.${randomUUID()}.part`;
     const response = await callTelegramTransportRequest((family) => telegramFetch(`${TELEGRAM_API_BASE}/file/bot${configuredBotToken}/${file.file_path}`, { signal: options?.signal }, family));
     if (!response.ok) {
-        throw new Error(`Failed to download Telegram file: ${response.status}`);
+        throw new TelegramFileContentHttpError(response.status);
     }
     const contentLength = response.headers?.get("content-length");
     assertTelegramFileSizeWithinLimit(contentLength ? Number.parseInt(contentLength, 10) : undefined, options?.maxFileSizeBytes);

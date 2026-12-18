@@ -54,6 +54,7 @@ import {
   TelegramApiWorkspaceAdmissionError,
   TelegramApiAuthorityError,
   TelegramCloudFileTooBigError,
+  TelegramFileContentHttpError,
   TelegramFileIdInvalidError,
   TelegramInboundFileSizeLimitError,
   type TelegramApiCallOptions,
@@ -2524,7 +2525,7 @@ test("Telegram download retries transient getFile 429/5xx even with oversize tex
   }
 });
 
-test("Telegram getFile cloud oversize 400 is typed and permanent at the default cap while malformed, unrelated, and transient failures stay untyped", async () => {
+test("Telegram getFile cloud oversize 400 is typed and permanent at the default cap while malformed, unrelated, and transient failures stay nonterminal", async () => {
   const scenarios = [
     {
       name: "malformed getFile 400 non-JSON body",
@@ -2613,6 +2614,8 @@ test("Telegram getFile cloud oversize 400 is typed and permanent at the default 
           assert.equal(isTelegramCloudFileTooBigError(error), false, scenario.name);
           assert.equal(error instanceof TelegramFileIdInvalidError, false, scenario.name);
           assert.equal(isTelegramFileIdInvalidError(error), false, scenario.name);
+          assert.equal(error instanceof TelegramFileContentHttpError, !!scenario.content, scenario.name);
+          if (error instanceof TelegramFileContentHttpError) assert.equal(error.status, scenario.content?.status);
           assert.equal((error as { kind?: unknown }).kind, undefined, scenario.name);
           assert.equal(
             error instanceof Error ? error.message : String(error),
