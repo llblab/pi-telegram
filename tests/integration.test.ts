@@ -16,6 +16,10 @@ function diag069(phase: string) {
   lag069.reset();
 }
 diag069("imports");
+if (process.env.PROBE069 === "warm") {
+  await import("@earendil-works/pi-coding-agent");
+  diag069("sdk-loaded");
+}
 import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as nativeSetTimeout } from "node:timers";
 import fs from "node:fs";

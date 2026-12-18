@@ -28,5 +28,5 @@ jobs:
         run: npm ci --timing
       - name: Build exact candidate
         run: npm run build
-      - name: Measure six counterbalanced triplets on Intel
+      - name: Measure six paired cold and preloaded SDK trials on Intel
         run: node scripts/intel069.mjs
