@@ -253,6 +253,9 @@ export interface TelegramWorkspaceRevokedWriter {
 }
 
 export interface TelegramWorkspaceOwnerDetachOptions {
+  expectedBindingKey?: string;
+  /** Last authenticated follower signal, not the time the leader noticed absence. */
+  lastActivityMs?: number;
   /** Exact eviction operation being published atomically with this detachment. */
   eviction?: Pick<TelegramWorkspaceBindingEviction, "operationId" | "revokedWriter">;
 }
@@ -3397,6 +3400,8 @@ type TelegramTopicTargetSnapshotTransition = {
   | {
       kind: "detach";
       owner: TelegramTopicTargetRecord;
+      expectedBindingKey?: string;
+      lastActivityMs?: number;
       eviction?: TelegramWorkspaceOwnerDetachOptions["eviction"];
     }
   | ({
@@ -5765,7 +5770,9 @@ export function createTelegramTopicTargetStore(
           if (
             bindings.length !== 1 ||
             !/^[A-Z]$/.test(record.slot ?? "") ||
-            bindings[0]!.slot !== record.slot
+            bindings[0]!.slot !== record.slot ||
+            (transition.expectedBindingKey !== undefined &&
+              bindings[0]!.bindingKey !== transition.expectedBindingKey)
           )
             return false;
         }
@@ -5832,6 +5839,12 @@ export function createTelegramTopicTargetStore(
             // Preserve actual prior inactivity for cross-class elapsed ranking.
             if (binding.inactiveSinceMs === undefined)
               binding.inactiveSinceMs = nowMs;
+            if (transition.kind === "detach" && transition.lastActivityMs !== undefined) {
+              const signal = transition.lastActivityMs;
+              if (!Number.isSafeInteger(signal) || signal < 0 || signal > nowMs) return false;
+              binding.lastMeaningfulUseAtMs = Math.max(binding.lastMeaningfulUseAtMs ?? 0, signal);
+              binding.updatedAtMs = nowMs;
+            }
             if (transition.kind === "detach" && transition.eviction) {
               if (
                 binding.eviction !== undefined &&
@@ -6444,6 +6457,8 @@ export function createTelegramTopicTargetStore(
         owner,
         target: owner.target,
         isCurrent,
+        expectedBindingKey: options?.expectedBindingKey,
+        lastActivityMs: options?.lastActivityMs,
         ...(eviction ? { eviction } : {}),
       });
     },

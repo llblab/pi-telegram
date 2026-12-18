@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+## 0.67.0: Workspace Slot Rotation
+
+- `Workspace rotation`: At full A–Z capacity, explicit connect selects the oldest eligible slot after 24 seconds without activity. Registered followers and the leader keep their slots. If all 26 are connected, close an unused Pi instance and retry later. Active work and in-progress transfers remain protected.
+- `Presence`: Followers send a local heartbeat every two seconds. Authenticated incoming activity renews presence; leader forwarding does not. Registration expiry and rotation share one 24-second window.
+- `Recovery`: After the re-registration window, the leader can detach stale owner records without proof of PID death. Under pressure it can forget a confirmed missing session journal reference when its writer is dead, accepting loss of vanished input. A damaged journal reset now requires a uniquely matched eligible inactive slot.
+- `Thread cleanup`: Review groups blocked letters by reason even when no inactive tab is eligible for cleanup.
+
 ## 0.66.1: Workspace Connection Recovery
 
 - `Connection`: At full A–Z capacity, explicit connect can reset a damaged v1 session recipient journal with a malformed final segment before retrying protection checks. Pending or retrying input in that family can be lost without backup. Archived waiting texts with no live source no longer block unrelated Threads in the same chat.

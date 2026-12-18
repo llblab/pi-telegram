@@ -55,14 +55,33 @@ export function buildAutomaticThreadCleanupSettingsText(enabled) {
         "On the leader instance, Review inactive tabs checks current owner and work evidence, including tabs without a letter. Review never deletes tabs.",
     ].join("\n");
 }
-function buildInactiveThreadReviewText(count) {
+function buildInactiveThreadReviewText(review) {
+    const { count, blockedLetters } = review;
+    const labels = {
+        "live-owner": "Live owner",
+        "accepted-work": "Accepted work",
+        "delivery-in-progress": "Delivery in progress",
+        "pending-thread-operation": "Pending Thread operation",
+        "inactivity-unproven": "Inactivity not proven",
+        "evidence-uncertain": "Protection or binding evidence uncertain",
+    };
+    const blockedLines = Object.entries(labels).flatMap(([reason, label]) => {
+        const slots = blockedLetters.filter((entry) => entry.reason === reason);
+        if (!slots.length)
+            return [];
+        return [`<code>${slots.map(({ slot }) => escapeHtml(slot)).join(", ")}</code> — ${label}`];
+    });
     return [
         INACTIVE_THREAD_REVIEW_TITLE,
         "",
-        `${count} proven inactive tab${count === 1 ? "" : "s"}.`,
+        count === 0 ? "No proven inactive tabs." : `${count} proven inactive tab${count === 1 ? "" : "s"}.`,
         "No tabs were deleted.",
-        "Clean inactive tabs deletes these Telegram tabs and all their messages. Pi session history and project files are not removed.",
-        "Clean rechecks owner and work protection; a changed or protected tab is skipped. Choose Back to leave without deleting anything.",
+        ...(blockedLines.length ? ["", "<b>Blocked letters:</b>", ...blockedLines] : []),
+        ...(count > 0 ? [
+            "",
+            "Clean inactive tabs deletes these Telegram tabs and all their messages. Pi session history and project files are not removed.",
+            "Clean rechecks owner and work protection; a changed or protected tab is skipped. Choose Back to leave without deleting anything.",
+        ] : []),
     ].join("\n");
 }
 export function buildInactiveThreadReviewReplyMarkup(operationId, canCleanInactiveThreads = false) {
@@ -588,13 +607,8 @@ export async function handleTelegramSettingsMenuCallbackAction(callbackQueryId, 
         }
         try {
             const review = await deps.reviewInactiveThreads();
-            if (review.count === 0) {
-                await deps.answerCallbackQuery(callbackQueryId, "No proven inactive tabs");
-            }
-            else {
-                await deps.updateSettingsMessage(buildInactiveThreadReviewText(review.count), buildInactiveThreadReviewReplyMarkup(review.operationId, !!deps.cleanInactiveThreads));
-                await deps.answerCallbackQuery(callbackQueryId, "Review prepared. No tabs were deleted");
-            }
+            await deps.updateSettingsMessage(buildInactiveThreadReviewText(review), buildInactiveThreadReviewReplyMarkup(review.operationId, review.count > 0 && !!deps.cleanInactiveThreads));
+            await deps.answerCallbackQuery(callbackQueryId, review.count === 0 ? "No proven inactive tabs" : "Review prepared. No tabs were deleted");
         }
         catch {
             await deps.answerCallbackQuery(callbackQueryId, "Could not safely review inactive tabs");

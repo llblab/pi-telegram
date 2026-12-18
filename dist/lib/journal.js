@@ -10,7 +10,7 @@ import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, opendirSync, ope
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { TELEGRAM_STRICT_READ_FLAGS, renameTelegramPathWithRetry, withTelegramFileTransaction, } from "./locks.js";
-import { decodeTelegramSessionDirectoryName, getTelegramProfilePathSuffix, resolveTelegramRuntimeDir, TELEGRAM_DEFAULT_PROFILE_NAME, } from "./paths.js";
+import { decodeTelegramSessionDirectoryName, encodeTelegramSessionDirectoryName, getTelegramProfilePathSuffix, getTelegramRecipientJournalHash, resolveTelegramRuntimeDir, TELEGRAM_DEFAULT_PROFILE_NAME, } from "./paths.js";
 import { getTelegramProcessLiveness, } from "./process-identity.js";
 import { hasOnlyWireKeys as hasOnlyKeys, isNonEmptyWireString as isNonEmptyString, isWireRecord as isRecord, isNonNegativeWireInteger as isSafeNonNegativeInteger, } from "./wire.js";
 import { getTelegramWorkspaceAdmissionScopeKey, runWithTelegramWorkspaceAdmissions, } from "./workspace-admission.js";
@@ -1798,6 +1798,16 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
         throw createJournalError("io", path, "could not establish strict journal evidence", error);
     }
 }
+export function isTelegramSessionRecipientMissing(namespace, sessionId, recipientBindingKey, recoveryKey) {
+    const scope = namespace.sessionRecipientScope;
+    const session = encodeTelegramSessionDirectoryName(sessionId);
+    if (!scope || !session || !recipientBindingKey)
+        return false;
+    const suffix = getTelegramProfilePathSuffix(scope.profile);
+    const path = join(scope.directory, "sessions", session, `journal.${getTelegramRecipientJournalHash(recipientBindingKey)}${suffix}.json`);
+    return recoveryKey === createTelegramUpdateJournalBindingKey({ path, profileName: scope.profile, botIdentity: scope.botIdentity }) &&
+        !namespace.sources.some(source => source.path === path);
+}
 export function inspectTelegramProfileJournalNamespace(input) {
     return inspectTelegramJournalNamespace(input, false);
 }
@@ -1830,14 +1840,14 @@ export function createTelegramWorkspaceJournalAccess(deps) {
     };
     return {
         inspect: () => inspectTelegramSessionJournalNamespace(namespace()),
-        async recover(isCurrent) {
-            return isCurrent() && recoverTelegramWorkspaceJournalTail(namespace(), deps.serialize, isCurrent);
+        async recover(isCurrent, canReset) {
+            return isCurrent() && recoverTelegramWorkspaceJournalTail(namespace(), deps.serialize, isCurrent, canReset);
         },
     };
 }
 /** Explicit allocation pressure only. The caller holds profile admission and the Workspace gate.
  * Do not turn a failed census into permission to retire: selection always takes a fresh snapshot. */
-export function recoverTelegramWorkspaceJournalTail(input, serialize, isCurrent) {
+export function recoverTelegramWorkspaceJournalTail(input, serialize, isCurrent, canReset) {
     return serialize(() => {
         try {
             inspectTelegramSessionJournalNamespace(input);
@@ -1845,7 +1855,7 @@ export function recoverTelegramWorkspaceJournalTail(input, serialize, isCurrent)
         catch (error) {
             if (!(error instanceof DamagedRecipientTail) || error.path === input.pollingPath ||
                 dirname(dirname(dirname(error.path))) !== input.directory ||
-                basename(dirname(dirname(error.path))) !== "sessions" || !isCurrent())
+                basename(dirname(dirname(error.path))) !== "sessions" || !canReset(error.path) || !isCurrent())
                 return false;
             let reset = false;
             // This ordinary store owns the family transaction, version checks and segment-first reset.
@@ -2092,7 +2102,10 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
         return {
             sources,
             accounting,
-            ...(includeSessions ? { retainedInputs } : {}),
+            ...(includeSessions ? {
+                retainedInputs,
+                sessionRecipientScope: { directory, profile, botIdentity: expected },
+            } : {}),
             ...(knownBotId !== undefined ? { knownBotId } : {}),
         };
     }

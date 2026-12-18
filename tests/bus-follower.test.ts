@@ -1179,7 +1179,6 @@ test("Bus follower receiver handles leader-forwarded updates", async () => {
         sentAtMs: 2000,
       },
     });
-    assert.equal(registry.get("inst-b")?.lastHeartbeatMs, 2000);
     nowMs = 3000;
     const reactionResponse = await sendTelegramBusLocalEnvelope({
       socketPath: leaderSocketPath,
@@ -1193,7 +1192,6 @@ test("Bus follower receiver handles leader-forwarded updates", async () => {
         sentAtMs: 3000,
       },
     });
-    assert.equal(registry.get("inst-b")?.lastHeartbeatMs, 3000);
     nowMs = 4000;
     const messageResponse = await sendTelegramBusLocalEnvelope({
       socketPath: leaderSocketPath,
@@ -1207,7 +1205,6 @@ test("Bus follower receiver handles leader-forwarded updates", async () => {
         sentAtMs: 4000,
       },
     });
-    assert.equal(registry.get("inst-b")?.lastHeartbeatMs, 4000);
     nowMs = 5000;
     const editedMessageResponse = await sendTelegramBusLocalEnvelope({
       socketPath: leaderSocketPath,
@@ -1261,7 +1258,8 @@ test("Bus follower receiver handles leader-forwarded updates", async () => {
         sourceUpdateId: 4,
       },
     });
-    assert.equal(registry.get("inst-b")?.lastHeartbeatMs, 5000);
+    assert.equal(registry.get("inst-b")?.lastHeartbeatMs, 1000,
+      "Leader forwarding and recipient acknowledgements do not renew follower presence");
     assert.deepEqual(received, [
       {
         kind: "callback",

@@ -392,8 +392,13 @@ test("Cleanup review durably prepares one canonical work-set under admission", a
       profileName: "work", tokenSha256: "a".repeat(64) });
     let admissions = 0;
     const runtime = createTelegramInactiveThreadCleanupReviewRuntime({
-      getProfileName: () => "work", listBindings: () => [sessionBinding],
-      getProtection: () => ({ ...clear, bindingKey: sessionBinding.bindingKey }),
+      getProfileName: () => "work", listBindings: () => [sessionBinding, {
+        ...binding, slot: "B", target: { ...binding.target, threadId: 8 },
+      }],
+      getProtection: (entry) => ({
+        liveOwner: "clear", deliveryAuthority: "clear",
+        acceptedWork: entry === sessionBinding ? "clear" : "protected",
+      }),
       listReservations: () => [], listPendingProvisions: () => [], listPendingCleanups: () => [],
       getWorkStore: () => store,
       async runWorkspaceOperation(_input, operation) { admissions += 1; return operation(); },
@@ -402,13 +407,49 @@ test("Cleanup review durably prepares one canonical work-set under admission", a
     const second = await runtime.review();
     assert.deepEqual(second, first);
     assert.equal(first.count, 1);
+    assert.deepEqual(first.blockedLetters, [{ slot: "B", reason: "accepted-work" }]);
     assert.equal(admissions, 2);
     assert.equal(store.list().length, 1);
+    assert.equal(store.list()[0]?.entries.length, 1);
     assert.equal(store.list()[0]?.entries[0]?.sessionId, sessionId);
     assert.equal(store.list()[0]?.entries[0]?.sessionKey, sessionKey);
     assert.match(first.operationId!, /^thread-cleanup:[a-f0-9]{32}$/u);
     assert.equal(store.list()[0]!.operationId, first.operationId);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Empty cleanup review reports only redacted letter reasons and never opens a work-set", async () => {
+  const bindings = [..."ABCDEFG"].map((slot, index) => ({
+    ...binding, slot: slot === "G" ? undefined : slot, bindingKey: `private-binding:${index}`,
+    target: { ...binding.target, threadId: index + 1 },
+    inactiveSinceMs: slot === "E" ? undefined : binding.inactiveSinceMs,
+  }));
+  let ambiguous = false;
+  const runtime = createTelegramInactiveThreadCleanupReviewRuntime({
+    getProfileName: () => "work",
+    listBindings: () => ambiguous ? [...bindings, bindings[0]!] : bindings,
+    getProtection(entry) {
+      if (entry.slot === "F") throw new Error("private journal path");
+      return {
+        liveOwner: entry.slot === "A" ? "protected" : entry.slot ? "clear" : "unknown",
+        acceptedWork: entry.slot === "B" ? "protected" : "clear",
+        deliveryAuthority: entry.slot === "C" ? "protected" : "clear",
+      };
+    },
+    listReservations: () => [{ target: bindings[3]!.target }],
+    listPendingProvisions: () => [], listPendingCleanups: () => [],
+    getWorkStore: () => assert.fail("a diagnostic is not deletion authority"),
+    async runWorkspaceOperation(_input, operation) { return operation(); },
+  });
+  assert.deepEqual(await runtime.review(), { count: 0, blockedLetters: [
+    { slot: "A", reason: "live-owner" }, { slot: "B", reason: "accepted-work" },
+    { slot: "C", reason: "delivery-in-progress" }, { slot: "D", reason: "pending-thread-operation" },
+    { slot: "E", reason: "inactivity-unproven" }, { slot: "F", reason: "evidence-uncertain" },
+  ] });
+  ambiguous = true;
+  assert.deepEqual(await runtime.review(), { count: 0, blockedLetters:
+    [..."ABCDEF"].map((slot) => ({ slot, reason: "evidence-uncertain" })),
+  });
 });
 
 test("Cleanup permit runtime revalidates after fence and retains commit-ready state", async () => {

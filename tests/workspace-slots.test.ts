@@ -152,12 +152,12 @@ function mixedLeader() {
   return { bindingKey: "/repo/leader" };
 }
 
-function liveCandidate(
+function prunedCandidate(
   candidate: TelegramWorkspaceDetachedSlotCandidate,
-  patch: Partial<Extract<TelegramWorkspaceMixedSlotCandidate, { kind: "live-follower" }>> = {},
+  patch: Partial<Extract<TelegramWorkspaceMixedSlotCandidate, { kind: "pruned-follower" }>> = {},
 ): TelegramWorkspaceMixedSlotCandidate {
   return {
-    kind: "live-follower",
+    kind: "pruned-follower",
     bindingKey: candidate.bindingKey,
     slot: candidate.slot,
     target: candidate.target,
@@ -167,16 +167,16 @@ function liveCandidate(
   };
 }
 
-test("Nonresponding oldest live follower wins on leader-recorded use while protected custody does not", () => {
+test("Nonresponding oldest pruned follower wins on leader-recorded use while protected custody does not", () => {
   const nowMs = 10_000;
   const candidates = mixedProfile().map((candidate): TelegramWorkspaceMixedSlotCandidate => {
     switch (candidate.slot) {
       case "a":
-        return liveCandidate(candidate, { inactiveSinceMs: 100 });
+        return prunedCandidate(candidate, { inactiveSinceMs: 100 });
       case "b":
-        return liveCandidate(candidate, { inactiveSinceMs: 50, protection: "protected" });
+        return prunedCandidate(candidate, { inactiveSinceMs: 50, protection: "protected" });
       case "c":
-        return liveCandidate(candidate, { inactiveSinceMs: 60, protection: "unknown" });
+        return prunedCandidate(candidate, { inactiveSinceMs: 60, protection: "unknown" });
       default:
         return candidate;
     }
@@ -184,7 +184,7 @@ test("Nonresponding oldest live follower wins on leader-recorded use while prote
   assert.deepEqual(selectTelegramWorkspaceMixedSlot({
     candidates, reservedSlots: [], leader: mixedLeader(), nowMs,
   }), {
-    kind: "live-follower",
+    kind: "pruned-follower",
     bindingKey: "/repo/a",
     slot: "a",
     target: { chatId: 100, threadId: 1 },
@@ -192,11 +192,27 @@ test("Nonresponding oldest live follower wins on leader-recorded use while prote
   });
 });
 
+test("Pressure deferral affects only otherwise eligible detached victims at saturation", () => {
+  const candidates = mixedProfile().map((candidate) => ({ ...candidate, pressureDeferred: true }));
+  const input = { reservedSlots: [], leader: mixedLeader(), nowMs: 10_000 };
+  const deferred = { kind: "blocked", reason: "recent-activity" };
+  assert.deepEqual(planTelegramWorkspaceSlotAllocation({ ...input, bindings: candidates }), deferred);
+  assert.deepEqual(selectTelegramWorkspaceMixedSlot({ ...input, candidates }), deferred);
+  assert.deepEqual(selectTelegramWorkspaceMixedSlot({ ...input, candidates: candidates.slice(0, -1) }),
+    { kind: "free", slot: "z" });
+  const live = prunedCandidate(candidates[1]);
+  assert.equal(selectTelegramWorkspaceMixedSlot({ ...input, candidates: [candidates[0], live, ...candidates.slice(2)] }).kind,
+    "pruned-follower");
+  const protectedCandidates = candidates.map((candidate) => ({ ...candidate, protection: "unknown" as const }));
+  assert.deepEqual(selectTelegramWorkspaceMixedSlot({ ...input, candidates: protectedCandidates }),
+    { kind: "blocked", reason: "protected-capacity" });
+});
+
 test("Older connected follower beats newer detached and older detached wins the reverse", () => {
   const nowMs = 10_000;
   const connectedOlder = mixedProfile().map((candidate): TelegramWorkspaceMixedSlotCandidate => {
     if (candidate.slot === "c")
-      return liveCandidate(candidate, { inactiveSinceMs: 1_000 });
+      return prunedCandidate(candidate, { inactiveSinceMs: 1_000 });
     if (candidate.slot === "b" || candidate.slot === "d")
       return { ...candidate, inactiveSinceMs: candidate.slot === "b" ? 2_000 : 2_100 };
     return candidate;
@@ -204,7 +220,7 @@ test("Older connected follower beats newer detached and older detached wins the 
   assert.deepEqual(selectTelegramWorkspaceMixedSlot({
     candidates: connectedOlder, reservedSlots: [], leader: mixedLeader(), nowMs,
   }), {
-    kind: "live-follower",
+    kind: "pruned-follower",
     bindingKey: "/repo/c",
     slot: "c",
     target: { chatId: 100, threadId: 3 },
@@ -213,7 +229,7 @@ test("Older connected follower beats newer detached and older detached wins the 
 
   const detachedOlder = mixedProfile().map((candidate): TelegramWorkspaceMixedSlotCandidate => {
     if (candidate.slot === "c")
-      return liveCandidate(candidate, { inactiveSinceMs: 2_000 });
+      return prunedCandidate(candidate, { inactiveSinceMs: 2_000 });
     if (candidate.slot === "b" || candidate.slot === "d")
       return { ...candidate, inactiveSinceMs: candidate.slot === "b" ? 1_000 : 1_100 };
     return candidate;
@@ -239,21 +255,21 @@ test("Equal leader-observed inactivity follows the shared comparator with no cla
     ) <= 0
       ? keys[0]
       : keys[1];
-  for (const winnerKind of ["live-follower", "detached"] as const) {
+  for (const winnerKind of ["pruned-follower", "detached"] as const) {
     const candidates = mixedProfile().map((candidate): TelegramWorkspaceMixedSlotCandidate => {
       if (candidate.slot !== "b" && candidate.slot !== "c")
         return { ...candidate, protection: "protected" };
-      const isWinner = candidate.slot === (winnerKind === "live-follower" ? "c" : "b");
+      const isWinner = candidate.slot === (winnerKind === "pruned-follower" ? "c" : "b");
       const bindingKey = isWinner ? winner : winner === keys[0] ? keys[1] : keys[0];
-      return winnerKind === "live-follower"
-        ? liveCandidate(candidate, { bindingKey, inactiveSinceMs: 5_000 })
+      return winnerKind === "pruned-follower"
+        ? prunedCandidate(candidate, { bindingKey, inactiveSinceMs: 5_000 })
         : { ...candidate, bindingKey, inactiveSinceMs: 5_000 };
     });
     const result = selectTelegramWorkspaceMixedSlot({
       candidates, reservedSlots: [], leader: mixedLeader(), nowMs,
     });
     assert.equal(result.kind, winnerKind);
-    if (result.kind === "detached" || result.kind === "live-follower")
+    if (result.kind === "detached" || result.kind === "pruned-follower")
       assert.equal(result.bindingKey, winner);
   }
 });
@@ -278,7 +294,7 @@ test("Leader binding or target is categorically excluded even when oldest", () =
       const candidates = mixedProfile().map((candidate): TelegramWorkspaceMixedSlotCandidate =>
         candidate.slot === "a"
           ? liveLeader
-            ? liveCandidate(candidate, { ...leaderPatch, inactiveSinceMs: 0 })
+            ? prunedCandidate(candidate, { ...leaderPatch, inactiveSinceMs: 0 })
             : { ...candidate, ...leaderPatch, inactiveSinceMs: 0 }
           : candidate.slot === "z"
             ? { ...candidate, inactiveSinceMs: 500 }
@@ -307,12 +323,12 @@ test("Mixed selector preserves free slots and excludes reserved, protected/unkno
       case "b": return { ...candidate, protection: "unknown", inactiveSinceMs: 0 };
       case "c": return { ...candidate, inactiveSinceMs: 0 };
       case "d": return { ...candidate, inactiveSinceMs: nowMs + 1 };
-      case "e": return liveCandidate(candidate, { protection: "protected", inactiveSinceMs: 0 });
-      case "f": return liveCandidate(candidate, { protection: "unknown", inactiveSinceMs: 0 });
-      case "g": return liveCandidate(candidate, { inactiveSinceMs: undefined });
-      case "h": return liveCandidate(candidate, { inactiveSinceMs: Number.NaN });
-      case "i": return liveCandidate(candidate, { inactiveSinceMs: nowMs + 1 });
-      case "j": return liveCandidate(candidate, { inactiveSinceMs: -1 });
+      case "e": return prunedCandidate(candidate, { protection: "protected", inactiveSinceMs: 0 });
+      case "f": return prunedCandidate(candidate, { protection: "unknown", inactiveSinceMs: 0 });
+      case "g": return prunedCandidate(candidate, { inactiveSinceMs: undefined });
+      case "h": return prunedCandidate(candidate, { inactiveSinceMs: Number.NaN });
+      case "i": return prunedCandidate(candidate, { inactiveSinceMs: nowMs + 1 });
+      case "j": return prunedCandidate(candidate, { inactiveSinceMs: -1 });
       case "l": return { ...candidate, inactiveSinceMs: 600 };
       default: return candidate;
     }

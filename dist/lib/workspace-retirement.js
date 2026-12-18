@@ -5,12 +5,14 @@
  * successor recovery, and fenced one-shot deletion before durable slot reuse.
  */
 import { isDeepStrictEqual } from "node:util";
+import { resolveTelegramSessionJournalPath } from "./paths.js";
+import { isTelegramSessionRecipientMissing, } from "./journal.js";
 import { areTelegramTargetsEqual as sameTarget, } from "./target.js";
 import { getTelegramApiErrorRequestTarget, isTelegramApiRequestRejected, } from "./telegram-api.js";
 import { isTelegramTopicDeletedErrorMessage, isTelegramTopicDeletionConfirmed, } from "./thread-reconciler.js";
 import { getTelegramThreadOwnerFromProfileKey, getTelegramThreadOwnerKey, } from "./threads.js";
 import { createTelegramWorkspaceAdmissionOperationId, isTelegramWorkspaceRetirementFence, runWithTelegramWorkspaceAdmissionsAsync, } from "./workspace-admission.js";
-import { compareTelegramWorkspaceEligibleVictims, planTelegramWorkspaceSlotAllocation, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
+import { compareTelegramWorkspaceEligibleVictims, TELEGRAM_WORKSPACE_INACTIVITY_MS, planTelegramWorkspaceSlotAllocation, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
 export function createTelegramWorkspaceOperationGate() {
     let tail = Promise.resolve();
     return {
@@ -65,6 +67,10 @@ export function captureTelegramWorkspaceJournalProtectionSources(input) {
             const binding = resolve();
             if (!binding)
                 return { kind: "unknown", scope };
+            if (scope.kind === "binding" && scope.sessionId !== undefined && binding.recoveryKey && input.namespace &&
+                isTelegramSessionRecipientMissing(input.namespace, scope.sessionId, scope.journalBindingKey, binding.recoveryKey)) {
+                return { kind: "missing-session", scope };
+            }
             const read = binding.readForProtection ?? binding.journal.read;
             const snapshot = input.withJournalReference
                 ? input.withJournalReference(binding, read)
@@ -241,7 +247,8 @@ function resolveAcceptedWorkProtectionWithCache(input, targetCache, resolveHando
             source.scope.bindingKey === input.binding.bindingKey;
         if (!relevant)
             continue;
-        if (source.kind === "unknown") {
+        if (source.kind !== "available") {
+            // A missing file is not an empty journal. Only pressure pruning may retire its metadata.
             unknown = true;
             continue;
         }
@@ -282,17 +289,24 @@ function selectTelegramWorkspaceJournalPrune(input) {
             ],
         ]
         : []));
+    const canPruneMissingSession = input.binding.inactiveSinceMs !== undefined &&
+        input.binding.journalBindingsComplete === true;
     if (!input.capture.complete ||
         shared.length !== 1 ||
         shared[0]?.kind !== "available" ||
         bindingSources.length !== expected.length ||
         sourceByAddress.size !== expected.length ||
-        expected.some((key) => sourceByAddress.get(key)?.kind !== "available")) {
+        expected.some((key) => {
+            const source = sourceByAddress.get(key);
+            return source?.kind !== "available" && !(canPruneMissingSession && source?.kind === "missing-session" &&
+                source.scope.kind === "binding" && source.scope.sessionId !== undefined);
+        })) {
         return { kind: "blocked", reason: "incomplete-evidence" };
     }
     const empty = new Set(expected.filter((key) => {
         const source = sourceByAddress.get(key);
-        return source?.kind === "available" && source.entries.length === 0;
+        return source?.kind === "missing-session" ||
+            (source?.kind === "available" && source.entries.length === 0);
     }));
     const emptyWriterKeys = new Set([
         ...keys.filter((key) => empty.has(address(key))),
@@ -301,6 +315,9 @@ function selectTelegramWorkspaceJournalPrune(input) {
             .map((source) => source.recipientBindingKey),
     ]);
     const quiescent = new Set([...emptyWriterKeys].filter((key) => input.getJournalWriterProtection(key) === "clear"));
+    if (sessions.some(source => sourceByAddress.get(address(source.recipientBindingKey, source.sessionId))?.kind === "missing-session" &&
+        !quiescent.has(source.recipientBindingKey)))
+        return { kind: "blocked", reason: "writer-not-quiescent" };
     const removedKeys = keys.filter((key) => empty.has(address(key)) && quiescent.has(key));
     const removedSources = sessions.filter((source) => empty.has(address(source.recipientBindingKey, source.sessionId)) &&
         quiescent.has(source.recipientBindingKey));
@@ -486,6 +503,7 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
             binding: candidate,
             resolveLeader: deps.resolveLeaderJournal,
             createFollowerResolver: deps.createFollowerJournalResolver,
+            ...(namespace ? { namespace } : {}),
             ...(deps.createSessionJournalResolver
                 ? { createSessionResolver: deps.createSessionJournalResolver }
                 : {}),
@@ -569,7 +587,7 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
             unknown = true;
         return unknown ? "unknown" : "clear";
     };
-    const captureOne = function (binding) {
+    const captureOne = function (binding, coldDetach = false) {
         return captureTelegramWorkspaceExternalProtectionWithCache({
             binding,
             getLiveOwnerProtection(candidate) {
@@ -592,7 +610,14 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
                 }
                 return { targets, complete };
             },
-            captureJournalSources,
+            captureJournalSources: coldDetach ? (candidate) => {
+                const capture = captureJournalSources(candidate);
+                // Detachment keeps every reference. Only the subsequent pressure CAS may
+                // forget a missing family; writer, local work and delivery checks still apply.
+                if (!capture.complete || candidate.journalBindingsComplete !== true)
+                    return capture;
+                return { ...capture, sources: capture.sources.filter(source => source.kind !== "missing-session") };
+            } : captureJournalSources,
             ...(deps.getDeliveryAuthorityProtection
                 ? {
                     getDeliveryAuthorityProtection: deps.getDeliveryAuthorityProtection,
@@ -603,7 +628,8 @@ export function createTelegramWorkspaceProtectionObserver(deps) {
             : createHandoffTargetResolver());
     };
     return {
-        capture: Object.assign(captureOne, {
+        capture: Object.assign((binding) => captureOne(binding), {
+            captureForColdDetach: (binding) => captureOne(binding, true),
             withSnapshot,
             getPrunedWriterProtection(binding, writer) {
                 if (binding.eviction || binding.inactiveSinceMs !== undefined)
@@ -1129,7 +1155,20 @@ function matchesTelegramWorkspaceRetirementExpectedVictim(expected, victim) {
         expected.slot.toLowerCase() === victim.slot.toLowerCase() &&
         sameTarget(expected.target, victim.target));
 }
-/** Detachment proves eligibility; it does not refresh genuine slot-use history. */
+export function canResetPressureJournal(listBindings, listFollowers, getProfileName, path) {
+    const profile = getProfileName();
+    const owners = listBindings().filter(binding => binding.journalSources?.some(source => resolveTelegramSessionJournalPath(source.sessionId, source.recipientBindingKey, undefined, profile) === path));
+    const binding = owners.length === 1 ? owners[0] : undefined;
+    const now = Date.now();
+    return !!binding?.slot && binding.journalBindingsComplete === true &&
+        isTelegramWorkspaceDetachedPressureAgeMet(getTelegramWorkspaceDetachedVictimRankMs(binding, now), now) &&
+        !listFollowers().some(row => row.slot === binding.slot);
+}
+export function isTelegramWorkspaceDetachedPressureAgeMet(signalMs, nowMs) {
+    return signalMs !== undefined && Number.isFinite(signalMs) && signalMs >= 0 &&
+        Number.isFinite(nowMs) && nowMs - signalMs >= TELEGRAM_WORKSPACE_INACTIVITY_MS;
+}
+/** Detachment does not refresh genuine slot-use history. */
 export function getTelegramWorkspaceDetachedVictimRankMs(binding, nowMs) {
     const inactive = binding.inactiveSinceMs;
     if (inactive === undefined || !Number.isFinite(inactive) || inactive < 0 || inactive > nowMs)
@@ -1151,6 +1190,7 @@ function planDetachedWorkspaceSlotAllocation(snapshot, bindings) {
             return {
                 ...entry,
                 inactiveSinceMs: getTelegramWorkspaceDetachedVictimRankMs(binding, snapshot.nowMs),
+                pressureDeferred: !isTelegramWorkspaceDetachedPressureAgeMet(getTelegramWorkspaceDetachedVictimRankMs(binding, snapshot.nowMs), snapshot.nowMs),
             };
         }),
     });
@@ -1242,7 +1282,9 @@ export async function prepareTelegramWorkspaceRetirement(deps) {
         expectedRetirement: intent,
     })
         .bindings.find((candidate) => candidate.bindingKey === binding.bindingKey);
-    if (rechecked?.protection !== "eligible" || !isCurrent()) {
+    if (rechecked?.protection !== "eligible" ||
+        rechecked.inactiveSinceMs !== binding.inactiveSinceMs ||
+        !isTelegramWorkspaceDetachedPressureAgeMet(selected.inactiveSinceMs, getNowMs()) || !isCurrent()) {
         deps.store.removeWorkspaceRetirementIntent(intent);
         if (!isCurrent())
             throw new Error("Telegram Workspace retirement lost leader authority.");
@@ -1461,6 +1503,9 @@ export function createTelegramWorkspaceSlotRotation(input) {
                 if (result.kind !== "retired" &&
                     result.kind !== "not-needed" &&
                     result.kind !== "cancelled") {
+                    if (result.reason === "recent-activity") {
+                        throw new Error(`Telegram Workspace slots A-Z are full; retry after ${TELEGRAM_WORKSPACE_INACTIVITY_MS / 1000} seconds without activity on an eligible slot.`);
+                    }
                     throw new Error(`Telegram Workspace slots A-Z are unavailable; rotation blocked (${result.reason}).`);
                 }
                 if (result.kind === "retired") {
@@ -1512,11 +1557,11 @@ export function createTelegramWorkspaceSlotRotation(input) {
                         catch { /* Diagnostics do not authorize retirement. */ }
                     }
                 }
-                if (input.selectAndRevokeLiveVictim) {
+                if (input.selectAndRevokePrunedWriter) {
                     if (!isCurrent())
                         throw new Error("Telegram Workspace rotation lost leader authority.");
                     // Revocation acquires its own admission and shared gate.
-                    const victim = await input.selectAndRevokeLiveVictim(isCurrent);
+                    const victim = await input.selectAndRevokePrunedWriter(isCurrent);
                     if (!isCurrent())
                         throw new Error("Telegram Workspace rotation lost leader authority.");
                     if (victim) {
@@ -1543,9 +1588,7 @@ export function createTelegramWorkspaceSlotRotation(input) {
                             }, bindings);
                             if (allocation.kind === "free" ||
                                 (allocation.kind === "blocked" &&
-                                    allocation.reason !== "protected-capacity"))
-                                return [];
-                            if (allocation.kind === "reclaim" && !input.pruneJournalEvidence)
+                                    allocation.reason === "invalid-state"))
                                 return [];
                             const captureJournalSources = input.getExternalProtection.captureJournalSources;
                             const getJournalWriterProtection = input.getExternalProtection.getJournalWriterProtection;
@@ -1570,7 +1613,7 @@ export function createTelegramWorkspaceSlotRotation(input) {
                             const ordered = bindings.flatMap((binding) => {
                                 const inactiveSinceMs = getTelegramWorkspaceDetachedVictimRankMs(binding, nowMs);
                                 return binding.slot && inactiveSinceMs !== undefined &&
-                                    (allocation.kind !== "reclaim" || binding.bindingKey === allocation.candidate.bindingKey)
+                                    isTelegramWorkspaceDetachedPressureAgeMet(inactiveSinceMs, nowMs)
                                     ? [{ binding, bindingKey: binding.bindingKey, inactiveSinceMs }]
                                     : [];
                             }).sort(compareTelegramWorkspaceEligibleVictims);
@@ -1620,6 +1663,9 @@ export function createTelegramWorkspaceSlotRotation(input) {
                                 })();
                                 if (needsPrune || needsReclaim)
                                     selected.push({ binding, prune: needsPrune, reclaim: needsReclaim });
+                                // Recover older slots first, but never touch a younger one past a ready victim.
+                                if (allocation.kind === "reclaim" && binding.bindingKey === allocation.candidate.bindingKey)
+                                    break;
                             }
                             return selected;
                         });

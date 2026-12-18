@@ -15,7 +15,7 @@ import * as ThreadReconciler from "./thread-reconciler.ts";
 import * as Threads from "./threads.ts";
 import { type TelegramWorkspaceAdmissionLedger } from "./workspace-admission.ts";
 import { type TelegramWorkspaceCapacityRunner, type TelegramWorkspaceOperationRunner, type TelegramWorkspaceSlotRotationPorts, type TelegramWorkspaceProtectionObserver } from "./workspace-retirement.ts";
-export declare const TELEGRAM_BUS_FOLLOWER_STALE_AFTER_MS = 15000;
+export declare const TELEGRAM_BUS_FOLLOWER_STALE_AFTER_MS = 24000;
 export type TelegramBusWorkspaceAdmissionRunner = TelegramWorkspaceOperationRunner;
 export interface TelegramBusLeaderRuntime<TContext> {
     runWorkspaceOperation?: TelegramBusWorkspaceAdmissionRunner;
@@ -174,6 +174,8 @@ export interface TelegramBusFollowerConnectionRevocationInput {
     binding: Threads.TelegramWorkspaceThreadBinding;
     /** Exact current registry registration; a replacement generation is never revoked. */
     registration: TelegramBusFollowerConnectionRevocationRegistration;
+    /** Effective activity timestamp used by the pressure selector. */
+    selectedActivityMs?: number;
     /** True only while the caller still owns the exact gate, admission and request scope. */
     isCurrent: () => boolean;
 }
@@ -204,7 +206,7 @@ export interface TelegramBusFollowerConnectionRevocationDeps {
     topicTargetStore: Threads.TelegramTopicTargetStore;
     getCurrentLeaderEpoch: () => number | string | undefined;
     /** Exact, non-routing observation from this leader's prune lifetime. */
-    prunedRegistration?: TelegramBusPrunedFollowerObservation;
+    prunedRegistration: TelegramBusPrunedFollowerObservation;
     /**
      * Required independent proof that the exact binding has no accepted, queued,
      * retained or in-flight work. Only literal true permits revocation; silence,
@@ -383,5 +385,6 @@ export declare function createTelegramBusArtifactAuthorityCapture(deps: Telegram
 export declare function createTelegramBusLeaderEnvelopeHandler(deps: TelegramBusLeaderEnvelopeHandlerDeps): (envelope: TelegramBusEnvelope) => Promise<TelegramBusEnvelope> | TelegramBusEnvelope;
 export declare function createTelegramBusLeaderRuntime<TContext>(deps: TelegramBusLeaderRuntimeDeps<TContext>): TelegramBusLeaderRuntime<TContext> & {
     getPrunedFollower: (instanceId: string) => TelegramBusPrunedFollowerObservation | undefined;
+    canDetachColdOwners: () => boolean;
 };
 export {};

@@ -3397,7 +3397,6 @@ export function createTelegramBusFollowerRegistry(): TelegramBusFollowerRegistry
     },
     register: (registration) => {
       membership = {};
-      const existing = followers.get(registration.instanceId);
       for (const [instanceId, follower] of followers.entries()) {
         if (instanceId === registration.instanceId) continue;
         if (hasTelegramBusFollowerIdentityOverlap(registration, follower))
@@ -3415,8 +3414,7 @@ export function createTelegramBusFollowerRegistry(): TelegramBusFollowerRegistry
               },
             }
           : {}),
-        lastHeartbeatMs:
-          existing?.lastHeartbeatMs ?? registration.connectedAtMs,
+        lastHeartbeatMs: registration.connectedAtMs,
       };
       followers.set(registration.instanceId, next);
       for (const observation of observations) {
@@ -3488,7 +3486,7 @@ export function createTelegramBusFollowerRegistry(): TelegramBusFollowerRegistry
     pruneStale: (nowMs, staleAfterMs) => {
       const removed: TelegramBusFollowerView[] = [];
       for (const [instanceId, follower] of followers.entries()) {
-        if (nowMs - follower.lastHeartbeatMs <= staleAfterMs) continue;
+        if (nowMs - follower.lastHeartbeatMs < staleAfterMs) continue;
         followers.delete(instanceId);
         removed.push(clone(follower));
       }

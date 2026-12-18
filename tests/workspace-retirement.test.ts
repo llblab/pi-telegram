@@ -154,16 +154,17 @@ test("Pressure recovery resets only a broken v1 recipient tail before fresh prot
     journal.appendBatch([{ update_id: 1 }]);
     journal.appendBatch([{ update_id: 2 }]);
     const tail = join(path + ".segments", "0000000000000001.json");
-    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true), false);
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => true), false);
     assert.equal(journal.read().entries.length, 2);
     await writeFile(tail, "");
     assert.throws(() => inspectTelegramSessionJournalNamespace(input));
-    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => false), false);
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => false, () => true), false);
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => false), false);
     assert.equal(await readFile(tail, "utf8"), "");
-    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true), true);
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => true), true);
     assert.equal(inspectTelegramSessionJournalNamespace(input).sources.length, 2);
     assert.deepEqual(journal.read().entries, []);
-    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true), false);
+    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => true), false);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -1045,34 +1046,46 @@ test("Successor leader adopts only the exact protected intent and persistence fa
   }
 });
 
-test("Explicit lifecycle prepares and executes one pressure retirement", async () => {
+test("Explicit pressure respects the last-signal boundary across repeated allocations", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-lifecycle-"));
   try {
     const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
     const admission = createRetirementAdmission(join(dir, "admission.json"));
-    for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-    const binding = store.getWorkspaceBinding("/repo/0")!;
-    let gates = 0;
-    let deletions = 0;
+    for (let index = 1; index < 26; index++) addBinding(store, index, 100);
+    let nowMs = 60_099;
+    const deletes: number[] = [];
     const run = () => runTelegramWorkspaceRetirementLifecycle({
-      store, getExternalProtection: clearExternalProtection,
+      store, getExternalProtection: (binding) => binding.slot === "A"
+        ? clearExternalProtection() : protectedEvidence(),
       getLeaderEpoch: () => 1, getProfileKey: () => "default",
-      getNowMs: () => 1000,
-      runExclusive: async <T>(operation: () => Promise<T>) => { gates++; return operation(); },
+      getNowMs: () => nowMs,
+      runExclusive: async (operation) => operation(),
       admission,
       async deleteForumTopic(permit, body, options) {
-        deletions++;
         assert.equal(permit.slot, "A");
-        assert.deepEqual(body, { chat_id: 7, message_thread_id: 40 });
         assert.deepEqual(options, { maxAttempts: 1 });
+        deletes.push(body.message_thread_id);
       },
     });
-    assert.deepEqual(await run(), { kind: "retired", bindingKey: binding.bindingKey, slot: "A" });
-    assert.equal(gates, 1);
-    assert.equal(deletions, 1);
-    assert.deepEqual(await run(), { kind: "not-needed", reason: "free-capacity" });
-    assert.equal(gates, 1);
-    assert.equal(deletions, 1);
+    for (const threadId of [40, 80]) {
+      assert.deepEqual(await run(), { kind: "not-needed", reason: "free-capacity" });
+      const inactiveSinceMs = nowMs - 23_999;
+      const binding = {
+        ...createTelegramWorkspaceBindingIdentity("/repo/0", 0)!,
+        target: { chatId: 7, threadId }, slot: "A", threadName: "Workspace0",
+        inactiveSinceMs: nowMs, lastMeaningfulUseAtMs: inactiveSinceMs, updatedAtMs: nowMs,
+      };
+      assert.ok(store.upsertWorkspaceBinding(binding));
+      const before = deletes.length;
+      assert.deepEqual(await run(), {
+        kind: "blocked", stage: "preparation", reason: "recent-activity",
+      });
+      assert.equal(deletes.length, before);
+      assert.equal(store.listWorkspaceRetirementIntents().length, 0);
+      nowMs++;
+      assert.deepEqual(await run(), { kind: "retired", bindingKey: binding.bindingKey, slot: "A" });
+    }
+    assert.deepEqual(deletes, [40, 80]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1187,7 +1200,8 @@ test("Pressure rotation reclaims exact queued custody only after native dead-own
   }
 });
 
-for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "epoch-loss", "no-pressure"] as const) {
+for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "epoch-loss", "no-pressure",
+  "missing-folder", "missing-file", "missing-late-write", "missing-with-pending", "missing-live-writer", "missing-unknown-writer", "missing-incomplete", "missing-ambiguous"] as const) {
   test(`Pressure metadata pruning uses the shared native observer without deletion grants (${scenario})`, { skip: process.platform === "win32", timeout: 15_000 }, async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-pressure-metadata-")));
     try {
@@ -1196,7 +1210,7 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       for (let i = 0; i < (scenario === "no-pressure" ? 25 : 26); i++) addBinding(store, i, i + 1);
       const initial = store.getWorkspaceBinding("/repo/0")!, key = "manual:metadata-fixture";
       const addresses = ["old", "new"].map(sessionId => ({ sessionId, recipientBindingKey: key }));
-      assert.ok(store.commitWorkspaceJournalEvidence(initial, [], true, []));
+      if (scenario !== "missing-incomplete") assert.ok(store.commitWorkspaceJournalEvidence(initial, [], true, []));
       store.upsertWorkspaceBinding({ ...initial, journalSources: addresses }); await store.persist();
       // Slotless means no letter to free, so its journal evidence is never a capacity candidate.
       store.upsertWorkspaceBinding({
@@ -1204,24 +1218,33 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
         target: { chatId: 7, threadId: 999 }, inactiveSinceMs: 1, updatedAtMs: 2, journalSources: addresses,
       });
       await store.persist();
-      const token = "7:metadata-fixture", botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: token });
+      const token = "7:metadata-fixture", botId = scenario === "missing-file" ? 7 : undefined;
+      const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: token, botId });
       const recoveryOwner = { instanceId: "leader", processId: process.pid, processBirthId: `${process.pid}:leader`, sessionGeneration: 2 };
       const deadOwner = { instanceId: "dead", processId: process.pid + 1_000_000, processBirthId: `${process.pid + 1_000_000}:dead`, sessionGeneration: 1 };
       const pollingPath = resolveTelegramSessionPollingJournalPath("host", dir, "work");
       const paths = [pollingPath, ...addresses.map(source => resolveTelegramSessionJournalPath(source.sessionId, key, dir, "work"))];
+      const missing = scenario.startsWith("missing-");
+      const reclaimedSlot = scenario === "queued" || scenario === "missing-folder" || scenario === "missing-file";
       const journals = paths.map((path, i) => {
         const journal = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity, queueRuntimeIdentity: deadOwner });
         journal.appendBatch([{ update_id: i === 2 ? 44 : i + 1, message: { message_id: i + 1, chat: { id: 7, type: "private" },
           from: { id: 7, is_bot: false }, message_thread_id: initial.target.threadId, text: "isolated metadata fixture" } }]);
-        if (i !== 2 || scenario === "delivery-protected") journal.removeCompleted([i === 2 ? 44 : i + 1]);
-        else if (scenario !== "pending" && scenario !== "epoch-loss") journal.markQueued({ queueKind: "prompt", receiptId: "held", sourceUpdateIds: [44], owner: deadOwner });
+        if (i !== 2 || scenario === "delivery-protected" || (missing && scenario !== "missing-with-pending")) journal.removeCompleted([i === 2 ? 44 : i + 1]);
+        else if (scenario !== "pending" && scenario !== "epoch-loss" && !missing) journal.markQueued({ queueKind: "prompt", receiptId: "held", sourceUpdateIds: [44], owner: deadOwner });
         return journal;
       });
       if (scenario === "corrupt") await writeFile(paths[2]!, "{broken");
-      const oldImage = await readFile(paths[1]!);
+      const oldImage = missing ? undefined : await readFile(paths[1]!);
+      if (missing) {
+        await rm(dirname(paths[1]!), { recursive: true });
+        if (scenario === "missing-file") await mkdir(dirname(paths[1]!));
+        // A partial family is ambiguous, not evidence of absence.
+        if (scenario === "missing-ambiguous") await mkdir(`${paths[1]!}.segments`, { recursive: true });
+      }
       const references = createTelegramUpdateJournalReferenceRegistry();
       const bindings = createTelegramUpdateJournalBindingRuntime({
-        base: { getProfileName: () => "work", getBotToken: () => token, getBotId: () => 7,
+        base: { getProfileName: () => "work", getBotToken: () => token, getBotId: () => botId,
           getQueueRuntimeIdentity: () => recoveryOwner, getWorkspaceAdmission: () => admission,
           withSourceSerialization(operation) { return operation(); } },
         getLeaderJournalPath: () => pollingPath, getRuntimeDir: () => resolveTelegramTempDir(dir),
@@ -1242,7 +1265,8 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
         getActiveTurnTarget: () => undefined, getQueuedItems: () => [],
         resolveLeaderJournal: bindings.resolveLeader, createFollowerJournalResolver: bindings.createLegacyRecipientResolver,
         createSessionJournalResolver: bindings.createRecipientResolver, createJournalPathResolver: bindings.createPathResolver,
-        getJournalWriterProtection: () => "clear", getDeliveryAuthorityProtection: () => scenario === "delivery-protected" ? "protected" : "clear",
+        getJournalWriterProtection: () => scenario === "missing-live-writer" ? "protected" : scenario === "missing-unknown-writer" ? "unknown" : "clear",
+        getDeliveryAuthorityProtection: () => scenario === "delivery-protected" ? "protected" : "clear",
         inspectJournalNamespace() {
           if (observingPrune) { captures++; assert.equal(inGate, true); assert.equal(admission.read().leases.length, 1); }
           return inspectTelegramSessionJournalNamespace({ directory: resolveTelegramTempDir(dir), profile: "work", pollingPath, botIdentity,
@@ -1273,7 +1297,9 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       const rotation = createTelegramWorkspaceSlotRotation({ store, getAdmission: () => admission, getLeaderEpoch: () => epoch,
         runExclusive: gate, getExternalProtection: observer.capture, recordEvent() {},
         async pruneJournalEvidence(binding, isCurrent) {
-          prunes++; observingPrune = true; try { return await prune(binding, isCurrent); } finally { observingPrune = false; }
+          prunes++;
+          if (scenario === "missing-late-write") journals[1]!.appendBatch([{ update_id: 99 }]);
+          observingPrune = true; try { return await prune(binding, isCurrent); } finally { observingPrune = false; }
         },
         async reclaimDeadOwnerQueuedWork(binding, isCurrent) {
           reclaimed++;
@@ -1288,28 +1314,42 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
         if (!claim) throw new TelegramWorkspaceSlotUnavailableError();
         allocations++; return claim.slot;
       });
-      if (scenario === "queued" || scenario === "no-pressure") assert.equal(await attempt(), scenario === "queued" ? "A" : "Z");
+      if (missing) {
+        const cold = { ...store.getWorkspaceBinding("/repo/0")!, inactiveSinceMs: undefined };
+        const evidence = observer.capture.captureForColdDetach!(cold);
+        if (scenario === "missing-file") assert.deepEqual(evidence, clearExternalProtection());
+        if (scenario === "missing-live-writer" || scenario === "missing-unknown-writer")
+          assert.notEqual(evidence.liveOwner, "clear");
+      }
+      if (missing) assert.notEqual(observer.capture(store.getWorkspaceBinding("/repo/0")!).acceptedWork, "clear",
+        "ordinary read-only protection does not clear a missing source");
+      if (reclaimedSlot || scenario === "no-pressure") assert.equal(await attempt(), reclaimedSlot ? "A" : "Z");
       else if (scenario === "epoch-loss") await assert.rejects(attempt(), /lost leader authority/);
       else await assert.rejects(attempt(), /rotation blocked \(protected-capacity\)/);
-      const expectedPrunes = scenario === "no-pressure" || scenario === "corrupt" ? 0 : 1;
+      const expectedPrunes = !missing
+        ? Number(scenario !== "no-pressure" && scenario !== "corrupt")
+        : Number(reclaimedSlot || scenario === "missing-with-pending" || scenario === "missing-late-write");
       assert.equal(prunes, expectedPrunes); assert.equal(captures, prunes);
-      assert.equal(deletions, scenario === "queued" ? 1 : 0);
-      assert.equal(allocations, scenario === "queued" || scenario === "no-pressure" ? 1 : 0);
+      assert.equal(deletions, Number(reclaimedSlot));
+      assert.equal(allocations, Number(reclaimedSlot || scenario === "no-pressure"));
       assert.equal(reclaimed, scenario === "queued" ? 1 : 0,
         "only supported dead-owner custody reaches fresh reclamation admission");
       const cold = createTelegramTopicTargetStore({ path: join(dir, "state.json") }); await cold.load();
       assert.deepEqual(cold.listWorkspaceBindings().find(binding => binding.cwd === "/repo/slotless")?.journalSources, addresses,
         "Slotless evidence never becomes a retirement candidate");
-      if (scenario === "queued") assert.equal(cold.getWorkspaceBinding("/repo/0"), undefined);
+      if (reclaimedSlot) assert.equal(cold.getWorkspaceBinding("/repo/0"), undefined);
       else if (scenario !== "no-pressure") {
         assert.equal(cold.getWorkspaceBinding("/repo/0")?.slot, "A", "protected capacity refuses without stripping the letter");
         assert.deepEqual(cold.getWorkspaceBinding("/repo/0")?.target, initial.target, "the retained binding keeps its Thread");
       }
-      if (scenario !== "queued") assert.deepEqual(cold.getWorkspaceBinding("/repo/0")?.journalSources,
-        scenario === "corrupt" || scenario === "no-pressure" ? addresses : scenario === "delivery-protected" ? undefined : [addresses[1]]);
-      assert.deepEqual(await readFile(paths[1]!), oldImage, "the dropped metadata address's physical source remains untouched");
+      if (!reclaimedSlot) assert.deepEqual(cold.getWorkspaceBinding("/repo/0")?.journalSources,
+        expectedPrunes === 0 ? addresses : scenario === "delivery-protected" ? undefined :
+          scenario === "missing-late-write" ? [addresses[0]] : [addresses[1]]);
+      if (scenario === "missing-late-write") assert.deepEqual(journals[1]!.read().entries.map(entry => entry.updateId), [99]);
+      else if (missing) await assert.rejects(readFile(paths[1]!), { code: "ENOENT" });
+      else assert.deepEqual(await readFile(paths[1]!), oldImage, "the dropped metadata address's physical source remains untouched");
       if (scenario !== "corrupt") assert.deepEqual(journals[2]!.read().entries.map(entry => entry.updateId),
-        scenario === "queued" || scenario === "delivery-protected" ? [] : [44]);
+        scenario === "queued" || scenario === "delivery-protected" || (missing && scenario !== "missing-with-pending") ? [] : [44]);
       else assert.equal(await readFile(paths[2]!, "utf8"), "{broken", "namespace protection never repairs corruption");
       assert.deepEqual(references.list(), []); assert.deepEqual(admission.read().leases, []);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -1857,7 +1897,7 @@ test("Slot rotation cancels proven Telegram rejection but retains ambiguous dele
     await t.test(outcome, async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "pi-telegram-rotation-rejection-"));
       const attempts: string[] = [];
-      t.mock.method(Date, "now", () => 1000);
+      t.mock.method(Date, "now", () => 61_000);
       let requests = 0;
       let success = false;
       const fetch = async () => {
@@ -2495,7 +2535,7 @@ test("Pressure preparation persists the oldest eligible exact intent and resumes
       getExternalProtection: clearExternalProtection,
       getLeaderEpoch: () => "leader:1",
       getProfileKey: () => "default",
-      getNowMs: () => 1000,
+      getNowMs: () => 61_000,
     };
     const prepared = await prepareTelegramWorkspaceRetirement(deps);
     assert.equal(prepared.kind, "ready");
@@ -2531,7 +2571,7 @@ test("Pressure preparation counts standalone reservations", async () => {
       getExternalProtection: clearExternalProtection,
       getLeaderEpoch: () => 1,
       getProfileKey: () => "default",
-      getNowMs: () => 1000,
+      getNowMs: () => 61_000,
     });
     assert.equal(pressure.kind, "ready");
     if (pressure.kind === "ready") assert.equal(pressure.intent.binding.slot, "A");
@@ -2540,7 +2580,7 @@ test("Pressure preparation counts standalone reservations", async () => {
   }
 });
 
-test("Preparation removes an unpersisted intent when protection or leader authority changes", async () => {
+test("Preparation withdraws an unpersisted intent if leadership or the age proof changes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-fence-"));
   try {
     const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"), getNowMs: () => 1000 });
@@ -2556,9 +2596,19 @@ test("Preparation removes an unpersisted intent when protection or leader author
       },
       getLeaderEpoch: () => epoch,
       getProfileKey: () => "default",
-      getNowMs: () => 1000,
+      getNowMs: () => 61_000,
     }), /lost leader authority/);
     assert.equal(store.listWorkspaceRetirementIntents().length, 0);
+
+    let nowMs = 24_001;
+    assert.deepEqual(await prepareTelegramWorkspaceRetirement({
+      store,
+      getExternalProtection: clearExternalProtection,
+      getLeaderEpoch: () => epoch,
+      getProfileKey: () => "default",
+      getNowMs: () => nowMs--,
+    }), { kind: "blocked", reason: "state-changed" });
+    assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -2625,6 +2675,15 @@ async function withFullPool<T>(
   }
 }
 
+test("Rotation reports recent activity only for otherwise clear saturated capacity", async (t) => {
+  t.mock.method(Date, "now", () => 24_000);
+  await withFullPool(async ({ rotation, claim, deletions, store }) => {
+    await assert.rejects(rotation(async () => claim()), /retry after 24 seconds without activity on an eligible slot/);
+    assert.equal(deletions(), 0);
+    assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
+  }, { protection: clearExternalProtection });
+});
+
 test("Live slot revocation pins retirement and permits retry only after exact retirement", async () => {
   for (const scenario of ["exact", "changed", "free"] as const) {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-slot-pin-")));
@@ -2657,7 +2716,7 @@ test("Live slot revocation pins retirement and permits retry only after exact re
         getExternalProtection: clearExternalProtection,
         recordEvent() {},
         async deleteThread(readPermit) { deleted.push(readPermit().threadId!); },
-        selectAndRevokeLiveVictim: (isCurrent) => gate.runExclusive(async () => {
+        selectAndRevokePrunedWriter: (isCurrent) => gate.runExclusive(async () => {
           assert.equal(attempts, 1);
           assert.equal(isCurrent(), true);
           revocations++;
@@ -2717,6 +2776,42 @@ test("Unknown protection is treated as protected capacity without evasion", asyn
   }, { protection: unknownEvidence });
 });
 
+test("Two full rotations recover the oldest slot before a younger ready victim", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-slot-cycles-")));
+  try {
+    const admission = createRetirementAdmission(join(dir, "admission.json"), "cycles");
+    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"),
+      getExternalReservedSlots: admission.listReservedSlots });
+    for (let i = 0; i < 26; i++) addReuseBinding(store, i, i + 1);
+    await store.persist();
+    let pending = true;
+    const deleted: number[] = [];
+    const rotation = createTelegramWorkspaceSlotRotation({
+      store, getAdmission: () => admission, getLeaderEpoch: () => 1,
+      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
+      getExternalProtection: binding => ({ liveOwner: "clear", deliveryAuthority: "clear",
+        acceptedWork: pending && binding.slot === "A" ? "protected" : "clear" }),
+      async reclaimDeadOwnerQueuedWork(binding) {
+        assert.equal(binding.slot, "A");
+        pending = false;
+        return { kind: "recovered", receipts: 1, updateIds: [1] };
+      },
+      recordEvent() {}, async deleteThread(permit) { deleted.push(permit().threadId!); },
+    });
+    for (let i = 0; i < 52; i++) {
+      await rotation(async () => {
+        if (store.listWorkspaceBindings().length === 26) throw new TelegramWorkspaceSlotUnavailableError();
+        assert.equal(deleted[i], 40 + i);
+        store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity(`/repo/${26 + i}`, 0)!,
+          target: { chatId: 7, threadId: 66 + i }, slot: String.fromCharCode(65 + i % 26),
+          threadName: `Workspace${26 + i}`, inactiveSinceMs: 27 + i, updatedAtMs: 100 });
+        await store.persist();
+      });
+    }
+    assert.equal(deleted.length, 52);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("Protected-capacity prefilter returns sorted useful candidates and continues after a known block", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-pressure-prefilter-")));
   try {
@@ -2768,17 +2863,17 @@ test("Protected-capacity prefilter returns sorted useful candidates and continue
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("Protected-capacity prefilter rejects future inactivity and ranks ties by victim identity", async () => {
+test("Protected-capacity prefilter skips recent and future detachment and ranks ties by identity", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-pressure-prefilter-order-")));
   try {
     const admission = createRetirementAdmission(join(dir, "admission.json"), "prefilter-order");
     const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"),
       getExternalReservedSlots: admission.listReservedSlots });
     for (let index = 0; index < 26; index++)
-      addReuseBinding(store, index, index === 0 ? Date.now() + 60_000 : index <= 2 ? 10 : index + 100);
+      addReuseBinding(store, index, index === 0 ? Date.now() + 60_000 : index === 3 ? Date.now() : index <= 2 ? 10 : index + 100);
     await store.persist();
     const eligible = store.listWorkspaceBindings()
-      .filter((binding) => binding.cwd !== "/repo/0")
+      .filter((binding) => binding.cwd !== "/repo/0" && binding.cwd !== "/repo/3")
       .sort(compareTelegramWorkspaceEligibleVictims);
     const observed: string[] = [];
     const protection = Object.assign(
@@ -2803,10 +2898,7 @@ test("Protected-capacity prefilter rejects future inactivity and ranks ties by v
       return claimed.slot;
     }), /rotation blocked \(protected-capacity\)/);
     assert.deepEqual(observed, eligible.map((binding) => binding.bindingKey),
-      "future inactivity is skipped while every blocked candidate is reached in victim order");
-    assert.equal(observed.length, 25);
-    assert.notEqual(observed[0], store.getWorkspaceBinding("/repo/0")!.bindingKey,
-      "future inactivity is not an eligible pressure candidate");
+      "recent and future detachments are skipped; older blocked candidates are reached in victim order");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
