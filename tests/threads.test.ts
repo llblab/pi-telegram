@@ -2648,15 +2648,17 @@ test("Owner detachment publishes inactivity only with an exact fenced durable co
       if (race === "publication" || race === "ack") {
         await assert.rejects(store.detachTargetOwner(expected, () => current), /snapshot publication/);
       } else {
-        assert.equal(await store.detachTargetOwner(expected, () => current), race === "none");
+        assert.equal(await store.detachTargetOwner(expected, () => current, { lastActivityMs: 750 }), race === "none");
       }
       const committed = race === "none" || race === "ack";
       assert.deepEqual(store.listWorkspaceBindings(), [{ ...binding,
-        ...(committed ? { inactiveSinceMs: 1000 } : {}) }]);
+        ...(committed ? { inactiveSinceMs: 1000 } : {}),
+        ...(race === "none" ? { lastMeaningfulUseAtMs: 750, updatedAtMs: 1000 } : {}) }]);
       assert.deepEqual(store.listSyncObservations(), [], "detachment is not Thread absence");
       const disk = JSON.parse(await readFile(path, "utf8"));
       assert.equal(disk.threads.length, committed ? 0 : 1);
       assert.equal(disk.workspaceBindings[0].inactiveSinceMs, committed ? 1000 : undefined);
+      if (race === "none") assert.equal(disk.workspaceBindings[0].lastMeaningfulUseAtMs, 750);
       atCommit = undefined;
       if (committed) {
         nowMs = 2000;

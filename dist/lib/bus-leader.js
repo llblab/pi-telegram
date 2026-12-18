@@ -19,9 +19,9 @@ import * as ThreadReconciler from "./thread-reconciler.js";
 import * as Threads from "./threads.js";
 import { createTelegramWorkspaceAdmissionOperationId, runWithTelegramWorkspaceAdmissionsAsync, } from "./workspace-admission.js";
 import * as WorkspaceIdentity from "./workspace-identity.js";
-import { createTelegramWorkspaceOperationRuntime, createTelegramWorkspaceSlotRotation, getTelegramWorkspaceDetachedVictimRankMs, } from "./workspace-retirement.js";
-import { selectTelegramWorkspaceMixedSlot, TELEGRAM_WORKSPACE_SLOTS, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
-export const TELEGRAM_BUS_FOLLOWER_STALE_AFTER_MS = 15_000;
+import { createTelegramWorkspaceOperationRuntime, createTelegramWorkspaceSlotRotation, getTelegramWorkspaceDetachedVictimRankMs, isTelegramWorkspaceDetachedPressureAgeMet, } from "./workspace-retirement.js";
+import { selectTelegramWorkspaceMixedSlot, TELEGRAM_WORKSPACE_INACTIVITY_MS, TELEGRAM_WORKSPACE_SLOTS, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
+export const TELEGRAM_BUS_FOLLOWER_STALE_AFTER_MS = TELEGRAM_WORKSPACE_INACTIVITY_MS;
 function formatTelegramBusInstanceLabel(input) {
     const threadName = input.threadName?.trim();
     if (threadName)
@@ -115,6 +115,12 @@ function matchesTelegramBusFollowerBinding(follower, record, binding) {
         follower.profileKey === record.profileKey && follower.sessionId === binding.sessionId &&
         follower.cwd === binding.cwd && follower.slot === binding.slot &&
         follower.target !== undefined && areTelegramTargetsEqual(follower.target, binding.target);
+}
+function getFollowerActivityMs(binding, follower) {
+    const heartbeat = follower.lastHeartbeatMs;
+    if (!Number.isSafeInteger(heartbeat) || heartbeat < 0)
+        return;
+    return Math.max(binding.lastMeaningfulUseAtMs ?? 0, heartbeat);
 }
 function isTelegramBusEvictionPeerCompatible(local, follower) {
     return Boolean(follower.registrationIncarnation) &&
@@ -242,10 +248,8 @@ export async function revokeTelegramBusFollowerConnection(deps, request) {
     const store = deps.topicTargetStore;
     const pruned = deps.prunedRegistration;
     const getCurrentRegistration = () => {
-        const live = registry.get(expectedRegistration.instanceId);
-        const follower = pruned ? pruned.follower : live;
-        return follower !== undefined &&
-            (!pruned || (!live && pruned.isCurrent())) &&
+        const follower = pruned.follower;
+        return !registry.get(expectedRegistration.instanceId) && pruned.isCurrent() &&
             isTelegramBusEvictionPeerCompatible(deps.protocolIdentity, follower) &&
             follower.registrationGeneration === expectedRegistration.registrationGeneration &&
             follower.registrationIncarnation === expectedRegistration.registrationIncarnation &&
@@ -264,11 +268,15 @@ export async function revokeTelegramBusFollowerConnection(deps, request) {
     let refusal;
     let readersCurrent;
     let revokedWriter;
+    let expectedActivityMs = request.selectedActivityMs;
     const check = () => {
         if (!authorityCurrent())
             return "authority-changed";
-        if (!getCurrentRegistration())
+        const currentRegistration = getCurrentRegistration();
+        if (!currentRegistration)
             return "registration-changed";
+        if (getFollowerActivityMs(expectedBinding, currentRegistration) !== expectedActivityMs)
+            return "activity-changed";
         if (readersCurrent?.() !== true)
             return "reader-incompatible";
         const records = store.list().filter(row => areTelegramTargetsEqual(row.target, expectedTarget) ||
@@ -297,6 +305,8 @@ export async function revokeTelegramBusFollowerConnection(deps, request) {
         const follower = getCurrentRegistration();
         if (!follower || (revokedWriter && !isDeepStrictEqual(captureRevokedWriter(follower), revokedWriter)))
             return "registration-changed";
+        if (getFollowerActivityMs(expectedBinding, follower) !== expectedActivityMs)
+            return "activity-changed";
         if (readersCurrent?.() !== true)
             return "reader-incompatible";
     };
@@ -313,13 +323,19 @@ export async function revokeTelegramBusFollowerConnection(deps, request) {
         const follower = getCurrentRegistration();
         if (!follower)
             return refused("registration-changed");
+        const activityMs = getFollowerActivityMs(expectedBinding, follower);
+        if (activityMs === undefined)
+            return refused("activity-changed");
+        expectedActivityMs ??= activityMs;
         revokedWriter = captureRevokedWriter(follower);
-        if (pruned && !revokedWriter)
+        if (!revokedWriter)
             return refused("work-not-proven-clear");
         readersCurrent = registry.captureWorkspaceBindingEvictionReaderCompatibility?.(deps.protocolIdentity);
         if (!publicationCurrent())
             return refused(refusal);
         if (!(await store.detachTargetOwner(expectedRecord, publicationCurrent, {
+            expectedBindingKey: expectedBinding.bindingKey,
+            ...(activityMs > expectedBinding.lastMeaningfulUseAtMs ? { lastActivityMs: activityMs } : {}),
             eviction: { operationId: expectedOperationId, ...(revokedWriter ? { revokedWriter } : {}) },
         })))
             return refused(refusal ?? "publication-refused");
@@ -328,10 +344,7 @@ export async function revokeTelegramBusFollowerConnection(deps, request) {
             return refused("authority-changed");
         if (!getCurrentRegistration())
             return refused("registration-changed");
-        if (pruned)
-            pruned.release();
-        else if (!registry.remove(expectedRegistration.instanceId))
-            return refused("publication-refused");
+        pruned.release();
         return {
             kind: "revoked",
             operationId: expectedOperationId,
@@ -346,11 +359,9 @@ export async function revokeTelegramBusFollowerConnection(deps, request) {
         return refused(refusal ?? "publication-refused");
     }
 }
-function createTelegramBusLiveVictimSelector(input) {
+function createTelegramBusPrunedWriterSelector(input) {
     const { store, registry, protocol, leaderInstanceId, captureProtection } = input;
     return async (rotationCurrent) => {
-        if (!hasTelegramBusLiveConnectionEvictionCapability(protocol))
-            return;
         const admission = input.rotation.getAdmission();
         const leaderEpoch = input.getLeaderEpoch();
         if (!admission || leaderEpoch === undefined)
@@ -372,6 +383,62 @@ function createTelegramBusLiveVictimSelector(input) {
             return (binding) => (binding.slot !== undefined && slots.has(binding.slot)) || targets.has(targetKey(binding.target));
         };
         const ordinaryWorkClear = (captured) => captured?.acceptedWork === "clear" && captured.deliveryAuthority === "clear";
+        assertCurrent();
+        const occupied = new Set([store.getActiveByInstanceId(leaderInstanceId)?.slot,
+            ...registry.list().map(row => row.slot)].filter(slot => /^[A-Z]$/.test(slot ?? "")));
+        if (occupied.size === 26)
+            throw new Error("All 26 Telegram Workspace slots are in use. Close an unused Pi instance and retry later.");
+        // Cold owner rows confer no live registration. Detach only with exact clear
+        // protection, independently of process identity; keep pruned registrations
+        // on the separate revocation path so their writer fences are not bypassed.
+        if (input.canDetachColdOwners())
+            await runWithTelegramWorkspaceAdmissionsAsync({
+                ledger: admission,
+                operationId: createTelegramWorkspaceAdmissionOperationId(),
+                operationKind: "workspace.detach-unregistered-owner",
+                scopes: [{ kind: "profile" }],
+                onReleaseError: (error) => input.onReleaseError(error, "workspace.detach-unregistered-owner"),
+                operation: () => input.rotation.runExclusive(async () => {
+                    assertCurrent();
+                    await store.load();
+                    assertCurrent();
+                    const records = store.list();
+                    const bindings = store.listWorkspaceBindings();
+                    const matches = (binding, row) => row.slot === binding.slot || (!!row.target && areTelegramTargetsEqual(row.target, binding.target));
+                    for (const record of records) {
+                        const { instanceId, owner, slot } = record;
+                        if (record.status !== "active" || !instanceId || instanceId === leaderInstanceId ||
+                            !slot || !/^[A-Z]$/u.test(slot) || (owner?.kind !== "leader" && owner?.kind !== "manual-follower") ||
+                            Threads.getTelegramThreadOwnerKey(owner) !== record.profileKey)
+                            continue;
+                        const matchesBinding = bindings.filter(binding => matches(binding, record));
+                        const binding = matchesBinding[0];
+                        if (matchesBinding.length !== 1 || !binding || binding.slot !== slot ||
+                            !areTelegramTargetsEqual(binding.target, record.target) || binding.eviction !== undefined)
+                            continue;
+                        const unregistered = () => !input.getPrunedFollower(instanceId) && !registry.list().some(row => row.instanceId === instanceId || row.profileKey === record.profileKey || matches(binding, row));
+                        const canDetach = () => {
+                            if (!isCurrent() || !input.canDetachColdOwners() || !unregistered())
+                                return false;
+                            const currentRecords = store.list().filter(row => matches(binding, row));
+                            const currentBindings = store.listWorkspaceBindings().filter(row => row.bindingKey === binding.bindingKey || matches(binding, row));
+                            if (currentRecords.length !== 1 || !isDeepStrictEqual(currentRecords[0], record) ||
+                                currentBindings.length !== 1 || !isDeepStrictEqual(currentBindings[0], binding) ||
+                                captureLocalConflicts()(binding) || store.listWorkspaceRetirementIntents().some(({ binding: row }) => row.bindingKey === binding.bindingKey || matches(binding, row)) ||
+                                admission.read().leases.some(lease => lease.operationKind === "turn.active" &&
+                                    lease.scope.kind === "target" && areTelegramTargetsEqual(lease.scope.target, binding.target)))
+                                return false;
+                            const captured = (captureProtection.captureForColdDetach ?? captureProtection)(binding);
+                            return captured.liveOwner === "clear" && ordinaryWorkClear(captured) && isCurrent() && unregistered();
+                        };
+                        if (canDetach())
+                            await store.detachTargetOwner(record, canDetach, { expectedBindingKey: binding.bindingKey });
+                    }
+                    assertCurrent();
+                }),
+            });
+        if (!hasTelegramBusLiveConnectionEvictionCapability(protocol))
+            return;
         const selected = await input.rotation.runExclusive(async () => {
             assertCurrent();
             await store.load();
@@ -380,7 +447,9 @@ function createTelegramBusLiveVictimSelector(input) {
                 return;
             const records = store.list();
             const leader = store.getActiveByInstanceId(leaderInstanceId);
-            if (!leader)
+            // Ordinary detached rotation already scans custody. Avoid a second census
+            // unless an observed former registration could require writer revocation.
+            if (!leader || !records.some(row => row.instanceId && input.getPrunedFollower(row.instanceId)))
                 return;
             const bindings = new Map(store.listWorkspaceBindings().map(row => [row.bindingKey, row]));
             const evidence = new Map();
@@ -395,21 +464,22 @@ function createTelegramBusLiveVictimSelector(input) {
                 (row.target !== undefined && areTelegramTargetsEqual(row.target, binding.target));
             const locallyConflicted = captureLocalConflicts();
             const activeTargets = new Set(admission.read().leases.flatMap(lease => lease.operationKind === "turn.active" && lease.scope.kind === "target" ? [targetKey(lease.scope.target)] : []));
-            const live = new Map();
+            const writers = new Map();
             const candidates = snapshot.bindings.map((row) => {
                 const binding = bindings.get(row.bindingKey);
                 const matchingRecords = records.filter(record => matches(binding, record));
                 const record = matchingRecords.length === 1 ? matchingRecords[0] : undefined;
                 const registered = record?.instanceId ? registry.get(record.instanceId) : undefined;
                 const pruned = !registered && record?.instanceId ? input.getPrunedFollower(record.instanceId) : undefined;
-                const follower = registered ?? pruned?.follower;
+                const follower = pruned?.follower;
                 if (record?.status === "active" && record.owner?.kind === "manual-follower" &&
                     record.instanceId !== leaderInstanceId &&
                     Threads.getTelegramThreadOwnerKey(record.owner) === record.profileKey &&
                     record.slot === binding.slot && areTelegramTargetsEqual(record.target, binding.target) &&
                     follower?.registrationGeneration && follower.registrationIncarnation &&
                     matchesTelegramBusFollowerBinding(follower, record, binding) &&
-                    (!pruned || pruned.isCurrent()) &&
+                    pruned?.isCurrent() &&
+                    isTelegramWorkspaceDetachedPressureAgeMet(getFollowerActivityMs(binding, follower), nowMs) &&
                     isTelegramBusEvictionPeerCompatible(protocol, follower) &&
                     binding.inactiveSinceMs === undefined && binding.eviction === undefined) {
                     // Occupancy reserves the victim's own current record. Remove only that
@@ -419,33 +489,33 @@ function createTelegramBusLiveVictimSelector(input) {
                     // A pruned registration can nominate a victim, but its writer proof
                     // is only evaluated under the exact revocation lease.
                     const eligible = ownReservation >= 0 && !activeTargets.has(targetKey(binding.target)) &&
-                        ordinaryWorkClear(captured) && (pruned ?
-                        captureTelegramBusRevokedWriter(protocol, follower, record, binding) !== undefined :
-                        captured?.liveOwner === "protected") && !locallyConflicted(binding);
+                        ordinaryWorkClear(captured) && !locallyConflicted(binding) &&
+                        captureTelegramBusRevokedWriter(protocol, follower, record, binding) !== undefined;
                     if (eligible) {
                         reservedSlots.splice(ownReservation, 1);
-                        live.set(row.bindingKey, { record, pruned, registration: {
+                        writers.set(row.bindingKey, { record, pruned, registration: {
                                 instanceId: follower.instanceId,
                                 registrationGeneration: follower.registrationGeneration,
                                 registrationIncarnation: follower.registrationIncarnation,
                             } });
                     }
-                    return { ...row, kind: "live-follower", target: binding.target,
+                    return { ...row, kind: "pruned-follower", target: binding.target,
                         protection: eligible ? "eligible" : "protected",
-                        inactiveSinceMs: binding.lastMeaningfulUseAtMs };
+                        inactiveSinceMs: binding.lastMeaningfulUseAtMs === undefined ? undefined : getFollowerActivityMs(binding, follower) };
                 }
+                const rank = getTelegramWorkspaceDetachedVictimRankMs(binding, nowMs);
                 return { ...row, kind: "detached", target: binding.target,
-                    inactiveSinceMs: getTelegramWorkspaceDetachedVictimRankMs(binding, nowMs) };
+                    inactiveSinceMs: rank, pressureDeferred: !isTelegramWorkspaceDetachedPressureAgeMet(rank, nowMs) };
             });
             const winner = selectTelegramWorkspaceMixedSlot({
                 candidates, reservedSlots, leader: { target: leader.target }, nowMs,
             });
             if (winner.kind === "blocked" && winner.reason === "invalid-state")
                 throw new Error("Telegram Workspace eviction occupancy is invalid.");
-            if (winner.kind !== "live-follower")
+            if (winner.kind !== "pruned-follower")
                 return;
             const binding = bindings.get(winner.bindingKey);
-            return { winner, binding, ...live.get(winner.bindingKey) };
+            return { winner, binding, ...writers.get(winner.bindingKey) };
         });
         if (!selected)
             return;
@@ -457,7 +527,7 @@ function createTelegramBusLiveVictimSelector(input) {
             operationId,
             operationKind: "workspace.revoke-live-follower",
             scopes: [{ kind: "target", target: binding.target }],
-            onReleaseError: input.onReleaseError,
+            onReleaseError: (error) => input.onReleaseError(error, "workspace.revoke-live-follower"),
             operation: () => input.rotation.runExclusive(async () => {
                 const revoked = await revokeTelegramBusFollowerConnection({
                     leaderInstanceId, protocolIdentity: protocol, followerRegistry: registry, prunedRegistration: pruned,
@@ -471,11 +541,11 @@ function createTelegramBusLiveVictimSelector(input) {
                             reservedSlots.filter(slot => slot === winner.slot).length !== 1 || captureLocalConflicts()(binding))
                             return false;
                         const captured = captureProtection(binding);
-                        return ordinaryWorkClear(captured) && (pruned ? writer !== undefined &&
-                            captureProtection.getPrunedWriterProtection?.(binding, writer) === "clear" :
-                            captured.liveOwner === "protected");
+                        return ordinaryWorkClear(captured) && writer !== undefined &&
+                            captureProtection.getPrunedWriterProtection?.(binding, writer) === "clear";
                     },
-                }, { binding, record, registration, operationId, leaderEpoch, isCurrent });
+                }, { binding, record, registration, operationId, leaderEpoch, isCurrent,
+                    selectedActivityMs: winner.inactiveSinceMs });
                 if (revoked.kind !== "revoked")
                     throw new Error(`Telegram Workspace follower eviction refused (${revoked.reason}).`);
                 return { bindingKey: revoked.bindingKey, target: revoked.target, slot: revoked.slot };
@@ -521,7 +591,7 @@ export function createTelegramBusLeaderRuntimeAssembly(deps) {
             store: deps.topicTargetStore,
             getLeaderEpoch: deps.getCurrentLeaderEpoch,
             getExternalProtection: deps.captureWorkspaceExternalProtection,
-            selectAndRevokeLiveVictim: createTelegramBusLiveVictimSelector({
+            selectAndRevokePrunedWriter: createTelegramBusPrunedWriterSelector({
                 rotation: deps.workspaceRotation,
                 store: deps.topicTargetStore,
                 registry: deps.runtime.followerRegistry,
@@ -530,11 +600,12 @@ export function createTelegramBusLeaderRuntimeAssembly(deps) {
                 getLeaderEpoch: deps.getCurrentLeaderEpoch,
                 captureProtection: deps.captureWorkspaceExternalProtection,
                 getPrunedFollower: (id) => runtime.getPrunedFollower(id),
+                canDetachColdOwners: () => runtime.canDetachColdOwners(),
                 getNowMs: deps.runtime.getNowMs ?? Date.now,
-                onReleaseError(error) {
+                onReleaseError(error, operationKind) {
                     deps.recordRuntimeEvent("bus", error, {
                         phase: "workspace-admission-release",
-                        operationKind: "workspace.revoke-live-follower",
+                        operationKind,
                     });
                 },
             }),
@@ -1176,7 +1247,11 @@ export function createTelegramBusLeaderRuntimeAssembly(deps) {
                     record.target.chatId !== follower.target.chatId ||
                     record.target.threadId !== follower.target.threadId)
                     return true;
-                const committed = await deps.topicTargetStore.detachTargetOwner(record, isCurrent);
+                const exactBindings = deps.topicTargetStore.listWorkspaceBindings().filter(binding => areTelegramTargetsEqual(binding.target, record.target));
+                const binding = exactBindings.length === 1 && exactBindings[0].slot === record.slot &&
+                    matchesTelegramBusFollowerBinding(follower, record, exactBindings[0]) ? exactBindings[0] : undefined;
+                const lastActivityMs = binding && getFollowerActivityMs(binding, follower);
+                const committed = await deps.topicTargetStore.detachTargetOwner(record, () => isCurrent() && (!binding || deps.topicTargetStore.listWorkspaceBindings().some(row => isDeepStrictEqual(row, binding))), binding && { expectedBindingKey: binding.bindingKey, lastActivityMs });
                 if (!committed && isCurrent()) {
                     throw new Error("Telegram preserved follower detachment was not committed.");
                 }
@@ -2899,6 +2974,7 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
         const authority = captureArtifact(envelope), wire = parseTelegramBusArtifactDocument(envelope.args);
         if (!authority || !wire)
             return rejectTelegramBusRequest(envelope.requestId, "Artifact authority is unavailable.");
+        deps.followerRegistry.heartbeat(envelope.instanceId, getNowMs());
         let issued = false, messageId;
         const outcome = (effect, reason, messageId) => ({
             kind: "bus.ack", requestId: Buffer.from(envelope.requestId, "utf8").toString("utf8"), ok: true,
@@ -2985,7 +3061,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
         if ("rejection" in followerResolution)
             return followerResolution.rejection;
         const follower = followerResolution.follower;
-        deps.followerRegistry.heartbeat(envelope.instanceId, getNowMs());
         if (envelope.kind === "follower.resolveAgentTarget") {
             const target = await deps.resolveAgentTarget?.(follower, envelope.selector);
             return target
@@ -3062,8 +3137,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
             },
         });
         if (response?.kind === "bus.ack" && response.ok) {
-            deps.followerRegistry.heartbeat(donor.instanceId, getNowMs());
-            deps.followerRegistry.heartbeat(recipient.instanceId, getNowMs());
             return {
                 kind: "bus.ack",
                 requestId: envelope.requestId,
@@ -3087,7 +3160,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
         const follower = followerResolution.follower;
         const followerSocketPath = follower.busSocketPath ??
             getTelegramBusFollowerSocketPath(envelope.recipientInstanceId);
-        deps.followerRegistry.heartbeat(follower.instanceId, getNowMs());
         try {
             const response = await sendTelegramBusLocalEnvelope({
                 socketPath: followerSocketPath,
@@ -3099,7 +3171,6 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
                 }),
             });
             if (response?.kind === "bus.ack" && response.ok) {
-                deps.followerRegistry.heartbeat(follower.instanceId, getNowMs());
                 return {
                     kind: "bus.ack",
                     requestId: envelope.requestId,
@@ -3133,6 +3204,27 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
         }
         if (!isTelegramBusEnvelopeAuthorized(envelope, deps.authSecret)) {
             return createUnauthorizedBusAck(envelope.requestId);
+        }
+        // Only the live incoming sender is evidence of activity. API requests
+        // record separately, after their additional native authority checks.
+        switch (envelope.kind) {
+            case "follower.heartbeat":
+            case "follower.disconnect":
+            case "follower.setThreadDisplayMode":
+            case "follower.renameThread":
+            case "follower.resetThreadName":
+            case "follower.publishSessionReplacement":
+            case "follower.settleSessionReplacement":
+            case "follower.offerQueueHandoff":
+            case "follower.resolveAgentTarget":
+            case "follower.routeAgentMessage":
+            case "follower.deliverSelectedMenu": {
+                const current = resolveRegisteredTelegramBusFollower(deps.followerRegistry, envelope.requestId, envelope.instanceId, envelope.registrationGeneration);
+                if ("rejection" in current)
+                    return current.rejection;
+                deps.followerRegistry.heartbeat(current.follower.instanceId, getNowMs());
+                break;
+            }
         }
         switch (envelope.kind) {
             case "bus.probe":
@@ -3497,10 +3589,7 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
                 });
             }
             case "follower.heartbeat": {
-                const current = resolveRegisteredTelegramBusFollower(deps.followerRegistry, envelope.requestId, envelope.instanceId, envelope.registrationGeneration);
-                if ("rejection" in current)
-                    return current.rejection;
-                const follower = deps.followerRegistry.heartbeat(envelope.instanceId, getNowMs());
+                const follower = deps.followerRegistry.get(envelope.instanceId);
                 const displayTitle = follower
                     ? deps.getFollowerDisplayTitle?.(follower)
                     : undefined;
@@ -3707,7 +3796,8 @@ async function handleFollowerApiCall(envelope, deps, getNowMs) {
             return rejectTelegramBusRequest(envelope.requestId, "Original follower API authority is unavailable.");
         }
     }
-    deps.followerRegistry.heartbeat(envelope.instanceId, getNowMs());
+    if (!scopedApi)
+        deps.followerRegistry.heartbeat(envelope.instanceId, getNowMs());
     if (deps.authorizeFollowerApiCall &&
         !deps.authorizeFollowerApiCall({
             follower: scopedApi ? structuredClone(follower) : follower,
@@ -3762,6 +3852,8 @@ async function handleFollowerApiCall(envelope, deps, getNowMs) {
                 throw new Error("Text Input publication ownership is unavailable.");
         }
         assertBroker?.();
+        if (scopedApi)
+            deps.followerRegistry.heartbeat(envelope.instanceId, getNowMs());
         brokerInvoked = !!assertBroker;
         const transportArgs = transportCapture ? structuredClone(envelope.args) : undefined;
         const index = envelope.method === "call" ? 2 : envelope.method === "callMultipart" ? 5 : undefined;
@@ -4190,7 +4282,6 @@ export function createTelegramBusLeaderRuntime(deps) {
             },
         });
         if (response?.kind === "bus.ack" && response.ok) {
-            deps.followerRegistry.heartbeat(recipient.instanceId, getNowMs());
             return {
                 kind: "bus.ack",
                 requestId: input.requestId,
@@ -4231,6 +4322,7 @@ export function createTelegramBusLeaderRuntime(deps) {
             .catch((error) => deps.recordRuntimeEvent?.("bus", error, { phase: "stop" }));
     };
     return {
+        canDetachColdOwners: () => activeStart?.coldOwnersAfterMs !== undefined && getNowMs() >= activeStart.coldOwnersAfterMs,
         getPrunedFollower(instanceId) {
             const observation = pendingPreservations.get(instanceId);
             if (observation?.isCurrent())
@@ -4252,6 +4344,8 @@ export function createTelegramBusLeaderRuntime(deps) {
             await localServer.start();
             if (activeStart !== start)
                 return releaseSupersededStart();
+            // A replacement leader must first give existing followers a chance to register.
+            activeStart.coldOwnersAfterMs = getNowMs() + followerStaleAfterMs;
             startPruning();
             try {
                 await deps.startPolling(ctx);

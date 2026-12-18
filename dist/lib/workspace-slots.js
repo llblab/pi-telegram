@@ -5,6 +5,8 @@
  * Excludes liveness discovery, persistence, routing, and Telegram deletion;
  * a selection is a proposal, never authority to retire a binding.
  */
+/** A single inactivity window for registry expiry and pressure eligibility. */
+export const TELEGRAM_WORKSPACE_INACTIVITY_MS = 24_000;
 export const TELEGRAM_WORKSPACE_SLOTS = "abcdefghijklmnopqrstuvwxyz";
 export class TelegramWorkspaceSlotUnavailableError extends Error {
     constructor() {
@@ -52,27 +54,6 @@ function isValidSnapshot(bindings, reservedSlots, nowMs) {
             return false;
         slots.add(binding.slot);
         keys.add(binding.bindingKey);
-    }
-    return reservedSlots.every(isSlot);
-}
-function isValidMixedSnapshot(candidates, reservedSlots, leader, nowMs) {
-    if (!Number.isFinite(nowMs) || nowMs < 0)
-        return false;
-    if (!isValidLeaderIdentity(leader))
-        return false;
-    const slots = new Set();
-    const keys = new Set();
-    for (const candidate of candidates) {
-        if ((candidate.kind !== "detached" &&
-            candidate.kind !== "live-follower") ||
-            !isSlot(candidate.slot) ||
-            !candidate.bindingKey ||
-            !isValidTarget(candidate.target) ||
-            slots.has(candidate.slot) ||
-            keys.has(candidate.bindingKey))
-            return false;
-        slots.add(candidate.slot);
-        keys.add(candidate.bindingKey);
     }
     return reservedSlots.every(isSlot);
 }
@@ -140,78 +121,25 @@ export function planTelegramWorkspaceSlotAllocation(input) {
         if (!occupied.has(slot))
             return { kind: "free", slot };
     }
-    const candidate = eligibleByInactivity(bindings, reservedSlots, nowMs)[0];
+    const eligible = eligibleByInactivity(bindings, reservedSlots, nowMs);
+    const candidate = eligible.find((binding) => !binding.pressureDeferred);
     return candidate
         ? { kind: "reclaim", candidate: { ...candidate } }
-        : { kind: "blocked", reason: "protected-capacity" };
+        : { kind: "blocked", reason: eligible.length ? "recent-activity" : "protected-capacity" };
 }
-function eligibleMixedInactiveSinceMs(candidate, leader, nowMs) {
-    if (candidate.protection !== "eligible")
-        return undefined;
-    if ((leader.bindingKey !== undefined &&
-        candidate.bindingKey === leader.bindingKey) ||
-        (leader.target !== undefined &&
-            sameTarget(candidate.target, leader.target)))
-        return undefined;
-    const inactiveSinceMs = confirmedInactiveSinceMs(candidate.inactiveSinceMs);
-    return inactiveSinceMs !== undefined && inactiveSinceMs <= nowMs
-        ? inactiveSinceMs
-        : undefined;
-}
-/**
- * Pure mixed-class victim selection. Preserves normal first-free-letter allocation,
- * and at full capacity ranks detached and connected candidates by the same
- * leader-observed epoch timestamp using the shared comparator. Leader identity,
- * reserved slots, protected/unknown custody, and missing, malformed or future
- * timestamps are excluded without any live query or status dependency.
- * Candidates must name every bound letter, including leader/protected/unknown entries,
- * because their occupancy still determines whether a free letter exists.
- */
+/** Keep the leader in occupancy, but never let it win the shared allocation policy. */
 export function selectTelegramWorkspaceMixedSlot(input) {
     const { candidates, reservedSlots, leader, nowMs } = input;
-    if (!isValidMixedSnapshot(candidates, reservedSlots, leader, nowMs))
+    if (!isValidLeaderIdentity(leader) || candidates.some(candidate => (candidate.kind !== "detached" && candidate.kind !== "pruned-follower") ||
+        !isValidTarget(candidate.target)))
         return { kind: "blocked", reason: "invalid-state" };
-    const occupied = new Set([
-        ...candidates.map((candidate) => candidate.slot),
-        ...reservedSlots,
-    ]);
-    for (const slot of TELEGRAM_WORKSPACE_SLOTS) {
-        if (!occupied.has(slot))
-            return { kind: "free", slot };
-    }
-    const reserved = new Set(reservedSlots);
-    const ranked = candidates
-        .filter((candidate) => !reserved.has(candidate.slot))
-        .flatMap((candidate) => {
-        const inactiveSinceMs = eligibleMixedInactiveSinceMs(candidate, leader, nowMs);
-        return inactiveSinceMs === undefined
-            ? []
-            : [{ candidate, inactiveSinceMs }];
-    })
-        .sort((left, right) => compareTelegramWorkspaceEligibleVictims({
-        bindingKey: left.candidate.bindingKey,
-        inactiveSinceMs: left.inactiveSinceMs,
-    }, {
-        bindingKey: right.candidate.bindingKey,
-        inactiveSinceMs: right.inactiveSinceMs,
-    }));
-    const selected = ranked[0];
-    if (!selected)
-        return { kind: "blocked", reason: "protected-capacity" };
-    const target = { ...selected.candidate.target };
-    if (selected.candidate.kind === "detached")
-        return {
-            kind: "detached",
-            bindingKey: selected.candidate.bindingKey,
-            slot: selected.candidate.slot,
-            target,
-            inactiveSinceMs: selected.inactiveSinceMs,
-        };
-    return {
-        kind: "live-follower",
-        bindingKey: selected.candidate.bindingKey,
-        slot: selected.candidate.slot,
-        target,
-        inactiveSinceMs: selected.inactiveSinceMs,
-    };
+    const bindings = candidates.map(candidate => candidate.bindingKey === leader.bindingKey || (leader.target && sameTarget(candidate.target, leader.target))
+        ? { ...candidate, protection: "protected" }
+        : candidate);
+    const result = planTelegramWorkspaceSlotAllocation({ bindings, reservedSlots, nowMs });
+    if (result.kind !== "reclaim")
+        return result;
+    const { bindingKey, slot, inactiveSinceMs } = result.candidate;
+    const { kind, target } = candidates.find(row => row.bindingKey === bindingKey);
+    return { kind, bindingKey, slot, inactiveSinceMs: inactiveSinceMs, target: { ...target } };
 }

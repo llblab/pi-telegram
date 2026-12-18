@@ -2502,7 +2502,9 @@ export default function (
             operationId: WorkspaceAdmission.createTelegramWorkspaceAdmissionOperationId(),
             operationKind: "workspace.recover-journal",
             scopes: [{ kind: "profile" }],
-          }, workspaceJournals.recover.bind(undefined, isCurrent));
+          }, workspaceJournals.recover.bind(undefined, isCurrent,
+            WorkspaceRetirement.canResetPressureJournal.bind(undefined,
+              threadStore.listWorkspaceBindings, telegramBusFollowerRegistry.list, configStore.getActiveProfileName)));
         },
         getAdmission: workspaceAdmissionRuntime.resolve,
         runExclusive: telegramWorkspaceOperationRuntime.runExclusive,

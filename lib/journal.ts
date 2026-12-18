@@ -45,7 +45,9 @@ import {
 } from "./locks.ts";
 import {
   decodeTelegramSessionDirectoryName,
+  encodeTelegramSessionDirectoryName,
   getTelegramProfilePathSuffix,
+  getTelegramRecipientJournalHash,
   resolveTelegramRuntimeDir,
   TELEGRAM_DEFAULT_PROFILE_NAME,
 } from "./paths.ts";
@@ -3251,6 +3253,12 @@ export interface TelegramJournalNamespaceInspectionInput {
 }
 
 export interface TelegramJournalNamespaceInspection {
+  /** Canonical scope of a strict session census; absence is snapshot-only evidence. */
+  sessionRecipientScope?: {
+    directory: string;
+    profile: string;
+    botIdentity: TelegramUpdateJournalBotIdentity;
+  };
   /** Original preservation facts only, never replay/deletion grants. */
   retainedInputs?: (TelegramUpdateJournalRetentionInspection["retainedInputs"][number] & {
     journalPath: string;
@@ -3267,6 +3275,22 @@ export interface TelegramJournalNamespaceInspection {
     work: number;
   };
   knownBotId?: number;
+}
+
+export function isTelegramSessionRecipientMissing(
+  namespace: TelegramJournalNamespaceInspection,
+  sessionId: string,
+  recipientBindingKey: string,
+  recoveryKey: string,
+): boolean {
+  const scope = namespace.sessionRecipientScope;
+  const session = encodeTelegramSessionDirectoryName(sessionId);
+  if (!scope || !session || !recipientBindingKey) return false;
+  const suffix = getTelegramProfilePathSuffix(scope.profile);
+  const path = join(scope.directory, "sessions", session,
+    `journal.${getTelegramRecipientJournalHash(recipientBindingKey)}${suffix}.json`);
+  return recoveryKey === createTelegramUpdateJournalBindingKey({ path, profileName: scope.profile, botIdentity: scope.botIdentity }) &&
+    !namespace.sources.some(source => source.path === path);
 }
 
 export function inspectTelegramProfileJournalNamespace(
@@ -3318,8 +3342,8 @@ export function createTelegramWorkspaceJournalAccess(deps: {
   };
   return {
     inspect: () => inspectTelegramSessionJournalNamespace(namespace()),
-    async recover(isCurrent: () => boolean) {
-      return isCurrent() && recoverTelegramWorkspaceJournalTail(namespace(), deps.serialize, isCurrent);
+    async recover(isCurrent: () => boolean, canReset: (path: string) => boolean) {
+      return isCurrent() && recoverTelegramWorkspaceJournalTail(namespace(), deps.serialize, isCurrent, canReset);
     },
   };
 }
@@ -3330,6 +3354,7 @@ export function recoverTelegramWorkspaceJournalTail(
   input: TelegramJournalNamespaceInspectionInput,
   serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>,
   isCurrent: () => boolean,
+  canReset: (path: string) => boolean,
 ): boolean {
   return serialize(() => {
     try {
@@ -3337,7 +3362,7 @@ export function recoverTelegramWorkspaceJournalTail(
     } catch (error) {
       if (!(error instanceof DamagedRecipientTail) || error.path === input.pollingPath ||
           dirname(dirname(dirname(error.path))) !== input.directory ||
-          basename(dirname(dirname(error.path))) !== "sessions" || !isCurrent()) return false;
+          basename(dirname(dirname(error.path))) !== "sessions" || !canReset(error.path) || !isCurrent()) return false;
       let reset = false;
       // This ordinary store owns the family transaction, version checks and segment-first reset.
       createTelegramUpdateJournalStore({
@@ -3628,7 +3653,10 @@ function inspectTelegramJournalNamespace(
     return {
       sources,
       accounting,
-      ...(includeSessions ? { retainedInputs } : {}),
+      ...(includeSessions ? {
+        retainedInputs,
+        sessionRecipientScope: { directory, profile, botIdentity: expected },
+      } : {}),
       ...(knownBotId !== undefined ? { knownBotId } : {}),
     };
   } catch (error) {

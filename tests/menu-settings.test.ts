@@ -349,7 +349,8 @@ test("Settings callback action mutates live settings and retires stale proactive
       calls.push(`automatic-thread-cleanup:${enabled}`);
     },
     reviewInactiveThreads: async () => ({ count: 2,
-      operationId: `thread-cleanup:${"a".repeat(32)}` }),
+      operationId: `thread-cleanup:${"a".repeat(32)}`,
+      blockedLetters: [{ slot: "F", reason: "accepted-work" as const }] }),
     cleanInactiveThreads: async (operationId: string) => {
       calls.push(`clean:${operationId}`);
       return { deleted: 2, outcomeUnknown: 0, blocked: 1,
@@ -426,6 +427,7 @@ test("Settings callback action mutates live settings and retires stale proactive
   assert.match(bodies.at(-1)!, /deletes these Telegram tabs and all their messages/);
   assert.match(bodies.at(-1)!, /Pi session history and project files are not removed/);
   assert.match(bodies.at(-1)!, /Choose Back to leave without deleting anything/);
+  assert.match(bodies.at(-1)!, /<code>F<\/code> — Accepted work/);
   assert.equal(await handleTelegramSettingsMenuCallbackAction("q9",
     `settings:clean:thread-cleanup:${"a".repeat(32)}`, deps), true);
   assert.equal(
@@ -459,6 +461,35 @@ test("Settings callback action mutates live settings and retires stale proactive
     `clean:thread-cleanup:${"a".repeat(32)}`,
     "answer:Deleted: 2. Outcome unknown: 0. Blocked: 1. Recovery: cleanup authority unavailable",
   ]);
+});
+
+test("Empty inactive tab review publishes blocked letters and only Back", async () => {
+  const operationId = `thread-cleanup:${"a".repeat(32)}`;
+  const handled = await handleTelegramSettingsMenuCallbackAction(
+    "q", "settings:review:inactive-threads", {
+      areDraftPreviewsEnabled: () => true,
+      getAssistantRenderingMode: () => "rich", getActivityVerbosity: () => "verbose",
+      getTimeInjectionMode: () => "hidden", getVoiceReplyMode: () => "manual",
+      isVoiceReplyModeConfigured: () => false, isAutomaticThreadCleanupEnabled: () => false,
+      async setDraftPreviewsEnabled() {}, async setAssistantRenderingMode() {},
+      async setActivityVerbosity() {}, async setTimeInjectionMode() {},
+      async setVoiceReplyMode() {}, async setAutomaticThreadCleanupEnabled() {},
+      async reviewInactiveThreads() { return { count: 0, operationId, blockedLetters: [
+        { slot: "A", reason: "live-owner" }, { slot: "C", reason: "live-owner" },
+        { slot: "D", reason: "evidence-uncertain" },
+      ] }; },
+      async cleanInactiveThreads() { assert.fail("review must not clean"); },
+      async updateSettingsMessage(text, markup) {
+        assert.match(text, /No proven inactive tabs\.\nNo tabs were deleted\./);
+        assert.match(text, /<code>A, C<\/code> — Live owner/);
+        assert.match(text, /<code>D<\/code> — Protection or binding evidence uncertain/);
+        assert.deepEqual(markup.inline_keyboard.flat().map((button) => button.callback_data),
+          ["settings:open:automatic-thread-cleanup"]);
+      },
+      async answerCallbackQuery(_id, text) { assert.equal(text, "No proven inactive tabs"); },
+    },
+  );
+  assert.equal(handled, true);
 });
 
 test("Settings runtime opens menus and rehydrates stale callback state", async () => {

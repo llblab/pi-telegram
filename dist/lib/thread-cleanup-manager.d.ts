@@ -51,8 +51,17 @@ export interface TelegramThreadCleanupCandidate {
     inactiveSinceMs: number;
     bindingUpdatedAtMs: number;
 }
-/** Returns no candidates when any identity/evidence ambiguity exists. */
-export declare function planTelegramInactiveThreadCleanup(input: {
+type TelegramThreadCleanupBlockedReason = "live-owner" | "accepted-work" | "delivery-in-progress" | "pending-thread-operation" | "inactivity-unproven" | "evidence-uncertain";
+type TelegramThreadCleanupBlockedLetter = {
+    slot: string;
+    reason: TelegramThreadCleanupBlockedReason;
+};
+export interface TelegramInactiveThreadCleanupReview {
+    count: number;
+    operationId?: string;
+    blockedLetters: readonly TelegramThreadCleanupBlockedLetter[];
+}
+type CleanupPlannerInput = {
     profileName: string;
     bindings: readonly TelegramThreadCleanupBindingSnapshot[];
     protection: readonly TelegramThreadCleanupProtectionEvidence[];
@@ -68,7 +77,9 @@ export declare function planTelegramInactiveThreadCleanup(input: {
         chatId: number;
         threadId: number;
     }[];
-}): TelegramThreadCleanupCandidate[];
+};
+/** Returns no candidates when any identity/evidence ambiguity exists. */
+export declare function planTelegramInactiveThreadCleanup(input: CleanupPlannerInput): TelegramThreadCleanupCandidate[];
 /** Read ports for the bindings and target claims that cleanup evidence is captured from. */
 export interface TelegramInactiveThreadCleanupEvidencePorts<TBinding extends TelegramThreadCleanupBindingSnapshot> {
     listBindings(): readonly TBinding[];
@@ -110,10 +121,7 @@ export declare function createTelegramInactiveThreadCleanupReviewRuntime<TBindin
         }];
     }, operation: () => Promise<T>): Promise<T>;
 }): {
-    review(): Promise<{
-        count: number;
-        operationId?: string;
-    }>;
+    review(): Promise<TelegramInactiveThreadCleanupReview>;
 };
 export type TelegramThreadCleanupWorkState = "prepared" | "outcome-unknown" | "deleted";
 export type TelegramThreadCleanupWorkEntry = TelegramThreadCleanupCandidate & {
@@ -286,10 +294,7 @@ export declare function createTelegramInactiveThreadCleanupRuntime(deps: {
     deleteThread: TelegramWorkspaceThreadDeletionTransport;
     onError?: (error: unknown) => void;
 }): {
-    review(): Promise<{
-        count: number;
-        operationId?: string;
-    }>;
+    review(): Promise<TelegramInactiveThreadCleanupReview>;
     clean(operationId: string): Promise<TelegramInactiveThreadCleanupResult>;
 };
 export declare function createTelegramInactiveThreadCleanupSettingsPort<TBinding>(deps: TelegramInactiveThreadCleanupCoordinatorDeps<TBinding>): (operationId: string) => Promise<TelegramInactiveThreadCleanupResult>;
@@ -302,3 +307,4 @@ export interface TelegramInactiveThreadCleanupResult {
 export declare function cleanReviewedInactiveThreads<TBinding>(input: {
     operationId: string;
 } & TelegramInactiveThreadCleanupCoordinatorDeps<TBinding>): Promise<TelegramInactiveThreadCleanupResult>;
+export {};

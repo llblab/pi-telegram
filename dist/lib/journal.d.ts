@@ -668,6 +668,12 @@ export interface TelegramJournalNamespaceInspectionInput {
     withSourceReference?: <T>(path: string, operation: () => T) => T;
 }
 export interface TelegramJournalNamespaceInspection {
+    /** Canonical scope of a strict session census; absence is snapshot-only evidence. */
+    sessionRecipientScope?: {
+        directory: string;
+        profile: string;
+        botIdentity: TelegramUpdateJournalBotIdentity;
+    };
     /** Original preservation facts only, never replay/deletion grants. */
     retainedInputs?: (TelegramUpdateJournalRetentionInspection["retainedInputs"][number] & {
         journalPath: string;
@@ -685,6 +691,7 @@ export interface TelegramJournalNamespaceInspection {
     };
     knownBotId?: number;
 }
+export declare function isTelegramSessionRecipientMissing(namespace: TelegramJournalNamespaceInspection, sessionId: string, recipientBindingKey: string, recoveryKey: string): boolean;
 export declare function inspectTelegramProfileJournalNamespace(input: TelegramJournalNamespaceInspectionInput): TelegramJournalNamespaceInspection;
 /** Read-only evidence over polling, retained flat recipients and role-neutral session journals. */
 export declare function inspectTelegramSessionJournalNamespace(input: TelegramJournalNamespaceInspectionInput): TelegramJournalNamespaceInspection;
@@ -698,11 +705,11 @@ export declare function createTelegramWorkspaceJournalAccess(deps: {
     serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
 }): {
     inspect: () => TelegramJournalNamespaceInspection;
-    recover(isCurrent: () => boolean): Promise<boolean>;
+    recover(isCurrent: () => boolean, canReset: (path: string) => boolean): Promise<boolean>;
 };
 /** Explicit allocation pressure only. The caller holds profile admission and the Workspace gate.
  * Do not turn a failed census into permission to retire: selection always takes a fresh snapshot. */
-export declare function recoverTelegramWorkspaceJournalTail(input: TelegramJournalNamespaceInspectionInput, serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>, isCurrent: () => boolean): boolean;
+export declare function recoverTelegramWorkspaceJournalTail(input: TelegramJournalNamespaceInspectionInput, serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>, isCurrent: () => boolean, canReset: (path: string) => boolean): boolean;
 /** Whether an update addresses this private-chat Thread anywhere in its payload (message, callback, reaction, …). */
 export declare function doesTelegramJournalUpdateNameThread(update: unknown, target: {
     chatId: number;

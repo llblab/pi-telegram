@@ -1376,13 +1376,16 @@ test("Bus follower registry registers, heartbeats, and prunes live instances", (
   });
 
   assert.equal(registry.heartbeat("missing", 2000), undefined);
-  assert.equal(registry.heartbeat("inst-a", 2200)?.lastHeartbeatMs, 2200);
+  assert.equal(registry.heartbeat("inst-a", 1800)?.lastHeartbeatMs, 1800);
+  assert.equal(registry.register({ instanceId: "inst-a", threadName: "alpha",
+    target: { chatId: 1 }, registrationGeneration: "replacement", connectedAtMs: 2200,
+  }).lastHeartbeatMs, 2200);
   assert.deepEqual(
     registry.list().map((follower) => follower.instanceId),
     ["inst-a", "inst-b"],
   );
   assert.deepEqual(
-    registry.pruneStale(3000, 1000).map((follower) => follower.instanceId),
+    registry.pruneStale(2500, 1000).map((follower) => follower.instanceId),
     ["inst-b"],
   );
   assert.deepEqual(

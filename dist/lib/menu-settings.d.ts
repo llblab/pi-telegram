@@ -9,6 +9,7 @@ import { type TelegramMenuMessageRuntimeDeps, type TelegramModelMenuState } from
 import type { MenuModel } from "./model.ts";
 import { type TelegramSectionRegistry } from "./sections.ts";
 import type { TelegramApiCallOptions } from "./telegram-api.ts";
+import type { TelegramInactiveThreadCleanupReview } from "./thread-cleanup-manager.ts";
 import type { TelegramVoiceReplyMode } from "./voice.ts";
 export type TelegramSettingsMenuReplyMarkup = TelegramInlineKeyboardMarkup;
 export interface TelegramSettingsStateDeps {
@@ -35,10 +36,7 @@ export interface TelegramSettingsMutationDeps extends TelegramSettingsStateDeps 
     unblockAccessUser?: TelegramProfileAccessControls["unblockAccessUser"];
     setAccessGroupEnabled?: TelegramProfileAccessControls["setAccessGroupEnabled"];
     assertCurrent?: () => void;
-    reviewInactiveThreads?: () => Promise<{
-        count: number;
-        operationId?: string;
-    }>;
+    reviewInactiveThreads?: () => Promise<TelegramInactiveThreadCleanupReview>;
     cleanInactiveThreads?: (operationId: string) => Promise<{
         deleted: number;
         outcomeUnknown: number;

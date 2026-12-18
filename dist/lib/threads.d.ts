@@ -168,6 +168,9 @@ export interface TelegramWorkspaceRevokedWriter {
     };
 }
 export interface TelegramWorkspaceOwnerDetachOptions {
+    expectedBindingKey?: string;
+    /** Last authenticated follower signal, not the time the leader noticed absence. */
+    lastActivityMs?: number;
     /** Exact eviction operation being published atomically with this detachment. */
     eviction?: Pick<TelegramWorkspaceBindingEviction, "operationId" | "revokedWriter">;
 }

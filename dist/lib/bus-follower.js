@@ -2028,7 +2028,7 @@ export function createTelegramBusFollowerHeartbeatRecoveryHandler(deps) {
 export function createTelegramBusFollowerRegistrationRuntime(deps) {
     const getNowMs = deps.getNowMs ?? Date.now;
     const pidProvider = deps.getPid, getPid = pidProvider ?? (() => process.pid);
-    const heartbeatMs = deps.heartbeatMs ?? 1000;
+    const heartbeatMs = deps.heartbeatMs ?? 2_000;
     const heartbeatTimeoutMs = deps.heartbeatTimeoutMs ??
         deps.timeoutMs ??
         TELEGRAM_BUS_FOLLOWER_HEARTBEAT_TIMEOUT_MS;

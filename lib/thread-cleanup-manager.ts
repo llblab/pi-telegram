@@ -104,16 +104,53 @@ function validSessionIdentity(value: {
   );
 }
 
-/** Returns no candidates when any identity/evidence ambiguity exists. */
-export function planTelegramInactiveThreadCleanup(input: {
+type TelegramThreadCleanupBlockedReason =
+  | "live-owner"
+  | "accepted-work"
+  | "delivery-in-progress"
+  | "pending-thread-operation"
+  | "inactivity-unproven"
+  | "evidence-uncertain";
+
+type TelegramThreadCleanupBlockedLetter = {
+  slot: string;
+  reason: TelegramThreadCleanupBlockedReason;
+};
+
+export interface TelegramInactiveThreadCleanupReview {
+  count: number;
+  operationId?: string;
+  blockedLetters: readonly TelegramThreadCleanupBlockedLetter[];
+}
+
+type CleanupPlannerInput = {
   profileName: string;
   bindings: readonly TelegramThreadCleanupBindingSnapshot[];
   protection: readonly TelegramThreadCleanupProtectionEvidence[];
   reservedTargets?: readonly { chatId: number; threadId: number }[];
   provisioningTargets?: readonly { chatId: number; threadId: number }[];
   cleanupTargets?: readonly { chatId: number; threadId: number }[];
-}): TelegramThreadCleanupCandidate[] {
-  if (!input.profileName) return [];
+};
+
+/** Returns no candidates when any identity/evidence ambiguity exists. */
+export function planTelegramInactiveThreadCleanup(input: CleanupPlannerInput): TelegramThreadCleanupCandidate[] {
+  return inspectCleanupCandidates(input);
+}
+
+function inspectCleanupCandidates(
+  input: CleanupPlannerInput,
+  reportBlocked?: (entry: TelegramThreadCleanupBlockedLetter) => void,
+): TelegramThreadCleanupCandidate[] {
+  const blocked = (slot: string | undefined, reason: TelegramThreadCleanupBlockedReason) => {
+    if (typeof slot === "string" && /^[A-Z]$/u.test(slot)) reportBlocked?.({ slot, reason });
+  };
+  const refuse = () => {
+    if (reportBlocked) {
+      for (const binding of input.bindings) blocked(binding.slot, "evidence-uncertain");
+    }
+    return [];
+  };
+  if (!input.profileName) return refuse();
   const bindingKeys = new Set<string>();
   const bindingTargets = new Set<string>();
   for (const binding of input.bindings) {
@@ -130,7 +167,7 @@ export function planTelegramInactiveThreadCleanup(input: {
       bindingKeys.has(binding.bindingKey) ||
       bindingTargets.has(key)
     )
-      return [];
+      return refuse();
     bindingKeys.add(binding.bindingKey);
     bindingTargets.add(key);
   }
@@ -144,7 +181,7 @@ export function planTelegramInactiveThreadCleanup(input: {
       evidenceByBinding.has(evidence.bindingKey) ||
       !validTarget(evidence.target)
     )
-      return [];
+      return refuse();
     evidenceByBinding.set(evidence.bindingKey, evidence);
   }
   const competingTargets = [
@@ -152,44 +189,49 @@ export function planTelegramInactiveThreadCleanup(input: {
     ...(input.provisioningTargets ?? []),
     ...(input.cleanupTargets ?? []),
   ];
-  if (competingTargets.some((target) => !validTarget(target))) return [];
+  if (competingTargets.some((target) => !validTarget(target))) return refuse();
   const competing = new Set(competingTargets.map(targetKey));
   const candidates: TelegramThreadCleanupCandidate[] = [];
   for (const binding of input.bindings) {
-    const inactiveSinceMs = binding.inactiveSinceMs;
-    const slot = binding.slot;
-    if (
-      !Number.isSafeInteger(inactiveSinceMs) ||
+    const { inactiveSinceMs, slot } = binding;
+    const target = targetKey(binding.target);
+    const evidence = evidenceByBinding.get(binding.bindingKey);
+    const exact = evidence && targetKey(evidence.target) === target ? evidence : undefined;
+    let reason: TelegramThreadCleanupBlockedReason;
+    if (exact?.liveOwner === "protected") reason = "live-owner";
+    else if (exact?.acceptedWork === "protected") reason = "accepted-work";
+    else if (exact?.deliveryAuthority === "protected") reason = "delivery-in-progress";
+    else if (competing.has(target)) reason = "pending-thread-operation";
+    else if (
       inactiveSinceMs === undefined ||
+      !Number.isSafeInteger(inactiveSinceMs) ||
       inactiveSinceMs < 0 ||
       !Number.isSafeInteger(binding.updatedAtMs) ||
       binding.updatedAtMs < inactiveSinceMs
-    )
+    ) reason = "inactivity-unproven";
+    else if (
+      exact?.liveOwner !== "clear" ||
+      exact.acceptedWork !== "clear" ||
+      exact.deliveryAuthority !== "clear"
+    ) reason = "evidence-uncertain";
+    else {
+      candidates.push({
+        profileName: input.profileName,
+        bindingKey: binding.bindingKey,
+        cwd: binding.cwd,
+        workspaceKey: binding.workspaceKey,
+        ...(binding.sessionId && binding.sessionKey
+          ? { sessionId: binding.sessionId, sessionKey: binding.sessionKey }
+          : {}),
+        instanceSlot: binding.instanceSlot,
+        slot: slot ?? null,
+        target: { ...binding.target },
+        inactiveSinceMs,
+        bindingUpdatedAtMs: binding.updatedAtMs,
+      });
       continue;
-    const evidence = evidenceByBinding.get(binding.bindingKey);
-    if (
-      !evidence ||
-      targetKey(evidence.target) !== targetKey(binding.target) ||
-      evidence.liveOwner !== "clear" ||
-      evidence.acceptedWork !== "clear" ||
-      evidence.deliveryAuthority !== "clear" ||
-      competing.has(targetKey(binding.target))
-    )
-      continue;
-    candidates.push({
-      profileName: input.profileName,
-      bindingKey: binding.bindingKey,
-      cwd: binding.cwd,
-      workspaceKey: binding.workspaceKey,
-      ...(binding.sessionId && binding.sessionKey
-        ? { sessionId: binding.sessionId, sessionKey: binding.sessionKey }
-        : {}),
-      instanceSlot: binding.instanceSlot,
-      slot: slot ?? null,
-      target: { ...binding.target },
-      inactiveSinceMs,
-      bindingUpdatedAtMs: binding.updatedAtMs,
-    });
+    }
+    blocked(slot, reason);
   }
   return candidates.sort((left, right) =>
     left.bindingKey.localeCompare(right.bindingKey),
@@ -289,7 +331,7 @@ export function createTelegramInactiveThreadCleanupReviewRuntime<
       operation: () => Promise<T>,
     ): Promise<T>;
   },
-): { review(): Promise<{ count: number; operationId?: string }> } {
+): { review(): Promise<TelegramInactiveThreadCleanupReview> } {
   return {
     review() {
       return deps.runWorkspaceOperation(
@@ -307,15 +349,21 @@ export function createTelegramInactiveThreadCleanupReviewRuntime<
             listPendingProvisions: deps.listPendingProvisions,
             listPendingCleanups: deps.listPendingCleanups,
           });
-          const candidates = planTelegramInactiveThreadCleanup(evidence);
-          if (candidates.length === 0) return { count: 0 };
+          const blockedBySlotAndReason = new Map<string, TelegramThreadCleanupBlockedLetter>();
+          const candidates = inspectCleanupCandidates(evidence, (entry) => {
+            blockedBySlotAndReason.set(`${entry.slot}:${entry.reason}`, entry);
+          });
+          const blockedLetters = [...blockedBySlotAndReason.values()].sort((left, right) =>
+            left.slot.localeCompare(right.slot) || left.reason.localeCompare(right.reason),
+          );
+          if (candidates.length === 0) return { count: 0, blockedLetters };
           const digest = createHash("sha256")
             .update(JSON.stringify(candidates))
             .digest("hex")
             .slice(0, 32);
           const operationId = `thread-cleanup:${digest}`;
           deps.getWorkStore().prepare(operationId, candidates);
-          return { count: candidates.length, operationId };
+          return { count: candidates.length, operationId, blockedLetters };
         },
       );
     },
@@ -1112,7 +1160,7 @@ export function createTelegramInactiveThreadCleanupRuntime(deps: {
   deleteThread: TelegramWorkspaceThreadDeletionTransport;
   onError?: (error: unknown) => void;
 }): {
-  review(): Promise<{ count: number; operationId?: string }>;
+  review(): Promise<TelegramInactiveThreadCleanupReview>;
   clean(operationId: string): Promise<TelegramInactiveThreadCleanupResult>;
 } {
   const capture = () => {

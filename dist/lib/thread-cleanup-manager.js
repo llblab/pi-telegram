@@ -32,8 +32,22 @@ function validSessionIdentity(value) {
 }
 /** Returns no candidates when any identity/evidence ambiguity exists. */
 export function planTelegramInactiveThreadCleanup(input) {
-    if (!input.profileName)
+    return inspectCleanupCandidates(input);
+}
+function inspectCleanupCandidates(input, reportBlocked) {
+    const blocked = (slot, reason) => {
+        if (typeof slot === "string" && /^[A-Z]$/u.test(slot))
+            reportBlocked?.({ slot, reason });
+    };
+    const refuse = () => {
+        if (reportBlocked) {
+            for (const binding of input.bindings)
+                blocked(binding.slot, "evidence-uncertain");
+        }
         return [];
+    };
+    if (!input.profileName)
+        return refuse();
     const bindingKeys = new Set();
     const bindingTargets = new Set();
     for (const binding of input.bindings) {
@@ -48,7 +62,7 @@ export function planTelegramInactiveThreadCleanup(input) {
             !validTarget(binding.target) ||
             bindingKeys.has(binding.bindingKey) ||
             bindingTargets.has(key))
-            return [];
+            return refuse();
         bindingKeys.add(binding.bindingKey);
         bindingTargets.add(key);
     }
@@ -57,7 +71,7 @@ export function planTelegramInactiveThreadCleanup(input) {
         if (!evidence.bindingKey ||
             evidenceByBinding.has(evidence.bindingKey) ||
             !validTarget(evidence.target))
-            return [];
+            return refuse();
         evidenceByBinding.set(evidence.bindingKey, evidence);
     }
     const competingTargets = [
@@ -66,40 +80,51 @@ export function planTelegramInactiveThreadCleanup(input) {
         ...(input.cleanupTargets ?? []),
     ];
     if (competingTargets.some((target) => !validTarget(target)))
-        return [];
+        return refuse();
     const competing = new Set(competingTargets.map(targetKey));
     const candidates = [];
     for (const binding of input.bindings) {
-        const inactiveSinceMs = binding.inactiveSinceMs;
-        const slot = binding.slot;
-        if (!Number.isSafeInteger(inactiveSinceMs) ||
-            inactiveSinceMs === undefined ||
+        const { inactiveSinceMs, slot } = binding;
+        const target = targetKey(binding.target);
+        const evidence = evidenceByBinding.get(binding.bindingKey);
+        const exact = evidence && targetKey(evidence.target) === target ? evidence : undefined;
+        let reason;
+        if (exact?.liveOwner === "protected")
+            reason = "live-owner";
+        else if (exact?.acceptedWork === "protected")
+            reason = "accepted-work";
+        else if (exact?.deliveryAuthority === "protected")
+            reason = "delivery-in-progress";
+        else if (competing.has(target))
+            reason = "pending-thread-operation";
+        else if (inactiveSinceMs === undefined ||
+            !Number.isSafeInteger(inactiveSinceMs) ||
             inactiveSinceMs < 0 ||
             !Number.isSafeInteger(binding.updatedAtMs) ||
             binding.updatedAtMs < inactiveSinceMs)
+            reason = "inactivity-unproven";
+        else if (exact?.liveOwner !== "clear" ||
+            exact.acceptedWork !== "clear" ||
+            exact.deliveryAuthority !== "clear")
+            reason = "evidence-uncertain";
+        else {
+            candidates.push({
+                profileName: input.profileName,
+                bindingKey: binding.bindingKey,
+                cwd: binding.cwd,
+                workspaceKey: binding.workspaceKey,
+                ...(binding.sessionId && binding.sessionKey
+                    ? { sessionId: binding.sessionId, sessionKey: binding.sessionKey }
+                    : {}),
+                instanceSlot: binding.instanceSlot,
+                slot: slot ?? null,
+                target: { ...binding.target },
+                inactiveSinceMs,
+                bindingUpdatedAtMs: binding.updatedAtMs,
+            });
             continue;
-        const evidence = evidenceByBinding.get(binding.bindingKey);
-        if (!evidence ||
-            targetKey(evidence.target) !== targetKey(binding.target) ||
-            evidence.liveOwner !== "clear" ||
-            evidence.acceptedWork !== "clear" ||
-            evidence.deliveryAuthority !== "clear" ||
-            competing.has(targetKey(binding.target)))
-            continue;
-        candidates.push({
-            profileName: input.profileName,
-            bindingKey: binding.bindingKey,
-            cwd: binding.cwd,
-            workspaceKey: binding.workspaceKey,
-            ...(binding.sessionId && binding.sessionKey
-                ? { sessionId: binding.sessionId, sessionKey: binding.sessionKey }
-                : {}),
-            instanceSlot: binding.instanceSlot,
-            slot: slot ?? null,
-            target: { ...binding.target },
-            inactiveSinceMs,
-            bindingUpdatedAtMs: binding.updatedAtMs,
-        });
+        }
+        blocked(slot, reason);
     }
     return candidates.sort((left, right) => left.bindingKey.localeCompare(right.bindingKey));
 }
@@ -170,16 +195,20 @@ export function createTelegramInactiveThreadCleanupReviewRuntime(deps) {
                     listPendingProvisions: deps.listPendingProvisions,
                     listPendingCleanups: deps.listPendingCleanups,
                 });
-                const candidates = planTelegramInactiveThreadCleanup(evidence);
+                const blockedBySlotAndReason = new Map();
+                const candidates = inspectCleanupCandidates(evidence, (entry) => {
+                    blockedBySlotAndReason.set(`${entry.slot}:${entry.reason}`, entry);
+                });
+                const blockedLetters = [...blockedBySlotAndReason.values()].sort((left, right) => left.slot.localeCompare(right.slot) || left.reason.localeCompare(right.reason));
                 if (candidates.length === 0)
-                    return { count: 0 };
+                    return { count: 0, blockedLetters };
                 const digest = createHash("sha256")
                     .update(JSON.stringify(candidates))
                     .digest("hex")
                     .slice(0, 32);
                 const operationId = `thread-cleanup:${digest}`;
                 deps.getWorkStore().prepare(operationId, candidates);
-                return { count: candidates.length, operationId };
+                return { count: candidates.length, operationId, blockedLetters };
             });
         },
     };
