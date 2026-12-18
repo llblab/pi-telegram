@@ -252,17 +252,23 @@ export function createTelegramPromptTurnRuntimePreparer(deps) {
     return async (messages, ctx) => {
         const rawText = extractTelegramMessagesText(messages);
         // Text-only turns must not consult attachment transport authority.
-        let classify = null;
+        let policy = null;
         const download = (id, name, source) => {
             assertCurrent?.();
-            if (classify === null)
-                classify = deps.captureUnavailable?.(messages);
+            if (policy === null) {
+                policy = deps.captureUnavailable?.(messages);
+                policy?.assertCurrent?.();
+            }
             return deps.downloadFile(id, name, source);
         };
         const firstMessage = messages[0];
         // Each deferred album member owns a separate execution fence.
         const check = deps.assertExecutionCurrent;
-        const assertCurrent = check ? () => messages.forEach(message => check(message)) : undefined;
+        const assertCurrent = () => {
+            if (check)
+                messages.forEach(message => check(message));
+            policy?.assertCurrent?.();
+        };
         assertCurrent?.();
         const replyUnavailable = [];
         const unavailable = [];
@@ -270,7 +276,7 @@ export function createTelegramPromptTurnRuntimePreparer(deps) {
             assertCurrent?.();
             if (!file.source)
                 return false;
-            const label = classify?.(file, error, reply, exhausted);
+            const label = policy?.classify(file, error, reply, exhausted);
             if (label === "retry")
                 return label;
             if (!label)

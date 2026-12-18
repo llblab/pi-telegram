@@ -107,7 +107,10 @@ export interface BuildTelegramPromptTurnOptions {
 export type BuildTelegramPromptTurnRuntimeOptions = Omit<BuildTelegramPromptTurnOptions, "readBinaryFile">;
 export interface TelegramPromptTurnRuntimeBuilderDeps<TContext = unknown, TMessage extends TelegramTurnMessage = TelegramTurnMessage> extends DownloadTelegramMessageFilesDeps {
     allocateQueueOrder: () => number;
-    captureUnavailable?: (messages: readonly TMessage[]) => ((file: TelegramFileInfo, error: unknown, reply: boolean, exhausted: boolean) => UnavailableTelegramAttachment | "retry" | undefined) | undefined;
+    captureUnavailable?: (messages: readonly TMessage[]) => {
+        assertCurrent?: () => void;
+        classify(file: TelegramFileInfo, error: unknown, reply: boolean, exhausted: boolean): UnavailableTelegramAttachment | "retry" | undefined;
+    } | undefined;
     processAttachments?: (files: DownloadedTelegramTurnFile[], rawText: string, ctx: TContext, assertCurrent?: () => void) => Promise<{
         rawText: string;
         promptFiles?: DownloadedTelegramTurnFile[];

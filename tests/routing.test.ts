@@ -4887,6 +4887,31 @@ for (const [status, caption, outcome] of [
   });
 });
 
+for (const mode of ["current", "wrong-thread", "unbound", "lost-success", "lost-failure"] as const)
+test(`Follower attachment queue requires its exact live registration (${mode})`, async () => {
+  let current = true, calls = 0;
+  const { routeRuntime, telegramQueueStore } = createRouteHarness({
+    captureFollowerDownloadAuthority: () => () => { if (!current) throw new Error("registration lost"); },
+    getDownloadFollowerTarget: () => mode === "unbound" ? undefined : { chatId: 7, threadId: mode === "wrong-thread" ? 9 : 42 },
+    async downloadFile() {
+      calls++;
+      if (mode.startsWith("lost")) current = false;
+      if (mode === "lost-success") return "/tmp/current.bin";
+      throw new TelegramApi.TelegramFileIdInvalidError();
+    },
+  });
+  const pending = routeRuntime.handleUpdate({ message: { message_id: 8, message_thread_id: 42, chat: { id: 7, type: "private" },
+    from: { id: 7, is_bot: false }, document: { file_id: "file", file_name: "report.bin" } } }, { cwd: "/repo" });
+  if (mode === "current") {
+    await pending;
+    assert.match(JSON.stringify(telegramQueueStore.getQueuedItems()), /report.bin \(invalid file ID\)/);
+  } else {
+    await assert.rejects(pending);
+    assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
+  }
+  assert.equal(calls, mode === "unbound" || mode === "wrong-thread" ? 0 : 1);
+});
+
 for (const reply of [false, true]) test(`Private unavailable document enters the agent queue (reply=${reply})`, async () => {
   await withClassicOversizeNotice({
     label: `agent-${reply}`,

@@ -283,6 +283,10 @@ import {
 import {
   getTelegramApiErrorRequestTarget,
   isTelegramApiCommitUnknownError,
+  TelegramFileContentHttpError,
+  TelegramInboundFileSizeLimitError,
+  TelegramFileIdInvalidError,
+  TelegramCloudFileTooBigError,
   TelegramApiAuthorityError,
   createTelegramApiClient,
   createTelegramBridgeApiRuntime,
@@ -4622,6 +4626,35 @@ test("Bus follower API caller sends method and multipart voice calls over local 
     await server.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Follower download evidence survives authenticated IPC only for the current registration", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-download-")), socketPath = join(dir, "bus.sock");
+  const registry = createTelegramBusFollowerRegistry(), fixture = createGuardedCallFixture("g");
+  const target = { chatId: 7, threadId: 42 };
+  const register = () => registry.register({ instanceId: "f", registrationGeneration: "g", target, connectedAtMs: 1, protocol: fixture.protocol });
+  register();
+  fixture.state.setRegistered(true, target, { generation: "g", apiRegistrationIncarnation: registry.get("f")!.registrationIncarnation });
+  let failure: Error, replace = false, seq = 0;
+  const handleEnvelope = createRawTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry, authSecret: "secret", protocolIdentity: fixture.protocol,
+    captureApiTransport: () => () => true, authorizeFollowerApiCall: () => true,
+    async callApi() { if (replace) register(); throw failure; } });
+  const server = createTelegramBusLocalServer({ socketPath, handleEnvelope });
+  const call = createTelegramBusFollowerApiCaller({ ...fixture.ports, socketPath, instanceId: "f", getAuthSecret: () => "secret",
+    getRegistrationGeneration: () => "g", createRequestId: () => `download:${++seq}` });
+  const download = () => call("downloadFile", ["file", "file.bin"]);
+  try {
+    await server.start();
+    for (failure of [new TelegramInboundFileSizeLimitError(21, 20), new TelegramCloudFileTooBigError(),
+      new TelegramFileIdInvalidError(), new TelegramFileContentHttpError(503), new TelegramFileContentHttpError(429)]) {
+      await assert.rejects(download(), error => { assert.deepEqual(error, failure); return true; });
+    }
+    failure = new Error(new TelegramFileIdInvalidError().message);
+    await assert.rejects(download(), error => error instanceof Error && !(error instanceof TelegramFileIdInvalidError));
+    failure = new TelegramFileIdInvalidError();
+    replace = true;
+    await assert.rejects(download(), error => error instanceof Error && !(error instanceof TelegramFileIdInvalidError));
+  } finally { await server.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 function createGuardedCallFixture(generation: string) {

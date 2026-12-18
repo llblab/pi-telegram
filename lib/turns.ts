@@ -434,8 +434,8 @@ export interface TelegramPromptTurnRuntimeBuilderDeps<
 > extends DownloadTelegramMessageFilesDeps {
   allocateQueueOrder: () => number;
   captureUnavailable?: (messages: readonly TMessage[]) =>
-    ((file: TelegramFileInfo, error: unknown, reply: boolean, exhausted: boolean) =>
-      UnavailableTelegramAttachment | "retry" | undefined) | undefined;
+    { assertCurrent?: () => void; classify(file: TelegramFileInfo, error: unknown, reply: boolean, exhausted: boolean):
+      UnavailableTelegramAttachment | "retry" | undefined } | undefined;
   processAttachments?: (
     files: DownloadedTelegramTurnFile[],
     rawText: string,
@@ -471,23 +471,29 @@ export function createTelegramPromptTurnRuntimePreparer<
   return async (messages, ctx) => {
     const rawText = extractTelegramMessagesText(messages);
     // Text-only turns must not consult attachment transport authority.
-    let classify: ReturnType<NonNullable<typeof deps.captureUnavailable>> | null = null;
+    let policy: ReturnType<NonNullable<typeof deps.captureUnavailable>> | null = null;
     const download: DownloadTelegramMessageFilesDeps["downloadFile"] = (id, name, source) => {
       assertCurrent?.();
-      if (classify === null) classify = deps.captureUnavailable?.(messages);
+      if (policy === null) {
+        policy = deps.captureUnavailable?.(messages);
+        policy?.assertCurrent?.();
+      }
       return deps.downloadFile(id, name, source);
     };
     const firstMessage = messages[0];
     // Each deferred album member owns a separate execution fence.
     const check = deps.assertExecutionCurrent;
-    const assertCurrent = check ? () => messages.forEach(message => check(message)) : undefined;
+    const assertCurrent = () => {
+      if (check) messages.forEach(message => check(message));
+      policy?.assertCurrent?.();
+    };
     assertCurrent?.();
     const replyUnavailable: UnavailableTelegramAttachment[] = [];
     const unavailable: (UnavailableTelegramAttachment & { messageId: number })[] = [];
     const skip = (reply: boolean) => (file: TelegramFileInfo, error: unknown, exhausted: boolean) => {
       assertCurrent?.();
       if (!file.source) return false;
-      const label = classify?.(file, error, reply, exhausted);
+      const label = policy?.classify(file, error, reply, exhausted);
       if (label === "retry") return label;
       if (!label) return false;
       if (reply) replyUnavailable.push(label);

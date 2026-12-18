@@ -18,7 +18,7 @@ import * as Machine from "./machine.js";
 import { TelegramFollowerRegistrationCancelledError, TelegramFollowerReadinessExpiredError } from "./polling.js";
 import { isPiStaleContextError } from "./pi.js";
 import { areTelegramTargetsEqual, isTelegramThreadTarget, parseTelegramTarget as parseTarget, } from "./target.js";
-import { isTelegramApiMethodRetrySafe, assertTelegramApiCallAuthority, TelegramApiAuthorityError, TelegramApiCommitUnknownError, TelegramApiFollowerNotAllowedError, TelegramApiStaleTargetError, } from "./telegram-api.js";
+import { isTelegramApiMethodRetrySafe, assertTelegramApiCallAuthority, TelegramApiAuthorityError, TelegramInboundFileSizeLimitError, TelegramCloudFileTooBigError, TelegramFileIdInvalidError, TelegramFileContentHttpError, TelegramApiCommitUnknownError, TelegramApiFollowerNotAllowedError, TelegramApiStaleTargetError, } from "./telegram-api.js";
 import * as Threads from "./threads.js";
 import { isWireRecord as isRecord } from "./wire.js";
 import { createTelegramWorkspaceAdmissionOperationId, runWithTelegramWorkspaceAdmissionsAsync, } from "./workspace-admission.js";
@@ -1165,6 +1165,8 @@ export function createTelegramBusFollowerApiCaller(deps) {
         const apiMethod = (method === "call" || method === "callMultipart") && typeof requestArgs[0] === "string"
             ? requestArgs[0] : method;
         timing.apiMethod = apiMethod;
+        const downloadOwner = method === "downloadFile" ? captureAuthority("registration") : undefined;
+        const downloadRegistration = downloadOwner ? ports.capture?.() : undefined;
         const artifact = method === "sendArtifactDocument";
         const body = method === "call" || method === "callMultipart" ? requestArgs[1] : requestArgs[0];
         if (apiMethod === "sendMessage" && getTelegramAttachmentControlId(isRecord(body) ? body.reply_markup : undefined))
@@ -1294,8 +1296,20 @@ export function createTelegramBusFollowerApiCaller(deps) {
                 throw new TelegramApiCommitUnknownError(apiMethod, error);
             throw error;
         }
+        downloadOwner?.();
         if (response.ok)
             return response.result;
+        const download = response.error?.code === "download-failed" ? response.error.download : undefined;
+        if (download && downloadOwner && downloadRegistration?.apiIncarnation === download.incarnation) {
+            if (!downloadRegistration.isCurrent())
+                throw new TelegramApiAuthorityError(true);
+            switch (download.kind) {
+                case "size": throw new TelegramInboundFileSizeLimitError(download.sizeBytes, download.maxBytes);
+                case "cloud-size": throw new TelegramCloudFileTooBigError();
+                case "invalid-id": throw new TelegramFileIdInvalidError();
+                case "http": throw new TelegramFileContentHttpError(download.status);
+            }
+        }
         const message = response.message;
         if (response.error?.code === "stale-target" &&
             response.error.chatId !== undefined &&

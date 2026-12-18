@@ -282,7 +282,7 @@ test("A failed reply and forwarded file do not hide a same-name sibling or later
       if (id === "reply" || id === "forward") throw failed;
       return `/tmp/${id}.txt`;
     },
-    captureUnavailable: () => (file, error) => error === failed ? { fileName: file.fileName, reason: "invalid file ID" } : undefined,
+    captureUnavailable: () => ({ classify: (file, error) => error === failed ? { fileName: file.fileName, reason: "invalid file ID" } : undefined }),
     async processAttachments(files, rawText) {
       assert.deepEqual(files.map(file => file.path), ["/tmp/first.txt", "/tmp/last.txt"]);
       return { rawText, promptFiles: files };
@@ -305,7 +305,7 @@ test("Cancellation of a later album member during download prevents retry and pr
     assertExecutionCurrent(message) {
       if (message.message_id === 2 && downloads) throw new Error("second source cancelled");
     },
-    captureUnavailable: () => () => "retry",
+    captureUnavailable: () => ({ classify: () => "retry" }),
     async downloadFile() { downloads++; throw new Error("unavailable"); },
     processAttachments: async () => assert.fail("cancelled album"),
   });

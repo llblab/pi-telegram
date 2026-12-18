@@ -598,6 +598,8 @@ export interface TelegramInboundRouteRuntimeDeps<
     typeof PromptTemplates.getTelegramPromptTemplateCommands
   >[0];
   downloadFile: Media.DownloadTelegramMessageFilesDeps["downloadFile"];
+  captureFollowerDownloadAuthority?: () => (() => void) | undefined;
+  getDownloadFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;
   resolveTimeLine?: (chatId: number) => string | null;
   getThinkingLevel: () => Model.ThinkingLevel;
   setThinkingLevel: (level: Model.ThinkingLevel) => void;
@@ -2184,7 +2186,8 @@ export function createTelegramInboundRouteRuntime<
     captureUnavailable(messages) {
       const first = messages[0];
       const epoch = deps.getCurrentLeaderEpoch?.();
-      if (!first || epoch === undefined || !messages.every(message =>
+      const follower = epoch === undefined ? deps.captureFollowerDownloadAuthority?.() : undefined;
+      if (!first || (epoch === undefined && !follower) || !messages.every(message =>
         message.chat?.type === "private" && message.chat.id > 0 && message.chat.id === first.chat.id &&
         message.message_thread_id === first.message_thread_id && Number.isSafeInteger(message.message_id) &&
         message.message_id > 0 && !["business_connection_id", "guest_query_id", "ephemeral_message_id",
@@ -2195,8 +2198,13 @@ export function createTelegramInboundRouteRuntime<
           (target.threadId === undefined && deps.threadStore && deps.threadStore.getBotState().threadMode !== "disabled")) return;
       const ids = messages.map(message => message.message_id);
       const execution = Updates.getTelegramUpdateExecutionFence(first);
-      return (file, error, reply, exhausted) => {
-        if (epoch !== deps.getCurrentLeaderEpoch?.() || !file.source || file.source.scope !== undefined ||
+      const assertCurrent = () => {
+        follower?.();
+        if (epoch !== deps.getCurrentLeaderEpoch?.() || follower && (target.threadId === undefined ||
+            !isDeepStrictEqual(deps.getDownloadFollowerTarget?.(), target))) throw new TelegramApi.TelegramApiAuthorityError(false);
+      };
+      return { assertCurrent, classify(file, error, reply, exhausted) {
+        if (!file.source || file.source.scope !== undefined ||
             (file.source.chat && file.source.chat.id !== target.chatId) ||
             !(reply ? first.reply_to_message?.message_id === file.source.messageId : ids.includes(file.source.messageId))) return;
         for (const [index, message] of messages.entries()) {
@@ -2215,7 +2223,7 @@ export function createTelegramInboundRouteRuntime<
           return { fileName: file.fileName, reason: "download failed" };
         }
         return resolveAttachmentFailure(file, error, exhausted);
-      };
+      } };
     },
     processAttachments: deps.inboundHandlerRuntime.process,
     resolveTimeLine: deps.resolveTimeLine,

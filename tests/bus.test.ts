@@ -123,6 +123,17 @@ test(`Native binding-eviction reader capture owns all current readers (${mode})`
   if (!live) { registry.clear(); registry.register(row); assert.equal(current(), false, "Equal restored roster/provider fields cannot revive a spent capture"); }
 });
 
+test("Download failure evidence is restricted to well-formed negative acknowledgements", () => {
+  const download = { incarnation: "a".repeat(48), kind: "http", status: 503 };
+  const ack = { kind: "bus.ack", requestId: "download:1", ok: false, error: { code: "download-failed", download } };
+  const parse = (input: unknown) => parseTelegramBusEnvelope(JSON.stringify(input));
+  assert.ok(parse(ack));
+  for (const change of [{ ok: true }, { result: "file" }, ...[
+    { ...download, status: 200 }, { ...download, incarnation: "" }, { ...download, fileId: "unexpected" },
+    { kind: "size", incarnation: download.incarnation, sizeBytes: 10, maxBytes: 20 },
+  ].map(value => ({ error: { ...ack.error, download: value } }))]) assert.equal(parse({ ...ack, ...change }), undefined);
+});
+
 test("The retired Attachment wire field refuses instead of downgrading an API call", () => {
   const envelope = { kind: "follower.callApi", requestId: "publication", instanceId: "follower", registrationGeneration: "g1",
     apiRegistrationIncarnation: "b".repeat(48), method: "call", args: ["sendMessage", {}], sentAtMs: 1 };

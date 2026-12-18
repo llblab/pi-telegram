@@ -6,7 +6,7 @@
 
 ## 0.69.0: Resilient Attachments
 
-- `Attachments`: Pi receives the available files, text and a short reason for each unavailable download, even for a single file without a caption. Direct downloads for private albums, replies and addressed group messages preserve useful input on size or invalid ID errors. Follower-proxied failures still retry. Addresses #429.
+- `Attachments`: Pi receives the available files, text and a short reason for each unavailable download, even for a single file without a caption. Private albums, replies and addressed group messages preserve useful input on size or invalid ID errors. Registered followers can receive typed download failures from the leader. Addresses #429.
 - `Retries`: Eligible file-content HTTP failures in composite turns and addressed group messages have independent per-file budgets. Authorization failures, rate limits and ambiguous errors retain retry protection.
 
 ## 0.68.0: Bounded Polling

@@ -1369,7 +1369,8 @@ export function createTelegramInboundRouteRuntime(deps) {
         captureUnavailable(messages) {
             const first = messages[0];
             const epoch = deps.getCurrentLeaderEpoch?.();
-            if (!first || epoch === undefined || !messages.every(message => message.chat?.type === "private" && message.chat.id > 0 && message.chat.id === first.chat.id &&
+            const follower = epoch === undefined ? deps.captureFollowerDownloadAuthority?.() : undefined;
+            if (!first || (epoch === undefined && !follower) || !messages.every(message => message.chat?.type === "private" && message.chat.id > 0 && message.chat.id === first.chat.id &&
                 message.message_thread_id === first.message_thread_id && Number.isSafeInteger(message.message_id) &&
                 message.message_id > 0 && !["business_connection_id", "guest_query_id", "ephemeral_message_id",
                 "direct_messages_topic", "direct_messages_topic_id"].some(key => Reflect.has(message, key))))
@@ -1381,30 +1382,36 @@ export function createTelegramInboundRouteRuntime(deps) {
                 return;
             const ids = messages.map(message => message.message_id);
             const execution = Updates.getTelegramUpdateExecutionFence(first);
-            return (file, error, reply, exhausted) => {
-                if (epoch !== deps.getCurrentLeaderEpoch?.() || !file.source || file.source.scope !== undefined ||
-                    (file.source.chat && file.source.chat.id !== target.chatId) ||
-                    !(reply ? first.reply_to_message?.message_id === file.source.messageId : ids.includes(file.source.messageId)))
-                    return;
-                for (const [index, message] of messages.entries()) {
-                    Updates.assertTelegramUpdateExecutionCurrent(message);
-                    if (message.message_id !== ids[index] || message.chat.type !== "private" ||
-                        !isDeepStrictEqual(Updates.getTelegramMessageTarget(message), target))
-                        return;
-                }
-                // A standalone source already has durable backoff. Never spend its budget on a sibling or quoted file.
-                if (eligibleFileHttp(error) && !reply && messages.length === 1 && first.media_group_id === undefined &&
-                    !first.reply_to_message && Media.collectTelegramFileInfos([first]).length === 1) {
-                    if (!execution?.isCurrent())
-                        return;
-                    if ((execution.priorFileFailureAttempts ?? 0) < 2) {
-                        Updates.observeTelegramFileFailure(error, execution);
-                        return;
-                    }
-                    return { fileName: file.fileName, reason: "download failed" };
-                }
-                return resolveAttachmentFailure(file, error, exhausted);
+            const assertCurrent = () => {
+                follower?.();
+                if (epoch !== deps.getCurrentLeaderEpoch?.() || follower && (target.threadId === undefined ||
+                    !isDeepStrictEqual(deps.getDownloadFollowerTarget?.(), target)))
+                    throw new TelegramApi.TelegramApiAuthorityError(false);
             };
+            return { assertCurrent, classify(file, error, reply, exhausted) {
+                    if (!file.source || file.source.scope !== undefined ||
+                        (file.source.chat && file.source.chat.id !== target.chatId) ||
+                        !(reply ? first.reply_to_message?.message_id === file.source.messageId : ids.includes(file.source.messageId)))
+                        return;
+                    for (const [index, message] of messages.entries()) {
+                        Updates.assertTelegramUpdateExecutionCurrent(message);
+                        if (message.message_id !== ids[index] || message.chat.type !== "private" ||
+                            !isDeepStrictEqual(Updates.getTelegramMessageTarget(message), target))
+                            return;
+                    }
+                    // A standalone source already has durable backoff. Never spend its budget on a sibling or quoted file.
+                    if (eligibleFileHttp(error) && !reply && messages.length === 1 && first.media_group_id === undefined &&
+                        !first.reply_to_message && Media.collectTelegramFileInfos([first]).length === 1) {
+                        if (!execution?.isCurrent())
+                            return;
+                        if ((execution.priorFileFailureAttempts ?? 0) < 2) {
+                            Updates.observeTelegramFileFailure(error, execution);
+                            return;
+                        }
+                        return { fileName: file.fileName, reason: "download failed" };
+                    }
+                    return resolveAttachmentFailure(file, error, exhausted);
+                } };
         },
         processAttachments: deps.inboundHandlerRuntime.process,
         resolveTimeLine: deps.resolveTimeLine,

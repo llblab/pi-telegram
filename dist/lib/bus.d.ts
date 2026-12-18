@@ -512,7 +512,8 @@ export type TelegramBusEnvelope = ({
     result?: unknown;
     protocol?: TelegramBusProtocolIdentity;
     error?: {
-        code: "commit-unknown" | "request-id-collision" | "ledger-overloaded" | "incompatible-protocol" | "stale-target" | "follower-api-not-allowed" | "workspace-binding-unavailable";
+        code: "commit-unknown" | "request-id-collision" | "ledger-overloaded" | "incompatible-protocol" | "stale-target" | "follower-api-not-allowed" | "workspace-binding-unavailable" | "download-failed";
+        download?: TelegramBusDownloadFailure;
         method?: string;
         chatId?: number;
         threadId?: number;
@@ -740,4 +741,16 @@ export declare function createTelegramBusForwardOwnershipValidator(registry: Pic
 export declare function createTelegramBusFollowerRegistry(): TelegramBusFollowerRegistry;
 /** Shared closed text-effect codec; parsing alone supplies no recipient or issuance authority. */
 export declare function parseTelegramBusSelectedMenuTextEffect(effect: unknown): TelegramBusSelectedMenuTextEffect | undefined;
+export type TelegramBusDownloadFailure = {
+    incarnation: string;
+} & ({
+    kind: "size";
+    sizeBytes: number;
+    maxBytes: number;
+} | {
+    kind: "cloud-size" | "invalid-id";
+} | {
+    kind: "http";
+    status: number;
+});
 export {};

@@ -245,7 +245,7 @@ Answers use Telegram-native Rich Markdown, with clickable commands and links. In
 
 Ask Pi to send a generated report, patch or image back to Telegram. For example: “Export the results as a CSV and send me the file.” The agent uses `telegram_attach` for files and `telegram_message` for a separate message. In a Telegram turn, attachments go back to the chat or Thread where you asked.
 
-Send a file with a caption to tell Pi what to do with it. Telegram’s cloud download limit is 20 MB, even if you raise the local limit (50 MiB by default). When the connected instance downloads files directly, Pi can still receive your message and the other files if one is too large, has an invalid ID or repeatedly fails to download. The attachment list tells Pi what went wrong, even without a caption. In Threaded Mode, followers still retry failed downloads through the leader.
+Send a file with a caption to tell Pi what to do with it. Telegram’s cloud download limit is 20 MB, even if you raise the local limit (50 MiB by default). Pi can still receive your message and the other files if one is too large, has an invalid ID or repeatedly fails to download. The attachment list tells Pi what went wrong, even without a caption. In Threaded Mode, update both the leader and followers for the same behavior.
 
 ### Voice And Media
 

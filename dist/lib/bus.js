@@ -2745,6 +2745,20 @@ function parseAckEnvelope(value, requestId) {
         envelope.protocol = protocol;
     if (isRecord(value.error)) {
         const code = value.error.code;
+        if (code === "download-failed") {
+            const d = value.error.download;
+            if (value.ok || Object.hasOwn(value, "result") || Object.keys(value.error).length !== 2 || !isRecord(d) ||
+                typeof d.incarnation !== "string" || !/^[a-f0-9]{48}$/u.test(d.incarnation))
+                return undefined;
+            const keys = Object.keys(d).length;
+            if (!(d.kind === "size" && keys === 4 && Number.isSafeInteger(d.sizeBytes) && Number.isSafeInteger(d.maxBytes) &&
+                d.maxBytes >= 0 && d.sizeBytes > d.maxBytes ||
+                d.kind === "http" && keys === 3 && Number.isSafeInteger(d.status) && d.status >= 400 && d.status <= 599 ||
+                (d.kind === "cloud-size" || d.kind === "invalid-id") && keys === 2))
+                return undefined;
+            envelope.error = { code, download: d };
+            return envelope;
+        }
         if (code === "commit-unknown" ||
             code === "request-id-collision" ||
             code === "ledger-overloaded" ||

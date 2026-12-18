@@ -12,7 +12,7 @@ import { TELEGRAM_ARTIFACT_MAX_BYTES } from "./wire.js";
 import { escapeHtml } from "./rendering.js";
 import * as Sync from "./sync.js";
 import { areTelegramTargetsEqual, parseTelegramIntegerId as asInteger, } from "./target.js";
-import { getTelegramApiErrorRequestTarget, getTelegramApiRetryAfterMs, isRetryableTelegramApiError, isTelegramApiCommitUnknownError, isTelegramTypingChatAction, TelegramApiAuthorityError, TelegramApiCommitUnknownError, isTelegramApiRequestRejected, } from "./telegram-api.js";
+import { getTelegramApiErrorRequestTarget, getTelegramApiRetryAfterMs, isRetryableTelegramApiError, isTelegramApiCommitUnknownError, isTelegramTypingChatAction, TelegramApiAuthorityError, TelegramInboundFileSizeLimitError, TelegramCloudFileTooBigError, TelegramFileIdInvalidError, TelegramFileContentHttpError, TelegramApiCommitUnknownError, isTelegramApiRequestRejected, } from "./telegram-api.js";
 import { createTelegramThreadDisplayReconciler, resolveTelegramInitialWorkspaceDisplayName, resolveTelegramLiveWorkspaceBindingKeys, } from "./thread-display.js";
 import * as ThreadNaming from "./thread-naming.js";
 import * as ThreadReconciler from "./thread-reconciler.js";
@@ -3864,7 +3864,30 @@ async function handleFollowerApiCall(envelope, deps, getNowMs) {
                     assertTransport();
                 } };
         }
-        const result = await deps.callApi(envelope.method, brokerArgs ?? transportArgs ?? envelope.args);
+        // Only the authenticated download invocation can attest a file failure, never surrounding hooks.
+        const incarnation = follower.registrationIncarnation;
+        const downloadOwner = envelope.method === "downloadFile" && transportCapture && incarnation &&
+            deps.authorizeFollowerApiCall && deps.authSecret && isTelegramBusEnvelopeAuthorized(envelope, deps.authSecret)
+            ? deps.followerRegistry.captureRegistration?.(follower.instanceId, envelope.registrationGeneration) : undefined;
+        let result;
+        try {
+            result = await deps.callApi(envelope.method, brokerArgs ?? transportArgs ?? envelope.args);
+        }
+        catch (error) {
+            if (!downloadOwner || !incarnation || !downloadOwner())
+                throw error;
+            assertTransport();
+            const download = error instanceof TelegramInboundFileSizeLimitError
+                ? { incarnation, kind: "size", sizeBytes: error.sizeBytes, maxBytes: error.maxBytes }
+                : error instanceof TelegramCloudFileTooBigError ? { incarnation, kind: "cloud-size" }
+                    : error instanceof TelegramFileIdInvalidError ? { incarnation, kind: "invalid-id" }
+                        : error instanceof TelegramFileContentHttpError ? { incarnation, kind: "http", status: error.status }
+                            : undefined;
+            if (!download || !downloadOwner())
+                throw error;
+            return { kind: "bus.ack", requestId: envelope.requestId, ok: false,
+                message: "Telegram file download failed.", error: { code: "download-failed", download } };
+        }
         brokerCompleted = !!assertBroker;
         assertBroker?.();
         if (assertBroker && (initial.apiMethod === "sendMessage" || initial.apiMethod === "sendRichMessage")) {
