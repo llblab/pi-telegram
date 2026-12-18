@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, macos-26-intel]
+        os: [macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -28,5 +28,5 @@ jobs:
         run: npm ci --timing
       - name: Build exact candidate
         run: npm run build
-      - name: Measure both scenarios in ten isolated rounds
+      - name: Measure six counterbalanced triplets on Intel
         run: node scripts/intel069.mjs

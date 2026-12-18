@@ -19595,6 +19595,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
       return createRuntimeTelegramApiResponse(true);
     if (method === "getUpdates") {
       getUpdatesCalls += 1;
+      diag069("get-" + getUpdatesCalls);
       if (getUpdatesCalls === 1) {
         return createRuntimeTelegramApiResponse([
           {
@@ -19614,6 +19615,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
       throw new DOMException("stop", "AbortError");
     }
     if (method === "sendMessage" || method === "sendRichMessage") {
+      diag069("send-" + runtimeEvents.length);
       runtimeEvents.push(`send:${getRuntimeTelegramApiText(body)}`);
       return createRuntimeTelegramApiResponse({
         message_id: 100 + runtimeEvents.length,
@@ -19684,7 +19686,11 @@ test("Extension runtime handles immediate status before queued prompt after agen
         },
       ]),
     );
-    await waitForCondition(() => runtimeEvents.length >= 1); diag069("event1");
+    diag069("before-" + runtimeEvents.length);
+    await waitForCondition(() => process.env.PROBE069 === "ordered"
+      ? runtimeEvents[1]?.startsWith("send:<b>Pi Telegram</b>") === true
+      : runtimeEvents.length >= 1);
+    diag069("end-with-" + runtimeEvents.length);
     await handlers.get("agent_end")?.(
       {
         messages: [
@@ -19696,6 +19702,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
       },
       idleCtx,
     );
+    diag069("ended");
     await waitForCondition(() => runtimeEvents.length >= 3); diag069("event3");
     assert.equal(runtimeEvents[0], "dispatch:[telegram] first request");
     assert.match(runtimeEvents[1] ?? "", /^send:<b>Pi Telegram<\/b>/);
