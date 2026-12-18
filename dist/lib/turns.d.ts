@@ -124,6 +124,8 @@ export interface TelegramPromptTurnRuntimeBuilderDeps<TContext = unknown> extend
     getAdmissionJournalBinding?: () => string | undefined;
     assertExecutionCurrent?: (message: TelegramTurnMessage) => void;
 }
-export declare function createTelegramPromptTurnRuntimePreparer<TMessage extends TelegramTurnMessage & TelegramMediaMessage, TContext = unknown>(deps: TelegramPromptTurnRuntimeBuilderDeps<TContext>): (messages: TMessage[], ctx?: TContext) => Promise<TelegramPreparedPromptTurn>;
+export declare function createTelegramPromptTurnRuntimePreparer<TMessage extends TelegramTurnMessage & TelegramMediaMessage, TContext = unknown>(deps: TelegramPromptTurnRuntimeBuilderDeps<TContext> & {
+    captureUnavailableCaption?: (messages: readonly TMessage[]) => ((error: unknown) => string | undefined) | undefined;
+}): (messages: TMessage[], ctx?: TContext) => Promise<TelegramPreparedPromptTurn>;
 export declare function buildTelegramPromptTurn(options: BuildTelegramPromptTurnOptions): Promise<PendingTelegramTurn>;
 export declare function buildTelegramPromptTurnRuntime(options: BuildTelegramPromptTurnRuntimeOptions): Promise<PendingTelegramTurn>;

@@ -5,7 +5,7 @@
  */
 import { type TelegramBusEnvelope, type TelegramBusFollowerView, type TelegramBusForeignUpdateSettlement, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusLeaderQueueHandoffOffer } from "./bus.ts";
 import { type TelegramAccessDecision, type TelegramAuthorizationState, type TelegramProfileAccessConfig, type TelegramUserPairingRuntimeDeps } from "./config.ts";
-import { TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION, TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_VERSION, type TelegramJournalPrivateTextReplyDestination, type TelegramJournaledUpdate, type TelegramRoutingInputExpiryResult, type TelegramRoutingInputJournal, type TelegramUpdateJournalAppendResult, type TelegramUpdateJournalDeadQueueOwnerRecoveryResult, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalInputClaim, type TelegramUpdateJournalOperatorDispositionInput, type TelegramUpdateJournalOperatorDispositionResult, type TelegramUpdateJournalPendingAbandonmentInput, type TelegramUpdateJournalPendingAbandonmentResult, type TelegramUpdateJournalPendingRetentionEvidence, type TelegramUpdateJournalQueueDiscardResult, type TelegramUpdateJournalQueueHandoffAcceptResult, type TelegramUpdateJournalQueueHandoffCancelResult, type TelegramUpdateJournalQueueHandoffInput, type TelegramUpdateJournalQueueHandoffOfferResult, type TelegramUpdateJournalQueueOwner, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUpdateJournalQueuedCompletion, type TelegramUpdateJournalQueuedReceiptEvidence, type TelegramUpdateJournalRoutingChooser, type TelegramUpdateJournalRoutingInput, type TelegramUpdateJournalSourceCompletion } from "./journal.ts";
+import { TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION, TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_VERSION, type TelegramJournalPrivateTextReplyDestination, type TelegramJournaledUpdate, type TelegramRoutingInputExpiryResult, type TelegramRoutingInputJournal, type TelegramUpdateJournalAppendResult, type TelegramUpdateJournalDeadQueueOwnerRecoveryResult, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalStore, type TelegramUpdateJournalInputClaim, type TelegramUpdateJournalOperatorDispositionInput, type TelegramUpdateJournalOperatorDispositionResult, type TelegramUpdateJournalPendingAbandonmentInput, type TelegramUpdateJournalPendingAbandonmentResult, type TelegramUpdateJournalPendingRetentionEvidence, type TelegramUpdateJournalQueueDiscardResult, type TelegramUpdateJournalQueueHandoffAcceptResult, type TelegramUpdateJournalQueueHandoffCancelResult, type TelegramUpdateJournalQueueHandoffInput, type TelegramUpdateJournalQueueHandoffOfferResult, type TelegramUpdateJournalQueueOwner, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUpdateJournalQueuedCompletion, type TelegramUpdateJournalQueuedReceiptEvidence, type TelegramUpdateJournalRoutingChooser, type TelegramUpdateJournalRoutingInput, type TelegramUpdateJournalSourceCompletion } from "./journal.ts";
 import type { TelegramMessageOwnershipStore } from "./ownership.ts";
 import type { TelegramProcessLiveness } from "./process-identity.ts";
 import { type PendingTelegramControlItem, type TelegramControlQueueHandoffPayload, type TelegramQueueAdmissionReceipt, type TelegramQueueHandoffPayload, type TelegramQueueHandoffStageResult, type TelegramQueueHandoffStagingRuntime, type TelegramQueueItem, type TelegramQueueReactionDisposition } from "./queue.ts";
@@ -192,6 +192,10 @@ export interface TelegramDeferredAbandonmentRecoveryPage {
 }
 type TelegramHistoricalInputPredicate = (original: TelegramUpdateJournalEntry) => boolean;
 /** Read-only exact-source observation by its live worker; not an acceptance or removal grant. */
+type PollingCutover = NonNullable<Parameters<TelegramUpdateJournalStore["appendBatch"]>[4]> & {
+    runtimeKey: string;
+    recoveryKey: string;
+};
 export interface TelegramDeferredSourceEvidence extends TelegramUpdateJournalEntryDigest {
     journalBindingKey: string;
     /** Supplied only after caller-owned acceptance publication; requires a durable removal ACK. */
@@ -610,7 +614,7 @@ export interface TelegramUpdateWorkerRuntimeDeps<TContext> {
     journal: TelegramUpdateWorkerJournalPort;
     executeUpdate: (update: TelegramJournaledUpdate, ctx: TContext, signal: AbortSignal, target?: TelegramTarget & {
         threadId: number;
-    }, freshGroupReply?: true) => Promise<TelegramUpdateAdmissionOutcome> | TelegramUpdateAdmissionOutcome;
+    }, freshGroupReply?: true, previousFailure?: TelegramUpdateJournalEntry["failure"]) => Promise<TelegramUpdateAdmissionOutcome> | TelegramUpdateAdmissionOutcome;
     /** Native source-only binding, installed by the admission-worker assembly rather than ordinary dispatch. */
     admitPreparedLiveInput?: (update: TelegramJournaledUpdate, ctx: TContext, signal: AbortSignal) => Promise<{
         outcome: TelegramUpdateAdmissionOutcome;
@@ -808,6 +812,7 @@ export interface TelegramLiveStatusConsumption {
 export type TelegramHistoricalReviewVerdict = boolean | "retain" | "revive";
 /** A saved chooser clock that proves an untouched, unexpired choice whose chooser message can be revived. */
 export declare function isRevivableTelegramRoutingInput(entry: Pick<TelegramUpdateJournalEntry, "state" | "routingInput">, nowMs: number): boolean;
+export declare function observeTelegramFileFailure(error: Error, execution: TelegramUpdateExecutionFence): void;
 export declare function createTelegramUpdateWorkerRuntime<TContext>(deps: TelegramUpdateWorkerRuntimeDeps<TContext>): TelegramUpdateWorkerRuntime<TContext>;
 /**
  * Verdict returned by a public Telegram update handler.
@@ -817,6 +822,7 @@ export declare function createTelegramUpdateWorkerRuntime<TContext>(deps: Telegr
  */
 export type TelegramUpdateHandlerVerdict = "consume" | "pass";
 export interface TelegramUpdateExecutionFence {
+    readonly priorFileFailureAttempts?: number;
     readonly generation: number;
     readonly updateId: number;
     readonly signal: AbortSignal;
@@ -919,7 +925,7 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
     recoveryKey: string;
     recipientBindingKey?: string;
     journal: TelegramUpdateWorkerJournalPort & {
-        appendBatch: (updates: readonly TelegramJournaledUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
+        appendBatch: (updates: readonly TelegramJournaledUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean, pollingBatch?: TelegramUpdateJournalEntryDigest[], cutover?: PollingCutover) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
         applyOperatorDisposition?: (input: TelegramUpdateJournalOperatorDispositionInput) => TelegramUpdateJournalOperatorDispositionResult;
         discardQueued?: (input: {
             queueKind: "prompt" | "control";
@@ -1072,7 +1078,7 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends Teleg
     onSessionStart: (ctx: TContext) => Promise<void>;
     onSessionShutdown: () => Promise<void>;
     onTransportChanged: (ctx?: TContext) => Promise<void>;
-    appendBatch: (updates: readonly TelegramJournaledUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
+    appendBatch: (updates: readonly TelegramJournaledUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean, pollingBatch?: TelegramUpdateJournalEntryDigest[], cutover?: PollingCutover) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
     discardQueueReceipt: (input: {
         queueKind: "prompt" | "control";
         receiptId: string;

@@ -237,7 +237,9 @@ export declare function createTelegramUpdateJournalEntryDigest(entry: TelegramUp
 export interface TelegramUpdateJournalFile {
     version: typeof TELEGRAM_UPDATE_JOURNAL_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION;
     revision?: number;
+    emptyProbeStop?: TelegramUpdateJournalLowCursorStop;
     acceptedThroughUpdateId?: number;
+    pollingBatch?: TelegramUpdateJournalEntryDigest[];
     profile: string;
     botIdentity: TelegramUpdateJournalBotIdentity;
     entries: TelegramUpdateJournalEntry[];
@@ -459,8 +461,10 @@ export interface TelegramUpdateJournalLowCursorStopInput extends TelegramUpdateJ
 export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> {
     routingInputs?: TelegramRoutingInputJournal;
     read(): TelegramUpdateJournalSnapshot<V>;
+    readPollingCursor(): number | undefined;
     /** Strict write-once stop evidence for this journal's stable profile+bot polling source scope. Throws on corrupt/unreadable evidence. */
     readLowCursorStop(): TelegramUpdateJournalLowCursorStop | undefined;
+    completeEmptyProbe(stop: TelegramUpdateJournalLowCursorStop, revision: number, isCurrent: () => boolean): void;
     /** Publish the stop once, fenced by the exact current owner and current saved cursor; never releases or replaces it. */
     recordLowCursorStop(input: TelegramUpdateJournalLowCursorStopInput): TelegramUpdateJournalLowCursorStop;
     /** Read-only protection evidence for this snapshot entry, never commit/execution authority. */
@@ -470,7 +474,11 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
      * @param isCurrent Synchronous check of caller-captured authority under append
      * admission and serialization. Only true permits admission.
      */
-    appendBatch<TUpdate extends TelegramUpdateJournalInput>(updates: readonly TUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean): TelegramUpdateJournalAppendResult;
+    appendBatch<TUpdate extends TelegramUpdateJournalInput>(updates: readonly TUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean, pollingBatch?: TelegramUpdateJournalEntryDigest[], reopen?: {
+        revision: number;
+        previous: TelegramUpdateJournalEntryDigest[];
+        offset: undefined;
+    }): TelegramUpdateJournalAppendResult;
     markQueued(receipt: TelegramUpdateJournalQueueReceipt): TelegramUpdateJournalQueueResult;
     markExecutionFailure(input: TelegramUpdateJournalFailureInput): TelegramUpdateJournalFailureResult;
     applyOperatorDisposition(input: TelegramUpdateJournalOperatorDispositionInput): TelegramUpdateJournalOperatorDispositionResult;
@@ -547,7 +555,10 @@ export interface TelegramUpdateJournalSegment {
     version: TelegramUpdateJournalFile["version"];
     revision: number;
     previousRevision: number;
+    emptyProbeStop?: TelegramUpdateJournalLowCursorStop;
+    reopenedFrom?: number;
     acceptedThroughUpdateId?: number;
+    pollingBatch?: TelegramUpdateJournalEntryDigest[];
     profile: string;
     botIdentity: TelegramUpdateJournalBotIdentity;
     upsertedEntries: TelegramUpdateJournalEntry[];

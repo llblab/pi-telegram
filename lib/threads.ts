@@ -712,6 +712,7 @@ export interface TelegramTopicTargetStore {
   captureReadScope: (expected?: { path: string; profile: string }) => () => boolean;
   /** Synchronous original-reader observation under the canonical envelope guard; never publication or recovery authority. */
   observeWorkspaceSnapshot: <T>(observe: () => T) => T;
+  isClassicPollingWorkspaceClear: (restore: TelegramWorkspaceRestore) => boolean;
   /** Optional caller fence supplements, never replaces, captured publication authority. */
   persist: (isCurrent?: () => boolean) => Promise<void>;
   invalidateTarget: (
@@ -6564,6 +6565,17 @@ export function createTelegramTopicTargetStore(
       } catch {
         return false;
       }
+    },
+    isClassicPollingWorkspaceClear(restore) {
+      // Scope/revision validation and cold claims must describe the same physical snapshot.
+      return observeWorkspaceSnapshot(() => {
+        if (restore.listLiveRebindings().length) return false;
+        const file = readWorkspaceReadOnlyProjection();
+        return file.bot.threadMode === "disabled" && !file.threads.length &&
+          !file.workspaceBindings?.length && !file.workspaceRetirements?.length &&
+          !file.pendingProvisions?.length && !file.pendingCleanups?.length &&
+          !file.reservations?.length && !file.sessionReplacement && !file.workspaceRestore?.temporaryThreads?.length;
+      });
     },
     getWorkspaceReaderRequirements() {
       const file = readWorkspaceReadOnlyProjection();

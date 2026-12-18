@@ -30,9 +30,7 @@ pi install git:github.com/llblab/pi-telegram
 
 Pi loads Telegram Skills through its package manifest. [Raw checkouts](./docs/public-api.md#skill-discovery) can contribute missing bridge Skills. Explanations and HTML artifacts remain supported through independently installed tools; Telegram delivers requested files.
 
-The extension requires Pi `1.0.0` or newer, matching the package's peer dependencies. Its Activity API uses the public `agent_settled` lifecycle event to keep retries/continuations under one activity identity and release that identity only after the run fully settles.
-
-Pi is the primary and only officially supported host. Narrow host-neutral adapters preserve ordered prompt blocks and normalize synchronous or asynchronous legacy/generic settings services for Pi-compatible hosts, but this is best-effort compatibility rather than an OMP support guarantee. Alternate-host shims must still reproduce required Pi lifecycle semantics—especially `agent_settled`—and their maintainers own ongoing validation.
+Requires Pi `1.0.0` or newer. Pi is the only officially supported host.
 
 ## Quick Start
 
@@ -51,7 +49,7 @@ Run this inside Pi:
 /telegram-setup
 ```
 
-Paste the bot token. If `~/.pi/agent/telegram.json` already contains a saved token, setup offers it as the default. If no saved token exists, setup prefills the first supported alias (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_KEY`, `TELEGRAM_TOKEN`, or `TELEGRAM_KEY`) as an environment reference such as `$TELEGRAM_BOT_TOKEN`, validates the resolved value, and persists the reference instead of copying the secret. Bot/session identity persists under `profiles.default`; shared handlers and assistant/voice/time settings remain top-level. `/telegram-setup default` and `/telegram-connect default` are exact aliases for the bare commands. Use `/telegram-setup <name>` only when you want an additional bot profile. Cancelling or failing named-profile token validation leaves the currently active profile and polling runtime unchanged; setup reports the profile as saved and connected only after polling startup succeeds.
+Paste the bot token or accept the saved one. If you set a [token environment variable](#environment-configuration), setup can save a reference such as `$TELEGRAM_BOT_TOKEN` instead of copying the secret. Use `/telegram-setup <name>` to add another bot. Setup offers a saved token first. The bare commands use the `default` profile. You can keep different bots for different projects while sharing preferences such as voice, activity and time display.
 
 ### 3. Connect this Pi instance and its active session
 
@@ -59,19 +57,17 @@ Paste the bot token. If `~/.pi/agent/telegram.json` already contains a saved tok
 /telegram-connect
 ```
 
-The connected Pi instance owns Telegram polling. Use `/telegram-connect <profile>` to activate a named profile; both connect and setup complete saved profile names in the Pi terminal. If there is no usable default, interactive connect can offer a profile chooser. Each profile is a parallel bot runtime with isolated polling, diagnostics, Threaded Mode state, and local bus transport; the `default` profile keeps unsuffixed runtime paths. In classic mode each profile uses a singleton lock. When Telegram private-chat Threaded Mode is available, one live instance becomes the profile's leader and later visible Pi instances register as followers. Reopening the same Pi session with `pi -c` can restore its remembered Thread in a new process, even if the selected profile has no live leader or its last leader ran in a different directory. A live leader registers the returning session as a follower. If `/resume` immediately follows `/telegram-connect`, or the bridge is already connected, connection intent follows the switch: the destination restores its own Thread/slot or receives a new binding, never the source session's Thread. For file-backed Pi sessions, a same-process `/new`, `/fork`, or `/reload` from a connected named profile keeps that profile and reconnects automatically. A fresh process or an unrelated startup still requires explicit `/telegram-connect <profile>`.
+Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
 
-If a follower connects while its original leader's Thread mode or local IPC endpoint is still becoming ready, `/telegram-connect` uses one eight-second readiness budget without another command. Connection waiting is allowed only before native registration issuance; an issued request keeps its independent ACK timeout. Only acknowledged registration grants follower delivery; a timeout or changed session/profile/owner ends that attempt without takeover. Positive Classic mode keeps explicit takeover. See [Runtime Self-Healing](./docs/architecture.md#runtime-self-healing-high-priority-planned) for scope and acceptance limits.
+Resume with `pi -c` to return to a remembered Thread. In a connected instance, `/resume` switches to the destination session’s Thread. `/new`, `/fork` and `/reload` keep the active profile for file-backed sessions. For an unrelated new session, connect explicitly.
 
-`/telegram-connect` can reset a damaged shared `state.json` once it can safely acquire the state transaction. This forgets every profile's runtime continuity without touching `telegram.json`, Pi history or Telegram tabs. If a transaction guard itself is reported unverifiable, stop every Pi process and follow the [manual guard repair](./docs/architecture.md#transaction-guard). Permission errors still stop connection.
+**Recovery:** Reconnecting can [reset damaged shared state](./docs/architecture.md#damaged-state-reset-operator-approved) across all profiles. This forgets runtime connections, not your configuration, Pi history or Telegram tabs.
 
-If Thread creation was interrupted, an explicit `/telegram-connect` can reset that unfinished attempt and try a fresh connection without clearing queued prompts or taking over a live leader. A lost Telegram response may leave an extra tab behind; known tabs are reused rather than blindly recreated. Both peers need connection-recovery support. See [Connection Recovery](./docs/architecture.md#explicit-connection-recovery).
+If [Thread creation was interrupted](./docs/architecture.md#explicit-connection-recovery), reconnecting may leave an extra tab. Check `/telegram-status --debug` before retrying.
 
 The prompt queue is session-local. Before a reload or restart, let it drain or knowingly accept losing waiting work and re-send what still matters afterwards; nothing is replayed automatically.
 
-Ordinary network or admission failures use exponential retry pauses capped at 30 seconds, without permanently stopping after an arbitrary attempt count. The poller recovers when the outage clears. Explicit `/telegram-disconnect` still attempts to stop its captured local transport if Thread cleanup is unavailable; it reports unconfirmed cleanup rather than successful deletion, and an old disconnect cannot stop a new connection. Incomplete stop/release remains visible; check `/telegram-status --debug` and keep Pi open.
-
-Persistent competing `getUpdates` clients cause a bounded transport stand-down rather than endless retries. Accepted local work remains queued/executable, but Telegram delivery stops. Inspect `/telegram-status --debug`, stop the competing client, then reconnect. See [Runtime Ownership](./docs/architecture.md#runtime-ownership).
+If another client is polling the same bot, stop that client and reconnect. See [Runtime Ownership](./docs/architecture.md#runtime-ownership).
 
 ### 4. Pair your Telegram account
 
@@ -81,7 +77,7 @@ Open the bot DM and send:
 /start
 ```
 
-The first Telegram user successfully paired with the bot becomes the allowed owner. Pairing is saved before the candidate is authorized in memory; a failed save remains unpaired and can retry without overwriting an already configured owner. Other users are ignored. This is a first-contact security boundary: keep the bot private and send `/start` immediately after connecting. For stricter setup, restrict access to your account in the BotFather Mini App when that control is available, or preconfigure your numeric Telegram user id as `profiles.default.allowedUserId` in the existing `~/.pi/agent/telegram.json` before connecting (preserve the saved `botToken` and any other settings):
+**Keep the bot private and send `/start` immediately.** The first account to pair becomes the owner. To restrict pairing in advance, use BotFather’s access controls where available, or set `profiles.default.allowedUserId` to your numeric Telegram ID in `~/.pi/agent/telegram.json`. Preserve the saved `botToken` and other settings:
 
 ```json
 {
@@ -93,8 +89,6 @@ The first Telegram user successfully paired with the bot becomes the allowed own
   }
 }
 ```
-
-After required pairing state is persisted, `/start` is admitted independently from best-effort menu rendering and BotFather command-list synchronization, so either Telegram side effect can fail or remain in flight without stopping later inbound updates.
 
 ### 5. Enable optional bot capabilities in BotFather
 
@@ -138,9 +132,9 @@ Enable the optional capabilities the bridge needs in the [@BotFather](https://t.
 | Model and thinking | Switch model or thinking level from Telegram through safe continuation flows, including an active local/TUI agent run. | Mobile control can stop, switch, and resume in the same session context instead of returning a false busy dead end. |
 | Compaction | Confirm `/compact`, show native active status during compaction, and preserve Telegram-owned turn semantics. | Context maintenance is visible and safe from the phone. |
 | Draft previews | Show Telegram's native `…typing` indicator whenever the connected instance is doing agent work, or enable Rich Draft previews for streamed answer text. | Local prompts, Telegram turns, and autonomous continuations remain visibly active while draft visibility stays independent from final rendering. |
-| Activity | Keep the default `verbose` technical surface, show only `thinking`, show only `tools`, or select `quiet` for answer-only delivery. Every instance reloads this shared file-backed choice before a new agent run; thinking accumulates for two seconds and then updates at most every two seconds in a headerless expandable quote, while each tool uses one iconless closed root row containing nested evidence details. | Persistent collapsed technical activity minimizes chat height and stays bounded, redacted, target-fenced, free of URL previews, and visually separate from semantic assistant answers. |
+| Activity | Choose `verbose` (default), `thinking`, `tools` or `quiet` in Settings. | Follow progress in expandable messages or receive only the answer. |
 | Assistant rendering | Choose Native Rich Markdown or legacy Markdown-to-HTML for final assistant replies. | Renderer compatibility is explicit instead of being conflated with draft previews. |
-| Bridge UI rendering | Render thinking through headerless expandable HTML with inline emphasis/code, render each tool as an iconless native Rich root details tree with immediately visible arguments and collapsed secondary evidence, and keep menus, queue controls, status, settings, diagnostics, and sections on Telegram HTML/plain UI. | Harness-owned surfaces remain operationally predictable and visually distinct from model-authored answers. |
+| Bridge UI rendering | Expand tool results and thinking details when you need them. | Keep the conversation compact and answers easy to find. |
 | Inbound files | Download inbound files to the Pi agent temp directory with size limits. | Screenshots, PDFs, datasets, and artifacts enter Pi as inspectable local files. |
 | Outbound artifacts | Return generated files through `telegram_attach` before separate active-turn text, or by explicit direct delivery. | Agents send real artifacts in causal order, not as pasted blobs. |
 | Voice input | Route audio through configured command-template handlers, programmatic handlers, or STT providers. | Voice notes become usable prompt context. |
@@ -150,9 +144,9 @@ Enable the optional capabilities the bridge needs in the [@BotFather](https://t.
 | Callback routing | Route known callbacks to the owner extension and unknown callbacks back into Pi. | Companion extensions can build UI without polling Telegram themselves. |
 | Threaded Mode | Run one leader plus visible follower Pi instances through named private-chat threads. | One bot can host a local multi-instance Pi organism without hidden process spawning. |
 | Group & Guest Access | Opt in specific groups and allowlist users per profile with owner reply commands, working placeholders, UI Kit tap protection, dynamic safe-tool narrowing, and ephemeral RAM history. | Share one Pi session safely in group chats or Guest Mode without granting DM, shell, or admin authority. |
-| Reroute and restore | Give text, voice, files and albums sent from `All`, plus unknown threads, explicit reroute and replace/restore choices. | Reroute from a routing tab forwards the prompt into the selected Thread before agent admission and anchors replies there; cleanup still requires source ACKs. Restore rebinds the tab and may remove only the replaced old tab after positive cleanup proofs. Blocked cleanup preserves the relocation and protected work. |
+| Reroute and restore | Send text, voice, files or albums from `All` or an unfamiliar Thread and choose a live session. | Reroute forwards the prompt to that session’s Thread. Restore brings the session to the current tab instead. |
 | Extension sections | Add menu sections, commands, status rows, settings, callbacks, and delivery helpers from companion extensions. | `pi-telegram` becomes a platform surface for other Pi extensions. |
-| Runtime diagnostics | Use `/telegram-status` and recent runtime events for connection, role, negotiated bus protocol/build/capabilities, separate polling and inbound-worker progress, journal depth, local/foreign queue ownership, automatic retry waits, transport, and failures. | Compatible build skew, foreign semantic authority, a healthy poller, durable backoff and an infrastructure-blocked worker remain distinguishable without hidden logs. |
+| Runtime diagnostics | Use `/telegram-status` to check the connection, polling and queue. | See which instance owns the work and whether it is running, waiting or retrying. |
 | Safety and ownership | Pair one owner, lock transport, scope targets, and reject fake terminal behavior. | Remote access remains explicit, bounded, and understandable. |
 
 ## Core Loop
@@ -185,11 +179,11 @@ Use these in the bot DM.
 | `/stop` | Abort the active run and clear waiting Telegram turns |
 | `/` | Send a lone slash to list every public command, including shortcuts, companion commands and prompt templates |
 
-The `/` catalogue lists `/quit` as its last command, before any prompt templates. This emergency command opens an owner-only confirmation to cancel active work and request orderly exit of this Pi instance when its terminal is unavailable. It is not listed in the bot menu; normal shutdown clears waiting queue work, but does not delete Pi history or force-kill other processes. See the [command contract](./docs/public-api.md#user-facing-api) for limits and on-quit behavior.
+If you lose terminal access, use `/quit` from the `/` catalogue. Only the owner can confirm it. This cancels work and exits the connected Pi instance, clearing waiting prompts but preserving Pi history.
 
 Hidden compatibility shortcuts: `/help`, `/status`, `/model`, `/thinking`, `/queue`, and `/settings` jump into the same menu system.
 
-A slash command that nothing recognizes is answered with the same catalogue instead of reaching the model; names Pi knows and text that is not command-shaped, such as paths, `/skill:name` or hyphenated names, continue as ordinary prompts. The catalogue groups bot-menu commands first, other public commands alphabetically next, and prompt-template commands last, with blank lines between blocks.
+Unrecognized commands show the catalogue. Paths, `/skill:name` and hyphenated names still pass through as prompts.
 
 ## Pi Commands
 
@@ -204,8 +198,6 @@ Run these inside Pi.
 | `/telegram-connect [profile] --name <Thread name>` | Connect, then give this instance's Threaded Mode tab a manual display name, the same as Telegram `/name` |
 | `/telegram-disconnect` | Confirm, then stop polling, release ownership, and delete this instance's Threaded Mode tab; graceful Pi quit always preserves restart ownership and independently deletes the tab only when automatic cleanup is enabled |
 | `/telegram-status [full]` | Inspect connection, polling, inbound work and queue as YAML in Pi. Add `full` for retry details, transport and recent redacted events (`--debug` still works). |
-
-A validated connect can reset damaged shared state, including before profile-switch teardown. Unverifiable guards and Restore-history conflicts stop connection rather than grant permission to reset files. Inspect `/telegram-status --debug` and the [damaged-state recovery instructions](./docs/architecture.md#damaged-state-reset-operator-approved).
 
 Named profile identifiers contain only lowercase ASCII letters and digits (maximum 32 characters); `default`, `main`, and `active` remain reserved. For separate bots or separate settings per launcher, see [Multiple Launchers](#multiple-launchers). If graceful thread deletion was interrupted, a same-profile replacement reuses its still-active thread and cancels the superseded cleanup instead of deleting and recreating the tab during startup.
 
@@ -251,17 +243,19 @@ Answers use Telegram-native Rich Markdown, with clickable commands and links. In
 
 ### Files And Artifacts
 
-Agents can format questions with `telegram_confirm` and `telegram_choice` JSON fences or HTML comments. Buttons begin neutral; a completed answer sends ordinary question/answer JSON, without tags, versions or IDs. Exact-N Choice toggles/checks options locally and submits one label array at N; Choice arrays run a one-message sequential wizard and return one ordered answer array only at completion. No new agent tools or waiting SDK calls are needed. See [Agent Selection Markup](./docs/public-api.md#agent-selection-markup).
+Ask Pi to send a generated report, patch or image back to Telegram. For example: “Export the results as a CSV and send me the file.” The agent uses `telegram_attach` for files and `telegram_message` for a separate message. In a Telegram turn, attachments go back to the chat or Thread where you asked.
 
-Inbound files land under `<agent-dir>/tmp/pi-telegram` and default to a 50 MiB local limit. The inbound limit variable controls only that local cap; Telegram's Bot API `getFile` download limit (20 MB for bots) still applies to cloud files and cannot be raised here. In a direct private chat, a single-file message that exceeds an applicable download limit or whose nonempty `file_id` is permanently rejected by `getFile` as `invalid file_id` receives a reply (`⚠️ File is too large to download.` or `❌ File reference is invalid.`); the source is removed only after that reply is confirmed. A lost acknowledgement retains the source and retries, so the reply may appear more than once. The ambiguous `wrong file_id` or temporarily unavailable rejection, and messages with albums or replies carrying files or Threaded Mode input without a concrete Thread, keep ordinary retry behavior. `telegram_attach` is the canonical outbound file path. During Telegram-originated turns it attaches to the active reply; during explicit local/TUI delivery it can send to the paired/default chat or routed Threaded Mode target.
+Send a file with a caption to tell Pi what to do with it. Telegram’s cloud download limit is 20 MB, even if you raise the local limit (50 MiB by default). For a single file in a private chat, the bot can report an oversized or invalid file. After repeated download failures, Pi may still receive your caption with a note that the file is unavailable.
 
 ### Voice And Media
 
-Voice notes, audio, images, PDFs, and other media can pass through configured inbound handlers, programmatic handlers, or registered STT providers. Round videos arrive as MP4 attachments; the [opt-in FFmpeg recipe](./docs/inbound.md#video-notes-and-mp4-preprocessing) adds a first frame and sends extracted audio through the existing audio pipeline. Outbound voice can use configured `outboundHandlers` or registered TTS providers; `pi-telegram` owns reply policy and Telegram transport, while providers own synthesis. Configure provider-neutral local/API pipelines and ordered fallbacks through [`telegram.json` command templates](./docs/voice.md#choose-an-integration-path). The default `manual` reply mode still supports intentional voice delivery through explicit `telegram_voice` actions; `mirror` and `always` add automatic voice policy. Explicit actions prefer positional `{text}`, `{text|lang}`, or `{text|lang|rate}` cells and use JSON for multiline content, named fields, or escaping.
+Use [voice settings](./docs/voice.md#choose-an-integration-path) to connect speech recognition and synthesis. Choose `manual` for voice on request, `mirror` to answer voice with voice, or `always` for automatic voice replies. Inbound handlers can also process images, PDFs and audio. Round videos arrive as MP4 files; the [optional FFmpeg recipe](./docs/inbound.md#video-notes-and-mp4-preprocessing) extracts a frame and audio. For example, send a voice note with a task, then read the result in chat or listen to the spoken reply. You can configure local providers, API services and ordered fallbacks in `telegram.json`.
 
 ### Buttons And Callbacks
 
 Assistant replies can include native prompt buttons between paragraphs or in a footer. Clicking a button queues its prompt or invokes its owning extension action; in groups, button taps are restricted by default to the originating requester or paired owner and never escalate non-owners to owner tools or `app::method` calls. See the [button syntax and examples](./docs/public-api.md#tools-and-assistant-authored-actions).
+
+Agents can ask for confirmation, offer single or multiple choices, or guide you through a sequence of questions. Tap the buttons to answer. See [Agent Selection Markup](./docs/public-api.md#agent-selection-markup) for `telegram_confirm` and `telegram_choice`.
 
 ### Group And Guest Access
 
@@ -270,7 +264,7 @@ By default, only the paired owner (`profiles.<name>.allowedUserId`) can interact
 - Reply to a user's message with `/allow [all|guest|groups]`, `/revoke`, `/block`, or `/unblock` in a group (or use Guest Mode `@bot /allow` — directly in a 1-on-1 chat without replying, or replying in a group), or pass a numeric Telegram user ID.
 - `/allow` defaults to `all` for a new user and keeps an existing scope on repeat. Use `all` explicitly to widen it. Inside a group, group-eligible grants enable a disabled group in `allowlist` mode; losing the last eligible user disables `allowlist` groups. Use `/group on [allowlist|all]` or `/group off` for manual overrides or open trusted groups, and manage entries in Settings → Access.
 - `denyUsers` always wins fail-closed; unauthorized chatter in groups is ignored silently, and allowlisted users never gain private DM access, menus, or queue controls.
-- In opt-in groups, the bot responds only to explicit `@bot_username` mentions or replies to its own messages, sends an immediate reply-anchored working placeholder edited in place with the final answer, narrows `pi.setActiveTools` during `trust:allowed` turns to what `access.allowedUserTools` grants (by default only network lookup, never local files or a shell, and restoring owner tools on completion, abort, or session switch), and exposes a read-only, turn-locked `telegram_group_history` tool backed by an ephemeral RAM-only ring buffer. The history tool is scoped to one topic, but the model still uses the active Pi session. Use a separate Pi session and bot profile for a different audience. Group replies omit private drafts and technical activity; switch models after a group or guest request finishes.
+- In enabled groups, mention `@bot_username` or reply to the bot. Group replies omit private drafts and technical activity. Allowed users get only the tools in `access.allowedUserTools` (network lookup by default, not files or shell). Group history is limited to the topic, but the model still uses the active Pi session. **Use a separate session and bot profile for a different audience.**
 
 Direct sends outside the default destination require an enabled group, a registered Thread, or an explicit profile destination. Configure `delivery.chatIds` for additional chats and `delivery.channels` for channel posts. For a forum topic, enable its group and use `chat_id` plus `thread_id`; `thread` is for live Pi instances. See [configuration](./docs/public-api.md).
 
@@ -285,18 +279,17 @@ Classic private DM mode is the base product mode. When Telegram private-chat Thr
 - Each connected instance gets a Telegram thread target.
 - Queued work for a live follower transfers through authenticated exact-journal handoff rather than replaying under the transport owner.
 - Reopening, resuming, or replacing the process for the same Pi session can restore a retained Thread; distinct sessions in one directory keep independent bindings and letter slots.
-- Unknown threads are preserved and offered explicit reroute/restore choices. Pending choices and accepted work protect routing tabs. Cancel settles exact journal custody even if the Telegram view is unavailable; deferred last-Cancel cleanup rechecks the original session and current protection. An unknown deletion outcome never causes another deletion.
+- In an unfamiliar Thread, choose where to send the message or cancel it. Pending choices and accepted work protect routing tabs.
 - The bridge manages 26 `A`–`Z` slots per profile; this is not a Telegram API limit. Only an explicit new connection when all slots are occupied or reserved can trigger eviction, never restore or automatic recovery. The leader and registered followers keep their slots. Among eligible unregistered slots the oldest activity wins, but only after at least 24 seconds without a signal. If all 26 are connected, close an unused Pi instance and retry later. Busy connections, accepted work, and uncertain evidence are protected. If no eligible connection can be proven, the new connection is refused.
-- At capacity, an explicit `/telegram-connect` can reset a damaged session recipient journal whose final segment contains invalid JSON. Pending or retrying messages in that journal can be lost without a backup. This does not reset polling or bypass checks for queued work.
+- At capacity, reconnecting can reset a damaged session journal. Pending or retrying messages in that journal may be lost.
 - Eviction **deletes the Telegram Thread and all its messages**, but leaves Pi running and preserves its local session history and project files. The affected session must explicitly reconnect to get a new Thread. A slot is reused only after confirmed deletion or confirmed absence and durable retirement, never by reassigning the letter alone. See [Demand-Driven Slot Rotation](./docs/multi-instance-bus.md#demand-driven-slot-rotation).
-- During follower registration, a Telegram rate limit (`429`) can defer an optional visibility notice for an already confirmed retained binding without blocking registration. If a probe is required to establish the target, a `429` does not prove it: registration is refused and the target remains unavailable for routing.
 - Telegram never launches hidden Pi processes.
 
-New installations preserve their Thread on graceful Pi quit: automatic cleanup starts **Off** and can be enabled in Settings → **🧹 Thread cleanup**. Existing configurations keep their chosen setting, including the legacy enabled behavior when the field is absent. Manual `/telegram-disconnect` still confirms Thread deletion independently.
+New installations keep Threads on graceful Pi quit. Change this in Settings → **Thread cleanup**. Existing installations retain their setting. Manual `/telegram-disconnect` asks separately about deletion.
 
-To remove retained inactive tabs, open Settings → **🧹 Thread cleanup** → **Review inactive tabs** on the leader instance. Review and Back delete nothing. The separate **Clean inactive tabs** action deletes eligible reviewed Telegram tabs **and all their messages**, not Pi session history or project files. Tabs without a letter are included when inactivity and clear protection are proven; live owners, accepted work and uncertain evidence remain protected. An unknown deletion outcome is retained without automatic retry.
+On the leader, open Settings → **Thread cleanup** → **Review inactive tabs** to see what can be removed and why other tabs are protected. Review alone deletes nothing. **Clean inactive tabs** deletes eligible tabs and **all their messages**, not Pi history or project files.
 
-In Settings → **🧵 Thread display**, choose Letters (default), Names, Directory Title or Directory Snake. The choice is shared across all profiles through `threads.displayMode`; group access and delivery destinations stay profile-specific. Use `/name` for a custom Thread name and **Reset to automatic** to restore the selected naming style. Renaming preserves the Thread and its queued work. See [Thread Display](./docs/architecture.md#threaded-mode-multi-instance-bus) for naming details.
+In Settings → **Thread display**, choose Letters (default), Names, Directory Title or Directory Snake for all profiles. Use `/name` to rename one Thread or **Reset to automatic** to return to the shared style. [Renaming](./docs/architecture.md#threaded-mode-multi-instance-bus) preserves queued work.
 
 | Mode | Best for | Runtime shape |
 | --- | --- | --- |
@@ -347,7 +340,7 @@ Stable public entrypoints are documented in [Public API](./docs/public-api.md), 
 
 Inbound recovery protects against **process crashes**, not power loss or storage failure. Keep `~/.pi/agent` on reliable storage with appropriate backups. Do not downgrade to a runtime that cannot read the current journal format: it could process already admitted input again. See [Durable Admission and Recovery](./docs/architecture.md#durable-admission-and-recovery).
 
-Polling stops instead of retrying when `getUpdates` returns a valid strictly increasing batch whose first update id is equal to or lower than the saved cursor, or when its stop record is already present or unreadable. The redacted record is scoped to that profile and bot identity under `<agent-dir>/tmp/pi-telegram/journals`; the saved cursor, journal and accepted work remain intact so accepted work can still drain. Restart refuses before polling while the record exists, and no built-in reset, deletion or recovery command exists; reopening requires separate operator authorization grounded in the recorded evidence. A crash before the record is written can leave the guard unrecorded, and the runtime makes no claim about whether Telegram still retains skipped updates.
+If messages stop arriving, check `/telegram-status --debug`. Classic DM can recover automatically after a long idle period. If the bridge cannot safely distinguish new messages from repeats, it pauses polling while accepted work drains. Do not delete journal files to force a restart.
 
 Configuration lives in `telegram.json`; runtime data lives under `<agent-dir>/tmp/pi-telegram`. Pending-input retention and cleanup rules are documented in [Session-Owned Journal Storage](./docs/multi-instance-bus.md#session-owned-journal-storage).
 
@@ -401,9 +394,7 @@ Full validation:
 npm run validate
 ```
 
-In GitHub Validate, each shard runs the package dry run before testing. The dry run invokes the local `prepack` build, so package inspection and compiled tests use the same checkout without a second build. Typechecking, native test output and recovery artifacts remain per shard.
-
-`npm run audit` fails closed over dependencies owned and shipped by `pi-telegram`, omitting Pi host packages declared as peers because the host selects and supplies their dependency graph. Use `npm run audit:host` separately to inspect the complete installed development graph, including upstream Pi advisories; host findings remain visible without being misattributed to this extension's release artifact.
+Run `npm run audit` for shipped dependencies or `npm run audit:host` to include the installed Pi host.
 
 Project context:
 

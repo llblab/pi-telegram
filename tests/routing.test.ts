@@ -4841,6 +4841,52 @@ async function withClassicOversizeNotice(
   }
 }
 
+for (const [status, caption, outcome] of [
+  [503, "keep me", "caption"], [404, "", "notice"], [410, "", "lost-ack"], [429, "keep me", "retry"],
+  [403, "keep me", "retry"], [401, "keep me", "retry"], [0, "keep me", "retry"],
+] as const) test(`Durable direct file HTTP ${status}: ${outcome}`, async () => {
+  let now = 1000, downloads = 0, notices = 0;
+  const processed: string[] = [];
+  await withDirectPrivateThreadOversizeNotice({
+    label: `http-${status}`, caption, getNowMs: () => now,
+    scheduleRetry: () => ({}), cancelRetry: () => {},
+    downloadFile: async () => {
+      downloads++;
+      if (!status && downloads < 3) throw Object.assign(new Error("not a file response"), { name: "TelegramFileContentHttpError" });
+      throw new TelegramApi.TelegramFileContentHttpError(status || 503);
+    },
+    processInbound: async (files, rawText) => {
+      assert.deepEqual(files, []);
+      processed.push(rawText);
+      return { rawText, promptFiles: [], handlerOutputs: [], handledFiles: [] };
+    },
+    sendMessage: () => {
+      notices++;
+      if (outcome === "lost-ack") throw new Error("Notice response lost");
+      return Response.json({ ok: true, result: { message_id: 777 } });
+    },
+  }, async ({ journal, appendOversizeSource, drain, harness }) => {
+    appendOversizeSource();
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await drain();
+      assert.equal(downloads, attempt);
+      if (attempt < 3 || outcome === "retry" || outcome === "lost-ack") {
+        const entry = journal.read().entries[0]!;
+        assert.equal(entry.state, "retry-wait");
+        assert.equal(entry.failure?.attemptCount, attempt);
+        now = entry.nextRetryAtMs!;
+      }
+    }
+    assert.equal(notices, outcome === "notice" || outcome === "lost-ack" ? 1 : 0);
+    assert.equal(processed.length, outcome === "caption" ? 1 : 0);
+    if (outcome === "caption") {
+      assert.match(processed[0]!, /keep me[\s\S]*Attachment unavailable/);
+      assert.match(JSON.stringify(harness.telegramQueueStore.getQueuedItems()), /keep me[\s\S]*Attachment unavailable/);
+    }
+    if (outcome === "notice") assert.deepEqual(journal.read().entries, []);
+  });
+});
+
 const oversizeNoticeModes = ["confirmed", "undefined-ack", "rejected", "commit-unknown", "lost-execution-authority"] as const;
 
 for (const mode of oversizeNoticeModes) {
@@ -5002,6 +5048,8 @@ async function withDirectPrivateThreadOversizeNotice(
   options: {
     label: string;
     sendMessage: () => Response | Promise<Response>;
+    caption?: string;
+    processInbound?: RouteHarnessOptions["processInbound"];
     oversizeDownload?: "local-limit" | "production-cloud";
     productionDownload?: "cloud-too-big" | "invalid-file-id" | "ambiguous-file-id";
     downloadFile?: RouteHarnessOptions["downloadFile"];
@@ -5168,6 +5216,7 @@ async function withDirectPrivateThreadOversizeNotice(
       // Production wires routing to the owned lock runtime (lib/extension.ts).
       getCurrentLeaderEpoch: lock.getOwnedLeaderEpoch,
       getAdmissionJournalBinding: () => binding,
+      ...(options.processInbound ? { processInbound: options.processInbound } : {}),
       recordRuntimeEvent: (category, error, details) => {
         diagnostics.push({ category, phase: details?.phase, error: String(error) });
         callOrder.push(`routing:${category}:${String(details?.phase ?? "")}`);
@@ -5234,6 +5283,7 @@ async function withDirectPrivateThreadOversizeNotice(
           update_id: 412,
           message: {
             message_id: 9001,
+            ...(options.caption ? { caption: options.caption } : {}),
             message_thread_id: 42,
             chat: { id: 7, type: "private" as const },
             from: { id: 7, is_bot: false },

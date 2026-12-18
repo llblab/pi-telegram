@@ -3,6 +3,22 @@
  * Zones: telegram transport, polling runtime
  * Owns polling request builders, stop conditions, and the long-poll loop runtime for Telegram updates
  */
+type ProbeScope = {
+    runtimeKey: string;
+    recoveryKey: string;
+    current: () => boolean;
+    clearanceRevision?: () => number | undefined;
+    completeEmptyProbe?: (stop: TelegramPollingLowCursorStop, revision: number, current: () => boolean) => void;
+};
+type PollingDigest = {
+    updateId: number;
+    sourceSha256: string;
+};
+type PollingSnapshot = {
+    acceptedThroughUpdateId?: number;
+    pollingBatch?: PollingDigest[];
+    emptyProbeStop?: TelegramPollingLowCursorStop;
+};
 type MaybePromise<T> = T | Promise<T>;
 /**
  * Structural port for run-collapsing diagnostics: a repeated identical failure extends its run instead of logging
@@ -118,9 +134,14 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUp
     filterEphemeralUpdates?: (updates: readonly TUpdate[]) => readonly TUpdate[];
     prepareUpdateBatch?: (updates: readonly TUpdate[]) => void;
     journal: {
-        appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number) => {
+        appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, pollingBatch?: PollingDigest[], cutover?: ProbeScope & {
+            revision: number;
+            previous: PollingDigest[];
+            offset: undefined;
+        }) => {
             nonExcludedUpdateIds: readonly number[];
         };
+        getPollingSnapshot?: () => PollingSnapshot;
         getAcceptedThroughUpdateId: () => number | undefined;
         readLowCursorStop: () => TelegramPollingLowCursorStop | undefined;
         recordLowCursorStop: (input: TelegramPollingLowCursorStopInput) => TelegramPollingLowCursorStop;
@@ -407,7 +428,18 @@ export interface TelegramPollLoopTransportPorts<TUpdate extends TelegramUpdate> 
     getUpdatesRequestBudgetMs?: (body: Record<string, unknown>) => number;
     /** @internal Opt-in, synchronous and fail-closed; runs before response/cursor/phase/append callbacks. No scope may escape. */
     onFirstUpdateBatch?: (scope: Readonly<TelegramPollingFirstObservation<TUpdate>>) => void;
-    appendUpdateBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number) => MaybePromise<unknown>;
+    appendUpdateBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, evidence?: PollingDigest[]) => MaybePromise<unknown>;
+    getPollingSnapshot?: () => PollingSnapshot;
+    captureProbeScope?: () => ProbeScope | undefined;
+    /** Synchronous exact-owner CAS, unavailable without independent custody clearance. */
+    admitDisjointProbe?: (input: {
+        scope?: ProbeScope;
+        updates: readonly TUpdate[];
+        previous: PollingDigest[];
+        received: PollingDigest[];
+        offset: undefined;
+        isCurrent: () => boolean;
+    }) => boolean;
     getAcceptedThroughUpdateId?: () => number | undefined;
     /** Strict write-once stop evidence for this source scope; unreadable evidence stops polling. */
     readLowCursorStop?: () => TelegramPollingLowCursorStop | undefined;

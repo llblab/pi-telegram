@@ -300,7 +300,7 @@ export function createTelegramQueuedPromptEditRuntime(deps) {
 }
 export function createTelegramPromptTurnRuntimePreparer(deps) {
     return async (messages, ctx) => {
-        const rawText = extractTelegramMessagesText(messages);
+        let rawText = extractTelegramMessagesText(messages);
         const firstMessage = messages[0];
         const assertCurrent = firstMessage && deps.assertExecutionCurrent
             ? () => deps.assertExecutionCurrent?.(firstMessage)
@@ -332,8 +332,16 @@ export function createTelegramPromptTurnRuntimePreparer(deps) {
                 ]
                 : [];
         });
+        const unavailableCaption = deps.captureUnavailableCaption?.(messages);
         const files = await downloadTelegramMessageFiles(messages, {
             downloadFile: deps.downloadFile,
+        }).catch((error) => {
+            assertCurrent?.();
+            const caption = unavailableCaption?.(error);
+            if (!caption)
+                throw error;
+            rawText = caption;
+            return [];
         });
         if (firstMessage)
             deps.assertExecutionCurrent?.(firstMessage);

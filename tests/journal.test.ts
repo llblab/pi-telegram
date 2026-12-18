@@ -2566,7 +2566,7 @@ for (const liveSource of [false, true]) test(`Real journal namespace contention 
       assert.equal(child.status, 0, child.stderr);
       const result = JSON.parse(child.stdout);
       assert.ok(result.contentions > 0, "Actual failed acquisitions, not a pre-attempt marker");
-      assert.deepEqual(result.methods.sort(), ["read", "readLowCursorStop", "recordLowCursorStop", "appendBatch", "abandonPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
+      assert.deepEqual(result.methods.sort(), ["read", "readPollingCursor", "readLowCursorStop", "recordLowCursorStop", "completeEmptyProbe", "appendBatch", "abandonPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
         "offerQueuedHandoff", "acceptQueuedHandoff", "cancelQueuedHandoff", "completeQueued", "completeQueuedExact", "discardQueued", "recoverDeadQueueOwner", "removeCompleted", "removeCompletedExact", "inspectSourceCompletion", "inspectQueuedReceipt", "routingInputs.arm", "routingInputs.select", "routingInputs.expire", "routingInputs.inspectExpiry", "routingInputs.inspectGroupExpiry"].sort());
       assert.equal(fs.readFileSync(path, "utf8"), evidence);
       assert.equal(existsSync(`${path}.transaction`), false);
@@ -4758,6 +4758,30 @@ test("Update journal recovers the admission cursor from a cleanup-orphaned empty
   });
 });
 
+test("Polling cutover compares the exact empty predecessor and survives segment replay", async () => {
+  await withJournalTempDir(async ({ path }) => {
+    const store = createStore(path);
+    const previous = [{ updateId: 879582718, sourceSha256: "a".repeat(64) }];
+    const batch = [{ updateId: 30739881, sourceSha256: "b".repeat(64) }];
+    store.appendBatch([{ update_id: 879582718 }], 879582718, undefined, previous);
+    const reopen = (revision: number, predecessor = previous) => store.appendBatch(
+      [{ update_id: 30739881 }], 30739881, () => true, batch,
+      { revision, previous: predecessor, offset: undefined });
+    assert.throws(() => reopen(0), /cutover is not authorized/);
+    store.removeCompleted([879582718]);
+    const revision = store.read().revision!;
+    assert.throws(() => reopen(0), /cutover is not authorized/);
+    assert.throws(() => reopen(revision, [{ ...previous[0]!, sourceSha256: "c".repeat(64) }]), /cutover is not authorized/);
+    assert.equal(store.read().acceptedThroughUpdateId, 879582718);
+    reopen(revision);
+    const next = createStore(path).read();
+    assert.equal(next.acceptedThroughUpdateId, 30739881);
+    assert.deepEqual(next.pollingBatch, batch);
+    assert.deepEqual(next.entries.map(entry => entry.updateId), [30739881]);
+    assert.throws(() => reopen(revision), /cutover is not authorized/);
+  });
+});
+
 test("Update journal compacts at the segment-count threshold without losing authority", async () => {
   await withJournalTempDir(async ({ path }) => {
     const store = createStore(path);
@@ -4801,8 +4825,14 @@ test("Update journal compacts at the segment-count threshold without losing auth
     assert.deepEqual(before.entries, []);
     assert.equal(before.acceptedThroughUpdateId, 1);
 
-    store.appendBatch([{ update_id: 2 }], 2);
+    const evidence = [{ updateId: 2, sourceSha256: "a".repeat(64) }];
+    for (const invalid of [[], [...evidence, ...evidence], [{ updateId: 1, sourceSha256: "a".repeat(64) }],
+      [{ updateId: 2, sourceSha256: "bad" }]]) {
+      assert.throws(() => store.appendBatch([{ update_id: 2 }], 2, undefined, invalid), /invalid polling batch evidence/);
+    }
+    store.appendBatch([{ update_id: 2 }], 2, undefined, evidence);
     const compacted = store.read();
+    assert.deepEqual(createStore(path).read().pollingBatch, evidence);
     assert.equal(
       compacted.revision,
       TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_COUNT,
@@ -7031,6 +7061,45 @@ test("Session low-cursor stop is shared across canonical session paths per profi
   } finally { await rm(agentDir, { recursive: true, force: true }); }
 });
 
+test("Malformed polling cutover segments refuse generic journal repair without losing the predecessor", async () => {
+  await withJournalTempDir(async ({ path }) => {
+    const store = createStore(path);
+    store.appendBatch([{ update_id: 20 }], 20);
+    const before = await readFile(path);
+    await mkdir(`${path}.segments`, { recursive: true });
+    const target = join(`${path}.segments`, "0000000000000001.json");
+    for (const marker of [{ reopenedFrom: 20 }, { emptyProbeStop: { savedCursor: 20, first: 7, last: 8, count: 1 } }]) {
+      const serialized = JSON.stringify({ version: 1, profile: "work", botIdentity: identity,
+        revision: 1, previousRevision: 0, acceptedThroughUpdateId: 0, removedUpdateIds: [], upsertedEntries: [], ...marker });
+      await writeFile(target, serialized);
+      assert.throws(() => createStore(path).read(), error => isJournalError(error, "conflict"));
+      assert.deepEqual(await readFile(path), before);
+      assert.equal(await readFile(target, "utf8"), serialized);
+    }
+  });
+});
+
+test("An empty probe commits the exact stop receipt before guard removal and resumes after interruption", async () => {
+  await withJournalTempDir(async ({ path }) => {
+    const store = createStore(path);
+    store.appendBatch([], 20);
+    const stop = store.recordLowCursorStop({ savedCursor: 20, first: 7, last: 8, count: 2, isCurrent: () => true });
+    assert.throws(() => store.completeEmptyProbe({ ...stop, first: 6 }, 0, () => true), /authority changed/);
+    assert.throws(() => store.completeEmptyProbe(stop, 1, () => true), /custody changed/);
+    let checks = 0;
+    assert.throws(() => store.completeEmptyProbe(stop, 0, () => ++checks < 3), /authority changed/);
+    const recovered = createStore(path);
+    assert.deepEqual(recovered.readLowCursorStop(), stop);
+    const file = recovered.read();
+    assert.equal(file.acceptedThroughUpdateId, 0);
+    assert.deepEqual(file.emptyProbeStop, stop);
+    recovered.completeEmptyProbe(stop, file.revision!, () => true);
+    assert.equal(recovered.readLowCursorStop(), undefined);
+    recovered.appendBatch([{ update_id: 9 }], 9);
+    assert.equal(createStore(path).read().emptyProbeStop, undefined);
+  });
+});
+
 test("Low-cursor stop refuses a stale owner or mismatched saved cursor without writing", async () => {
   await withJournalTempDir(async ({ path }) => {
     const store = createStore(path);
@@ -7079,7 +7148,7 @@ test("Low-cursor stop is an immutable original that survives restart and leaves 
     assert.deepEqual(restarted.readLowCursorStop(), { savedCursor: 20, first: 18, last: 20, count: 2 });
     assert.equal(await readFile(guardPath, "utf8"), originalHold);
     assert.throws(() => restarted.recordLowCursorStop({
-      savedCursor: 20, first: 19, last: 20, count: 1, isCurrent: () => true,
+      savedCursor: 20, first: 19, last: 20, count: 2, isCurrent: () => true,
     }), error => isJournalError(error, "conflict"));
     assert.equal(await readFile(guardPath, "utf8"), originalHold, "Write-once evidence refuses replacement");
   } finally { await rm(agentDir, { recursive: true, force: true }); }
@@ -7099,6 +7168,8 @@ test("Corrupted low-cursor stop evidence is refused without repair or replacemen
     const scenarios: Array<[string, string, "invalid" | "identity-mismatch" | "unsupported-version"]> = [
       ["invalid-json", "{broken", "invalid"],
       ["malformed-shape", record({ first: 25 }), "invalid"],
+      ["singleton-range", record({ count: 1 }), "invalid"],
+      ["oversized-range", record({ savedCursor: 200, last: 150, count: 101 }), "invalid"],
       ["wrong-profile", record({ profile: "other" }), "identity-mismatch"],
       ["wrong-token", record({ tokenSha256: otherToken }), "identity-mismatch"],
       ["unsupported-version", record({ version: 2 }), "unsupported-version"],

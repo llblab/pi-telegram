@@ -517,13 +517,15 @@ export function createTelegramPromptTurnRuntimePreparer<
   TMessage extends TelegramTurnMessage & TelegramMediaMessage,
   TContext = unknown,
 >(
-  deps: TelegramPromptTurnRuntimeBuilderDeps<TContext>,
+  deps: TelegramPromptTurnRuntimeBuilderDeps<TContext> & {
+    captureUnavailableCaption?: (messages: readonly TMessage[]) => ((error: unknown) => string | undefined) | undefined;
+  },
 ): (
   messages: TMessage[],
   ctx?: TContext,
 ) => Promise<TelegramPreparedPromptTurn> {
   return async (messages, ctx) => {
-    const rawText = extractTelegramMessagesText(messages);
+    let rawText = extractTelegramMessagesText(messages);
     const firstMessage = messages[0];
     const assertCurrent = firstMessage && deps.assertExecutionCurrent
       ? () => deps.assertExecutionCurrent?.(firstMessage)
@@ -568,8 +570,15 @@ export function createTelegramPromptTurnRuntimePreparer<
           ]
         : [];
     });
+    const unavailableCaption = deps.captureUnavailableCaption?.(messages);
     const files = await downloadTelegramMessageFiles(messages, {
       downloadFile: deps.downloadFile,
+    }).catch((error: unknown) => {
+      assertCurrent?.();
+      const caption = unavailableCaption?.(error);
+      if (!caption) throw error;
+      rawText = caption;
+      return [];
     });
     if (firstMessage) deps.assertExecutionCurrent?.(firstMessage);
     const processed = deps.processAttachments

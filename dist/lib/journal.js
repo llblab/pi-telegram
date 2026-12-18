@@ -1034,6 +1034,32 @@ function assertJournalExclusionCursor(value, path, version) {
         throw createJournalError("pairing-evidence", path, "is missing its exclusion-mode admission cursor");
     }
 }
+function parseEmptyProbe(value, path) {
+    if (value.emptyProbeStop === undefined)
+        return {};
+    const stop = validateLowCursorStopShape(value.emptyProbeStop, path);
+    if (!isDeepStrictEqual(value.emptyProbeStop, stop) || stop.last >= stop.savedCursor ||
+        value.acceptedThroughUpdateId !== 0 || value.pollingBatch !== undefined ||
+        value.reopenedFrom !== undefined ||
+        ["entries", "upsertedEntries", "removedUpdateIds", "operatorDispositions", "sourceCompletions"]
+            .some(key => Array.isArray(value[key]) && value[key].length))
+        throw createJournalError("invalid", path, "invalid empty probe transition");
+    return { emptyProbeStop: stop };
+}
+function parsePollingBatch(value, path) {
+    if (value.emptyProbeStop !== undefined)
+        return parseEmptyProbe(value, path);
+    const batch = value.pollingBatch;
+    if (batch === undefined)
+        return {};
+    if (!Array.isArray(batch) || !batch.length || batch.length > 100 ||
+        batch.some((item, index) => !isRecord(item) || !hasOnlyKeys(item, ["updateId", "sourceSha256"]) ||
+            !isSafeNonNegativeInteger(item.updateId) || (index > 0 && item.updateId <= batch[index - 1].updateId) ||
+            typeof item.sourceSha256 !== "string" || !/^[a-f0-9]{64}$/.test(item.sourceSha256)) ||
+        batch.at(-1).updateId !== value.acceptedThroughUpdateId)
+        throw createJournalError("invalid", path, "invalid polling batch evidence");
+    return { pollingBatch: batch };
+}
 function parseJournalFile(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERSION) {
     assertSupportedJournalVersion(value, path, version);
     assertJournalExclusionCursor(value, path, version);
@@ -1042,6 +1068,8 @@ function parseJournalFile(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERSION
             "version",
             "revision",
             "acceptedThroughUpdateId",
+            "pollingBatch",
+            "emptyProbeStop",
             "profile",
             "botIdentity",
             "entries",
@@ -1138,6 +1166,7 @@ function parseJournalFile(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERSION
         ...(value.acceptedThroughUpdateId !== undefined
             ? { acceptedThroughUpdateId: value.acceptedThroughUpdateId }
             : {}),
+        ...parsePollingBatch(value, path),
         profile: value.profile,
         botIdentity,
         entries,
@@ -1224,7 +1253,22 @@ function assertJournalSourceCompletionContinuity(file, segment, path) {
         }
     }
 }
+// Disjoint IDs alone are not authorization. The live caller must independently
+// establish a new sequence; both readers replay the same custody preconditions.
+function permitsPollingCutover(file, batch, ids) {
+    return !!file.pollingBatch?.length && !!batch?.length &&
+        !file.entries.length && !file.sourceCompletions?.length && !file.operatorDispositions?.length &&
+        batch.at(-1).updateId < file.pollingBatch[0].updateId &&
+        ids.every(id => batch.some(item => item.updateId === id));
+}
 function segmentRegressesAdmissionCursor(file, segment) {
+    if (segment.emptyProbeStop)
+        return file.acceptedThroughUpdateId !== segment.emptyProbeStop.savedCursor ||
+            !!file.entries.length || !!file.operatorDispositions?.length || !!file.sourceCompletions?.length;
+    if (segment.reopenedFrom !== undefined)
+        return segment.reopenedFrom !== file.acceptedThroughUpdateId || !!segment.removedUpdateIds.length ||
+            !!segment.operatorDispositions || !!segment.sourceCompletions ||
+            !permitsPollingCutover(file, segment.pollingBatch, segment.upsertedEntries.map(entry => entry.updateId));
     return segment.acceptedThroughUpdateId !== undefined && file.acceptedThroughUpdateId !== undefined &&
         segment.acceptedThroughUpdateId < file.acceptedThroughUpdateId;
 }
@@ -1243,7 +1287,7 @@ function projectJournalSegment(file, segment, path, preserveExclusion, checkNewE
         if (preserveExclusion &&
             (previous
                 ? previous.preApprovalExcluded !== entry.preApprovalExcluded
-                : entry.updateId <= (file.acceptedThroughUpdateId ?? -1))) {
+                : segment.reopenedFrom === undefined && entry.updateId <= (file.acceptedThroughUpdateId ?? -1))) {
             throw createJournalError("pairing-evidence", path, "changes exclusion evidence or resurrects a settled source");
         }
         if (!previous)
@@ -1255,7 +1299,10 @@ function projectJournalSegment(file, segment, path, preserveExclusion, checkNewE
         next: {
             ...file,
             revision: segment.revision,
+            emptyProbeStop: segment.emptyProbeStop,
             acceptedThroughUpdateId: segment.acceptedThroughUpdateId ?? file.acceptedThroughUpdateId,
+            pollingBatch: segment.pollingBatch ?? (segment.acceptedThroughUpdateId === undefined ||
+                segment.acceptedThroughUpdateId === file.acceptedThroughUpdateId ? file.pollingBatch : undefined),
             entries: [...entries.values()].sort((a, b) => a.updateId - b.updateId),
             operatorDispositions: segment.operatorDispositions ?? file.operatorDispositions,
             sourceCompletions: segment.sourceCompletions ?? file.sourceCompletions,
@@ -1270,7 +1317,10 @@ function parseJournalSegment(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERS
             "version",
             "revision",
             "previousRevision",
+            "reopenedFrom",
             "acceptedThroughUpdateId",
+            "pollingBatch",
+            "emptyProbeStop",
             "profile",
             "botIdentity",
             "upsertedEntries",
@@ -1316,14 +1366,20 @@ function parseJournalSegment(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERS
         removedUpdateIds.push(updateId);
     }
     const operatorDispositions = (value.operatorDispositions ?? []).map((disposition) => validateJournalOperatorDisposition(disposition, path));
+    if (value.reopenedFrom !== undefined && (!isSafeNonNegativeInteger(value.reopenedFrom) ||
+        !isSafeNonNegativeInteger(value.acceptedThroughUpdateId) || value.acceptedThroughUpdateId >= value.reopenedFrom ||
+        value.pollingBatch === undefined))
+        throw createJournalError("invalid", path, "invalid polling cutover");
     const segmentBotIdentity = validateBotIdentity(value.botIdentity, path);
     return {
         version,
         revision: value.revision,
         previousRevision: value.previousRevision,
+        ...(value.reopenedFrom !== undefined ? { reopenedFrom: value.reopenedFrom } : {}),
         ...(value.acceptedThroughUpdateId !== undefined
             ? { acceptedThroughUpdateId: value.acceptedThroughUpdateId }
             : {}),
+        ...parsePollingBatch(value, path),
         profile: value.profile,
         botIdentity: segmentBotIdentity,
         upsertedEntries,
@@ -2336,6 +2392,8 @@ function cloneFile(file) {
         ...(file.acceptedThroughUpdateId !== undefined
             ? { acceptedThroughUpdateId: file.acceptedThroughUpdateId }
             : {}),
+        ...(file.emptyProbeStop ? { emptyProbeStop: { ...file.emptyProbeStop } } : {}),
+        ...(file.pollingBatch ? { pollingBatch: file.pollingBatch.map(item => ({ ...item })) } : {}),
         profile: file.profile,
         botIdentity: { ...file.botIdentity },
         entries: file.entries.map(cloneEntry),
@@ -2609,7 +2667,8 @@ function validateLowCursorStopShape(value, path) {
         !isSafePositiveInteger(value.count) ||
         value.first > value.last ||
         value.first > value.savedCursor ||
-        value.count > value.last - value.first + 1) {
+        (value.count === 1 && value.first !== value.last) ||
+        value.count > 100 || value.count > value.last - value.first + 1) {
         throw createJournalError("invalid", path, "has invalid low-cursor stop evidence");
     }
     return {
@@ -4749,7 +4808,12 @@ export function createTelegramUpdateJournalStore(options) {
                     throw createJournalError("capacity", candidatePath, "exceeds the recovery inspection byte limit");
                 }
                 try {
-                    assertSupportedJournalVersion(JSON.parse(readFileSync(candidatePath, "utf8")), candidatePath);
+                    const candidate = JSON.parse(readFileSync(candidatePath, "utf8"));
+                    assertSupportedJournalVersion(candidate, candidatePath);
+                    // A broken transition chain cannot establish which side owns admission.
+                    // Never erase its predecessor or receipt through generic corruption recovery.
+                    if (isRecord(candidate) && (Object.hasOwn(candidate, "emptyProbeStop") || Object.hasOwn(candidate, "reopenedFrom")))
+                        throw createJournalError("conflict", candidatePath, "cannot repair across polling cutover evidence");
                 }
                 catch (inspectionError) {
                     if (!(inspectionError instanceof SyntaxError))
@@ -4980,7 +5044,7 @@ export function createTelegramUpdateJournalStore(options) {
         }
         return { file: revisedFile, serializedBytes };
     };
-    const publishMutation = (current, entries, contentChanged, operatorDispositions = current.file.operatorDispositions, acceptedThroughUpdateId = current.file.acceptedThroughUpdateId, publicationBoundary = onPublicationBoundary, sourceCompletions = current.file.sourceCompletions) => {
+    const publishMutation = (current, entries, contentChanged, operatorDispositions = current.file.operatorDispositions, acceptedThroughUpdateId = current.file.acceptedThroughUpdateId, publicationBoundary = onPublicationBoundary, sourceCompletions = current.file.sourceCompletions, pollingBatch = acceptedThroughUpdateId === current.file.acceptedThroughUpdateId ? current.file.pollingBatch : undefined, emptyProbeStop) => {
         const botIdentity = current.source
             ? current.file.botIdentity
             : mergeBotIdentity(current.file.botIdentity, expectedIdentity);
@@ -4996,6 +5060,8 @@ export function createTelegramUpdateJournalStore(options) {
             profile,
             botIdentity,
             entries,
+            ...(emptyProbeStop ? { emptyProbeStop } : {}),
+            ...(pollingBatch ? { pollingBatch } : {}),
             ...(acceptedThroughUpdateId !== undefined
                 ? { acceptedThroughUpdateId }
                 : {}),
@@ -5045,10 +5111,15 @@ export function createTelegramUpdateJournalStore(options) {
             version,
             revision,
             previousRevision: revision - 1,
+            ...(emptyProbeStop ? { emptyProbeStop } : {}),
+            ...(!emptyProbeStop && acceptedThroughUpdateId !== undefined && current.file.acceptedThroughUpdateId !== undefined &&
+                acceptedThroughUpdateId < current.file.acceptedThroughUpdateId
+                ? { reopenedFrom: current.file.acceptedThroughUpdateId } : {}),
             profile,
             botIdentity: file.botIdentity,
             upsertedEntries,
             removedUpdateIds,
+            ...(pollingBatch && pollingBatch !== current.file.pollingBatch ? { pollingBatch } : {}),
             ...(acceptedThroughUpdateId !== undefined
                 ? { acceptedThroughUpdateId }
                 : {}),
@@ -5214,27 +5285,29 @@ export function createTelegramUpdateJournalStore(options) {
         readCurrentStrict,
         publishMutation,
     };
+    const readProjected = (project) => {
+        // Atomic publication makes a repair-free read safe without serialization, so idle
+        // status and polling cursor reads create no guards. Any read that needs reconciliation,
+        // or races a compaction, falls back to the serialized path that owns repair.
+        const attempt = () => {
+            try {
+                const source = acquireSource();
+                return source ? readAcquiredSource(source) : readCurrentStrict(false);
+            }
+            catch {
+                return undefined;
+            }
+        };
+        const current = options.withWriterAdmission
+            ? options.withWriterAdmission(attempt)
+            : attempt();
+        return current
+            ? project(current)
+            : runMutation((readCurrent) => project(readCurrent()));
+    };
     const journal = {
-        read() {
-            // Atomic publication makes a repair-free read safe without serialization, so idle
-            // status and polling cursor reads create no guards. Any read that needs reconciliation,
-            // or races a compaction, falls back to the serialized path that owns repair.
-            const attempt = () => {
-                try {
-                    const source = acquireSource();
-                    return source ? readAcquiredSource(source) : readCurrentStrict(false);
-                }
-                catch {
-                    return undefined;
-                }
-            };
-            const current = options.withWriterAdmission
-                ? options.withWriterAdmission(attempt)
-                : attempt();
-            return current
-                ? projectRead(current)
-                : runMutation((readCurrent) => projectRead(readCurrent()));
-        },
+        read: () => readProjected(projectRead),
+        readPollingCursor: () => readProjected(current => current.file.acceptedThroughUpdateId),
         readLowCursorStop() {
             const root = getTelegramUpdateJournalLowCursorStopRoot(path);
             const guardPath = getTelegramUpdateJournalLowCursorStopPath({
@@ -5253,6 +5326,32 @@ export function createTelegramUpdateJournalStore(options) {
             return options.withWriterAdmission
                 ? options.withWriterAdmission(readSerialized)
                 : readSerialized();
+        },
+        completeEmptyProbe(stop, revision, isCurrent) {
+            const root = getTelegramUpdateJournalLowCursorStopRoot(path);
+            const guard = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity });
+            runMutation(read => {
+                const check = () => {
+                    if (!isCurrent() || !isDeepStrictEqual(readLowCursorStopEvidence(guard, root, profile, expectedIdentity.tokenSha256), stop))
+                        throw createJournalError("conflict", path, "empty probe authority changed");
+                };
+                check();
+                const current = sourceAccess ? read() : readCurrentStrict(false);
+                const file = current.file;
+                if ((file.revision ?? 0) !== revision || stop.last >= stop.savedCursor || file.entries.length ||
+                    file.operatorDispositions?.length || file.sourceCompletions?.length)
+                    throw createJournalError("conflict", path, "empty probe custody changed");
+                if (file.acceptedThroughUpdateId === stop.savedCursor) {
+                    check();
+                    // Cursor zero means no historical ACK. Persist the exact receipt before retiring the shared guard.
+                    publishMutation(current, [], true, undefined, 0, onPublicationBoundary, undefined, undefined, stop);
+                }
+                else if (file.acceptedThroughUpdateId !== 0 || !isDeepStrictEqual(file.emptyProbeStop, stop)) {
+                    throw createJournalError("conflict", path, "empty probe predecessor changed");
+                }
+                check();
+                unlinkSync(guard);
+            });
         },
         recordLowCursorStop(input) {
             const validated = validateLowCursorStopInput(input, path);
@@ -5314,7 +5413,9 @@ export function createTelegramUpdateJournalStore(options) {
                 return recorded;
             });
         },
-        appendBatch(updates, requestedAcceptedThroughUpdateId, isCurrent) {
+        appendBatch(updates, requestedAcceptedThroughUpdateId, isCurrent, pollingBatch, reopen) {
+            if (pollingBatch)
+                parsePollingBatch({ pollingBatch, acceptedThroughUpdateId: requestedAcceptedThroughUpdateId }, path);
             const assertAppendAuthority = () => {
                 if (isCurrent !== undefined && isCurrent() !== true) {
                     throw createJournalError("conflict", path, "append authority is no longer current");
@@ -5349,7 +5450,15 @@ export function createTelegramUpdateJournalStore(options) {
                 }
                 const current = readCurrent();
                 const entriesById = new Map(current.file.entries.map((entry) => [entry.updateId, entry]));
-                const previousAcceptedThroughUpdateId = current.file.acceptedThroughUpdateId;
+                if (reopen) {
+                    if (!isCurrent || (current.file.revision ?? 0) !== reopen.revision ||
+                        !isDeepStrictEqual(current.file.pollingBatch, reopen.previous) ||
+                        !permitsPollingCutover(current.file, pollingBatch, normalizedUpdates.map(update => update.update_id)) ||
+                        !Object.hasOwn(reopen, "offset") || reopen.offset !== undefined ||
+                        readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity }), getTelegramUpdateJournalLowCursorStopRoot(path), profile, expectedIdentity.tokenSha256))
+                        throw createJournalError("conflict", path, "polling cutover is not authorized");
+                }
+                const previousAcceptedThroughUpdateId = reopen ? undefined : current.file.acceptedThroughUpdateId;
                 const discardedUpdateIds = new Set([
                     ...(current.file.operatorDispositions ?? [])
                         .filter((disposition) => disposition.action === "discard")
@@ -5413,7 +5522,7 @@ export function createTelegramUpdateJournalStore(options) {
                 assertAppendAuthority();
                 const published = publishMutation(current, contentChanged
                     ? Array.from(entriesById.values()).sort((left, right) => left.updateId - right.updateId)
-                    : current.file.entries, contentChanged, current.file.operatorDispositions, acceptedThroughUpdateId);
+                    : current.file.entries, contentChanged, current.file.operatorDispositions, acceptedThroughUpdateId, onPublicationBoundary, current.file.sourceCompletions, pollingBatch);
                 const result = {
                     nonExcludedUpdateIds: normalizedUpdates.flatMap((update) => {
                         const entry = entriesById.get(update.update_id);

@@ -42,9 +42,8 @@ Outcome: qualify the existing [self-healing contract](./docs/architecture.md#run
 Local qualification: RC5 passed `npm run validate` and the final test-only synchronization passed 20/20 focused tests. The final integration rerun is pending. Retain the focused native regressions and before/after measurements where cost or retry behavior changed; native failure cases must prove the owning decision, wake/stop evidence, unrelated-work progress and restart custody.
 
 - [ ] **Exact-head CI and release qualification:** Require passing CI on all supported platforms for the exact release head, with reruns preserving original failure evidence. Independently review authority, freshness, custody and unknown-evidence boundaries before qualifying the release. Live acceptance and publication remain separately authorized.
-- [ ] **P1 — First priority after 0.67.0: simplify polling cursor recovery** (`polling`, `journal`). Reconsider how long a saved cursor should govern new input when Telegram may randomize `update_id` after a week without updates. Apply Drying before adding recovery machinery: distinguish proven bot inactivity from local downtime, verify actual low-ID/offset behavior, and identify which historical guarantees and persisted state are still necessary.
-  - Compare the simplest safe reopening policy with the durable-stop baseline. Verify exact bot/profile scope, duplicate versus genuinely new input, restart and crash boundaries, and independent drain of accepted work without loss or replay. Record the change in state, I/O and operator intervention; do not assume Telegram retained skipped updates.
-  - Keep the current stop across restart until separately authorized: no further high-offset polling, blind reset or below-cursor admission. Reset or epoch design and execution require separate operator approval.
+- [ ] Extend bounded polling beyond the paired Classic DM clearance gate only with complete retained Workspace and follower custody evidence. Verify disjoint sequences across leader changes, unavailable historical sources and conflicting receipts. Keep ambiguous non-empty legacy stops protected; do not assume server retention.
+- [ ] Evaluate attachment degradation for multi-file albums and file-bearing replies without duplicating handlers or weakening source ownership.
 
 ## Routing recovery for unroutable All input
 

@@ -771,7 +771,7 @@ export default function (
         resolveBinding: resolveTelegramUpdateJournalBinding,
         referenceClass: "polling-cursor",
         operation(binding) {
-          return binding.journal.read().acceptedThroughUpdateId;
+          return binding.journal.readPollingCursor();
         },
       });
     },
@@ -2251,13 +2251,78 @@ export default function (
       getUpdates,
       filterEphemeralUpdates: groupHistoryBatchFilter,
       prepareUpdateBatch: textGroupRuntime.prepareUpdateBatch,
+      captureProbeScope() {
+        const owned = captureTelegramStateAuthority();
+        const binding = resolveTelegramUpdateJournalBinding();
+        const operator = configStore.getAllowedUserId();
+        if (!owned || !binding || !operator || isTelegramThreadedMode()) return undefined;
+        const { runtimeKey, recoveryKey } = binding;
+        return {
+          runtimeKey, recoveryKey,
+          current() {
+            return owned() && operator === configStore.getAllowedUserId() && !isTelegramThreadedMode() &&
+              threadStore.getBotState().threadMode === "disabled" &&
+              !telegramBusFollowerRegistry.list().length && !threadStore.listWorkspaceBindings().length &&
+              !threadStore.listPendingProvisions().length;
+          },
+          clearanceRevision() {
+            const operator = configStore.getAllowedUserId();
+            const assigned = getAssignedTelegramTarget();
+            if (!operator || (assigned && (assigned.threadId !== undefined || assigned.chatId !== operator))) return undefined;
+            const restore = resolveWorkspaceRestoreStore();
+            if (!restore || !threadStore.isClassicPollingWorkspaceClear(restore)) return undefined;
+            const inspection = prepareTemporaryThreadJournalInspection({ chatId: operator }, []);
+            if (!inspection || !Journal.isTelegramThreadCleanupJournalNamespaceClear(inspection)) return undefined;
+            return Journal.withTelegramResolvedUpdateJournalReference({
+              registry: telegramJournalReferenceRegistry,
+              resolveBinding: resolveTelegramUpdateJournalBinding,
+              referenceClass: "polling-cursor",
+              operation(binding) {
+                if (binding.runtimeKey !== runtimeKey || binding.recoveryKey !== recoveryKey) return undefined;
+                const file = binding.journal.read();
+                if (file.entries.length || file.sourceCompletions?.length || file.operatorDispositions?.length) return undefined;
+                return file.revision ?? 0;
+              },
+            });
+          },
+          completeEmptyProbe(stop, revision, owner) {
+            const committed = Journal.withTelegramResolvedUpdateJournalReference({
+              registry: telegramJournalReferenceRegistry,
+              resolveBinding: resolveTelegramUpdateJournalBinding,
+              referenceClass: "polling-cursor",
+              operation(active) {
+                if (active.runtimeKey !== runtimeKey || active.recoveryKey !== recoveryKey) return false;
+                active.journal.completeEmptyProbe(stop, revision, owner);
+                return true;
+              },
+            });
+            if (!committed) throw new Error("Polling journal changed before empty probe publication.");
+          },
+        };
+      },
       journal: {
-        appendBatch(updates, acceptedThroughUpdateId) {
+        appendBatch(updates, acceptedThroughUpdateId, pollingBatch, cutover) {
           if (!lockRuntime.owns()) throw new TelegramApi.TelegramApiAuthorityError(true);
           return updateAdmissionLifecycleRuntime.appendBatch(
             updates as Journal.TelegramJournaledUpdate[],
             acceptedThroughUpdateId,
+            cutover?.current,
+            pollingBatch,
+            cutover,
           );
+        },
+        getPollingSnapshot() {
+          const snapshot = Journal.withTelegramResolvedUpdateJournalReference({
+            registry: telegramJournalReferenceRegistry,
+            resolveBinding: resolveTelegramUpdateJournalBinding,
+            referenceClass: "polling-cursor",
+            operation(binding) {
+              const { acceptedThroughUpdateId, pollingBatch, emptyProbeStop } = binding.journal.read();
+              return { acceptedThroughUpdateId, pollingBatch, emptyProbeStop };
+            },
+          });
+          if (!snapshot) throw new Error("Telegram polling journal is unavailable.");
+          return snapshot;
         },
         getAcceptedThroughUpdateId() {
           return Journal.withTelegramResolvedUpdateJournalReference({
@@ -2265,7 +2330,7 @@ export default function (
             resolveBinding: resolveTelegramUpdateJournalBinding,
             referenceClass: "polling-cursor",
             operation(binding) {
-              return binding.journal.read().acceptedThroughUpdateId;
+              return binding.journal.readPollingCursor();
             },
           });
         },

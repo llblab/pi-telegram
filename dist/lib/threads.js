@@ -4208,6 +4208,18 @@ export function createTelegramTopicTargetStore(options) {
                 return false;
             }
         },
+        isClassicPollingWorkspaceClear(restore) {
+            // Scope/revision validation and cold claims must describe the same physical snapshot.
+            return observeWorkspaceSnapshot(() => {
+                if (restore.listLiveRebindings().length)
+                    return false;
+                const file = readWorkspaceReadOnlyProjection();
+                return file.bot.threadMode === "disabled" && !file.threads.length &&
+                    !file.workspaceBindings?.length && !file.workspaceRetirements?.length &&
+                    !file.pendingProvisions?.length && !file.pendingCleanups?.length &&
+                    !file.reservations?.length && !file.sessionReplacement && !file.workspaceRestore?.temporaryThreads?.length;
+            });
+        },
         getWorkspaceReaderRequirements() {
             const file = readWorkspaceReadOnlyProjection();
             return {
