@@ -3,7 +3,7 @@
  * Zones: telegram inbound, pi agent prompt content, queue
  * Owns prompt-turn summary and content construction so queued Telegram turns are assembled consistently
  */
-import { type DownloadedTelegramMessageFile, type DownloadTelegramMessageFilesDeps, type TelegramMediaMessage } from "./media.ts";
+import { type TelegramFileInfo, type DownloadedTelegramMessageFile, type UnavailableTelegramAttachment, type DownloadTelegramMessageFilesDeps, type TelegramMediaMessage } from "./media.ts";
 import { truncateTelegramQueueSummary, type PendingTelegramTurn, type TelegramPreparedPromptTurn, type TelegramQueueItem, type TelegramQueueStore } from "./queue.ts";
 import { type TelegramVoiceReplyMode } from "./voice.ts";
 export declare const TELEGRAM_PREFIX = "[telegram]";
@@ -33,7 +33,7 @@ export interface TelegramTurnMessage {
 export type DownloadedTelegramTurnFile = DownloadedTelegramMessageFile;
 export declare function createTelegramTurnPrefix(attributes?: Record<string, string | undefined>): string;
 export { truncateTelegramQueueSummary };
-export declare function formatTelegramTurnStatusSummary(rawText: string, files: DownloadedTelegramTurnFile[], handlerOutputs?: string[]): string;
+export declare function formatTelegramTurnStatusSummary(rawText: string, files: DownloadedTelegramTurnFile[], handlerOutputs?: string[], labels?: string[]): string;
 export declare function renderTelegramGroupPrompt(edit: NonNullable<PendingTelegramTurn["groupEdit"]>, rawText: string): string;
 export declare function buildTelegramTurnPrompt(options: {
     telegramPrefix: string;
@@ -41,6 +41,7 @@ export declare function buildTelegramTurnPrompt(options: {
     files: DownloadedTelegramTurnFile[];
     promptFiles?: DownloadedTelegramTurnFile[];
     displayFiles?: DownloadedTelegramTurnFile[];
+    unavailable?: readonly UnavailableTelegramAttachment[];
     handlerOutputs?: string[];
     sourceContext?: string;
     historyTurns?: Pick<PendingTelegramTurn, "historyText">[];
@@ -92,6 +93,7 @@ export interface BuildTelegramPromptTurnOptions {
     files: DownloadedTelegramTurnFile[];
     promptFiles?: DownloadedTelegramTurnFile[];
     displayFiles?: DownloadedTelegramTurnFile[];
+    unavailable?: readonly UnavailableTelegramAttachment[];
     handlerOutputs?: string[];
     sourceContext?: string;
     timeLine?: string | null;
@@ -103,8 +105,12 @@ export interface BuildTelegramPromptTurnOptions {
     admissionJournalBinding?: string;
 }
 export type BuildTelegramPromptTurnRuntimeOptions = Omit<BuildTelegramPromptTurnOptions, "readBinaryFile">;
-export interface TelegramPromptTurnRuntimeBuilderDeps<TContext = unknown> extends DownloadTelegramMessageFilesDeps {
+export interface TelegramPromptTurnRuntimeBuilderDeps<TContext = unknown, TMessage extends TelegramTurnMessage = TelegramTurnMessage> extends DownloadTelegramMessageFilesDeps {
     allocateQueueOrder: () => number;
+    captureUnavailable?: (messages: readonly TMessage[]) => {
+        assertCurrent?: () => void;
+        classify(file: TelegramFileInfo, error: unknown, reply: boolean, exhausted: boolean): UnavailableTelegramAttachment | "retry" | undefined;
+    } | undefined;
     processAttachments?: (files: DownloadedTelegramTurnFile[], rawText: string, ctx: TContext, assertCurrent?: () => void) => Promise<{
         rawText: string;
         promptFiles?: DownloadedTelegramTurnFile[];
@@ -124,8 +130,6 @@ export interface TelegramPromptTurnRuntimeBuilderDeps<TContext = unknown> extend
     getAdmissionJournalBinding?: () => string | undefined;
     assertExecutionCurrent?: (message: TelegramTurnMessage) => void;
 }
-export declare function createTelegramPromptTurnRuntimePreparer<TMessage extends TelegramTurnMessage & TelegramMediaMessage, TContext = unknown>(deps: TelegramPromptTurnRuntimeBuilderDeps<TContext> & {
-    captureUnavailableCaption?: (messages: readonly TMessage[]) => ((error: unknown) => string | undefined) | undefined;
-}): (messages: TMessage[], ctx?: TContext) => Promise<TelegramPreparedPromptTurn>;
+export declare function createTelegramPromptTurnRuntimePreparer<TMessage extends TelegramTurnMessage & TelegramMediaMessage, TContext = unknown>(deps: TelegramPromptTurnRuntimeBuilderDeps<TContext, TMessage>): (messages: TMessage[], ctx?: TContext) => Promise<TelegramPreparedPromptTurn>;
 export declare function buildTelegramPromptTurn(options: BuildTelegramPromptTurnOptions): Promise<PendingTelegramTurn>;
 export declare function buildTelegramPromptTurnRuntime(options: BuildTelegramPromptTurnRuntimeOptions): Promise<PendingTelegramTurn>;

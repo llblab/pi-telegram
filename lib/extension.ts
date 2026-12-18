@@ -1784,6 +1784,8 @@ export default function (
     resetCurrentThreadName: telegramThreadDisplayNameResetBinding.reset,
     getCommands,
     downloadFile: downloadTelegramBridgeFile,
+    captureFollowerDownloadAuthority() { return telegramBusFollowerClients.captureApiAuthority("registration"); },
+    getDownloadFollowerTarget: telegramBusFollowerRegistrationState.getTarget,
     resolveTimeLine: timeInjectionRuntime.resolveLine,
     getThinkingLevel,
     setThinkingLevel,

@@ -1499,6 +1499,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         resetCurrentThreadName: telegramThreadDisplayNameResetBinding.reset,
         getCommands,
         downloadFile: downloadTelegramBridgeFile,
+        captureFollowerDownloadAuthority() { return telegramBusFollowerClients.captureApiAuthority("registration"); },
+        getDownloadFollowerTarget: telegramBusFollowerRegistrationState.getTarget,
         resolveTimeLine: timeInjectionRuntime.resolveLine,
         getThinkingLevel,
         setThinkingLevel,

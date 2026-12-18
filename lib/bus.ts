@@ -1204,7 +1204,9 @@ export type TelegramBusEnvelope = (
           | "incompatible-protocol"
           | "stale-target"
           | "follower-api-not-allowed"
-          | "workspace-binding-unavailable";
+          | "workspace-binding-unavailable"
+          | "download-failed";
+        download?: TelegramBusDownloadFailure;
         method?: string;
         chatId?: number;
         threadId?: number;
@@ -4035,6 +4037,12 @@ function parseCallApiEnvelope(
     : undefined;
 }
 
+export type TelegramBusDownloadFailure = { incarnation: string } & (
+  | { kind: "size"; sizeBytes: number; maxBytes: number }
+  | { kind: "cloud-size" | "invalid-id" }
+  | { kind: "http"; status: number }
+);
+
 function parseAckEnvelope(
   value: Record<string, unknown>,
   requestId: string,
@@ -4051,6 +4059,18 @@ function parseAckEnvelope(
   if (protocol) envelope.protocol = protocol;
   if (isRecord(value.error)) {
     const code = value.error.code;
+    if (code === "download-failed") {
+      const d = value.error.download;
+      if (value.ok || Object.hasOwn(value, "result") || Object.keys(value.error).length !== 2 || !isRecord(d) ||
+          typeof d.incarnation !== "string" || !/^[a-f0-9]{48}$/u.test(d.incarnation)) return undefined;
+      const keys = Object.keys(d).length;
+      if (!(d.kind === "size" && keys === 4 && Number.isSafeInteger(d.sizeBytes) && Number.isSafeInteger(d.maxBytes) &&
+            (d.maxBytes as number) >= 0 && (d.sizeBytes as number) > (d.maxBytes as number) ||
+          d.kind === "http" && keys === 3 && Number.isSafeInteger(d.status) && (d.status as number) >= 400 && (d.status as number) <= 599 ||
+          (d.kind === "cloud-size" || d.kind === "invalid-id") && keys === 2)) return undefined;
+      envelope.error = { code, download: d as TelegramBusDownloadFailure };
+      return envelope;
+    }
     if (
       code === "commit-unknown" ||
       code === "request-id-collision" ||

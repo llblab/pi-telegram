@@ -196,28 +196,17 @@ function extractTelegramReplyContextText(message) {
         "").trim();
     return quoted ? truncateTelegramReplyContextText(quoted) : "";
 }
-export function buildTelegramReplyContextBlock(message, replyFiles = [], replyOutputs = []) {
+export function buildTelegramReplyContextBlock(message, replyFiles = [], replyOutputs = [], unavailable = []) {
     const from = formatTelegramUser(message.reply_to_message?.from);
     const header = from ? `[reply|from:${from}]` : "[reply]";
     const text = extractTelegramReplyContextText(message);
-    const dirs = [...new Set(replyFiles.map((file) => dirname(file.path)))];
-    const sameDir = dirs.length === 1;
-    const attachmentHeader = sameDir
-        ? `[attachments${from ? `|from:${from}` : ""}] ${dirs[0]}`
-        : `[attachments${from ? `|from:${from}` : ""}]`;
-    const fileLines = sameDir
-        ? replyFiles.map((file) => `- /${basename(file.path)}`)
-        : replyFiles.map((file) => `- ${file.path}`);
     const replyBlock = text ? `${header} ${text}` : header;
-    const sections = [replyBlock];
-    if (fileLines.length > 0) {
-        sections.push(`${attachmentHeader}\n${fileLines.join("\n")}`);
-    }
+    const sections = [appendTelegramAttachmentSection(replyBlock, replyFiles, { from, unavailable })];
     if (replyOutputs.length > 0) {
         const outputHeader = `[outputs${from ? `|from:${from}` : ""}]`;
         sections.push(`${outputHeader}\n${replyOutputs.map((output) => `- ${output}`).join("\n")}`);
     }
-    if (text || fileLines.length > 0 || replyOutputs.length > 0) {
+    if (text || replyFiles.length || unavailable.length || replyOutputs.length) {
         return sections.join("\n\n");
     }
     return "";
@@ -606,34 +595,55 @@ export function appendTelegramListSection(text, title, items) {
     const prefix = text.length > 0 ? `${text}\n\n` : "";
     return `${prefix}[${title}]\n${items.map((item) => `- ${item}`).join("\n")}`;
 }
-export function appendTelegramAttachmentSection(text, files) {
-    if (files.length === 0)
+// Sender-provided labels must not introduce another path or prompt section.
+export function telegramAttachmentLabel(fileName) {
+    return basename(fileName.replaceAll("\\", "/")).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim() || "attachment";
+}
+export function appendTelegramAttachmentSection(text, files, options = {}) {
+    if (!files.length && !options.unavailable?.length)
         return text;
     const dirs = [...new Set(files.map((file) => dirname(file.path)))];
     const sameDir = dirs.length === 1;
-    const header = sameDir ? `[attachments] ${dirs[0]}` : "[attachments]";
+    const header = `[attachments${options.from ? `|from:${options.from}` : ""}]${sameDir ? ` ${dirs[0]}` : ""}`;
     const items = sameDir
         ? files.map((file) => `/${basename(file.path)}`)
         : files.map((file) => file.path);
+    for (const { fileName, sizeBytes, reason } of options.unavailable ?? []) {
+        const name = telegramAttachmentLabel(fileName);
+        const size = sizeBytes === undefined ? "" : sizeBytes < 1024 ? `${sizeBytes} B, `
+            : sizeBytes < 1048576 ? `${+(sizeBytes / 1024).toFixed(1)} KB, ` : `${+(sizeBytes / 1048576).toFixed(1)} MB, `;
+        items.push(`${name} (${size}${reason})`);
+    }
     const prefix = text.length > 0 ? `${text}\n\n` : "";
     return `${prefix}${header}\n${items.map((item) => `- ${item}`).join("\n")}`;
 }
-export function formatTelegramHistoryText(rawText, files, handlerOutputs = []) {
+export function formatTelegramHistoryText(rawText, files, handlerOutputs = [], unavailable) {
     let summary = rawText.length > 0 ? rawText : "(no text)";
-    summary = appendTelegramAttachmentSection(summary, files);
+    summary = appendTelegramAttachmentSection(summary, files, { unavailable });
     summary = appendTelegramListSection(summary, "outputs", handlerOutputs);
     return summary;
 }
-export async function downloadTelegramMessageFiles(messages, deps) {
+export async function downloadTelegramMessageFiles(messages, deps, onFailure) {
     const downloaded = [];
     for (const file of collectTelegramFileInfos(messages)) {
-        downloaded.push({
-            path: await deps.downloadFile(file.file_id, file.fileName, file.source),
-            fileName: file.fileName,
-            isImage: file.isImage,
-            mimeType: file.mimeType,
-            kind: file.kind,
-        });
+        // A composite turn has no single journal counter for this particular file.
+        for (let attempt = 1;; attempt++) {
+            let path;
+            try {
+                path = await deps.downloadFile(file.file_id, file.fileName, file.source);
+            }
+            catch (error) {
+                const exhausted = attempt >= 3;
+                const action = onFailure?.(file, error, exhausted);
+                if (action === true)
+                    break;
+                if (action !== "retry" || exhausted)
+                    throw error;
+                continue;
+            }
+            downloaded.push({ path, fileName: file.fileName, isImage: file.isImage, mimeType: file.mimeType, kind: file.kind });
+            break;
+        }
     }
     return downloaded;
 }

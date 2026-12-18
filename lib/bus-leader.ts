@@ -67,6 +67,10 @@ import {
   isTelegramApiCommitUnknownError,
   isTelegramTypingChatAction,
   TelegramApiAuthorityError,
+  TelegramInboundFileSizeLimitError,
+  TelegramCloudFileTooBigError,
+  TelegramFileIdInvalidError,
+  TelegramFileContentHttpError,
   TelegramApiCommitUnknownError,
   isTelegramApiRequestRejected,
   type TelegramApiCallOptions,
@@ -5344,7 +5348,27 @@ async function handleFollowerApiCall(
         assertTransport();
       } };
     }
-    const result = await deps.callApi(envelope.method, brokerArgs ?? transportArgs ?? envelope.args);
+    // Only the authenticated download invocation can attest a file failure, never surrounding hooks.
+    const incarnation = follower.registrationIncarnation;
+    const downloadOwner = envelope.method === "downloadFile" && transportCapture && incarnation &&
+      deps.authorizeFollowerApiCall && deps.authSecret && isTelegramBusEnvelopeAuthorized(envelope, deps.authSecret)
+      ? deps.followerRegistry.captureRegistration?.(follower.instanceId, envelope.registrationGeneration!) : undefined;
+    let result: unknown;
+    try {
+      result = await deps.callApi(envelope.method, brokerArgs ?? transportArgs ?? envelope.args);
+    } catch (error) {
+      if (!downloadOwner || !incarnation || !downloadOwner()) throw error;
+      assertTransport();
+      const download = error instanceof TelegramInboundFileSizeLimitError
+        ? { incarnation, kind: "size" as const, sizeBytes: error.sizeBytes, maxBytes: error.maxBytes }
+        : error instanceof TelegramCloudFileTooBigError ? { incarnation, kind: "cloud-size" as const }
+        : error instanceof TelegramFileIdInvalidError ? { incarnation, kind: "invalid-id" as const }
+        : error instanceof TelegramFileContentHttpError ? { incarnation, kind: "http" as const, status: error.status }
+        : undefined;
+      if (!download || !downloadOwner()) throw error;
+      return { kind: "bus.ack", requestId: envelope.requestId, ok: false,
+        message: "Telegram file download failed.", error: { code: "download-failed", download } };
+    }
     brokerCompleted = !!assertBroker;
     assertBroker?.();
     if (assertBroker && (initial.apiMethod === "sendMessage" || initial.apiMethod === "sendRichMessage")) {

@@ -139,6 +139,8 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     validateThreadName?: (threadName: string) => string | undefined;
     getCommands: () => Parameters<typeof PromptTemplates.getTelegramPromptTemplateCommands>[0];
     downloadFile: Media.DownloadTelegramMessageFilesDeps["downloadFile"];
+    captureFollowerDownloadAuthority?: () => (() => void) | undefined;
+    getDownloadFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;
     resolveTimeLine?: (chatId: number) => string | null;
     getThinkingLevel: () => Model.ThinkingLevel;
     setThinkingLevel: (level: Model.ThinkingLevel) => void;

@@ -4842,7 +4842,7 @@ async function withClassicOversizeNotice(
 }
 
 for (const [status, caption, outcome] of [
-  [503, "keep me", "caption"], [404, "", "notice"], [410, "", "lost-ack"], [429, "keep me", "retry"],
+  [503, "keep me", "caption"], [404, "", "label"], [429, "keep me", "retry"],
   [403, "keep me", "retry"], [401, "keep me", "retry"], [0, "keep me", "retry"],
 ] as const) test(`Durable direct file HTTP ${status}: ${outcome}`, async () => {
   let now = 1000, downloads = 0, notices = 0;
@@ -4862,7 +4862,6 @@ for (const [status, caption, outcome] of [
     },
     sendMessage: () => {
       notices++;
-      if (outcome === "lost-ack") throw new Error("Notice response lost");
       return Response.json({ ok: true, result: { message_id: 777 } });
     },
   }, async ({ journal, appendOversizeSource, drain, harness }) => {
@@ -4870,73 +4869,109 @@ for (const [status, caption, outcome] of [
     for (let attempt = 1; attempt <= 3; attempt++) {
       await drain();
       assert.equal(downloads, attempt);
-      if (attempt < 3 || outcome === "retry" || outcome === "lost-ack") {
+      if (attempt < 3 || outcome === "retry") {
         const entry = journal.read().entries[0]!;
         assert.equal(entry.state, "retry-wait");
         assert.equal(entry.failure?.attemptCount, attempt);
         now = entry.nextRetryAtMs!;
       }
     }
-    assert.equal(notices, outcome === "notice" || outcome === "lost-ack" ? 1 : 0);
-    assert.equal(processed.length, outcome === "caption" ? 1 : 0);
-    if (outcome === "caption") {
-      assert.match(processed[0]!, /keep me[\s\S]*Attachment unavailable/);
-      assert.match(JSON.stringify(harness.telegramQueueStore.getQueuedItems()), /keep me[\s\S]*Attachment unavailable/);
+    assert.equal(notices, 0);
+    if (outcome !== "retry") {
+      const queued = harness.telegramQueueStore.getQueuedItems();
+      assert.equal(queued.length, 1);
+      assert.match(JSON.stringify(queued), /download failed/);
+      assert.deepEqual(processed, [caption]);
+      assert.equal(journal.read().entries[0]?.state, "queued");
     }
-    if (outcome === "notice") assert.deepEqual(journal.read().entries, []);
   });
 });
 
-const oversizeNoticeModes = ["confirmed", "undefined-ack", "rejected", "commit-unknown", "lost-execution-authority"] as const;
-
-for (const mode of oversizeNoticeModes) {
-  test(`Oversize direct private single-document notice settles only on a confirmed exact send (${mode})`, async () => {
-    const gate = Promise.withResolvers<void>(), confirmed = Promise.withResolvers<void>(),
-      controller = new AbortController();
-    // The notice is committed once and never retried inside one admission attempt.
-    const notices: ClassicOversizeNotice[] = [];
-    await withClassicOversizeNotice({
-      label: mode,
-      controller,
-      sendTextReply: async (chatId, replyTo, text, options) => {
-        gate.resolve();
-        await confirmed.promise;
-        options?.assertAuthority?.();
-        if (mode === "rejected") throw new Error("oversize notice send rejected");
-        notices.push({ chatId, replyTo, text, target: options?.target, parseMode: options?.parseMode, hasAuthority: typeof options?.assertAuthority === "function" });
-        if (mode === "commit-unknown") throw new Error("oversize notice ACK lost after commit");
-        if (mode === "lost-execution-authority") controller.abort(new Error("fixture execution authority lost"));
-        if (mode === "undefined-ack") return undefined;
-        return 777;
-      },
-    }, async ({ harness, pending, diagnostics, downloads }) => {
-      let settled = false;
-      pending.then(() => { settled = true; }, () => { settled = true; });
-      await gate.promise;
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(settled, false, "the admission cannot settle before the notice itself is confirmed");
-      assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
-      confirmed.resolve();
-      if (mode === "confirmed") {
-        assert.deepEqual(await pending, { kind: "complete" });
-        assert.deepEqual(notices, [{ chatId: 7, replyTo: 9001, text: "<b>⚠️ File is too large to download.</b>", target: { chatId: 7 }, parseMode: "HTML", hasAuthority: true }]);
-        assert.deepEqual(diagnostics, []);
-      } else {
-        const [noticeCount, phase, errorMessage] =
-          mode === "rejected" ? [0, "inbound-oversize-notice", "oversize notice send rejected"] as const
-          : mode === "commit-unknown" ? [1, "inbound-oversize-notice", "oversize notice ACK lost after commit"] as const
-          : mode === "undefined-ack" ? [1, "inbound-oversize-notice-ack", "Telegram inbound oversize notice did not return a positive safe message id."] as const
-          : [1, "inbound-oversize-notice", "Telegram oversize notice lost source execution authority."] as const;
-        await assert.rejects(pending, { message: errorMessage });
-        assert.equal(notices.length, noticeCount);
-        assert.deepEqual(diagnostics, [{ category: "routing", phase, error: `Error: ${errorMessage}` }]);
-      }
-      assert.deepEqual(downloads, ["oversize-document"]);
-      assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
-      assert.equal(harness.events.some((event) => event === "dispatch" || event.startsWith("user:")), false);
-    });
+for (const mode of ["current", "wrong-thread", "unbound", "lost-success", "lost-failure"] as const)
+test(`Follower attachment queue requires its exact live registration (${mode})`, async () => {
+  let current = true, calls = 0;
+  const { routeRuntime, telegramQueueStore } = createRouteHarness({
+    captureFollowerDownloadAuthority: () => () => { if (!current) throw new Error("registration lost"); },
+    getDownloadFollowerTarget: () => mode === "unbound" ? undefined : { chatId: 7, threadId: mode === "wrong-thread" ? 9 : 42 },
+    async downloadFile() {
+      calls++;
+      if (mode.startsWith("lost")) current = false;
+      if (mode === "lost-success") return "/tmp/current.bin";
+      throw new TelegramApi.TelegramFileIdInvalidError();
+    },
   });
-}
+  const pending = routeRuntime.handleUpdate({ message: { message_id: 8, message_thread_id: 42, chat: { id: 7, type: "private" },
+    from: { id: 7, is_bot: false }, document: { file_id: "file", file_name: "report.bin" } } }, { cwd: "/repo" });
+  if (mode === "current") {
+    await pending;
+    assert.match(JSON.stringify(telegramQueueStore.getQueuedItems()), /report.bin \(invalid file ID\)/);
+  } else {
+    await assert.rejects(pending);
+    assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
+  }
+  assert.equal(calls, mode === "unbound" || mode === "wrong-thread" ? 0 : 1);
+});
+
+for (const reply of [false, true]) test(`Private unavailable document enters the agent queue (reply=${reply})`, async () => {
+  await withClassicOversizeNotice({
+    label: `agent-${reply}`,
+    ...(reply ? { message: {
+      message_id: 9001, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false },
+      text: "review", reply_to_message: { message_id: 9000, document: { file_id: "reply-document", file_name: "earlier.bin" } },
+    } } : {}),
+  }, async ({ harness, pending, notices }) => {
+    await pending;
+    const queued = harness.telegramQueueStore.getQueuedItems();
+    assert.equal(queued.length, 1);
+    assert.match(JSON.stringify(queued), reply ? /review.*earlier.bin.*size limit exceeded/ : /huge.bin.*size limit exceeded/);
+    assert.deepEqual(notices, []);
+  });
+});
+
+for (const status of [503, 401, 403, 429]) test(`Reply and current file keep separate HTTP budgets (${status})`, async () => {
+  const attempts: string[] = [];
+  await withClassicOversizeNotice({
+    label: `reply-http-${status}`,
+    message: { message_id: 9001, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false },
+      caption: "review", document: { file_id: "current", file_name: "same.txt" },
+      reply_to_message: { message_id: 9000, document: { file_id: "quoted", file_name: "same.txt" } } },
+    async downloadFile(id) {
+      attempts.push(id);
+      if (id === "current" && attempts.length === 6) return "/tmp/current.txt";
+      throw new TelegramApi.TelegramFileContentHttpError(status);
+    },
+  }, async ({ harness, pending }) => {
+    if (status !== 503) {
+      await assert.rejects(pending, TelegramApi.TelegramFileContentHttpError);
+      assert.deepEqual(attempts, ["quoted"]);
+      assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
+      return;
+    }
+    await pending;
+    assert.deepEqual(attempts, ["quoted", "quoted", "quoted", "current", "current", "current"]);
+    const turn = harness.telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+    assert.match(turn.historyText, /current\.txt[\s\S]*\[reply\][\s\S]*same\.txt \(download failed\)/);
+  });
+});
+
+for (const fault of ["cancel", "target"] as const) test(`Unavailable attachment cannot enter a stale private turn (${fault})`, async () => {
+  const controller = new AbortController();
+  const message: TestMessage = { message_id: 9001, chat: { id: 7, type: "private" },
+    from: { id: 7, is_bot: false }, document: { file_id: "old", file_name: "old.bin" } };
+  await withClassicOversizeNotice({
+    label: fault, message, controller,
+    async downloadFile() {
+      await Promise.resolve();
+      if (fault === "cancel") controller.abort();
+      else message.chat.id = 8;
+      throw new TelegramApi.TelegramCloudFileTooBigError();
+    },
+  }, async ({ harness, pending, notices }) => {
+    await assert.rejects(pending);
+    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
+    assert.deepEqual(notices, []);
+  });
+});
 
 const classicOversizeNoticeNegativeCases: Array<{
   label: string;
@@ -4948,35 +4983,7 @@ const classicOversizeNoticeNegativeCases: Array<{
   expectedDownloads: string[];
   expectedError: string;
 }> = [
-  {
-    label: "reply attachment",
-    message: {
-      message_id: 9001,
-      chat: { id: 7, type: "private" },
-      from: { id: 7, is_bot: false },
-      reply_to_message: {
-        message_id: 9000,
-        document: {
-          file_id: "reply-document",
-          file_name: "earlier.bin",
-          mime_type: "application/octet-stream",
-        },
-      },
-      document: {
-        file_id: "oversize-document",
-        file_name: "huge.bin",
-        mime_type: "application/octet-stream",
-      },
-    },
-    downloadFile: async (fileId) => {
-      if (fileId === "oversize-document") {
-        throw new TelegramApi.TelegramInboundFileSizeLimitError(21_000_000, 20_971_520);
-      }
-      return `/tmp/${fileId}`;
-    },
-    expectedDownloads: ["reply-document", "oversize-document"],
-    expectedError: "Telegram file exceeds size limit (21000000 bytes > 20971520 bytes)",
-  },
+
   {
     label: "unobserved typed plugin error",
     downloadFile: async () => "/tmp/huge.bin",
@@ -5357,51 +5364,16 @@ test(`Direct private Thread kind-only ${kind} download rejection stays retryable
 });
 }
 
-test("Direct private Thread invalid file_id actual download sends its truthful notice and settles only on confirmed ACK", async () => {
+test("Private Thread invalid file ID enters the agent queue with the original receipt", async () => {
   await withDirectPrivateThreadOversizeNotice({
-    label: "invalid-file-id-confirmed",
-    productionDownload: "invalid-file-id",
-    sendMessage: () => new Response(
-      JSON.stringify({ ok: true, result: { message_id: 777 } }),
-      { headers: { "content-type": "application/json" } },
-    ),
-  }, async ({ journal, diagnostics, apiRequests, harness, staleSettlementErrors, appendOversizeSource, drain }) => {
+    label: "invalid-file-id", productionDownload: "invalid-file-id",
+    sendMessage: () => assert.fail("not a notice"),
+  }, async ({ journal, apiRequests, harness, appendOversizeSource, drain }) => {
     appendOversizeSource();
     await drain();
-
-    assert.deepEqual(
-      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
-      [{ file_id: "oversize-document" }],
-      "production getFile receives the exact nonempty invalid file_id",
-    );
-    const sendMessageCalls = apiRequests.filter((request) => request.method === "sendMessage");
-    assert.equal(sendMessageCalls.length, 1);
-    assert.deepEqual(
-      {
-        chatId: sendMessageCalls[0]!.body.chat_id,
-        threadId: sendMessageCalls[0]!.body.message_thread_id,
-        parseMode: sendMessageCalls[0]!.body.parse_mode,
-        text: sendMessageCalls[0]!.body.text,
-      },
-      {
-        chatId: 7,
-        threadId: 42,
-        parseMode: "HTML",
-        text: "<b>❌ File reference is invalid.</b>",
-      },
-    );
-    assert.deepEqual(diagnostics, []);
-    assert.deepEqual(staleSettlementErrors, []);
-    assert.deepEqual(
-      journal.read().entries,
-      [],
-      "a confirmed terminal notice settles and removes the exact source",
-    );
-    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
-    assert.equal(
-      harness.events.some((event) => event === "dispatch" || event.startsWith("user:")),
-      false,
-    );
+    assert.equal(apiRequests.filter(request => request.method === "getFile").length, 1);
+    assert.equal(journal.read().entries[0]?.state, "queued");
+    assert.match(JSON.stringify(harness.telegramQueueStore.getQueuedItems()), /invalid file ID/);
   });
 });
 
@@ -5445,429 +5417,7 @@ test("Direct private Thread ambiguous wrong file_id getFile 400 stays retryable 
   });
 });
 
-test("Direct private Thread invalid file_id notice lost ACK preserves the source and retries until confirmed", async () => {
-  let now = 1000;
-  let sendAttempts = 0;
-  let confirmedSends = 0;
-  const timers: Array<{ callback: () => void; delayMs: number; cancelled: boolean }> = [];
-  await withDirectPrivateThreadOversizeNotice({
-    label: "invalid-file-id-lost-ack",
-    productionDownload: "invalid-file-id",
-    getNowMs: () => now,
-    scheduleRetry(callback, delayMs) {
-      const timer = { callback, delayMs, cancelled: false };
-      timers.push(timer);
-      return timer;
-    },
-    cancelRetry(handle) {
-      (handle as (typeof timers)[number]).cancelled = true;
-    },
-    sendMessage: () => {
-      sendAttempts += 1;
-      if (sendAttempts === 1) {
-        throw Object.assign(new Error("fixture sendMessage ACK lost after commit"), {
-          code: "ECONNRESET",
-        });
-      }
-      confirmedSends += 1;
-      return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
-        headers: { "content-type": "application/json" },
-      });
-    },
-  }, async ({ journal, diagnostics, apiRequests, harness, staleSettlementErrors, appendOversizeSource, drain }) => {
-    appendOversizeSource();
-    await drain();
 
-    assert.equal(sendAttempts, 1);
-    assert.equal(confirmedSends, 0);
-    assert.deepEqual(
-      apiRequests.filter((request) => request.method === "sendMessage").map((request) => request.body.text),
-      ["<b>❌ File reference is invalid.</b>"],
-    );
-    assert.deepEqual(
-      journal.read().entries.map((entry) => ({
-        updateId: entry.updateId,
-        state: entry.state,
-        nextRetryAtMs: entry.nextRetryAtMs,
-      })),
-      [{ updateId: 412, state: "retry-wait", nextRetryAtMs: now + 1000 }],
-      "an unacknowledged invalid file_id notice keeps the same source retained for retry",
-    );
-    assert.equal(staleSettlementErrors.length, 1);
-    assert.ok(
-      diagnostics.some(
-        (entry) =>
-          entry.category === "routing" &&
-          entry.phase === "inbound-invalid-file-id-notice",
-      ),
-      JSON.stringify(diagnostics),
-    );
-    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
-    assert.equal(
-      harness.events.some((event) => event === "dispatch" || event.startsWith("user:")),
-      false,
-    );
-    const retryTimer = timers.find((timer) => !timer.cancelled);
-    assert.ok(retryTimer);
-    assert.equal(retryTimer.delayMs, 1000);
-
-    now += retryTimer.delayMs;
-    retryTimer.callback();
-    await drain();
-    assert.equal(sendAttempts, 2);
-    assert.equal(confirmedSends, 1);
-    assert.deepEqual(
-      apiRequests.filter((request) => request.method === "sendMessage").map((request) => request.body.text),
-      ["<b>❌ File reference is invalid.</b>", "<b>❌ File reference is invalid.</b>"],
-    );
-    assert.deepEqual(
-      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
-      [{ file_id: "oversize-document" }, { file_id: "oversize-document" }],
-    );
-    assert.deepEqual(journal.read().entries, []);
-    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
-    assert.equal(
-      harness.events.some((event) => event === "dispatch" || event.startsWith("user:")),
-      false,
-    );
-  });
-});
-
-for (const oversizeDownload of ["local-limit", "production-cloud"] as const) {
-test(`Direct private Thread oversize notice HTTP 400 stale failure never completes without notice ACK (${oversizeDownload})`, async () => {
-  await withDirectPrivateThreadOversizeNotice({
-    label: `stale-${oversizeDownload}`,
-    oversizeDownload,
-    // Offline real API client: parses HTTP 400 and attaches the exact requestTarget.
-    sendMessage: () => new Response(
-      JSON.stringify({
-        ok: false,
-        error_code: 400,
-        description: "Bad Request: message thread not found",
-      }),
-      { status: 400, headers: { "content-type": "application/json" } },
-    ),
-  }, async ({ threads, journal, diagnostics, busEvents, apiRequests, harness, staleSettlementErrors, getSyncState, appendOversizeSource, drain, callOrder }) => {
-    appendOversizeSource();
-    await drain();
-    const observed = () => JSON.stringify({
-      callOrder,
-      activeTargets: threads.listActiveTargets(),
-      syncObservations: threads.listSyncObservations(),
-      syncState: getSyncState(),
-      busEvents,
-      diagnostics,
-      journal: journal.read().entries.map((entry) => ({
-        updateId: entry.updateId,
-        state: entry.state,
-      })),
-      staleSettlementErrors: staleSettlementErrors.map((error) => ({
-        message: String(error),
-        requestTarget: TelegramApi.getTelegramApiErrorRequestTarget(error),
-      })),
-    });
-
-    // Confirm the draft candidate reached the notice send and failed on the exact Bot API rejection.
-    const sendMessageCalls = apiRequests.filter(
-      (request) => request.method === "sendMessage",
-    );
-    assert.equal(
-      sendMessageCalls.length,
-      1,
-      "the oversize candidate reaches its notice send exactly once",
-    );
-    assert.deepEqual(
-      {
-        chatId: sendMessageCalls[0]!.body.chat_id,
-        threadId: sendMessageCalls[0]!.body.message_thread_id,
-        parseMode: sendMessageCalls[0]!.body.parse_mode,
-        text: sendMessageCalls[0]!.body.text,
-      },
-      {
-        chatId: 7,
-        threadId: 42,
-        parseMode: "HTML",
-        text: "<b>⚠️ File is too large to download.</b>",
-      },
-    );
-    assert.ok(
-      diagnostics.some(
-        (entry) =>
-          entry.category === "routing" &&
-          entry.phase === "inbound-oversize-notice" &&
-          entry.error ===
-            "Error: Telegram API sendMessage failed: HTTP 400: Bad Request: message thread not found",
-      ),
-      JSON.stringify(diagnostics),
-    );
-
-    // Contract: the secondary stale notice rejection must not reach terminal stale
-    // settlement; the admitted source keeps its primary typed oversize failure.
-    assert.equal(
-      staleSettlementErrors.length,
-      1,
-      "the notice failure reaches terminal settlement exactly once",
-    );
-    const settlementError = staleSettlementErrors[0];
-    if (oversizeDownload === "production-cloud") {
-      assert.ok(
-        settlementError instanceof TelegramApi.TelegramCloudFileTooBigError,
-      );
-      assert.equal((settlementError as Error).name, "TelegramCloudFileTooBigError");
-      assert.equal(
-        (settlementError as Error).message,
-        "Telegram API getFile failed: HTTP 400: Bad Request: file is too big",
-      );
-      for (const field of ["sizeBytes", "maxBytes", "byteLength", "fileSizeBytes"]) {
-        assert.equal(field in (settlementError as object), false, `no invented ${field}`);
-      }
-      assert.deepEqual(
-        apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
-        [{ file_id: "oversize-document" }],
-        "production getFile receives the structured cloud-oversize rejection",
-      );
-    } else {
-      assert.ok(
-        settlementError instanceof TelegramApi.TelegramInboundFileSizeLimitError,
-      );
-      assert.equal(
-        (settlementError as Error).message,
-        "Telegram file exceeds size limit (21000000 bytes > 20971520 bytes)",
-      );
-      assert.equal(apiRequests.some((request) => request.method === "getFile"), false);
-    }
-    assert.equal(
-      TelegramApi.getTelegramApiErrorRequestTarget(settlementError),
-      undefined,
-    );
-    assert.equal(TelegramApi.isTelegramStaleTargetHttpError(settlementError), false);
-    assert.equal(Threads.isTelegramTopicTargetStaleError(settlementError), false);
-
-    // No stale recovery mutated the shared binding, sync state or queue.
-    assert.deepEqual(threads.listActiveTargets(), [{ chatId: 7, threadId: 42 }], observed());
-    assert.equal(
-      threads
-        .listSyncObservations()
-        .some(
-          (observation) =>
-            observation.target.chatId === 7 &&
-            observation.target.threadId === 42,
-        ),
-      false,
-      "the notice failure must not mark the shared target stale",
-    );
-    assert.deepEqual(getSyncState(), Sync.createUnknownTelegramSyncState());
-    assert.deepEqual(busEvents, []);
-    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
-    assert.equal(
-      harness.events.some(
-        (event) => event === "dispatch" || event.startsWith("user:"),
-      ),
-      false,
-    );
-
-    // Contract: no notice ACK means no terminal completion; the admitted source must stay retained.
-    assert.deepEqual(
-      journal.read().entries.map((entry) => entry.updateId),
-      [412],
-      "an unacknowledged oversize notice must not complete or remove its source",
-    );
-    assert.equal(journal.read().entries[0]?.state, "retry-wait");
-  });
-});
-}
-
-for (const oversizeDownload of ["local-limit", "production-cloud"] as const) {
-test(`Direct private Thread oversize notice lost ACK retries the same source until a confirmed send (${oversizeDownload})`, async () => {
-  let now = 1000;
-  let sendAttempts = 0;
-  let confirmedSends = 0;
-  const timers: Array<{ callback: () => void; delayMs: number; cancelled: boolean }> = [];
-  await withDirectPrivateThreadOversizeNotice({
-    label: `lost-ack-${oversizeDownload}`,
-    oversizeDownload,
-    getNowMs: () => now,
-    scheduleRetry(callback, delayMs) {
-      const timer = { callback, delayMs, cancelled: false };
-      timers.push(timer);
-      return timer;
-    },
-    cancelRetry(handle) {
-      (handle as (typeof timers)[number]).cancelled = true;
-    },
-    // Offline real API client: first send commits without returning an ACK, retry succeeds.
-    sendMessage: () => {
-      sendAttempts += 1;
-      if (sendAttempts === 1) {
-        throw Object.assign(new Error("fixture sendMessage ACK lost after commit"), {
-          code: "ECONNRESET",
-        });
-      }
-      confirmedSends += 1;
-      return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), {
-        headers: { "content-type": "application/json" },
-      });
-    },
-  }, async ({ journal, diagnostics, busEvents, apiRequests, harness, staleSettlementErrors, appendOversizeSource, drain }) => {
-    appendOversizeSource();
-    await drain();
-
-    // First attempt sends and loses its ACK: the exact source stays retained for retry.
-    assert.equal(sendAttempts, 1, "the first notice send is attempted once");
-    assert.equal(confirmedSends, 0, "a lost ACK is not a confirmed delivery");
-    assert.deepEqual(
-      apiRequests
-        .filter((request) => request.method === "sendMessage")
-        .map((request) => ({
-          chatId: request.body.chat_id,
-          threadId: request.body.message_thread_id,
-          parseMode: request.body.parse_mode,
-          text: request.body.text,
-        })),
-      [
-        {
-          chatId: 7,
-          threadId: 42,
-          parseMode: "HTML",
-          text: "<b>⚠️ File is too large to download.</b>",
-        },
-      ],
-    );
-    assert.deepEqual(
-      journal.read().entries.map((entry) => ({
-        updateId: entry.updateId,
-        state: entry.state,
-        nextRetryAtMs: entry.nextRetryAtMs,
-      })),
-      [{ updateId: 412, state: "retry-wait", nextRetryAtMs: now + 1000 }],
-      "an unacknowledged notice keeps the same source retained for retry",
-    );
-    assert.equal(
-      staleSettlementErrors.length,
-      1,
-      "the lost ACK reaches failure classification exactly once",
-    );
-    assert.deepEqual(
-      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
-      oversizeDownload === "production-cloud" ? [{ file_id: "oversize-document" }] : [],
-      "the first attempt uses its configured production or local oversize source",
-    );
-    assert.equal(
-      Threads.isTelegramTopicTargetStaleError(staleSettlementErrors[0]),
-      false,
-    );
-    assert.ok(
-      diagnostics.some(
-        (entry) =>
-          entry.category === "routing" &&
-          entry.phase === "inbound-oversize-notice",
-      ),
-      JSON.stringify(diagnostics),
-    );
-    assert.deepEqual(harness.telegramQueueStore.getQueuedItems(), []);
-    assert.equal(
-      harness.events.some(
-        (event) => event === "dispatch" || event.startsWith("user:"),
-      ),
-      false,
-    );
-    const retryTimer = timers.find((timer) => !timer.cancelled);
-    assert.ok(retryTimer, "retry-wait schedules one deterministic retry timer");
-    assert.equal(retryTimer.delayMs, 1000);
-
-    // A later independent update is served while the failed source remains retained.
-    journal.appendBatch([
-      {
-        update_id: 413,
-        message: {
-          message_id: 9002,
-          message_thread_id: 42,
-          chat: { id: 7, type: "private" as const },
-          from: { id: 7, is_bot: false },
-          text: "independent update",
-        },
-      },
-    ]);
-    await drain();
-    const entriesAfterIndependent = journal.read().entries;
-    assert.deepEqual(
-      entriesAfterIndependent.map((entry) => entry.updateId),
-      [412, 413],
-      "the independent update is admitted while the failed source stays retained",
-    );
-    assert.equal(entriesAfterIndependent[0]?.state, "retry-wait");
-    assert.notEqual(entriesAfterIndependent[1]?.state, "retry-wait");
-    const queuedAfterIndependent = harness.telegramQueueStore.getQueuedItems();
-    assert.equal(queuedAfterIndependent.length, 1);
-    assert.equal(queuedAfterIndependent[0]?.statusSummary, "independent update");
-    assert.equal(
-      harness.events.filter((event) => event === "dispatch").length,
-      1,
-    );
-    assert.equal(sendAttempts, 1, "serving another update does not resend the notice");
-
-    now += retryTimer.delayMs;
-    retryTimer.callback();
-    await drain();
-
-    // Second attempt for the same source receives a confirmed send and completes it.
-    assert.equal(
-      sendAttempts,
-      2,
-      "send attempts are counted rather than delivered messages",
-    );
-    assert.equal(confirmedSends, 1);
-    assert.deepEqual(
-      apiRequests
-        .filter((request) => request.method === "sendMessage")
-        .map((request) => ({
-          chatId: request.body.chat_id,
-          threadId: request.body.message_thread_id,
-          parseMode: request.body.parse_mode,
-          text: request.body.text,
-        })),
-      [
-        {
-          chatId: 7,
-          threadId: 42,
-          parseMode: "HTML",
-          text: "<b>⚠️ File is too large to download.</b>",
-        },
-        {
-          chatId: 7,
-          threadId: 42,
-          parseMode: "HTML",
-          text: "<b>⚠️ File is too large to download.</b>",
-        },
-      ],
-    );
-    assert.deepEqual(
-      journal.read().entries.map((entry) => entry.updateId),
-      [413],
-      "only the confirmed send completes and removes the same source",
-    );
-    const finalQueue = harness.telegramQueueStore.getQueuedItems();
-    assert.equal(finalQueue.length, 1, "the oversize source never enters the model queue");
-    assert.equal(finalQueue[0]?.statusSummary, "independent update");
-    assert.equal(
-      harness.events.filter((event) => event === "dispatch").length,
-      1,
-    );
-    assert.deepEqual(
-      apiRequests.filter((request) => request.method === "getFile").map((request) => request.body),
-      oversizeDownload === "production-cloud"
-        ? [{ file_id: "oversize-document" }, { file_id: "oversize-document" }]
-        : [],
-    );
-    assert.equal(
-      apiRequests.every((request) => request.method === "sendMessage" || request.method === "getFile"),
-      true,
-      "cloud oversize never requests file content",
-    );
-    assert.deepEqual(busEvents, []);
-  });
-});
-}
 
 test("Routing admission rejects stale queue commit after asynchronous inbound handler", async () => {
   const controller = new AbortController();
@@ -5933,6 +5483,11 @@ test("Routing admission defers media groups then reports one exact late receipt"
   });
   const { routeRuntime, telegramQueueStore } = createRouteHarness({
     mediaGroupRuntime,
+    getCurrentLeaderEpoch: () => 1,
+    downloadFile: async id => {
+      if (id === "large") throw new TelegramApi.TelegramCloudFileTooBigError();
+      return "/tmp/small.txt";
+    },
   });
   const lateOutcomes: Array<{
     outcome: Updates.TelegramUpdateAdmissionOutcome;
@@ -5964,6 +5519,7 @@ test("Routing admission defers media groups then reports one exact late receipt"
         chat: { id: 100, type: "private" },
         from: { id: 7, is_bot: false },
         caption: "first",
+        document: { file_id: "large", file_name: "large.bin" },
       },
     },
     { cwd: "/repo" },
@@ -5978,6 +5534,7 @@ test("Routing admission defers media groups then reports one exact late receipt"
         chat: { id: 100, type: "private" },
         from: { id: 7, is_bot: false },
         caption: "second",
+        document: { file_id: "small", file_name: "small.txt" },
       },
     },
     { cwd: "/repo" },
@@ -6010,6 +5567,8 @@ test("Routing admission defers media groups then reports one exact late receipt"
     ],
   );
   assert.deepEqual(lateErrors, []);
+  const album = telegramQueueStore.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+  assert.match(album.historyText, /small\.txt[\s\S]*large\.bin \(size limit exceeded\)/);
 });
 
 async function withTopicStore<T>(
@@ -16152,6 +15711,10 @@ test("Opt-in group routing, Guest Mode allowlist attribution, and group UI Kit c
     const harness = createRouteHarness({
       configStore: store,
       accessControls: controls,
+      downloadFile: async (_id, _name, source) => {
+        assert.equal(source?.scope, "group:-100777");
+        throw new TelegramApi.TelegramFileIdInvalidError();
+      },
       startGroupPlaceholder: (chatId, messageId, target) => {
         placeholderStarts.push({ chatId, messageId, threadId: target?.threadId });
       },
@@ -16221,8 +15784,9 @@ test("Opt-in group routing, Guest Mode allowlist attribution, and group UI Kit c
           message_thread_id: 15,
           chat: { id: -100777, type: "supergroup", title: "Dev" } as never,
           from: { id: 42, is_bot: false, username: "alice" } as never,
-          text: "@my_bot explain this error",
-          entities: [{ type: "mention", offset: 0, length: 7 }],
+          caption: "@my_bot explain this error",
+          document: { file_id: "private-token", file_name: "report.pdf" },
+          caption_entities: [{ type: "mention", offset: 0, length: 7 }],
         } as never,
       },
       { cwd: "/repo" },
@@ -16238,6 +15802,8 @@ test("Opt-in group routing, Guest Mode allowlist attribution, and group UI Kit c
     const groupPromptText = (queuedGroupTurn.content[0] as { text: string }).text;
     assert.match(groupPromptText, /^\[telegram\|group:Dev\|thread:15\|from:@alice\|trust:allowed\] explain this error/u);
     assert.match(groupPromptText, /trust:allowed non-owner user/u);
+    assert.match(groupPromptText, /report\.pdf \(invalid file ID\)/);
+    assert.doesNotMatch(groupPromptText, /private-token/);
 
     for (const [thread, sender, text] of [[15, 42, "not addressed"], [16, 42, "@my_bot wrong topic"], [15, 43, "@my_bot different sender"], [15, 42, "@my_bot revised"]] as const) {
       await harness.routeRuntime.handleUpdate({

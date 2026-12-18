@@ -43,7 +43,6 @@ Local qualification: RC5 passed `npm run validate` and the final test-only synch
 
 - [ ] **Exact-head CI and release qualification:** Require passing CI on all supported platforms for the exact release head, with reruns preserving original failure evidence. Independently review authority, freshness, custody and unknown-evidence boundaries before qualifying the release. Live acceptance and publication remain separately authorized.
 - [ ] Extend bounded polling beyond the paired Classic DM clearance gate only with complete retained Workspace and follower custody evidence. Verify disjoint sequences across leader changes, unavailable historical sources and conflicting receipts. Keep ambiguous non-empty legacy stops protected; do not assume server retention.
-- [ ] Evaluate attachment degradation for multi-file albums and file-bearing replies without duplicating handlers or weakening source ownership.
 
 ## Routing recovery for unroutable All input
 
