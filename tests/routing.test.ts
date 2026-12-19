@@ -51,7 +51,7 @@ import * as Routing from "../lib/routing.ts";
 import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDurableAdmissionRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
-import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
+import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector, waitForCondition } from "./fixtures/shared.ts";
 
 /** Wraps a journal so completing update 100 injects the named removal fault and reports each attempt. */
 function injectCompletedRemovalFault<
@@ -3829,7 +3829,9 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         source.appendBatch(selected);
         sourceWorker.signal(); await sourceWorker.waitForDrain();
         if (grouped) {
-          await new Promise<void>(resolve => setTimeout(resolve, 1250));
+          // Unbound Threads own a separate native grouping timer; All uses the media controller.
+          if (allPeer) await harness.routingDeps.mediaGroupRuntime.flushMessage(selectedIds[0]!);
+          else await waitForCondition(() => choosers.length > 0, 1250);
           assert.equal(choosers.length, 1, "One admitted chooser owns both donor originals");
           if (!allPeer) {
             source.appendBatch([{ update_id: 150, message: { message_id: 150, message_thread_id: 42,
@@ -3849,14 +3851,16 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
           recipientBusy = fault === "prelaunch-peer-busy";
         }
         const rerouteId = choosers[0]!.match(/reroutemenu:([a-z0-9]+)/)![1];
-        await click(rerouteId);
-        if (grouped) {
-          await new Promise<void>(resolve => setTimeout(resolve, 1250));
+        const drainRecipientAlbum = async () => {
           await recipientWorker.waitForDrain();
-        }
+          await recipientRoute.routingDeps.mediaGroupRuntime.flushMessage(selectedIds[0]!);
+          await recipientWorker.waitForDrain();
+        };
+        await click(rerouteId);
+        if (grouped) await drainRecipientAlbum();
         await click(rerouteId); await click(rerouteId);
         if (allPeer) {
-          if (grouped) { await new Promise<void>(resolve => setTimeout(resolve, 1250)); await recipientWorker.waitForDrain(); }
+          if (grouped) await drainRecipientAlbum();
           assert.equal(harness.events.filter(event => event === "delete-message:7:500").length, fault.includes("donor-") ? 0 : 1,
             "Exact donor removal ACK retires the selected routing menu, including its real All routing clock: " + JSON.stringify({ events: harness.events,
               donorRemovals, appends, setters, recipientExecutions, phases: f.store.listLiveRebindings().map(row => row.phase) }));
@@ -14432,7 +14436,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
       const targetJournal = queuedBinding?.journal ?? Journal.createTelegramUpdateJournalStore(targetOptions), recipientKey = Journal.createTelegramUpdateJournalBindingKey(targetOptions);
       const ctx = { cwd: "/repo" }, generation = "registration", epoch = "epoch", markups: string[] = [], apiRequests: Record<string, unknown>[] = [];
       let current = true, aborts = 0, clears = 0, nextNotices = 0, activeNotices = 0, donorRemovals = 0, recipientRemovals = 0, prepares = 0, getters = 0, defaults = 0, nonce = 0;
-      const delivered = Promise.withResolvers<void>(), originalFetch = globalThis.fetch;
+      const originalFetch = globalThis.fetch;
       const capabilities = [Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE,
         Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET, Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
         ...(prelaunch ? [Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND, Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION] : [])]
@@ -14472,7 +14476,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
         hasQueuedTelegramItems: () => fault === "busy", isIdle: () => fault !== "busy",
         requestNextDispatchAnnouncement() { nextNotices++; }, markActiveTurnNextAbortAnnouncement() { activeNotices++; return true; },
         dispatchNextQueuedTelegramTurn() { assert.fail("The empty/blocked queue cannot dispatch through a held command"); },
-        beginCommandEffectWork: publication.beginWork, recordRuntimeEvent() { delivered.resolve(); },
+        beginCommandEffectWork: publication.beginWork, recordRuntimeEvent() {},
         async sendTextReply() { assert.fail("A held follower reply cannot use ordinary follower delivery"); },
       } as unknown as Parameters<typeof Commands.createTelegramCommandHandlerTargetRuntime<Commands.TelegramCommandRuntimeMessage, typeof ctx>>[0]);
       const targetOwner = createTelegramBusFollowerLiveRebindTarget<typeof ctx>({ instanceId: "old", getContextAuthority: () => ({ executor: f.auth.executor,
@@ -14630,8 +14634,8 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
           assert.equal(aborts, 0); assert.equal(donorRemovals, 0); assert.equal(recipientRemovals, 0); return;
         }
         const willReply = name !== "next" || fault !== "busy";
-        if (willReply) await Promise.race([delivered.promise, new Promise(resolve => setTimeout(resolve, 2000))]);
-        for (let i = 0; i < 20 && publication.hasPending(); i++) await new Promise(resolve => setTimeout(resolve, 10));
+        // A successful reply need not emit a diagnostic. Observe the actual request and publication drain.
+        await waitForCondition(() => (!willReply || apiRequests.length > 0) && !publication.hasPending(), willReply ? 2000 : 200);
         assert.equal(getters, 1); assert.equal(prepares, 1); assert.equal(defaults, 0);
         assert.equal(aborts, fault === "busy" ? 1 : 0, `Control semantics run exactly once on the recipient: ${JSON.stringify({
           events: harness.events, rebindings: f.store.listLiveRebindings().map(row => ({ phase: row.phase, inputRelease: row.inputRelease })),
