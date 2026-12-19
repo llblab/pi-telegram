@@ -98,50 +98,58 @@ jobs:
           - os: macos-26-intel
             suite: integration
             integrationShard: 0
-            integrationCount: 8
-            shardName: ", integration 1/8"
+            integrationCount: 11
+            shardName: ", integration 1/11"
           - os: macos-26-intel
             suite: integration
             integrationShard: 1
-            integrationCount: 8
-            shardName: ", integration 2/8"
+            integrationCount: 11
+            shardName: ", integration 2/11"
           - os: macos-26-intel
             suite: integration
             integrationShard: 2
-            integrationCount: 8
-            shardName: ", integration 3/8"
+            integrationCount: 11
+            shardName: ", integration 3/11"
           - os: macos-26-intel
             suite: integration
             integrationShard: 3
-            integrationCount: 8
-            shardName: ", integration 4/8"
+            integrationCount: 11
+            shardName: ", integration 4/11"
           - os: macos-26-intel
             suite: integration
             integrationShard: 4
-            integrationCount: 8
-            shardName: ", integration 5/8"
+            integrationCount: 11
+            shardName: ", integration 5/11"
           - os: macos-26-intel
             suite: integration
             integrationShard: 5
-            integrationCount: 8
-            shardName: ", integration 6/8"
-          # Refine only the Intel bucket that exhausted the job budget. The next hash bit
-          # splits the original tests without changing any case deadline or other bucket.
+            integrationCount: 11
+            shardName: ", integration 6/11"
           - os: macos-26-intel
             suite: integration
             integrationShard: 6
-            integrationCount: 16
-            shardName: ", integration 7/8 (1/2)"
-          - os: macos-26-intel
-            suite: integration
-            integrationShard: 14
-            integrationCount: 16
-            shardName: ", integration 7/8 (2/2)"
+            integrationCount: 11
+            shardName: ", integration 7/11"
           - os: macos-26-intel
             suite: integration
             integrationShard: 7
-            integrationCount: 8
-            shardName: ", integration 8/8"
+            integrationCount: 11
+            shardName: ", integration 8/11"
+          - os: macos-26-intel
+            suite: integration
+            integrationShard: 8
+            integrationCount: 11
+            shardName: ", integration 9/11"
+          - os: macos-26-intel
+            suite: integration
+            integrationShard: 9
+            integrationCount: 11
+            shardName: ", integration 10/11"
+          - os: macos-26-intel
+            suite: integration
+            integrationShard: 10
+            integrationCount: 11
+            shardName: ", integration 11/11"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

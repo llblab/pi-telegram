@@ -6,8 +6,8 @@ import { basename, dirname } from "node:path";
 /** CI-only partition of complete integration test names; absent configuration preserves local execution. */
 export function createIntegrationShardSelector(specification?: string): (name: string) => boolean {
   if (specification === undefined) return () => true;
-  const match = /^(0|[1-9]\d?)\/(4|8|16)$/u.exec(specification);
-  if (!match || Number(match[1]) >= Number(match[2])) throw new Error("Integration shard must be a valid index/4, index/8 or index/16");
+  const match = /^(0|[1-9]\d?)\/(4|8|11)$/u.exec(specification);
+  if (!match || Number(match[1]) >= Number(match[2])) throw new Error("Integration shard must be a valid index/4, index/8 or index/11");
   const index = Number(match[1]), count = Number(match[2]);
   return name => createHash("sha256").update(name).digest().readUInt32BE(0) % count === index;
 }
