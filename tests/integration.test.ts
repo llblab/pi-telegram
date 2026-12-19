@@ -4883,7 +4883,7 @@ function runQueueOwnerReplacementProcess(
 }
 
 async function isolateRetainedRuntimeAgentFixture(t: TestContext): Promise<void> {
-  // Retain this scenario's continuity, not its Threaded state in unrelated Classic fixtures.
+  // Keep Workspace and polling continuity within this scenario, never across unrelated runtime fixtures.
   const previousAgentDir = runtimeAgentDir;
   const previousAgentEnv = process.env.PI_CODING_AGENT_DIR;
   runtimeAgentDir = await mkdtemp(join(tmpdir(), "pi-telegram-retained-agent-"));
@@ -7057,7 +7057,8 @@ test("Started extension leader advertises both live eviction capabilities over b
   }
 }, 20_000);
 
-test("Graceful preserved leader quit publishes inactivity and restores its intact Workspace", async () => {
+test("Graceful preserved leader quit publishes inactivity and restores its intact Workspace", async t => {
+  await isolateRetainedRuntimeAgentFixture(t);
   const config = await createRuntimeTelegramConfigFixture();
   const { handlers, commands, pi } = createRuntimePiHarness();
   const methods: string[] = [];
@@ -8832,7 +8833,8 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
 }, 45000);
 
 
-test("Source composition root wires Artifact Delivery to actual owned classic native bytes", async () => {
+test("Source composition root wires Artifact Delivery to actual owned classic native bytes", async t => {
+  await isolateRetainedRuntimeAgentFixture(t);
   const telegramConfig = await createRuntimeTelegramConfigFixture(), { handlers, commands, pi } = createRuntimePiHarness();
   const dir = await mkdtemp(join(tmpdir(), "pt-root-artifact-")), source = join(dir, "source");
   await writeFile(source, "root bytes");
