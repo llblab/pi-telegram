@@ -10,6 +10,7 @@ import { mkdtemp, readFile, rm, writeFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { runNodeEval } from "./fixtures/node-eval.ts";
 import { resolveTelegramRuntimeLogPath, resolveTelegramPreviousSharedRuntimeLogPath, resolveTelegramRuntimeDir, resolveTelegramRuntimeLogsDir } from "../lib/paths.ts";
@@ -134,7 +135,8 @@ test("Shared JSONL captures profile at submission and preserves interleaved appe
     log.record({ at: 2, category: "test", message: "b" });
     profile = "alpha";
     log.record({ at: 3, category: "test", message: "a-last" });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    // Appends batch in promise jobs and commit synchronously before the next turn.
+    await nextTurn();
     const rows = await readJsonl(path) as Array<{ profile: string; message: string }>;
     assert.deepEqual(rows.map(row => [row.profile, row.message]), [["alpha", "a-first"], ["beta", "b"], ["alpha", "a-last"]]);
   } finally { await rm(dir, { recursive: true, force: true }); }
@@ -156,7 +158,7 @@ test("Shared JSONL rotation preserves the whole mixed-profile segment below logs
     log.record(first);
     profile = "beta";
     log.record({ at: 2, category: "test", message: "b".repeat(100) });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await nextTurn();
     const archived = await readJsonl(previous) as Array<{ profile: string; message: string }>;
     assert.deepEqual(archived.map(row => row.profile), ["alpha", "beta", "alpha"]);
     const current = await readJsonl(path) as Array<{ kind: string; profile: string }>;
@@ -188,7 +190,7 @@ for (const drift of ["generation", "profile", "path", "missing-grant", "serializ
       if (drift === "generation") generation++;
       if (drift === "profile") profile = "beta";
       if (drift === "path") path = join(dir, "replacement.jsonl");
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await nextTurn();
       assert.equal(existsSync(join(dir, "logs", "logs._prev.jsonl")), false);
       assert.equal(existsSync(join(dir, "replacement.jsonl")), false);
       const rows = await readJsonl(originalPath) as Array<{ profile: string; message: string }>;
@@ -210,7 +212,7 @@ test("Shared JSONL captures callable capabilities instead of adopting caller rep
     options.sharedProfiles.captureAuthority = () => () => true;
     log.reset("refused");
     log.record({ at: 1, category: "test", message: "retained" });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await nextTurn();
     assert.equal(existsSync(join(dir, "replacement.jsonl")), false);
     const rows = await readJsonl(path) as Array<{ profile: string; kind: string }>;
     assert.deepEqual(rows.map(row => [row.kind, row.profile]), [["event", "alpha"]]);
@@ -231,7 +233,7 @@ for (const boundary of ["commit", "serialization"] as const) {
       log.reset("refused");
       assert.equal(await readFile(path, "utf8"), seed);
       log.record({ at: 1, category: "test", message: "observed" });
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await nextTurn();
       assert.equal(existsSync(join(dir, "logs", "logs._prev.jsonl")), false);
       assert.equal((await readJsonl(path)).length, 2);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -347,7 +349,7 @@ test("Runtime JSONL log resets and appends session events", async () => {
       message: "started",
       details: { phase: "leader-start" },
     });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
 
     assert.deepEqual(await readJsonl(path), [
       {
@@ -614,7 +616,7 @@ test("Runtime JSONL append captures its profile path before queued execution", a
 
     log.record({ at: 1000, category: "queue", message: "alpha event" });
     profileName = "beta";
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
 
     assert.deepEqual(
       await readJsonl(getTelegramRuntimeLogPath(dir, "alpha")),
@@ -642,7 +644,7 @@ test("Runtime JSONL log keeps previous logs per active profile path", async () =
     nowMs = 2000;
     log.reset("profile-start", { profile: "omp" });
     log.record({ at: 2001, category: "bus", message: "profile event" });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await nextTurn();
 
     assert.deepEqual(await readJsonl(getTelegramRuntimeLogPath(dir)), [
       {

@@ -14,7 +14,7 @@ import { join, normalize, relative } from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import { runNodeEval } from "./fixtures/node-eval.ts";
-import { createIntegrationShardSelector } from "./fixtures/shared.ts";
+import { createIntegrationShardSelector, waitForCondition } from "./fixtures/shared.ts";
 
 const PROJECT_ROOT = process.cwd();
 const releaseWorkflowSource = readFileSync(
@@ -879,6 +879,14 @@ test(`Node eval fixture transports source without command-line growth (${length}
   assert.equal(result.stdout.trim(), "module-source-ok");
 });
 
+test("Condition observers recheck after a delayed wake and still expire with application time frozen", { timeout: 1000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let ready = false;
+  queueMicrotask(() => { ready = true; });
+  await waitForCondition(() => ready, 1);
+  await assert.rejects(waitForCondition(() => false, 1), /Timed out/u);
+});
+
 test("Node eval fixture waits for complete Unicode output from both streams", async () => {
   const result = await runNodeEval('process.stdout.write("🙂".repeat(32768)); process.stderr.write("done".repeat(32768));');
   assert.equal(result.code, 0); assert.equal(result.signal, null);
@@ -896,11 +904,14 @@ test("Node eval readiness bounds startup separately from execution and actual dr
     timeoutMs: 500, readiness: { stdoutPrefix: "fixture-ready", startupTimeoutMs: 3000 },
   });
   assert.equal(result.code, 0, result.stderr); assert.match(result.stdout, /after-ready/u);
-  const started = performance.now();
-  await assert.rejects(runNodeEval('console.log("fixture-ready"); setInterval(() => console.log("fixture-ready"), 100);', {
+  // With a renewed timer or the startup allowance still active, the child exits normally instead.
+  await assert.rejects(runNodeEval(`
+    console.log("fixture-ready");
+    const repeat = setInterval(() => console.log("fixture-ready"), 100);
+    setTimeout(() => clearInterval(repeat), 1500);
+  `, {
     timeoutMs: 500, readiness: { stdoutPrefix: "fixture-ready", startupTimeoutMs: 3000 },
   }), /did not exit \(execution\/drain\)/u);
-  assert.ok(performance.now() - started < 3000, "Extra startup allowance cannot conceal post-ready retained handles or marker renewal");
   const integration = readFileSync(join(PROJECT_ROOT, "tests", "integration.test.ts"), "utf8");
   const start = integration.indexOf('test(`Production follower SDK first-send refuses foreign native carrier before ownership');
   const end = integration.indexOf('test("Source composition root wires Artifact Delivery', start);

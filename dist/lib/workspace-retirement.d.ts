@@ -2,7 +2,7 @@
  * Workspace slot rotation
  * Zones: telegram, workspace identity, lifecycle
  * Owns fail-closed protection, demand-driven pressure retirement, exact-intent admission,
- * successor recovery, and fenced one-shot deletion before durable slot reuse.
+ * successor recovery, and one-shot cleanup independent of durable slot release.
  */
 import { type TelegramJournalNamespaceInspection, type TelegramUpdateJournalDeadQueueOwnerRecoveryInput, type TelegramUpdateJournalDeadQueueOwnerRecoveryResult, type TelegramUpdateJournalEntry, type TelegramUpdateJournalQueueOwnerIdentity } from "./journal.ts";
 import { type TelegramTarget } from "./target.ts";
@@ -253,12 +253,11 @@ export type TelegramWorkspaceRetirementExecution = {
     reason: "delete-rejected";
 } | {
     kind: "retained";
-    reason: "stale-intent" | "protection-changed" | "admission-active" | "fence-conflict" | "delete-unconfirmed" | "delete-rejected" | "authority-changed" | "commit-rejected" | "fence-release-unconfirmed";
+    reason: "stale-intent" | "protection-changed" | "admission-active" | "fence-conflict" | "permit-unavailable" | "authority-changed" | "commit-rejected" | "fence-release-unconfirmed";
 };
-export type TelegramWorkspaceRetirementAbsence = "absent" | "present" | "unknown";
 export declare function executeTelegramWorkspaceRetirement(input: {
     store: Pick<TelegramTopicTargetStore, "captureWorkspaceSlotOccupancy" | "listWorkspaceBindings" | "listWorkspaceRetirementIntents" | "commitWorkspaceRetirement" | "removeWorkspaceRetirementIntent" | "markStaleByTarget" | "persist">;
-    admission: Pick<TelegramWorkspaceAdmissionLedger, "getOwner" | "read" | "acquireRetirementFence" | "adoptRetirementFence" | "issueDeletionPermit" | "confirmRetirementAbsence" | "confirmRetirementRejection" | "completeRejectedRetirementFence" | "releaseUnissuedRetirementFence" | "completeRetirementFence">;
+    admission: Pick<TelegramWorkspaceAdmissionLedger, "getOwner" | "read" | "acquireRetirementFence" | "adoptRetirementFence" | "issueDeletionPermit" | "completeReleasedSlot" | "completeRejectedRetirementFence" | "releaseUnissuedRetirementFence" | "completeRetirementFence">;
     intent: TelegramWorkspaceRetirementIntent;
     getExternalProtection: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceExternalProtectionEvidence;
     getLeaderEpoch: () => number | string | undefined;
@@ -271,9 +270,7 @@ export declare function executeTelegramWorkspaceRetirement(input: {
     }, options: {
         maxAttempts: 1;
     }) => Promise<unknown>;
-    confirmTargetAbsent?: (target: TelegramTarget & {
-        threadId: number;
-    }) => Promise<TelegramWorkspaceRetirementAbsence>;
+    onCleanup?: (outcome: "confirmed" | "rejected" | "unconfirmed", target: TelegramTarget) => void;
 }): Promise<TelegramWorkspaceRetirementExecution>;
 export type TelegramWorkspaceRetirementPreparation = {
     kind: "ready";
@@ -314,7 +311,7 @@ export type TelegramWorkspaceRetirementLifecycleResult = TelegramWorkspaceRetire
     reason: string;
 };
 export declare function runTelegramWorkspaceRetirementLifecycle(input: {
-    store: TelegramWorkspaceRetirementPreparationDeps["store"] & Pick<TelegramTopicTargetStore, "replaceWorkspaceRetirementIntent" | "commitWorkspaceRetirement" | "markStaleByTarget">;
+    store: TelegramWorkspaceRetirementPreparationDeps["store"] & Pick<TelegramTopicTargetStore, "replaceWorkspaceRetirementIntent" | "commitWorkspaceRetirement" | "isRetiredWorkspaceTarget" | "markStaleByTarget">;
     getExternalProtection: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceExternalProtectionEvidence;
     getLeaderEpoch: () => number | string | undefined;
     getProfileKey: () => string;
@@ -324,7 +321,7 @@ export declare function runTelegramWorkspaceRetirementLifecycle(input: {
     runExclusive: <T>(operation: () => Promise<T>) => Promise<T>;
     admission: Parameters<typeof executeTelegramWorkspaceRetirement>[0]["admission"];
     deleteForumTopic: Parameters<typeof executeTelegramWorkspaceRetirement>[0]["deleteForumTopic"];
-    confirmTargetAbsent?: Parameters<typeof executeTelegramWorkspaceRetirement>[0]["confirmTargetAbsent"];
+    onCleanup?: Parameters<typeof executeTelegramWorkspaceRetirement>[0]["onCleanup"];
 }): Promise<TelegramWorkspaceRetirementLifecycleResult>;
 export type TelegramWorkspaceCapacityRunner = <T>(operation: () => Promise<T>) => Promise<T>;
 export interface TelegramWorkspaceSlotRotationPorts extends TelegramWorkspaceOperationGate {

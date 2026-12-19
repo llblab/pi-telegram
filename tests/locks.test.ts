@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { runNodeEval } from "./fixtures/node-eval.ts";
+import { waitForCondition as observeCondition } from "./fixtures/shared.ts";
 import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBindingRuntime } from "../lib/journal.ts";
 import {
   resolveTelegramOwnersPath,
@@ -1035,18 +1036,7 @@ test("Consolidated transport acquisition has one cross-process winner in the sha
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
-async function waitForCondition(
-  predicate: () => boolean,
-  timeoutMs = 250,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  if (predicate()) return;
-  assert.fail("Timed out waiting for condition");
-}
+const waitForCondition = (predicate: () => boolean, timeoutMs = 250) => observeCondition(predicate, timeoutMs);
 
 async function runLockRace(locksPath: string, keys: string[], statePath?: string): Promise<Array<{ ok: boolean; pid?: number }>> {
   const root = dirname(locksPath), start = join(root, "start"), finish = join(root, "finish");

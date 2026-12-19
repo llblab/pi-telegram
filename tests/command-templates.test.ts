@@ -1,13 +1,15 @@
 /**
  * Command-template regression tests
- * Covers shell-free splitting, executable expansion, defaults, inline placeholder resolution, and composition expansion
+ * Zones: shared utils, shell-free execution and composition
  */
 
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { waitForCondition } from "./fixtures/shared.ts";
 
 import {
   buildCommandTemplateInvocation,
@@ -310,16 +312,28 @@ test("Command template execution writes stdin without invoking a shell", async (
   });
 });
 
-test("Command template timeout escalates when SIGTERM is ignored", async () => {
-  const startedAt = Date.now();
-  const result = await execCommandTemplate(
-    process.execPath,
-    ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
-    { timeout: 500, killGrace: 10 },
-  );
+test("Command template timeout stops a running command", { timeout: 2000 }, async () => {
+  const result = await execCommandTemplate(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], { timeout: 500, killGrace: 10 });
   assert.equal(result.killed, true);
   assert.notEqual(result.code, 0);
-  assert.ok(Date.now() - startedAt < 2000);
+});
+
+test("Command template timeout escalates when SIGTERM is ignored", { timeout: 2000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "ct-escalation-")), ready = join(dir, "ready");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Without escalation the fixture exits successfully instead of holding the runner open.
+  const pending = execCommandTemplate(process.execPath, ["-e", `
+    process.on('SIGTERM', () => {});
+    require('node:fs').writeFileSync(${JSON.stringify(ready)}, 'ready');
+    setTimeout(() => {}, 1500);
+  `], { timeout: 500, killGrace: 10 });
+  await waitForCondition(() => existsSync(ready), 1500);
+  t.mock.timers.tick(500);
+  t.mock.timers.tick(10);
+  const result = await pending;
+  assert.equal(result.killed, true);
+  assert.notEqual(result.code, 0);
 });
 
 test("Command template retry succeeds on second attempt", async () => {

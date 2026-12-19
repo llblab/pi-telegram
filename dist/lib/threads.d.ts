@@ -583,7 +583,8 @@ export interface TelegramTopicTargetStore {
     upsertWorkspaceRetirementIntent: (intent: TelegramWorkspaceRetirementIntent) => boolean;
     removeWorkspaceRetirementIntent: (expected: TelegramWorkspaceRetirementIntent) => boolean;
     replaceWorkspaceRetirementIntent: (expected: TelegramWorkspaceRetirementIntent, replacement: TelegramWorkspaceRetirementIntent, isCurrent: () => boolean) => Promise<boolean>;
-    commitWorkspaceRetirement: (expected: TelegramWorkspaceRetirementIntent, isCurrent: () => boolean) => Promise<boolean>;
+    commitWorkspaceRetirement: (expected: TelegramWorkspaceRetirementIntent, isCurrent: () => boolean, issuedAtMs?: number) => Promise<boolean>;
+    isRetiredWorkspaceTarget: (target: TelegramTarget, issuedAtMs?: number) => boolean;
     commitInactiveWorkspaceCleanup: (expected: TelegramWorkspaceThreadBinding | {
         cwd: string;
         workspaceKey: string;

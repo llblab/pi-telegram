@@ -4218,7 +4218,8 @@ test("Bus follower registration runtime reports rejected heartbeat with active c
   }
 });
 
-test("Bus follower registration runtime owns one in-flight heartbeat", async () => {
+test("Bus follower registration runtime owns one in-flight heartbeat", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-bus-heartbeat-gate-"));
   const socketPath = join(dir, "bus.sock");
   let heartbeatCalls = 0;
@@ -4250,11 +4251,13 @@ test("Bus follower registration runtime owns one in-flight heartbeat", async () 
       { cwd: "/repo" },
       { busSocketPath: socketPath },
     );
+    assert.equal(heartbeatCalls, 1);
+    t.mock.timers.tick(5);
     await waitForCondition(() => heartbeatCalls === 2, 100);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    const inFlight = requestSequence;
+    t.mock.timers.tick(30);
+    assert.equal(requestSequence, inFlight, "No new request may be issued while the ACK is held");
     assert.equal(heartbeatCalls, 2);
-    follower.stop();
-    releaseBlockedHeartbeat?.();
   } finally {
     follower.stop();
     releaseBlockedHeartbeat?.();
@@ -4263,7 +4266,8 @@ test("Bus follower registration runtime owns one in-flight heartbeat", async () 
   }
 });
 
-test("Bus follower registration runtime heartbeats until stopped", async () => {
+test("Bus follower registration runtime heartbeats until stopped", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const dir = mkdtempSync(
     join(tmpdir(), "pi-telegram-bus-follower-heartbeat-"),
   );
@@ -4294,13 +4298,16 @@ test("Bus follower registration runtime heartbeats until stopped", async () => {
       true,
     );
     nowMs = 2000;
+    t.mock.timers.tick(50);
     await waitForCondition(
       () => registry.get("inst-a")?.lastHeartbeatMs === 2000,
       500,
     );
     follower.stop();
     nowMs = 3000;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopped = requestSequence;
+    t.mock.timers.tick(100);
+    assert.equal(requestSequence, stopped, "Stopped followers must not issue another heartbeat");
     assert.equal(registry.get("inst-a")?.lastHeartbeatMs, 2000);
   } finally {
     follower.stop();

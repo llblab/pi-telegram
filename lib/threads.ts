@@ -864,7 +864,9 @@ export interface TelegramTopicTargetStore {
   commitWorkspaceRetirement: (
     expected: TelegramWorkspaceRetirementIntent,
     isCurrent: () => boolean,
+    issuedAtMs?: number,
   ) => Promise<boolean>;
+  isRetiredWorkspaceTarget: (target: TelegramTarget, issuedAtMs?: number) => boolean;
   commitInactiveWorkspaceCleanup: (
     expected:
       | TelegramWorkspaceThreadBinding
@@ -2044,6 +2046,14 @@ function normalizeBotStateSnapshot(value: unknown): TelegramBotStateSnapshot {
         ? record.lastReconcileAction
         : undefined,
   };
+}
+
+// A release is negative routing evidence, never a Telegram absence or a deletion permit.
+const PRESSURE_RELEASE = "pressure-slot-released";
+function isReleasedTarget(observations: readonly TelegramTopicSyncObservation[] | undefined, target: TelegramTarget, issuedAtMs?: number): boolean {
+  return observations?.some(entry =>
+    entry.lastReconcileAction === PRESSURE_RELEASE && (issuedAtMs === undefined || entry.observedAtMs === issuedAtMs) &&
+    targetMatches(entry.target, target)) === true;
 }
 
 function normalizeSyncObservation(
@@ -3604,6 +3614,7 @@ function createTelegramWorkspaceRestoreView(
     }
     assertWorkspaceRestoreBindingProtection(file);
     const target = entry.target;
+    if (isReleasedTarget(file.syncObservations, target)) return { kind: "unknown" };
     const bindings = (file.workspaceBindings ?? []).filter((value) =>
       targetMatches(value.target, target),
     );
@@ -4763,6 +4774,7 @@ export function createTelegramTopicTargetStore(
     cwd?: string;
     target?: TelegramTarget;
   }): boolean =>
+    (input.target !== undefined && isReleasedTarget(syncObservations, input.target)) ||
     workspaceRetirements.some(
       (intent) =>
         (input.bindingKey !== undefined &&
@@ -5883,6 +5895,10 @@ export function createTelegramTopicTargetStore(
           }
         }
       }
+      if (file.syncObservations.some(entry => entry.lastReconcileAction === PRESSURE_RELEASE &&
+          (file.workspaceBindings.some(binding => targetMatches(binding.target, entry.target)) ||
+           file.threads.some(record => targetMatches(record.target, entry.target)))))
+        throw new Error("Retired Workspace Thread cannot regain a binding.");
       assertWorkspaceRestoreBindingProtection(file);
       if (publishWorkspace) {
         const wire = JSON.parse(JSON.stringify(file));
@@ -7334,7 +7350,10 @@ export function createTelegramTopicTargetStore(
         workspaceRetirementCommitInFlight = false;
       }
     },
-    async commitWorkspaceRetirement(expected, isCurrent) {
+    isRetiredWorkspaceTarget(target, issuedAtMs) {
+      return isReleasedTarget(syncObservations, target, issuedAtMs);
+    },
+    async commitWorkspaceRetirement(expected, isCurrent, issuedAtMs) {
       if (workspaceRetirementCommitInFlight || !isCurrent()) return false;
       const normalized = normalizeWorkspaceRetirementIntent(expected);
       if (!normalized) return false;
@@ -7369,6 +7388,14 @@ export function createTelegramTopicTargetStore(
         retirementId: normalized.id,
       };
       const previousEvictions = retiredWorkspaceEvictions;
+      const previousObservations = syncObservations;
+      if (issuedAtMs !== undefined) {
+        syncObservations = syncObservations.filter(entry => !targetMatches(entry.target, binding.target));
+        syncObservations.push({
+          target: { ...binding.target }, observedAtMs: issuedAtMs,
+          syncStatus: "unknown", lastReconcileAction: PRESSURE_RELEASE,
+        });
+      }
       workspaceRetirementCommitInFlight = true;
       workspaceBindings.delete(mapKey);
       workspaceRetirements.splice(intentIndex, 1);
@@ -7378,6 +7405,7 @@ export function createTelegramTopicTargetStore(
       markDirty();
       const restoreInMemory = () => {
         retiredWorkspaceEvictions = previousEvictions;
+        syncObservations = previousObservations;
         workspaceBindings.set(mapKey, cloneWorkspaceBinding(binding));
         workspaceRetirements = previousRetirements.map(
           cloneWorkspaceRetirementIntent,
@@ -7389,7 +7417,7 @@ export function createTelegramTopicTargetStore(
           restoreInMemory();
           return false;
         }
-        const persisted = await persistSnapshot();
+        const persisted = await persistSnapshot(undefined, isCurrent);
         if (!persisted) {
           restoreInMemory();
           return false;
@@ -7404,6 +7432,7 @@ export function createTelegramTopicTargetStore(
         }
         const committed =
           !workspaceBindings.has(mapKey) &&
+          (issuedAtMs === undefined || isReleasedTarget(syncObservations, binding.target, issuedAtMs)) &&
           (!retiredEviction || retiredWorkspaceEvictions.some(value => isDeepStrictEqual(value, retiredEviction))) &&
           !workspaceRetirements.some(
             (candidate) => candidate.id === normalized.id,
@@ -8113,6 +8142,8 @@ export function createTelegramTopicTargetStore(
       return cloneWorkspaceBinding(next);
     },
     upsert(record) {
+      if (isReleasedTarget(syncObservations, record.target))
+        throw new Error("Retired Workspace Thread cannot regain a routing owner.");
       const next = cloneRecord(record);
       const nextOwnerKey = getRecordOwnerKey(next);
       const previousRecord = records.get(nextOwnerKey);
@@ -9754,7 +9785,8 @@ export function listTelegramThreadStatusObservations(
   lastSyncError?: string;
   lastReconcileAction?: string;
 }> {
-  return observations.map((observation) => {
+  // Historical retirement is not a live synchronization fault. Cleanup reports go to diagnostics.
+  return observations.filter(entry => entry.lastReconcileAction !== PRESSURE_RELEASE).map((observation) => {
     return {
       target: observation.target,
       syncStatus: observation.syncStatus,

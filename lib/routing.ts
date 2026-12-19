@@ -3411,6 +3411,9 @@ export function createTelegramInboundRouteRuntime<
           await textDispatch.handleMessage(message as TMessage, ctx);
           return;
         }
+        // A tab may outlive pressure retirement. Never reclaim it or issue a second cleanup.
+        if (deps.threadStore.isRetiredWorkspaceTarget(target))
+          throw new Error("Telegram routing is unavailable for a retired Workspace Thread.");
         const instanceId = deps.getCurrentInstanceId?.();
         const leaderProfileKey = ThreadReroute.getLeaderTopicProfileKey(ctx, instanceId);
         const unboundTarget = {

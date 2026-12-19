@@ -5938,6 +5938,29 @@ test("Routing runtime restores stale leader thread identity internally without v
   });
 });
 
+test("A pressure-retired tab cannot be reclaimed or turned into a second cleanup", async () => {
+  await withTopicStore(async threadStore => {
+    const target = { chatId: 100, threadId: 42 };
+    const binding = threadStore.upsertWorkspaceBinding({
+      ...Threads.createTelegramWorkspaceBindingIdentity("/former")!,
+      target, slot: "A", inactiveSinceMs: 1, updatedAtMs: 2,
+    })!;
+    const intent = { id: "pressure", reason: "pressure" as const, profileKey: "default",
+      binding, leaderEpoch: 1, requestedAtMs: 3 };
+    threadStore.upsertWorkspaceRetirementIntent(intent);
+    assert.equal(await threadStore.commitWorkspaceRetirement(intent, () => true, 4), true);
+    let effects = 0;
+    const { routeRuntime, telegramQueueStore } = createRouteHarness({
+      threadStore, callApi: async () => { effects++; return {} as never; },
+    });
+    await assert.rejects(routeRuntime.handleUpdate(unboundTopicUpdate("late"), { cwd: "/repo" }),
+      /routing.*unavailable/i);
+    assert.equal(effects, 0);
+    assert.deepEqual(threadStore.list(), []);
+    assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
+  });
+});
+
 test("Routing runtime assigns internal baked name when restoring unnamed stale prior leader", async () => {
   await withTopicStore(async (threadStore) => {
     const apiCalls: unknown[] = [];

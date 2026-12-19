@@ -21,17 +21,19 @@ export function setTestFetch(fetchImpl: typeof fetch): () => void {
   };
 }
 
-/** Returns as soon as the predicate holds; the bound only guards a hang on loaded (Windows) runners. */
+// Keep the observer independent of simulated application timers and wall-clock jumps.
+const observeAfter = setTimeout;
+
+/** A hang guard, not a latency assertion. Observe progress even when the last wake was delayed. */
 export async function waitForCondition(
   predicate: () => boolean,
   timeoutMs = 2000,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
+  const deadline = performance.now() + timeoutMs;
+  while (!predicate()) {
+    if (performance.now() >= deadline) assert.fail(`Timed out waiting for condition after ${timeoutMs} ms`);
+    await new Promise<void>(resolve => observeAfter(resolve, 5));
   }
-  assert.fail("Timed out waiting for condition");
 }
 
 export function acceptedForeignUpdateSettlement(sourceUpdateId = 1) {

@@ -5809,22 +5809,28 @@ async function flushMicrotasks(iterations = 10): Promise<void> {
   }
 }
 
-async function waitForEventLoopCondition(
-  predicate: () => boolean,
-  iterations = 1_000,
-): Promise<void> {
-  for (let i = 0; i < iterations; i++) {
-    if (predicate()) return;
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  throw new Error("Timed out waiting for event-loop condition");
+// Observe the same executable waiting count as the TUI; another poll proves only transport progress.
+function runtimeQueueProbe(t: TestContext) {
+  let waiting = 0;
+  const ui = {
+    theme: { fg: (_token: string, text: string) => text },
+    setStatus: (_slot: string, text: string) => { waiting = Number(/\+(\d+)\b/u.exec(text)?.[1] ?? 0); },
+    notify: () => {},
+  };
+  return { ui, waitFor: (count: number) => waitForRuntimeState(t, `${count} waiting turn(s)`, () => waiting === count) };
 }
 
 // Runtime integration checks are semantic, not latency benchmarks. Share the test's deadline and always drain teardown.
 async function waitForRuntimeState(context: TestContext, description: string, predicate: () => boolean): Promise<void> {
-  while (!predicate()) {
-    if (context.signal.aborted) throw new Error(`Runtime test ended while waiting for ${description}`);
-    await waitForTimeout(10, undefined, { signal: context.signal });
+  const interrupted = () => context.diagnostic(`Runtime interrupted while waiting for ${description}`);
+  context.signal.addEventListener("abort", interrupted, { once: true });
+  try {
+    while (!predicate()) {
+      context.signal.throwIfAborted();
+      await waitForTimeout(10, undefined, { signal: context.signal });
+    }
+  } finally {
+    context.signal.removeEventListener("abort", interrupted);
   }
 }
 
@@ -5833,8 +5839,8 @@ async function waitForCondition(
   timeoutMs = 2000,
   signal?: AbortSignal,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     signal?.throwIfAborted();
     if (predicate()) return;
     if (signal) await waitForTimeout(10, undefined, { signal });
@@ -5857,8 +5863,8 @@ async function waitForAsyncCondition(
   predicate: () => Promise<boolean>,
   timeoutMs = 2000,
 ): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (await predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -6134,6 +6140,12 @@ type RuntimeModelContextOptions = {
   abort?: () => void;
   setStatus?: (slot: string, text: string) => void;
 };
+
+// Model selection fixtures exercise the live menu, not SDK startup or settings persistence.
+const runtimeMenuSettings: NonNullable<Parameters<RuntimeTelegramExtension>[1]> = async () => ({
+  async reload() {}, async flush() {}, getEnabledModels: () => undefined,
+  setEnabledModels() { assert.fail("Selecting a model must not rewrite scoped settings"); },
+});
 
 function createRuntimeModelContext(options: RuntimeModelContextOptions) {
   return createRuntimeExtensionContext({
@@ -6751,7 +6763,8 @@ test(`Production connect --name keeps rename scoped to the current attempt (${ar
     }
     return response(method === "sendMessage" ? { message_id: 500 } : true);
   };
-  const restoreFetch = setTestFetch(respond), restoreHttps = setTelegramApiHttpsFetchForTesting(respond);
+  const api = artifact === "source" ? { setTelegramApiHttpsFetchForTesting } : await import("../dist/lib/telegram-api.js");
+  const restoreFetch = setTestFetch(respond), restoreHttps = api.setTelegramApiHttpsFetchForTesting(respond);
   try {
     await config.write({ botToken: "123:fixture-connect-name", botId: 123, allowedUserId: 77, threads: { automaticCleanup: false } });
     await writeRuntimeTelegramLocks({});
@@ -6792,7 +6805,7 @@ test(`Production connect --name keeps rename scoped to the current attempt (${ar
 
 for (const artifact of ["source", "compiled"] as const)
 for (const role of ["leader", "follower"] as const)
-test(`Production connect --name updates the exact connected notice (${artifact}/${role})`, async () => {
+test(`Production connect --name updates the exact connected notice (${artifact}/${role})`, async t => {
   const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
   const leader = createRuntimePiHarness(), follower = createRuntimePiHarness();
   const leaderCtx = createRuntimeExtensionContext({ cwd: join(dir, "Project Alpha"), sessionManager: { getSessionId: () => "notice-leader" } });
@@ -6803,9 +6816,14 @@ test(`Production connect --name updates the exact connected notice (${artifact}/
   const sent = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const announcements: Record<string, unknown>[] = [], edits: Record<string, unknown>[] = [];
   const requested = "Manual & exact";
-  let creations = 0, polls = 0;
+  let creations = 0, polls = 0, phase = "setup", noticeIssued = false, renameConfirmed = false;
+  const onTimeout = () => {
+    t.diagnostic(`Connected notice interrupted: ${JSON.stringify({ artifact, role, phase, creations, polls, noticeIssued, renameConfirmed, edits: edits.length })}`);
+    release.resolve();
+  };
+  t.signal.addEventListener("abort", onTimeout, { once: true });
   Object.assign(ctx.ui, { notify(text: string) {
-    if (text === `Telegram Thread named "${requested}".`) named.resolve();
+    if (text === `Telegram Thread named "${requested}".`) { renameConfirmed = true; named.resolve(); }
     if (text.startsWith("Telegram Thread name was not applied:")) refused.resolve();
   } });
   const respond: typeof fetch = async (input, init) => {
@@ -6823,47 +6841,64 @@ test(`Production connect --name updates the exact connected notice (${artifact}/
     if (method === "sendMessage" && String(body.text).includes("connected.")) {
       announcements.push(body);
       if (body.message_thread_id === target) {
+        noticeIssued = true;
         sent.resolve();
         // The follower can finish the rename before Telegram acknowledges its original notice.
         if (role === "follower") await release.promise;
       }
       return ok({ message_id: 100 + Number(body.message_thread_id) });
     }
+    // Registration and notice publication are independent. Require the original
+    // notice to be issued before the rename commits, not before the command starts.
+    if (method === "editForumTopic" && body.name === requested) {
+      await Promise.race([sent.promise, release.promise]);
+      if (!noticeIssued) throw new DOMException("fixture stopped before notice issuance", "AbortError");
+    }
     if (method === "editMessageText") edits.push(body);
     if (method === "editForumTopic" && body.name === "Refused")
       return createRuntimeTelegramApiErrorResponse(400, "fixture rejected rename");
     return ok(true);
   };
-  const restoreFetch = setTestFetch(respond), restoreHttps = setTelegramApiHttpsFetchForTesting(respond);
+  const api = artifact === "source" ? { setTelegramApiHttpsFetchForTesting } : await import("../dist/lib/telegram-api.js");
+  const restoreFetch = setTestFetch(respond), restoreHttps = api.setTelegramApiHttpsFetchForTesting(respond);
   try {
     await config.write({ botToken: "123:fixture-connect-notice", botId: 123, allowedUserId: 77,
       threads: { automaticCleanup: false, displayMode: "directory-title" } });
     await writeRuntimeTelegramLocks({});
     const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    phase = "leader startup";
     extension(leader.pi);
     await leader.handlers.get("session_start")?.({}, leaderCtx);
     if (role === "follower") {
+      phase = "leader connect";
       await leader.commands.get("telegram-connect")!.handler("", leaderCtx);
       await waitForCondition(() => polls >= 2, 5000);
+      phase = "follower startup";
       extension(follower.pi);
       await follower.handlers.get("session_start")?.({}, followerCtx);
     }
+    phase = "named connect";
     await root.commands.get("telegram-connect")!.handler(`--name ${requested}`, ctx);
+    phase = "notice and rename";
     await Promise.race([Promise.all([sent.promise, named.promise]), waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("No connected notice or manual rename"))]);
+    phase = "notice edit";
     release.resolve();
-    await waitForCondition(() => edits.length > 0, 5000);
+    await waitForCondition(() => edits.length > 0, 5000, t.signal);
     assert.equal(announcements.filter(row => row.message_thread_id === target).length, 1);
     assert.equal(announcements.some(row => String(row.text).includes(role === "leader" ? "Project Alpha" : "Project Beta")), true);
     assert.deepEqual(edits.map(row => [row.chat_id, row.message_id, row.text]), [[77, 100 + target, "<b>📡 Instance <i>Manual &amp; exact</i> connected.</b>"]]);
+    phase = "refused rename";
     await root.commands.get("telegram-connect")!.handler("--name Refused", ctx);
     await Promise.race([refused.promise, waitForTimeout(5000, undefined, { ref: false }).then(() => assert.fail("No rename refusal"))]);
     assert.equal(edits.some(row => String(row.text).includes("Refused")), false);
   } finally {
     release.resolve();
     try {
+      phase = "follower shutdown";
       await follower.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, followerCtx);
+      phase = "leader shutdown";
       await leader.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, leaderCtx);
-    } finally { restoreHttps(); restoreFetch(); }
+    } finally { t.signal.removeEventListener("abort", onTimeout); restoreHttps(); restoreFetch(); }
   }
 }, 25000);
 
@@ -9017,7 +9052,7 @@ test("Source composition protects follower dispatch and native Steer for their e
   }
 }, 15_000);
 
-test("Public activity delivery reaches the classic instance without blocking agent start", async () => {
+test("Public activity delivery reaches the classic instance without blocking agent start", async t => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const { handlers, commands, pi } = createRuntimePiHarness();
   const activitySend = createRuntimeDeferredResponse();
@@ -9074,7 +9109,7 @@ test("Public activity delivery reaches the classic instance without blocking age
 
     await handlers.get("input")?.({ source: "interactive" }, ctx);
     await handlers.get("agent_start")?.({}, ctx);
-    await waitForEventLoopCondition(() =>
+    await waitForRuntimeState(t, "activity", () =>
       sentBodies.some((body) => body.text === "Activity from local"),
     );
     assert.equal(
@@ -9091,14 +9126,14 @@ test("Public activity delivery reaches the classic instance without blocking age
     activitySend.resolve(
       createRuntimeTelegramApiResponse({ message_id: 91 }),
     );
-    await waitForEventLoopCondition(() => activityHandledCount === 1);
+    await waitForRuntimeState(t, "activity", () => activityHandledCount === 1);
     await handlers.get("agent_settled")?.({}, ctx);
     await handlers.get("session_shutdown")?.({}, ctx);
 
     await handlers.get("session_start")?.({}, ctx);
     await handlers.get("input")?.({ source: "interactive" }, ctx);
     await handlers.get("agent_start")?.({}, ctx);
-    await waitForEventLoopCondition(() => activityHandledCount === 2);
+    await waitForRuntimeState(t, "activity", () => activityHandledCount === 2);
     await handlers.get("agent_settled")?.({}, ctx);
     await handlers.get("session_shutdown")?.({}, ctx);
   } finally {
@@ -12871,7 +12906,8 @@ test(witness === "original-ack"
         return observe(() => { workspaceObservations++; observationDepth++; try { return sample(); } finally { observationDepth--; } });
       };
       store.withWorkspaceLiveRebindSnapshot = (...args: Parameters<typeof snapshot>) => {
-        if (role === "follower") { assert.ok(observationDepth > 0, "Original follower snapshots must retain their canonical observation scope"); protectedSnapshots++; }
+        if (role === "follower") assert.ok(observationDepth > 0, "Original follower snapshots must retain their canonical observation scope");
+        if (observationDepth > 0) protectedSnapshots++;
         return snapshot(...args);
       };
       return store;
@@ -12981,7 +13017,7 @@ test(witness === "original-ack"
     const payloads: Array<{ method: string; payload: Record<string, unknown>; messageId: number }> = [];
     const messageThreads = new Map<number, number>(), incoming: unknown[] = [], deletions: unknown[] = [];
     let polls = 0, creations = 0, menus = 0, menuReturned = 0, nextMessage = 500, stopped = false;
-    let menuAtIssue: { threadId: unknown; deletions: unknown[]; requests: number } | undefined;
+    let menuAtIssue: { threadId: unknown; deletions: unknown[]; requests: number; observationDepth: number } | undefined;
     let nextCallbackUpdateId = 101;
     const restoreAnswers: string[] = [];
     let deliver: (() => void) | undefined, releaseMenu!: () => void;
@@ -13006,7 +13042,7 @@ test(witness === "original-ack"
         payloads.push({ method: method!, payload, messageId });
         if (JSON.stringify(payload).includes("menu:model")) {
           // Assert the issue-time snapshot in the parent: fetch exceptions become ambiguous transport failures.
-          menuAtIssue = { threadId: payload.message_thread_id, deletions: [...deletions], requests: menuRequests.length };
+          menuAtIssue = { threadId: payload.message_thread_id, deletions: [...deletions], requests: menuRequests.length, observationDepth };
           menus++; await menuHold; menuReturned++;
         }
         return createRuntimeTelegramApiResponse({ message_id: messageId, chat: { id: 77, type: "private" }, message_thread_id: messageThreads.get(messageId) });
@@ -13103,7 +13139,7 @@ test(witness === "original-ack"
     threads: { automaticCleanup: false } }), { mode: 0o600 });
   type Stats = { pid: number; lockState?: { kind: string; pid?: number }; polls?: number; creations?: number; menus?: number; menuReturned?: number;
     sourceRemovals?: number; sourceBinding?: string; sourceDigest?: Journal.TelegramUpdateJournalEntryDigest; durableCompletion?: unknown;
-    menuAtIssue?: { threadId: unknown; deletions: unknown[]; requests: number };
+    menuAtIssue?: { threadId: unknown; deletions: unknown[]; requests: number; observationDepth: number };
     sourceAck?: Updates.TelegramDeferredSourceEvidence; preparedSource?: Updates.TelegramDeferredSourceEvidence; journalBindingKey?: string; originalPending?: boolean; publicationPending?: boolean; publicationUnconfirmed?: boolean;
     viewRows?: Threads.TelegramWorkspaceLiveRebindIntent[]; legacyRows?: []; missedLiveSamples?: number; restoreAnswers?: string[];
     registrationPids?: number[]; menuRequests?: Array<{ instanceId: string; operationId: string }>;
@@ -13157,7 +13193,7 @@ test(witness === "original-ack"
       t.signal.throwIfAborted();
       const donor = await leader.request("progress");
       assert.ok(!donor.menuTrace?.some(row => row.phase === "server-reply" || row.phase === "server-error"), "Selected-menu RPC settled before HTTP release");
-      if (donor.menus === 1) assert.deepEqual(donor.menuAtIssue, { threadId: 103, deletions: [102], requests: 1 });
+      if (donor.menus === 1) assert.deepEqual(donor.menuAtIssue, { threadId: 103, deletions: [102], requests: 1, observationDepth: 0 });
       if (donor.menus === 1 && donor.sourceRemovals === 1) {
         const recipient = await follower.request("progress");
         if (recipient.sourceAck && recipient.publicationPending === true) { t.signal.throwIfAborted(); break; }
@@ -13192,7 +13228,9 @@ test(witness === "original-ack"
     assert.equal(before.menuRequests?.[0]?.instanceId, registered[0]!.instanceId);
     assert.equal(before.menuRequests?.[0]?.operationId, before.viewRows![0]!.request.operationId);
     assert.equal(recipient.settingsCalls, 1); assert.deepEqual(before.deletions, [102]);
-    assert.ok(recipient.workspaceObservations! > 0); assert.ok(recipient.protectedSnapshots! > 0);
+    for (const side of [before, recipient]) {
+      assert.ok(side.workspaceObservations! > 0); assert.ok(side.protectedSnapshots! > 0);
+    }
     assert.deepEqual(before.menuTrace?.map(row => row.phase), ["server-call"]);
     assert.deepEqual(recipient.menuTrace?.map(row => row.phase), ["client-call"]);
     assert.equal(before.menuTrace![0]!.requestId, recipient.menuTrace![0]!.requestId);
@@ -18219,7 +18257,7 @@ strictFileTest("Channel media tool publishes one local upload and edits its capt
   }
 });
 
-for (const previousCwd of [undefined, "/former-leader"]) test(`Cold extension restores the remembered tab without Connect (owner: ${previousCwd ?? "absent"})`, async () => {
+for (const previousCwd of [undefined, "/former-leader"]) test(`Cold extension restores the remembered tab without Connect (owner: ${previousCwd ?? "absent"})`, async t => {
   const config = await createRuntimeTelegramConfigFixture(), root = createRuntimePiHarness();
   const ctx = createRuntimeExtensionContext({ cwd: "/repo/returning" });
   const target = { chatId: 77, threadId: 42 }, sent: unknown[] = [];
@@ -18250,7 +18288,7 @@ for (const previousCwd of [undefined, "/former-leader"]) test(`Cold extension re
     if (previousCwd) await writeRuntimeTelegramLocks({ default: { pid: process.pid + 1_000_000, cwd: previousCwd } });
     (await getRuntimeTelegramExtension())(root.pi);
     await root.handlers.get("session_start")?.({}, ctx);
-    await waitForEventLoopCondition(() => polls > 0, 5000);
+    await waitForRuntimeState(t, "restore", () => polls > 0 && sent.length > 0);
     assert.deepEqual(sent, [42]); assert.equal(creates, 0);
     assert.equal((await readRuntimeTelegramLocks()).default?.pid, process.pid);
   } finally {
@@ -18259,7 +18297,7 @@ for (const previousCwd of [undefined, "/former-leader"]) test(`Cold extension re
   }
 });
 
-test("Extension runtime resolves stale same-cwd lock before proactive local result", async () => {
+test("Extension runtime resolves stale same-cwd lock before proactive local result", async t => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const sentBodies: Array<Record<string, unknown>> = [];
   let getUpdatesCalls = 0;
@@ -18307,7 +18345,7 @@ test("Extension runtime resolves stale same-cwd lock before proactive local resu
     const ctx = createRuntimeExtensionContext({ cwd });
     shutdownContext = ctx;
     await handlers.get("session_start")?.({}, ctx);
-    await waitForEventLoopCondition(() => getUpdatesCalls >= 1, 5000);
+    await waitForRuntimeState(t, "startup", () => getUpdatesCalls >= 1);
     await handlers.get("input")?.(
       { source: "extension", text: "autonomous continuation" },
       ctx,
@@ -18369,7 +18407,7 @@ test("Extension runtime resolves stale same-cwd lock before proactive local resu
   }
 });
 
-test("Extension runtime sends proactive checkpoints and final once in source order", async () => {
+test("Extension runtime sends proactive checkpoints and final once in source order", async t => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const sentBodies: Array<Record<string, unknown>> = [];
   const { handlers, commands, pi } = createRuntimePiHarness();
@@ -18493,7 +18531,7 @@ test("Extension runtime sends proactive checkpoints and final once in source ord
       },
       ctx,
     );
-    await waitForEventLoopCondition(() => sentBodies.length >= 2);
+    await waitForRuntimeState(t, "publication", () => sentBodies.length >= 2);
     await flushMicrotasks(20);
     assert.equal(sentBodies.length, 2);
     assert.deepEqual(
@@ -18518,7 +18556,7 @@ test("Extension runtime sends proactive checkpoints and final once in source ord
   }
 });
 
-test("Extension runtime drops queued proactive blocks after session replacement", async () => {
+test("Extension runtime drops queued proactive blocks after session replacement", async t => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   let sendCalls = 0;
   let getUpdatesCalls = 0;
@@ -18571,7 +18609,7 @@ test("Extension runtime drops queued proactive blocks after session replacement"
     const oldCtx = createRuntimeExtensionContext({ cwd });
     shutdownContext = oldCtx;
     await handlers.get("session_start")?.({}, oldCtx);
-    await waitForEventLoopCondition(() => getUpdatesCalls >= 1, 5000);
+    await waitForRuntimeState(t, "startup", () => getUpdatesCalls >= 1);
     await handlers.get("input")?.(
       { source: "extension", text: "replacement probe" },
       oldCtx,
@@ -19389,7 +19427,9 @@ test("Extension runtime preserves both busy Next notices through follower queue 
   }
 }, 20_000);
 
-test("Extension runtime keeps rapid ordinary messages as distinct queued turns", async () => {
+test("Extension runtime keeps rapid ordinary messages as distinct queued turns", async t => {
+  const queue = runtimeQueueProbe(t);
+  let shutdownContext: unknown;
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const sentMessages: RuntimeHarnessMessage[] = [];
   const rapidUpdates = createRuntimeDeferredResponse();
@@ -19438,7 +19478,8 @@ test("Extension runtime keeps rapid ordinary messages as distinct queued turns",
       lastUpdateId: 0,
     });
     (await getRuntimeTelegramExtension())(pi);
-    const ctx = createRuntimeExtensionContext({ isIdle: () => idle });
+    const ctx = createRuntimeExtensionContext({ ui: queue.ui, isIdle: () => idle });
+    shutdownContext = ctx;
     await handlers.get("session_start")?.({}, ctx);
     await commands.get("telegram-connect")?.handler("", ctx);
     await waitForCondition(() => sentMessages.length === 1);
@@ -19468,8 +19509,8 @@ test("Extension runtime keeps rapid ordinary messages as distinct queued turns",
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 3);
-    await flushMicrotasks(20);
+    await queue.waitFor(2);
+    assert.equal(sentMessages.length, 1);
     const emptyCompletion = {
       role: "assistant",
       stopReason: "stop",
@@ -19501,15 +19542,17 @@ test("Extension runtime keeps rapid ordinary messages as distinct queued turns",
       ),
       false,
     );
-    finalUpdates.resolve(createRuntimeTelegramApiResponse([]));
-    await handlers.get("session_shutdown")?.({}, ctx);
   } finally {
-    restoreFetch();
-    await telegramConfig.restore();
+    rapidUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    finalUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    try { if (shutdownContext) await handlers.get("session_shutdown")?.({}, shutdownContext); }
+    finally { restoreFetch(); await telegramConfig.restore(); }
   }
 });
 
-test("Extension runtime clears queued follow-ups after a Telegram stop", async () => {
+test("Extension runtime clears queued follow-ups after a Telegram stop", async t => {
+  const queue = runtimeQueueProbe(t);
+  let shutdownContext: unknown;
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const sentMessages: RuntimeHarnessMessage[] = [];
   let firstDispatchResolved = false;
@@ -19569,15 +19612,17 @@ test("Extension runtime clears queued follow-ups after a Telegram stop", async (
       lastUpdateId: 0,
     });
     (await getRuntimeTelegramExtension())(pi);
-    const idleCtx = createRuntimeExtensionContext();
+    const idleCtx = createRuntimeExtensionContext({ ui: queue.ui });
     let aborted = false;
     const activeCtx = createRuntimeExtensionContext({
+      ui: queue.ui,
       sessionManager: idleCtx.sessionManager,
       isIdle: () => false,
       abort: () => {
         aborted = true;
       },
     });
+    shutdownContext = idleCtx;
     await handlers.get("session_start")?.({}, idleCtx);
     await commands.get("telegram-connect")?.handler("", idleCtx);
     await waitForCondition(() => firstDispatchResolved);
@@ -19596,7 +19641,7 @@ test("Extension runtime clears queued follow-ups after a Telegram stop", async (
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 3);
+    await queue.waitFor(1);
     thirdUpdates.resolve(
       createRuntimeTelegramApiResponse([
         {
@@ -19624,7 +19669,7 @@ test("Extension runtime clears queued follow-ups after a Telegram stop", async (
       },
       idleCtx,
     );
-    const dispatchCountBeforeNextTurn = sentMessages.length;
+    assert.equal(sentMessages.length, 1);
     fourthUpdates.resolve(
       createRuntimeTelegramApiResponse([
         {
@@ -19640,7 +19685,7 @@ test("Extension runtime clears queued follow-ups after a Telegram stop", async (
       ]),
     );
     await waitForCondition(
-      () => sentMessages.length === dispatchCountBeforeNextTurn + 1,
+      () => sentMessages.length === 2,
     );
     const promptText =
       getRuntimeHarnessTextBlock(sentMessages.at(-1)).text ?? "";
@@ -19650,10 +19695,12 @@ test("Extension runtime clears queued follow-ups after a Telegram stop", async (
       sendTexts.some((text) => text.startsWith("<b>⏹️ Aborted current turn.")),
       true,
     );
-    await handlers.get("session_shutdown")?.({}, idleCtx);
   } finally {
-    restoreFetch();
-    await telegramConfig.restore();
+    secondUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    thirdUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    fourthUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    try { if (shutdownContext) await handlers.get("session_shutdown")?.({}, shutdownContext); }
+    finally { restoreFetch(); await telegramConfig.restore(); }
   }
 });
 
@@ -19712,10 +19759,7 @@ test("Extension runtime opens the /start menu while busy before dispatching the 
       lastUpdateId: 0,
     });
     // Exercise menu ordering, not cold SDK resolution (covered by pi.test.ts).
-    (await getRuntimeTelegramExtension())(pi, async () => ({
-      async reload() {}, async flush() {}, getEnabledModels: () => undefined,
-      setEnabledModels() { assert.fail("Opening the menu must not write settings"); },
-    }));
+    (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings);
     const baseCtx = createRuntimeExtensionContext({
       cwd: process.cwd(),
       ui: {
@@ -19803,18 +19847,18 @@ test("Extension runtime opens the /start menu while busy before dispatching the 
   }
 });
 
-test("Extension runtime opens immediate model menu before queued prompt after agent end", async () => {
+test("Extension runtime opens immediate model menu before queued prompt after agent end", async t => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const runtimeEvents: string[] = [];
   const modelA = createRuntimeModel("openai", "gpt-a", true);
   const modelB = createRuntimeModel("anthropic", "claude-b", false);
-  let firstDispatchResolved = false;
+  let waitingQueue = "";
+  let shutdownCtx: ReturnType<typeof createRuntimeModelContext> | undefined;
   const secondUpdates = createRuntimeDeferredResponse();
   const thirdUpdates = createRuntimeDeferredResponse();
   const { handlers, commands, pi } = createRuntimePiHarness({
     sendUserMessage: (content) => {
       recordRuntimeDispatchEvent(runtimeEvents, content);
-      firstDispatchResolved = true;
     },
   });
   let getUpdatesCalls = 0;
@@ -19861,19 +19905,10 @@ test("Extension runtime opens immediate model menu before queued prompt after ag
       allowedUserId: 77,
       lastUpdateId: 0,
     });
-    (await getRuntimeTelegramExtension())(pi);
-    const baseCtx = createRuntimeExtensionContext({
-      cwd: process.cwd(),
-      model: modelA,
-      sessionManager: {
-        getEntries: () => [],
-      },
-      modelRegistry: {
-        refresh: () => {},
-        getAvailable: () => [modelA, modelB],
-        isUsingOAuth: () => false,
-      },
-      getContextUsage: () => undefined,
+    (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings);
+    const baseCtx = createRuntimeModelContext({
+      model: modelA, availableModels: [modelA, modelB],
+      setStatus: (_slot, text) => { waitingQueue = text; },
     });
     const idleCtx = {
       ...baseCtx,
@@ -19883,9 +19918,10 @@ test("Extension runtime opens immediate model menu before queued prompt after ag
       ...baseCtx,
       isIdle: () => false,
     };
+    shutdownCtx = idleCtx;
     await handlers.get("session_start")?.({}, idleCtx);
     await commands.get("telegram-connect")?.handler("", idleCtx);
-    await waitForCondition(() => firstDispatchResolved);
+    await waitForRuntimeState(t, "first dispatch", () => runtimeEvents.length === 1);
     await handlers.get("agent_start")?.({}, activeCtx);
     secondUpdates.resolve(
       createRuntimeTelegramApiResponse([
@@ -19901,7 +19937,7 @@ test("Extension runtime opens immediate model menu before queued prompt after ag
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 3);
+    await waitForRuntimeState(t, "immediate model menu", () => runtimeEvents[1] === "send:<b>🤖 Choose a model:</b>");
     thirdUpdates.resolve(
       createRuntimeTelegramApiResponse([
         {
@@ -19916,7 +19952,8 @@ test("Extension runtime opens immediate model menu before queued prompt after ag
         },
       ]),
     );
-    await waitForCondition(() => runtimeEvents.length >= 1);
+    await waitForRuntimeState(t, "queued behind the model menu", () => /\+1\b/.test(waitingQueue));
+    assert.equal(runtimeEvents.length, 2);
     await handlers.get("agent_end")?.(
       {
         messages: [
@@ -19928,18 +19965,22 @@ test("Extension runtime opens immediate model menu before queued prompt after ag
       },
       idleCtx,
     );
-    await waitForCondition(() => runtimeEvents.length >= 3, 5_000);
+    await waitForRuntimeState(t, "follow-up dispatch", () => runtimeEvents.length >= 3);
     assert.equal(runtimeEvents[0], "dispatch:[telegram] first request");
     assert.equal(runtimeEvents[1], "send:<b>🤖 Choose a model:</b>");
     assert.equal(runtimeEvents[2], "dispatch:[telegram] follow up after model");
-    await handlers.get("session_shutdown")?.({}, idleCtx);
   } finally {
-    restoreFetch();
-    await telegramConfig.restore();
+    secondUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    thirdUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    try {
+      if (shutdownCtx) await handlers.get("session_shutdown")?.({}, shutdownCtx);
+    } finally { restoreFetch(); await telegramConfig.restore(); }
   }
 });
 
-test("Extension runtime keeps queued turns blocked until compaction settles", async () => {
+test("Extension runtime keeps queued turns blocked until compaction settles", async t => {
+  const queue = runtimeQueueProbe(t);
+  let shutdownContext: unknown;
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const runtimeEvents: string[] = [];
   const failureParseModes: string[] = [];
@@ -20023,6 +20064,7 @@ test("Extension runtime keeps queued turns blocked until compaction settles", as
     });
     (await getRuntimeTelegramExtension())(pi);
     const ctx = createRuntimeExtensionContext({
+      ui: queue.ui,
       compact: (hooks: {
         onComplete: () => void;
         onError: (error: unknown) => void;
@@ -20031,6 +20073,7 @@ test("Extension runtime keeps queued turns blocked until compaction settles", as
         runtimeEvents.push("compact:start");
       },
     });
+    shutdownContext = ctx;
     await handlers.get("session_start")?.({}, ctx);
     await commands.get("telegram-connect")?.handler("", ctx);
     await waitForCondition(() =>
@@ -20079,7 +20122,7 @@ test("Extension runtime keeps queued turns blocked until compaction settles", as
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 3);
+    await queue.waitFor(1);
     assert.equal(
       runtimeEvents.some(
         (event) => event === "dispatch:[telegram] follow up after compaction",
@@ -20100,10 +20143,11 @@ test("Extension runtime keeps queued turns blocked until compaction settles", as
       ),
     );
     assert.deepEqual(failureParseModes, ["HTML"]);
-    await handlers.get("session_shutdown")?.({}, ctx);
   } finally {
-    restoreFetch();
-    await telegramConfig.restore();
+    secondUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    thirdUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    try { if (shutdownContext) await handlers.get("session_shutdown")?.({}, shutdownContext); }
+    finally { restoreFetch(); await telegramConfig.restore(); }
   }
 });
 
@@ -20240,19 +20284,17 @@ test("Extension runtime compaction notices cannot overtake a pending local final
 });
 
 for (const [compactionBeforeAgentEnd, emptyFinal] of [[false, false], [true, false], [true, true]] as const) {
-test(`Extension runtime delivers the final answer before observed auto-compaction notices${compactionBeforeAgentEnd ? " arriving before agent_end" : ""}${emptyFinal ? " without final publication" : ""}`, async () => {
+test(`Extension runtime delivers the final answer before observed auto-compaction notices${compactionBeforeAgentEnd ? " arriving before agent_end" : ""}${emptyFinal ? " without final publication" : ""}`, async t => {
+  const queue = runtimeQueueProbe(t);
+  let shutdownContext: unknown;
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   await writeRuntimeTelegramLocks({});
   const runtimeEvents: string[] = [];
-  let firstDispatchResolve: (() => void) | undefined;
-  const firstDispatched = new Promise<void>((resolve) => {
-    firstDispatchResolve = resolve;
-  });
+  let idle = true, checkedWhileBusy = false;
   const secondUpdates = createRuntimeDeferredResponse();
   const { handlers, commands, pi } = createRuntimePiHarness({
     sendUserMessage: (content) => {
       recordRuntimeDispatchEvent(runtimeEvents, content);
-      firstDispatchResolve?.();
     },
   });
   let getUpdatesCalls = 0;
@@ -20302,10 +20344,18 @@ test(`Extension runtime delivers the final answer before observed auto-compactio
       lastUpdateId: 0,
     });
     (await getRuntimeTelegramExtension())(pi);
-    const ctx = createRuntimeExtensionContext();
+    const ctx = createRuntimeExtensionContext({
+      ui: queue.ui,
+      isIdle: () => {
+        if (!idle) checkedWhileBusy = true;
+        return idle;
+      },
+    });
+    shutdownContext = ctx;
     await handlers.get("session_start")?.({}, ctx);
     await commands.get("telegram-connect")?.handler("", ctx);
-    await firstDispatched;
+    await waitForRuntimeState(t, "first dispatch before compaction", () => runtimeEvents.includes("dispatch:[telegram] first telegram turn"));
+    idle = false;
     await handlers.get("agent_start")?.({}, ctx);
     secondUpdates.resolve(
       createRuntimeTelegramApiResponse([
@@ -20321,7 +20371,7 @@ test(`Extension runtime delivers the final answer before observed auto-compactio
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 3);
+    await queue.waitFor(1);
     await handlers.get("session_before_compact")?.(
       { signal: new AbortController().signal },
       ctx,
@@ -20336,7 +20386,7 @@ test(`Extension runtime delivers the final answer before observed auto-compactio
     const midTurnCompletedIndex = runtimeEvents.indexOf(
       "send:**✅ Compaction completed.**",
     );
-    assert.equal(midTurnStartedIndex < midTurnCompletedIndex, true);
+    assert.ok(midTurnStartedIndex >= 0 && midTurnStartedIndex < midTurnCompletedIndex);
     await handlers.get("session_before_compact")?.(
       { signal: new AbortController().signal },
       ctx,
@@ -20354,6 +20404,7 @@ test(`Extension runtime delivers the final answer before observed auto-compactio
     await waitForCondition(() =>
       runtimeEvents.includes("send:**⚠️ Compaction failed.**"),
     );
+    assert.ok(runtimeEvents.lastIndexOf("send:**🗜 Compaction started.**") > midTurnCompletedIndex);
     assert.equal(
       runtimeEvents.lastIndexOf("send:**🗜 Compaction started.**") <
         runtimeEvents.lastIndexOf("send:**⚠️ Compaction failed.**"),
@@ -20383,6 +20434,9 @@ test(`Extension runtime delivers the final answer before observed auto-compactio
     );
     await handlers.get("session_compact")?.({}, ctx);
     if (compactionBeforeAgentEnd) await endAgent();
+    // Pi stays busy through agent_end. Require a real readiness check before releasing that guard.
+    checkedWhileBusy = false;
+    await waitForRuntimeState(t, "post-end queue readiness", () => checkedWhileBusy);
     if (emptyFinal) {
       await waitForCondition(() => runtimeEvents.slice(noticeBaseline).includes("send:**✅ Compaction completed.**"));
     } else if (!runtimeEvents.slice(noticeBaseline).some((event) => event === "send:done" || event === "edit:done")) {
@@ -20392,6 +20446,7 @@ test(`Extension runtime delivers the final answer before observed auto-compactio
       runtimeEvents.includes("dispatch:[telegram] queued during active turn"),
       false,
     );
+    idle = true;
     await handlers.get("agent_settled")?.({}, ctx);
     await waitForCondition(() =>
       runtimeEvents.slice(noticeBaseline).includes("send:**✅ Compaction completed.**"),
@@ -20407,429 +20462,144 @@ test(`Extension runtime delivers the final answer before observed auto-compactio
     );
     assert.equal(finalReplyIndex === -1, emptyFinal);
     if (!emptyFinal) assert.equal(finalReplyIndex < compactionStartedIndex, true);
-    assert.equal(compactionStartedIndex < compactionCompletedIndex, true);
+    assert.ok(compactionStartedIndex >= noticeBaseline && compactionStartedIndex < compactionCompletedIndex);
     await waitForCondition(() =>
       runtimeEvents.includes("dispatch:[telegram] queued during active turn"),
     );
-    await handlers.get("session_shutdown")?.({}, ctx);
   } finally {
-    restoreFetch();
-    await telegramConfig.restore();
+    secondUpdates.resolve(createRuntimeTelegramApiResponse([]));
+    try { if (shutdownContext) await handlers.get("session_shutdown")?.({}, shutdownContext); }
+    finally { restoreFetch(); await telegramConfig.restore(); }
   }
 });
 }
 
-test("Extension runtime coalesces media-group updates into one delayed dispatch", async () => {
-  const telegramConfig = await createRuntimeTelegramConfigFixture();
-  const runtimeEvents: string[] = [];
-  const { handlers, commands, pi } = createRuntimePiHarness({
-    sendUserMessage: (content) => {
-      recordRuntimeDispatchEvent(runtimeEvents, content);
-    },
-  });
-  let getUpdatesCalls = 0;
-  const restoreFetch = setTestFetch(async (input) => {
-    const method = getRuntimeTelegramApiMethod(input);
-    if (method === "deleteWebhook") {
-      return createRuntimeTelegramApiResponse(true);
-    }
-    if (method === "getUpdates") {
-      getUpdatesCalls += 1;
-      if (getUpdatesCalls === 1) {
-        return createRuntimeTelegramApiResponse([
-          {
-            _: "other",
-            update_id: 1,
-            message: {
-              message_id: 40,
-              media_group_id: "album-1",
-              chat: { id: 99, type: "private" },
-              from: { id: 77, is_bot: false, first_name: "Test" },
-              caption: "first caption",
-            },
-          },
-          {
-            _: "other",
-            update_id: 2,
-            message: {
-              message_id: 41,
-              media_group_id: "album-1",
-              chat: { id: 99, type: "private" },
-              from: { id: 77, is_bot: false, first_name: "Test" },
-              caption: "second caption",
-            },
-          },
-        ]);
-      }
-      throw new DOMException("stop", "AbortError");
-    }
-    throw new Error(`Unexpected Telegram API method: ${method}`);
-  });
-  try {
-    await telegramConfig.write({
-      botToken: "123:abc",
-      allowedUserId: 77,
-      lastUpdateId: 0,
+for (const [media, shutdown] of [[true, false], [false, false], [false, true], [true, true]] as const) {
+  const name = shutdown
+    ? `clears pending ${media ? "media-group" : "split-text"} dispatch on shutdown`
+    : media ? "coalesces media-group updates into one delayed dispatch" : "coalesces likely split long text updates into one dispatch";
+  test(`Extension runtime ${name}`, async t => {
+    const telegramConfig = await createRuntimeTelegramConfigFixture();
+    const runtimeEvents: string[] = [];
+    const { handlers, commands, pi } = createRuntimePiHarness({
+      sendUserMessage: content => recordRuntimeDispatchEvent(runtimeEvents, content),
     });
-    (await getRuntimeTelegramExtension())(pi);
     const ctx = createRuntimeExtensionContext();
-    await handlers.get("session_start")?.({}, ctx);
-    await commands.get("telegram-connect")?.handler("", ctx);
-    await waitForEventLoopCondition(() => getUpdatesCalls >= 2, 5000);
-    assert.equal(runtimeEvents.length, 0);
-    await waitForCondition(() => runtimeEvents.length === 1, 3000);
-    assert.equal(
-      runtimeEvents[0],
-      "dispatch:[telegram] first caption\n\nsecond caption",
-    );
-    await handlers.get("session_shutdown")?.({}, ctx);
-  } finally {
-    restoreFetch();
-    await telegramConfig.restore();
-  }
-});
+    const parts = media ? ["first caption", "second caption"] : ["x".repeat(3600), "tail"];
+    const message = (message_id: number) => ({
+      message_id, chat: { id: 99, type: "private" }, from: { id: 77, is_bot: false, first_name: "Test" },
+    });
+    const updates = parts.slice(0, shutdown ? 1 : 2).map((text, index) => ({
+      _: "other", update_id: index + 1,
+      message: { ...message(40 + index), ...(media ? { media_group_id: "album-1", caption: text } : { text }) },
+    }));
+    // The serial worker reaches this separate, consumed update only after routing the group inputs.
+    // The next getUpdates request alone would prove only the journal commit.
+    const marker = { _: "other", update_id: 3, message: { ...message(42), text: "worker checkpoint" } };
+    let reached = false, delivered = false, started = false;
+    const unregister = Updates.registerTelegramUpdateHandler(update => {
+      if ((update as { update_id?: number }).update_id !== marker.update_id) return "pass";
+      reached = true;
+      return "consume";
+    });
+    const restoreFetch = setTestFetch(async input => {
+      const method = getRuntimeTelegramApiMethod(input);
+      if (method === "deleteWebhook") return createRuntimeTelegramApiResponse(true);
+      if (method !== "getUpdates") throw new Error(`Unexpected Telegram API method: ${method}`);
+      if (delivered) throw new DOMException("stop", "AbortError");
+      delivered = true;
+      return createRuntimeTelegramApiResponse([...updates, marker]);
+    });
+    try {
+      await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0 });
+      (await getRuntimeTelegramExtension())(pi);
+      started = true;
+      await handlers.get("session_start")?.({}, ctx);
+      await commands.get("telegram-connect")?.handler("", ctx);
+      await waitForRuntimeState(t, "group inputs routed", () => reached);
+      assert.deepEqual(runtimeEvents, []);
+      if (shutdown) {
+        started = false;
+        await handlers.get("session_shutdown")?.({}, ctx);
+        // Keep a native observation through both grouping deadlines, including split text (1 s).
+        await waitForTimeout(1200);
+        assert.deepEqual(runtimeEvents, []);
+      } else {
+        await waitForCondition(() => runtimeEvents.length === 1, 3000, t.signal);
+        assert.deepEqual(runtimeEvents, [`dispatch:[telegram] ${parts.join("\n\n")}`]);
+      }
+    } finally {
+      unregister();
+      try { if (started) await handlers.get("session_shutdown")?.({}, ctx); }
+      finally { restoreFetch(); await telegramConfig.restore(); }
+    }
+  });
+}
 
-test("Extension runtime coalesces likely split long text updates into one dispatch", async () => {
+test("Extension runtime applies reaction priority and removal before the next dispatch", async t => {
+  const queue = runtimeQueueProbe(t);
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const runtimeEvents: string[] = [];
   const { handlers, commands, pi } = createRuntimePiHarness({
-    sendUserMessage: (content) => {
-      recordRuntimeDispatchEvent(runtimeEvents, content);
+    sendUserMessage: content => recordRuntimeDispatchEvent(runtimeEvents, content),
+  });
+  const chat = { id: 99, type: "private" }, user = { id: 77, is_bot: false, first_name: "Test" };
+  const message = (update_id: number, text: string) => ({
+    _: "other", update_id, message: { message_id: update_id + 29, chat, from: user, text },
+  });
+  const reaction = (update_id: number, message_id: number, emoji: string) => ({
+    _: "other", update_id, message_reaction: {
+      chat, message_id, user, old_reaction: [], new_reaction: [{ type: "emoji", emoji }], date: update_id,
     },
   });
-  let getUpdatesCalls = 0;
-  const restoreFetch = setTestFetch(async (input) => {
+  const waiting = createRuntimeDeferredResponse(), newer = createRuntimeDeferredResponse();
+  const promote = createRuntimeDeferredResponse(), skip = createRuntimeDeferredResponse();
+  const responses = [waiting, newer, promote, skip];
+  let polls = 0;
+  const restoreFetch = setTestFetch(async input => {
     const method = getRuntimeTelegramApiMethod(input);
-    if (method === "deleteWebhook") {
-      return createRuntimeTelegramApiResponse(true);
-    }
-    if (method === "getUpdates") {
-      getUpdatesCalls += 1;
-      if (getUpdatesCalls === 1) {
-        return createRuntimeTelegramApiResponse([
-          {
-            _: "other",
-            update_id: 1,
-            message: {
-              message_id: 50,
-              chat: { id: 99, type: "private" },
-              from: { id: 77, is_bot: false, first_name: "Test" },
-              text: "x".repeat(3600),
-            },
-          },
-          {
-            _: "other",
-            update_id: 2,
-            message: {
-              message_id: 51,
-              chat: { id: 99, type: "private" },
-              from: { id: 77, is_bot: false, first_name: "Test" },
-              text: "tail",
-            },
-          },
-        ]);
-      }
-      throw new DOMException("stop", "AbortError");
-    }
-    throw new Error(`Unexpected Telegram API method: ${method}`);
+    if (method === "deleteWebhook" || method === "sendChatAction") return createRuntimeTelegramApiResponse(true);
+    if (method !== "getUpdates") throw new Error(`Unexpected Telegram API method: ${method}`);
+    if (++polls === 1) return createRuntimeTelegramApiResponse([message(1, "first request")]);
+    const response = responses[polls - 2];
+    if (response) return response.promise;
+    throw new DOMException("stop", "AbortError");
   });
+  const idleCtx = createRuntimeExtensionContext({ ui: queue.ui });
+  const activeCtx = createRuntimeExtensionContext({
+    ui: queue.ui, isIdle: () => false, sessionManager: idleCtx.sessionManager,
+  });
+  const completion = { messages: [{ role: "assistant", content: [{ type: "text", text: "" }] }] };
   try {
-    await telegramConfig.write({
-      botToken: "123:abc",
-      allowedUserId: 77,
-      lastUpdateId: 0,
-    });
+    await telegramConfig.write({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0 });
     (await getRuntimeTelegramExtension())(pi);
-    const ctx = createRuntimeExtensionContext();
-    await handlers.get("session_start")?.({}, ctx);
-    await commands.get("telegram-connect")?.handler("", ctx);
-    await waitForEventLoopCondition(() => getUpdatesCalls >= 1, 5000);
-    await flushMicrotasks();
-    assert.equal(runtimeEvents.length, 0);
-    await waitForCondition(() => runtimeEvents.length === 1, 3000);
-    assert.equal(
-      runtimeEvents[0],
-      `dispatch:[telegram] ${"x".repeat(3600)}\n\ntail`,
-    );
-    await handlers.get("session_shutdown")?.({}, ctx);
-  } finally {
-    restoreFetch();
-    await telegramConfig.restore();
-  }
-});
-
-test("Extension runtime clears pending split-text dispatch on shutdown", async () => {
-  const telegramConfig = await createRuntimeTelegramConfigFixture();
-  const runtimeEvents: string[] = [];
-  const { handlers, commands, pi } = createRuntimePiHarness({
-    sendUserMessage: (content) => {
-      recordRuntimeDispatchEvent(runtimeEvents, content);
-    },
-  });
-  let getUpdatesCalls = 0;
-  const restoreFetch = setTestFetch(async (input) => {
-    const method = getRuntimeTelegramApiMethod(input);
-    if (method === "deleteWebhook") {
-      return createRuntimeTelegramApiResponse(true);
-    }
-    if (method === "getUpdates") {
-      getUpdatesCalls += 1;
-      if (getUpdatesCalls === 1) {
-        return createRuntimeTelegramApiResponse([
-          {
-            _: "other",
-            update_id: 1,
-            message: {
-              message_id: 60,
-              chat: { id: 99, type: "private" },
-              from: { id: 77, is_bot: false, first_name: "Test" },
-              text: "x".repeat(3600),
-            },
-          },
-        ]);
-      }
-      throw new DOMException("stop", "AbortError");
-    }
-    throw new Error(`Unexpected Telegram API method: ${method}`);
-  });
-  try {
-    await telegramConfig.write({
-      botToken: "123:abc",
-      allowedUserId: 77,
-      lastUpdateId: 0,
-    });
-    (await getRuntimeTelegramExtension())(pi);
-    const ctx = createRuntimeExtensionContext();
-    await handlers.get("session_start")?.({}, ctx);
-    await commands.get("telegram-connect")?.handler("", ctx);
-    await waitForEventLoopCondition(() => getUpdatesCalls >= 2, 5000);
-    await handlers.get("session_shutdown")?.({}, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    assert.deepEqual(runtimeEvents, []);
-  } finally {
-    restoreFetch();
-    await telegramConfig.restore();
-  }
-});
-
-test("Extension runtime clears pending media-group dispatch on shutdown", async () => {
-  const telegramConfig = await createRuntimeTelegramConfigFixture();
-  const runtimeEvents: string[] = [];
-  const { handlers, commands, pi } = createRuntimePiHarness({
-    sendUserMessage: (content) => {
-      recordRuntimeDispatchEvent(runtimeEvents, content);
-    },
-  });
-  let getUpdatesCalls = 0;
-  const restoreFetch = setTestFetch(async (input) => {
-    const method = getRuntimeTelegramApiMethod(input);
-    if (method === "deleteWebhook") {
-      return createRuntimeTelegramApiResponse(true);
-    }
-    if (method === "getUpdates") {
-      getUpdatesCalls += 1;
-      if (getUpdatesCalls === 1) {
-        return createRuntimeTelegramApiResponse([
-          {
-            _: "other",
-            update_id: 1,
-            message: {
-              message_id: 61,
-              chat: { id: 99, type: "private" },
-              from: { id: 77, is_bot: false, first_name: "Test" },
-              media_group_id: "album-1",
-              text: "album item",
-            },
-          },
-        ]);
-      }
-      throw new DOMException("stop", "AbortError");
-    }
-    throw new Error(`Unexpected Telegram API method: ${method}`);
-  });
-  try {
-    await telegramConfig.write({
-      botToken: "123:abc",
-      allowedUserId: 77,
-      lastUpdateId: 0,
-    });
-    (await getRuntimeTelegramExtension())(pi);
-    const ctx = createRuntimeExtensionContext();
-    await handlers.get("session_start")?.({}, ctx);
-    await commands.get("telegram-connect")?.handler("", ctx);
-    await waitForEventLoopCondition(() => getUpdatesCalls >= 2, 5000);
-    await handlers.get("session_shutdown")?.({}, ctx);
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    assert.deepEqual(runtimeEvents, []);
-  } finally {
-    restoreFetch();
-    await telegramConfig.restore();
-  }
-});
-
-test("Extension runtime applies reaction priority and removal before the next dispatch", async () => {
-  const telegramConfig = await createRuntimeTelegramConfigFixture();
-  const runtimeEvents: string[] = [];
-  let firstDispatchResolved = false;
-  const secondUpdates = createRuntimeDeferredResponse();
-  const thirdUpdates = createRuntimeDeferredResponse();
-  const fourthUpdates = createRuntimeDeferredResponse();
-  const fifthUpdates = createRuntimeDeferredResponse();
-  const { handlers, commands, pi } = createRuntimePiHarness({
-    sendUserMessage: (content) => {
-      recordRuntimeDispatchEvent(runtimeEvents, content);
-      firstDispatchResolved = true;
-    },
-  });
-  let getUpdatesCalls = 0;
-  const restoreFetch = setTestFetch(async (input) => {
-    const method = getRuntimeTelegramApiMethod(input);
-    if (method === "deleteWebhook") {
-      return createRuntimeTelegramApiResponse(true);
-    }
-    if (method === "getUpdates") {
-      getUpdatesCalls += 1;
-      if (getUpdatesCalls === 1) {
-        return createRuntimeTelegramApiResponse([
-          {
-            _: "other",
-            update_id: 1,
-            message: {
-              message_id: 30,
-              chat: { id: 99, type: "private" },
-              from: { id: 77, is_bot: false, first_name: "Test" },
-              text: "first request",
-            },
-          },
-        ]);
-      }
-      if (getUpdatesCalls === 2) return secondUpdates.promise;
-      if (getUpdatesCalls === 3) return thirdUpdates.promise;
-      if (getUpdatesCalls === 4) return fourthUpdates.promise;
-      if (getUpdatesCalls === 5) return fifthUpdates.promise;
-      throw new DOMException("stop", "AbortError");
-    }
-    if (method === "sendChatAction") {
-      return createRuntimeTelegramApiResponse(true);
-    }
-    throw new Error(`Unexpected Telegram API method: ${method}`);
-  });
-  try {
-    await telegramConfig.write({
-      botToken: "123:abc",
-      allowedUserId: 77,
-      lastUpdateId: 0,
-    });
-    (await getRuntimeTelegramExtension())(pi);
-    const idleCtx = createRuntimeExtensionContext();
-    const activeCtx = createRuntimeExtensionContext({
-      isIdle: () => false,
-      sessionManager: idleCtx.sessionManager,
-    });
     await handlers.get("session_start")?.({}, idleCtx);
     await commands.get("telegram-connect")?.handler("", idleCtx);
-    await waitForCondition(() => firstDispatchResolved);
+    await waitForRuntimeState(t, "first dispatch", () => runtimeEvents.length === 1);
     await handlers.get("agent_start")?.({}, activeCtx);
-    secondUpdates.resolve(
-      createRuntimeTelegramApiResponse([
-        {
-          _: "other",
-          update_id: 2,
-          message: {
-            message_id: 31,
-            chat: { id: 99, type: "private" },
-            from: { id: 77, is_bot: false, first_name: "Test" },
-            text: "older waiting",
-          },
-        },
-      ]),
-    );
-    await waitForCondition(() => getUpdatesCalls >= 3);
-    thirdUpdates.resolve(
-      createRuntimeTelegramApiResponse([
-        {
-          _: "other",
-          update_id: 3,
-          message: {
-            message_id: 32,
-            chat: { id: 99, type: "private" },
-            from: { id: 77, is_bot: false, first_name: "Test" },
-            text: "newer waiting",
-          },
-        },
-      ]),
-    );
-    await waitForCondition(() => getUpdatesCalls >= 4);
-    fourthUpdates.resolve(
-      createRuntimeTelegramApiResponse([
-        {
-          _: "other",
-          update_id: 4,
-          message_reaction: {
-            chat: { id: 99, type: "private" },
-            message_id: 32,
-            user: { id: 77, is_bot: false, first_name: "Test" },
-            old_reaction: [],
-            new_reaction: [{ type: "emoji", emoji: "👍" }],
-            date: 1,
-          },
-        },
-      ]),
-    );
-    await waitForCondition(() => getUpdatesCalls >= 5);
-    fifthUpdates.resolve(
-      createRuntimeTelegramApiResponse([
-        {
-          _: "other",
-          update_id: 5,
-          message_reaction: {
-            chat: { id: 99, type: "private" },
-            message_id: 31,
-            user: { id: 77, is_bot: false, first_name: "Test" },
-            old_reaction: [],
-            new_reaction: [{ type: "emoji", emoji: "👎" }],
-            date: 2,
-          },
-        },
-      ]),
-    );
-    await waitForCondition(() => getUpdatesCalls >= 6);
-    await flushMicrotasks(50);
-    await handlers.get("agent_end")?.(
-      {
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "" }],
-          },
-        ],
-      },
-      idleCtx,
-    );
-    await waitForCondition(() => runtimeEvents.length === 2);
-    assert.equal(runtimeEvents[0], "dispatch:[telegram] first request");
-    assert.equal(runtimeEvents[1], "dispatch:[telegram] newer waiting");
-    await handlers.get("agent_start")?.({}, activeCtx);
-    await handlers.get("agent_end")?.(
-      {
-        messages: [
-          {
-            role: "assistant",
-            content: [{ type: "text", text: "" }],
-          },
-        ],
-      },
-      idleCtx,
-    );
-    await flushMicrotasks();
-    assert.deepEqual(runtimeEvents, [
-      "dispatch:[telegram] first request",
-      "dispatch:[telegram] newer waiting",
-    ]);
-    await handlers.get("session_shutdown")?.({}, idleCtx);
+    // Keep an older executable peer: removing the only competitor would also pass without Priority.
+    waiting.resolve(createRuntimeTelegramApiResponse([message(2, "skip me"), message(3, "older waiting")]));
+    await queue.waitFor(2);
+    newer.resolve(createRuntimeTelegramApiResponse([message(4, "newer waiting")]));
+    await queue.waitFor(3);
+    promote.resolve(createRuntimeTelegramApiResponse([reaction(5, 33, "👍")]));
+    await waitForRuntimeState(t, "next reaction batch requested", () => polls >= 5);
+    skip.resolve(createRuntimeTelegramApiResponse([reaction(6, 31, "👎")]));
+    await queue.waitFor(2);
+    assert.deepEqual(runtimeEvents, ["dispatch:[telegram] first request"]);
+    for (const [index, expected] of ["newer waiting", "older waiting"].entries()) {
+      await handlers.get("agent_end")?.(completion, idleCtx);
+      await waitForRuntimeState(t, "next executable turn", () => runtimeEvents.length === index + 2);
+      assert.equal(runtimeEvents[index + 1], `dispatch:[telegram] ${expected}`);
+      await handlers.get("agent_start")?.({}, activeCtx);
+    }
+    await handlers.get("agent_end")?.(completion, idleCtx);
+    await handlers.get("agent_settled")?.({}, idleCtx);
+    assert.equal(runtimeEvents.length, 3);
   } finally {
-    restoreFetch();
-    await telegramConfig.restore();
+    for (const response of responses) response.resolve(createRuntimeTelegramApiResponse([]));
+    try { await handlers.get("session_shutdown")?.({}, idleCtx); }
+    finally { restoreFetch(); await telegramConfig.restore(); }
   }
 });
 
@@ -20908,7 +20678,7 @@ test("Extension runtime applies idle model picks immediately and refreshes statu
       allowedUserId: 77,
       lastUpdateId: 0,
     });
-    (await getRuntimeTelegramExtension())(pi);
+    (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings);
     const ctx = createRuntimeModelContext({
       model: modelA,
       availableModels: [modelA, modelB],
@@ -21031,7 +20801,7 @@ test("Extension runtime switches a local run in flight and continues in the mode
       allowedUserId: 77,
       lastUpdateId: 0,
     });
-    (await getRuntimeTelegramExtension())(pi);
+    (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings);
     const ctx = createRuntimeModelContext({
       model: modelA,
       availableModels: [modelA, modelB],
@@ -21105,13 +20875,14 @@ test("Extension runtime switches a local run in flight and continues in the mode
   }
 });
 
-test("Extension runtime preserves long-session queue through abort, next, and model switch", async () => {
+test("Extension runtime preserves long-session queue through abort, next, and model switch", async t => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const runtimeEvents: string[] = [];
   const modelA = createRuntimeModel("openai", "gpt-a", true);
   const modelB = createRuntimeModel("anthropic", "claude-b", false);
   let idle = true;
-  let abortCount = 0;
+  let abortCount = 0, waitingQueue = "", phase = "setup";
+  let shutdownCtx: ReturnType<typeof createRuntimeModelContext> | undefined;
   const setModels: Array<string> = [];
   const updates = Array.from({ length: 5 }, () =>
     createRuntimeDeferredResponse(),
@@ -21129,6 +20900,10 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
   let getUpdatesCalls = 0;
   let nextMessageId = 100;
   const callbackAnswers: string[] = [];
+  const onTimeout = () => {
+    t.diagnostic(`Long-session interrupted: ${JSON.stringify({ phase, getUpdatesCalls, abortCount, queued: /\+1\b/.test(waitingQueue), models: setModels.length, callbacks: callbackAnswers.length })}`);
+  };
+  t.signal.addEventListener("abort", onTimeout, { once: true });
   const restoreFetch = setTestFetch(async (input, init) => {
     const method = getRuntimeTelegramApiMethod(input);
     const body = parseJsonRequestBody(init);
@@ -21176,20 +20951,22 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
       allowedUserId: 77,
       lastUpdateId: 0,
     });
-    (await getRuntimeTelegramExtension())(pi);
+    (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings);
     const ctx = createRuntimeModelContext({
       model: modelA,
       availableModels: [modelA, modelB],
+      setStatus: (_slot, text) => { waitingQueue = text; },
       isIdle: () => idle,
       abort: () => {
         abortCount += 1;
       },
     });
+    shutdownCtx = ctx;
+    phase = "connect";
     await handlers.get("session_start")?.({}, ctx);
     await commands.get("telegram-connect")?.handler("", ctx);
-    await waitForCondition(() =>
-      runtimeEvents.includes("send:<b>🤖 Choose a model:</b>"),
-    );
+    phase = "model menu";
+    await waitForRuntimeState(t, phase, () => runtimeEvents.includes("send:<b>🤖 Choose a model:</b>"));
     updates[0].resolve(
       createRuntimeTelegramApiResponse([
         {
@@ -21204,9 +20981,8 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
         },
       ]),
     );
-    await waitForCondition(() =>
-      runtimeEvents.includes("dispatch:[telegram] first long-session request"),
-    );
+    phase = "first dispatch";
+    await waitForRuntimeState(t, phase, () => runtimeEvents.includes("dispatch:[telegram] first long-session request"));
     idle = false;
     await handlers.get("agent_start")?.({}, ctx);
     updates[1].resolve(
@@ -21223,7 +20999,8 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 4);
+    phase = "queue admission before abort";
+    await waitForRuntimeState(t, phase, () => /\+1\b/.test(waitingQueue));
     assert.equal(
       runtimeEvents.includes("dispatch:[telegram] queued after abort"),
       false,
@@ -21242,7 +21019,8 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
         },
       ]),
     );
-    await waitForCondition(() => abortCount === 1);
+    phase = "abort";
+    await waitForRuntimeState(t, phase, () => abortCount === 1);
     idle = true;
     await handlers.get("agent_end")?.(
       {
@@ -21274,9 +21052,8 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
         },
       ]),
     );
-    await waitForCondition(() =>
-      runtimeEvents.includes("dispatch:[telegram] queued after abort"),
-    );
+    phase = "dispatch after next";
+    await waitForRuntimeState(t, phase, () => runtimeEvents.includes("dispatch:[telegram] queued after abort"));
     idle = false;
     await handlers.get("agent_start")?.({}, ctx);
     updates[4].resolve(
@@ -21296,7 +21073,8 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
         },
       ]),
     );
-    await waitForCondition(() => abortCount === 2);
+    phase = "model switch";
+    await waitForRuntimeState(t, phase, () => abortCount === 2 && callbackAnswers.length > 0);
     assert.deepEqual(setModels, ["anthropic/claude-b"]);
     assert.equal(
       callbackAnswers.includes("Switching to claude-b and continuing…"),
@@ -21319,10 +21097,16 @@ test("Extension runtime preserves long-session queue through abort, next, and mo
       runtimeEvents.includes("dispatch:[telegram] queued after abort"),
       true,
     );
-    await handlers.get("session_shutdown")?.({}, ctx);
   } finally {
-    restoreFetch();
-    await telegramConfig.restore();
+    phase = "shutdown";
+    for (const update of updates) update.resolve(createRuntimeTelegramApiResponse([]));
+    try {
+      if (shutdownCtx) await handlers.get("session_shutdown")?.({}, shutdownCtx);
+    } finally {
+      t.signal.removeEventListener("abort", onTimeout);
+      restoreFetch();
+      await telegramConfig.restore();
+    }
   }
 });
 
@@ -21398,7 +21182,7 @@ test("Extension runtime delays model-switch abort until the active tool finishes
       allowedUserId: 77,
       lastUpdateId: 0,
     });
-    (await getRuntimeTelegramExtension())(pi);
+    (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings);
     const ctx = createRuntimeModelContext({
       model: modelA,
       availableModels: [modelA, modelB],

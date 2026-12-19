@@ -2,14 +2,14 @@
  * Workspace slot rotation
  * Zones: telegram, workspace identity, lifecycle
  * Owns fail-closed protection, demand-driven pressure retirement, exact-intent admission,
- * successor recovery, and fenced one-shot deletion before durable slot reuse.
+ * successor recovery, and one-shot cleanup independent of durable slot release.
  */
 import { isDeepStrictEqual } from "node:util";
 import { resolveTelegramSessionJournalPath } from "./paths.js";
 import { isTelegramSessionRecipientMissing, } from "./journal.js";
 import { areTelegramTargetsEqual as sameTarget, } from "./target.js";
 import { getTelegramApiErrorRequestTarget, isTelegramApiRequestRejected, } from "./telegram-api.js";
-import { isTelegramTopicDeletedErrorMessage, isTelegramTopicDeletionConfirmed, } from "./thread-reconciler.js";
+import { isTelegramTopicDeletionConfirmed, } from "./thread-reconciler.js";
 import { getTelegramThreadOwnerFromProfileKey, getTelegramThreadOwnerKey, } from "./threads.js";
 import { createTelegramWorkspaceAdmissionOperationId, isTelegramWorkspaceRetirementFence, runWithTelegramWorkspaceAdmissionsAsync, } from "./workspace-admission.js";
 import { compareTelegramWorkspaceEligibleVictims, TELEGRAM_WORKSPACE_INACTIVITY_MS, planTelegramWorkspaceSlotAllocation, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
@@ -997,7 +997,8 @@ export async function executeTelegramWorkspaceRetirement(input) {
         }
         let fence = storedFence;
         if (fence &&
-            !matchesTelegramWorkspaceRetirementFence(fence, input.intent)) {
+            ((fence.destructiveKind ?? "pressure-retirement") !== "pressure-retirement" ||
+                !matchesTelegramWorkspaceRetirementFence(fence, input.intent))) {
             return { kind: "retained", reason: "fence-conflict" };
         }
         if (fence &&
@@ -1021,21 +1022,6 @@ export async function executeTelegramWorkspaceRetirement(input) {
         if (!intent ||
             !binding ||
             !isDeepStrictEqual(binding, input.intent.binding)) {
-            if (!intent && !binding && fence?.phase === "commit-ready") {
-                try {
-                    input.admission.completeRetirementFence(fence);
-                }
-                catch {
-                    if (input.admission.read().fence) {
-                        return { kind: "retained", reason: "fence-release-unconfirmed" };
-                    }
-                }
-                return {
-                    kind: "retired",
-                    bindingKey: input.intent.binding.bindingKey,
-                    slot: input.intent.binding.slot,
-                };
-            }
             return { kind: "retained", reason: "stale-intent" };
         }
         if (fence?.phase === "commit-ready") {
@@ -1078,68 +1064,65 @@ export async function executeTelegramWorkspaceRetirement(input) {
             input.admission.releaseUnissuedRetirementFence(fence);
             return { kind: "retained", reason: "protection-changed" };
         }
+        // Spend the single cleanup permit before publication. A crash on either side of
+        // the local commit may strand a tab, never authorize a second deletion.
+        let permit;
         if (fence.phase === "fenced") {
             const issued = input.admission.issueDeletionPermit(fence);
-            if (issued.kind !== "issued") {
-                return { kind: "retained", reason: "delete-unconfirmed" };
-            }
+            if (issued.kind !== "issued")
+                return { kind: "retained", reason: "permit-unavailable" };
             fence = issued.fence;
-            try {
-                await input.deleteForumTopic(issued.permit, {
-                    chat_id: binding.target.chatId,
-                    message_thread_id: binding.target.threadId,
-                }, { maxAttempts: 1 });
-            }
-            catch (error) {
-                if (!isTelegramWorkspaceDeletionConfirmedAbsent(binding.target, error)) {
-                    const target = getTelegramApiErrorRequestTarget(error);
-                    // Private-chat missing-topic answers describe bot unreachability, not a proven deletion.
-                    // Retain the binding and its fence instead of recording absence or cancelling the intent.
-                    if (binding.target.chatId > 0 &&
-                        target &&
-                        sameTarget(target, binding.target) &&
-                        isTelegramApiRequestRejected(error, "deleteForumTopic") &&
-                        error instanceof Error &&
-                        isTelegramTopicDeletedErrorMessage(error.message))
-                        return { kind: "retained", reason: "delete-unconfirmed" };
-                    if (target &&
-                        sameTarget(target, binding.target) &&
-                        isTelegramApiRequestRejected(error, "deleteForumTopic")) {
-                        fence = input.admission.confirmRetirementRejection(fence);
-                        const cancellation = await cancelRejectedTelegramWorkspaceRetirement({ ...input, isCurrent }, fence);
-                        return cancellation.kind === "cancelled"
-                            ? { kind: "retained", reason: "delete-rejected" }
-                            : cancellation;
-                    }
-                    return { kind: "retained", reason: "delete-unconfirmed" };
-                }
-            }
-            fence = input.admission.confirmRetirementAbsence(fence);
+            permit = issued.permit;
         }
-        else if (fence.phase === "deletion-issued") {
-            const absence = await input.confirmTargetAbsent?.(binding.target);
-            if (absence !== "absent") {
-                return { kind: "retained", reason: "delete-unconfirmed" };
-            }
-            fence = input.admission.confirmRetirementAbsence(fence);
+        if (fence.phase !== "deletion-issued" && fence.phase !== "commit-ready")
+            return { kind: "retained", reason: "fence-conflict" };
+        if (!isCurrent())
+            return { kind: "retained", reason: "authority-changed" };
+        if (!eligible())
+            return { kind: "retained", reason: "protection-changed" };
+        const issuedAt = fence.phase === "deletion-issued" ? fence.deletionIssuedAtMs : undefined;
+        if (!await input.store.commitWorkspaceRetirement(input.intent, isCurrent, issuedAt))
+            return { kind: "retained", reason: "commit-rejected" };
+        if (!isCurrent())
+            return { kind: "retained", reason: "authority-changed" };
+        // The transport synchronously checks the still-held fence at issuance. Only
+        // diagnostics can follow the await; a late result cannot mutate any binding.
+        if (permit) {
+            const report = (outcome) => {
+                try {
+                    if (isCurrent())
+                        input.onCleanup?.(outcome, binding.target);
+                }
+                catch { /* diagnostic only */ }
+            };
+            const cleanup = async (issued) => {
+                try {
+                    await input.deleteForumTopic(issued, {
+                        chat_id: binding.target.chatId, message_thread_id: binding.target.threadId,
+                    }, { maxAttempts: 1 });
+                    report("confirmed");
+                }
+                catch (error) {
+                    const target = getTelegramApiErrorRequestTarget(error);
+                    const exact = target && sameTarget(target, binding.target) &&
+                        isTelegramApiRequestRejected(error, "deleteForumTopic");
+                    report(!exact ? "unconfirmed" :
+                        isTelegramWorkspaceDeletionConfirmedAbsent(binding.target, error) ? "confirmed" : "rejected");
+                }
+            };
+            void cleanup(permit);
         }
         if (!isCurrent())
             return { kind: "retained", reason: "authority-changed" };
-        if (fence.phase === "commit-ready") {
-            input.store.markStaleByTarget(binding.target, "deleted");
-        }
-        if (!eligible())
-            return { kind: "retained", reason: "protection-changed" };
-        if (!(await input.store.commitWorkspaceRetirement(input.intent, isCurrent))) {
-            return { kind: "retained", reason: "commit-rejected" };
-        }
         try {
-            input.admission.completeRetirementFence(fence);
+            if (fence.phase === "deletion-issued")
+                input.admission.completeReleasedSlot(fence);
+            else
+                input.admission.completeRetirementFence(fence);
         }
         catch {
-            if (input.admission.read().fence) {
+            if (input.admission.read().fence)
                 return { kind: "retained", reason: "fence-release-unconfirmed" };
-            }
         }
         return {
             kind: "retired",
@@ -1321,7 +1304,7 @@ export async function runTelegramWorkspaceRetirementLifecycle(input) {
         isTelegramWorkspaceRetirementFence(retainedFence) &&
         (retainedFence.destructiveKind ?? "pressure-retirement") ===
             "pressure-retirement" &&
-        retainedFence.phase === "commit-ready") {
+        (retainedFence.phase === "commit-ready" || retainedFence.phase === "deletion-issued")) {
         return input.runExclusive(async () => {
             const epoch = input.getLeaderEpoch();
             if (epoch === undefined ||
@@ -1331,7 +1314,10 @@ export async function runTelegramWorkspaceRetirementLifecycle(input) {
             if (input.store.listWorkspaceRetirementIntents().length ||
                 input.store
                     .listWorkspaceBindings()
-                    .some((binding) => binding.bindingKey === retainedFence.bindingKey)) {
+                    .some(binding => binding.bindingKey === retainedFence.bindingKey ||
+                    binding.slot === retainedFence.slot || sameTarget(binding.target, retainedFence.target)) ||
+                (retainedFence.phase === "deletion-issued" &&
+                    !input.store.isRetiredWorkspaceTarget(retainedFence.target, retainedFence.deletionIssuedAtMs))) {
                 return { kind: "retained", reason: "stale-intent" };
             }
             const owner = input.admission.getOwner();
@@ -1344,7 +1330,10 @@ export async function runTelegramWorkspaceRetirementLifecycle(input) {
                 });
             if (fence.slot === null)
                 return { kind: "retained", reason: "stale-intent" };
-            input.admission.completeRetirementFence(fence);
+            if (fence.phase === "deletion-issued")
+                input.admission.completeReleasedSlot(fence);
+            else
+                input.admission.completeRetirementFence(fence);
             return {
                 kind: "retired",
                 bindingKey: fence.bindingKey,
@@ -1437,7 +1426,7 @@ export async function runTelegramWorkspaceRetirementLifecycle(input) {
         runExclusive: input.runExclusive,
         admission: input.admission,
         deleteForumTopic: input.deleteForumTopic,
-        confirmTargetAbsent: input.confirmTargetAbsent,
+        onCleanup: input.onCleanup,
     });
 }
 /** Retry allocation once, only after the failed operation released all ordinary leases. */
@@ -1471,8 +1460,15 @@ export function createTelegramWorkspaceSlotRotation(input) {
                         expectedVictim,
                         // This entire lifecycle already owns the shared gate, without an admission lease.
                         runExclusive: async (action) => action(),
+                        onCleanup(outcome, target) {
+                            input.recordEvent("Retired Workspace Thread cleanup.", { phase: "pressure-cleanup", outcome, threadId: target.threadId });
+                        },
                         deleteForumTopic(permit, body) {
+                            let spent = false;
                             return input.deleteThread(() => {
+                                if (spent)
+                                    throw new Error("Telegram Workspace deletion permit was already consumed.");
+                                spent = true;
                                 const fence = admission.read().fence;
                                 if (!isCurrent() ||
                                     !fence ||
