@@ -15545,7 +15545,7 @@ test("Extension polling stops on equal or lower IDs unless Classic admission pro
         threads: { automaticCleanup: false },
         assistant: { activity: "quiet" },
       });
-      await writeRuntimeTelegramLocks({});
+      // Each cursor case already owns a fresh directory; the default lock fixture would switch roots.
       if (migration) journal.appendBatch([], savedCursor);
       else if (disjoint) journal.appendBatch([], savedCursor, undefined, [{ updateId: savedCursor, sourceSha256: "a".repeat(64) }]);
       else journal.appendBatch([{
