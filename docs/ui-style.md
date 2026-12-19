@@ -38,7 +38,7 @@ Use emoji as stable semantic markers, not decoration. Emoji carry transportable 
 | `🗜` | Compact session | `/compact`, compact confirmation action | Do not use for generic cleanup/delete. |
 | `⏩` | Abort and advance | Busy `/next` command result and matching menu action | Means the active turn is aborted before advancing to queued work. |
 | `▶️` | Play / continue immediately | Idle `/next` result, `/continue` command, and matching menu action | Means work can start or resume directly without first aborting an active turn. |
-| `🛑` | Terminal agent failure | Private operator notice after Pi settles without recovery | Never for a manual abort, intermediate retry, tool failure or ordinary refusal. Use a fixed reason, not raw provider output. |
+| `🛑` | Terminal agent failure | Private operator notice after Pi settles without recovery | Never for a manual abort, intermediate retry, tool failure or ordinary refusal. Use a bold fixed heading with an optional filtered diagnostic in a separate code span. |
 | `⏹️` | Abort current Pi work | `/abort` command description and active `/stop` result | Stops active work; accompanying copy states separately when queued work is cleared. |
 | `🟥` | Destructive stop command | `/stop` command description | Strong warning at the command/action entrypoint; standalone results use the more precise idle or abort state icon. |
 | `🚪` | Quit this Pi instance | `/quit` catalogue entry, confirmation and quit-request feedback | Orderly process exit, not Telegram disconnect, work abort alone, data deletion or force-kill. |

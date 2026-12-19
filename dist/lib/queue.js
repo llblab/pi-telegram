@@ -4,7 +4,9 @@
  * Owns queue item contracts, lane admission, mutations, dispatch planning, and protected Steer publication attempts
  */
 import { createHash } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import { isPiStaleContextError } from "./pi.js";
+import { escapeHtml } from "./rendering.js";
 import { isTelegramApiCommitUnknownError } from "./telegram-api.js";
 import { isVoiceTurn } from "./voice.js";
 import { isWireRecord as isQueuePayloadRecord } from "./wire.js";
@@ -1260,11 +1262,47 @@ export function createTelegramToolExecutionHooks(deps) {
 export function isAbortedSettlement(event) {
     return isQueuePayloadRecord(event) && event.aborted === true;
 }
-/** Provider errors may include credentials, user text or markup. Project only known categories. */
+/** Only the summary line is eligible. Never flatten request dumps, traces or arbitrary JSON into chat. */
+function agentFailureSummary(message) {
+    // Pi can prefix the provider body with either `429:` or `OpenAI API error (429):`.
+    const prefix = /^(?:(?:[\w .-]{1,64} API error \()|(?:HTTP\s+)?)([45]\d{2})\)?:?\s+/i.exec(message);
+    const status = prefix ? `HTTP ${prefix[1]}` : undefined;
+    let value = message.slice(prefix?.[0].length ?? 0);
+    if (value.startsWith("{")) {
+        try {
+            const envelope = JSON.parse(value);
+            if (!isQueuePayloadRecord(envelope))
+                return status;
+            const error = isQueuePayloadRecord(envelope.error) ? envelope.error : envelope;
+            if (typeof error.message !== "string")
+                return status;
+            value = error.message;
+        }
+        catch {
+            return status;
+        }
+    }
+    const line = value.split(/[\r\n\u2028\u2029]/u, 1)[0].trim();
+    // Withhold the whole line on evidence of private material, rather than trying to
+    // guess where a credential, quoted input or embedded payload ends.
+    if (!line || line.length > 512 || /[\p{Cc}\p{Cf}<>\[\]{}@\\/=`"]/u.test(line))
+        return status;
+    if (/(?:authorization|bearer|cookie|credentials?|password|secret|private|api[ _-]?key|token\b|prompt|payload|user input|request body|headers?\s*:|messages?\s*:)/i.test(line))
+        return status;
+    if (/\b(?:sk-|gh[pousr]_|eyJ|AKIA|AIza)|[\w-]{32,}|\d{7,}|\b[\w.-]+\.[a-z]{2,}\b/i.test(line))
+        return status;
+    return status ? `${status}: ${line}` : line;
+}
+/** A category is optional enrichment, never the admission gate for a terminal error. */
 export function formatTelegramAgentFailure(message) {
-    const detail = typeof message === "string" ? message.slice(0, 2048).trim() : "";
+    const detail = typeof message === "string" ? stripVTControlCharacters(message.slice(0, 8192)).trim() : "";
     if (/^This operation was aborted\.?$/i.test(detail))
         return undefined;
+    const summary = agentFailureSummary(detail);
+    const heading = agentFailureHeading(detail.split(/[\r\n]/, 1)[0]);
+    return `<b>${heading}</b>` + (summary ? `\n\n<code>${escapeHtml(summary)}</code>` : "");
+}
+function agentFailureHeading(detail) {
     if (/\b(?:insufficient_quota|usage_limit_reached|(?:subscription_sharing_(?:workplace_individual_)?)?usage_limit_exceeded|usage limit (?:reached|exceeded)|you have hit your ChatGPT usage limit|you['’]ve reached your ChatGPT workspace['’]s usage limit)\b/i.test(detail))
         return "🛑 Agent stopped: usage limit reached.";
     if (/\b(?:rate_limit_exceeded|rate limit exceeded|too many requests)\b/i.test(detail))
@@ -1741,7 +1779,7 @@ export async function handleTelegramAgentEndRuntime(deps) {
             }
             else {
                 try {
-                    await deps.sendTextReply(turn.chatId, turn.replyToMessageId, `<b>${failure ?? "⏹️ This operation was aborted."}</b>`, { target: turn.target, parseMode: "HTML" });
+                    await deps.sendTextReply(turn.chatId, turn.replyToMessageId, failure ?? "<b>⏹️ This operation was aborted.</b>", { target: turn.target, parseMode: "HTML" });
                 }
                 catch (error) {
                     if (!isOperationAborted)

@@ -1389,7 +1389,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
                 void scheduleActiveTurnDelivery(async () => {
                     if (!current())
                         return;
-                    await sendAgentNotice(target.chatId, undefined, `<b>${failure}</b>`, {
+                    await sendAgentNotice(target.chatId, undefined, failure, {
                         target, parseMode: "HTML",
                         assertLocalAuthority() {
                             if (!current())

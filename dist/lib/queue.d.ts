@@ -461,7 +461,7 @@ export interface TelegramAgentEndPlan {
     shouldSendAttachmentNotice: boolean;
 }
 export declare function isAbortedSettlement(event: unknown): boolean;
-/** Provider errors may include credentials, user text or markup. Project only known categories. */
+/** A category is optional enrichment, never the admission gate for a terminal error. */
 export declare function formatTelegramAgentFailure(message?: string): string | undefined;
 export interface TelegramAgentEndAssistantResult {
     text?: string;

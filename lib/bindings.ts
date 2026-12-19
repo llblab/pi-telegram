@@ -2102,7 +2102,7 @@ export function registerTelegramLifecycleRuntimeHooks({
         const current = () => isSessionContextActive(ctx) && run.authority.isCurrent();
         void scheduleActiveTurnDelivery(async () => {
           if (!current()) return;
-          await sendAgentNotice(target.chatId, undefined, `<b>${failure}</b>`, {
+          await sendAgentNotice(target.chatId, undefined, failure, {
             target, parseMode: "HTML",
             assertLocalAuthority() {
               if (!current()) throw new Error("Agent failure notice lost its original destination.");

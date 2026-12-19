@@ -2381,6 +2381,8 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
       let current = true, generation = 1, sessionId = "session", epoch = "epoch", operator = 7, foreignProfile = false, idle = true, messages = false, control = false, samples = 0, readAdmissions = 0;
       let stage: "none" | "before" | "after" = "none", original: TestMessage | undefined;
       const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>(), started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+      const firstCleanup = Promise.withResolvers<number>();
+      let releasedAt = 0;
       const drainCase = fault.startsWith("schedule-drain-") || ["schedule-running-hint", "schedule-running-busy", "schedule-first-delay", "schedule-stale-scope"].includes(fault);
       const captureDrain = drainCase ? Lifecycle.createTelegramSessionDrainObserver({
         context: { get: () => ctx, getGeneration: () => generation, isCurrent: (value, expected) => value === ctx && current && expected === generation },
@@ -2438,7 +2440,12 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
           followerRegistry: Bus.createTelegramBusFollowerRegistry() },
         async runWorkspaceOperation(input, action) { return operations.run(input, async () => {
           if (stage !== "none") { readAdmissions++; if (stage === "before") { entered.resolve(); await resume.promise; } }
+          const elapsed = performance.now() - releasedAt;
           const result = await action();
+          if (input.operationKind === "workspace.live-rebind-cleanup") {
+            firstCleanup.resolve(elapsed);
+            if (fault.startsWith("schedule-running-")) await resume.promise;
+          }
           if (stage === "after") { entered.resolve(); await resume.promise; }
           return result;
         }); }, setCurrentLeaderIdentity(value) { local.set(value); }, isIdle: () => idle,
@@ -2469,15 +2476,18 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
         if (details?.phase === "live-rebind-input-admission" || prelaunchCase) admissionErrors.push(`${String(details?.phase)}: ${String(error)}`);
         return record?.(category, error, details);
       };
-      let busyAtRelease: Threads.TelegramWorkspaceLiveRebindIntent | undefined;
-      if (fault === "schedule-busy" || fault === "schedule-settled") {
+      let atRelease: Threads.TelegramWorkspaceLiveRebindIntent | undefined;
+      let pendingPublication: Activity.TelegramActivityPublicationWork | undefined;
+      if (fault.startsWith("schedule-")) {
         const advance = f.store.advanceLiveRebind;
         f.store.advanceLiveRebind = (...args) => {
           const result = advance.apply(f.store, args);
           if (args[1] === "release" && result) {
             // Install old-target work at the real release, before the first cleanup timer can run.
-            busyAtRelease = structuredClone(result);
-            harness.bridgeRuntime.lifecycle.setActiveToolExecutions(1);
+            releasedAt = performance.now();
+            atRelease = structuredClone(result);
+            if (drainCase) pendingPublication = publication.beginWork();
+            if (fault === "schedule-busy" || fault === "schedule-settled") harness.bridgeRuntime.lifecycle.setActiveToolExecutions(1);
           }
           return result;
         };
@@ -2564,25 +2574,30 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
           assert.deepEqual(ledger.read().leases, []); f.assertOtherProfile(); return;
         }
         assert.ok(Updates.inspectTelegramDeferredSourceCompletion(original), "The real command original is already disposed by worker ACK");
-        const intent = fault === "schedule-busy" || fault === "schedule-settled" ? busyAtRelease : structuredClone(f.store.listLiveRebindings()[0]!);
+        const intent = fault.startsWith("schedule-") ? atRelease : structuredClone(f.store.listLiveRebindings()[0]!);
         assert.ok(intent); assert.equal(intent.phase, "released");
         if (drainCase) {
-          const held = publication.beginWork();
+          const held = pendingPublication;
+          assert.ok(held);
+          const waitForFirstCleanup = async () => {
+            await firstCleanup.promise;
+            await harness.routeRuntime.waitForRestoreSettlement();
+            assert.deepEqual(deletions, [], "The first cleanup attempt must see the old-target veto");
+          };
           if (fault === "schedule-first-delay") {
             held.settle("settled");
             for (let i = 0; i < 10; i++) harness.routeRuntime.onDeliverySettled(ctx);
-            await new Promise(resolve => setTimeout(resolve, 150));
-            assert.deepEqual(deletions, [], "Hints cannot shorten the whole first delay");
+            // A late observer can wake the second attempt; measure the first admission itself.
+            assert.ok(await firstCleanup.promise >= 350, "Hints cannot bypass the 400ms first delay");
           } else if (fault === "schedule-running-hint" || fault === "schedule-running-busy") {
-            stage = "after";
-            await entered.promise;
+            await firstCleanup.promise;
             const beforeSamples = samples;
             if (fault === "schedule-running-busy") idle = false;
             held.settle("settled");
             for (let i = 0; i < 10; i++) harness.routeRuntime.onDeliverySettled(ctx);
             await new Promise<void>(resolve => setImmediate(resolve));
             assert.deepEqual(deletions, [], "A running attempt cannot be duplicated while its admission is held");
-            stage = "none"; resume.resolve();
+            resume.resolve();
             if (fault === "schedule-running-busy") {
               await harness.routeRuntime.waitForRestoreSettlement();
               assert.equal(samples, beforeSamples, "A retained running hint cannot launch another attempt while the agent is now busy");
@@ -2590,7 +2605,7 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
               idle = true; harness.routeRuntime.onSessionSettled(ctx);
             }
           } else if (fault === "schedule-stale-scope") {
-            await new Promise(resolve => setTimeout(resolve, 600));
+            await waitForFirstCleanup();
             generation += 1;
             held.settle("settled");
             harness.routeRuntime.onDeliverySettled(ctx);
@@ -2601,7 +2616,7 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
             return;
           } else if (fault === "schedule-drain-busy-stream" || fault === "schedule-drain-idle-unknown") {
             idle = false; held.settle("settled");
-            await new Promise(resolve => setTimeout(resolve, 600));
+            await waitForFirstCleanup();
             if (fault === "schedule-drain-idle-unknown") harness.routingDeps.isIdle = () => undefined!;
             const beforeSamples = samples;
             for (let i = 0; i < 173; i++) {
@@ -2621,7 +2636,7 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
             await harness.routeRuntime.waitForRestoreSettlement();
             assert.equal(samples, beforeSamples + 2, "Only settlement and actual final delivery may start additional cleanup checks");
           } else if (fault === "schedule-drain-lost") {
-            await new Promise(resolve => setTimeout(resolve, 600)); held.settle("settled");
+            await waitForFirstCleanup(); held.settle("settled");
           } else {
             const activityEntered = Promise.withResolvers<void>(), activityFinish = Promise.withResolvers<void>();
             const unregister = Activity.registerTelegramActivityHandler({ id: "cleanup-drain", async handle() { activityEntered.resolve(); await activityFinish.promise; } });
@@ -2636,7 +2651,7 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
               api: async () => { end(); },
             };
             try {
-              await new Promise(resolve => setTimeout(resolve, 600));
+              await waitForFirstCleanup();
               harness.routeRuntime.onSessionSettled(ctx);
               await harness.routeRuntime.waitForRestoreSettlement();
               const last = fault.slice("schedule-drain-".length) as keyof typeof release;
@@ -2663,7 +2678,7 @@ for (const fault of ["clear", "local-model", "tools", "messages", "control", "di
           // The confirmed chooser release schedules bounded attempts; only a running attempt joins settlement.
           if (fault === "schedule-settled") {
             // The busy first attempt leaves a minute-long wait; the settled session wakes it instead.
-            await new Promise(resolve => setTimeout(resolve, 700)); await harness.routeRuntime.waitForRestoreSettlement();
+            await firstCleanup.promise; await harness.routeRuntime.waitForRestoreSettlement();
             assert.equal(f.store.listLiveRebindings()[0]?.cleanup, undefined, "A busy session keeps the old tab");
             harness.bridgeRuntime.lifecycle.setActiveToolExecutions(0);
             harness.routeRuntime.onSessionSettled({ cwd: "/elsewhere" });
