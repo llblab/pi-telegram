@@ -13377,7 +13377,7 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
 
 for (const artifact of ["source", "compiled"] as const)
 for (const profile of [undefined, "work"] as const)
-for (const phase of ["early-threaded", "simultaneous-threaded", "early-classic", "cancel-before-ready-threaded", "cancel-before-ready-classic", "held-ack-threaded", "cancel-after-issue-threaded", "simultaneous-malformed-threaded", "simultaneous-invalid-workspace-threaded", "lost-ack-threaded", "held-receiver-threaded", "cancel-receiver-threaded", "silent-ack-timeout-threaded", "simultaneous-former-roles-threaded"] as const)
+for (const phase of ["early-threaded", "simultaneous-threaded", "early-classic", "cancel-before-ready-threaded", "cancel-before-ready-classic", "held-ack-threaded", "cancel-after-issue-threaded", "simultaneous-malformed-threaded", "simultaneous-invalid-workspace-threaded", "lost-ack-threaded", "held-receiver-threaded", "cancel-receiver-threaded", "silent-ack-timeout-threaded", "simultaneous-former-roles-threaded", "simultaneous-ambiguous-removal-threaded"] as const)
 test(`Production separate OS startup converges through original admission (${artifact}/${profile ?? "default"}/${phase})`, async () => {
   const childRun = async (role: "first" | "second" | "successor", agentDir: string) => {
     const checkpoint = (stage: string) => process.send?.({ fixtureCheckpoint: stage, pid: process.pid });
@@ -13699,6 +13699,7 @@ test(`Production separate OS startup converges through original admission (${art
   `, phase === "silent-ack-timeout-threaded" ? 45000 : 20000);
   const first = launch("first"), second = launch("second"), roots = [first, second];
   const connections: Promise<Stats>[] = [];
+  const formerRoleCleanup = phase === "simultaneous-former-roles-threaded" || phase === "simultaneous-ambiguous-removal-threaded";
   let formerRoleSuccessor: ReturnType<typeof launch> | undefined, formerRoleObservation: Stats | undefined;
   let originalOwner: Pick<Stats, "ownerPid" | "ownerEpoch"> | undefined;
   let issuedBinding: Pick<Stats, "target" | "bindingKey" | "slot"> | undefined;
@@ -13727,7 +13728,7 @@ test(`Production separate OS startup converges through original admission (${art
       await waitForAsyncCondition(async () => (await first.request("stats")).connectCalls === 1 && (await second.request("stats")).connectCalls === 1);
       const queued = [await first.request("stats"), await second.request("stats")];
       assert.ok(queued.every(row => !row.connectSettled && row.connectHandlerEntries === 0), "Both commands are admitted, but neither native handler has entered before the synchronized release");
-      if (phase !== "simultaneous-threaded" && phase !== "simultaneous-former-roles-threaded") {
+      if (phase !== "simultaneous-threaded" && !formerRoleCleanup) {
         const statePath = Paths.resolveTelegramStatePath(agentDir);
         await mkdir(dirname(statePath), { recursive: true });
         const damaged = phase === "simultaneous-malformed-threaded" ? "{ damaged-os-startup" : JSON.stringify({ version: 2, profiles: {
@@ -13898,7 +13899,7 @@ test(`Production separate OS startup converges through original admission (${art
       const sent = outputs.filter(row => row.text.includes(`os-startup-output-${role}`));
       assert.equal(sent.length, 1); assert.deepEqual(sent[0]!.target, states[index]!.target ?? { chatId: 77 });
     }
-    if (phase === "simultaneous-former-roles-threaded") {
+    if (formerRoleCleanup) {
       stage = "former-roles-native-exit";
       const formerTargets = [leader.target!.threadId!, follower.target!.threadId!];
       const oldLeader = leader.pid === first.pid ? first : second, oldFollower = follower.pid === first.pid ? first : second;
@@ -13945,7 +13946,7 @@ test(`Production separate OS startup converges through original admission (${art
         await waitForAsyncCondition(async () => (await inspect()).canInject);
         return (await successor.request(command)).updateId;
       };
-      for (const [index, target] of formerTargets.entries()) {
+      if (phase === "simultaneous-former-roles-threaded") for (const [index, target] of formerTargets.entries()) {
         stage = index === 0 ? "former-leader-last-cancel" : "former-follower-last-cancel";
         const firstId = await inject(`arrive:${target}`), secondId = await inject(`arrive:${target}`);
         await waitForAsyncCondition(async () => (await inspect()).choosers.filter(value => value.threadId === target).length === 2);
@@ -13969,28 +13970,30 @@ test(`Production separate OS startup converges through original admission (${art
         }
         assert.deepEqual(settled.target, retainedBinding, "A genuinely bound workspace tab is never the cleanup target");
       }
-      stage = "issued-removal-unconfirmed";
-      const unknownId = await inject("arrive:299");
-      await waitForAsyncCondition(async () => (await inspect()).choosers.some(value => value.threadId === 299));
-      const unknown = (await inspect()).choosers.find(value => value.threadId === 299)!;
-      const unknownCancel = await inject(`cancel:${unknown.messageId}`);
-      const warning = "Routing cancelled; Thread removal is unconfirmed and will not be retried.";
-      const debug = formerRoleObservation = await successor.request("debug");
-      assert.equal(debug.completedCancel, unknownCancel); assert.equal(debug.drainedCancel, unknownCancel);
-      assert.ok((await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8")).includes(warning));
-      assert.ok(debug.notices.at(-1)?.includes(warning), "The actual status surface reports the exceptional outcome");
-      assert.deepEqual(debug.deletedTargets, [...formerTargets, 299]);
-      assert.ok(debug.cleanupTargets.includes(299), "Ambiguous removal retains its one-shot frame");
-      const freshId = await inject("arrive:299");
-      await waitForAsyncCondition(async () => (await inspect()).choosers.filter(value => value.threadId === 299).length === 2);
-      const fresh = (await inspect()).choosers.filter(value => value.threadId === 299)[1]!;
-      const freshCancel = await inject(`cancel:${fresh.messageId}`), afterFresh = await inspect();
-      assert.equal(afterFresh.completedCancel, freshCancel); assert.equal(afterFresh.drainedCancel, freshCancel);
-      assert.equal(afterFresh.cancelled.at(-1), "Routing cancelled; tab removal unconfirmed");
-      assert.deepEqual(afterFresh.deletedTargets, [...formerTargets, 299], "A later Cancel does not reissue the old removal");
-      assert.equal(inspectAbandonment(unknownId)?.updateId, unknownId);
-      assert.equal(inspectAbandonment(freshId)?.updateId, freshId);
-    }
+      if (phase === "simultaneous-ambiguous-removal-threaded") {
+        stage = "issued-removal-unconfirmed";
+        const unknownId = await inject("arrive:299");
+        await waitForAsyncCondition(async () => (await inspect()).choosers.some(value => value.threadId === 299));
+        const unknown = (await inspect()).choosers.find(value => value.threadId === 299)!;
+        const unknownCancel = await inject(`cancel:${unknown.messageId}`);
+        const warning = "Routing cancelled; Thread removal is unconfirmed and will not be retried.";
+        const debug = formerRoleObservation = await successor.request("debug");
+        assert.equal(debug.completedCancel, unknownCancel); assert.equal(debug.drainedCancel, unknownCancel);
+        assert.ok((await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8")).includes(warning));
+        assert.ok(debug.notices.at(-1)?.includes(warning), "The actual status surface reports the exceptional outcome");
+        assert.deepEqual(debug.deletedTargets, [299]);
+        assert.ok(debug.cleanupTargets.includes(299), "Ambiguous removal retains its one-shot frame");
+        const freshId = await inject("arrive:299");
+        await waitForAsyncCondition(async () => (await inspect()).choosers.filter(value => value.threadId === 299).length === 2);
+        const fresh = (await inspect()).choosers.filter(value => value.threadId === 299)[1]!;
+        const freshCancel = await inject(`cancel:${fresh.messageId}`), afterFresh = await inspect();
+        assert.equal(afterFresh.completedCancel, freshCancel); assert.equal(afterFresh.drainedCancel, freshCancel);
+        assert.equal(afterFresh.cancelled.at(-1), "Routing cancelled; tab removal unconfirmed");
+        assert.deepEqual(afterFresh.deletedTargets, [299], "A later Cancel does not reissue the old removal");
+        assert.equal(inspectAbandonment(unknownId)?.updateId, unknownId);
+        assert.equal(inspectAbandonment(freshId)?.updateId, freshId);
+      }
+      }
   } catch (error) { failed = true; primaryFailure = error; throw error; }
   finally {
     const diagnosticFailures: PromiseRejectedResult[] = [];

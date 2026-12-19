@@ -412,13 +412,13 @@ test("CI shards cover every domain file exactly once without widening deadlines"
   const first = list("0", "domains"), second = list("1", "domains");
   assert.ok(first.length > 0);
   assert.deepEqual(second, ["tests/routing.test.ts"], "Keep routing isolated from the process and remaining domain tests");
-  const all = [...list("0", "process"), ...first, ...second];
+  const all = [...list("0", "process"), ...first, ...second, ...list("2", "domains")];
   assert.equal(new Set(all).size, all.length, "Shards cannot overlap");
   assert.deepEqual(all.sort(), inventory.filter(name => name !== "tests/integration.test.ts"), "No domain file can disappear from macOS CI");
   assert.deepEqual(list("all", "domains").sort(), inventory.filter(name => name !== "tests/integration.test.ts"));
   assert.deepEqual(list("0", "domains"), first, "Selection is deterministic");
   assert.deepEqual(Array.from(validateWorkflowSource.matchAll(/- os: macos-26-intel\s+suite: domains\s+shard: (\d+)/g),
-    (match) => Number(match[1])), [0, 1]);
+    (match) => Number(match[1])), [0, 1, 2]);
   for (const os of ["ubuntu-latest", "windows-latest", "macos-26-intel"]) {
     const count = os === "windows-latest" ? 4 : 8;
     const matrix = new RegExp(`- os: ${os}\\s+suite: integration\\s+integrationShard: (\\d+)\\s+integrationCount: (\\d+)\\s+shardName: ", integration ([^"\\n]+)"`, "g");
@@ -434,7 +434,7 @@ test("CI shards cover every domain file exactly once without widening deadlines"
   assert.match(validateWorkflowSource, /run: node scripts\/run-ci-tests\.mjs domains \$\{\{ matrix\.shard \}\}/);
   assert.match(validateWorkflowSource, /run: node scripts\/run-ci-tests\.mjs integration \$\{\{ matrix\.integrationShard \}\}\/\$\{\{ matrix\.integrationCount \}\}/);
   assert.match(readFileSync(runner, "utf8"), /\? 4 : 1/);
-  for (const args of [["domains", "2"], ["unknown", "0"], ["process", "0", "extra"], ["integration", "4"],
+  for (const args of [["domains", "3"], ["unknown", "0"], ["process", "0", "extra"], ["integration", "4"],
     ["integration", "8/8"], ["integration", "4/4"], ["integration", "0/6"], ["integration", "00/8"], ["integration", "16/16"]])
     assert.throws(() => execFileSync(process.execPath, [runner, ...args], { stdio: "pipe" }));
 });
