@@ -254,16 +254,37 @@ test("Typing loop sends chat actions only into the exact thread target", async (
   assert.equal(typing.stop(), true);
 });
 
-test("Typing loop idle wait is bounded for slow in-flight chat actions", async () => {
+test("Typing loop idle wait is bounded for slow in-flight chat actions", async t => {
   const typing = Runtime.createTelegramTypingLoop();
-  typing.start({ chatId: 42, intervalMs: 60_000, sendTypingAction: () => new Promise(() => {}) });
-  await flushMicrotasks();
-  const startedAt = Date.now();
+  const action = Promise.withResolvers<void>();
+  typing.start({ chatId: 42, intervalMs: 60_000, sendTypingAction: () => action.promise });
+  try {
+    await flushMicrotasks();
+    // A native deadline must release the waiter even if the request never finishes.
+    // A stalled event loop can dispatch overdue timers together, so compare their order.
+    const nativeWait = typing.waitForIdle(1);
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([nativeWait, new Promise<never>((_, reject) => {
+        guard = setTimeout(() => reject(new Error("Typing drain missed its deadline")), 100);
+      })]);
+    } finally { clearTimeout(guard); }
 
-  await typing.waitForIdle(1);
-
-  assert.ok(Date.now() - startedAt < 100);
-  assert.equal(typing.stop(), true);
+    // Timing out a waiter must not mark the action idle or ignore the next caller's bound.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let settled = false;
+    const next = typing.waitForIdle(10).then(() => { settled = true; });
+    t.mock.timers.tick(9);
+    await flushMicrotasks();
+    assert.equal(settled, false);
+    t.mock.timers.tick(1);
+    await flushMicrotasks();
+    assert.equal(settled, true);
+    await next;
+  } finally {
+    action.resolve();
+    assert.equal(typing.stop(), true);
+  }
 });
 
 /** Folds events through the pure typing transition, keeping every effect and the last call result. */
