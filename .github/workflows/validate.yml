@@ -26,11 +26,15 @@ jobs:
           - os: macos-26-intel
             suite: domains
             shard: 0
-            shardName: ", domains 1/2"
+            shardName: ", domains 1/3"
           - os: macos-26-intel
             suite: domains
             shard: 1
-            shardName: ", domains 2/2"
+            shardName: ", domains 2/3"
+          - os: macos-26-intel
+            suite: domains
+            shard: 2
+            shardName: ", domains 3/3"
           - os: ubuntu-latest
             suite: integration
             integrationShard: 0

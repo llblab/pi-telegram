@@ -598,8 +598,8 @@ export interface TelegramInboundRouteRuntimeDeps<
     typeof PromptTemplates.getTelegramPromptTemplateCommands
   >[0];
   downloadFile: Media.DownloadTelegramMessageFilesDeps["downloadFile"];
-  captureFollowerDownloadAuthority?: () => (() => void) | undefined;
-  getDownloadFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;
+  captureFollowerRegistrationAuthority?: () => (() => void) | undefined;
+  getRegisteredFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;
   resolveTimeLine?: (chatId: number) => string | null;
   getThinkingLevel: () => Model.ThinkingLevel;
   setThinkingLevel: (level: Model.ThinkingLevel) => void;
@@ -2186,7 +2186,7 @@ export function createTelegramInboundRouteRuntime<
     captureUnavailable(messages) {
       const first = messages[0];
       const epoch = deps.getCurrentLeaderEpoch?.();
-      const follower = epoch === undefined ? deps.captureFollowerDownloadAuthority?.() : undefined;
+      const follower = epoch === undefined ? deps.captureFollowerRegistrationAuthority?.() : undefined;
       if (!first || (epoch === undefined && !follower) || !messages.every(message =>
         message.chat?.type === "private" && message.chat.id > 0 && message.chat.id === first.chat.id &&
         message.message_thread_id === first.message_thread_id && Number.isSafeInteger(message.message_id) &&
@@ -2201,7 +2201,7 @@ export function createTelegramInboundRouteRuntime<
       const assertCurrent = () => {
         follower?.();
         if (epoch !== deps.getCurrentLeaderEpoch?.() || follower && (target.threadId === undefined ||
-            !isDeepStrictEqual(deps.getDownloadFollowerTarget?.(), target))) throw new TelegramApi.TelegramApiAuthorityError(false);
+            !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))) throw new TelegramApi.TelegramApiAuthorityError(false);
       };
       return { assertCurrent, classify(file, error, reply, exhausted) {
         if (!file.source || file.source.scope !== undefined ||
@@ -3547,11 +3547,20 @@ export function createTelegramInboundRouteRuntime<
           );
         });
         if (existing) {
-          const isLeaderTopic =
-            (instanceId && existing.instanceId === instanceId) ||
-            (!!leaderProfileKey && existing.profileKey === leaderProfileKey);
-          if (existing.status === "active" && isLeaderTopic) {
-            if (typeof existing.rerouteConfirmedAtMs !== "number") {
+          const localInstance = !!instanceId && existing.instanceId === instanceId;
+          const localTopic = localInstance || (!!leaderProfileKey && existing.profileKey === leaderProfileKey);
+          if (existing.status === "active" && localTopic) {
+            if (typeof existing.rerouteConfirmedAtMs !== "number" &&
+                deps.getCurrentLeaderEpoch && deps.getCurrentLeaderEpoch() === undefined) {
+              // Only the leader can publish Workspace confirmations. Never dirty the
+              // follower's projection before a refused write, even on a same-cwd match.
+              const registration = deps.captureFollowerRegistrationAuthority?.();
+              if (!localInstance || !registration || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))
+                throw new TelegramApi.TelegramApiAuthorityError(false);
+              registration();
+              if (deps.getCurrentLeaderEpoch() !== undefined) throw new TelegramApi.TelegramApiAuthorityError(false);
+              assertExecutionCurrent();
+            } else if (typeof existing.rerouteConfirmedAtMs !== "number") {
               const nowMs = Date.now();
               deps.threadStore.upsert({
                 ...existing,

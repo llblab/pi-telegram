@@ -140,8 +140,8 @@ export interface RouteHarnessOptions {
   getTargetOwnership?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["getTargetOwnership"];
   getMessageOwnership?: Routing.TelegramInboundRouteRuntimeDeps<TestMessage, TestCallbackQuery, TestContext, TestModel>["getMessageOwnership"];
   getCurrentLeaderEpoch?: () => number | string | undefined;
-  captureFollowerDownloadAuthority?: () => (() => void) | undefined;
-  getDownloadFollowerTarget?: () => { chatId: number; threadId?: number } | undefined;
+  captureFollowerRegistrationAuthority?: () => (() => void) | undefined;
+  getRegisteredFollowerTarget?: () => { chatId: number; threadId?: number } | undefined;
   getAdmissionJournalBinding?: () => string | undefined;
   isContextActive?: (ctx: TestContext) => boolean;
   setCurrentLeaderIdentity?: Routing.TelegramInboundRouteRuntimeDeps<
@@ -290,8 +290,8 @@ export function createRouteHarness(options: RouteHarnessOptions = {}) {
     getDisplayTitle: options.getDisplayTitle,
     getLocalThreadLabelForTarget: options.getLocalThreadLabelForTarget,
     getCurrentLeaderEpoch: options.getCurrentLeaderEpoch,
-    captureFollowerDownloadAuthority: options.captureFollowerDownloadAuthority,
-    getDownloadFollowerTarget: options.getDownloadFollowerTarget,
+    captureFollowerRegistrationAuthority: options.captureFollowerRegistrationAuthority,
+    getRegisteredFollowerTarget: options.getRegisteredFollowerTarget,
     setCurrentLeaderIdentity: options.setCurrentLeaderIdentity,
     bridgeRuntime,
     activeTurnRuntime,

@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+## 0.70.0: Testing Architecture
+
+- `Threads`: The first message in an active follower Thread no longer incurs a needless retry from attempting a leader-only Workspace write. A missing or mismatched registration still prevents first delivery.
+- `Commands`: Use `/start` to open the Telegram menu. The retired `/status` name stays reserved so an old shortcut cannot trigger a companion command, prompt template or model turn. Local `/telegram-status` and menu status providers are unchanged.
+- `Integration`: SDK question and follower first-send scenarios use a shared singleton-input setup. They still exercise asynchronous grouping, queue admission, native IPC and independent process shutdown without waiting for a second message that cannot arrive. Separate scenarios exercise real grouping and ACK deadlines.
+- `Testing`: Busy-menu ordering now checks actual queue admission independently of cold SDK startup. OS-process timeouts report the last confirmed operation and pending commands. Domain CI reports file progress and the first failing line separately from native results. Cleanup tests drive retry clocks separately from native timer checks, and Intel CI runs routing apart from the other domains.
+
 ## 0.69.0: Resilient Attachments
 
 - `Attachments`: Pi receives the available files, text and a short reason for each unavailable download, even for a single file without a caption. Private albums, replies and addressed group messages preserve useful input on size or invalid ID errors. Registered followers can receive typed download failures from the leader. Addresses #429.

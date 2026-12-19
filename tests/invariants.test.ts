@@ -410,15 +410,15 @@ test("CI shards cover every domain file exactly once without widening deadlines"
   assert.deepEqual(list("0", "process"), [realProcess]);
   assert.deepEqual(list("1", "process"), []);
   const first = list("0", "domains"), second = list("1", "domains");
-  assert.ok(first.length > 0 && second.length > 0);
-  assert.ok(Math.abs(first.length - second.length) <= 1);
-  const all = [...list("0", "process"), ...first, ...second];
+  assert.ok(first.length > 0);
+  assert.deepEqual(second, ["tests/routing.test.ts"], "Keep routing isolated from the process and remaining domain tests");
+  const all = [...list("0", "process"), ...first, ...second, ...list("2", "domains")];
   assert.equal(new Set(all).size, all.length, "Shards cannot overlap");
   assert.deepEqual(all.sort(), inventory.filter(name => name !== "tests/integration.test.ts"), "No domain file can disappear from macOS CI");
   assert.deepEqual(list("all", "domains").sort(), inventory.filter(name => name !== "tests/integration.test.ts"));
   assert.deepEqual(list("0", "domains"), first, "Selection is deterministic");
   assert.deepEqual(Array.from(validateWorkflowSource.matchAll(/- os: macos-26-intel\s+suite: domains\s+shard: (\d+)/g),
-    (match) => Number(match[1])), [0, 1]);
+    (match) => Number(match[1])), [0, 1, 2]);
   for (const os of ["ubuntu-latest", "windows-latest", "macos-26-intel"]) {
     const count = os === "windows-latest" ? 4 : 8;
     const matrix = new RegExp(`- os: ${os}\\s+suite: integration\\s+integrationShard: (\\d+)\\s+integrationCount: (\\d+)\\s+shardName: ", integration ([^"\\n]+)"`, "g");
@@ -434,7 +434,7 @@ test("CI shards cover every domain file exactly once without widening deadlines"
   assert.match(validateWorkflowSource, /run: node scripts\/run-ci-tests\.mjs domains \$\{\{ matrix\.shard \}\}/);
   assert.match(validateWorkflowSource, /run: node scripts\/run-ci-tests\.mjs integration \$\{\{ matrix\.integrationShard \}\}\/\$\{\{ matrix\.integrationCount \}\}/);
   assert.match(readFileSync(runner, "utf8"), /\? 4 : 1/);
-  for (const args of [["domains", "2"], ["unknown", "0"], ["process", "0", "extra"], ["integration", "4"],
+  for (const args of [["domains", "3"], ["unknown", "0"], ["process", "0", "extra"], ["integration", "4"],
     ["integration", "8/8"], ["integration", "4/4"], ["integration", "0/6"], ["integration", "00/8"], ["integration", "16/16"]])
     assert.throws(() => execFileSync(process.execPath, [runner, ...args], { stdio: "pipe" }));
 });
@@ -492,13 +492,29 @@ test("CI runner forwards the exact shard to its native child without inherited f
     assert.ifError(empty.error); assert.equal(empty.signal, null); assert.equal(empty.status, 0, empty.stdout + empty.stderr);
     assert.equal(empty.stdout.includes("::notice title=CI native progress::"), false, "File-only TAP success is not a semantic test progress witness");
     await rm(join(root, "scripts", "ci-test-progress.mjs"));
+    await writeFile(join(root, "scripts", "ci-domain-progress.mjs"), readFileSync(join(PROJECT_ROOT, "scripts", "ci-domain-progress.mjs")));
     for (const [phase, argument] of [["process", "0"], ["domains", "all"]] as const) {
       const nonIntegration = spawnSync(process.execPath, [join(root, "scripts", "run-ci-tests.mjs"), phase, argument],
         { cwd: root, env: { ...process.env, GITHUB_ACTIONS: "true", NODE_TEST_CONTEXT: undefined }, encoding: "utf8", timeout: 10000 });
       assert.ifError(nonIntegration.error); assert.equal(nonIntegration.signal, null);
       assert.equal(nonIntegration.status, 0, nonIntegration.stdout + nonIntegration.stderr);
-      assert.equal(nonIntegration.stdout.includes("::notice title=CI native progress::"), false, "Other CI phases must not even load the progress reporter");
+      assert.equal(nonIntegration.stdout.includes("::notice title=CI native progress::"), false, "Other CI phases must not load integration progress");
+      assert.equal(nonIntegration.stderr.includes("ci-domain:"), phase === "domains");
     }
+    await writeFile(join(root, "tests", "routing.test.ts"), [
+      'import test from "node:test";',
+      'for (const name of ["private-one", "private-two"]) test(name, () => { throw new Error("private-body"); });',
+    ].join("\n"));
+    const failed = spawnSync(process.execPath, [join(root, "scripts", "run-ci-tests.mjs"), "domains", "1"],
+      { cwd: root, env: { ...process.env, GITHUB_ACTIONS: "true", NODE_TEST_CONTEXT: undefined }, encoding: "utf8", timeout: 10000 });
+    assert.ifError(failed.error); assert.equal(failed.status, 1);
+    assert.match(failed.stdout, /private-body/u, "Native failure details remain available");
+    const records = failed.stderr.split(/\r?\n/u).filter(line => line.startsWith("ci-domain:"));
+    assert.doesNotMatch(records.join(""), /private-|pi-telegram-ci-spec/u);
+    const rows = records.map(line => JSON.parse(line.slice("ci-domain:".length)));
+    assert.deepEqual(rows.map(row => row.phase), ["dequeued", "first-failure", "summary", "file-complete"]);
+    assert.ok(rows.every(row => row.file === "routing.test.ts"));
+    assert.equal(rows[1].line, 2); assert.equal(rows[3].passed, false); assert.ok(rows[3].ms >= 0);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

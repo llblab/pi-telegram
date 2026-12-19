@@ -11,11 +11,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const [phase, shard, mode, ...extra] = process.argv.slice(2);
 const integrationShard = /^[0-3]$/u.test(shard ?? "") ? `${shard}/4` : shard;
 const integrationMatch = /^(0|[1-9]\d?)\/(4|8|16)$/u.exec(integrationShard ?? "");
-if (!(["domains"].includes(phase) && ["all", "0", "1"].includes(shard) ||
+if (!(["domains"].includes(phase) && ["all", "0", "1", "2"].includes(shard) ||
       phase === "process" && ["0", "1"].includes(shard) ||
       phase === "integration" && integrationMatch && Number(integrationMatch[1]) < Number(integrationMatch[2])) ||
     (mode !== undefined && mode !== "--list") || extra.length) {
-  throw new Error("Usage: run-ci-tests.mjs <domains all|0|1 | process 0|1 | integration 0|1|2|3|index/4|index/8|index/16> [--list]");
+  throw new Error("Usage: run-ci-tests.mjs <domains all|0|1|2 | process 0|1 | integration 0|1|2|3|index/4|index/8|index/16> [--list]");
 }
 const root = fileURLToPath(new URL("..", import.meta.url));
 const entries = readdirSync(join(root, "tests"), { withFileTypes: true }).filter(entry => entry.name.endsWith(".test.ts"));
@@ -26,7 +26,9 @@ if (![integrationTest, processTest].every(name => names.includes(name))) throw n
 const files = (phase === "integration" ? [integrationTest]
   : phase === "process" ? shard === "0" ? [processTest] : []
   : shard === "all" ? names.filter(name => name !== integrationTest)
-  : names.filter(name => name !== integrationTest && name !== processTest).filter((_, index) => index % 2 === Number(shard)))
+  : shard === "1" ? names.filter(name => name === "routing.test.ts")
+  : names.filter(name => ![integrationTest, processTest, "routing.test.ts"].includes(name))
+      .filter((_, index) => index % 2 === (shard === "0" ? 0 : 1)))
   .map(name => `tests/${name}`);
 if (mode === "--list") console.log(JSON.stringify(files));
 else if (files.length) {
@@ -36,10 +38,11 @@ else if (files.length) {
   if (phase === "integration") env.PI_TELEGRAM_INTEGRATION_SHARD = integrationShard;
   console.log(`CI ${phase} ${shard}: ${files.length} test file(s)`);
   const reporters = [`--test-reporter=${phase === "integration" ? "tap" : phase === "process" ? "spec" : "dot"}`];
-  if (phase === "integration" && env.GITHUB_ACTIONS === "true") {
-    // Keep the original TAP on stdout; GitHub consumes the separate bounded notice records there too.
-    reporters.push("--test-reporter-destination=stdout", `--test-reporter=${pathToFileURL(join(root, "scripts", "ci-test-progress.mjs")).href}`,
-      "--test-reporter-destination=stdout");
+  if (env.GITHUB_ACTIONS === "true" && phase !== "process") {
+    // Keep native output intact; only integration emits GitHub notices alongside TAP.
+    const progress = phase === "integration" ? "ci-test-progress.mjs" : "ci-domain-progress.mjs";
+    reporters.push("--test-reporter-destination=stdout", `--test-reporter=${pathToFileURL(join(root, "scripts", progress)).href}`,
+      `--test-reporter-destination=${phase === "integration" ? "stdout" : "stderr"}`);
   }
   const result = spawnSync(process.execPath, [
     "--experimental-strip-types", "--import", "./tests/fixtures/canonical-tmpdir.ts",

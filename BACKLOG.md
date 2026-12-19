@@ -2,6 +2,11 @@
 
 _This file owns unresolved project work only. Completed behavior belongs in `CHANGELOG.md`; durable contracts belong in `AGENTS.md` and `/docs`._
 
+## 0.70 — Testing architecture and command simplification
+
+- [ ] Compare the revised SDK and busy-menu fixtures against isolated and loaded Intel macOS baselines. Match source/compiled and rendering cases by name; report total test time and the slowest integration shard separately. Preserve evidence of any startup, cancellation, missing-ACK or shutdown failures rather than rerunning unchanged inputs for green.
+- [ ] Confirm the routing-only Intel shard against the remaining domains plus isolated process tests on representative macOS Intel runners. Compare test-step durations separately from setup and scheduling; local Linux timings alone do not establish the hosted balance.
+
 ## Current direction — Pre-1.0 simplification (convergence)
 
 **Goal:** Reduce implementation weight and cognitive load before 1.0 while keeping the user/operator contract unchanged; improvements to behavior only after explicit operator agreement. Starting baseline: `lib/` 123k lines, tests 162k, docs 10k; literal duplication ≈0.2%, so weight is structural: seven factory closures hold ≈25k lines (`routing` 8.4k, `threads` target store 4.7k, `updates` worker 3.9k, `journal` store 3.8k, `delivery` 1.5k, button store 1.5k, command handler 1.3k), plus parallel/retired subsystems.

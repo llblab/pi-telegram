@@ -311,7 +311,7 @@ for (const mode of ["direct", "retained-generic", "receiver-disabled", "receiver
         hasAuthority: () => true, isContextCurrent: value => value === ctx, async executeUpdate() { executes++; return { kind: "complete" }; } }); } });
     let targetCalls = 0;
     const peer = createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => lifecycle, async applyTarget() { targetCalls++; throw new Error("Native target must not be touched"); } });
-    const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "selected-menu-delivery-v1", "live-thread-rebind-command-set-v1"];
+    const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-thread-rebind-command-set-v1"];
     const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: mode === "receiver-missing-cap" ? caps.slice(0, -1) : caps });
     const socketPath = getTelegramBusFollowerSocketPath(dir, "status-refusal");
     const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId: "recipient", getAuthSecret: () => "secret",
@@ -321,8 +321,8 @@ for (const mode of ["direct", "retained-generic", "receiver-disabled", "receiver
       handleLiveRebindSave(envelope, context, current) { handles++; return peer.save(envelope, context, current); },
       durableAdmission: { async admit() { assert.fail("Selected status cannot enter ordinary admission"); } } });
     const envelope = { kind: "leader.prepareLiveRebind" as const, requestId: "status", auth: "secret", operationId: "status", recipientInstanceId: "recipient",
-      recipientSessionId: "session", recipientRegistrationGeneration: "registration", recipientBindingKey: key, updates: [{ update_id: 100, message: { text: "/status" } }],
-      selectedCommand: { name: "status" as const, target: { chatId: 7, threadId: 42 } }, sentAtMs: 1000 };
+      recipientSessionId: "session", recipientRegistrationGeneration: "registration", recipientBindingKey: key, updates: [{ update_id: 100, message: { text: "/start" } }],
+      selectedCommand: { name: "start" as const, target: { chatId: 7, threadId: 42 } }, sentAtMs: 1000 };
     try {
       await lifecycle.onSessionStart(ctx); await worker.waitForDrain();
       if (["retained-generic", "apply-generic", "release-generic"].includes(mode)) peer.save({ ...envelope, selectedCommand: undefined, operationId: "generic", updates: [{ update_id: 101 }] }, ctx, () => true);

@@ -7400,6 +7400,15 @@ test("Artifact settled native socket ledger retains neither wire bodies nor raw 
   assert.equal(result.code, 0, result.stdout + result.stderr); assert.match(result.stdout, /artifact-ledger-nonretention-pass:8-success:4-observer-failure/u);
 }, 25000);
 
+// Child setup for one isolated input, not a split-message timing witness. Install before
+// root import so both artifacts keep native async grouping, routing and queue admission.
+const singletonAppInputSetup = `
+  const groupsUrl = new URL(base + "text-groups" + suffix, import.meta.url), groups = await import(groupsUrl.href);
+  mock.module(groupsUrl.href, { namedExports: { ...groups, createTelegramTextGroupController(options) {
+    return groups.createTelegramTextGroupController({ ...options, debounceMs: 0 });
+  } } });
+`;
+
 for (const source of [true, false]) for (const threaded of [false, true]) for (const [callbackKind, rich] of [["independent", false], ["read-only", false], ["read-only", true], ["state-written", false], ["pure", false], ["queued", true], ["deferred", false], ["conditional", true], ["lost-sdk", false], ["second-sdk", true], ["retained", true], ["partial-retained", true], ["retained-lost-sdk", true], ["retained-text", false], ["retained-text-mixed", false], ...(["timed-direct", "timed-direct-legacy", "timed-direct-proxy", "timed-direct-sdk-loss", "timed-direct-no-bot", "timed-direct-wrong-bot", "timed-direct-pure", "timed-direct-child-legacy", "timed-direct-child-bot", "timed-direct-child-thread", "timed-direct-parent-loss", "timed-direct-later"] as const).flatMap(kind => [[kind, false], [kind, true]] as const), ["app-coheads", false], ["app-coheads", true]] as const)
 test(`Production question root uses original SDK binding at birth, not ACK (${source ? "source" : "compiled"}/${threaded}/${callbackKind}/rich=${rich})`, async () => {
   const result = await runNodeEval(`
@@ -7536,6 +7545,7 @@ test(`Production question root uses original SDK binding at birth, not ACK (${so
     const Delivery = await import(base + "delivery" + suffix);
     phase("app-binding-import");
     const NativeApps = await import(base + "generative-apps" + suffix);
+    ${singletonAppInputSetup}
     phase("root-import");
     const { default: extension } = await import(base + "extension" + suffix);
     phase("import-complete");
@@ -8276,6 +8286,7 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
       }
       return bindings.createTelegramGenerativeAppBoundButtonActionInvoker(options);
     } } });
+    if (isApp) { ${singletonAppInputSetup} }
     phase("root-import-entered");
     const Delivery = await import(deliveryUrl.href), Api = await import(base + "telegram-api" + suffix), { default: extension } = await import(base + "extension" + suffix);
     phase("import-complete");
@@ -8404,7 +8415,9 @@ test(`Production follower SDK first-send refuses foreign native carrier before o
         if (!foreign && !replaceReceiver) {
           if (isApp) {
             ingress.resolve([{ update_id: 100, message: { message_id: 900, message_thread_id: 44, chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: "Native remote app input" } }]);
-            await dispatched.promise; await follower.handlers.get("agent_start")({}, followerCtx);
+            await dispatched.promise;
+            assert.equal(modelDispatches, 1, "The original app input must reach the follower exactly once");
+            await follower.handlers.get("agent_start")({}, followerCtx);
             phase("agent-started");
             const output = (ordinaryRefresh ? 'Remote coordinated question-free dashboard' : '<!-- telegram_confirm "Remote coordinated question app" --><!-- telegram_confirm "Remote coordinated question peer" -->') +
               (mixedApp ? feedbackFlow ? '<!-- telegram_button {Inspect|remote::inspect} -->' : '<!-- telegram_button {➕ Increment|remote::increment} -->' : '');
@@ -11005,7 +11018,7 @@ test(`Production Root Restore chooser separates native source ACK from issued me
   assert.equal(result.code, 0, result.stdout + result.stderr); assert.match(result.stdout, /actual-root-producer-pass/u);
 }, 20000);
 
-for (const peer of ["legacy", "unpublished", "capable", "status", "abort", "stop", "next", "continue"] as const) test(`Production follower root advertises unified live-rebind capabilities but preserves recipient gates (${peer})`, async () => {
+for (const peer of ["legacy", "unpublished", "capable", "start", "status", "abort", "stop", "next", "continue"] as const) test(`Production follower root advertises unified live-rebind capabilities but preserves recipient gates (${peer})`, async () => {
   const extension = await getRuntimeTelegramExtension(), previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pt-live-ports-")));
   const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "prepared-peer", capabilities: [...REGISTRATION_CAPABILITIES,
@@ -11014,7 +11027,7 @@ for (const peer of ["legacy", "unpublished", "capable", "status", "abort", "stop
     Bus.TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER,
     ...(peer !== "legacy" ? [Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
       Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET,
-      Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] : [])] });
+      Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES] : [])] });
   const leaderSocket = Bus.getTelegramBusFollowerSocketPath("fixture-leader", agentDir);
   let leaderChild: ReturnType<typeof spawn> | undefined, leaderExit: Promise<number | null> | undefined;
   const registry = Bus.createTelegramBusFollowerRegistry(), { handlers, commands, pi } = createRuntimePiHarness({
@@ -11095,7 +11108,8 @@ for (const peer of ["legacy", "unpublished", "capable", "status", "abort", "stop
     const follower = registry.list()[0]; assert.ok(follower?.busSocketPath && follower.profileKey && follower.sessionId && follower.registrationGeneration,
       notices.join("\n") + "\n" + await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8"));
     for (const cap of [Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
-      Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET, Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY]) {
+      Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET, Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
+      Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES]) {
       assert.equal(Bus.hasTelegramBusCapability(follower.protocol, cap), true, "The actual production registration advertises the unified channel");
     }
     const path = Paths.resolveTelegramSessionJournalPath(follower.sessionId, follower.profileKey, agentDir);
@@ -11104,7 +11118,7 @@ for (const peer of ["legacy", "unpublished", "capable", "status", "abort", "stop
     const journal = Journal.createTelegramUpdateJournalStore({ path, profileName: "default",
       botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:prepared-ports", botId: 123 }) });
     const before = journal.read();
-    const selectedCommand = peer === "legacy" || peer === "capable" ? undefined : { name: peer === "unpublished" ? "status" : peer, target: { chatId: 77, threadId: 42 } };
+    const selectedCommand = peer === "legacy" || peer === "capable" ? undefined : { name: peer === "unpublished" ? "start" : peer, target: { chatId: 77, threadId: 42 } };
     const envelope = { requestId: "activated-save", auth: "fixture-secret", recipientInstanceId: follower.instanceId,
       recipientRegistrationGeneration: follower.registrationGeneration, recipientSessionId: follower.sessionId,
       recipientBindingKey: bindingKey, operationId: "unprepared-operation", sentAtMs: 1, ...(selectedCommand ? { selectedCommand } : {}) };
@@ -11117,6 +11131,11 @@ for (const peer of ["legacy", "unpublished", "capable", "status", "abort", "stop
           : kind === "leader.applyLiveRebind" ? { kind, mode: "apply", sourceUpdateIds: [100] }
             : { kind, mode: "release", sourceUpdateIds: [100] }) } });
       assert.equal(ack?.kind, "bus.ack");
+      if (peer === "status") {
+        assert.equal(ack.ok, false, "A negotiated peer cannot prepare the retired command");
+        assert.match(ack.message ?? "", /preparation owner is unavailable/iu);
+        break;
+      }
       const saved = peer !== "legacy" && peer !== "unpublished" && kind === "leader.prepareLiveRebind";
       assert.equal(ack?.kind === "bus.ack" && ack.ok, saved, JSON.stringify(ack));
       if (peer === "unpublished" && kind === "leader.prepareLiveRebind") {
@@ -11133,7 +11152,7 @@ for (const peer of ["legacy", "unpublished", "capable", "status", "abort", "stop
         assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [100], "A negotiated production save retains its genuine held original");
       }
     }
-    if (peer === "legacy" || peer === "unpublished") assert.deepEqual(journal.read(), before, "Negotiation and published binding authority are both required to append");
+    if (peer === "legacy" || peer === "unpublished" || peer === "status") assert.deepEqual(journal.read(), before, "Append requires negotiation, published binding authority and a supported command");
     else assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [100], "Unprepared apply/release cannot consume the saved source");
     assert.deepEqual(registry.get(follower.instanceId)?.target, follower.target);
   } finally {
@@ -12663,14 +12682,20 @@ function launchProductionRootFixture<TStats extends { pid: number }>(role: strin
   const child = spawn(process.execPath, ["--experimental-strip-types", "--experimental-test-module-mocks", "--input-type=module"], { stdio: ["pipe", "pipe", "pipe", "ipc"] });
   assert.ok(child.stdin && child.stdout && child.stderr);
   let sequence = 0, stdout = "", stderr = "", closed = false, failure: Error | undefined, checkpoint = "module-linking";
-  const pending = new Map<number, { resolve: (value: TStats) => void; reject: (error: Error) => void }>();
+  const pending = new Map<number, { command: string; since: number; resolve: (value: TStats) => void; reject: (error: Error) => void }>();
+  let lastAck = "none", lastAckAt = launchedAt;
   const fail = (error: Error) => {
     failure ??= error;
     for (const waiter of pending.values()) waiter.reject(failure);
     pending.clear();
   };
-  const ready = new Promise<TStats>((resolve, reject) => { pending.set(0, { resolve, reject }); });
-  const deadline = (phase: string) => { fail(new Error(`OS-root ${phase} (${role}; checkpoint=${checkpoint}): ${stderr}`)); child.kill("SIGKILL"); };
+  const ready = new Promise<TStats>((resolve, reject) => { pending.set(0, { command: "ready", since: launchedAt, resolve, reject }); });
+  const deadline = (phase: string) => {
+    const now = readClock();
+    const waiting = [...pending.values()].slice(0, 4).map(({ command, since }) => `${command}:${Math.round(now - since)}ms`);
+    fail(new Error(`OS-root ${phase} (${role}; checkpoint=${checkpoint}) lastAck=${lastAck}:${Math.round(now - lastAckAt)}ms pending=${waiting.join(",") || "none"}: ${stderr}`));
+    child.kill("SIGKILL");
+  };
   let timer = setTimeout(() => deadline("startup timeout"), 10000);
   const total = setTimeout(() => deadline("total bound"), 10000 + executionMs);
   child.stderr.on("data", chunk => { stderr += String(chunk); });
@@ -12690,6 +12715,7 @@ function launchProductionRootFixture<TStats extends { pid: number }>(role: strin
       clearTimeout(timer); timer = setTimeout(() => deadline("execution/drain timeout"), executionMs);
     }
     const waiter = pending.get(message.id); pending.delete(message.id);
+    if (waiter && !message.error) { lastAck = waiter.command; lastAckAt = readClock(); }
     if (message.error) waiter?.reject(new Error(message.error)); else waiter?.resolve(message.result);
   });
   child.on("error", fail); child.stdin.on("error", fail);
@@ -12706,7 +12732,7 @@ function launchProductionRootFixture<TStats extends { pid: number }>(role: strin
   child.stdin.end(`process.send?.({ fixtureCheckpoint: "static-imports-complete", pid: process.pid });\n${source}`);
   const request = (command: string) => new Promise<TStats>((resolve, reject) => {
     if (closed || failure) { reject(failure ?? new Error("OS root already closed")); return; }
-    const id = ++sequence; pending.set(id, { resolve, reject }); child.send({ id, command });
+    const id = ++sequence; pending.set(id, { command, since: readClock(), resolve, reject }); child.send({ id, command });
   });
   return { pid: child.pid, ready, request, waitForExit: () => completion,
     diagnostics: () => ({ role, pid: child.pid, launchOrdinal, readyOrdinal, checkpoint, checkpoints: checkpoints.map(row => ({ ...row })), closed, stdout, stderr, firstFailure: failure?.message }),
@@ -12728,7 +12754,7 @@ test("OS-root fixture retains its first deadline failure through native close", 
   assert.equal((await fixture.ready).pid, fixture.pid, "A diagnostic checkpoint cannot acknowledge readiness");
   const first = await fixture.request("hold").then(() => undefined, error => error);
   assert.ok(first instanceof Error);
-  assert.match(first.message, /OS-root execution\/drain timeout \(deadline-control; checkpoint=static-imports-complete\)/u);
+  assert.match(first.message, /OS-root execution\/drain timeout \(deadline-control; checkpoint=static-imports-complete\) lastAck=ready:\d+ms pending=hold:\d+ms/u);
   await assert.rejects(fixture.request("progress"), error => error === first, "Observation after native expiry cannot issue more work or replace the first failure");
   await assert.rejects(fixture.stop(), error => error === first, "Native close must not replace the exact first deadline failure");
   const retained = fixture.diagnostics();
@@ -12950,6 +12976,7 @@ test(witness === "original-ack"
     const payloads: Array<{ method: string; payload: Record<string, unknown>; messageId: number }> = [];
     const messageThreads = new Map<number, number>(), incoming: unknown[] = [], deletions: unknown[] = [];
     let polls = 0, creations = 0, menus = 0, menuReturned = 0, nextMessage = 500, stopped = false;
+    let menuAtIssue: { threadId: unknown; deletions: unknown[]; requests: number } | undefined;
     let nextCallbackUpdateId = 101;
     const restoreAnswers: string[] = [];
     let deliver: (() => void) | undefined, releaseMenu!: () => void;
@@ -12973,8 +13000,8 @@ test(witness === "original-ack"
         if (typeof payload.message_thread_id === "number") messageThreads.set(messageId, payload.message_thread_id);
         payloads.push({ method: method!, payload, messageId });
         if (JSON.stringify(payload).includes("menu:model")) {
-          assert.equal(payload.message_thread_id, 103); assert.deepEqual(deletions, [102]);
-          assert.equal(menuRequests.length, 1, "The held HTTP comes from the actual selected-menu follower RPC");
+          // Assert the issue-time snapshot in the parent: fetch exceptions become ambiguous transport failures.
+          menuAtIssue = { threadId: payload.message_thread_id, deletions: [...deletions], requests: menuRequests.length };
           menus++; await menuHold; menuReturned++;
         }
         return createRuntimeTelegramApiResponse({ message_id: messageId, chat: { id: 77, type: "private" }, message_thread_id: messageThreads.get(messageId) });
@@ -13005,7 +13032,7 @@ test(witness === "original-ack"
     let statsCalls = 0, prematureAckProgressReads = 0;
     const progress = () => {
       if (originalPlan && sourceRemovals === 0) prematureAckProgressReads++;
-      return { pid: process.pid, menus, menuReturned, sourceRemovals, sourceAck: completion(),
+      return { pid: process.pid, menus, menuReturned, menuAtIssue, menuTrace, sourceRemovals, sourceAck: completion(),
         publicationPending: publication?.hasPending(), restoreButton: !!button("rerouterestore:"), followerButton: !!button("reroutenew:", 102), restoreAnswers };
     };
     const stats = () => {
@@ -13071,6 +13098,7 @@ test(witness === "original-ack"
     threads: { automaticCleanup: false } }), { mode: 0o600 });
   type Stats = { pid: number; lockState?: { kind: string; pid?: number }; polls?: number; creations?: number; menus?: number; menuReturned?: number;
     sourceRemovals?: number; sourceBinding?: string; sourceDigest?: Journal.TelegramUpdateJournalEntryDigest; durableCompletion?: unknown;
+    menuAtIssue?: { threadId: unknown; deletions: unknown[]; requests: number };
     sourceAck?: Updates.TelegramDeferredSourceEvidence; preparedSource?: Updates.TelegramDeferredSourceEvidence; journalBindingKey?: string; originalPending?: boolean; publicationPending?: boolean; publicationUnconfirmed?: boolean;
     viewRows?: Threads.TelegramWorkspaceLiveRebindIntent[]; legacyRows?: []; missedLiveSamples?: number; restoreAnswers?: string[];
     registrationPids?: number[]; menuRequests?: Array<{ instanceId: string; operationId: string }>;
@@ -13123,6 +13151,8 @@ test(witness === "original-ack"
     for (;;) {
       t.signal.throwIfAborted();
       const donor = await leader.request("progress");
+      assert.ok(!donor.menuTrace?.some(row => row.phase === "server-reply" || row.phase === "server-error"), "Selected-menu RPC settled before HTTP release");
+      if (donor.menus === 1) assert.deepEqual(donor.menuAtIssue, { threadId: 103, deletions: [102], requests: 1 });
       if (donor.menus === 1 && donor.sourceRemovals === 1) {
         const recipient = await follower.request("progress");
         if (recipient.sourceAck && recipient.publicationPending === true) { t.signal.throwIfAborted(); break; }
@@ -13351,7 +13381,7 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
 
 for (const artifact of ["source", "compiled"] as const)
 for (const profile of [undefined, "work"] as const)
-for (const phase of ["early-threaded", "simultaneous-threaded", "early-classic", "cancel-before-ready-threaded", "cancel-before-ready-classic", "held-ack-threaded", "cancel-after-issue-threaded", "simultaneous-malformed-threaded", "simultaneous-invalid-workspace-threaded", "lost-ack-threaded", "held-receiver-threaded", "cancel-receiver-threaded", "silent-ack-timeout-threaded", "simultaneous-former-roles-threaded"] as const)
+for (const phase of ["early-threaded", "simultaneous-threaded", "early-classic", "cancel-before-ready-threaded", "cancel-before-ready-classic", "held-ack-threaded", "cancel-after-issue-threaded", "simultaneous-malformed-threaded", "simultaneous-invalid-workspace-threaded", "lost-ack-threaded", "held-receiver-threaded", "cancel-receiver-threaded", "silent-ack-timeout-threaded", "simultaneous-former-roles-threaded", "simultaneous-ambiguous-removal-threaded"] as const)
 test(`Production separate OS startup converges through original admission (${artifact}/${profile ?? "default"}/${phase})`, async () => {
   const childRun = async (role: "first" | "second" | "successor", agentDir: string) => {
     const checkpoint = (stage: string) => process.send?.({ fixtureCheckpoint: stage, pid: process.pid });
@@ -13673,6 +13703,7 @@ test(`Production separate OS startup converges through original admission (${art
   `, phase === "silent-ack-timeout-threaded" ? 45000 : 20000);
   const first = launch("first"), second = launch("second"), roots = [first, second];
   const connections: Promise<Stats>[] = [];
+  const formerRoleCleanup = phase === "simultaneous-former-roles-threaded" || phase === "simultaneous-ambiguous-removal-threaded";
   let formerRoleSuccessor: ReturnType<typeof launch> | undefined, formerRoleObservation: Stats | undefined;
   let originalOwner: Pick<Stats, "ownerPid" | "ownerEpoch"> | undefined;
   let issuedBinding: Pick<Stats, "target" | "bindingKey" | "slot"> | undefined;
@@ -13701,7 +13732,7 @@ test(`Production separate OS startup converges through original admission (${art
       await waitForAsyncCondition(async () => (await first.request("stats")).connectCalls === 1 && (await second.request("stats")).connectCalls === 1);
       const queued = [await first.request("stats"), await second.request("stats")];
       assert.ok(queued.every(row => !row.connectSettled && row.connectHandlerEntries === 0), "Both commands are admitted, but neither native handler has entered before the synchronized release");
-      if (phase !== "simultaneous-threaded" && phase !== "simultaneous-former-roles-threaded") {
+      if (phase !== "simultaneous-threaded" && !formerRoleCleanup) {
         const statePath = Paths.resolveTelegramStatePath(agentDir);
         await mkdir(dirname(statePath), { recursive: true });
         const damaged = phase === "simultaneous-malformed-threaded" ? "{ damaged-os-startup" : JSON.stringify({ version: 2, profiles: {
@@ -13872,7 +13903,7 @@ test(`Production separate OS startup converges through original admission (${art
       const sent = outputs.filter(row => row.text.includes(`os-startup-output-${role}`));
       assert.equal(sent.length, 1); assert.deepEqual(sent[0]!.target, states[index]!.target ?? { chatId: 77 });
     }
-    if (phase === "simultaneous-former-roles-threaded") {
+    if (formerRoleCleanup) {
       stage = "former-roles-native-exit";
       const formerTargets = [leader.target!.threadId!, follower.target!.threadId!];
       const oldLeader = leader.pid === first.pid ? first : second, oldFollower = follower.pid === first.pid ? first : second;
@@ -13919,7 +13950,7 @@ test(`Production separate OS startup converges through original admission (${art
         await waitForAsyncCondition(async () => (await inspect()).canInject);
         return (await successor.request(command)).updateId;
       };
-      for (const [index, target] of formerTargets.entries()) {
+      if (phase === "simultaneous-former-roles-threaded") for (const [index, target] of formerTargets.entries()) {
         stage = index === 0 ? "former-leader-last-cancel" : "former-follower-last-cancel";
         const firstId = await inject(`arrive:${target}`), secondId = await inject(`arrive:${target}`);
         await waitForAsyncCondition(async () => (await inspect()).choosers.filter(value => value.threadId === target).length === 2);
@@ -13943,28 +13974,30 @@ test(`Production separate OS startup converges through original admission (${art
         }
         assert.deepEqual(settled.target, retainedBinding, "A genuinely bound workspace tab is never the cleanup target");
       }
-      stage = "issued-removal-unconfirmed";
-      const unknownId = await inject("arrive:299");
-      await waitForAsyncCondition(async () => (await inspect()).choosers.some(value => value.threadId === 299));
-      const unknown = (await inspect()).choosers.find(value => value.threadId === 299)!;
-      const unknownCancel = await inject(`cancel:${unknown.messageId}`);
-      const warning = "Routing cancelled; Thread removal is unconfirmed and will not be retried.";
-      const debug = formerRoleObservation = await successor.request("debug");
-      assert.equal(debug.completedCancel, unknownCancel); assert.equal(debug.drainedCancel, unknownCancel);
-      assert.ok((await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8")).includes(warning));
-      assert.ok(debug.notices.at(-1)?.includes(warning), "The actual status surface reports the exceptional outcome");
-      assert.deepEqual(debug.deletedTargets, [...formerTargets, 299]);
-      assert.ok(debug.cleanupTargets.includes(299), "Ambiguous removal retains its one-shot frame");
-      const freshId = await inject("arrive:299");
-      await waitForAsyncCondition(async () => (await inspect()).choosers.filter(value => value.threadId === 299).length === 2);
-      const fresh = (await inspect()).choosers.filter(value => value.threadId === 299)[1]!;
-      const freshCancel = await inject(`cancel:${fresh.messageId}`), afterFresh = await inspect();
-      assert.equal(afterFresh.completedCancel, freshCancel); assert.equal(afterFresh.drainedCancel, freshCancel);
-      assert.equal(afterFresh.cancelled.at(-1), "Routing cancelled; tab removal unconfirmed");
-      assert.deepEqual(afterFresh.deletedTargets, [...formerTargets, 299], "A later Cancel does not reissue the old removal");
-      assert.equal(inspectAbandonment(unknownId)?.updateId, unknownId);
-      assert.equal(inspectAbandonment(freshId)?.updateId, freshId);
-    }
+      if (phase === "simultaneous-ambiguous-removal-threaded") {
+        stage = "issued-removal-unconfirmed";
+        const unknownId = await inject("arrive:299");
+        await waitForAsyncCondition(async () => (await inspect()).choosers.some(value => value.threadId === 299));
+        const unknown = (await inspect()).choosers.find(value => value.threadId === 299)!;
+        const unknownCancel = await inject(`cancel:${unknown.messageId}`);
+        const warning = "Routing cancelled; Thread removal is unconfirmed and will not be retried.";
+        const debug = formerRoleObservation = await successor.request("debug");
+        assert.equal(debug.completedCancel, unknownCancel); assert.equal(debug.drainedCancel, unknownCancel);
+        assert.ok((await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8")).includes(warning));
+        assert.ok(debug.notices.at(-1)?.includes(warning), "The actual status surface reports the exceptional outcome");
+        assert.deepEqual(debug.deletedTargets, [299]);
+        assert.ok(debug.cleanupTargets.includes(299), "Ambiguous removal retains its one-shot frame");
+        const freshId = await inject("arrive:299");
+        await waitForAsyncCondition(async () => (await inspect()).choosers.filter(value => value.threadId === 299).length === 2);
+        const fresh = (await inspect()).choosers.filter(value => value.threadId === 299)[1]!;
+        const freshCancel = await inject(`cancel:${fresh.messageId}`), afterFresh = await inspect();
+        assert.equal(afterFresh.completedCancel, freshCancel); assert.equal(afterFresh.drainedCancel, freshCancel);
+        assert.equal(afterFresh.cancelled.at(-1), "Routing cancelled; tab removal unconfirmed");
+        assert.deepEqual(afterFresh.deletedTargets, [299], "A later Cancel does not reissue the old removal");
+        assert.equal(inspectAbandonment(unknownId)?.updateId, unknownId);
+        assert.equal(inspectAbandonment(freshId)?.updateId, freshId);
+      }
+      }
   } catch (error) { failed = true; primaryFailure = error; throw error; }
   finally {
     const diagnosticFailures: PromiseRejectedResult[] = [];
@@ -19566,17 +19599,16 @@ test("Extension runtime clears queued follow-ups after a Telegram stop", async (
   }
 });
 
-test("Extension runtime handles immediate status before queued prompt after agent end", async () => {
+test("Extension runtime opens the /start menu while busy before dispatching the next prompt", async (t) => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const runtimeEvents: string[] = [];
-  let firstDispatchResolved = false;
+  let waitingQueue = "";
   let shutdownCtx: unknown;
   const secondUpdates = createRuntimeDeferredResponse();
   const thirdUpdates = createRuntimeDeferredResponse();
   const { handlers, commands, pi } = createRuntimePiHarness({
     sendUserMessage: (content) => {
       recordRuntimeDispatchEvent(runtimeEvents, content);
-      firstDispatchResolved = true;
     },
   });
   let getUpdatesCalls = 0;
@@ -19621,9 +19653,18 @@ test("Extension runtime handles immediate status before queued prompt after agen
       allowedUserId: 77,
       lastUpdateId: 0,
     });
-    (await getRuntimeTelegramExtension())(pi);
+    // Exercise menu ordering, not cold SDK resolution (covered by pi.test.ts).
+    (await getRuntimeTelegramExtension())(pi, async () => ({
+      async reload() {}, async flush() {}, getEnabledModels: () => undefined,
+      setEnabledModels() { assert.fail("Opening the menu must not write settings"); },
+    }));
     const baseCtx = createRuntimeExtensionContext({
       cwd: process.cwd(),
+      ui: {
+        theme: { fg: (_token: string, text: string) => text },
+        setStatus: (_key: string, text: string) => { waitingQueue = text; },
+        notify: () => {},
+      },
       sessionManager: {
         getEntries: () => [],
       },
@@ -19645,7 +19686,8 @@ test("Extension runtime handles immediate status before queued prompt after agen
     shutdownCtx = idleCtx;
     await handlers.get("session_start")?.({}, idleCtx);
     await commands.get("telegram-connect")?.handler("", idleCtx);
-    await waitForCondition(() => firstDispatchResolved);
+    await waitForRuntimeState(t, "first dispatch", () => runtimeEvents.length > 0);
+    assert.equal(runtimeEvents[0], "dispatch:[telegram] first request");
     await handlers.get("agent_start")?.({}, activeCtx);
     secondUpdates.resolve(
       createRuntimeTelegramApiResponse([
@@ -19656,12 +19698,13 @@ test("Extension runtime handles immediate status before queued prompt after agen
             message_id: 21,
             chat: { id: 99, type: "private" },
             from: { id: 77, is_bot: false, first_name: "Test" },
-            text: "/status",
+            text: "/start",
           },
         },
       ]),
     );
-    await waitForCondition(() => getUpdatesCalls >= 3);
+    await waitForRuntimeState(t, "immediate menu", () => runtimeEvents.length >= 2);
+    assert.match(runtimeEvents[1] ?? "", /^send:<b>Pi Telegram<\/b>/);
     thirdUpdates.resolve(
       createRuntimeTelegramApiResponse([
         {
@@ -19676,7 +19719,9 @@ test("Extension runtime handles immediate status before queued prompt after agen
         },
       ]),
     );
-    await waitForCondition(() => runtimeEvents.length >= 1);
+    // A subsequent poll proves transport progress, not admission to the waiting queue.
+    await waitForRuntimeState(t, "follow-up queued while busy", () => /\+1\b/.test(waitingQueue));
+    assert.equal(runtimeEvents.length, 2);
     await handlers.get("agent_end")?.(
       {
         messages: [
@@ -19688,9 +19733,7 @@ test("Extension runtime handles immediate status before queued prompt after agen
       },
       idleCtx,
     );
-    await waitForCondition(() => runtimeEvents.length >= 3);
-    assert.equal(runtimeEvents[0], "dispatch:[telegram] first request");
-    assert.match(runtimeEvents[1] ?? "", /^send:<b>Pi Telegram<\/b>/);
+    await waitForRuntimeState(t, "follow-up dispatch", () => runtimeEvents.length >= 3);
     assert.equal(
       runtimeEvents[2],
       "dispatch:[telegram] follow up after status",

@@ -1975,8 +1975,7 @@ test("Command helpers build command actions", () => {
     executionMode: "immediate",
   });
   assert.deepEqual(buildTelegramCommandAction("status"), {
-    kind: "status",
-    executionMode: "immediate",
+    kind: "ignore", executionMode: "ignored",
   });
   assert.deepEqual(buildTelegramCommandAction("model"), {
     kind: "model",
@@ -1996,8 +1995,9 @@ test("Command helpers build command actions", () => {
     commandName: "start",
     executionMode: "immediate",
   });
-  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "status", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
-  assert.deepEqual(TELEGRAM_RESERVED_COMMAND_NAMES, reserved);
+  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
+  assert.deepEqual(TELEGRAM_RESERVED_COMMAND_NAMES, [...reserved, "status"]);
+  assert.equal(isTelegramReservedCommandName("status"), true);
   for (const name of reserved) {
     assert.equal(isTelegramReservedCommandName(name), true);
     assert.deepEqual(buildTelegramCommandAction(name), name === "start" || name === "help"
@@ -2027,7 +2027,6 @@ test("Command execution mode contract keeps Telegram controls immediate", () => 
     ["help", "immediate"],
     ["start", "immediate"],
     ["continue", "immediate"],
-    ["status", "immediate"],
     ["model", "immediate"],
     ["unknown", "ignored"],
     [undefined, "ignored"],
@@ -2776,7 +2775,7 @@ test("Command handler target runtime binds command targets into command handling
     },
   });
   assert.equal(
-    await handleCommand("status", { chat: { id: 7 }, message_id: 11 }, "ctx"),
+    await handleCommand("start", { chat: { id: 7 }, message_id: 11 }, "ctx"),
     true,
   );
   assert.equal(
@@ -3018,7 +3017,7 @@ test("Selected queue registry cannot derive native authority from raw messages o
   assert.equal(commands.prepareSelectedQueueCommand({ name: "continue", args: "" }, [original], f.ctx, guards), undefined);
   for (const messages of [[], [original, original]])
     assert.equal(commands.prepareSelectedQueueCommand({ name: "continue", args: "" }, messages, f.ctx, guards), undefined);
-  for (const name of ["status", "abort", "stop", "next", "new", "compact", "unknown"]) {
+  for (const name of ["abort", "stop", "next", "new", "compact", "unknown"]) {
     const changed = { ...original, text: `/${name}` };
     assert.equal(commands.prepareSelectedQueueCommand({ name, args: "" }, [changed], f.ctx, guards), undefined);
   }
@@ -3169,12 +3168,12 @@ for (const mode of ["current", "stale-before", "source-before", "source-during",
     const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(); let effects = 0;
     f.deps.beginCommandEffectWork = () => { const work = publication.beginWork();
       if (mode === "stale-before") f.replaceContext(); if (mode === "source-before") f.revoke(); return work; };
-    f.deps.showStatus = async () => { effects++; entered.resolve(); await finish.promise;
+    f.deps.openModelMenu = async () => { effects++; entered.resolve(); await finish.promise;
       if (mode === "unissued") throw new TelegramApiAuthorityError(false);
       if (mode === "issued") throw new TelegramApiAuthorityError(true);
       if (["failure", "diagnostic-throw", "reset-late"].includes(mode)) throw new Error("Unconfirmed started command effect"); };
     if (mode === "diagnostic-throw") f.deps.recordRuntimeEvent = () => { throw new Error("Diagnostics failed"); };
-    const command = createTelegramCommandHandlerTargetRuntime(f.deps), accepted = command("status", f.message, f.ctx);
+    const command = createTelegramCommandHandlerTargetRuntime(f.deps), accepted = command("model", f.message, f.ctx);
     assert.equal(publication.hasPending(), true, "Reservation precedes the first microtask and source completion"); assert.equal(await accepted, true);
     if (!["stale-before", "source-before"].includes(mode)) {
       await entered.promise; assert.equal(publication.hasPending(), true);
@@ -3380,7 +3379,7 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
     await withWorkspaceRestoreFixture(async w => {
       w.request.source.updateIds = [100];
       const f = createFencedCommandTargetFixture(), registration = createTelegramBusFollowerRegistrationState();
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1"] });
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
       registration.setRegistered(true, w.request.binding.target, { slot: "A", generation: "registration", leaderProtocol: protocol });
       const options = { path: `${w.path}.recipient.json`, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) }, journal = createTelegramUpdateJournalStore(options), key = createTelegramUpdateJournalBindingKey(options);
       let defaults = 0, prepares = 0, getters = 0, appends = 0, removals = 0, menus = 0, applications = 0, available = true, recipientAvailable = true, observingQuery = false;
@@ -3406,7 +3405,7 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
       const owner = { isCurrent: () => available, assertRecipientCurrent: recipient,
         prepare(readiness: Parameters<typeof commands.prepareHeldCommand>[1], ctx: typeof f.ctx, input: Parameters<typeof commands.prepareHeldCommand>[3]) {
           prepares++; if (mode === "plan-refused") return undefined; if (mode === "plan-throw") throw new Error("Preparation return lost");
-          plan = commands.prepareHeldCommand("status", readiness, ctx, input);
+          plan = commands.prepareHeldCommand("start", readiness, ctx, input);
           if (plan && (mode === "execute-lost" || mode === "ipc-execute-lost")) { const execute = plan.execute; plan.execute = async () => { await execute(); throw new Error("Execution return lost"); }; }
           return plan;
         } };
@@ -3422,18 +3421,18 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
         recipient = captured.assertRecipientCurrent; owner.assertRecipientCurrent = recipient; owner.isCurrent = captured.isCurrent;
       }
       const peer = createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => lifecycle,
-        getCommandOwner(input) { getters++; if (mode === "no-owner" || parseTelegramCommand((input.updates[0]!.message as Record<string, unknown>).text as string)?.name !== "status") return undefined;
+        getCommandOwner(input) { getters++; if (mode === "no-owner" || parseTelegramCommand((input.updates[0]!.message as Record<string, unknown>).text as string)?.name !== "start") return undefined;
           if (mode === "getter-copy") { input.selectedCommand!.target.threadId = 99; input.updates[0]!.message = { text: "/abort" }; }
           return owner;
         }, async applyTarget(input, ctx) { const result = await targetOwner(input, ctx); if (mode === "release-lost" && input.liveRebind?.release) throw new Error("Release reply lost");
           if (observingQuery && mode === "ipc-recipient-late") recipientAvailable = false;
           return result; } });
       const envelope = { kind: "leader.prepareLiveRebind" as const, requestId: "save", recipientInstanceId: "old", recipientRegistrationGeneration: "registration", recipientSessionId: "session",
-        recipientBindingKey: key, operationId: w.request.operationId, selectedCommand: { name: "status" as const, target: { ...w.request.target } }, sentAtMs: 1000,
-        updates: [{ update_id: 100, message: { message_id: 11, message_thread_id: w.request.target.threadId, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: mode === "wrong-command" ? "/model" : "/status" } }] };
+        recipientBindingKey: key, operationId: w.request.operationId, selectedCommand: { name: "start" as const, target: { ...w.request.target } }, sentAtMs: 1000,
+        updates: [{ update_id: 100, message: { message_id: 11, message_thread_id: w.request.target.threadId, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: mode === "wrong-command" ? "/model" : "/start" } }] };
       const fields = { requestId: "apply", recipientInstanceId: "old", recipientRegistrationGeneration: "registration", recipientSessionId: "session", recipientBindingKey: key,
         operationId: w.request.operationId, sourceUpdateIds: [100], preparedSource: undefined as TelegramBusPreparedCommandSource | undefined,
-        selectedCommand: { name: "status" as const, target: { ...w.request.target } }, sentAtMs: 1000 };
+        selectedCommand: { name: "start" as const, target: { ...w.request.target } }, sentAtMs: 1000 };
       const apply = { ...fields, kind: "leader.applyLiveRebind" as const, mode: "apply" as const }, release = { ...fields, kind: "leader.settleLiveRebind" as const, mode: "release" as const };
       await lifecycle.onSessionStart(f.ctx); await worker.waitForDrain();
       try {
@@ -3454,7 +3453,7 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
         if (mode === "plan-replaced") plan!.execute = async () => true;
         const committed = (await w.store.commitLiveRebind(w.request, { kind: "follower", instanceId: "old", sessionId: "session", generation: "registration" }, w.auth))!;
         if (["owner-replaced", "plan-replaced", "target-mismatch", "drop-branch", "proof-wrong", "proof-missing"].includes(mode)) {
-          await assert.rejects(peer.apply({ ...apply, selectedCommand: mode === "drop-branch" ? undefined : mode === "target-mismatch" ? { name: "status", target: { chatId: 7, threadId: 99 } } : apply.selectedCommand }, f.ctx, () => true));
+          await assert.rejects(peer.apply({ ...apply, selectedCommand: mode === "drop-branch" ? undefined : mode === "target-mismatch" ? { name: "start", target: { chatId: 7, threadId: 99 } } : apply.selectedCommand }, f.ctx, () => true));
           assert.equal(applications, 0); assert.equal(readFileSync(options.path, "utf8"), before); assert.equal(defaults, 0); return;
         }
         if (mode === "local-lost") { await assert.rejects(peer.apply(apply, f.ctx, () => true)); assert.equal((await peer.apply({ ...apply, mode: "inspect" }, f.ctx, () => true)).status, "applied"); }
@@ -3522,15 +3521,15 @@ test("Held command registry refuses unsupported names and unavailable declared e
     assert.equal(commands.prepareHeldCommand(name, unreadable, f.ctx, admission), undefined);
   }
   const effects = { showStatus: f.deps.showStatus, sendTextReply: f.deps.sendTextReply };
-  for (const name of ["status", "abort"] as const) {
-    for (const invalid of [null, {}, { [name === "status" ? "sendTextReply" : "showStatus"]: effects[name === "status" ? "sendTextReply" : "showStatus"] }]) {
+  for (const name of ["start", "abort"] as const) {
+    for (const invalid of [null, {}, { [name === "start" ? "sendTextReply" : "showStatus"]: effects[name === "start" ? "sendTextReply" : "showStatus"] }]) {
       assert.equal(commands.canPrepareHeldCommand(name, invalid as Parameters<typeof commands.prepareHeldCommand>[4]), false);
       assert.equal(commands.prepareHeldCommand(name, unreadable, f.ctx, admission, invalid as Parameters<typeof commands.prepareHeldCommand>[4]), undefined);
     }
   }
   assert.equal(commands.canPrepareHeldCommand("abort"), false);
-  assert.equal(commands.canPrepareHeldCommand("status"), true);
-  for (const name of ["status", "abort"]) assert.equal(commands.canPrepareHeldCommand(name, effects), true);
+  assert.equal(commands.canPrepareHeldCommand("start"), true);
+  for (const name of ["start", "abort"]) assert.equal(commands.canPrepareHeldCommand(name, effects), true);
   assert.equal(commands.prepareHeldCommand("abort", unreadable, f.ctx, admission), undefined);
   assert.deepEqual(f.effects, []);
 });
@@ -3556,7 +3555,7 @@ test("Held control registry refuses incomplete semantic ports before source obse
   assert.deepEqual(f.effects, []);
 });
 
-for (const name of ["status", "start", "help", "abort"] as const) for (const fault of ["current", "completion-refused", "effect-lost"] as const) {
+for (const name of ["start", "help", "abort"] as const) for (const fault of ["current", "completion-refused", "effect-lost"] as const) {
   test(`Held command registry preserves native completion ordering and detached effects (${name}, ${fault})`, async () => {
     const f = createFencedCommandTargetFixture(), dir = mkdtempSync(join(tmpdir(), "pi-held-command-registry-"));
     const options = { path: join(dir, "journal.json"), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) };
@@ -3616,8 +3615,8 @@ for (const mode of ["current", "snapshot-copy", "target-copy", "callback-copy", 
     worker.start(f.ctx); await worker.waitForDrain();
     const held = worker.prepareLiveInput!(f.ctx, mode === "group" ? [100, 101] : [100])!; assert.ok(held);
     const message: Record<string, unknown> = { message_id: 100, chat: { id: 7, type: "private" }, from: { id: mode === "foreign" ? 8 : 7, is_bot: mode === "bot" }, message_thread_id: 10,
-      text: mode === "other-command" ? "/model" : mode === "control" ? "/continue" : "/status@fixture retained args" };
-    if (mode === "caption") { delete message.text; message.caption = "/status"; }
+      text: mode === "other-command" ? "/model" : mode === "control" ? "/continue" : "/start@fixture retained args" };
+    if (mode === "caption") { delete message.text; message.caption = "/start"; }
     if (mode === "album") message.media_group_id = "album";
     const update = { update_id: 100, message, ...(mode === "mixed" ? { callback_query: { id: "mixed" } } : {}) };
     if (mode === "bad-target") target.threadId = 0;
@@ -3645,13 +3644,13 @@ for (const mode of ["current", "snapshot-copy", "target-copy", "callback-copy", 
     const menu = { showStatus: f.deps.showStatus };
     if (mode.startsWith("scoped-menu")) f.deps.showStatus = async () => { assert.fail("Scoped menu must not use ordinary Root dispatch"); };
     const scopedMenu = mode === "scoped-menu-null" ? null as unknown as typeof menu : mode === "scoped-menu-missing" ? {} as typeof menu : mode.startsWith("scoped-menu") ? menu : undefined;
-    const plan = readiness && owner.prepareHeldCommand("status", readiness, f.ctx, guards, scopedMenu);
+    const plan = readiness && owner.prepareHeldCommand("start", readiness, f.ctx, guards, scopedMenu);
     try {
       assert.equal(defaultCalls, 0); assert.equal(semantic, 0); assert.equal(removes, 0); assert.equal(readFileSync(options.path, "utf8"), before);
       if (mode === "scoped-menu-missing" || mode === "scoped-menu-null") { assert.equal(plan, undefined); return; }
       const refuses = ["other-command", "caption", "album", "control", "bot", "foreign", "group", "no-guard", "mixed", "bad-target"].includes(mode);
       if (refuses) { assert.equal(plan, undefined); return; }
-      assert.ok(plan); assert.deepEqual(plan.command, { name: "status", args: "retained args" });
+      assert.ok(plan); assert.deepEqual(plan.command, { name: "start", args: "retained args" });
       assert.equal(plan.inspectCompletion(), undefined); assert.equal(plan.bindCarrier({}), false);
       if (mode === "snapshot-copy") { const copy = readiness!.snapshot; (copy.update.message as Record<string, unknown>).text = "/abort"; copy.source.sourceSha256 = "f".repeat(64); }
       if (mode === "target-copy") target.threadId = 99;
@@ -3705,7 +3704,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
       worker.start(f.ctx); await worker.waitForDrain();
       const held = heldMode && !rootMode ? worker.prepareLiveInput!(f.ctx, [100]) : undefined;
       journal.appendBatch((rootMode ? [101] : [100, 101]).map(update_id => ({ update_id, message: { message_id: update_id, chat: { id: 7, type: "private" },
-        ...(heldMode ? { from: { id: 7, is_bot: false } } : {}), message_thread_id: 10, text: "/status" } })));
+        ...(heldMode ? { from: { id: 7, is_bot: false } } : {}), message_thread_id: 10, text: "/start" } })));
       worker.signal(); await worker.waitForDrain();
       if (heldMode && !rootMode) { assert.ok(held); assert.equal(held.confirmSaved(), true); }
       const readiness = held?.prepareSourceCompletion?.();
@@ -3721,7 +3720,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
       };
       if (!heldMode) await releaseBinding();
       let initial = readFileSync(workspace.path, "utf8");
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: rootMode ? ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] : [TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] });
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: rootMode ? ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, "held-menu-aliases-v1"] : [TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] });
       const registry = createTelegramBusFollowerRegistry();
       const registration = registry.register({ instanceId: "old", registrationGeneration: "registration", sessionId: "session", sessionGeneration: 1, pid: process.pid, processBirthId: `${process.pid}:follower`,
         profileKey: workspace.request.owner.profileKey, cwd: "/repo", slot: "A", target: workspace.request.target, protocol, connectedAtMs: Date.now() });
@@ -3818,19 +3817,19 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
               sessionId: input.recipientSessionId, sourceUpdateIds: input.updates.map(value => value.update_id), target: input.selectedCommand!.target }, ctx);
             assert.ok(recipient); assert.equal(recipient.isCurrent(), true); assert.throws(recipient.assertRecipientCurrent, /released intent/);
             assertRecipient = recipient.assertRecipientCurrent;
-            return createTelegramFollowerSelectedCommandBinding({ name: "status",  ctx, operationId: input.operationId, registrationGeneration: input.recipientRegistrationGeneration,
+            return createTelegramFollowerSelectedCommandBinding({ name: "start",  ctx, operationId: input.operationId, registrationGeneration: input.recipientRegistrationGeneration,
               target: input.selectedCommand!.target, recipient, command: rootCommand, menu: menuPorts,
               deliver: (effect, assertAuthority) => caller({ ctx, operationId: input.operationId, registrationGeneration: input.recipientRegistrationGeneration, effect, assertAuthority }),
               recordOwnership({ messageId }) { assertRecipient(); local.push(messageId); } });
           } }) : undefined;
         const rootFields = { requestId: "root-status", recipientInstanceId: "old", recipientRegistrationGeneration: "registration", recipientSessionId: "session",
-          recipientBindingKey: binding, operationId: "restore", selectedCommand: { name: "status" as const, target: { ...workspace.request.target } }, sentAtMs: 1000 };
+          recipientBindingKey: binding, operationId: "restore", selectedCommand: { name: "start" as const, target: { ...workspace.request.target } }, sentAtMs: 1000 };
         const saved = peer?.save({ ...rootFields, kind: "leader.prepareLiveRebind", updates: [{ update_id: 100, message: {
-          message_id: 100, message_thread_id: 10, text: "/status", from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } } }] }, f.ctx, () => true);
+          message_id: 100, message_thread_id: 10, text: "/start", from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } } }] }, f.ctx, () => true);
         const afterSave = rootMode ? readFileSync(sourceOptions.path, "utf8") : undefined;
         if (rootMode) { assert.ok(rootPlan); source = saved!.preparedSource; assert.deepEqual(source, rootPlan.source); assert.equal(rootPreparations, 1);
           assert.equal(completed, 0); assert.equal(requests.length, 0); assert.deepEqual(workspace.store.listLiveRebindings(), []); }
-        const selected = heldMode && !rootMode ? createTelegramFollowerSelectedCommandBinding({ name: "status",  ctx: f.ctx, operationId: "restore", registrationGeneration: "registration", target: workspace.request.target,
+        const selected = heldMode && !rootMode ? createTelegramFollowerSelectedCommandBinding({ name: "start",  ctx: f.ctx, operationId: "restore", registrationGeneration: "registration", target: workspace.request.target,
           recipient: { isCurrent: () => recipientCurrent, assertRecipientCurrent: assertRecipient }, command: commands, menu: menuPorts,
           deliver: (effect, assertAuthority) => caller({ ctx: f.ctx, operationId: "restore", registrationGeneration: "registration", effect, assertAuthority }),
           recordOwnership({ messageId }) { assertRecipient(); local.push(messageId); } }) : undefined;
@@ -3846,7 +3845,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
           issued = true; assert.ok(plan); assert.ok(held!.prepareStatusConsumption!({ source: plan.source, assertCurrent: assertRecipient,
             bindCarrier(value) { original = value; return plan.bindCarrier(value); }, async execute() { completed++; return plan.execute(); } }));
           return held!.release(() => { assertRecipient(); return true; });
-        } : commands.prepareSelectedMenuCommand({ name: "status", args: "" }, [f.message], f.ctx, admission)!;
+        } : commands.prepareSelectedStartCommand({ name: "start", args: "" }, [f.message], f.ctx, admission)!;
         assert.ok(issue);
         if (heldMode) { assert.ok(plan); assert.equal(completed, 0); assert.equal(requests.length, 0);
           if (!rootMode) assert.equal(readFileSync(sourceOptions.path, "utf8"), beforePreparation);
@@ -3982,7 +3981,7 @@ function createSelectedMenuAdapterFixture(mode: "current" | "state-await" | "res
   };
 }
 
-for (const command of ["status", "model", "thinking", "queue", "settings"] as const) {
+for (const command of ["model", "thinking", "queue", "settings"] as const) {
   for (const mode of ["current", "state-await", "response"] as const) {
     test(`Selected menu adapter ${command} fences ${mode} through menu/rendered/direct owners`, async () => {
       const f = createSelectedMenuAdapterFixture(mode);
@@ -4015,7 +4014,7 @@ for (const mode of ["reload", "state-target", "store-loss"] as const) {
   test(`Selected menu adapter protects detached ${mode} boundary`, async () => {
     const f = createSelectedMenuAdapterFixture(mode);
     try {
-      const command = mode === "reload" ? "settings" : "status";
+      const command = mode === "reload" ? "settings" : "model";
       const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedMenuCommand(
         { name: command, args: "" }, [f.message], f.ctx, f.admission)!;
       assert.equal(await dispatch(), true);
@@ -4048,7 +4047,7 @@ for (const mode of ["current", "response"] as const) {
   });
 }
 
-for (const command of ["status", "model", "thinking", "queue", "settings"] as const) {
+for (const command of ["model", "thinking", "queue", "settings"] as const) {
   for (const outcome of ["release", "reject", "recipient-lost"] as const) {
     test(`Selected menu ${command} holds its captured release barrier (${outcome})`, async () => {
       const f = createFencedCommandTargetFixture(), gate = Promise.withResolvers<void>();
@@ -4080,14 +4079,14 @@ for (const command of ["status", "model", "thinking", "queue", "settings"] as co
   }
 }
 
-for (const command of ["status", "model", "thinking", "queue", "settings"] as const) {
+for (const command of ["model", "thinking", "queue", "settings"] as const) {
   test(`Selected menu command separates completion from detached recipient authority (${command})`, async () => {
     const f = createFencedCommandTargetFixture();
     f.deps.openSettingsMenu = async () => { f.effects.push("settings"); };
     let sourceCurrent = true, completions = 0, finish!: () => void;
     const delivery = new Promise<void>(resolve => { finish = resolve; });
-    const originalEffect = command === "status" ? f.deps.showStatus : undefined;
-    if (command === "status") f.deps.showStatus = async (...args) => {
+    const originalEffect = command === "model" ? f.deps.openModelMenu : undefined;
+    if (command === "model") f.deps.openModelMenu = async (...args) => {
       await originalEffect!(...args);
       await delivery;
       f.effects.push("delivered");
@@ -4112,9 +4111,9 @@ for (const command of ["status", "model", "thinking", "queue", "settings"] as co
       },
     });
     assert.ok(dispatch);
-    if (command === "status") {
+    if (command === "model") {
       f.message.chat.id = 99; f.message.message_id = 99; f.message.message_thread_id = 99;
-      f.deps.showStatus = async () => assert.fail("Prepared command retains its menu adapter");
+      f.deps.openModelMenu = async () => assert.fail("Prepared command retains its menu adapter");
     }
     assert.equal(await dispatch(), true, "Semantic completion cannot await delivery or borrow revoked source authority");
     assert.equal(await dispatch(), false, "One warm command cannot repeat completion or menu issuance");
@@ -4123,7 +4122,7 @@ for (const command of ["status", "model", "thinking", "queue", "settings"] as co
     assert.deepEqual(f.effects, [command]);
     finish();
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.deepEqual(f.effects, command === "status" ? ["status", "delivered"] : [command]);
+    assert.deepEqual(f.effects, command === "model" ? ["model", "delivered"] : [command]);
     assert.deepEqual(f.diagnostics, []);
   });
 }
@@ -4136,15 +4135,15 @@ for (const mode of ["source-before", "recipient-before", "report-refused", "repo
     let finish!: () => void;
     const delivery = new Promise<void>(resolve => { finish = resolve; });
     const assertRecipientCurrent = () => { if (!recipientCurrent) throw new Error("Selected recipient revoked"); };
-    f.deps.showStatus = async () => {
-      f.effects.push("status");
+    f.deps.openModelMenu = async () => {
+      f.effects.push("model");
       await delivery;
       assertRecipientCurrent();
       if (mode === "effect-failed") throw new Error("Menu response lost");
       f.effects.push("delivered");
     };
     const handle = createTelegramCommandHandlerTargetRuntime(f.deps);
-    const dispatch = handle.prepareSelectedMenuCommand({ name: "status", args: "" }, [f.message], f.ctx, {
+    const dispatch = handle.prepareSelectedMenuCommand({ name: "model", args: "" }, [f.message], f.ctx, {
       assertSourceCurrent() { if (!sourceCurrent) throw new Error("Selected source revoked"); }, assertRecipientCurrent,
       reportCompleted() {
         completions++; sourceCurrent = false; f.revoke();
@@ -4163,11 +4162,11 @@ for (const mode of ["source-before", "recipient-before", "report-refused", "repo
     if (mode !== "source-before" && mode !== "recipient-before") assert.equal(await dispatch(), false);
     await new Promise<void>(resolve => setImmediate(resolve));
     const started = ["recipient-during-effect", "effect-failed"].includes(mode);
-    assert.deepEqual(f.effects, started ? ["status"] : []);
+    assert.deepEqual(f.effects, started ? ["model"] : []);
     if (mode === "recipient-during-effect") recipientCurrent = false;
     finish();
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.deepEqual(f.effects, started ? ["status"] : []);
+    assert.deepEqual(f.effects, started ? ["model"] : []);
     assert.equal(completions, ["source-before", "recipient-before"].includes(mode) ? 0 : 1);
     assert.deepEqual(f.diagnostics, mode === "recipient-before-effect" || mode === "recipient-during-effect"
       ? ["menu-render:Selected recipient revoked"] : mode === "effect-failed" ? ["menu-render:Menu response lost"] : []);
@@ -4176,7 +4175,7 @@ for (const mode of ["source-before", "recipient-before", "report-refused", "repo
 
 for (const mode of ["ready", "source-unavailable", "recipient-unavailable", "completion-unavailable", "source-stale", "recipient-stale",
   "execution-stale", "captured-source", "captured-report", "captured-execution", "recipient-observation-source-loss"] as const) {
-  test(`Selected status preparation establishes and captures owners without execution (${mode})`, async () => {
+  test(`Selected model preparation establishes and captures owners without execution (${mode})`, async () => {
     const f = createFencedCommandTargetFixture();
     let sourceCurrent = mode !== "source-stale", recipientCurrent = mode !== "recipient-stale", reports = 0, preparing = true;
     const admission = { assertSourceCurrent() { assert.ok(sourceCurrent, "Source unavailable"); },
@@ -4186,7 +4185,7 @@ for (const mode of ["ready", "source-unavailable", "recipient-unavailable", "com
     if (mode === "recipient-unavailable") admission.assertRecipientCurrent = undefined!;
     if (mode === "completion-unavailable") admission.reportCompleted = undefined!;
     if (mode === "execution-stale") f.revoke();
-    const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedMenuCommand({ name: "status", args: "" }, [f.message], f.ctx, admission);
+    const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedMenuCommand({ name: "model", args: "" }, [f.message], f.ctx, admission);
     const ready = !["source-unavailable", "recipient-unavailable", "completion-unavailable"].includes(mode);
     assert.equal(!!dispatch, ready);
     assert.deepEqual(f.effects, []); assert.equal(reports, 0, "Preparation cannot execute, complete or send");
@@ -5143,7 +5142,7 @@ test("Selected registry refuses unsupported sources/effects and exposes no per-c
   const admission = { assertSourceCurrent() { assert.fail("No source grant"); }, assertRecipientCurrent() { assert.fail("No recipient grant"); },
     reportCompleted() { assert.fail("No completion"); } };
   const handler = createTelegramCommandHandlerTargetRuntime(f.deps);
-  for (const name of ["status", "abort", "stop", "next"]) {
+  for (const name of ["abort", "stop", "next"]) {
     assert.equal(typeof handler.prepareSelectedCommand({ name, args: "" }, [f.message], f.ctx, admission), "function");
     for (const messages of [[], [f.message, f.message]])
       assert.equal(handler.prepareSelectedCommand({ name, args: "" }, messages, f.ctx, admission), undefined);
@@ -5379,7 +5378,7 @@ test("Selected menu preparation refuses other command semantics and groups witho
   assert.deepEqual(f.effects, []);
 });
 
-for (const command of ["status", "help", "start"] as const) {
+for (const command of ["help", "start"] as const) {
   for (const mode of ["current", "source-revoked", "context-replaced"] as const) {
     test(`Command target adapter preserves detached source and context authority (${command}, ${mode})`, async () => {
       const f = createFencedCommandTargetFixture(), handle = createTelegramCommandHandlerTargetRuntime(f.deps);
@@ -5388,8 +5387,8 @@ for (const command of ["status", "help", "start"] as const) {
       if (mode === "context-replaced") f.replaceContext();
       assert.equal(await handled, true);
       await new Promise<void>(resolve => setImmediate(resolve));
-      assert.deepEqual(f.effects, mode === "current" ? command === "status" ? ["status"] : ["status", "bot-sync"] : []);
-      assert.equal(f.diagnostics.length, mode === "source-revoked" ? command === "status" ? 1 : 2 : 0);
+      assert.deepEqual(f.effects, mode === "current" ? ["status", "bot-sync"] : []);
+      assert.equal(f.diagnostics.length, mode === "source-revoked" ? 2 : 0);
     });
   }
 }
@@ -5437,11 +5436,11 @@ test("Command target adapter refuses a rename result after source authority chan
 
 test("Command target adapter records lost authority after an issued detached effect without replay", async () => {
   const f = createFencedCommandTargetFixture();
-  f.deps.showStatus = async () => { f.effects.push("status"); f.revoke(); };
+  f.deps.openModelMenu = async () => { f.effects.push("model"); f.revoke(); };
   const handle = createTelegramCommandHandlerTargetRuntime(f.deps);
-  assert.equal(await handle("status", f.message, f.ctx), true);
+  assert.equal(await handle("model", f.message, f.ctx), true);
   await new Promise<void>(resolve => setImmediate(resolve));
-  assert.deepEqual(f.effects, ["status"]);
+  assert.deepEqual(f.effects, ["model"]);
   assert.deepEqual(f.diagnostics, ["menu-render:Command source authority revoked"]);
 });
 
@@ -5552,7 +5551,6 @@ test("Command runtime routes commands through runtime ports", async () => {
     assert.equal(allowedUserId, undefined);
   }
   const handleCommand = createTelegramCommandHandler(deps);
-  assert.equal(await handleCommand("status", message, { idle: true }), true);
   assert.equal(await handleCommand("model", message, { idle: true }), true);
   assert.equal(await handleCommand("thinking", message, { idle: true }), true);
   assert.equal(await handleCommand("debug", message, { idle: true }), false);
@@ -5565,12 +5563,11 @@ test("Command runtime routes commands through runtime ports", async () => {
   assert.equal(await handleCommand("unknown", message, { idle: true }), false);
   const eventCountBeforeStaleCommand = events.length;
   contextActive = false;
-  assert.equal(await handleCommand("status", message, { idle: true }), true);
+  assert.equal(await handleCommand("model", message, { idle: true }), true);
   await Promise.resolve();
   assert.equal(events.length, eventCountBeforeStaleCommand);
   assert.equal(allowedUserId, 7);
   assert.deepEqual(events, [
-    "show:42",
     "model:42",
     "thinking:42",
     "pair:7",
@@ -5716,7 +5713,7 @@ test("Command or prompt dispatcher routes commands before enqueue fallback", asy
       messages.map((message) => message.text).join(" "),
     handleCommand: async (commandName, message, ctx, args) => {
       events.push(`command:${commandName ?? "none"}:${args ?? "none"}:${message.text}:${ctx.id}`);
-      return commandName === "status";
+      return commandName === "start";
     },
     executeExtensionCommand: async (command, message, ctx) => {
       events.push(
@@ -5732,14 +5729,14 @@ test("Command or prompt dispatcher routes commands before enqueue fallback", asy
       events.push(`enqueue:${messages.length}:${messages[0]?.text}:${ctx.id}`);
     },
   });
-  await dispatchMessages([{ text: "/status" }], { id: "ctx" });
+  await dispatchMessages([{ text: "/start" }], { id: "ctx" });
   await dispatchMessages([{ text: "/review staged" }], { id: "ctx" });
   await dispatchMessages([{ text: "/fix_tests now" }], { id: "ctx" });
   await dispatchMessages([{ text: "hello" }], { id: "ctx" });
   await dispatchMessages([{ text: "/triage captured" }, tail], { id: "ctx" });
   await dispatchMessages([], { id: "ctx" });
   assert.deepEqual(events, [
-    "command:status::/status:ctx",
+    "command:start::/start:ctx",
     "command:review:staged:/review staged:ctx",
     "extension:review:staged:/review staged:ctx",
     "command:fix_tests:now:/fix_tests now:ctx",
@@ -6763,7 +6760,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     "✅ /allow — Allow user in groups and guest mode", "🚫 /block — Block user from bot access",
     "🔐 /group — Enable or disable group access", "🤖 /model — Choose model",
     "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "🚫 /revoke — Revoke user access",
-    "⚙️ /settings — Open settings", "📊 /status — Show status", "🧠 /thinking — Set thinking level",
+    "⚙️ /settings — Open settings", "🧠 /thinking — Set thinking level",
     "☑️ /unblock — Remove user from blocklist", "🚪 /quit — Quit this Pi instance",
   ].join("\n"));
   const disposers = [
@@ -6774,7 +6771,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
   try {
     const html = buildTelegramSlashCatalogueHtml({ promptTemplates: [{ command: "triage" }, { command: "fix_tests" }] });
     assert.match(html, /^<b>📚 Commands:<\/b>/u);
-    for (const name of TELEGRAM_RESERVED_COMMAND_NAMES.filter((name) => name !== "help"))
+    for (const name of TELEGRAM_RESERVED_COMMAND_NAMES.filter((name) => name !== "help" && name !== "status"))
       assert.match(html, new RegExp(`/${name} — `, "u"), `Public built-in ${name} is listed beyond the curated bot menu`);
     assert.match(html, /\/fresh — Start &lt;fresh&gt;/u, "Menu-hidden companion commands are still public and escaped");
     assert.ok(html.isWellFormed());
@@ -6786,7 +6783,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     let menuNames: string[] = [];
     await registerTelegramBotCommands({ setMyCommands: async commands => { menuNames = commands.map(command => command.command); } });
     assert.deepEqual(names(blocks[1]!), menuNames, "The first block exactly follows native menu membership and ordering");
-    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "revoke", "settings", "status", "thinking", "unblock", "quit"],
+    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "revoke", "settings", "thinking", "unblock", "quit"],
       "Quit closes the command block, including after unlisted companion commands");
     assert.deepEqual(names(blocks[3]!), ["fix_tests", "triage"]);
     const unknown = buildTelegramSlashCatalogueHtml({ unknownName: "nope" });
@@ -6826,13 +6823,22 @@ test("Command or prompt dispatcher answers slash discovery instead of enqueueing
   const dispatch = build();
   await dispatch([{ text: "/" }], { id: "ctx" });
   await dispatch([{ text: "/nope args" }], { id: "ctx" });
-  await dispatch([{ text: "/status" }], { id: "ctx" });
+  for (const text of ["/status", "/STATUS@fixture retained args"]) {
+    await build({
+      handleCommand: async () => assert.fail("Retired input cannot execute"),
+      executeExtensionCommand: async () => assert.fail("Retired input cannot reach companions"),
+      expandPromptTemplateCommand: () => assert.fail("Retired input cannot expand templates"),
+      enqueueTurn: async () => assert.fail("Retired input cannot enter the model queue"),
+    })([{ text }], { id: "ctx" });
+  }
   await dispatch([{ text: "/hostcmd run" }], { id: "ctx" });
   await dispatch([{ text: "/etc/hosts please" }], { id: "ctx" });
   await dispatch([{ text: "/nope" }, { text: "album tail" }], { id: "ctx" });
   assert.deepEqual(events, [
     "discover:bare::/",
     "discover:unknown:nope:/nope args",
+    "discover:unknown:status:/status",
+    "discover:unknown:status:/STATUS@fixture retained args",
     "enqueue:1:/hostcmd run",
     "enqueue:1:/etc/hosts please",
     "enqueue:2:/nope",
