@@ -5,7 +5,7 @@
  * Wraps bot API calls, file uploads/downloads (including voice messages),
  * multipart sending, runtime transport binding, and Telegram temp-file lifecycle.
  */
-import { type TelegramAttachmentRequestCandidate, type TelegramAttachmentSource } from "./media.ts";
+import { type TelegramAttachmentRequestCandidate, type TelegramAttachmentSource, type TelegramExternalReplyInfo, type TelegramMessageForwardOrigin, type TelegramTextQuote } from "./media.ts";
 import type { TelegramWorkspaceAdmissionLedger, TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
 export declare const TELEGRAM_FILE_MAX_BYTES: number;
 /** First positive safe-integer byte limit among ordered env names, else the caller's default. */
@@ -16,11 +16,14 @@ export interface TelegramUser {
     id: number;
     is_bot: boolean;
     first_name: string;
+    last_name?: string;
     username?: string;
 }
 export interface TelegramChat {
     id: number;
     type: string;
+    title?: string;
+    username?: string;
 }
 export interface TelegramPhotoSize {
     file_id: string;
@@ -67,9 +70,13 @@ export interface TelegramMessage {
     message_id: number;
     chat: TelegramChat;
     from?: TelegramUser;
+    forward_origin?: TelegramMessageForwardOrigin;
     text?: string;
     caption?: string;
     rich_message?: TelegramRichMessage;
+    reply_to_message?: TelegramMessage;
+    external_reply?: TelegramExternalReplyInfo;
+    quote?: TelegramTextQuote;
     media_group_id?: string;
     photo?: TelegramPhotoSize[];
     document?: TelegramDocument;
@@ -118,6 +125,8 @@ export interface TelegramGuestMessage {
     guest_bot_caller_user?: TelegramUser;
     guest_bot_caller_chat?: TelegramChat;
     reply_to_message?: TelegramMessage;
+    external_reply?: TelegramExternalReplyInfo;
+    quote?: TelegramTextQuote;
 }
 export interface TelegramUpdate {
     update_id: number;

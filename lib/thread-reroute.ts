@@ -2738,7 +2738,7 @@ function createTelegramRerouteChooserPublication<
     const target = entry.target;
     if (openedNow) deps.recordRuntimeEvent?.("routing", "Routing tab prepared for input without a Thread address.", {
       phase: "temporary-thread-addressless-input", updateId, forwarded: messages.some(Media.isTelegramForwardedMessage),
-      hasReply: !!message.reply_to_message, inputCount: messages.length,
+      hasReply: !!(message.reply_to_message || message.external_reply), inputCount: messages.length,
     });
     const records = getTelegramRoutableThreadRecords(
       deps.threadStore?.list() ?? [],
@@ -4034,12 +4034,11 @@ export function createTelegramThreadRerouteRuntime<
       const copyId = copies && ids.length === 1 ? copies.get(ids[0]!) : undefined;
       if (copies && (!Number.isSafeInteger(copyId) || copyId! <= 0))
         throw new Error("Reroute destination copy identity is unavailable.");
-      const routed = {
+      const routed = Media.stripCrossTabTelegramReplyContext({
         ...message,
         message_id: copyId ?? 0,
         message_thread_id: threadId,
-        reply_to_message: undefined,
-      } as TMessage;
+      }) as TMessage;
       return Updates.carryTelegramUpdateExecutionFence(message,
         copies ? Turns.withTelegramTurnReplyAnchor(routed) : routed);
     });

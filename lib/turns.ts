@@ -517,7 +517,7 @@ export function createTelegramPromptTurnRuntimePreparer<
           firstMessage,
           processedReply?.promptFiles ?? replyFiles,
           processedReply?.handlerOutputs,
-          replyUnavailable,
+          { unavailable: replyUnavailable },
         )
       : "";
     const forwardEntries = messages.flatMap((message) => {

@@ -487,3 +487,146 @@ test("telegram_group_history tool is read-only, defaultActive:false, locked to a
   fence.restore();
   assert.deepEqual(activeTools, ["read", "bash", "edit"]);
 });
+
+test("Group history buffer records, searches, and preserves quotedText and externalReplyFrom across edits", () => {
+  let now = 500_000;
+  const buffer = createTelegramGroupHistoryBuffer({ now: () => now });
+  const access: TelegramProfileAccessConfig = {
+    groups: [
+      {
+        chatId: -1001,
+        enabled: true,
+        members: "allowlist",
+        history: { enabled: true, maxMessages: 20, maxAgeMs: 60_000, maxBytes: 4096 },
+      },
+    ],
+  };
+
+  buffer.recordMessage({
+    profileName: "default",
+    access,
+    message: {
+      message_id: 10,
+      date: 500,
+      chat: { id: -1001, type: "supergroup" },
+      from: { id: 42, username: "alice" },
+      text: "Check this excerpt",
+      external_reply: {
+        origin: { type: "user", sender_user: { id: 77, username: "bob" } },
+        chat: { id: -1002, title: "Releases" },
+      },
+      quote: { text: "Deprecated flag removed", is_manual: true },
+    },
+  });
+
+  // Edit omits quote/external_reply metadata -> buffer preserves original quote attribution.
+  buffer.recordMessage({
+    profileName: "default",
+    access,
+    edited: true,
+    updateId: 2,
+    message: {
+      message_id: 10,
+      date: 500,
+      edit_date: 505,
+      chat: { id: -1001, type: "supergroup" },
+      from: { id: 42, username: "alice" },
+      text: "Check this updated excerpt",
+    },
+  });
+
+  const byQuote = buffer.query({
+    profileName: "default",
+    chatId: -1001,
+    access,
+    params: { query: "deprecated flag" },
+  });
+  assert.equal(byQuote.entries.length, 1);
+  assert.equal(byQuote.entries[0]!.text, "Check this updated excerpt");
+  assert.equal(byQuote.entries[0]!.quotedText, "Deprecated flag removed");
+  assert.equal(byQuote.entries[0]!.externalReplyFrom, "@bob (Releases)");
+  assert.equal(byQuote.entries[0]!.edited, true);
+
+  const byExternalOrigin = buffer.query({
+    profileName: "default",
+    chatId: -1001,
+    access,
+    params: { query: "releases" },
+  });
+  assert.equal(byExternalOrigin.entries.length, 1);
+
+  // Blocking a quoted author excludes their quotes on admission and purges buffered quotes on reconcile.
+  const deniedAccess: TelegramProfileAccessConfig = {
+    ...access,
+    denyUsers: [{ userId: 77, addedAtMs: 1 }],
+  };
+  buffer.reconcile("default", deniedAccess);
+  const afterBlock = buffer.query({
+    profileName: "default",
+    chatId: -1001,
+    access: deniedAccess,
+  });
+  assert.equal(afterBlock.entries.length, 1);
+  assert.equal(afterBlock.entries[0]!.text, "Check this updated excerpt");
+  assert.equal(afterBlock.entries[0]!.quotedText, undefined);
+  assert.equal(afterBlock.entries[0]!.externalReplyFrom, undefined);
+  assert.equal("quotedSenderId" in afterBlock.entries[0]!, false);
+
+  // New message quoting a blocked user (reply_to_message or external_reply) omits quotedText/externalReplyFrom,
+  // and later edits cannot revive redacted quote data.
+  buffer.recordMessage({
+    profileName: "default",
+    access: deniedAccess,
+    message: {
+      message_id: 11,
+      date: 510,
+      chat: { id: -1001, type: "supergroup" },
+      from: { id: 42, username: "alice" },
+      text: "Responding to blocked reply",
+      reply_to_message: { message_id: 9, from: { id: 77, username: "bob" } },
+      quote: { text: "Secret blocked text", is_manual: true },
+    },
+  });
+  buffer.recordMessage({
+    profileName: "default",
+    access: deniedAccess,
+    edited: true,
+    updateId: 3,
+    message: {
+      message_id: 10,
+      date: 500,
+      edit_date: 515,
+      chat: { id: -1001, type: "supergroup" },
+      from: { id: 42, username: "alice" },
+      text: "Edited after block",
+      external_reply: {
+        origin: { type: "user", sender_user: { id: 77, username: "bob" } },
+      },
+      quote: { text: "Attempted revival", is_manual: true },
+    },
+  });
+  const blockedSearch = buffer.query({
+    profileName: "default",
+    chatId: -1001,
+    access: deniedAccess,
+    params: { query: "blocked text" },
+  });
+  assert.equal(blockedSearch.entries.length, 0);
+  const allAfter = buffer.query({
+    profileName: "default",
+    chatId: -1001,
+    access: deniedAccess,
+  });
+  assert.deepEqual(
+    allAfter.entries.map((entry) => ({
+      id: entry.messageId,
+      text: entry.text,
+      quotedText: entry.quotedText,
+      externalReplyFrom: entry.externalReplyFrom,
+    })),
+    [
+      { id: 10, text: "Edited after block", quotedText: undefined, externalReplyFrom: undefined },
+      { id: 11, text: "Responding to blocked reply", quotedText: undefined, externalReplyFrom: undefined },
+    ],
+  );
+});

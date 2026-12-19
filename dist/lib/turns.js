@@ -296,7 +296,7 @@ export function createTelegramPromptTurnRuntimePreparer(deps) {
             : undefined;
         assertCurrent?.();
         const replyContext = firstMessage
-            ? buildTelegramReplyContextBlock(firstMessage, processedReply?.promptFiles ?? replyFiles, processedReply?.handlerOutputs, replyUnavailable)
+            ? buildTelegramReplyContextBlock(firstMessage, processedReply?.promptFiles ?? replyFiles, processedReply?.handlerOutputs, { unavailable: replyUnavailable })
             : "";
         const forwardEntries = messages.flatMap((message) => {
             const context = extractTelegramForwardContextText(message, deps.getAllowedUserId?.());

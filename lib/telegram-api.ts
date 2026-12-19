@@ -22,7 +22,13 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import { captureTelegramDrainObserver } from "./machine.ts";
-import { type TelegramAttachmentRequestCandidate, type TelegramAttachmentSource } from "./media.ts";
+import {
+  type TelegramAttachmentRequestCandidate,
+  type TelegramAttachmentSource,
+  type TelegramExternalReplyInfo,
+  type TelegramMessageForwardOrigin,
+  type TelegramTextQuote,
+} from "./media.ts";
 import { resolveTelegramAttachmentsDir } from "./paths.ts";
 import { TELEGRAM_ARTIFACT_MAX_BYTES } from "./wire.ts";
 import type { TelegramWorkspaceAdmissionLedger, TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
@@ -74,12 +80,15 @@ export interface TelegramUser {
   id: number;
   is_bot: boolean;
   first_name: string;
+  last_name?: string;
   username?: string;
 }
 
 export interface TelegramChat {
   id: number;
   type: string;
+  title?: string;
+  username?: string;
 }
 
 export interface TelegramPhotoSize {
@@ -135,9 +144,13 @@ export interface TelegramMessage {
   message_id: number;
   chat: TelegramChat;
   from?: TelegramUser;
+  forward_origin?: TelegramMessageForwardOrigin;
   text?: string;
   caption?: string;
   rich_message?: TelegramRichMessage;
+  reply_to_message?: TelegramMessage;
+  external_reply?: TelegramExternalReplyInfo;
+  quote?: TelegramTextQuote;
   media_group_id?: string;
   photo?: TelegramPhotoSize[];
   document?: TelegramDocument;
@@ -196,6 +209,8 @@ export interface TelegramGuestMessage {
   guest_bot_caller_user?: TelegramUser;
   guest_bot_caller_chat?: TelegramChat;
   reply_to_message?: TelegramMessage;
+  external_reply?: TelegramExternalReplyInfo;
+  quote?: TelegramTextQuote;
 }
 
 export interface TelegramUpdate {

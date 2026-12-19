@@ -4,7 +4,6 @@
  * Wires authorized updates into known private SDK collection, menus, commands, media grouping, and prompt queueing; owns exact assistant-output target/route authority capture
  */
 import { readFile } from "node:fs/promises";
-import { basename, dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import * as Bus from "./bus.js";
 import * as Commands from "./commands.js";
@@ -92,28 +91,6 @@ export function resolveTelegramGuestFileScope(input) {
             return String(Math.abs(candidate.id));
     }
     return "guest";
-}
-function appendTelegramSourceAttachmentSection(text, from, files, outputs = []) {
-    if (files.length === 0 && outputs.length === 0)
-        return text;
-    const dirs = [...new Set(files.map((file) => dirname(file.path)))];
-    const sameDir = dirs.length === 1;
-    const source = from ? `|from:${from}` : "";
-    const header = sameDir
-        ? `[attachments${source}] ${dirs[0]}`
-        : `[attachments${source}]`;
-    const items = sameDir
-        ? files.map((file) => `/${basename(file.path)}`)
-        : files.map((file) => file.path);
-    const sections = text ? [text] : [];
-    if (items.length > 0) {
-        sections.push(`${header}\n${items.map((item) => `- ${item}`).join("\n")}`);
-    }
-    if (outputs.length > 0) {
-        const outputHeader = `[outputs${source}]`;
-        sections.push(`${outputHeader}\n${outputs.map((output) => `- ${output}`).join("\n")}`);
-    }
-    return sections.join("\n\n");
 }
 function hasActiveLeaderTopic(records, profileKey, instanceId) {
     return records.some((record) => {
@@ -990,7 +967,6 @@ function createTelegramRouteGuestHandler(context) {
         const guestBotCallerUser = gm.guest_bot_caller_user;
         const guestBotCallerChat = gm.guest_bot_caller_chat;
         const ownerUserId = deps.configStore.getAllowedUserId();
-        const replyPeer = formatTelegramPromptPeer(replyFromRaw);
         const guestPeer = resolveTelegramGuestPromptPeer({
             chatType,
             chat: chatRaw,
@@ -1022,10 +998,6 @@ function createTelegramRouteGuestHandler(context) {
             prefixParts.push("trust:allowed");
         }
         const telegramPrefix = `[${prefixParts.join("|")}]`;
-        // Extract reply context
-        const replyText = replyMsg
-            ? (replyMsg.text || replyMsg.caption || "").trim()
-            : "";
         // Download files, run inbound handlers
         const guestMsg = guestMessage;
         // Guest message IDs belong to the peer's chat; scope files to that peer so they cannot collide with bot-chat files.
@@ -1054,14 +1026,7 @@ function createTelegramRouteGuestHandler(context) {
         const processed = await deps.inboundHandlerRuntime.process(files, text, ctx, assertExecutionCurrent);
         assertExecutionCurrent();
         const rawText = processed.rawText || text;
-        let sourceContext = "";
-        if (replyMsg) {
-            const replyHeader = replyPeer ? `[reply|from:${replyPeer}]` : "[reply]";
-            const replyBlock = replyText
-                ? `${replyHeader} ${replyText}`
-                : replyHeader;
-            sourceContext = appendTelegramSourceAttachmentSection(replyBlock, replyPeer, processedReply?.promptFiles ?? replyFiles, processedReply?.handlerOutputs);
-        }
+        const sourceContext = Media.buildTelegramReplyContextBlock(guestMsg, processedReply?.promptFiles ?? replyFiles, processedReply?.handlerOutputs, { formatUser: formatTelegramPromptPeer, includeEmptyReplyHeader: true });
         const promptText = Turns.buildTelegramTurnPrompt({
             telegramPrefix,
             rawText,
@@ -1172,11 +1137,13 @@ function createTelegramLiveRebindInputContinuation(context) {
             assertCurrent();
             const routed = messages.map((message) => {
                 const sameTarget = message.message_thread_id === target.threadId;
-                return Updates.carryTelegramUpdateExecutionFence(message, {
-                    ...message,
-                    message_thread_id: target.threadId,
-                    ...(sameTarget ? {} : { message_id: 0, reply_to_message: undefined }),
-                });
+                return Updates.carryTelegramUpdateExecutionFence(message, (sameTarget
+                    ? { ...message, message_thread_id: target.threadId }
+                    : Media.stripCrossTabTelegramReplyContext({
+                        ...message,
+                        message_thread_id: target.threadId,
+                        message_id: 0,
+                    })));
             });
             const enqueue = async (values, turnCtx) => {
                 assertCurrent();
@@ -2090,21 +2057,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                         ...(senderLabel ? { from: senderLabel } : {}),
                         ...(role === "allowed" ? { trust: "allowed" } : {}),
                     });
-                    const replyMsg = message
-                        .reply_to_message;
-                    let sourceContext = "";
-                    if (replyMsg) {
-                        const replyText = (replyMsg.text ||
-                            replyMsg.caption ||
-                            "").trim();
-                        const replyFrom = replyMsg.from;
-                        const replySender = formatTelegramGroupPromptSender(replyFrom);
-                        if (replyText) {
-                            sourceContext = replySender
-                                ? `[reply|from:${replySender}] ${replyText}`
-                                : `[reply] ${replyText}`;
-                        }
-                    }
+                    const sourceContext = Media.buildTelegramReplyContextBlock(message, [], [], { formatUser: formatTelegramGroupPromptSender });
                     const suffix = Turns.buildTelegramTurnPrompt({
                         telegramPrefix,
                         rawText: "",

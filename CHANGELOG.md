@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `Inbound replies`: Telegram quotes and cross-chat replies now carry excerpts and source attribution into prompt context without downloading external media.
+
 ## 0.70.0: Testing Architecture
 
 - `Slot rotation`: At full capacity, a new connection can reuse an eligible slot after durable local retirement without waiting for Telegram to delete the old Thread. An unconfirmed cleanup can leave an unbound tab but cannot block later connections. An interrupted attempt resumes without repeating deletion. Live instances, accepted work and uncertain custody remain protected.
