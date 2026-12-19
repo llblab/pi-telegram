@@ -2662,6 +2662,10 @@ function liveRebindOldTargetUnknown(value: TelegramWorkspaceLiveRebindIntent): b
 function retainLiveRebind(value: TelegramWorkspaceLiveRebindIntent): boolean {
   return liveRebindActive(value) || liveRebindOldTargetUnknown(value) || value.oldTargetProtected === true;
 }
+/** A stale read, distinct from a scope change, protection refusal or a failing observer. */
+export class TelegramLiveRebindSnapshotChanged extends Error {
+  constructor() { super("Workspace live-rebind observation changed."); }
+}
 function matchesRetainedLiveRebind(
   retained: readonly TelegramWorkspaceLiveRebindIntent[] | undefined,
   expected: TelegramWorkspaceLiveRebindIntent,
@@ -6496,11 +6500,9 @@ export function createTelegramTopicTargetStore(
       try {
         // A synchronous read-only grant is safe both before and inside an owned publication frame; no nested transaction.
         const file = parseTopicTargetFile(readStoreSnapshot(path, false));
-        if (
-          !scopeMatches(path, profile) ||
-          !matchesRetainedLiveRebind(file.workspaceRestore?.liveRebindings, expected)
-        )
-          throw new Error("Workspace live-rebind observation changed.");
+        if (!scopeMatches(path, profile)) throw new Error("Workspace live-rebind scope changed.");
+        if (!matchesRetainedLiveRebind(file.workspaceRestore?.liveRebindings, expected))
+          throw new TelegramLiveRebindSnapshotChanged();
         assertWorkspaceRestoreBindingProtection(file);
         assertRestoreRecoveryProtection(
           path,
@@ -6511,14 +6513,9 @@ export function createTelegramTopicTargetStore(
           threads: file.threads,
           workspaceBindings: file.workspaceBindings,
         });
-        if (
-          !scopeMatches(path, profile) ||
-          !isDeepStrictEqual(
-            parseTopicTargetFile(readStoreSnapshot(path, false)),
-            file,
-          )
-        )
-          throw new Error("Workspace live-rebind observation changed.");
+        if (!scopeMatches(path, profile)) throw new Error("Workspace live-rebind scope changed.");
+        if (!isDeepStrictEqual(parseTopicTargetFile(readStoreSnapshot(path, false)), file))
+          throw new TelegramLiveRebindSnapshotChanged();
       } finally {
         if (freshRead) workspaceFreshReadDepth -= 1;
       }

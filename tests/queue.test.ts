@@ -35,6 +35,7 @@ import {
   assertTelegramQueueItemAdmissionValid,
   buildPendingTelegramControlItem,
   buildTelegramAgentEndPlan,
+  formatTelegramAgentFailure,
   buildTelegramAgentStartPlan,
   buildTelegramSessionShutdownState,
   buildTelegramSessionStartState,
@@ -3320,7 +3321,7 @@ test("Agent end runtime keeps plain notices in the active turn target", async ()
     assistant: {},
   });
   assert.deepEqual(replies, [
-    { text: "boom", target },
+    { text: "<b>🛑 Agent stopped unexpectedly.</b>", target },
     { text: "Attached requested file(s).", target },
   ]);
 });
@@ -4858,9 +4859,36 @@ test("Agent lifecycle retains retryable errors until recovery or settlement", as
     "provider-retry:settled-failure",
     "reset",
     "clear",
-    "error:WebSocket error",
+    "error:<b>🛑 Agent stopped unexpectedly.</b>",
     "dispatch",
   ]);
+  events.length = 0;
+  await hooks.onAgentSettled({}, "ctx");
+  assert.equal(events.length, 0);
+  activeTurn = turn;
+  await hooks.onAgentEnd({ messages: [{ result: "error" }] }, "ctx");
+  const replacement = createQueueTestPromptTurn({ chatId: 99 });
+  activeTurn = replacement;
+  await hooks.onAgentSettled({}, "ctx");
+  assert.equal(activeTurn, replacement, "An old error must not finalize a replacement turn");
+  await hooks.onAgentEnd({ messages: [{ result: "error" }] }, "ctx");
+  await hooks.onAgentSettled({ aborted: true }, "ctx");
+  assert.equal(activeTurn, undefined);
+  assert.equal(events.some(event => event.startsWith("error:")), false);
+});
+
+test("Terminal notices project only known failure categories, never provider text", () => {
+  for (const [detail, reason] of [
+    ["You have hit your ChatGPT usage limit (plus).", "usage limit reached"],
+    ["insufficient_quota", "usage limit reached"],
+    ["rate_limit_exceeded", "rate limit reached"],
+    ["Provider finish_reason: content_filter", "safety policy restriction"],
+    ["Your request was flagged for potential cybersecurity risk", "safety policy restriction"],
+    ["invalid_api_key", "authentication failed"],
+  ] as const) assert.equal(formatTelegramAgentFailure(`${detail}: <secret> user payload`), `🛑 Agent stopped: ${reason}.`);
+  for (const detail of [undefined, "429", "unknown error: <sensitive>", "cybersecurity overview"])
+    assert.equal(formatTelegramAgentFailure(detail), "🛑 Agent stopped unexpectedly.");
+  assert.equal(formatTelegramAgentFailure("This operation was aborted."), undefined);
 });
 
 test("Agent start hook binds abort handler and runtime ports", async () => {

@@ -758,6 +758,10 @@ export declare function isTelegramTemporaryThreadFullyResolved(entry: TelegramTe
 export declare function isTelegramTemporaryThreadForwardResolved(entry: TelegramTemporaryThreadEntry): boolean;
 /** Canonical issuance is distinct from cleanup completion, source disposition and peer dispatch readiness. */
 export declare function isTelegramLiveRebindInputAuthorized(value: TelegramWorkspaceLiveRebindIntent): boolean;
+/** A stale read, distinct from a scope change, protection refusal or a failing observer. */
+export declare class TelegramLiveRebindSnapshotChanged extends Error {
+    constructor();
+}
 /** The unified section accepts only lossless current-format Workspace evidence, never tolerant legacy repair. */
 export declare function parseTelegramWorkspaceStateSection(value: unknown, profile: string): TelegramTopicTargetFile | undefined;
 export declare function resolveTelegramWorkspaceProvisionRecoveryPath(statePath: string, profileName?: string, layout?: "consolidated"): string;

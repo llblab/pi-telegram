@@ -3371,6 +3371,7 @@ export default function (
     sendRecordVoiceAction,
     sendMarkdownReply,
     sendTextReply,
+    sendAgentNotice: replyRuntime.sendTextReply,
     dispatchNextQueuedTelegramTurn,
     onSteerTurnEnd,
     releaseNativeSteerProtection,

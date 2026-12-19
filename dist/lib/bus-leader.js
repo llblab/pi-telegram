@@ -2759,7 +2759,7 @@ export function createTelegramBusSelectedMenuDeliveryHandler(deps) {
                     }
                     : { message_id: effect.messageId }),
             };
-            const assertRecipientCurrent = () => {
+            const assertRecipientCurrent = (requireAcceptance = false) => {
                 const activeAuthority = capture.call(workspace), live = registry.get(expected.instanceId);
                 if (!isCallerCurrent() ||
                     deps.workspace !== workspace ||
@@ -2805,12 +2805,16 @@ export function createTelegramBusSelectedMenuDeliveryHandler(deps) {
                     resolveJournal.call(workspace, live) !== recipient.journalBindingKey)
                     throw new Error("Selected-menu authority changed.");
                 const latest = store.listLiveRebindings().find(value => value.request.operationId === intent.request.operationId);
-                if (!latest || !Threads.isTelegramLiveRebindInputAuthorized(latest) ||
-                    !isDeepStrictEqual({ ...latest, ...(intent.inputRelease ? { inputRelease: intent.inputRelease } : {}), revision: intent.revision, updatedAtMs: intent.updatedAtMs }, intent) ||
-                    (latest.inputRelease !== intent.inputRelease && !(intent.inputRelease === "issued" && latest.inputRelease === "accepted")))
+                if (!latest || !Threads.isTelegramLiveRebindInputAuthorized(latest))
+                    throw new Error("Selected-menu input grant is unavailable.");
+                const accepted = intent.inputRelease === "issued" && latest.inputRelease === "accepted" &&
+                    latest.updatedAtMs >= intent.updatedAtMs && isDeepStrictEqual(latest, {
+                    ...intent, inputRelease: "accepted", revision: intent.revision + 1, updatedAtMs: latest.updatedAtMs,
+                });
+                if (!accepted && (requireAcceptance || !isDeepStrictEqual(latest, intent)))
                     throw new Error("Selected-menu input grant changed.");
                 let confirmed = false;
-                snapshot.call(threads, latest, (view) => {
+                const observe = (view) => {
                     const bindings = (view.workspaceBindings ?? []).filter((value) => value.bindingKey === intent.request.binding.bindingKey);
                     const owners = view.threads.filter((value) => value.status === "active" &&
                         (value.slot === intent.request.binding.slot ||
@@ -2833,7 +2837,17 @@ export function createTelegramBusSelectedMenuDeliveryHandler(deps) {
                             !!live.cwd &&
                             WorkspaceIdentity.normalizeTelegramWorkspacePath(live.cwd) ===
                                 binding.cwd;
-                });
+                };
+                try {
+                    snapshot.call(threads, latest, observe);
+                }
+                catch (error) {
+                    // Acceptance can cross either snapshot read. Re-prove only that single successor;
+                    // never replay the API call, publication or any other effect.
+                    if (requireAcceptance || latest.inputRelease !== "issued" || !(error instanceof Threads.TelegramLiveRebindSnapshotChanged))
+                        throw error;
+                    return assertRecipientCurrent(true);
+                }
                 if (!confirmed || !isCallerCurrent() || !authority.isCurrent())
                     throw new Error("Selected-menu canonical recipient is unavailable.");
             };

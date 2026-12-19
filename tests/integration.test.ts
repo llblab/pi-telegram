@@ -17894,6 +17894,57 @@ test(`Extension runtime preserves accepted work and fences delivery after ${loss
 }, 40_000);
 }
 
+test("Connected local runs publish one terminal failure to the original Thread only after settlement", async t => {
+  const config = await createRuntimeTelegramConfigFixture();
+  const { handlers, commands, pi } = createRuntimePiHarness();
+  const ctx = createRuntimeExtensionContext();
+  const sent: Record<string, unknown>[] = [];
+  const restoreFetch = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input);
+    if (method === "getMe") return createRuntimeTelegramApiResponse({ id: 123, has_topics_enabled: true });
+    if (method === "createForumTopic") return createRuntimeTelegramApiResponse({ message_thread_id: 42, name: "Fixture" });
+    if (method === "getUpdates") return new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError")), { once: true });
+    });
+    if (method === "sendMessage" || method === "sendRichMessage") {
+      sent.push(parseJsonRequestBody(init) ?? {});
+      return createRuntimeTelegramApiResponse({ message_id: 100 + sent.length });
+    }
+    return createRuntimeTelegramApiResponse(true);
+  });
+  try {
+    await config.write({ botToken: "123:fixture", botId: 123, allowedUserId: 77 });
+    (await getRuntimeTelegramExtension())(pi);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    await waitForRuntimeState(t, "Thread connection notice", () => sent.length === 1);
+    sent.length = 0;
+    const end = async (stopReason: string) => {
+      await handlers.get("agent_start")!({}, ctx);
+      const message = { role: "assistant", content: [], stopReason, errorMessage: "insufficient_quota: PRIVATE_PROVIDER_DETAILS" };
+      await handlers.get("message_end")!({ message }, ctx);
+      await handlers.get("agent_end")!({ messages: [message] }, ctx);
+    };
+    const settle = (aborted = false) => handlers.get("agent_settled")!({ aborted }, ctx);
+    await end("error"); await end("stop"); await settle();
+    await end("error"); await settle(true);
+    await end("aborted"); await settle(true);
+    await end("error");
+    assert.equal(sent.length, 0, "Neither intermediate errors nor manual stops are terminal failures");
+    await settle(); await settle();
+    await waitForRuntimeState(t, "terminal notice", () => sent.length > 0);
+    assert.deepEqual(sent.map(row => [row.chat_id, row.message_thread_id, row.parse_mode, row.text]),
+      [[77, 42, "HTML", "<b>🛑 Agent stopped: usage limit reached.</b>"]]);
+    await end("error");
+    await commands.get("telegram-disconnect")!.handler("", ctx);
+    await settle();
+  } finally {
+    await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
+    restoreFetch(); await config.restore();
+  }
+  assert.equal(sent.filter(row => String(row.text).includes("🛑")).length, 1, "A disconnected run cannot publish a stale notice");
+});
+
 test("Extension runtime ignores the retired proactive opt-out while Telegram is connected", async () => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const sentBodies: Array<Record<string, unknown>> = [];

@@ -445,7 +445,7 @@ export declare function createTelegramAgentLifecycleHooks<TTurn extends PendingT
     onToolExecutionEnd: (_event: TelegramToolExecutionHookEvent, ctx: TContext) => void;
     onAgentStart: (_event: TelegramAgentStartHookEvent, ctx: TContext) => Promise<void>;
     onAgentEnd(event: TelegramAgentEndHookEvent<TMessage>, ctx: TContext): Promise<void>;
-    onAgentSettled(_event: unknown, ctx: TContext): Promise<void>;
+    onAgentSettled(event: unknown, ctx: TContext): Promise<void>;
     clearRetainedAgentEnd(): void;
 };
 export declare function createTelegramToolExecutionHooks<TContext>(deps: TelegramToolExecutionHookRuntimeDeps<TContext>): {
@@ -460,6 +460,9 @@ export interface TelegramAgentEndPlan {
     shouldSendErrorMessage: boolean;
     shouldSendAttachmentNotice: boolean;
 }
+export declare function isAbortedSettlement(event: unknown): boolean;
+/** Provider errors may include credentials, user text or markup. Project only known categories. */
+export declare function formatTelegramAgentFailure(message?: string): string | undefined;
 export interface TelegramAgentEndAssistantResult {
     text?: string;
     stopReason?: string;
