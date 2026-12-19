@@ -2707,23 +2707,27 @@ export function createTelegramBusSelectedMenuDeliveryHandler(deps) {
             const workspace = deps.workspace, api = deps.api, registry = deps.followerRegistry, protocol = structuredClone(deps.protocolIdentity);
             const scope = workspace?.getScopeKey, scopeKey = scope?.call(workspace);
             const capture = workspace?.captureAuthority, getStore = workspace?.getStore, threads = workspace?.threadStore, resolveJournal = workspace?.getJournalBindingKey, run = workspace?.run, runtime = api?.runtime, call = runtime?.call, authorize = api?.authorize, record = api?.record;
-            const authority = capture?.call(workspace), store = getStore?.call(workspace), follower = registry.get(expected.instanceId);
+            const sample = threads?.observeWorkspaceSnapshot;
             if (!scopeKey?.trim() ||
-                !authority ||
-                !isDeepStrictEqual(authority.executor, executor) ||
-                authority.operatorUserId !== expected.operatorUserId ||
-                !store ||
+                typeof sample !== "function" ||
                 typeof threads?.withWorkspaceLiveRebindSnapshot !== "function" ||
                 typeof resolveJournal !== "function" ||
                 typeof run !== "function" ||
                 typeof call !== "function" ||
                 typeof authorize !== "function" ||
-                typeof record !== "function" ||
-                !follower)
+                typeof record !== "function")
                 throw new Error("Selected-menu proof/API owner is unavailable.");
-            const retained = store
-                .listLiveRebindings()
-                .find((value) => value.request.operationId === expected.operationId);
+            // A follower admission write can replace the shared envelope without changing
+            // the grant. Serialize each synchronous proof, never the API or publication.
+            const observeWorkspace = sample.bind(threads);
+            const { authority, store, follower, retained } = observeWorkspace(() => {
+                const authority = capture?.call(workspace), store = getStore?.call(workspace), follower = registry.get(expected.instanceId);
+                if (!authority || !isDeepStrictEqual(authority.executor, executor) ||
+                    authority.operatorUserId !== expected.operatorUserId || !store || !follower)
+                    throw new Error("Selected-menu proof/API owner is unavailable.");
+                const retained = store.listLiveRebindings().find(value => value.request.operationId === expected.operationId);
+                return { authority, store, follower, retained };
+            });
             if (!retained ||
                 !Threads.isTelegramLiveRebindInputAuthorized(retained) ||
                 retained.request.source.updateIds.length !== 1 ||
@@ -2772,6 +2776,7 @@ export function createTelegramBusSelectedMenuDeliveryHandler(deps) {
                     workspace.threadStore !== threads ||
                     workspace.getJournalBindingKey !== resolveJournal ||
                     workspace.run !== run ||
+                    threads.observeWorkspaceSnapshot !== sample ||
                     threads.withWorkspaceLiveRebindSnapshot !== snapshot ||
                     api.runtime !== runtime ||
                     runtime.call !== call ||
@@ -2851,7 +2856,7 @@ export function createTelegramBusSelectedMenuDeliveryHandler(deps) {
                 if (!confirmed || !isCallerCurrent() || !authority.isCurrent())
                     throw new Error("Selected-menu canonical recipient is unavailable.");
             };
-            const assertCurrent = () => {
+            const assertCurrent = () => observeWorkspace(() => {
                 assertRecipientCurrent();
                 const live = registry.get(expected.instanceId);
                 if (!live ||
@@ -2862,7 +2867,7 @@ export function createTelegramBusSelectedMenuDeliveryHandler(deps) {
                     }) !== true)
                     throw new Error("Selected-menu API recipient is unavailable.");
                 assertRecipientCurrent();
-            };
+            });
             assertCurrent();
             const result = await run({
                 operationId: createTelegramWorkspaceAdmissionOperationId(),

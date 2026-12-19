@@ -293,7 +293,7 @@ export declare function createTelegramBusSelectedMenuDeliveryHandler(deps: {
         getScopeKey(): string | undefined;
         captureAuthority(): Threads.TelegramWorkspaceRestoreAuthority | undefined;
         getStore(): Threads.TelegramWorkspaceRestore | undefined;
-        threadStore: Pick<Threads.TelegramTopicTargetStore, "withWorkspaceLiveRebindSnapshot">;
+        threadStore: Pick<Threads.TelegramTopicTargetStore, "observeWorkspaceSnapshot" | "withWorkspaceLiveRebindSnapshot">;
         getJournalBindingKey(follower: TelegramBusFollowerView): string | undefined;
         run: TelegramBusWorkspaceAdmissionRunner;
     };

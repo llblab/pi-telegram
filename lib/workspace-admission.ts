@@ -419,6 +419,8 @@ export interface TelegramWorkspaceAdmissionLedger {
     expected: TelegramWorkspaceRetirementFence,
   ) => boolean;
   releaseUnissuedThreadCleanupFence: TelegramWorkspaceAdmissionLedger["releaseUnissuedRetirementFence"];
+  /** Pressure only, after durable removal of this exact binding and intent. Not an absence ACK. */
+  completeReleasedSlot: (expected: TelegramWorkspaceRetirementFence) => boolean;
   completeRetirementFence: (
     expected: TelegramWorkspaceRetirementFence,
   ) => boolean;
@@ -2231,7 +2233,7 @@ export function createTelegramWorkspaceAdmissionLedger(
   function completeDestructiveFence(
     expected: TelegramWorkspaceRetirementFence,
     expectedKind: TelegramWorkspaceDeletionFenceKind,
-    requiredPhase: "commit-ready" | "deletion-rejected",
+    requiredPhase: "commit-ready" | "deletion-rejected" | "deletion-issued",
   ): boolean {
     assertOwnedFence(
       expected,
@@ -2251,9 +2253,7 @@ export function createTelegramWorkspaceAdmissionLedger(
       }
       if (state.fence.phase !== requiredPhase) {
         authorityChanged(
-          requiredPhase === "commit-ready"
-            ? "Telegram Workspace retirement commit is not ready."
-            : "Telegram Workspace retirement rejection is not confirmed.",
+          `Telegram Workspace fence completion requires ${requiredPhase}.`,
         );
       }
       delete state.fence;
@@ -2407,6 +2407,8 @@ export function createTelegramWorkspaceAdmissionLedger(
     completeRejectedRetirementFence,
     releaseUnissuedRetirementFence,
     releaseUnissuedThreadCleanupFence,
+    completeReleasedSlot: expected =>
+      completeDestructiveFence(expected, "pressure-retirement", "deletion-issued"),
     completeRetirementFence,
     completeThreadCleanupFence,
   };

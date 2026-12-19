@@ -277,6 +277,20 @@ for (const fault of ["current", "accept-at-snapshot", "accept-during-snapshot", 
           if (fault === "false-publication") return false;
           records.push(record); return true;
         } } };
+      if (fault === "current") {
+        // A follower admission write may replace state.json even when the grant is unchanged.
+        const sample = f.threads.observeWorkspaceSnapshot, list = f.store.listLiveRebindings;
+        const snapshot = f.threads.withWorkspaceLiveRebindSnapshot;
+        let observing = false;
+        f.threads.observeWorkspaceSnapshot = visit => sample(() => {
+          observing = true;
+          try { return visit(); } finally { observing = false; }
+        });
+        f.store.listLiveRebindings = () => { assert.ok(observing, "Unprotected menu grant read"); return list(); };
+        f.threads.withWorkspaceLiveRebindSnapshot = (expected, visit) => {
+          assert.ok(observing, "Unprotected recipient proof"); return snapshot(expected, visit);
+        };
+      }
       const delivery = createTelegramBusSelectedMenuDeliveryHandler(ports);
       const envelopeHandler = createRawTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry, authSecret: "secret", protocolIdentity: protocol,
         selectedMenuDelivery: fault === "missing-owner" ? undefined : delivery,
@@ -352,10 +366,10 @@ for (const fault of ["current", "accept-at-snapshot", "accept-during-snapshot", 
 }
 }
 
-async function waitForUnrefBackgroundTask(promise: Promise<void>): Promise<void> {
+async function waitForUnrefBackgroundTask(promise: Promise<void>, phase = "background task"): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Background task did not start.")), 1_000);
+    timer = setTimeout(() => reject(new Error(`Timed out after 1s waiting for ${phase}.`)), 1_000);
   });
   try {
     await Promise.race([promise, timeout]);
@@ -6454,6 +6468,15 @@ test("Workspace rotation integrates leader and follower allocation without bypas
         getWorkspaceAdmission: () => admission, runWorkspaceOperation: operations.run,
         captureWorkspaceExternalProtection: Object.assign((binding: Parameters<typeof observer>[0]) => {
           const victim = binding.target.threadId === 102;
+          if (victim && binding.eviction?.revokedWriter) {
+            assert.equal(registry.get("victim"), undefined);
+            assert.equal(store.hasPublishedFollowerBinding(victimReader), false);
+            assert.equal(binding.lastMeaningfulUseAtMs, victimUse);
+            assert.deepEqual(binding.eviction.revokedWriter, {
+              instanceId: "victim", registrationGeneration: "victim:1", registrationIncarnation: victimIncarnation,
+              profileKey: victimProfileKey, sessionId: "old-session", bindingKey: binding.bindingKey, target: victimTarget,
+            });
+          }
           if (victim && scenario === "cold-successor" && !registry.get("successor")) {
             registry.register({ instanceId: "successor", profileKey: victimProfileKey, target: victimTarget,
               cwd: binding.cwd, sessionId: binding.sessionId, slot: "C", connectedAtMs: 1,
@@ -6485,22 +6508,13 @@ test("Workspace rotation integrates leader and follower allocation without bypas
             const target = authorize();
             assert.equal(admission.read().fence?.phase, "deletion-issued");
             assert.deepEqual(admission.read().leases.map(lease => lease.operationKind), []);
-            assert.equal(store.listWorkspaceBindings().length, 26);
-            effects.push(`delete:${target.threadId}`);
+            assert.equal(store.listWorkspaceBindings().length, 25);
+            assert.equal(store.getWorkspaceBindingByTarget(target), undefined);
             if (target.threadId === 102 && !cold) {
               assert.equal(registry.get("victim"), undefined);
-              const persisted = createTelegramTopicTargetStore(storage);
-              await persisted.load();
-              const detached = persisted.getWorkspaceBinding("/old/2", "a", "old-session");
-              assert.ok(detached?.eviction);
-              assert.equal(detached.lastMeaningfulUseAtMs, victimUse);
-              assert.equal(persisted.hasPublishedFollowerBinding(victimReader), false);
-              assert.equal(observer(detached).liveOwner, "clear");
-              assert.deepEqual(detached.eviction.revokedWriter, {
-                instanceId: "victim", registrationGeneration: "victim:1", registrationIncarnation: victimIncarnation,
-                profileKey: victimProfileKey, sessionId: "old-session", bindingKey: detached.bindingKey, target: victimTarget,
-              });
+              assert.equal(store.hasPublishedFollowerBinding(victimReader), false);
             }
+            effects.push(`delete:${target.threadId}`);
             if (scenario === "unknown-delete") throw new Error("lost delete acknowledgement");
             if (scenario === "private-unreachable") throw Object.assign(
               new Error("Bad Request: message thread not found"), { status: 400, requestTarget: target },
@@ -6642,12 +6656,13 @@ test("Workspace rotation integrates leader and follower allocation without bypas
             register("first", { demandNewConnection: true }),
             register("second", { demandNewConnection: true }),
           ]);
-          if (scenario === "followers") {
+          if (scenario !== "protected") {
+            assert.equal(admission.read().fence, undefined);
             assert.ok(responses.every((response) => response?.kind === "bus.ack" && response.ok));
             assert.deepEqual(effects, ["delete:101", "create", "delete:100", "create"]);
             assert.equal(store.getWorkspaceBinding("/fresh/first", "a", "fresh-session")?.slot, "B");
             assert.equal(store.getWorkspaceBinding("/fresh/second", "a", "fresh-session")?.slot, "A");
-          } else if (scenario === "protected") {
+          } else {
             assert.ok(responses.every((response) => response?.kind === "bus.ack" && !response.ok));
             assert.ok(responses.every((response) => response?.kind === "bus.ack" && /protected-capacity/u.test(response.message ?? "")));
             assert.deepEqual(effects, []);
@@ -6659,11 +6674,6 @@ test("Workspace rotation integrates leader and follower allocation without bypas
             assert.equal(store.getWorkspaceBinding("/fresh/first", "a", "fresh-session"), undefined);
             assert.equal(store.getWorkspaceBinding("/fresh/second", "a", "fresh-session"), undefined);
             assert.equal(admission.read().fence, undefined);
-          } else {
-            assert.ok(responses.every((response) => response?.kind === "bus.ack" && !response.ok));
-            assert.deepEqual(effects, ["delete:101"]);
-            assert.equal(store.getWorkspaceBinding("/old/1", "a", "old-session")?.slot, "B");
-            assert.equal(admission.read().fence?.phase, "deletion-issued");
           }
         }
         assert.equal(store.listWorkspaceBindings().length, 26);
@@ -7477,6 +7487,7 @@ test("Follower reset edits only the follower's original connected notice", async
   const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "test", capabilities: [...TEST_BUS_PROTOCOL_IDENTITY.capabilities,
     TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE, TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT] });
   const registry = createTelegramBusFollowerRegistry();
+  let nextThreadId = 41;
   const messages: unknown[] = [], noticeEdits: unknown[] = [];
   const connectedNotice = Promise.withResolvers<void>();
   const renamedNotice = Promise.withResolvers<void>(), resetNotice = Promise.withResolvers<void>();
@@ -7486,7 +7497,7 @@ test("Follower reset edits only the follower's original connected notice", async
     topicTargetStore: store,
     async callApi<TResponse>(method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions) {
       options?.assertAuthority?.();
-      if (method === "createForumTopic") return { message_thread_id: 41 + messages.length } as TResponse;
+      if (method === "createForumTopic") return { message_thread_id: nextThreadId++ } as TResponse;
       if (method === "sendMessage") {
         messages.push(body);
         if (Number(body.message_thread_id) === 42) connectedNotice.resolve();
@@ -7509,14 +7520,14 @@ test("Follower reset edits only the follower's original connected notice", async
     assert.ok(registered?.kind === "bus.ack" && registered.ok, JSON.stringify(registered));
     const target = { chatId: 7, threadId: 42 }, request = { auth: "fixture", instanceId: "follower", registrationGeneration: "follower:1", target, sentAtMs: 1 };
     assert.equal(registry.get("follower")?.target?.threadId, target.threadId);
-    await waitForUnrefBackgroundTask(connectedNotice.promise);
+    await waitForUnrefBackgroundTask(connectedNotice.promise, "follower connected notice");
     const renamed = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { ...request, kind: "follower.renameThread", requestId: "rename", threadName: "Navigator" } });
     assert.ok(renamed?.kind === "bus.ack" && renamed.ok, JSON.stringify(renamed));
-    await waitForUnrefBackgroundTask(renamedNotice.promise);
+    await waitForUnrefBackgroundTask(renamedNotice.promise, "follower rename edit");
     const result = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { ...request, kind: "follower.resetThreadName", requestId: "reset" } });
     assert.ok(result?.kind === "bus.ack" && result.ok, JSON.stringify(result));
     assert.deepEqual(result.result, { threadName: "Beta" });
-    await waitForUnrefBackgroundTask(resetNotice.promise);
+    await waitForUnrefBackgroundTask(resetNotice.promise, "follower reset edit");
     assert.deepEqual(messages.map(body => (body as Record<string, unknown>).message_thread_id), [41, 42]);
     assert.deepEqual(noticeEdits, ["Navigator", "Beta"].map(name => ({ chat_id: 7, message_id: 142,
       text: `<b>📡 Instance <i>${name}</i> connected.</b>`, parse_mode: "HTML" })));

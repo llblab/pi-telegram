@@ -609,10 +609,12 @@ test("Rejected retirement remains fenced until exact cancellation completion and
     const ledger = createLedger({ path: temp.path, getNowMs: () => nowMs });
     const fenced = acquireFence(ledger);
     assert.throws(() => ledger.confirmRetirementRejection(fenced));
+    assert.throws(() => ledger.completeReleasedSlot(fenced));
     const issued = ledger.issueDeletionPermit(fenced);
     assert.equal(issued.kind, "issued");
     if (issued.kind !== "issued") return;
     assert.throws(() => ledger.completeRejectedRetirementFence(issued.fence));
+    assert.throws(() => ledger.completeReleasedSlot({ ...issued.fence, target: { ...target, threadId: 11 } }));
     assert.throws(() => ledger.confirmRetirementRejection({ ...issued.fence, target: { ...target, threadId: 11 } }));
     nowMs = 2000;
     const rejected = ledger.confirmRetirementRejection(issued.fence);
@@ -640,6 +642,7 @@ test("Rejected retirement remains fenced until exact cancellation completion and
     if (manual.kind !== "acquired") return;
     const manualIssued = successor.issueThreadCleanupDeletionPermit(manual.fence);
     assert.throws(() => successor.confirmRetirementRejection(manualIssued.fence));
+    assert.throws(() => successor.completeReleasedSlot(manualIssued.fence));
     writeFileSync(temp.path, JSON.stringify({ version: 1, profileKey, leases: [],
       fence: { ...manualIssued.fence, phase: "deletion-rejected", rejectionConfirmedAtMs: 3000 } }));
     assert.throws(() => successor.read(), error => isAdmissionError(error, "invalid-state"));

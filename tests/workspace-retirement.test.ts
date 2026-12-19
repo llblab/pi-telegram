@@ -40,7 +40,6 @@ import {
 import {
   createDefaultTelegramBridgeApiRuntime,
   setTelegramApiHttpsFetchForTesting,
-  TelegramApiStaleTargetError,
 } from "../lib/telegram-api.ts";
 import {
   compareTelegramWorkspaceEligibleVictims,
@@ -1892,17 +1891,16 @@ test("Dead-owner pressure reclamation retries an interrupted native journal publ
   }
 });
 
-test("Slot rotation cancels proven Telegram rejection but retains ambiguous deletion without replay", async (t) => {
+test("Slot release does not depend on Telegram cleanup or permit a second attempt", async (t) => {
   for (const outcome of ["rejected", "malformed", "forged", "server", "network", "false", "missing-private"] as const) {
     await t.test(outcome, async (t) => {
       const dir = await mkdtemp(join(tmpdir(), "pi-telegram-rotation-rejection-"));
       const attempts: string[] = [];
       t.mock.method(Date, "now", () => 61_000);
       let requests = 0;
-      let success = false;
+      const cleanup = Promise.withResolvers<string>();
       const fetch = async () => {
         requests++;
-        if (success) return new Response(JSON.stringify({ ok: true, result: true }));
         if (outcome === "network") throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
         if (outcome === "forged") throw Object.assign(new Error("Too Many Requests"), { status: 429 });
         if (outcome === "false") return new Response(JSON.stringify({ ok: true, result: false }));
@@ -1928,39 +1926,30 @@ test("Slot rotation cancels proven Telegram rejection but retains ambiguous dele
         const rotation = createTelegramWorkspaceSlotRotation({
           store, getAdmission: () => admission, getLeaderEpoch: () => 1,
           runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
-          getExternalProtection: clearExternalProtection, recordEvent() {},
+          getExternalProtection: clearExternalProtection,
+          recordEvent(_message, details) {
+            if (details.phase === "pressure-cleanup") cleanup.resolve(String(details.outcome));
+          },
           deleteThread(authorize) {
             attempts.push(admission.read().fence!.operationId);
             return api.deleteWorkspaceThread(authorize);
           },
         });
-        await assert.rejects(rotation(async () => { throw new TelegramWorkspaceSlotUnavailableError(); }),
-          outcome === "rejected" ? /delete-rejected/ : /delete-unconfirmed/);
+        const target = store.listWorkspaceBindings().find(binding => binding.slot === "A")!.target;
+        assert.equal(await rotation(async () => {
+          const claim = store.claimWorkspaceIdentity("/fresh", "fresh");
+          if (!claim) throw new TelegramWorkspaceSlotUnavailableError();
+          return claim.slot;
+        }), "A");
+        assert.equal(await cleanup.promise, outcome === "rejected" || outcome === "missing-private" ? "rejected" : "unconfirmed");
+        assert.equal(admission.read().fence, undefined);
+        assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
+        assert.equal(store.listWorkspaceBindings().length, 25);
+        assert.equal(store.getWorkspaceBindingByTarget(target), undefined);
+        assert.equal(store.isRetiredWorkspaceTarget(target, 1000), true);
+        assert.equal(await rotation(async () => "existing binding"), "existing binding");
         assert.equal(requests, 1);
-        assert.equal(store.listWorkspaceBindings().length, 26, "Private-chat unreachability never releases the slot or binding");
-        if (outcome === "missing-private") assert.equal(store.listWorkspaceRetirementIntents().length, 1);
-        if (outcome === "rejected") {
-          assert.equal(admission.read().fence, undefined);
-          assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
-          const lease = admission.acquireAdmission({ operationId: "after-rejection",
-            operationKind: "workspace.register-follower", scope: { kind: "profile" } });
-          assert.equal(lease.kind, "acquired");
-          if (lease.kind === "acquired") admission.releaseAdmission(lease.lease);
-          assert.equal(await rotation(async () => "existing binding"), "existing binding");
-          assert.equal(requests, 1);
-          success = true;
-          assert.equal(await rotation(async () => {
-            const claim = store.claimWorkspaceIdentity("/fresh", "fresh");
-            if (!claim) throw new TelegramWorkspaceSlotUnavailableError();
-            return claim.slot;
-          }), "A");
-          assert.equal(requests, 2);
-          assert.equal(new Set(attempts).size, 2, "Fresh attempts need distinct authority even with the same clock tick");
-        } else {
-          assert.equal(admission.read().fence?.phase, "deletion-issued");
-          await assert.rejects(rotation(async () => "existing binding"), /delete-unconfirmed/);
-          assert.equal(requests, 1);
-        }
+        assert.equal(attempts.length, 1);
       } finally {
         restoreFetch();
         await rm(dir, { recursive: true, force: true });
@@ -1969,84 +1958,41 @@ test("Slot rotation cancels proven Telegram rejection but retains ambiguous dele
   }
 });
 
-test("Rejected rotation recovery finishes each durable cancellation prefix without another delete", async (t) => {
-  for (const fault of ["rejection", "withdrawal", "withdrawal-same-store", "withdrawal-ack", "authority", "release", "release-ack"] as const) {
-    await t.test(fault, async (t) => {
-      const dir = await mkdtemp(join(tmpdir(), "pi-telegram-rejection-recovery-"));
-      const path = join(dir, "state.json");
-      const admissionPath = join(dir, "admission.json");
-      let requests = 0;
-      let fail = true;
-      let epoch = 1;
-      const fetch = async () => {
-        requests++;
-        return new Response(JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests" }), { status: 429 });
-      };
-      t.mock.method(globalThis, "fetch", fetch);
-      const restoreFetch = setTelegramApiHttpsFetchForTesting(fetch);
-      try {
-        const ledger = createRetirementAdmission(admissionPath);
-        const admission = { ...ledger,
-          confirmRetirementRejection(expected: Parameters<typeof ledger.confirmRetirementRejection>[0]) {
-            const result = ledger.confirmRetirementRejection(expected);
-            if (fail && fault === "rejection") throw new Error("interrupted rejection ACK");
-            return result;
-          },
-          completeRejectedRetirementFence(expected: Parameters<typeof ledger.completeRejectedRetirementFence>[0]) {
-            if (fail && fault === "release") throw new Error("interrupted release");
-            const result = ledger.completeRejectedRetirementFence(expected);
-            if (fail && fault === "release-ack") throw new Error("interrupted release ACK");
-            return result;
-          },
-        };
-        const backing = createTelegramTopicTargetStore({ path, getExternalReservedSlots: ledger.listReservedSlots });
-        const store = { ...backing, async persist() {
-          const cancelling = ledger.read().fence?.phase === "deletion-rejected";
-          if (fail && cancelling && (fault === "withdrawal" || fault === "withdrawal-same-store")) {
-            throw new Error("interrupted withdrawal");
-          }
-          await backing.persist();
-          if (fail && cancelling && fault === "withdrawal-ack") throw new Error("interrupted withdrawal ACK");
-          if (fail && cancelling && fault === "authority") epoch = 2;
-        } };
-        for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-        await store.persist();
-        const bindings = store.listWorkspaceBindings();
-        const api = createDefaultTelegramBridgeApiRuntime({
-          getBotToken: () => "123:fixture", recordRuntimeEvent() {}, workspaceAdmission: admission,
-        });
-        const rotation = createTelegramWorkspaceSlotRotation({
-          store, getAdmission: () => admission, getLeaderEpoch: () => epoch,
-          runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
-          getExternalProtection: clearExternalProtection, recordEvent() {}, deleteThread: api.deleteWorkspaceThread,
-        });
-        await assert.rejects(rotation(async () => { throw new TelegramWorkspaceSlotUnavailableError(); }),
-          /interrupted|fence-release-unconfirmed|delete-rejected|authority-changed/);
-        assert.equal(requests, 1);
-        assert.equal(ledger.read().fence?.phase, fault === "release-ack" ? undefined : "deletion-rejected");
-        fail = false;
-        const successorAdmission = createRetirementAdmission(admissionPath, "successor");
-        const successorStore = fault === "withdrawal-same-store" ? store : createTelegramTopicTargetStore({ path,
-          getExternalReservedSlots: successorAdmission.listReservedSlots });
-        const successor = createTelegramWorkspaceSlotRotation({
-          store: successorStore, getAdmission: () => successorAdmission, getLeaderEpoch: () => 2,
-          runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
-          getExternalProtection() { throw new Error("Cancellation must not require deletion eligibility"); },
-          recordEvent() {}, async deleteThread() { throw new Error("Deletion must not replay during cancellation"); },
-        });
-        assert.equal(await successor(async () => "restored binding"), "restored binding");
-        assert.equal(successorAdmission.read().fence, undefined);
-        const restored = createTelegramTopicTargetStore({ path });
-        await restored.load();
-        assert.deepEqual(restored.listWorkspaceRetirementIntents(), []);
-        assert.deepEqual(restored.listWorkspaceBindings(), bindings);
-        assert.equal(requests, 1);
-      } finally {
-        restoreFetch();
-        await rm(dir, { recursive: true, force: true });
-      }
+test("A retained rejection prefix closes without consuming new cleanup authority", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-rejection-recovery-"));
+  try {
+    const path = join(dir, "state.json"), admissionPath = join(dir, "admission.json");
+    const ledger = createRetirementAdmission(admissionPath);
+    const store = createTelegramTopicTargetStore({ path });
+    for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
+    const prepared = await prepareTelegramWorkspaceRetirement({
+      store, getExternalProtection: clearExternalProtection, getLeaderEpoch: () => 1,
+      getProfileKey: () => "default",
     });
-  }
+    assert.equal(prepared.kind, "ready");
+    if (prepared.kind !== "ready") return;
+    const { intent } = prepared;
+    const acquired = ledger.acquireRetirementFence({
+      operationId: "past-attempt", retirementIntentId: intent.id, bindingKey: intent.binding.bindingKey,
+      slot: intent.binding.slot!, target: intent.binding.target, leaderEpoch: 1, retirementRequestedAtMs: intent.requestedAtMs,
+    });
+    assert.equal(acquired.kind, "acquired");
+    if (acquired.kind !== "acquired") return;
+    const issued = ledger.issueDeletionPermit(acquired.fence);
+    if (issued.kind !== "issued") assert.fail();
+    ledger.confirmRetirementRejection(issued.fence);
+    const successor = createRetirementAdmission(admissionPath, "successor");
+    const reopened = createTelegramTopicTargetStore({ path });
+    const rotation = createTelegramWorkspaceSlotRotation({
+      store: reopened, getAdmission: () => successor, runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
+      getLeaderEpoch: () => 2, getExternalProtection: clearExternalProtection, recordEvent() {},
+      async deleteThread() { assert.fail("Cannot reissue a retained attempt"); },
+    });
+    assert.equal(await rotation(async () => "restored binding"), "restored binding");
+    assert.equal(successor.read().fence, undefined);
+    assert.deepEqual(reopened.listWorkspaceRetirementIntents(), []);
+    assert.deepEqual(reopened.listWorkspaceBindings(), store.listWorkspaceBindings());
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("Slot rotation recovers a committed binding removal before fence completion without deleting again", async () => {
@@ -2060,7 +2006,7 @@ test("Slot rotation recovers a committed binding removal before fence completion
     await store.persist();
     let deletions = 0;
     const rotation = createTelegramWorkspaceSlotRotation({
-      store, getAdmission: () => ({ ...admission, completeRetirementFence() { throw new Error("interrupted completion"); } }),
+      store, getAdmission: () => ({ ...admission, completeReleasedSlot() { throw new Error("interrupted completion"); } }),
       runExclusive: operations.runExclusive, getLeaderEpoch: () => 1,
       getExternalProtection: clearExternalProtection, recordEvent() {},
       async deleteThread(authorize) { authorize(); deletions++; },
@@ -2069,13 +2015,20 @@ test("Slot rotation recovers a committed binding removal before fence completion
     assert.equal(deletions, 1);
     assert.equal(store.listWorkspaceBindings().length, 25);
     assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
-    assert.equal(admission.read().fence?.phase, "commit-ready");
+    assert.equal(admission.read().fence?.phase, "deletion-issued");
     const reopened = createTelegramTopicTargetStore({ path, getExternalReservedSlots: admission.listReservedSlots });
     const successor = createTelegramWorkspaceSlotRotation({
       store: reopened, getAdmission: () => admission, runExclusive: operations.runExclusive,
       getLeaderEpoch: () => 2, getExternalProtection: clearExternalProtection, recordEvent() {},
       async deleteThread() { throw new Error("must not delete twice"); },
     });
+    const released = await readFile(path, "utf8");
+    const damaged = JSON.parse(released);
+    damaged.syncObservations = [];
+    await writeFile(path, JSON.stringify(damaged));
+    await assert.rejects(successor(async () => "unexpected"), /stale-intent/);
+    assert.equal(admission.read().fence?.phase, "deletion-issued");
+    await writeFile(path, released);
     const restoredSlot = await successor(async () => reopened.claimWorkspaceIdentity("/fresh", "new")?.slot);
     assert.equal(restoredSlot, "A");
     assert.equal(admission.read().fence, undefined);
@@ -2083,7 +2036,7 @@ test("Slot rotation recovers a committed binding removal before fence completion
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("Slot rotation retires an exact stale active target after confirmed deletion", async () => {
+test("Slot rotation refuses to resurrect a retired target while its cleanup is unsettled", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-rotation-stale-active-"));
   try {
     const path = join(dir, "state.json");
@@ -2173,9 +2126,9 @@ test("Slot rotation validates leader authority again at deletion issuance", asyn
     });
     await assert.rejects(rotate(async () => { throw new Error("unrelated failure"); }), /unrelated failure/);
     assert.equal(admission.read().fence, undefined);
-    await assert.rejects(rotate(async () => { throw new TelegramWorkspaceSlotUnavailableError(); }), /delete-unconfirmed/);
+    await assert.rejects(rotate(async () => { throw new TelegramWorkspaceSlotUnavailableError(); }), /authority-changed/);
     assert.equal(issued, 0);
-    assert.equal(store.listWorkspaceBindings().length, 26);
+    assert.equal(store.listWorkspaceBindings().length, 25);
     assert.equal(admission.read().fence?.phase, "deletion-issued");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -2229,91 +2182,54 @@ test("Retirement waits for active admission and releases an unissued fence on la
   }
 });
 
-test("Retirement execution retains unknown deletion without issuing a second request", async () => {
+test("Issued pressure cleanup recovers without Telegram proof only after exact custody revalidation", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-retained-"));
   try {
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
-    const admission = createRetirementAdmission(join(dir, "admission.json"));
-    const binding = { ...createTelegramWorkspaceBindingIdentity("/repo")!,
-      target: { chatId: 7, threadId: 42 }, slot: "A", inactiveSinceMs: 1, updatedAtMs: 2 };
-    store.upsertWorkspaceBinding(binding);
+    const path = join(dir, "state.json"), admissionPath = join(dir, "admission.json");
+    const store = createTelegramTopicTargetStore({ path });
+    const admission = createRetirementAdmission(admissionPath);
+    for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
+    const binding = store.listWorkspaceBindings().find(row => row.slot === "A")!;
     const intent = { id: "retire:a", reason: "pressure" as const, profileKey: "default",
       binding, leaderEpoch: 1, requestedAtMs: 3 };
     store.upsertWorkspaceRetirementIntent(intent);
-    const base = {
-      store, intent, admission, getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => 1, getProfileKey: () => "default",
-      runExclusive: async <T>(operation: () => Promise<T>) => operation(),
-    };
-    let deletionCalls = 0;
-    assert.deepEqual(await executeTelegramWorkspaceRetirement({ ...base,
-      async deleteForumTopic(permit) {
-        deletionCalls++;
-        assert.equal(permit.retirementIntentId, intent.id);
-        assert.equal(admission.read().fence?.phase, "deletion-issued");
-        assert.deepEqual(admission.acquireAdmission({
-          operationId: "late-api",
-          operationKind: "api.sendMessage",
-          scope: { kind: "target", target: binding.target },
-        }), { kind: "blocked", reason: "retirement-fenced" });
-        throw new Error("ACK unknown");
-      },
-    }), { kind: "retained", reason: "delete-unconfirmed" });
-    assert.equal(deletionCalls, 1);
-    assert.equal(admission.read().fence?.phase, "deletion-issued");
-    assert.equal(store.getWorkspaceBinding("/repo")?.slot, "A");
-    assert.deepEqual(store.listWorkspaceRetirementIntents(), [intent]);
-    assert.deepEqual(await executeTelegramWorkspaceRetirement({ ...base,
-      async deleteForumTopic() { throw new Error("must not issue twice"); },
-      confirmTargetAbsent: async () => "unknown",
-    }), { kind: "retained", reason: "delete-unconfirmed" });
-    assert.equal(deletionCalls, 1);
-    assert.equal(store.claimWorkspaceIdentity("/fresh", "fresh")?.slot, "B");
-    store.releaseWorkspaceClaim("fresh");
-    assert.deepEqual(await executeTelegramWorkspaceRetirement({ ...base,
-      async deleteForumTopic() { throw new Error("must not issue twice"); },
-      async confirmTargetAbsent() {
-        assert.equal(store.claimWorkspaceIdentity("/repo", "racer"), undefined);
-        return "absent";
-      },
-    }), { kind: "retired", bindingKey: binding.bindingKey, slot: "A" });
-    assert.equal(deletionCalls, 1);
-    assert.equal(store.getWorkspaceBinding("/repo"), undefined);
-    assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
-    assert.equal(admission.read().fence, undefined);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    await store.persist();
+    const acquired = admission.acquireRetirementFence({ operationId: "interrupted",
+      retirementIntentId: intent.id, bindingKey: binding.bindingKey, slot: "A", target: binding.target,
+      leaderEpoch: 1, retirementRequestedAtMs: intent.requestedAtMs });
+    if (acquired.kind !== "acquired") assert.fail();
+    const issued = admission.issueDeletionPermit(acquired.fence);
+    if (issued.kind !== "issued") assert.fail();
+    const successor = createRetirementAdmission(admissionPath, "successor");
+    const reopened = createTelegramTopicTargetStore({ path, getExternalReservedSlots: successor.listReservedSlots });
+    let protection = protectedEvidence, requests = 0;
+    const rotate = createTelegramWorkspaceSlotRotation({
+      store: reopened, getAdmission: () => successor, getLeaderEpoch: () => 2,
+      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
+      getExternalProtection: () => protection(),
+      recordEvent() {}, async deleteThread() { requests++; },
+    });
+    const allocate = () => rotate(async () => reopened.claimWorkspaceIdentity("/fresh", "fresh")?.slot);
+    await assert.rejects(allocate(), /protection-changed/);
+    assert.equal(reopened.listWorkspaceBindings().length, 26);
+    assert.deepEqual(successor.read().fence, issued.fence);
+    protection = unknownEvidence;
+    await assert.rejects(allocate(), /protection-changed/);
+    assert.deepEqual(successor.read().fence, issued.fence);
+    protection = clearExternalProtection;
+    assert.equal(await allocate(), "A");
+    assert.equal(requests, 0);
+    assert.equal(successor.read().fence, undefined);
+    assert.equal(reopened.isRetiredWorkspaceTarget(binding.target, issued.permit.issuedAtMs), true);
+    assert.equal(reopened.getWorkspaceBindingByTarget(binding.target), undefined);
+    assert.equal(reopened.upsertWorkspaceBinding(binding), undefined);
+    assert.throws(() => reopened.upsert({ profileKey: "stale", target: binding.target,
+      status: "active", slot: "A", createdAtMs: 1, updatedAtMs: 2 }), /Retired/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("Closed-but-existing topic evidence retains an issued retirement fence", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-closed-"));
-  try {
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
-    const admission = createRetirementAdmission(join(dir, "admission.json"));
-    const binding = { ...createTelegramWorkspaceBindingIdentity("/repo")!,
-      target: { chatId: 7, threadId: 42 }, slot: "A", inactiveSinceMs: 1, updatedAtMs: 2 };
-    store.upsertWorkspaceBinding(binding);
-    const intent = { id: "retire:closed", reason: "pressure" as const,
-      profileKey: "default", binding, leaderEpoch: 1, requestedAtMs: 3 };
-    store.upsertWorkspaceRetirementIntent(intent);
-    assert.deepEqual(await executeTelegramWorkspaceRetirement({
-      store, intent, admission, getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => 1, getProfileKey: () => "default",
-      runExclusive: async <T>(operation: () => Promise<T>) => operation(),
-      async deleteForumTopic() {
-        throw new TelegramApiStaleTargetError("forum topic closed",
-          { chatId: 7, threadId: 42 });
-      },
-    }), { kind: "retained", reason: "delete-unconfirmed" });
-    assert.equal(admission.read().fence?.phase, "deletion-issued");
-    assert.equal(store.getWorkspaceBinding("/repo")?.slot, "A");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
 
-test("Killed executor leaves durable intent for successor already-absence recovery", {
+test("A killed cleanup worker cannot prevent cold reuse or authorize another deletion", {
   skip: process.platform === "win32",
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-kill-"));
@@ -2346,7 +2262,7 @@ test("Killed executor leaves durable intent for successor already-absence recove
         getLeaderEpoch: () => 1, getProfileKey: () => 'default',
         runExclusive: async (operation) => operation(),
         deleteForumTopic: async () => {
-          console.log('remote-deleted');
+          console.log('cleanup-started');
           setInterval(() => {}, 1000);
           await new Promise(() => {});
         },
@@ -2358,7 +2274,7 @@ test("Killed executor leaves durable intent for successor already-absence recove
     child.stderr.on("data", (chunk) => { stderr += String(chunk); });
     await new Promise<void>((resolve, reject) => {
       child.stdout.on("data", (chunk) => {
-        if (String(chunk).includes("remote-deleted")) resolve();
+        if (String(chunk).includes("cleanup-started")) resolve();
       });
       child.once("exit", (code) => reject(new Error(
         `retirement fixture exited before deletion marker (${code}): ${stderr}`,
@@ -2370,65 +2286,68 @@ test("Killed executor leaves durable intent for successor already-absence recove
     const restored = createTelegramTopicTargetStore({ path });
     const successorAdmission = createRetirementAdmission(admissionPath, "successor");
     await restored.load();
-    assert.equal(restored.getWorkspaceBinding("/repo")?.slot, "A");
-    assert.deepEqual(restored.listWorkspaceRetirementIntents(), [intent]);
-    const runExclusive = async <T>(operation: () => Promise<T>) => operation();
-    const adoption = await adoptTelegramWorkspaceRetirementIntent({
-      store: restored, intent, getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => 2, getProfileKey: () => "default", runExclusive,
+    assert.equal(restored.getWorkspaceBinding("/repo"), undefined);
+    assert.deepEqual(restored.listWorkspaceRetirementIntents(), []);
+    let repeated = 0;
+    const rotate = createTelegramWorkspaceSlotRotation({
+      store: restored, getAdmission: () => successorAdmission, getLeaderEpoch: () => 2,
+      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
+      getExternalProtection: clearExternalProtection, recordEvent() {},
+      async deleteThread() { repeated++; },
     });
-    assert.equal(adoption.kind, "adopted");
-    if (adoption.kind !== "adopted") return;
-    assert.deepEqual(await executeTelegramWorkspaceRetirement({
-      store: restored, intent: adoption.intent, admission: successorAdmission,
-      getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => 2, getProfileKey: () => "default", runExclusive,
-      async deleteForumTopic() { throw new Error("must not issue after successor adoption"); },
-      confirmTargetAbsent: async () => "absent",
-    }), { kind: "retired", bindingKey: binding.bindingKey, slot: "A" });
+    assert.equal(await rotate(async () => restored.claimWorkspaceIdentity("/fresh", "new")?.slot), "A");
+    assert.equal(repeated, 0);
+    assert.equal(successorAdmission.read().fence, undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("Policy disable after deletion retains intent for successor adoption and already-absence retry", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-leadership-"));
+test("A held cleanup ACK cannot block a new allocation or mutate its replacement", { timeout: 5000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-held-"));
+  const held = Promise.withResolvers<void>();
   try {
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
+    const path = join(dir, "state.json");
     const admission = createRetirementAdmission(join(dir, "admission.json"));
-    const binding = { ...createTelegramWorkspaceBindingIdentity("/repo")!,
-      target: { chatId: 7, threadId: 42 }, slot: "A", inactiveSinceMs: 1, updatedAtMs: 2 };
-    store.upsertWorkspaceBinding(binding);
-    const intent = { id: "retire:a", reason: "pressure" as const, profileKey: "default",
-      binding, leaderEpoch: 1, requestedAtMs: 3 };
-    store.upsertWorkspaceRetirementIntent(intent);
-    let epoch = 1;
-    let cleanupEnabled = true;
-    const runExclusive = async <T>(operation: () => Promise<T>) => operation();
-    assert.deepEqual(await executeTelegramWorkspaceRetirement({
-      store, intent, admission, getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => epoch, getProfileKey: () => "default",
-      isCurrent: () => cleanupEnabled, runExclusive,
-      async deleteForumTopic() { cleanupEnabled = false; },
-    }), { kind: "retained", reason: "authority-changed" });
-    assert.equal(store.getWorkspaceBinding("/repo")?.slot, "A");
-    assert.deepEqual(store.listWorkspaceRetirementIntents(), [intent]);
-    cleanupEnabled = true;
-    epoch = 2;
-    const adoption = await adoptTelegramWorkspaceRetirementIntent({
-      store, intent, getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => epoch, getProfileKey: () => "default", runExclusive,
+    const store = createTelegramTopicTargetStore({ path, getExternalReservedSlots: admission.listReservedSlots });
+    for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
+    await store.persist();
+    const previous = store.listWorkspaceBindings().find(binding => binding.slot === "A")!;
+    let epoch = 1, calls = 0, authorized: unknown, cleanupReports = 0;
+    let check: (() => { chatId: number; threadId: number }) | undefined;
+    const rotate = createTelegramWorkspaceSlotRotation({
+      store, getAdmission: () => admission, getLeaderEpoch: () => epoch,
+      runExclusive: createTelegramWorkspaceOperationGate().runExclusive, getExternalProtection: clearExternalProtection,
+      recordEvent(_message, details) { if (details.phase === "pressure-cleanup") cleanupReports++; },
+      async deleteThread(authorize) {
+        check = authorize;
+        authorized = authorize();
+        calls++;
+        return held.promise;
+      },
     });
-    assert.equal(adoption.kind, "adopted");
-    if (adoption.kind !== "adopted") return;
-    assert.deepEqual(await executeTelegramWorkspaceRetirement({
-      store, intent: adoption.intent, admission, getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => epoch, getProfileKey: () => "default", runExclusive,
-      async deleteForumTopic() { throw new Error("must not reissue committed deletion"); },
-    }), { kind: "retired", bindingKey: binding.bindingKey, slot: "A" });
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+    const replacement = await rotate(async () => {
+      const identity = store.claimWorkspaceIdentity("/fresh", "fresh");
+      if (!identity) throw new TelegramWorkspaceSlotUnavailableError();
+      const next = store.upsertWorkspaceBinding({ ...identity, target: { chatId: 7, threadId: 901 }, updatedAtMs: 99 }, "fresh");
+      await store.persist();
+      return next;
+    });
+    assert.equal(replacement?.slot, "A");
+    assert.deepEqual(authorized, previous.target);
+    assert.equal(calls, 1);
+    assert.ok(check);
+    assert.throws(check, /consumed/);
+    assert.equal(admission.read().fence, undefined);
+    epoch++;
+    held.reject(new Error("lost ACK"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const cold = createTelegramTopicTargetStore({ path });
+    await cold.load();
+    assert.deepEqual(cold.getWorkspaceBindingByTarget({ chatId: 7, threadId: 901 }), replacement);
+    assert.equal(cold.getWorkspaceBindingByTarget(previous.target), undefined);
+    assert.equal(cleanupReports, 0, "Old-epoch completion must be inert");
+  } finally { held.resolve(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("Ambiguous persistence after durable rename reloads committed retirement without replay", async () => {
@@ -2469,7 +2388,7 @@ test("Ambiguous persistence after durable rename reloads committed retirement wi
   }
 });
 
-test("Confirmed deletion releases a slot only after durable exact retirement and retries failed persistence", async () => {
+test("Failed retirement publication retains the slot and never starts or replays cleanup", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-commit-"));
   const path = join(dir, "state.json");
   const admission = createRetirementAdmission(join(dir, "admission.json"));
@@ -2509,7 +2428,7 @@ test("Confirmed deletion releases a slot only after durable exact retirement and
     assert.equal(store.getWorkspaceBinding("/repo"), undefined);
     assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
     assert.equal(store.claimWorkspaceIdentity("/fresh", "fresh")?.slot, "A");
-    assert.equal(calls, 1);
+    assert.equal(calls, 0);
     assert.equal(admission.read().fence, undefined);
     const restored = createTelegramTopicTargetStore({ path });
     await restored.load();

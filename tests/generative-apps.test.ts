@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile, appendFile, rename } from "node:fs/promises";
 import nativeFileSystem from "node:fs";
+import { waitForCondition } from "./fixtures/shared.ts";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1037,18 +1038,35 @@ export async function inspect({ run, argument }) {
   }
 });
 
+async function cancelReadyApp(pending: Promise<unknown>, execution: AbortController, ready: string) {
+  // A slow worker startup must not turn in-flight cancellation into a pre-start rejection.
+  let settled = false;
+  void pending.then(() => { settled = true; }, () => { settled = true; });
+  try {
+    await waitForCondition(() => settled || nativeFileSystem.existsSync(ready), 10_000);
+    assert.equal(settled, false, "App settled before its cancellation checkpoint");
+  } finally {
+    execution.abort();
+    await assert.rejects(pending, /cancelled|stale execution/);
+  }
+}
+
 test("Generative App worker never starts a process after cancellation", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-telegram-generative-app-"));
   const agentDir = join(root, "agent");
   try {
-    const marker = join(root, "after-abort.txt");
+    const marker = join(root, "after-abort.txt"), ready = join(root, "listening");
     const script = await writeApp(
       root,
       "after-abort",
       `
 export function init() { return { state: {}, output: "ready" }; }
+import { writeFileSync } from "node:fs";
 export async function mutate({ run, signal }) {
-  await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  await new Promise(resolve => {
+    signal.addEventListener("abort", resolve, { once: true });
+    writeFileSync(${JSON.stringify(ready)}, "ready");
+  });
   await run({
     command: process.execPath,
     args: ["-e", ${JSON.stringify(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "orphan")`)}],
@@ -1072,8 +1090,7 @@ export async function mutate({ run, signal }) {
       method: "mutate",
       app: "after-abort",
     });
-    setTimeout(() => execution.abort(), 200);
-    await assert.rejects(pending, /cancelled|stale execution/);
+    await cancelReadyApp(pending, execution, ready);
     await new Promise((resolve) => setTimeout(resolve, 500));
     await assert.rejects(readFile(marker), /ENOENT/, "A cancelled method cannot leave an orphan process behind");
   } finally {
@@ -1104,7 +1121,17 @@ export function block() { while (true) {} }
       /timed out/,
     );
 
-    const marker = join(root, "late.txt");
+    const marker = join(root, "late.txt"), ready = join(root, "child-started"), release = join(root, "release");
+    const child = `
+      const fs = require("node:fs");
+      fs.writeFileSync(${JSON.stringify(ready)}, "ready");
+      const gate = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(release)})) return;
+        clearInterval(gate);
+        fs.writeFileSync(${JSON.stringify(marker)}, "late");
+      }, 5);
+      setTimeout(() => clearInterval(gate), 1000).unref();
+    `;
     const cancellable = await writeApp(
       root,
       "cancel",
@@ -1113,7 +1140,7 @@ export function init() { return { state: {}, output: "ready" }; }
 export async function mutate({ run }) {
   await run({
     command: process.execPath,
-    args: ["-e", ${JSON.stringify(`setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "late"), 300)`) }],
+    args: ["-e", ${JSON.stringify(child)}],
     cwd: ${JSON.stringify(root)},
     timeoutMs: 1000,
   });
@@ -1134,8 +1161,8 @@ export async function mutate({ run }) {
       method: "mutate",
       app: "cancel",
     });
-    setTimeout(() => execution.abort(), 50);
-    await assert.rejects(pending, /cancelled|stale execution/);
+    await cancelReadyApp(pending, execution, ready);
+    await writeFile(release, "release");
     await new Promise((resolve) => setTimeout(resolve, 400));
     await assert.rejects(readFile(marker), /ENOENT/);
   } finally {

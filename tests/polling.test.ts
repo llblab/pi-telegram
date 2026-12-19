@@ -960,7 +960,8 @@ test("Thread capability probes require direct or registered follower authority",
   );
 });
 
-test("Thread capability monitor stays passive before transport authorization", async () => {
+test("Thread capability monitor stays passive before transport authorization", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   let calls = 0;
   const monitor = createTelegramThreadCapabilityMonitor({
     failureLog: createPassthroughFailureLog(),
@@ -993,13 +994,15 @@ test("Thread capability monitor stays passive before transport authorization", a
   });
 
   monitor.start(TEST_CONTEXT);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  t.mock.timers.tick(10);
+  await new Promise<void>(resolve => setImmediate(resolve));
   monitor.stop();
   assert.equal(calls, 0);
 });
 
 for (const scenario of ["relayed", "leader-probes", "stale-relay"] as const)
-test(`Thread capability monitor uses the leader relay only for a follower with a fresh value (${scenario})`, async () => {
+test(`Thread capability monitor uses the leader relay only for a follower with a fresh value (${scenario})`, async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   let apiCalls = 0;
   const monitor = createTelegramThreadCapabilityMonitor({
     failureLog: createPassthroughFailureLog(),
@@ -1018,13 +1021,15 @@ test(`Thread capability monitor uses the leader relay only for a follower with a
     intervalMs: 1,
   });
   monitor.start(TEST_CONTEXT);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  t.mock.timers.tick(10);
+  await new Promise<void>(resolve => setImmediate(resolve));
   monitor.stop();
   if (scenario === "relayed") assert.equal(apiCalls, 0, "A follower with a fresh relayed capability makes no getMe call");
   else assert.ok(apiCalls > 0, "The leader and a follower without a fresh relay still probe Telegram");
 });
 
-test("Thread capability monitor stops after synchronous stale-context preflight", async () => {
+test("Thread capability monitor stops after synchronous stale-context preflight", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   let ownershipReads = 0;
   let records = 0;
   let apiCalls = 0;
@@ -1054,7 +1059,8 @@ test("Thread capability monitor stops after synchronous stale-context preflight"
     intervalMs: 1,
   });
   monitor.start(staleContext);
-  await new Promise(resolve => setTimeout(resolve, 10));
+  t.mock.timers.tick(10);
+  await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(ownershipReads, 1);
   assert.equal(apiCalls, 0);
   assert.equal(records, 1);
@@ -1112,7 +1118,8 @@ test("Thread capability monitor collapses a sustained probe failure and reports 
   }
 });
 
-test("Thread capability monitor invalidates a replaced session before reading its context", async () => {
+test("Thread capability monitor invalidates a replaced session before reading its context", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const reads = { old: 0, current: 0 };
   let records = 0;
   const oldContext = { session: "old" as const };
@@ -1136,14 +1143,16 @@ test("Thread capability monitor invalidates a replaced session before reading it
   });
   monitor.start(oldContext);
   monitor.start(currentContext);
-  await new Promise(resolve => setTimeout(resolve, 10));
+  t.mock.timers.tick(10);
+  await new Promise<void>(resolve => setImmediate(resolve));
   monitor.stop();
   assert.equal(reads.old, 0);
   assert.ok(reads.current > 0);
   assert.equal(records, 0);
 });
 
-test("Thread capability monitor serializes probes across lifecycle generations", async () => {
+test("Thread capability monitor serializes probes across lifecycle generations", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   let calls = 0;
   let state: { threadMode?: "enabled" | "disabled" | "unknown" } = {};
   const releases: Array<(value: unknown) => void> = [];
@@ -1180,15 +1189,20 @@ test("Thread capability monitor serializes probes across lifecycle generations",
     intervalMs: 1,
   });
 
+  const tick = async () => {
+    t.mock.timers.tick(5);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
   monitor.start(TEST_CONTEXT);
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await tick();
   assert.equal(calls, 1);
   monitor.stop();
   monitor.start(TEST_CONTEXT);
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await tick();
   assert.equal(calls, 1);
   releases[0]?.({ id: 1, has_topics_enabled: true });
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await tick();
   assert.equal(calls, 2);
   assert.equal(state.threadMode, undefined);
   releases[1]?.({ id: 1, has_topics_enabled: true });

@@ -243,6 +243,8 @@ export interface TelegramWorkspaceAdmissionLedger {
     completeRejectedRetirementFence: (expected: TelegramWorkspaceRetirementFence) => boolean;
     releaseUnissuedRetirementFence: (expected: TelegramWorkspaceRetirementFence) => boolean;
     releaseUnissuedThreadCleanupFence: TelegramWorkspaceAdmissionLedger["releaseUnissuedRetirementFence"];
+    /** Pressure only, after durable removal of this exact binding and intent. Not an absence ACK. */
+    completeReleasedSlot: (expected: TelegramWorkspaceRetirementFence) => boolean;
     completeRetirementFence: (expected: TelegramWorkspaceRetirementFence) => boolean;
     completeThreadCleanupFence: TelegramWorkspaceAdmissionLedger["completeRetirementFence"];
 }

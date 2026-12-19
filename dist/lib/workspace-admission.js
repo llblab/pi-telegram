@@ -1408,9 +1408,7 @@ export function createTelegramWorkspaceAdmissionLedger(options) {
                 authorityChanged("Telegram Workspace retirement fence authority changed.");
             }
             if (state.fence.phase !== requiredPhase) {
-                authorityChanged(requiredPhase === "commit-ready"
-                    ? "Telegram Workspace retirement commit is not ready."
-                    : "Telegram Workspace retirement rejection is not confirmed.");
+                authorityChanged(`Telegram Workspace fence completion requires ${requiredPhase}.`);
             }
             delete state.fence;
             return { result: true, changed: true };
@@ -1525,6 +1523,7 @@ export function createTelegramWorkspaceAdmissionLedger(options) {
         completeRejectedRetirementFence,
         releaseUnissuedRetirementFence,
         releaseUnissuedThreadCleanupFence,
+        completeReleasedSlot: expected => completeDestructiveFence(expected, "pressure-retirement", "deletion-issued"),
         completeRetirementFence,
         completeThreadCleanupFence,
     };
