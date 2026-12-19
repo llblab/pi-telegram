@@ -26,7 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { setTimeout as waitForTimeout } from "node:timers/promises";
-import nativeTest, { after, mock, type TestContext, type TestOptions } from "node:test";
+import nativeTest, { after, afterEach, mock, type TestContext, type TestOptions } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { registerTelegramActivityHandler } from "../api/activity.ts";
@@ -4882,24 +4882,26 @@ function runQueueOwnerReplacementProcess(
   });
 }
 
-async function isolateRetainedRuntimeAgentFixture(t: TestContext): Promise<void> {
-  // Retain this scenario's continuity, not its Threaded state in unrelated Classic fixtures.
-  const previousAgentDir = runtimeAgentDir;
-  const previousAgentEnv = process.env.PI_CODING_AGENT_DIR;
-  runtimeAgentDir = await mkdtemp(join(tmpdir(), "pi-telegram-retained-agent-"));
-  process.env.PI_CODING_AGENT_DIR = runtimeAgentDir;
-  t.after(() => {
-    runtimeAgentDir = previousAgentDir;
-    if (previousAgentEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentEnv;
+// Only scenarios that use the runtime fixture allocate storage. Restarts within a
+// scenario share it; unrelated registrations never inherit Workspace or polling state.
+let previousRuntimeAgentEnv: string | undefined;
+if (!inventoryOnly) afterEach(t => {
+  const dir = runtimeAgentDir;
+  if (!dir) return;
+  // Node runs afterEach before t.after. Append cleanup behind the scenario's own shutdown hooks.
+  assert.ok("after" in t, "Runtime storage belongs to an individual test, not a suite");
+  t.after(async () => {
+    runtimeAgentDir = undefined;
+    if (previousRuntimeAgentEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousRuntimeAgentEnv;
+    await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
-}
+});
 
 async function ensureRuntimeAgentDir(): Promise<string> {
   if (!runtimeAgentDir) {
-    runtimeAgentDir = await mkdtemp(
-      join(tmpdir(), "pi-telegram-runtime-agent-"),
-    );
+    previousRuntimeAgentEnv = process.env.PI_CODING_AGENT_DIR;
+    runtimeAgentDir = await mkdtemp(join(tmpdir(), "pi-telegram-runtime-agent-"));
     process.env.PI_CODING_AGENT_DIR = runtimeAgentDir;
   }
   return runtimeAgentDir;
@@ -6439,9 +6441,7 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
   // Node's test timeout can finish the test without waiting for the body's finally block.
   let teardown: (() => Promise<void>) | undefined;
   t.after(() => teardown?.());
-  await isolateRetainedRuntimeAgentFixture(t);
   const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const sessionId = "native-forward-serialization", botToken = "123:fixture-forward-serialization";
   const ctx = createRuntimeExtensionContext({ cwd: dir, sessionManager: { getSessionId: () => sessionId } });
   const dispatched = Promise.withResolvers<void>();
@@ -6701,8 +6701,7 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
 
 for (const artifact of ["source", "compiled"] as const)
 for (const role of ["leader", "follower"] as const)
-test(`Production connect --name keeps rename scoped to the current attempt (${artifact}/${role})`, async (t) => {
-  await isolateRetainedRuntimeAgentFixture(t);
+test(`Production connect --name keeps rename scoped to the current attempt (${artifact}/${role})`, async () => {
   const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
   const leader = createRuntimePiHarness(), follower = createRuntimePiHarness();
   const notices: string[] = [];
@@ -6782,8 +6781,7 @@ test(`Production connect --name keeps rename scoped to the current attempt (${ar
 
 for (const artifact of ["source", "compiled"] as const)
 for (const role of ["leader", "follower"] as const)
-test(`Production connect --name updates the exact connected notice (${artifact}/${role})`, async t => {
-  await isolateRetainedRuntimeAgentFixture(t);
+test(`Production connect --name updates the exact connected notice (${artifact}/${role})`, async () => {
   const config = await createRuntimeTelegramConfigFixture(), dir = await ensureRuntimeAgentDir();
   const leader = createRuntimePiHarness(), follower = createRuntimePiHarness();
   const leaderCtx = createRuntimeExtensionContext({ cwd: join(dir, "Project Alpha"), sessionManager: { getSessionId: () => "notice-leader" } });
@@ -6858,8 +6856,7 @@ test(`Production connect --name updates the exact connected notice (${artifact}/
   }
 }, 25000);
 
-test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-connect ownership", async (t) => {
-  await isolateRetainedRuntimeAgentFixture(t);
+test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-connect ownership", async () => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const { handlers, commands, pi } = createRuntimePiHarness();
   const methods: Array<{ method: string; body?: Record<string, unknown> }> = [];
@@ -7011,8 +7008,7 @@ test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-c
   }
 }, 60_000);
 
-test("Started extension leader advertises both live eviction capabilities over bus.probe", async t => {
-  await isolateRetainedRuntimeAgentFixture(t);
+test("Started extension leader advertises both live eviction capabilities over bus.probe", async () => {
   const agentDir = await ensureRuntimeAgentDir();
   const config = await createRuntimeTelegramConfigFixture(agentDir);
   const { handlers, commands, pi } = createRuntimePiHarness();
@@ -7146,8 +7142,7 @@ test("Native connect failure emits one compact notice and retains redacted debug
   }
 }, 20_000);
 
-test("Bare connect followed immediately by resume starts the destination through the native runtime", async (t) => {
-  await isolateRetainedRuntimeAgentFixture(t);
+test("Bare connect followed immediately by resume starts the destination through the native runtime", async () => {
   for (const remembered of [false, true]) {
     const config = await createRuntimeTelegramConfigFixture();
     const source = createRuntimePiHarness();
@@ -8864,8 +8859,7 @@ test("Source composition root wires Artifact Delivery to actual owned classic na
   }
 }, 15000);
 
-test("Source composition protects follower dispatch and native Steer for their exact lifetimes", async (t) => {
-  await isolateRetainedRuntimeAgentFixture(t);
+test("Source composition protects follower dispatch and native Steer for their exact lifetimes", async () => {
   const config = await createRuntimeTelegramConfigFixture();
   const statePath = Paths.resolveTelegramStatePath(await ensureRuntimeAgentDir());
   const leases = () => {
@@ -15551,7 +15545,7 @@ test("Extension polling stops on equal or lower IDs unless Classic admission pro
         threads: { automaticCleanup: false },
         assistant: { activity: "quiet" },
       });
-      await writeRuntimeTelegramLocks({});
+      // Each cursor case already owns a fresh directory; the default lock fixture would switch roots.
       if (migration) journal.appendBatch([], savedCursor);
       else if (disjoint) journal.appendBatch([], savedCursor, undefined, [{ updateId: savedCursor, sourceSha256: "a".repeat(64) }]);
       else journal.appendBatch([{
@@ -18159,8 +18153,7 @@ strictFileTest("Channel media tool publishes one local upload and edits its capt
   }
 });
 
-for (const previousCwd of [undefined, "/former-leader"]) test(`Cold extension restores the remembered tab without Connect (owner: ${previousCwd ?? "absent"})`, async t => {
-  await isolateRetainedRuntimeAgentFixture(t);
+for (const previousCwd of [undefined, "/former-leader"]) test(`Cold extension restores the remembered tab without Connect (owner: ${previousCwd ?? "absent"})`, async () => {
   const config = await createRuntimeTelegramConfigFixture(), root = createRuntimePiHarness();
   const ctx = createRuntimeExtensionContext({ cwd: "/repo/returning" });
   const target = { chatId: 77, threadId: 42 }, sent: unknown[] = [];
@@ -18848,7 +18841,6 @@ for (const [kind, markup, expected] of [
   ["confirm", '<!-- telegram_confirm "Apply?" -->', { question: "Apply?", answer: "✅ Yes" }],
   ["choice", '<!-- telegram_choice {"question":"Set","choices":["X","Y"],"select":2} -->', { question: "Set", answer: ["X", "Y"] }],
 ] as const) test(`Group acceptance through polling, Pi and an edited callback (threaded=${threaded}, ${kind})`, async t => {
-  await isolateRetainedRuntimeAgentFixture(t);
   const config = await createRuntimeTelegramConfigFixture();
   const inputs: string[] = [], methods: string[] = [];
   let selectionAttempts = 0;

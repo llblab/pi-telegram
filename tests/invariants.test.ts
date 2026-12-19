@@ -420,10 +420,9 @@ test("CI shards cover every domain file exactly once without widening deadlines"
   assert.deepEqual(Array.from(validateWorkflowSource.matchAll(/- os: macos-26-intel\s+suite: domains\s+shard: (\d+)/g),
     (match) => Number(match[1])), [0, 1, 2]);
   for (const os of ["ubuntu-latest", "windows-latest", "macos-26-intel"]) {
-    const count = os === "windows-latest" ? 4 : 8;
+    const count = os === "windows-latest" ? 4 : os === "macos-26-intel" ? 11 : 8;
     const matrix = new RegExp(`- os: ${os}\\s+suite: integration\\s+integrationShard: (\\d+)\\s+integrationCount: (\\d+)\\s+shardName: ", integration ([^"\\n]+)"`, "g");
     const expected = Array.from({ length: count }, (_, index) => [String(index), String(count), `${index + 1}/${count}`]);
-    if (os === "macos-26-intel") expected.splice(6, 1, ["6", "16", "7/8 (1/2)"], ["14", "16", "7/8 (2/2)"]);
     const configured = Array.from(validateWorkflowSource.matchAll(matrix), match => match.slice(1));
     assert.deepEqual(configured, expected, `${os} integration matrix must cover each exact native bucket once with its matching label`);
     for (const [index, total] of configured) assert.deepEqual(list(`${index}/${total}`, "integration"), ["tests/integration.test.ts"]);
@@ -435,7 +434,7 @@ test("CI shards cover every domain file exactly once without widening deadlines"
   assert.match(validateWorkflowSource, /run: node scripts\/run-ci-tests\.mjs integration \$\{\{ matrix\.integrationShard \}\}\/\$\{\{ matrix\.integrationCount \}\}/);
   assert.match(readFileSync(runner, "utf8"), /\? 4 : 1/);
   for (const args of [["domains", "3"], ["unknown", "0"], ["process", "0", "extra"], ["integration", "4"],
-    ["integration", "8/8"], ["integration", "4/4"], ["integration", "0/6"], ["integration", "00/8"], ["integration", "16/16"]])
+    ["integration", "8/8"], ["integration", "4/4"], ["integration", "0/6"], ["integration", "00/8"], ["integration", "11/11"]])
     assert.throws(() => execFileSync(process.execPath, [runner, ...args], { stdio: "pipe" }));
 });
 
@@ -467,7 +466,7 @@ test("CI runner forwards the exact shard to its native child without inherited f
       await writeFile(join(root, "scripts", script), readFileSync(join(PROJECT_ROOT, "scripts", script)));
     await writeFile(join(root, "tests", "fixtures", "canonical-tmpdir.ts"), "export {};\n");
     await writeFile(join(root, "tests", "process-shutdown.test.ts"), "export {};\n");
-    for (const [argument, expected] of [["0", "0/4"], ["0/4", "0/4"], ["7/8", "7/8"], ["14/16", "14/16"]] as const) {
+    for (const [argument, expected] of [["0", "0/4"], ["0/4", "0/4"], ["7/8", "7/8"], ["10/11", "10/11"]] as const) {
       await writeFile(join(root, "tests", "integration.test.ts"), [
         'import assert from "node:assert/strict"; import test from "node:test";',
         'test("native-shard-body", () => {',
@@ -535,7 +534,7 @@ test("Integration CI name shards are exhaustive, disjoint and use actual registr
       `Production question root uses original SDK binding at birth, not ACK (${source}/${threaded}/app-coheads/rich=${rich})`))),
     "The independent app co-head control must retain every source, target-mode and rendering configuration");
   const partitions = new Map<number, string[][]>();
-  for (const count of [4, 8]) {
+  for (const count of [4, 8, 11]) {
     const shards = Array.from({ length: count }, (_, index) => {
       const spec = `${index}/${count}`, selected = list(spec), selector = createIntegrationShardSelector(spec);
       assert.ok(selected.length > 0); assert.deepEqual(selected, all.filter(selector)); return selected;
@@ -549,14 +548,9 @@ test("Integration CI name shards are exhaustive, disjoint and use actual registr
     const original = all.filter(name => createHash("sha256").update(name).digest().readUInt32BE(0) % 4 === index);
     assert.deepEqual(partitions.get(4)![index], original, "The original four-way mapping remains unchanged for Windows and legacy selectors");
     assert.deepEqual([...partitions.get(8)![index]!, ...partitions.get(8)![index + 4]!].sort(), [...original].sort(),
-      "Each Linux/macOS eight-way pair refines one original bucket without omissions or duplicates");
+      "Each Linux eight-way pair refines one original bucket without omissions or duplicates");
   }
-  const split = [list("6/16"), list("14/16")];
-  assert.ok(split.every(bucket => bucket.length > 0));
-  assert.deepEqual(split.flat().sort(), [...partitions.get(8)![6]!].sort(), "The Intel split preserves every original registration exactly once");
-  assert.ok(split[0]!.every(name => !split[1]!.includes(name)), "The split buckets cannot overlap");
-  t.diagnostic(`Intel 7/8 split: ${split.map(bucket => bucket.length).join(", ")}`);
-  for (const value of ["", "4/4", "8/8", "-1/4", "01/4", "00/8", "0/0", "0/5", "0/6", "16/16", "06/16", "0/4x", " 0/4"]) {
+  for (const value of ["", "4/4", "8/8", "-1/4", "01/4", "00/8", "0/0", "0/5", "0/6", "11/11", "06/11", "0/4x", " 0/4"]) {
     assert.throws(() => createIntegrationShardSelector(value), /Integration shard/);
   }
   assert.ok(all.every(createIntegrationShardSelector()));
