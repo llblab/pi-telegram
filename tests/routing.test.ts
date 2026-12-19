@@ -59,6 +59,40 @@ import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDu
 import { withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
 import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector, waitForCondition } from "./fixtures/shared.ts";
 
+/** Advance only the unbound album's quiet period. The chooser takes a fresh, asynchronous
+ * Workspace admission; worker drain alone says nothing about its completion. */
+async function drainUnboundAlbum(
+  t: NativeTestContext,
+  worker: Pick<Updates.TelegramUpdateWorkerRuntime<unknown>, "signal" | "waitForDrain">,
+  { routingDeps }: ReturnType<typeof createRouteHarness>,
+) {
+  const run = routingDeps.runWorkspaceOperation;
+  assert.ok(run);
+  const admissions: Promise<unknown>[] = [];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    worker.signal(); await worker.waitForDrain();
+    routingDeps.runWorkspaceOperation = (input, action) => {
+      const task = run(input, action);
+      if (input.operationKind === "workspace.route-unbound-thread") admissions.push(task);
+      return task;
+    };
+    t.mock.timers.tick(1199);
+    assert.equal(admissions.length, 0, "The album cannot publish during its quiet period");
+    t.mock.timers.tick(1);
+  } finally {
+    routingDeps.runWorkspaceOperation = run;
+    t.mock.timers.reset();
+  }
+  assert.equal(admissions.length, 1, "One fresh Workspace operation owns the whole album");
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([admissions[0], new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error("Unbound album chooser admission did not settle")), 1250);
+    })]);
+  } finally { clearTimeout(timeout); }
+}
+
 /** Wraps a journal so completing update 100 injects the named removal fault and reports each attempt. */
 function injectCompletedRemovalFault<
   J extends { removeCompletedExact: (...args: any[]) => any },
@@ -79,7 +113,7 @@ function injectCompletedRemovalFault<
 for (const selectedName of ["start", "help"] as const)
 for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack", "wrong-source", "wrong-proof", "wrong-branch", "proof-copy", "query-lost", "recipient-lost", "canonical-lost", "run-replaced", "marker-replaced", "donor-before", "donor-after", "donor-ack", "wrong-command", "group", "null-marker", "non-text", "album", "foreign-source", "mixed", "source-lost", "release-lost", "chooser-current", "chooser-busy", "chooser-unavailable", "chooser-no-preflight", "chooser-capability", "chooser-preflight-replaced", "chooser-preflight-copy", "chooser-port-lost", "chooser-model", "chooser-retired", "chooser-caption", "chooser-preflight-registry", "chooser-album", "chooser-menu-capability", "chooser-integrated-idle", "chooser-integrated-busy", "chooser-integrated-pre-dispatch", "chooser-integrated-recipient-loss", "chooser-integrated-epoch-loss", "chooser-integrated-issued-loss", "chooser-integrated-report-lost", "chooser-integrated-ack-lost", "chooser-integrated-work-current", "chooser-integrated-work-issued-loss", "chooser-integrated-work-stop", "chooser-integrated-work-stop-loss", "chooser-integrated-work-stop-cleanup", "chooser-integrated-work-report-lost"] as const) {
   if (selectedName !== "start" && !["chooser-integrated-idle", "chooser-integrated-busy", "chooser-integrated-pre-dispatch", "chooser-menu-capability"].includes(fault)) continue;
-  test(`Selected ${selectedName} coordinator requires semantic and exact warm source proof before donor CAS (${fault})`, async () => {
+  test(`Selected ${selectedName} coordinator requires semantic and exact warm source proof before donor CAS (${fault})`, async t => {
     await fixture(async f => {
       f.request.source.updateIds = fault === "group" || fault === "chooser-album" ? [100, 101] : [100];
       const caller = Journal.createTelegramUpdateJournalStore({ path: `${f.path}.caller`, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "status-caller" }) });
@@ -313,8 +347,9 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         caller.appendBatch(f.request.source.updateIds.map(update_id => ({ update_id, ...(fault === "mixed" ? { edited_message: {} } : {}), message: { message_id: update_id, message_thread_id: chooser ? 42 : 11,
           chat: { id: 7, type: "private" }, from: { id: fault === "foreign-source" ? 8 : 7, is_bot: false }, ...(fault === "album" || fault === "chooser-album" ? { media_group_id: "group" } : {}),
           ...(fault === "chooser-caption" || fault === "chooser-album" ? { caption: "/start" } : { text: fault === "chooser-retired" ? "/status" : fault === "wrong-command" || fault === "chooser-model" ? "/model" : fault === "non-text" ? 17 : `/${selectedName}` }) } })));
-        sourceWorker.signal(); await sourceWorker.waitForDrain(); await admission.onSessionStart(ctx); await worker.waitForDrain(); await receiver.start(); await leaderRuntime?.startPolling({});
-        if (fault === "chooser-album") await new Promise<void>(resolve => setTimeout(resolve, 1250));
+        if (fault === "chooser-album") await drainUnboundAlbum(t, sourceWorker, harness!);
+        else { sourceWorker.signal(); await sourceWorker.waitForDrain(); }
+        await admission.onSessionStart(ctx); await worker.waitForDrain(); await receiver.start(); await leaderRuntime?.startPolling({});
         const before = caller.read();
         if (chooser) {
           assert.equal(markups.length, 1);
@@ -1050,7 +1085,7 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
   "continue", "continue-busy", "continue-source", "continue-caller", "continue-session", "continue-order", "continue-receipt-lost", "continue-follower",
   "group", "group-busy", "group-source", "group-receipt-lost", "extension-command", "extension-prompt", "extension-group", "extension-legacy-group",
   "guard-model", "guard-pending", "guard-compaction", "guard-dispatch"] as const) {
-  test(`Admitted live chooser composes leader originals canonical/local target and ordinary prompt admission (${scenario})`, async () => {
+  test(`Admitted live chooser composes leader originals canonical/local target and ordinary prompt admission (${scenario})`, async t => {
     const prelaunch = scenario.startsWith("pre-dispatch-");
     const fault = scenario === "pre-dispatch-template" ? "template" : scenario === "pre-dispatch-template-busy" ? "template-busy" :
       scenario === "pre-dispatch-continue" ? "continue" : scenario === "pre-dispatch-continue-busy" ? "continue-busy" : scenario;
@@ -1189,9 +1224,9 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
           ...(grouped ? { caption: isExtension ? '/selected_template "quoted argument" tail' : `selected live input ${update_id}`, media_group_id: "live-leader-group" }
             : { text: isTemplate || isExtension || fault === "forwarded-template-syntax" ? '/selected_template "quoted argument" tail' : isContinue ? "/continue" : fault === "command" ? "/stop" : "selected live input" }) } }));
         journal.appendBatch(selected);
-        worker.signal(); await worker.waitForDrain();
+        if (grouped) await drainUnboundAlbum(t, worker, harness);
+        else { worker.signal(); await worker.waitForDrain(); }
         if (grouped) {
-          await new Promise<void>(resolve => setTimeout(resolve, 1250));
           assert.equal(choosers.length, 1, "One admitted chooser owns the complete selected album");
           journal.appendBatch([{ update_id: 150, message: { message_id: 150, message_thread_id: 42,
             chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "unselected sibling" } }]);
@@ -3848,11 +3883,10 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
             ...(allPeer ? { photo: [{ file_id: `photo-${update_id}`, file_unique_id: `unique-${update_id}`, width: 1, height: 1 }] } : {}) }
             : fault === "all-peer-voice" ? { voice: { file_id: "voice", file_unique_id: "voice", duration: 2 } } : { text: "selected peer input" }) } }));
         source.appendBatch(selected);
-        sourceWorker.signal(); await sourceWorker.waitForDrain();
+        if (grouped && !allPeer) await drainUnboundAlbum(t, sourceWorker, harness);
+        else { sourceWorker.signal(); await sourceWorker.waitForDrain(); }
         if (grouped) {
-          // Unbound Threads own a separate native grouping timer; All uses the media controller.
           if (allPeer) await harness.routingDeps.mediaGroupRuntime.flushMessage(selectedIds[0]!);
-          else await waitForCondition(() => choosers.length > 0, 1250);
           assert.equal(choosers.length, 1, "One admitted chooser owns both donor originals");
           if (!allPeer) {
             source.appendBatch([{ update_id: 150, message: { message_id: 150, message_thread_id: 42,
@@ -8980,7 +9014,7 @@ for (const scenario of ["bound", "drift", "forwarded", "projected-media"] as con
 });
 
 for (const scenario of ["expiry", "half-hour", "restore-menu", "cancel", "group-cancel", "restart", "stale-timer", "missing-view", "expiry-fault", "lost-ack", "group", "group-half-hour", "unconfirmed", "clock-before", "clock-after", "refused-restore", "wrong-target", "selection-fault", "operator-loss", "epoch-loss", "authority-loss", "binding-loss", "selection-boundary"] as const) {
-  test(`Native routing TTL discards chooser sources without archiving or touching unowned tabs (${scenario})`, async () => {
+  test(`Native routing TTL discards chooser sources without archiving or touching unowned tabs (${scenario})`, async t => {
     await withTopicStore(async (threadStore, path) => {
       threadStore.upsert({ profileKey: "cwd:/repo", target: { chatId: 100, threadId: 42 }, status: "active",
         createdAtMs: 1, updatedAtMs: 1, instanceId: "leader-a", slot: "A", threadName: "Axial" });
@@ -9059,8 +9093,8 @@ for (const scenario of ["expiry", "half-hour", "restore-menu", "cancel", "group-
           ...(grouped ? { media_group_id: "ttl-group", photo: [{ file_id: "photo-a", file_unique_id: "photo-a", width: 1, height: 1 }] } : {}) } },
           ...(grouped ? [{ update_id: 124, message: { message_id: 13, message_thread_id: 99, chat: { id: 100, type: "private" as const },
             from: { id: 7, is_bot: false }, media_group_id: "ttl-group", photo: [{ file_id: "photo-b", file_unique_id: "photo-b", width: 1, height: 1 }] } }] : [])]);
-        worker.signal(); await worker.waitForDrain();
-        if (grouped) { await new Promise(resolve => setTimeout(resolve, 1250)); await worker.waitForDrain(); }
+        if (grouped) await drainUnboundAlbum(t, worker, harness);
+        else { worker.signal(); await worker.waitForDrain(); }
         const original = journal.read().entries.find(value => value.updateId === 123)!;
         const originals = journal.read().entries;
         if (scenario === "unconfirmed") {
@@ -9584,6 +9618,10 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     set temporaryAuthority(value: typeof temporaryAuthority) { temporaryAuthority = value; },
     get worker() { return worker; },
     set worker(value: typeof worker) { worker = value; },
+    async flushAllAlbum(messageId: number) {
+      await harness.routingDeps.mediaGroupRuntime.flushMessage(messageId);
+      await worker.waitForDrain();
+    },
     async start(source?: readonly Journal.TelegramUpdateJournalInput[]) {
       followerWorker?.start(ipcCtx); await followerWorker?.waitForDrain();
       await ipcReceiver?.start();
@@ -11533,7 +11571,7 @@ for (const ack of [
             ...(ack.count === 1 ? { text: "retain the original prompt" } : { media_group_id: "copy-ack",
               photo: [{ file_id: `p${index}`, file_unique_id: `p${index}`, width: 1, height: 1 }] }) } }));
         f.journal.appendBatch(updates); f.worker.signal(); await f.worker.waitForDrain();
-        if (ack.count > 1) { await f.sleep(1250); await f.worker.waitForDrain(); }
+        if (ack.count > 1) await f.flushAllAlbum(10);
         assert.equal(f.choosers.length, 1);
         assert.equal(f.choosers[0]!.replyTo, ack.complete ? 900 : undefined);
         for (const { update_id, message } of updates) {
@@ -11598,7 +11636,9 @@ test("All source move stops remaining original deletions after generation loss",
         date: Math.floor(Date.now() / 1000), chat: { id: 7, type: "private" as const }, from: { id: 7, is_bot: false },
         media_group_id: "stopped-original-removal",
         photo: [{ file_id: `p${index}`, file_unique_id: `p${index}`, width: 1, height: 1 }] } })));
-      f.worker.signal(); await f.worker.waitForDrain(); await f.sleep(1250); await f.worker.waitForDrain();
+      f.worker.signal(); await f.worker.waitForDrain();
+      await assert.rejects(f.harness.routingDeps.mediaGroupRuntime.flushMessage(10), /presentation authority changed/);
+      await f.worker.waitForDrain();
       assert.deepEqual(deleted, [10], "An already issued deletion is not undone; the next original is not delegated");
       assert.equal(f.choosers.length, 0);
       assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [121, 122]);
@@ -11659,7 +11699,7 @@ test("An album sent from All opens one routing tab holding the whole album", asy
       f.journal.appendBatch([121, 122].map((update_id, index) => ({ update_id, message: { message_id: 10 + index, date: now,
         chat: { id: 7, type: "private" as const }, from: { id: 7, is_bot: false }, media_group_id: "from-all",
         photo: [{ file_id: `p${index}`, file_unique_id: `p${index}`, width: 1, height: 1 }] } })));
-      f.worker.signal(); await f.worker.waitForDrain(); await f.sleep(1250); await f.worker.waitForDrain();
+      f.worker.signal(); await f.worker.waitForDrain(); await f.flushAllAlbum(10);
       assert.equal(f.harness.events.some(event => event.startsWith("reply:This bot is in threaded")), false, "No notice");
       assert.equal(f.choosers.length, 1, "One album, one routing tab");
       assert.equal(f.creations.length, 1);
@@ -11752,7 +11792,7 @@ test("Implicit native tab opened by a voice note offers Cancel and removes itsel
 
 // Every input from the All tab ends in the same temporary-tab lifecycle: chooser, Cancel deletes it, then one tab deletion after the quiet period.
 for (const input of ["text", "voice", "sticker", "album", "typed-command", "menu-command"] as const) {
-  test(`All-tab ${input} cancel deletes its chooser, then removes its temporary tab after the quiet period`, async () => {
+  test(`All-tab ${input} cancel deletes its chooser, then removes its temporary tab after the quiet period`, async t => {
     await fixture(async frame => {
       const f = await createAllCommandFixture("cancel", frame);
       const quietMs = 300;
@@ -11775,7 +11815,7 @@ for (const input of ["text", "voice", "sticker", "album", "typed-command", "menu
             f.journal.appendBatch(sources.map((update_id, index) => ({ update_id, message: { message_id: 12 + index, message_thread_id: 55,
               date: Math.floor(Date.now() / 1000), chat: { id: 7, type: "private" as const }, from: { id: 7, is_bot: false },
               media_group_id: "album", photo: [{ file_id: `p${index}`, file_unique_id: `p${index}`, width: 1, height: 1 }] } })));
-            f.worker.signal(); await f.worker.waitForDrain(); await f.sleep(1250); await f.worker.waitForDrain();
+            await drainUnboundAlbum(t, f.worker, f.harness);
           } else await f.typeInTab(123, input === "text" ? { text: "hello" } : input === "typed-command" ? { text: "/start" }
             : input === "voice" ? { voice: { file_id: "v", file_unique_id: "v", duration: 1 } }
             : { sticker: { file_id: "s", file_unique_id: "s", width: 1, height: 1 } }, 12);
@@ -12014,7 +12054,7 @@ for (const proof of [
   });
 }
 
-test("Temporary Reroute refuses an album with one unavailable original source", async () => {
+test("Temporary Reroute refuses an album with one unavailable original source", async t => {
   await fixture(async frame => {
     const f = createAllCommandFixture("cancel", frame, undefined, () => Date.now());
     try {
@@ -12027,7 +12067,7 @@ test("Temporary Reroute refuses an album with one unavailable original source", 
         message_thread_id: 55, date: Math.floor(Date.now() / 1000), chat: { id: 7, type: "private" as const },
         from: { id: 7, is_bot: false }, media_group_id: "missing-original",
         photo: [{ file_id: `p${index}`, file_unique_id: `p${index}`, width: 1, height: 1 }] } })));
-      f.worker.signal(); await f.worker.waitForDrain(); await f.sleep(1250); await f.worker.waitForDrain();
+      await drainUnboundAlbum(t, f.worker, f.harness);
       assert.equal(f.choosers.length, 1);
       const inspect = f.worker.inspectDeferredSourceSnapshot!;
       f.worker.inspectDeferredSourceSnapshot = input => input.updateId === 122 ? undefined : inspect(input);
@@ -12067,7 +12107,7 @@ for (const role of ["local", "follower"] as const) for (const kind of ["text", "
       } });
       try {
         await f.start(source);
-        if (kind === "album") { await f.sleep(1250); await f.worker.waitForDrain(); }
+        if (kind === "album") await f.flushAllAlbum(12);
         assert.equal(f.choosers.length, 1);
         assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
         await f.click(f.routeOf(0));
@@ -12345,7 +12385,7 @@ for (const outcome of ["drained", "drain-wakeup", "replacement-drain", "album", 
       f.harness = createHarness();
       try {
         await f.start(visibilityUpdates(outcome === "album" ? "album" : "voice"));
-        if (outcome === "album") { await f.sleep(1250); await f.worker.waitForDrain(); }
+        if (outcome === "album") await f.flushAllAlbum(12);
         await f.click(f.routeOf(0));
         await f.settleUntil(() => censusReads > 0 && f.store.listTemporaryThreads()[0]?.completedInputs?.length === 1);
         assert.deepEqual(f.journal.read().entries, [], "Whole donor source ACK precedes recipient receipt disposal");
@@ -12644,7 +12684,7 @@ for (const generationChange of [false, true] as const) {
       };
       try {
         await f.start(visibilityUpdates("album"));
-        await f.sleep(1250); await f.worker.waitForDrain();
+        await f.flushAllAlbum(12);
         assert.equal(f.choosers.length, 1);
         assert.deepEqual(allOriginals(), [], "Failed initial All-to-temporary album copy retains both originals");
         const routing = f.click(f.routeOf(0));
@@ -12747,7 +12787,7 @@ for (const fault of ["missing-id", "zero-id", "partial-album", "duplicate-album"
       try {
         const source = visibilityUpdates(album ? "album" : "text");
         await f.start(source);
-        if (album) { await f.sleep(1250); await f.worker.waitForDrain(); }
+        if (album) await f.flushAllAlbum(12);
         await f.click(f.routeOf(0));
         assert.equal(issued, fault === "generation-before-issue" ? 0 : 1);
         assert.equal(f.harness.telegramQueueStore.getQueuedItems().length, 0);
@@ -12789,7 +12829,7 @@ test("Temporary Reroute associates destination album IDs by original source UID"
       return true as never;
     } });
     try {
-      await f.start(visibilityUpdates("album")); await f.sleep(1250); await f.worker.waitForDrain();
+      await f.start(visibilityUpdates("album")); await f.flushAllAlbum(12);
       await f.click(f.routeOf(0));
       const turn = f.harness.telegramQueueStore.getQueuedItems()[0]!;
       assert.equal(turn.replyToMessageId, 1001, "The first original is not confused with the first sorted routing copy");
@@ -13703,7 +13743,8 @@ test("Routing runtime retries only failed foreign media-group messages", async (
       },
       { cwd: "/repo" },
     );
-    await new Promise((resolve) => setTimeout(resolve, 1250));
+    // Keep an independent real-timer witness for unbound routing; observe the chooser, not a sleep.
+    await waitForCondition(() => events.some(event => event.startsWith("markup:")));
 
     const root = events.find((event) => event.startsWith("markup:"));
     assert.match(root ?? "", /"callback_data":"reroutemenu:1"/);
