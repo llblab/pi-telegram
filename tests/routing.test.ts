@@ -13,7 +13,13 @@ import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { createTelegramLockRuntime, readTelegramRuntimeState, withTelegramFileTransaction } from "../lib/locks.ts";
-import test, { after } from "node:test";
+import nativeTest, { after, type TestContext as NativeTestContext } from "node:test";
+
+// The keep-alive below also keeps a missing ACK alive. Bound each case, not the whole file:
+// Node's CLI --test-timeout also caps the file wrapper and can hide the stalled case.
+function test(name: string, run: (t: NativeTestContext) => void | Promise<void>, timeout = 60_000) {
+  return nativeTest(name, { timeout }, run);
+}
 
 // Production cleanup/expiry timers are unref'd so they never hold Pi open. A live Pi process keeps the loop alive;
 // mirror that here so Node 22's runner does not abort tests that await those timers.
@@ -3516,7 +3522,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
   "cleanup-issue-clear", "cleanup-issue-busy", "cleanup-issue-lost", "prelaunch-peer-clear", "prelaunch-peer-busy", "prelaunch-peer-lost", "prelaunch-peer-release-lost", "prelaunch-peer-observe-lost", "prelaunch-peer-teardown-running", "prelaunch-peer-registration", "prelaunch-peer-group", "prelaunch-peer-legacy", "guard-model", "guard-pending", "guard-compaction", "guard-dispatch",
   "display-current", "display-response-lost", "display-context", "display-generation", "display-mode", "display-binding", "display-persist-lost", "display-publication", "all-peer-text", "all-peer-voice", "all-peer-album", "all-peer-donor-before", "all-peer-donor-after", "all-peer-donor-ack", "all-peer-group-donor-ack", "all-peer-donor-context"] as const) {
   test(`Admitted live chooser composes authenticated follower journal save/apply/release and exact donor disposal (${fault})`,
-    fault === "prelaunch-peer-teardown-running" ? { timeout: 5000 } : {}, async t => {
+    async t => {
     await withLiveChooserProfileFixture(async f => {
       const allPeer = fault.startsWith("all-peer-");
       const teardownProbe = fault === "prelaunch-peer-teardown-running";
@@ -4126,7 +4132,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
           : cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, "Routing fixture teardown failed");
       }
     }, "follower", fault.startsWith("cleanup-") || fault.startsWith("profile-") || fault.startsWith("display-") || fault.startsWith("all-peer-"));
-  });
+  }, fault === "prelaunch-peer-teardown-running" ? 5000 : undefined);
 }
 
 import * as Runtime from "../lib/runtime.ts";
