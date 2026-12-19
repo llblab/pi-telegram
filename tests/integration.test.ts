@@ -12976,6 +12976,7 @@ test(witness === "original-ack"
     const payloads: Array<{ method: string; payload: Record<string, unknown>; messageId: number }> = [];
     const messageThreads = new Map<number, number>(), incoming: unknown[] = [], deletions: unknown[] = [];
     let polls = 0, creations = 0, menus = 0, menuReturned = 0, nextMessage = 500, stopped = false;
+    let menuAtIssue: { threadId: unknown; deletions: unknown[]; requests: number } | undefined;
     let nextCallbackUpdateId = 101;
     const restoreAnswers: string[] = [];
     let deliver: (() => void) | undefined, releaseMenu!: () => void;
@@ -12999,8 +13000,8 @@ test(witness === "original-ack"
         if (typeof payload.message_thread_id === "number") messageThreads.set(messageId, payload.message_thread_id);
         payloads.push({ method: method!, payload, messageId });
         if (JSON.stringify(payload).includes("menu:model")) {
-          assert.equal(payload.message_thread_id, 103); assert.deepEqual(deletions, [102]);
-          assert.equal(menuRequests.length, 1, "The held HTTP comes from the actual selected-menu follower RPC");
+          // Assert the issue-time snapshot in the parent: fetch exceptions become ambiguous transport failures.
+          menuAtIssue = { threadId: payload.message_thread_id, deletions: [...deletions], requests: menuRequests.length };
           menus++; await menuHold; menuReturned++;
         }
         return createRuntimeTelegramApiResponse({ message_id: messageId, chat: { id: 77, type: "private" }, message_thread_id: messageThreads.get(messageId) });
@@ -13031,7 +13032,7 @@ test(witness === "original-ack"
     let statsCalls = 0, prematureAckProgressReads = 0;
     const progress = () => {
       if (originalPlan && sourceRemovals === 0) prematureAckProgressReads++;
-      return { pid: process.pid, menus, menuReturned, sourceRemovals, sourceAck: completion(),
+      return { pid: process.pid, menus, menuReturned, menuAtIssue, menuTrace, sourceRemovals, sourceAck: completion(),
         publicationPending: publication?.hasPending(), restoreButton: !!button("rerouterestore:"), followerButton: !!button("reroutenew:", 102), restoreAnswers };
     };
     const stats = () => {
@@ -13097,6 +13098,7 @@ test(witness === "original-ack"
     threads: { automaticCleanup: false } }), { mode: 0o600 });
   type Stats = { pid: number; lockState?: { kind: string; pid?: number }; polls?: number; creations?: number; menus?: number; menuReturned?: number;
     sourceRemovals?: number; sourceBinding?: string; sourceDigest?: Journal.TelegramUpdateJournalEntryDigest; durableCompletion?: unknown;
+    menuAtIssue?: { threadId: unknown; deletions: unknown[]; requests: number };
     sourceAck?: Updates.TelegramDeferredSourceEvidence; preparedSource?: Updates.TelegramDeferredSourceEvidence; journalBindingKey?: string; originalPending?: boolean; publicationPending?: boolean; publicationUnconfirmed?: boolean;
     viewRows?: Threads.TelegramWorkspaceLiveRebindIntent[]; legacyRows?: []; missedLiveSamples?: number; restoreAnswers?: string[];
     registrationPids?: number[]; menuRequests?: Array<{ instanceId: string; operationId: string }>;
@@ -13149,6 +13151,8 @@ test(witness === "original-ack"
     for (;;) {
       t.signal.throwIfAborted();
       const donor = await leader.request("progress");
+      assert.ok(!donor.menuTrace?.some(row => row.phase === "server-reply" || row.phase === "server-error"), "Selected-menu RPC settled before HTTP release");
+      if (donor.menus === 1) assert.deepEqual(donor.menuAtIssue, { threadId: 103, deletions: [102], requests: 1 });
       if (donor.menus === 1 && donor.sourceRemovals === 1) {
         const recipient = await follower.request("progress");
         if (recipient.sourceAck && recipient.publicationPending === true) { t.signal.throwIfAborted(); break; }
