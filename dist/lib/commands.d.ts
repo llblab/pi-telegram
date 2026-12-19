@@ -17,7 +17,7 @@ import { type TelegramApiCallOptions, type TelegramApiUiAuthorityOptions } from 
 import type { TelegramTarget } from "./target.ts";
 import type { TelegramSessionReplacementIntent } from "./threads.ts";
 import { type TelegramDeferredSourceEvidence, type TelegramLiveSourceCompletionReadiness, type TelegramQueueAdmissionReceiptLike } from "./updates.ts";
-export type TelegramHeldCommandName = "status" | "start" | "help" | "abort" | "stop" | "next" | "continue";
+export type TelegramHeldCommandName = "start" | "help" | "abort" | "stop" | "next" | "continue";
 /** Commands-owned no-fold admission over the ordinary recipient queue; source reporting stays separate from removal. */
 export interface TelegramHeldTurnAdmission {
     assertCurrent(): void;
@@ -137,7 +137,6 @@ export declare function prepareTelegramSelectedExtensionCommand(command: ParsedT
 export declare function clearTelegramExtensionCommands(): void;
 export declare const TELEGRAM_COMMAND_EMOJI: {
     readonly start: "🟢";
-    readonly status: "📊";
     readonly model: "🤖";
     readonly thinking: "🧠";
     readonly compact: "🗜";
@@ -194,10 +193,6 @@ declare const BUILTIN_COMMANDS: ({
     description: string;
     menuOrder: number;
 } | {
-    name: "status";
-    description: string;
-    menuOrder: number;
-} | {
     name: "queue";
     description: string;
     menuOrder: number;
@@ -246,7 +241,9 @@ declare const BUILTIN_COMMANDS: ({
     description: string;
     menuOrder: number;
 })[];
-export type TelegramReservedCommandName = (typeof BUILTIN_COMMANDS)[number]["name"];
+export declare const RETIRED_STATUS_COMMAND = "status";
+type BuiltinCommandName = (typeof BUILTIN_COMMANDS)[number]["name"];
+export type TelegramReservedCommandName = BuiltinCommandName | typeof RETIRED_STATUS_COMMAND;
 export declare const TELEGRAM_RESERVED_COMMAND_NAMES: readonly TelegramReservedCommandName[];
 export declare const TELEGRAM_BOT_COMMANDS: readonly TelegramBotCommandDefinition[];
 export declare function getTelegramReservedCommandNames(): string[];
@@ -376,7 +373,7 @@ export interface TelegramProfileCompletionItem {
 export declare function getTelegramProfileCompletions(deps: Pick<TelegramBridgeCommandRegistrationDeps, "getProfileNames" | "getActiveProfileName">, argumentPrefix: string): TelegramProfileCompletionItem[] | null;
 export declare function registerTelegramBridgeCommands(pi: ExtensionAPI, deps: TelegramBridgeCommandRegistrationDeps): void;
 export declare function isTelegramReservedCommandName(commandName: string | undefined): commandName is TelegramReservedCommandName;
-type DirectCommandName = Exclude<TelegramReservedCommandName, "start" | "help">;
+type DirectCommandName = Exclude<BuiltinCommandName, "start" | "help">;
 export type TelegramCommandAction = {
     kind: "ignore";
     executionMode: "ignored";
@@ -400,7 +397,6 @@ export interface TelegramCommandActionDeps<TMessage, TContext> {
     handleContinue: (message: TMessage, ctx: TContext) => Promise<void>;
     handleQueue: (message: TMessage, ctx: TContext) => Promise<void>;
     handleCompact: (message: TMessage, ctx: TContext) => Promise<void>;
-    handleStatus: (message: TMessage, ctx: TContext) => Promise<void>;
     handleModel: (message: TMessage, ctx: TContext) => Promise<void>;
     handleThinking: (message: TMessage, ctx: TContext) => Promise<void>;
     handleSettings?: (message: TMessage, ctx: TContext) => Promise<void>;

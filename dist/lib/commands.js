@@ -250,7 +250,6 @@ export function clearTelegramExtensionCommands() {
 }
 export const TELEGRAM_COMMAND_EMOJI = {
     start: "🟢",
-    status: "📊",
     model: "🤖",
     thinking: "🧠",
     compact: "🗜",
@@ -317,7 +316,6 @@ const BUILTIN_COMMANDS = [
     builtin("abort", "Abort Pi", 6),
     builtin("next", "Force next turn", 5),
     builtin("continue", "Queue continue prompt", 4),
-    builtin("status", "Show status"),
     builtin("queue", "Show queue"),
     builtin("compact", "Compact current session", 2),
     builtin("model", "Choose model"),
@@ -331,7 +329,11 @@ const BUILTIN_COMMANDS = [
     builtin("help"),
     builtin("start", "Open menu / Pair bridge", 1),
 ];
-export const TELEGRAM_RESERVED_COMMAND_NAMES = BUILTIN_COMMANDS.map(({ name }) => name);
+// Retired names still block companions and templates but never create executable actions.
+export const RETIRED_STATUS_COMMAND = "status";
+export const TELEGRAM_RESERVED_COMMAND_NAMES = [
+    ...BUILTIN_COMMANDS.map(({ name }) => name), RETIRED_STATUS_COMMAND,
+];
 const listedBuiltins = BUILTIN_COMMANDS.flatMap(({ name, description, menuOrder }) => {
     if (!description || name === "help")
         return [];
@@ -917,8 +919,8 @@ export function registerTelegramBridgeCommands(pi, deps) {
     });
 }
 export function isTelegramReservedCommandName(commandName) {
-    return (commandName !== undefined &&
-        builtinActions.has(commandName));
+    return (commandName === RETIRED_STATUS_COMMAND ||
+        (commandName !== undefined && builtinActions.has(commandName)));
 }
 function isTelegramSessionBusy(ports) {
     return (!ports.isIdle() ||
@@ -1464,7 +1466,7 @@ export function buildTelegramSlashCatalogueHtml(input) {
     }
     return rendered;
 }
-const builtinActions = new Map(TELEGRAM_RESERVED_COMMAND_NAMES.map(name => [
+const builtinActions = new Map(BUILTIN_COMMANDS.map(({ name }) => [
     name, name === "start" || name === "help"
         ? { kind: "help", commandName: name, executionMode: "immediate" }
         : { kind: name, executionMode: "immediate" },
@@ -1746,9 +1748,6 @@ export async function executeTelegramCommandAction(action, message, ctx, deps, c
             return true;
         case "compact":
             await deps.handleCompact(message, ctx);
-            return true;
-        case "status":
-            await deps.handleStatus(message, ctx);
             return true;
         case "model":
             await deps.handleModel(message, ctx);
@@ -2172,7 +2171,7 @@ export function createTelegramCommandHandler(deps) {
             },
         };
     };
-    // Held followers are already paired and bound. Start/help open the same restricted menu as status;
+    // Held followers are already paired and bound. Start/help only render the menu;
     // they cannot pair an operator, bootstrap another Thread or invoke unrestricted Bot API effects.
     const heldMenuPlan = {
         completion: "before-effect",
@@ -2192,18 +2191,13 @@ export function createTelegramCommandHandler(deps) {
                 captured,
                 portsCurrent: () => !effects || effects.showStatus === scopedStatus,
                 async run({ message, command, assertRecipient }) {
-                    const recipientOptions = { assertAuthority: assertRecipient };
-                    return handleTelegramCommandRuntime("status", message, ctx, {
-                        ...captured,
-                        assertExecutionCurrent: assertRecipient,
-                        showStatus: (value, context) => captured.showStatus(value, context, recipientOptions),
-                    }, command.args);
+                    scheduleTelegramCommandEffect(ctx, command.name, "menu-render", captured, () => captured.showStatus(message, ctx, { assertAuthority: assertRecipient }), assertRecipient);
+                    return true;
                 },
             };
         },
     };
     const heldPlans = {
-        status: heldMenuPlan,
         start: heldMenuPlan,
         help: heldMenuPlan,
         abort: {
@@ -2383,31 +2377,27 @@ export function createTelegramCommandHandler(deps) {
     };
     const prepareSelectedPlan = (command, messages, ctx, admission) => {
         const original = messages[0];
-        if (!["status", "abort", "stop", "next"].includes(command.name) ||
+        if (!["abort", "stop", "next"].includes(command.name) ||
             messages.length !== 1 ||
             !original ||
             typeof admission.assertSourceCurrent !== "function" ||
             typeof admission.assertRecipientCurrent !== "function" ||
             typeof admission.reportCompleted !== "function")
             return undefined;
-        const captured = { ...deps }, parsed = { ...command }, message = parsed.name === "status"
-            ? copySelectedMenuCarrier(original)
-            : copySelectedReplyAnchor(original);
+        const captured = { ...deps }, parsed = { ...command }, message = copySelectedReplyAnchor(original);
         const assertRecipientCurrent = admission.assertRecipientCurrent, report = admission.reportCompleted, beforeEffects = admission.beforeEffects;
-        const effects = parsed.name === "status"
-            ? undefined
-            : {
-                async sendTextReply(_chat, _anchor, text, options) {
-                    await captured.sendTextReply(message, text, {
-                        parseMode: options.parseMode,
-                        assertAuthority: options.assertAuthority,
-                    });
-                },
-            };
+        const effects = {
+            async sendTextReply(_chat, _anchor, text, options) {
+                await captured.sendTextReply(message, text, {
+                    parseMode: options.parseMode,
+                    assertAuthority: options.assertAuthority,
+                });
+            },
+        };
         const plan = getHeldPlan(parsed.name, effects);
         if (!plan ||
             plan.completion === "queue-receipt" ||
-            (parsed.name !== "status" && typeof captured.sendTextReply !== "function"))
+            typeof captured.sendTextReply !== "function")
             return undefined;
         const prepared = plan.prepare(ctx, effects, parsed, "inline");
         if (!prepared)
@@ -2757,11 +2747,9 @@ export function createTelegramCommandHandler(deps) {
             const action = buildTelegramCommandAction(command.name);
             if (messages.length !== 1 ||
                 !messages[0] ||
-                !["status", "model", "thinking", "queue", "settings"].includes(action.kind) ||
+                !["model", "thinking", "queue", "settings"].includes(action.kind) ||
                 (action.kind === "settings" && !deps.openSettingsMenu))
                 return undefined;
-            if (action.kind === "status")
-                return prepareSelectedPlan(command, messages, ctx, admission);
             const original = messages[0], name = command.name, args = command.args;
             if (typeof admission.assertSourceCurrent !== "function" ||
                 typeof admission.assertRecipientCurrent !== "function" ||
@@ -2830,6 +2818,11 @@ export function createTelegramCommandOrPromptDispatcher(deps) {
             return;
         }
         const command = parseTelegramCommand(deps.extractRawText(messages));
+        if (command?.name === RETIRED_STATUS_COMMAND) {
+            await deps.discoverSlash?.({ kind: "unknown", name: command.name }, firstMessage, ctx);
+            deps.assertExecutionCurrent?.(firstMessage);
+            return;
+        }
         const handled = await deps.handleCommand(command?.name, firstMessage, ctx, command?.args);
         deps.assertExecutionCurrent?.(firstMessage);
         if (handled)
@@ -3074,9 +3067,6 @@ async function handleTelegramCommandRuntime(commandName, message, ctx, deps, com
         handleNew: confirmFor("new"),
         handleQuit: confirmFor("quit"),
         handleCompact: confirmFor("compact"),
-        handleStatus: async (nextMessage, commandCtx) => {
-            scheduleTelegramCommandEffect(commandCtx, "status", "menu-render", deps, () => deps.showStatus(nextMessage, commandCtx), assertExecutionCurrentFor(nextMessage));
-        },
         handleModel: async (nextMessage, commandCtx) => {
             scheduleTelegramCommandEffect(commandCtx, "model", "menu-render", deps, () => handleTelegramModelCommand({
                 ctx: commandCtx,

@@ -156,7 +156,7 @@ test(`Private callback worker binding rejects invalid constructor policy (${JSON
   assert.throws(() => createTelegramGenerativeAppBoundButtonActionInvoker({ callbackWorkerDrain: value } as never), /Callback worker drain must be true or omitted/u);
 });
 
-for (const name of ["status", "abort"] as const) for (const mode of ["current", "unavailable", "unsupported", "missing-command", "missing-menu", "recipient-port", "command-port", "availability-port", "command-name", "menu-port", "deliver-port", "wrong-context", "wrong-target", "wrong-recipient", "target-copy", "getter-command"] as const) {
+for (const name of ["start", "abort"] as const) for (const mode of ["current", "unavailable", "unsupported", "missing-command", "missing-menu", "recipient-port", "command-port", "availability-port", "command-name", "menu-port", "deliver-port", "wrong-context", "wrong-target", "wrong-recipient", "target-copy", "getter-command"] as const) {
   test(`Selected command binding composes captured owners without activation or ordinary fallback (${name}/${mode})`, () => {
     const ctx = { id: "ctx" }, target = { chatId: 7, threadId: 42 };
     let active = mode !== "unavailable", preparations = 0, effects = 0, getterDrift = false;
@@ -164,7 +164,7 @@ for (const name of ["status", "abort"] as const) for (const mode of ["current", 
     const recipient = { isCurrent: () => { if (getterDrift) command.prepareHeldCommand = () => undefined; return active; }, assertRecipientCurrent };
     const command = { canPrepareHeldCommand: () => mode !== "unsupported", prepareHeldCommand(...args: Parameters<Parameters<typeof createTelegramFollowerSelectedCommandBinding<typeof ctx, MenuModel>>[0]["command"]["prepareHeldCommand"]>) {
       preparations++; assert.equal(args[0], name); assert.equal(args[2], ctx); assert.equal(args[3].assertRecipientCurrent, assertRecipientCurrent); assert.deepEqual(args[3].target, { chatId: 7, threadId: 42 });
-      assert.equal(typeof args[4]?.[name === "status" ? "showStatus" : "sendTextReply"], "function"); return undefined;
+      assert.equal(typeof args[4]?.[name === "start" ? "showStatus" : "sendTextReply"], "function"); return undefined;
     } };
     const noEffect = () => { effects++; assert.fail("No rendering/state/transport during availability or preparation"); };
     const deps = { name: name as string, ctx, operationId: "operation", registrationGeneration: "registration", target, recipient, command,
@@ -312,15 +312,16 @@ for (const stopped of [false, true]) test(`Native disposed old-target command re
     sendTextReply: rendered.sendTextReply, sendInteractiveMessage: rendered.sendInteractiveMessage, editInteractiveMessage: rendered.editInteractiveMessage });
   const command = Commands.createTelegramCommandHandlerTargetRuntime<Commands.TelegramCommandRuntimeMessage, typeof ctx>({ getAllowedUserId: () => 7,
     assertExecutionCurrent: Updates.assertTelegramUpdateExecutionCurrent, isContextActive: () => true, showStatus: menus.sendStatusMessage,
+    setMyCommands: async () => {},
     beginCommandEffectWork: publication.beginWork, recordRuntimeEvent() {} } as unknown as Parameters<typeof Commands.createTelegramCommandHandlerTargetRuntime<Commands.TelegramCommandRuntimeMessage, typeof ctx>>[0]);
   const journal = Journal.createTelegramUpdateJournalStore({ path: join(dir, "source.json"), botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "command-work-fixture" }) });
   const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<Journal.TelegramJournaledUpdate, typeof ctx>({ journal, getJournalBindingKey: () => "command-work-source", hasAuthority: () => true,
     isContextCurrent: () => true, getQueueOwnerIdentity: () => ({ instanceId: "leader", processId: process.pid, processBirthId: `${process.pid}:command-work`, sessionGeneration: 1 }),
-    async defaultHandle(update) { await command("status", update.message as Commands.TelegramCommandRuntimeMessage, ctx); } });
+    async defaultHandle(update) { await command("start", update.message as Commands.TelegramCommandRuntimeMessage, ctx); } });
   activity.onSessionStart?.(); await delivery.onSessionStart(); worker.start(ctx); await worker.waitForDrain();
   const preparation = () => prepareLiveRebindThreadCleanup({ operationId: "command-work", oldTarget: old, recipientTarget: next, leaderEpoch: "epoch", targetProtected: false, work: observe(old, ctx) });
   try {
-    journal.appendBatch([{ update_id: 100, message: { message_id: 100, message_thread_id: 10, text: "/status", chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false } } }]);
+    journal.appendBatch([{ update_id: 100, message: { message_id: 100, message_thread_id: 10, text: "/start", chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false } } }]);
     worker.signal(); await worker.waitForDrain(); await entered.promise; assert.equal(journal.read().entries.length, 0); if (stopped) await worker.stop();
     assert.equal(requests.length, 0); assert.equal(api.hasPendingTarget(old), false); assert.equal(observe(old, ctx).deliveryPending, true); assert.equal(preparation(), undefined);
     let ordered = false; await publication.enqueue(async () => { ordered = true; }); assert.equal(ordered, true, "No ordering or ordinary-send change");

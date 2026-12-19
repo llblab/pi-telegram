@@ -199,7 +199,7 @@ import {
   getTelegramThreadOwnerKey,
 } from "../lib/threads.ts";
 
-function selectedCommandInputWire(kind: "leader.prepareLiveRebind" | "leader.applyLiveRebind" | "leader.settleLiveRebind", name = "status") {
+function selectedCommandInputWire(kind: "leader.prepareLiveRebind" | "leader.applyLiveRebind" | "leader.settleLiveRebind", name = "start") {
   return { kind, requestId: "status", auth: "secret", recipientInstanceId: "follower", recipientRegistrationGeneration: "registration",
     recipientSessionId: "session", recipientBindingKey: "journal", operationId: "live", sentAtMs: 1000,
     selectedCommand: { name, target: { chatId: 7, threadId: 42 } },
@@ -224,7 +224,7 @@ for (const fault of ["current", "missing-old", "foreign-old", "source", "unknown
   });
 }
 
-for (const name of ["status", "abort"] as const) for (const kind of ["leader.prepareLiveRebind", "leader.applyLiveRebind", "leader.settleLiveRebind"] as const) {
+for (const name of ["start", "abort"] as const) for (const kind of ["leader.prepareLiveRebind", "leader.applyLiveRebind", "leader.settleLiveRebind"] as const) {
   for (const mode of ["current", "legacy", "null", "other", "extra", "callback", "no-target", "target-extra", "negative", "all", "group", "raw-method", "thread-zero", "thread-float"] as const) {
     test(`Selected command input wire never downgrades branch/target into generic input (${name}/${kind}/${mode})`, () => {
       const wire: Record<string, unknown> = selectedCommandInputWire(kind, name), descriptor = wire.selectedCommand as { name: string; target: Record<string, unknown> };
@@ -288,8 +288,8 @@ for (const mode of ["current", "generic", "legacy-mode", "without-branch", "old-
 for (const mode of ["completed", "unknown", "not-issued", "no-ack", "released", "wrong-source", "extra-source", "extra-result", "extra-recipient", "bad-command", "not-issued-ack", "wrong-key", "missing-proof", "lost-response"] as const) {
   test(`Status completion controller observes exact expected source without issuing work (${mode})`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-status-observe-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "observe", "consolidated");
-    const preparedSource = { journalBindingKey: "journal", updateId: 100, sourceSha256: "a".repeat(64) }, selectedCommand = { name: "status" as const, target: { chatId: 7, threadId: 42 } };
-    const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1"] });
+    const preparedSource = { journalBindingKey: "journal", updateId: 100, sourceSha256: "a".repeat(64) }, selectedCommand = { name: "start" as const, target: { chatId: 7, threadId: 42 } };
+    const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
     let calls = 0;
     const server = createTelegramBusLocalServer({ socketPath, handleEnvelope(envelope) {
       calls++; assert.equal(envelope.kind, "leader.settleLiveRebind"); assert.equal(Reflect.get(envelope, "mode"), "observe-command");
@@ -321,14 +321,14 @@ for (const phase of ["save", "apply", "release"] as const) {
   for (const mode of ["current", "generic-ack", "wrong-target", "wrong-name", "extra-ack", "lost-ack", "missing-local", "missing-peer", "legacy-local", "legacy-peer", "delivery-missing", "target-mismatch", "late-protocol", "mutated-input", "missing-source", "source-key", "source-id", "source-hash", "source-extra", "input-source-bad"] as const) {
     test(`Selected status controller binds exact singleton branch across one IPC attempt (${phase}/${mode})`, async () => {
       const dir = mkdtempSync(join(tmpdir(), "pi-status-input-wire-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "status", "consolidated");
-      const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "selected-menu-delivery-v1", "live-thread-rebind-command-set-v1"];
+      const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-thread-rebind-command-set-v1"];
       const local = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: mode === "missing-local" ? caps.slice(0, -1) : mode === "legacy-local" ? caps.map(cap => cap === "live-thread-rebind-command-set-v1" ? "live-thread-rebind-status-v1" : cap) : caps });
       const follower = { instanceId: "follower", sessionId: "session", slot: "A", cwd: dir, pid: process.pid, processBirthId: `${process.pid}:status-wire`, sessionGeneration: 1,
         registrationGeneration: "registration", busSocketPath: socketPath, connectedAtMs: 1, lastHeartbeatMs: 1, target: { chatId: 7, threadId: 10 }, protocol: createTelegramBusProtocolIdentity({ runtimeBuild: "fixture",
           capabilities: mode === "missing-peer" ? caps.slice(0, -1) : mode === "legacy-peer" ? caps.map(cap => cap === "live-thread-rebind-command-set-v1" ? "live-thread-rebind-held-command-v1" : cap) : mode === "delivery-missing" ? caps.filter(cap => cap !== "selected-menu-delivery-v1") : caps }) };
       let calls = 0;
       const preparedSource = { journalBindingKey: "journal", updateId: 100, sourceSha256: "a".repeat(64) };
-      const descriptor = { name: "status" as const, target: { chatId: 7, threadId: mode === "target-mismatch" ? 99 : 42 } }, expectedDescriptor = structuredClone(descriptor);
+      const descriptor = { name: "start" as const, target: { chatId: 7, threadId: mode === "target-mismatch" ? 99 : 42 } }, expectedDescriptor = structuredClone(descriptor);
       const server = createTelegramBusLocalServer({ socketPath, handleEnvelope(envelope) {
         calls++; assert.ok(["leader.prepareLiveRebind", "leader.applyLiveRebind", "leader.settleLiveRebind"].includes(envelope.kind));
         assert.deepEqual(Reflect.get(envelope, "selectedCommand"), expectedDescriptor);
@@ -340,7 +340,7 @@ for (const phase of ["save", "apply", "release"] as const) {
             : mode === "source-id" ? { ...preparedSource, updateId: 101 } : mode === "source-hash" ? { ...preparedSource, sourceSha256: "b".repeat(64) }
             : mode === "source-extra" ? { ...preparedSource, completionSha256: "borrowed" } : preparedSource }),
           status: phase === "save" ? "saved" : phase === "apply" ? "applied" : "released", ...(phase === "apply" ? { target: { chatId: 7, threadId: 42 }, slot: "A" } : {}),
-          ...(phase === "release" ? { action: "release" } : {}), ...(mode === "generic-ack" ? {} : { selectedCommand: mode === "wrong-target" ? { name: "status", target: { chatId: 7, threadId: 99 } }
+          ...(phase === "release" ? { action: "release" } : {}), ...(mode === "generic-ack" ? {} : { selectedCommand: mode === "wrong-target" ? { name: "start", target: { chatId: 7, threadId: 99 } }
             : mode === "wrong-name" ? { ...expectedDescriptor, name: "abort" } : mode === "extra-ack" ? { ...expectedDescriptor, receipt: "borrowed" } : expectedDescriptor }) };
         return { kind: "bus.ack", requestId: envelope.requestId, ok: true, result };
       } });
@@ -348,7 +348,7 @@ for (const phase of ["save", "apply", "release"] as const) {
         await server.start();
         const run = createTelegramBusLiveRebindController({ getFollower: () => follower, localProtocolIdentity: local, getAuthSecret: () => "secret", createRequestId: () => "status", timeoutMs: 250 });
         const task = run({ operationId: "live", instanceId: "follower", sessionId: "session", recipientBindingKey: "journal", isCurrent: () => true, selectedCommand: descriptor, preparedSource: mode === "input-source-bad" ? { ...preparedSource, sourceSha256: "bad" } : preparedSource,
-          ...(phase === "save" ? { updates: [{ update_id: 100, message: { text: "/status" } }] } : { mode: phase, sourceUpdateIds: [100], slot: "A", target: { chatId: 7, threadId: 42 }, oldTarget: { chatId: 7, threadId: 10 } }) });
+          ...(phase === "save" ? { updates: [{ update_id: 100, message: { text: "/start" } }] } : { mode: phase, sourceUpdateIds: [100], slot: "A", target: { chatId: 7, threadId: 42 }, oldTarget: { chatId: 7, threadId: 10 } }) });
         let result: Awaited<typeof task>;
         if (mode === "lost-ack" || mode === "late-protocol") await assert.rejects(task, error => error instanceof Error &&
           (mode === "lost-ack" ? /Timed out|closed/.test(error.message) : Reflect.get(error, "requestIssued") === true));

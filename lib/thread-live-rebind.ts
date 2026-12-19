@@ -2215,7 +2215,7 @@ export function createTelegramLiveRebindRuntime<
   } = links;
   const classifyStagedMenu = (action: Commands.TelegramCommandAction): "menu" | "help" | undefined => {
     switch (action.kind) {
-      case "status": case "model": case "thinking": case "queue": return "menu";
+      case "model": case "thinking": case "queue": return "menu";
       case "settings": return deps.openSettingsMenu ? "menu" : undefined;
       case "help": return "help";
     }
@@ -2254,6 +2254,8 @@ export function createTelegramLiveRebindRuntime<
   const chooseLiveRebind = (pending: TelegramLiveRebindPendingView<TMessage>, record: Threads.TelegramTopicTargetRecord): LiveRebindChoice | undefined => {
     const follower = record.owner?.kind === "manual-follower";
     const command = Commands.parseTelegramOperatorCommand(pending.messages);
+    // An older follower may still advertise the retired shortcut.
+    if (command?.name === Commands.RETIRED_STATUS_COMMAND) return undefined;
     // A grouped producer cannot borrow prompt admission, and a follower command needs one exact original.
     if (pending.messages.length > 1 && command &&
       (follower || Commands.findTelegramExtensionCommand(command.name))) return undefined;

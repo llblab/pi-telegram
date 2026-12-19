@@ -26,7 +26,9 @@ if (![integrationTest, processTest].every(name => names.includes(name))) throw n
 const files = (phase === "integration" ? [integrationTest]
   : phase === "process" ? shard === "0" ? [processTest] : []
   : shard === "all" ? names.filter(name => name !== integrationTest)
-  : names.filter(name => name !== integrationTest && name !== processTest).filter((_, index) => index % 2 === Number(shard)))
+  // Intel: routing alone costs roughly the other domains combined. Keep process isolation on the opposite shard.
+  : names.filter(name => name !== integrationTest && name !== processTest &&
+      (name === "routing.test.ts") === (shard === "1")))
   .map(name => `tests/${name}`);
 if (mode === "--list") console.log(JSON.stringify(files));
 else if (files.length) {
@@ -36,10 +38,11 @@ else if (files.length) {
   if (phase === "integration") env.PI_TELEGRAM_INTEGRATION_SHARD = integrationShard;
   console.log(`CI ${phase} ${shard}: ${files.length} test file(s)`);
   const reporters = [`--test-reporter=${phase === "integration" ? "tap" : phase === "process" ? "spec" : "dot"}`];
-  if (phase === "integration" && env.GITHUB_ACTIONS === "true") {
-    // Keep the original TAP on stdout; GitHub consumes the separate bounded notice records there too.
-    reporters.push("--test-reporter-destination=stdout", `--test-reporter=${pathToFileURL(join(root, "scripts", "ci-test-progress.mjs")).href}`,
-      "--test-reporter-destination=stdout");
+  if (env.GITHUB_ACTIONS === "true" && phase !== "process") {
+    // Keep native output intact; only integration emits GitHub notices alongside TAP.
+    const progress = phase === "integration" ? "ci-test-progress.mjs" : "ci-domain-progress.mjs";
+    reporters.push("--test-reporter-destination=stdout", `--test-reporter=${pathToFileURL(join(root, "scripts", progress)).href}`,
+      `--test-reporter-destination=${phase === "integration" ? "stdout" : "stderr"}`);
   }
   const result = spawnSync(process.execPath, [
     "--experimental-strip-types", "--import", "./tests/fixtures/canonical-tmpdir.ts",

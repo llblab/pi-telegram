@@ -181,7 +181,7 @@ Use these in the bot DM.
 
 If you lose terminal access, use `/quit` from the `/` catalogue. Only the owner can confirm it. This cancels work and exits the connected Pi instance, clearing waiting prompts but preserving Pi history.
 
-Hidden compatibility shortcuts: `/help`, `/status`, `/model`, `/thinking`, `/queue`, and `/settings` jump into the same menu system.
+Hidden compatibility shortcuts: `/help`, `/model`, `/thinking`, `/queue`, and `/settings` jump into the same menu system.
 
 Unrecognized commands show the catalogue. Paths, `/skill:name` and hyphenated names still pass through as prompts.
 
