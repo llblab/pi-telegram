@@ -203,7 +203,7 @@ test(`Artifact leader reservation outlives local IPC timeout, duplicates share o
 });
 
 for (const effect of ["send-text", "edit-text"] as const) {
-for (const fault of ["current", "missing-owner", "local-capability", "peer-capability", "wrong-auth", "stale-registration", "wrong-journal", "wrong-target", "foreign-edit",
+for (const fault of ["current", "accept-at-snapshot", "accept-during-snapshot", "accept-with-registration-loss", "missing-owner", "local-capability", "peer-capability", "wrong-auth", "stale-registration", "wrong-journal", "wrong-target", "foreign-edit",
   "before-admission", "registration-during", "session-during", "profile-during", "journal-during", "epoch-during", "operator-during", "canonical-during",
   "transport-during", "port-during", "lost-response", "record-loss", "mutable-request", "scope-during", "token-loss", "json-loss", "false-publication", "release-drift", "authorization-drift", "process-during", "birth-during", "slot-during", "cwd-during", "endpoint-during", "protocol-during", "admission-drift", "old-protocol", "group", "runtime-current", "runtime-no-owner", "runtime-owner-before", "runtime-owner-during", "runtime-protocol-before", "runtime-secret-before", "runtime-registry-before", "runtime-stop", "runtime-stop-restart"] as const) {
   test(`Selected menu leader ${effect} fences actual Workspace/direct API and ownership (${fault})`, async () => {
@@ -214,8 +214,31 @@ for (const fault of ["current", "missing-owner", "local-capability", "peer-capab
         cwd: "/repo", slot: "A", target: f.request.target, pid: process.pid, processBirthId: "birth", protocol, connectedAtMs: 1 };
       registry.register(captured);
       if (fault !== "group") f.request.source.updateIds = [100];
-      const intent = (await f.store.commitLiveRebind(f.request, { kind: "follower", instanceId: "old", sessionId: "session", generation: "registration" }, f.auth))!;
-      f.store.advanceLiveRebind(intent, "release", f.auth);
+      const race = fault === "accept-at-snapshot" || fault === "accept-during-snapshot" || fault === "accept-with-registration-loss";
+      const intent = (await f.store.commitLiveRebind(f.request, { kind: "follower", instanceId: "old", sessionId: "session", generation: "registration" }, f.auth, race ? { holdInput: true } : undefined))!;
+      const released = f.store.advanceLiveRebind(intent, "release", f.auth)!;
+      let acceptedAtSnapshot = false, enteringSend = false;
+      if (race) {
+        const cleanup = f.store.advanceLiveRebind(released, "issue-cleanup", f.auth)!;
+        const finished = f.store.advanceLiveRebind(cleanup, "confirmed", f.auth)!;
+        const issued = f.store.advanceLiveRebind(finished, "issue-input", f.auth)!;
+        const observe = f.threads.withWorkspaceLiveRebindSnapshot;
+        // The recipient can acknowledge its original on either side of the canonical read.
+        const accept = () => {
+          assert.equal(f.open().advanceLiveRebind(issued, "accept-input", f.auth)?.inputRelease, "accepted");
+          acceptedAtSnapshot = true;
+          if (fault === "accept-with-registration-loss") registry.remove(captured.instanceId);
+        };
+        f.threads.withWorkspaceLiveRebindSnapshot = (expected, visit) => {
+          if (acceptedAtSnapshot || (fault === "accept-at-snapshot" && effect === "send-text" && !enteringSend))
+            return observe(expected, visit);
+          if (fault === "accept-at-snapshot") accept();
+          return observe(expected, view => {
+            visit(view);
+            if (!acceptedAtSnapshot) accept();
+          });
+        };
+      }
       const wire: TelegramBusSelectedMenuDelivery & { auth?: string } = { kind: "follower.deliverSelectedMenu", requestId: "effect", auth: "secret", instanceId: "old",
         registrationGeneration: "registration", operationId: f.request.operationId, recipient: { sessionId: "session", sessionGeneration: 1, processId: process.pid,
           processBirthId: "birth", profileKey: captured.profileKey, journalBindingKey: "recipient-journal", target: f.request.target },
@@ -235,7 +258,8 @@ for (const fault of ["current", "missing-owner", "local-capability", "peer-capab
         if (fault === "json-loss") { const text = response.text.bind(response); response.text = async () => { const result = await text(); authority = false; return result; }; }
         return response;
       };
-      const client = createTelegramApiClient(() => { if (fault === "token-loss") authority = false; return "123:fixture"; });
+      const client = createTelegramApiClient(() => { if (fault === "token-loss") authority = false; return "123:fixture"; },
+        race ? { isThreadedMode() { enteringSend = true; return true; } } : {});
       const runtimeOptions = { client, tempDir: dirname(f.path), maxFileSizeBytes: 1024, tempFileMaxAgeMs: 1000, recordRuntimeEvent() {} };
       const api = createTelegramBridgeApiRuntime(runtimeOptions);
       const run: typeof operations.run = async (input, operation) => {
@@ -281,7 +305,7 @@ for (const fault of ["current", "missing-owner", "local-capability", "peer-capab
       try {
         await leaderRuntime?.startPolling({});
         const task = Promise.resolve(handle(wire)).catch(() => undefined);
-        const early = ["runtime-no-owner", "runtime-owner-before", "runtime-protocol-before", "runtime-secret-before", "runtime-registry-before", "missing-owner", "local-capability", "peer-capability", "wrong-auth", "stale-registration", "wrong-journal", "wrong-target", "before-admission", "token-loss", "authorization-drift", "admission-drift", "old-protocol", "group"].includes(fault) || fault === "foreign-edit" && effect === "edit-text";
+        const early = ["accept-with-registration-loss", "runtime-no-owner", "runtime-owner-before", "runtime-protocol-before", "runtime-secret-before", "runtime-registry-before", "missing-owner", "local-capability", "peer-capability", "wrong-auth", "stale-registration", "wrong-journal", "wrong-target", "before-admission", "token-loss", "authorization-drift", "admission-drift", "old-protocol", "group"].includes(fault) || fault === "foreign-edit" && effect === "edit-text";
         if (!early) {
           const enteredHttp = await Promise.race([entered.promise.then(() => true), task.then(ack => { assert.fail(JSON.stringify(ack)); })]);
           assert.equal(enteredHttp, true);
@@ -312,14 +336,15 @@ for (const fault of ["current", "missing-owner", "local-capability", "peer-capab
         const response = await task;
         const ack = response ?? await completedDelivery.promise;
         if (fault === "runtime-stop" || fault === "runtime-stop-restart") assert.equal(response, undefined, "Closed transport never publishes a late success");
-        const accepted = fault === "runtime-current" || fault === "current" || fault === "mutable-request" || fault === "foreign-edit" && effect === "send-text" || ["record-loss", "false-publication"].includes(fault) && effect === "edit-text";
+        const accepted = (race && fault !== "accept-with-registration-loss") || fault === "runtime-current" || fault === "current" || fault === "mutable-request" || fault === "foreign-edit" && effect === "send-text" || ["record-loss", "false-publication"].includes(fault) && effect === "edit-text";
         assert.equal(ack.kind === "bus.ack" && ack.ok, accepted);
         assert.equal(calls, early ? 0 : 1); assert.equal(records.length, (accepted || fault === "release-drift") && effect === "send-text" ? 1 : 0);
         if (!accepted && !early) assert.equal(ack.kind === "bus.ack" && ack.error?.code, "commit-unknown");
         if (!accepted && early) assert.equal(ack.kind === "bus.ack" && ack.error, undefined);
         assert.equal(replacements, 0, "Runtime never adopts a replacement delivery owner");
         if (calls) { assert.equal(bodies[0]!.chat_id, 7); assert.equal(bodies[0]!.text, "Status"); assert.equal(bodies[0]!.message_thread_id, effect === "send-text" ? 42 : undefined); }
-        if (fault !== "canonical-during") assert.equal(readFileSync(f.path, "utf8"), initialBytes);
+        if (race) assert.ok(acceptedAtSnapshot);
+        else if (fault !== "canonical-during") assert.equal(readFileSync(f.path, "utf8"), initialBytes);
         assert.deepEqual(ledger.read().leases, []); assert.deepEqual(f.threads.listPendingCleanups(), []);
       } finally { finish.resolve(); await leaderRuntime?.stopPolling(); globalThis.fetch = originalFetch; }
     }, "follower");

@@ -201,6 +201,9 @@ jobs:
         run: node scripts/run-ci-tests.mjs domains ${{ matrix.shard }}
       - name: Run integration name shard
         if: matrix.suite == 'integration'
+        # Leave time for the always-run evidence upload on a responsive Intel runner.
+        # Step expiry fails the job; it never extends the 30-minute cap or retries a shard.
+        timeout-minutes: ${{ matrix.os == 'macos-26-intel' && 22 || 30 }}
         env:
           PI_TELEGRAM_RECOVERY_DIAGNOSTICS_DIR: ${{ runner.temp }}/recovery-integration
         run: node scripts/run-ci-tests.mjs integration ${{ matrix.integrationShard }}/${{ matrix.integrationCount }}

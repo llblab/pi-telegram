@@ -89,16 +89,16 @@ export declare function editTelegramRenderedMessage<TReplyMarkup>(chatId: number
 }): Promise<number | undefined>;
 /** Edit one fixed assistant message without chunk spill, rendering downgrade or transport fallback. */
 export declare function editTelegramSingleMarkdownMessage<TReplyMarkup>(chatId: number, messageId: number, markdown: string, rendering: "rich" | "html", replyMarkup: TReplyMarkup, deps: Pick<TelegramReplyDeliveryDeps<TReplyMarkup>, "editMessage">, options?: TelegramApiUiAuthorityOptions): Promise<void>;
-export interface TelegramTextReplyOptions extends TelegramReplyTargetOptions {
+export type TelegramTextReplyOptions = TelegramUiReplyTargetOptions & {
     parseMode?: "HTML";
-}
+};
 export interface TelegramReplyRuntimeDeps<TReplyMarkup = unknown> {
     renderTelegramMessage: (text: string, options?: {
         mode?: TelegramRenderMode;
     }) => TelegramRenderedChunk[];
     sendRenderedChunks: (chunks: TelegramRenderedChunk[], options?: {
         replyMarkup?: TReplyMarkup;
-    } & TelegramReplyTargetOptions) => Promise<number | undefined>;
+    } & TelegramUiReplyTargetOptions) => Promise<number | undefined>;
 }
 export declare function sendTelegramPlainReply(text: string, deps: TelegramReplyRuntimeDeps, options?: TelegramTextReplyOptions): Promise<number | undefined>;
 /** An open fenced code block: its marker character and the minimum closing run length. */

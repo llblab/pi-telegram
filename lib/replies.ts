@@ -447,9 +447,7 @@ export async function editTelegramSingleMarkdownMessage<TReplyMarkup>(
   assertTelegramApiCallAuthority(assertAuthority, true);
 }
 
-export interface TelegramTextReplyOptions extends TelegramReplyTargetOptions {
-  parseMode?: "HTML";
-}
+export type TelegramTextReplyOptions = TelegramUiReplyTargetOptions & { parseMode?: "HTML" };
 
 export interface TelegramReplyRuntimeDeps<TReplyMarkup = unknown> {
   renderTelegramMessage: (
@@ -458,7 +456,7 @@ export interface TelegramReplyRuntimeDeps<TReplyMarkup = unknown> {
   ) => TelegramRenderedChunk[];
   sendRenderedChunks: (
     chunks: TelegramRenderedChunk[],
-    options?: { replyMarkup?: TReplyMarkup } & TelegramReplyTargetOptions,
+    options?: { replyMarkup?: TReplyMarkup } & TelegramUiReplyTargetOptions,
   ) => Promise<number | undefined>;
 }
 

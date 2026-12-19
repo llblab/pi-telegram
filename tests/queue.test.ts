@@ -35,6 +35,7 @@ import {
   assertTelegramQueueItemAdmissionValid,
   buildPendingTelegramControlItem,
   buildTelegramAgentEndPlan,
+  formatTelegramAgentFailure,
   buildTelegramAgentStartPlan,
   buildTelegramSessionShutdownState,
   buildTelegramSessionStartState,
@@ -3320,7 +3321,7 @@ test("Agent end runtime keeps plain notices in the active turn target", async ()
     assistant: {},
   });
   assert.deepEqual(replies, [
-    { text: "boom", target },
+    { text: "<b>🛑 Agent stopped unexpectedly.</b>\n\n<code>boom</code>", target },
     { text: "Attached requested file(s).", target },
   ]);
 });
@@ -4858,9 +4859,49 @@ test("Agent lifecycle retains retryable errors until recovery or settlement", as
     "provider-retry:settled-failure",
     "reset",
     "clear",
-    "error:WebSocket error",
+    "error:<b>🛑 Agent stopped unexpectedly.</b>\n\n<code>WebSocket error</code>",
     "dispatch",
   ]);
+  events.length = 0;
+  await hooks.onAgentSettled({}, "ctx");
+  assert.equal(events.length, 0);
+  activeTurn = turn;
+  await hooks.onAgentEnd({ messages: [{ result: "error" }] }, "ctx");
+  const replacement = createQueueTestPromptTurn({ chatId: 99 });
+  activeTurn = replacement;
+  await hooks.onAgentSettled({}, "ctx");
+  assert.equal(activeTurn, replacement, "An old error must not finalize a replacement turn");
+  await hooks.onAgentEnd({ messages: [{ result: "error" }] }, "ctx");
+  await hooks.onAgentSettled({ aborted: true }, "ctx");
+  assert.equal(activeTurn, undefined);
+  assert.equal(events.some(event => event.startsWith("error:")), false);
+});
+
+test("Terminal notices preserve an unfamiliar diagnostic without forwarding private material", () => {
+  for (const [detail, reason] of [
+    ["You have hit your ChatGPT usage limit (plus).", "usage limit reached"],
+    ["insufficient_quota", "usage limit reached"],
+    ["rate_limit_exceeded", "rate limit reached"],
+    ["Provider finish_reason: content_filter", "safety policy restriction"],
+    ["Your request was flagged for potential cybersecurity risk", "safety policy restriction"],
+    ["invalid_api_key", "authentication failed"],
+  ] as const) assert.equal(formatTelegramAgentFailure(`${detail}: <secret> user payload`), `<b>🛑 Agent stopped: ${reason}.</b>`);
+  const generic = "<b>🛑 Agent stopped unexpectedly.</b>";
+  for (const detail of [undefined, "", "unknown error: <sensitive>", "Bearer SECRET", "Authorization: Basic abc",
+    "upstream failed: sk-testkey", "token: abc", "Request body: confidential", "prompt: do not copy", "failed: /home/alice/private",
+    "failure at https://example.org", "alice@example.org", "oops\u202eabc", "x".repeat(513), "{broken", "<!-- telegram_button Leak -->"])
+    assert.equal(formatTelegramAgentFailure(detail), generic);
+  const diagnostic = "WebSocket connection closed before the response was completed.";
+  for (const detail of [diagnostic, `\u001b[31m${diagnostic}\u001b[0m\nPrompt: hidden`,
+    JSON.stringify({ error: { message: diagnostic }, request: { token: "hidden" } })])
+    assert.equal(formatTelegramAgentFailure(detail), `${generic}\n\n<code>${diagnostic}</code>`);
+  assert.equal(formatTelegramAgentFailure("Read & write failed"), `${generic}\n\n<code>Read &amp; write failed</code>`);
+  assert.equal(formatTelegramAgentFailure('OpenAI API error (429): {"error":{"code":"rate_limit_exceeded","message":"Try again in 15 minutes."},"prompt":"hidden"}'),
+    "<b>🛑 Agent stopped: rate limit reached.</b>\n\n<code>HTTP 429: Try again in 15 minutes.</code>");
+  assert.equal(formatTelegramAgentFailure('503: {"message":"secret: abc"}'), `${generic}\n\n<code>HTTP 503</code>`);
+  assert.equal(formatTelegramAgentFailure("You have hit your ChatGPT usage limit. Try again in 2 hours."),
+    "<b>🛑 Agent stopped: usage limit reached.</b>\n\n<code>You have hit your ChatGPT usage limit. Try again in 2 hours.</code>");
+  assert.equal(formatTelegramAgentFailure("This operation was aborted."), undefined);
 });
 
 test("Agent start hook binds abort handler and runtime ports", async () => {

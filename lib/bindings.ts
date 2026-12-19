@@ -1400,6 +1400,7 @@ interface TelegramLifecycleBindingDeps {
     Pi.AgentEndEvent["messages"][number],
     Keyboard.TelegramInlineKeyboardMarkup
   >["sendMarkdownReply"];
+  sendAgentNotice: Replies.TelegramRenderedMessageRuntime<Keyboard.TelegramInlineKeyboardMarkup>["sendTextReply"];
   sendTextReply: Queue.TelegramAgentEndHookRuntimeDeps<
     Queue.PendingTelegramTurn,
     Pi.ExtensionContext,
@@ -1502,6 +1503,7 @@ export function registerTelegramLifecycleRuntimeHooks({
   sendRecordVoiceAction,
   sendMarkdownReply,
   sendTextReply,
+  sendAgentNotice,
   dispatchNextQueuedTelegramTurn,
   onSteerTurnEnd,
   releaseNativeSteerProtection,
@@ -1811,6 +1813,7 @@ export function registerTelegramLifecycleRuntimeHooks({
   };
   let observedAutomaticCompaction = false;
   let agentWorkActive = false;
+  let localRun: { authority: ReturnType<TelegramBridgePublicationRuntime["capture"]>; failure?: string } | undefined;
   const prepareCompactionNotice = (
     text: string,
     ctx: Pi.ExtensionContext,
@@ -1882,6 +1885,9 @@ export function registerTelegramLifecycleRuntimeHooks({
       activeToolFence?.restore();
       buttonActionStore.clear?.();
       diagnostics?.onSessionStart();
+      localRun = undefined;
+      agentWorkActive = false;
+      agentLifecycleHooks.clearRetainedAgentEnd();
       cancelPendingFinalPublication();
       previewRuntime.invalidate();
       assistantOutputRuntime.start();
@@ -1900,6 +1906,7 @@ export function registerTelegramLifecycleRuntimeHooks({
       const buttonsStopped = buttonActionStore.waitForPublicationIdle?.();
       const diagnosticsStopped = diagnostics?.onSessionShutdown();
       shutdownGenerativeAppLiveSurfaces?.();
+      localRun = undefined;
       agentLifecycleHooks.clearRetainedAgentEnd();
       activityRuntime.onSessionShutdown();
       activityVerbosityRuntime?.reset();
@@ -1964,11 +1971,14 @@ export function registerTelegramLifecycleRuntimeHooks({
     async onAgentStart(event, ctx) {
       if (!isSessionContextActive(ctx)) return;
       const generation = getSessionGeneration?.();
+      // Pin the original operator destination across automatic retries, never a later connection.
+      if (!agentWorkActive) localRun = { authority: publicationRuntime.capture() };
       agentWorkActive = true;
       cancelPendingFinalPublication();
       await agentStartWithDedupReset(event, ctx);
       if (!isSessionContextActive(ctx) || (getSessionGeneration && !Object.is(getSessionGeneration(), generation))) return;
       const turn = activeTurnRuntime.get();
+      if (turn) localRun = undefined;
       activityRuntime.onAgentStart(turn?.target, turn?.replyToMessageId);
       startAgentActivityTypingLoop(ctx);
     },
@@ -2010,6 +2020,8 @@ export function registerTelegramLifecycleRuntimeHooks({
           if (pendingFinalPublication === pending) cancelPendingFinalPublication();
         }
         if (!isSessionContextActive(ctx)) return;
+        if (!activeTurnRuntime.has() && pending.turn.surface !== "group" && !pending.turn.guestQueryId)
+          localRun = { authority: publicationRuntime.capture() };
       }
       await messageActivityHooks.onMessageStart(event, ctx);
     },
@@ -2072,12 +2084,32 @@ export function registerTelegramLifecycleRuntimeHooks({
         return;
       }
       if (!pendingFinalPublication?.reservation) pendingFinalPublication = undefined;
+      if (localRun && !activeTurnRuntime.has()) {
+        const last = event.messages.findLast(message => message.role === "assistant");
+        localRun.failure = last?.role === "assistant" && last.stopReason === "error"
+          ? Queue.formatTelegramAgentFailure(last.errorMessage) : undefined;
+      }
       activityRuntime.onAgentEnd();
       await agentLifecycleHooks.onAgentEnd(event, ctx);
     },
     async onAgentSettled(event, ctx) {
       if (!isSessionContextActive(ctx)) return;
       releaseNativeSteerProtection?.(deferredQueueDispatchRuntime.getGeneration());
+      const run = localRun;
+      localRun = undefined;
+      const target = run?.authority.target, failure = run?.failure;
+      if (failure && target && target.chatId > 0 && !activeTurnRuntime.has() && !Queue.isAbortedSettlement(event)) {
+        const current = () => isSessionContextActive(ctx) && run.authority.isCurrent();
+        void scheduleActiveTurnDelivery(async () => {
+          if (!current()) return;
+          await sendAgentNotice(target.chatId, undefined, failure, {
+            target, parseMode: "HTML",
+            assertLocalAuthority() {
+              if (!current()) throw new Error("Agent failure notice lost its original destination.");
+            },
+          });
+        });
+      }
       const pending = pendingFinalPublication;
       try {
         await agentLifecycleHooks.onAgentSettled(event, ctx);

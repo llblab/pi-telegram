@@ -5,8 +5,10 @@
  */
 
 import { createHash } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 
 import { isPiStaleContextError, type TurnEndEvent, type TurnEndEventResult } from "./pi.ts";
+import { escapeHtml } from "./rendering.ts";
 import { isTelegramApiCommitUnknownError } from "./telegram-api.ts";
 import { isVoiceTurn } from "./voice.ts";
 import { isWireRecord as isQueuePayloadRecord } from "./wire.ts";
@@ -1924,7 +1926,7 @@ export function createTelegramAgentLifecycleHooks<
     TMessage,
     TReplyMarkup
   >(deps);
-  let retainedErrorEvent: TelegramAgentEndHookEvent<TMessage> | undefined;
+  let retainedError: { turn: TTurn; assistant: TelegramAgentEndAssistantResult } | undefined;
   return {
     onAgentStart,
     async onAgentEnd(
@@ -1934,7 +1936,7 @@ export function createTelegramAgentLifecycleHooks<
       const turn = deps.getActiveTurn();
       const assistant = turn ? deps.extractAssistant(event.messages) : {};
       if (turn && assistant.stopReason === "error") {
-        retainedErrorEvent = event;
+        retainedError = { turn, assistant };
         deps.recordRuntimeEvent?.(
           "provider-retry",
           new Error("Retained Telegram turn after retryable agent error"),
@@ -1942,8 +1944,8 @@ export function createTelegramAgentLifecycleHooks<
         );
         return;
       }
-      if (retainedErrorEvent) {
-        retainedErrorEvent = undefined;
+      if (retainedError) {
+        retainedError = undefined;
         deps.recordRuntimeEvent?.(
           "provider-retry",
           new Error("Recovered retained Telegram turn after agent retry"),
@@ -1952,19 +1954,19 @@ export function createTelegramAgentLifecycleHooks<
       }
       await deliverAgentEnd(event, ctx, assistant);
     },
-    async onAgentSettled(_event: unknown, ctx: TContext): Promise<void> {
-      const event = retainedErrorEvent;
-      if (!event) return;
-      retainedErrorEvent = undefined;
+    async onAgentSettled(event: unknown, ctx: TContext): Promise<void> {
+      const retained = retainedError;
+      retainedError = undefined;
+      if (!retained || retained.turn !== deps.getActiveTurn()) return;
       deps.recordRuntimeEvent?.(
         "provider-retry",
         new Error("Finalized retained Telegram turn after agent settled"),
         { phase: "settled-failure" },
       );
-      await deliverAgentEnd(event, ctx);
+      await deliverAgentEnd({ messages: [] }, ctx, isAbortedSettlement(event) ? { stopReason: "aborted" } : retained.assistant);
     },
     clearRetainedAgentEnd(): void {
-      retainedErrorEvent = undefined;
+      retainedError = undefined;
     },
     ...createTelegramToolExecutionHooks<TContext>(deps),
   };
@@ -2001,6 +2003,55 @@ export interface TelegramAgentEndPlan {
   shouldSendAbortMessage: boolean;
   shouldSendErrorMessage: boolean;
   shouldSendAttachmentNotice: boolean;
+}
+
+export function isAbortedSettlement(event: unknown): boolean {
+  return isQueuePayloadRecord(event) && event.aborted === true;
+}
+
+/** Only the summary line is eligible. Never flatten request dumps, traces or arbitrary JSON into chat. */
+function agentFailureSummary(message: string): string | undefined {
+  // Pi can prefix the provider body with either `429:` or `OpenAI API error (429):`.
+  const prefix = /^(?:(?:[\w .-]{1,64} API error \()|(?:HTTP\s+)?)([45]\d{2})\)?:?\s+/i.exec(message);
+  const status = prefix ? `HTTP ${prefix[1]}` : undefined;
+  let value = message.slice(prefix?.[0].length ?? 0);
+  if (value.startsWith("{")) {
+    try {
+      const envelope: unknown = JSON.parse(value);
+      if (!isQueuePayloadRecord(envelope)) return status;
+      const error = isQueuePayloadRecord(envelope.error) ? envelope.error : envelope;
+      if (typeof error.message !== "string") return status;
+      value = error.message;
+    } catch { return status; }
+  }
+  const line = value.split(/[\r\n\u2028\u2029]/u, 1)[0]!.trim();
+  // Withhold the whole line on evidence of private material, rather than trying to
+  // guess where a credential, quoted input or embedded payload ends.
+  if (!line || line.length > 512 || /[\p{Cc}\p{Cf}<>\[\]{}@\\/=`"]/u.test(line)) return status;
+  if (/(?:authorization|bearer|cookie|credentials?|password|secret|private|api[ _-]?key|token\b|prompt|payload|user input|request body|headers?\s*:|messages?\s*:)/i.test(line)) return status;
+  if (/\b(?:sk-|gh[pousr]_|eyJ|AKIA|AIza)|[\w-]{32,}|\d{7,}|\b[\w.-]+\.[a-z]{2,}\b/i.test(line)) return status;
+  return status ? `${status}: ${line}` : line;
+}
+
+/** A category is optional enrichment, never the admission gate for a terminal error. */
+export function formatTelegramAgentFailure(message?: string): string | undefined {
+  const detail = typeof message === "string" ? stripVTControlCharacters(message.slice(0, 8192)).trim() : "";
+  if (/^This operation was aborted\.?$/i.test(detail)) return undefined;
+  const summary = agentFailureSummary(detail);
+  const heading = agentFailureHeading(detail.split(/[\r\n]/, 1)[0]!);
+  return `<b>${heading}</b>` + (summary ? `\n\n<code>${escapeHtml(summary)}</code>` : "");
+}
+
+function agentFailureHeading(detail: string): string {
+  if (/\b(?:insufficient_quota|usage_limit_reached|(?:subscription_sharing_(?:workplace_individual_)?)?usage_limit_exceeded|usage limit (?:reached|exceeded)|you have hit your ChatGPT usage limit|you['’]ve reached your ChatGPT workspace['’]s usage limit)\b/i.test(detail))
+    return "🛑 Agent stopped: usage limit reached.";
+  if (/\b(?:rate_limit_exceeded|rate limit exceeded|too many requests)\b/i.test(detail))
+    return "🛑 Agent stopped: rate limit reached.";
+  if (/\b(?:content_policy_violation|safety_policy_violation|provider finish_reason: content_filter|blocked by (?:the )?safety policy|flagged for potential cybersecurity risk)\b/i.test(detail))
+    return "🛑 Agent stopped: safety policy restriction.";
+  if (/\b(?:invalid_api_key|authentication_error|invalid authentication credentials|incorrect API key provided)\b/i.test(detail))
+    return "🛑 Agent stopped: authentication failed.";
+  return "🛑 Agent stopped unexpectedly.";
 }
 
 export interface TelegramAgentEndAssistantResult {
@@ -2314,7 +2365,7 @@ export function createTelegramAgentEndHook<
     const turn = deps.getActiveTurn();
     const extractedAssistant =
       assistantOverride ?? (turn ? deps.extractAssistant(event.messages) : {});
-    const assistant = deps.isAssistantAlreadyPublished?.(extractedAssistant)
+    const assistant = extractedAssistant.stopReason !== "error" && deps.isAssistantAlreadyPublished?.(extractedAssistant)
       ? { stopReason: extractedAssistant.stopReason }
       : extractedAssistant;
     const hasPublication =
@@ -2403,7 +2454,7 @@ export async function handleTelegramAgentEndRuntime<
   TReplyMarkup = unknown,
 >(deps: TelegramAgentEndRuntimeDeps<TTurn, TReplyMarkup>): Promise<void> {
   const { turn, assistant } = deps;
-  const rawFinalText = assistant.text;
+  const rawFinalText = assistant.stopReason === "error" ? undefined : assistant.text;
   let outboundReply = rawFinalText
     ? deps.planOutboundReply?.(
         rawFinalText,
@@ -2698,12 +2749,8 @@ export async function handleTelegramAgentEndRuntime<
       if (!isDeliveryActive()) return;
     }
     if (endPlan.shouldSendAbortMessage || endPlan.shouldSendErrorMessage) {
-      const errorMessage =
-        assistant.errorMessage ||
-        "Telegram bridge: Pi failed while processing the request.";
-      const isOperationAborted =
-        endPlan.shouldSendAbortMessage ||
-        errorMessage.trim().replace(/\.$/, "") === "This operation was aborted";
+      const failure = endPlan.shouldSendErrorMessage ? formatTelegramAgentFailure(assistant.errorMessage) : undefined;
+      const isOperationAborted = !failure;
       if (isGroupTurn) {
         await sendGroupAnswer(isOperationAborted
           ? "**⏹️ This operation was aborted.**"
@@ -2714,13 +2761,8 @@ export async function handleTelegramAgentEndRuntime<
           await deps.sendTextReply(
             turn.chatId,
             turn.replyToMessageId,
-            isOperationAborted
-              ? "<b>⏹️ This operation was aborted.</b>"
-              : errorMessage,
-            {
-              target: turn.target,
-              ...(isOperationAborted ? { parseMode: "HTML" as const } : {}),
-            },
+            failure ?? "<b>⏹️ This operation was aborted.</b>",
+            { target: turn.target, parseMode: "HTML" },
           );
         } catch (error) {
           if (!isOperationAborted) throw error;

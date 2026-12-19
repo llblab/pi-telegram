@@ -434,7 +434,11 @@ test(`Ordinary first-wire source certifies original birth without a question hea
 
 for (const questionFree of [false, true]) for (const rich of [false, true]) for (const threaded of [false, true]) for (const scenario of ["current", "copied-source", "constructor", "foreign-store", "rejected-once", "peer-predecessor", "partial-child", "pure-child"] as const)
 test(`Native timed publication joins only one original store source (${rich}/${threaded}/${scenario}/questionFree=${questionFree})`, async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  // Only the SDK expiry witness advances timers. A frozen setTimeout would also
+  // disable app worker deadlines and filesystem retry progress during native I/O.
+  t.mock.timers.enable({ apis: questionFree ? ["Date", "setTimeout"] : ["Date"], now: 1000 });
+  let phase = "install parent";
+  t.after(() => { if (phase !== "complete") t.diagnostic(`Timed publication last phase: ${phase}`); });
   const options = { rich, threaded, questionAppOrigin: "independent" as const, ordinaryCallbackDispatch: "qualified" as const };
   const h = await questionAppOriginFixture(options);
   let foreign: Awaited<ReturnType<typeof questionAppOriginFixture>> | undefined;
@@ -450,6 +454,7 @@ test(`Native timed publication joins only one original store source (${rich}/${t
     return "rich_message" in body ? api.sendRichMessage(body) : api.sendMessage(body);
   };
   try {
+    phase = "publish parent";
     const prior = questionFree ? await openLifetimeSdkHead(h.sdk) : undefined;
     if (prior) assert.ok(prior.ok);
     let sdkEnded = false; if (prior?.ok) void prior.handle.result.then(() => { sdkEnded = true; });
@@ -468,7 +473,9 @@ test(`Native timed publication joins only one original store source (${rich}/${t
     }
     const original = scenario === "peer-predecessor" ? GenerativeApps.getGenerativeAppCallbackBinding(await GenerativeApps.invokeGenerativeApp({ agentDir: h.agentDir, app: "counter", method: "inspect" })) : h.nativeBinding;
     const publishChild = async (reject = false) => {
+      phase = "invoke child and drain worker";
       const result = await GenerativeApps.invokeGenerativeApp({ agentDir: h.agentDir, app: "counter", method: "refresh", callbackWorkerDrain: true, callbackBinding: original, originalPublicationSource: used });
+      phase = "prepare child publication";
       const binding = GenerativeApps.getGenerativeAppCallbackBinding(result), start = h.rows.length;
       const p = h.plan(scenario === "pure-child" ? '<!-- telegram_confirm "Child one" --><!-- telegram_confirm "Child two" -->' : declaration("Child"), binding), children = h.rows.slice(start).filter(row => row.action.completionGroup), groups = [...new Set(children.map(row => row.action.completionGroup!))];
       assert.equal(groups.length, 2);
@@ -484,10 +491,12 @@ test(`Native timed publication joins only one original store source (${rich}/${t
       if (finish.prepareRichMessage && rich) body.rich_message = finish.prepareRichMessage();
       finish.assertPublicationBody!(body);
       finish("edited", !reject, reject, { message_id: 201, chat: { id: 42 }, ...(threaded ? { message_thread_id: 7 } : {}) });
+      phase = "drain child publication";
       await h.store.waitForPublicationIdle!(); return groups.map(group => group.deadline!);
     };
     if (scenario === "rejected-once") await publishChild(true);
     const deadlines = await publishChild(), saved = deadlines.map(value => value.expiresAt);
+    phase = "verify SDK head and deadlines";
     const qualified = scenario === "current" || scenario === "constructor" || scenario === "pure-child";
     if (questionFree) {
       t.mock.timers.tick(3600001); await Promise.resolve();
@@ -497,7 +506,9 @@ test(`Native timed publication joins only one original store source (${rich}/${t
     assert.ok((await openLifetimeSdkHead(h.sdk)).ok);
     if (qualified) assert.deepEqual(deadlines.map(value => value.expiresAt), [Date.now() + 3600000, Date.now() + 3600000]);
     else assert.deepEqual(deadlines.map(value => value.expiresAt), saved, "A forged/foreign/spent/wrong-predecessor/partial source cannot authorize a qualifying prefix");
+    phase = "shutdown";
   } finally { await foreign?.close(); await h.close(); }
+  phase = "complete";
 });
 
 for (const [questionFree, directOrdinary] of [[false, false], [true, false], [true, true]] as const) for (const source of [true, false]) for (const pure of [false, true]) for (const retirement of ["selection", "expiry-pending", "result-root"] as const)
@@ -17893,6 +17904,61 @@ test(`Extension runtime preserves accepted work and fences delivery after ${loss
   }
 }, 40_000);
 }
+
+test("Connected local runs publish one terminal failure to the original Thread only after settlement", async t => {
+  const config = await createRuntimeTelegramConfigFixture();
+  const { handlers, commands, pi } = createRuntimePiHarness();
+  const ctx = createRuntimeExtensionContext();
+  const sent: Record<string, unknown>[] = [];
+  const restoreFetch = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input);
+    if (method === "getMe") return createRuntimeTelegramApiResponse({ id: 123, has_topics_enabled: true });
+    if (method === "createForumTopic") return createRuntimeTelegramApiResponse({ message_thread_id: 42, name: "Fixture" });
+    if (method === "getUpdates") return new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError")), { once: true });
+    });
+    if (method === "sendMessage" || method === "sendRichMessage") {
+      sent.push(parseJsonRequestBody(init) ?? {});
+      return createRuntimeTelegramApiResponse({ message_id: 100 + sent.length });
+    }
+    return createRuntimeTelegramApiResponse(true);
+  });
+  try {
+    await config.write({ botToken: "123:fixture", botId: 123, allowedUserId: 77 });
+    (await getRuntimeTelegramExtension())(pi);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    await waitForRuntimeState(t, "Thread connection notice", () => sent.length === 1);
+    sent.length = 0;
+    const end = async (stopReason: string, errorMessage = "insufficient_quota: PRIVATE_PROVIDER_DETAILS") => {
+      await handlers.get("agent_start")!({}, ctx);
+      const message = { role: "assistant", content: [], stopReason, errorMessage };
+      await handlers.get("message_end")!({ message }, ctx);
+      await handlers.get("agent_end")!({ messages: [message] }, ctx);
+    };
+    const settle = (aborted = false) => handlers.get("agent_settled")!({ aborted }, ctx);
+    await end("error"); await end("stop"); await settle();
+    await end("error"); await settle(true);
+    await end("aborted"); await settle(true);
+    await end("error");
+    assert.equal(sent.length, 0, "Neither intermediate errors nor manual stops are terminal failures");
+    await settle(); await settle();
+    await waitForRuntimeState(t, "terminal notice", () => sent.length > 0);
+    assert.deepEqual(sent.map(row => [row.chat_id, row.message_thread_id, row.parse_mode, row.text]),
+      [[77, 42, "HTML", "<b>🛑 Agent stopped: usage limit reached.</b>"]]);
+    await end("error", "Upstream closed the stream.\nRequest body: confidential");
+    await settle();
+    await waitForRuntimeState(t, "unclassified terminal notice", () => sent.length === 2);
+    assert.equal(sent[1]?.text, "<b>🛑 Agent stopped unexpectedly.</b>\n\n<code>Upstream closed the stream.</code>");
+    await end("error");
+    await commands.get("telegram-disconnect")!.handler("", ctx);
+    await settle();
+  } finally {
+    await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
+    restoreFetch(); await config.restore();
+  }
+  assert.equal(sent.filter(row => String(row.text).includes("🛑")).length, 2, "A disconnected run cannot publish a stale notice");
+});
 
 test("Extension runtime ignores the retired proactive opt-out while Telegram is connected", async () => {
   const telegramConfig = await createRuntimeTelegramConfigFixture();
