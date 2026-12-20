@@ -104,7 +104,7 @@ Enable the optional capabilities the bridge needs in the [@BotFather](https://t.
 - Send another prompt while Pi is busy; it becomes a queued Telegram turn instead of interrupting the active run.
 - Open `/start` to inspect status, model, thinking, settings, prompt templates, and queue controls.
 - Send voice, images, files, replies, edits, or media groups; the bridge turns them into Pi context.
-- Select a passage before replying to give Pi exactly that passage, even deep in a long Rich message. Ordinary replies include up to the first 1,208 characters instead.
+- Select a passage before replying to give Pi exactly that passage, even deep in a long Rich message. Ordinary replies include up to the first 4,096 characters instead.
 - Ask for an artifact; `telegram_attach` returns it before the turn's separate final text, or through explicit direct Telegram delivery.
 - In Threaded Mode, run multiple visible Pi instances through one bot, each with its own Telegram thread.
 - Configure named profiles to run independent Telegram bots from the same Pi agent directory without sharing transport or routing state.

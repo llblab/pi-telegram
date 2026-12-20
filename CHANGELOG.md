@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- `Inbound replies`: Select a passage to send Pi the full selection instead of the first 1,208 characters of the original. Private, group and guest prompts preserve Rich spacing and cross-chat attribution without downloading external media. Queue handoff requires updated peers to preserve editable message boundaries.
+- `Inbound replies`: Select a passage to send Pi the full selection instead of the first 4,096 characters of the original. Private, group and guest prompts preserve Rich spacing and cross-chat attribution without downloading external media. Queue handoff requires updated peers to preserve editable message boundaries.
 
 ## 0.70.0: Testing Architecture
 

@@ -269,16 +269,18 @@ test("Media helpers prefer rich-message text for reply context", () => {
   );
 });
 
+const automaticReplyLimit = 4096;
+
 test("Only automatic context is bounded; manual selections preserve exact whitespace and emoji", () => {
-  const full = "a".repeat(1209);
+  const full = "a".repeat(automaticReplyLimit + 1);
   const original = { message_id: 1, reply_to_message: { text: full } };
-  assert.equal(buildTelegramReplyContextBlock(original), `[reply] ${full.slice(0, 1208)}…`);
+  assert.equal(buildTelegramReplyContextBlock(original), `[reply] ${full.slice(0, automaticReplyLimit)}…`);
   assert.equal(buildTelegramReplyContextBlock({ ...original, quote: { text: full, is_manual: true } }), `[reply] ${full}`);
-  const text = `  ${"x".repeat(1206)}🚀`;
+  const text = `  ${"x".repeat(automaticReplyLimit - 2)}🚀`;
   const reply_to_message = { caption: `${text} more` };
   for (const quote of [
     { text, is_manual: true },
-    { text: "", rich_texts: [["  ", { type: "bold", text: "x".repeat(1206) }, "🚀"]], is_manual: true, position: 0 },
+    { text: "", rich_texts: [["  ", { type: "bold", text: "x".repeat(automaticReplyLimit - 2) }, "🚀"]], is_manual: true, position: 0 },
   ]) {
     assert.equal(buildTelegramReplyContextBlock({ message_id: 1, reply_to_message, quote }), `[reply] ${text}`);
   }
@@ -304,12 +306,12 @@ test("Rich reply extraction preserves inline runs and separates quoted texts wit
 });
 
 test("Ordinary replies at the exact limit need no ellipsis", () => {
-  const text = "a".repeat(1208);
+  const text = "a".repeat(automaticReplyLimit);
   assert.equal(buildTelegramReplyContextBlock({ message_id: 1, reply_to_message: { text } }), `[reply] ${text}`);
 });
 
 test("Media helpers format partial quotes, rich quotes, and cross-chat external replies", () => {
-  const longPrefix = "a".repeat(1300);
+  const longPrefix = "a".repeat(automaticReplyLimit + 100);
   const cases: ReadonlyArray<{
     label: string;
     message: Parameters<typeof buildTelegramReplyContextBlock>[0];
@@ -381,9 +383,9 @@ test("Media helpers format partial quotes, rich quotes, and cross-chat external 
       message: {
         message_id: 5,
         text: "short",
-        quote: { text: `${"q".repeat(1208)} tail` },
+        quote: { text: `${"q".repeat(automaticReplyLimit)} tail` },
       },
-      expected: `[reply] ${"q".repeat(1208)}…`,
+      expected: `[reply] ${"q".repeat(automaticReplyLimit)}…`,
     },
     {
       label: "external_reply user origin in distinct supergroup",
@@ -521,9 +523,9 @@ test("Media helpers format partial quotes, rich quotes, and cross-chat external 
       message: {
         message_id: 14,
         text: "emoji",
-        quote: { text: `${"a".repeat(1207)}🚀tail` },
+        quote: { text: `${"a".repeat(automaticReplyLimit - 1)}🚀tail` },
       },
-      expected: `[reply] ${"a".repeat(1207)}…`,
+      expected: `[reply] ${"a".repeat(automaticReplyLimit - 1)}…`,
     },
     {
       label: "external_reply keeps chat when user username matches chat username",

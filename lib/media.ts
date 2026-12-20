@@ -9,7 +9,7 @@ import { basename, dirname } from "node:path";
 import * as Machine from "./machine.ts";
 
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
-const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 1208;
+const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 4096;
 
 export interface TelegramPhotoSize {
   file_id: string;
