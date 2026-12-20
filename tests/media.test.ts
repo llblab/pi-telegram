@@ -270,15 +270,15 @@ test("Media helpers prefer rich-message text for reply context", () => {
 });
 
 test("Only automatic context is bounded; manual selections preserve exact whitespace and emoji", () => {
-  const full = "a".repeat(1024);
+  const full = "a".repeat(1209);
   const original = { message_id: 1, reply_to_message: { text: full } };
-  assert.equal(buildTelegramReplyContextBlock(original), `[reply] ${full.slice(0, 1000)}…`);
+  assert.equal(buildTelegramReplyContextBlock(original), `[reply] ${full.slice(0, 1208)}…`);
   assert.equal(buildTelegramReplyContextBlock({ ...original, quote: { text: full, is_manual: true } }), `[reply] ${full}`);
-  const text = `  ${"x".repeat(1020)}🚀`;
+  const text = `  ${"x".repeat(1206)}🚀`;
   const reply_to_message = { caption: `${text} more` };
   for (const quote of [
     { text, is_manual: true },
-    { text: "", rich_texts: [["  ", { type: "bold", text: "x".repeat(1020) }, "🚀"]], is_manual: true, position: 0 },
+    { text: "", rich_texts: [["  ", { type: "bold", text: "x".repeat(1206) }, "🚀"]], is_manual: true, position: 0 },
   ]) {
     assert.equal(buildTelegramReplyContextBlock({ message_id: 1, reply_to_message, quote }), `[reply] ${text}`);
   }
@@ -303,14 +303,13 @@ test("Rich reply extraction preserves inline runs and separates quoted texts wit
   }), "[reply] One two three with code_span 🚀.\n\n  code  \nTags: tag1, tag2\n✅");
 });
 
-test("Media helpers truncate long reply context for prompt text", () => {
-  const longQuote = `${"a".repeat(1000)} extra`;
-  assert.equal(buildTelegramReplyContextBlock({ message_id: 1, reply_to_message: { text: longQuote } }),
-    `[reply] ${"a".repeat(1000)}…`);
+test("Ordinary replies at the exact limit need no ellipsis", () => {
+  const text = "a".repeat(1208);
+  assert.equal(buildTelegramReplyContextBlock({ message_id: 1, reply_to_message: { text } }), `[reply] ${text}`);
 });
 
 test("Media helpers format partial quotes, rich quotes, and cross-chat external replies", () => {
-  const longPrefix = "a".repeat(1100);
+  const longPrefix = "a".repeat(1300);
   const cases: ReadonlyArray<{
     label: string;
     message: Parameters<typeof buildTelegramReplyContextBlock>[0];
@@ -325,7 +324,7 @@ test("Media helpers format partial quotes, rich quotes, and cross-chat external 
           from: { id: 99, username: "mybot" },
           text: `${longPrefix} retry cap is 60s`,
         },
-        quote: { text: "retry cap is 60s", position: 1101, is_manual: true },
+        quote: { text: "retry cap is 60s", position: longPrefix.length + 1, is_manual: true },
       },
       expected: "[reply|from:mybot] retry cap is 60s",
     },
@@ -382,9 +381,9 @@ test("Media helpers format partial quotes, rich quotes, and cross-chat external 
       message: {
         message_id: 5,
         text: "short",
-        quote: { text: `${"q".repeat(1000)} tail` },
+        quote: { text: `${"q".repeat(1208)} tail` },
       },
-      expected: `[reply] ${"q".repeat(1000)}…`,
+      expected: `[reply] ${"q".repeat(1208)}…`,
     },
     {
       label: "external_reply user origin in distinct supergroup",
@@ -522,9 +521,9 @@ test("Media helpers format partial quotes, rich quotes, and cross-chat external 
       message: {
         message_id: 14,
         text: "emoji",
-        quote: { text: `${"a".repeat(999)}🚀tail` },
+        quote: { text: `${"a".repeat(1207)}🚀tail` },
       },
-      expected: `[reply] ${"a".repeat(999)}…`,
+      expected: `[reply] ${"a".repeat(1207)}…`,
     },
     {
       label: "external_reply keeps chat when user username matches chat username",

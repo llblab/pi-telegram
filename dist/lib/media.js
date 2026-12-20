@@ -6,7 +6,7 @@
 import { basename, dirname } from "node:path";
 import * as Machine from "./machine.js";
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
-const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 1000;
+const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 1208;
 const ATTACHMENT_MIME = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/u;
 function attachmentString(value, max) {
     return typeof value === "string" && value.length > 0 && value.length <= max && !!value.trim() && value.isWellFormed() &&
