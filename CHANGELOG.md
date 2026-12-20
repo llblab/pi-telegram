@@ -4,7 +4,11 @@
 
 ## Unreleased
 
-- `Inbound replies`: Select a passage to send Pi the full selection instead of the first 4,096 characters of the original. Private, group and guest prompts preserve Rich spacing and cross-chat attribution without downloading external media. Queue handoff requires updated peers to preserve editable message boundaries.
+## 0.71.0: Quoted Replies
+
+- `Quoted replies`: Select a passage in Telegram to give Pi the full selection without the start of the original message. Ordinary replies now include up to 4,096 characters. Private chats, groups and Guest Mode use the same rules for plain and Rich text, preserving inline spacing and paragraph breaks.
+- `Reply sources`: Replies from another chat or topic retain the excerpt and available attribution without downloading external files. When routing between Threads, explicit selections travel without the old reply anchor. Group history can search quoted text and external attribution, and edits cannot restore quotes removed by a block.
+- `Queue`: Editing a queued message preserves its reply, attachments, handler output and neighboring messages in a combined turn. Update every participating instance before transferring queued work: `queue-handoff-v2` carries the editable boundaries and refuses incompatible peers.
 
 ## 0.70.0: Testing Architecture
 
