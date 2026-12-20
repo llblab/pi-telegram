@@ -49,7 +49,7 @@ export function createTelegramBusAuthSecret() {
 // Reject v3 in both registration directions, before either leader provisions a Thread.
 const TELEGRAM_BUS_PROTOCOL_VERSION = 4;
 export const TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION = "durable-follower-admission-v1";
-export const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF = "queue-handoff-v1";
+export const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF = "queue-handoff-v2";
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
 export const TELEGRAM_BUS_CAPABILITY_QUEUE_STEER = "queue-steer-v1";
 export const TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY = "explicit-connect-recovery-v1";

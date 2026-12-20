@@ -587,24 +587,22 @@ test("Group history buffer records, searches, and preserves quotedText and exter
       quote: { text: "Secret blocked text", is_manual: true },
     },
   });
-  buffer.recordMessage({
-    profileName: "default",
-    access: deniedAccess,
-    edited: true,
-    updateId: 3,
-    message: {
-      message_id: 10,
-      date: 500,
-      edit_date: 515,
-      chat: { id: -1001, type: "supergroup" },
-      from: { id: 42, username: "alice" },
-      text: "Edited after block",
-      external_reply: {
-        origin: { type: "user", sender_user: { id: 77, username: "bob" } },
+  for (const [message_id, text] of [[10, "Edited after block"], [11, "Responding to blocked reply"]] as const) {
+    buffer.recordMessage({
+      profileName: "default",
+      access: deniedAccess,
+      edited: true,
+      updateId: 3,
+      message: {
+        message_id, text, date: 500, edit_date: 515,
+        chat: { id: -1001, type: "supergroup" },
+        from: { id: 42, username: "alice" },
+        // Telegram can omit the replied author on edit. No new proof of origin
+        // is needed to keep the original suppression in force.
+        quote: { text: "Attempted revival", is_manual: true },
       },
-      quote: { text: "Attempted revival", is_manual: true },
-    },
-  });
+    });
+  }
   const blockedSearch = buffer.query({
     profileName: "default",
     chatId: -1001,

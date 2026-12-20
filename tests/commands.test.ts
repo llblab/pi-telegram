@@ -2888,7 +2888,7 @@ for (const surface of ["held", "selected"] as const) for (const name of ["contin
       store.setQueuedItems([...store.getQueuedItems(), item]);
       assert.equal(item.replyToMessageId, fault === "same-target" ? 11 : 0);
       assert.equal(Reflect.get(message, "reply_to_message") !== undefined, fault === "same-target");
-      assert.equal(Reflect.get(message, "quote") !== undefined, fault === "same-target");
+      assert.deepEqual(Reflect.get(message, "quote"), originals.message.quote);
       if (fault === "bad-receipt") item.admissionReceipts![0]!.sourceUpdateIds = [101];
       admission.report(item.admissionReceipts ?? []);
       if (fault === "recipient-after") recipientCurrent = false;

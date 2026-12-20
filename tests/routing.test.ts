@@ -16162,18 +16162,17 @@ test("Group Mode and Guest Mode surface partial quotes and cross-chat external r
         expected: undefined,
       },
       {
-        label: "Group Mode: reply to bot with partial quote includes [quote] and [reply]",
+        label: "Group Mode: manual quote replaces the original text",
         update: {
           message: {
             message_id: 2, chat: groupChat, from: alice, text: "expand this point",
             reply_to_message: { message_id: 1, from: { id: 99, is_bot: true, username: "my_bot" }, text: "Full bot answer containing key sentence" },
-            quote: { text: "key sentence", is_manual: true },
+            quote: { text: "", rich_texts: [["key ", { type: "bold", text: "sentence" }]], is_manual: true, position: 0 },
           },
         },
         expected: [
           "[telegram|group:Dev|from:@alice|trust:allowed] expand this point",
-          "", "[quote|from:@my_bot] key sentence",
-          "", "[reply|from:@my_bot] Full bot answer containing key sentence",
+          "", "[reply|from:@my_bot] key sentence",
           "", Turns.TELEGRAM_GROUP_TURN_NOTE,
           "", Turns.TELEGRAM_ALLOWED_USER_TURN_NOTE,
         ].join("\n"),
@@ -16190,7 +16189,7 @@ test("Group Mode and Guest Mode surface partial quotes and cross-chat external r
         },
         expected: [
           "[telegram|group:Dev|from:@alice|trust:allowed] verify this",
-          "", "[quote|from:@carol|chat:Announcements] Rollout starts Monday",
+          "", "[reply|from:@carol|chat:Announcements] Rollout starts Monday",
           "", Turns.TELEGRAM_GROUP_TURN_NOTE,
           "", Turns.TELEGRAM_ALLOWED_USER_TURN_NOTE,
         ].join("\n"),
@@ -16206,8 +16205,7 @@ test("Group Mode and Guest Mode surface partial quotes and cross-chat external r
         },
         expected: [
           "[telegram|guest:counterparty] @my_bot is 17:00 realistic?",
-          "", "[quote|from:counterparty] 17:00",
-          "", "[reply|from:counterparty] Flight lands at 14:30. Meet at 17:00.",
+          "", "[reply|from:counterparty] 17:00",
           "", TELEGRAM_GUEST_TURN_NOTE,
         ].join("\n"),
       },
@@ -16222,8 +16220,7 @@ test("Group Mode and Guest Mode surface partial quotes and cross-chat external r
         },
         expected: [
           "[telegram|guest:counterparty] @my_bot summarize",
-          "", "[quote|from:techfeed] New release ships today",
-          "", "[reply|from:techfeed] [photo]",
+          "", "[reply|from:techfeed] New release ships today", "[photo]",
           "", TELEGRAM_GUEST_TURN_NOTE,
         ].join("\n"),
       },
@@ -16251,7 +16248,7 @@ test("Group Mode and Guest Mode surface partial quotes and cross-chat external r
   }
 });
 
-test("Threaded Mode All reroute strips same-tab reply/quote while preserving cross-chat external_reply/quote", async () => {
+test("Threaded Mode All reroute carries selected text without old anchors or unselected context", async () => {
   for (const mode of ["external-reply", "same-tab-reply"] as const) {
     await fixture(async (frame) => {
       const f = await createAllCommandFixture("cancel", frame);
@@ -16294,9 +16291,10 @@ test("Threaded Mode All reroute strips same-tab reply/quote while preserving cro
         assert.ok(queued);
         const prompt = (queued.content[0] as { text: string }).text;
         if (mode === "external-reply") {
-          assert.match(prompt, /\[quote\|from:changelog\] Deprecates legacy API/u);
+          assert.match(prompt, /\[reply\|from:changelog\] Deprecates legacy API/u);
         } else {
-          assert.doesNotMatch(prompt, /\[quote|\[reply|secret excerpt/u);
+          assert.match(prompt, /\[reply\|from:mybot\] secret excerpt/u);
+          assert.doesNotMatch(prompt, /Old All message/u);
         }
       } finally {
         await f.stop();

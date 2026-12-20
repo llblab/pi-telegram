@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- `Inbound replies`: Telegram quotes and cross-chat replies now carry excerpts and source attribution into prompt context without downloading external media.
+- `Inbound replies`: Select a passage to send Pi the full selection instead of the first 1,000 characters of the original. Private, group and guest prompts preserve Rich spacing and cross-chat attribution without downloading external media. Queue handoff requires updated peers to preserve editable message boundaries.
 
 ## 0.70.0: Testing Architecture
 

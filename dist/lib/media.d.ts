@@ -223,12 +223,8 @@ export interface DownloadTelegramMessageFilesDeps {
     downloadFile: (fileId: string, fileName: string, source?: TelegramAttachmentSource) => Promise<string>;
 }
 export declare function guessMediaType(path: string): string | undefined;
-export declare function extractTelegramMessageText(message: TelegramMediaMessage): string;
-/**
- * Strips same-tab reply context when projecting a message onto another Thread.
- * Same-tab `reply_to_message` and its paired `quote` cannot follow across tabs, while
- * cross-chat/cross-topic `external_reply` (and its paired `quote`) stays intact.
- */
+export declare function extractTelegramMessageText(message: Pick<TelegramMediaMessage, "rich_message" | "text" | "caption">): string;
+/** An explicit selection travels as text, never as an old Thread's anchor or file source. */
 export declare function stripCrossTabTelegramReplyContext<TMessage extends object>(message: TMessage): TMessage;
 export declare function formatTelegramExternalReplyOrigin(externalReply: TelegramExternalReplyInfo | undefined, options?: {
     formatUser?: (user: TelegramMessageUser | undefined) => string | undefined;
@@ -243,8 +239,6 @@ export declare function buildTelegramReplyContextBlock(message: TelegramMediaMes
     includeEmptyReplyHeader?: boolean;
     unavailable?: readonly UnavailableTelegramAttachment[];
 }): string;
-export declare function extractTelegramMessagesText(messages: TelegramMediaMessage[]): string;
-export declare function extractTelegramMessagesPromptText(messages: TelegramMediaMessage[]): string;
 export declare function isTelegramForwardedMessage(message: Pick<TelegramMediaMessage, "forward_origin" | "forward_from" | "forward_sender_name">): boolean;
 export declare function extractFirstTelegramMessageText(messages: readonly TelegramMediaMessage[]): string;
 export declare function hasTelegramMessagesPromptContent(messages: TelegramMediaMessage[]): boolean;

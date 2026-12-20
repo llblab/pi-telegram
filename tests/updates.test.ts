@@ -12,7 +12,11 @@ import { existsSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { TelegramBusForeignUpdateSettlement } from "../lib/bus.ts";
+import {
+  createTelegramBusProtocolIdentity,
+  TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
+  type TelegramBusForeignUpdateSettlement,
+} from "../lib/bus.ts";
 import * as Queue from "../lib/queue.ts";
 import { TelegramApiFollowerNotAllowedError } from "../lib/telegram-api.ts";
 import {
@@ -6528,7 +6532,7 @@ test("Queue handoff reconciler routes only exact target owners and removes accep
   assert.deepEqual(events, ["offer", "route:recipient", "remove:ctx"]);
 });
 
-for (const sessionId of ["recipient-session", undefined]) test(`Queue handoff reconciliation assembly requires exact recipient session (${sessionId ?? "missing"})`, async () => {
+for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queue handoff requires a compatible recipient and exact session (${mode})`, async () => {
   const receipt = {
     queueKind: "prompt" as const,
     receiptId: "assembly-receipt",
@@ -6584,7 +6588,11 @@ for (const sessionId of ["recipient-session", undefined]) test(`Queue handoff re
     listFollowers: () => [{
       instanceId: "recipient",
       profileKey: "manual:recipient",
-      sessionId,
+      sessionId: mode === "missing-session" ? undefined : "recipient-session",
+      protocol: createTelegramBusProtocolIdentity({
+        runtimeBuild: "fixture",
+        capabilities: [mode === "legacy" ? "queue-handoff-v1" : TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF],
+      }),
       target: { chatId: 7, threadId: 20 },
       registrationGeneration: "recipient-generation",
       pid: 20,
@@ -6634,13 +6642,13 @@ for (const sessionId of ["recipient-session", undefined]) test(`Queue handoff re
   });
 
   await reconcile("ctx");
-  assert.deepEqual(events, sessionId ? [
+  assert.deepEqual(events, mode === "current" ? [
     "binding:manual:recipient",
     "offer",
     "stage:recipient:recipient-generation",
   ] : []);
-  assert.equal(store.getQueuedItems().length, sessionId ? 0 : 1,
-    "An unknown recipient session cannot offer, stage or remove donor custody");
+  assert.equal(store.getQueuedItems().length, mode === "current" ? 0 : 1,
+    "An incompatible or unknown recipient cannot offer, stage or remove donor custody");
 });
 
 for (const stale of [false, true]) test(`Queue handoff recipient selects the exact journal binding (stale: ${stale})`, async () => {

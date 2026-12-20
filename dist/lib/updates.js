@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { stripCrossTabTelegramReplyContext, } from "./media.js";
 import { withoutTelegramTurnReplyAnchor } from "./turns.js";
-import { isSameTelegramBusFollowerRegistration, } from "./bus.js";
+import { hasTelegramBusCapability, isSameTelegramBusFollowerRegistration, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, } from "./bus.js";
 import { createTelegramUserPairingRuntime, evaluateTelegramSenderAccess, getTelegramAuthorizationState, } from "./config.js";
 import { TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_VERSION, areTelegramUpdateJournalQueueOwnersEqual, createTelegramUpdateJournalEntryDigest, doesTelegramJournalUpdateNameThread, isTelegramJournalLoneCallbackUpdate, getTelegramUpdateJournalBindingPath, isTelegramUpdateJournalLegacyFamilyVersion, isTelegramUpdateJournalQueueOwnerProcess, parseTelegramUpdateJournalQueueOwner, } from "./journal.js";
 import { isPiStaleContextError } from "./pi.js";
@@ -4891,7 +4891,7 @@ export function createTelegramQueueHandoffReconciliationRuntimeAssembly(deps) {
         isFollowerRegistered: deps.isFollowerRegistered,
         isBusEnabled: deps.isBusEnabled,
         canHandoffWithLeader: deps.canHandoffWithLeader,
-        listFollowers: deps.listFollowers,
+        listFollowers: () => deps.listFollowers().filter(follower => hasTelegramBusCapability(follower.protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF)),
         createRecipientJournalBindingKey(recipient) {
             if (!recipient.profileKey || !recipient.sessionId)
                 return undefined;

@@ -14,7 +14,9 @@ import {
 import { withoutTelegramTurnReplyAnchor } from "./turns.ts";
 
 import {
+  hasTelegramBusCapability,
   isSameTelegramBusFollowerRegistration,
+  TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
   type TelegramBusEnvelope,
   type TelegramBusFollowerView,
   type TelegramBusForeignUpdateSettlement,
@@ -8136,7 +8138,8 @@ export function createTelegramQueueHandoffReconciliationRuntimeAssembly<
     isFollowerRegistered: deps.isFollowerRegistered,
     isBusEnabled: deps.isBusEnabled,
     canHandoffWithLeader: deps.canHandoffWithLeader,
-    listFollowers: deps.listFollowers,
+    listFollowers: () => deps.listFollowers().filter(follower =>
+      hasTelegramBusCapability(follower.protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF)),
     createRecipientJournalBindingKey(recipient) {
       if (!recipient.profileKey || !recipient.sessionId) return undefined;
       return deps.createRecipientJournalResolver(

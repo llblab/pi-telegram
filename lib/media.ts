@@ -324,7 +324,8 @@ function joinRichTextParts(parts: string[], separator = ""): string {
 function extractTelegramRichText(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) {
-    return joinRichTextParts(value.map(extractTelegramRichText));
+    // Inline arrays may have significant whitespace even at nested boundaries.
+    return value.map(extractTelegramRichText).join("");
   }
   if (typeof value !== "object" || value === null) return "";
   const text = getObjectField(value, "text");
@@ -338,8 +339,9 @@ function extractTelegramRichText(value: unknown): string {
 
 function extractTelegramRichBlockText(block: unknown): string {
   if (typeof block !== "object" || block === null) return "";
-  const directText = extractTelegramRichText(getObjectField(block, "text"));
-  if (directText) return directText;
+  const directText = extractTelegramRichText(block);
+  const credit = extractTelegramRichText(getObjectField(block, "credit"));
+  if (directText) return credit ? `${directText}\n${credit}` : directText;
   const summary = extractTelegramRichText(getObjectField(block, "summary"));
   const nestedBlocks = extractTelegramRichMessageBlocksText(
     getObjectField(block, "blocks"),
@@ -375,7 +377,7 @@ function extractTelegramRichBlockText(block: unknown): string {
     : "";
   const caption = extractTelegramRichText(getObjectField(block, "caption"));
   return joinRichTextParts(
-    [summary, nestedBlocks, itemText, cellText, caption],
+    [summary, nestedBlocks, itemText, cellText, caption, credit],
     "\n",
   );
 }
@@ -392,7 +394,7 @@ function extractTelegramRichMessageText(
 }
 
 export function extractTelegramMessageText(
-  message: TelegramMediaMessage,
+  message: Pick<TelegramMediaMessage, "rich_message" | "text" | "caption">,
 ): string {
   return (
     extractTelegramRichMessageText(message.rich_message) ||
@@ -415,10 +417,6 @@ function sliceUtf16Safe(text: string, maxUnits: number): string {
 function truncateTelegramReplyContextText(text: string): string {
   if (text.length <= TELEGRAM_REPLY_CONTEXT_MAX_LENGTH) return text;
   return `${sliceUtf16Safe(text, TELEGRAM_REPLY_CONTEXT_MAX_LENGTH).trimEnd()}…`;
-}
-
-function normalizeTelegramReplyComparisonText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(/\n+/g, "\n").trim();
 }
 
 function formatTelegramMediaSummaryLabel(
@@ -444,18 +442,21 @@ function isSyntheticForumTopicReply(reply: TelegramReplyToMessage): boolean {
   );
 }
 
-/**
- * Strips same-tab reply context when projecting a message onto another Thread.
- * Same-tab `reply_to_message` and its paired `quote` cannot follow across tabs, while
- * cross-chat/cross-topic `external_reply` (and its paired `quote`) stays intact.
- */
-export function stripCrossTabTelegramReplyContext<
-  TMessage extends object,
->(message: TMessage): TMessage {
+/** An explicit selection travels as text, never as an old Thread's anchor or file source. */
+export function stripCrossTabTelegramReplyContext<TMessage extends object>(
+  message: TMessage,
+): TMessage {
+  const { reply_to_message: reply, external_reply: external, quote } =
+    message as Partial<TelegramMediaMessage>;
+  if (external) return { ...message, reply_to_message: undefined };
+  const selected = quote?.is_manual === true && extractTelegramQuoteText(quote);
   return {
     ...message,
     reply_to_message: undefined,
-    ...(!Reflect.get(message, "external_reply") ? { quote: undefined } : {}),
+    quote: selected ? quote : undefined,
+    ...(selected && reply?.from
+      ? { external_reply: { origin: { type: "user", sender_user: reply.from } } }
+      : {}),
   };
 }
 
@@ -586,40 +587,25 @@ export function extractTelegramForwardContextText(
   return `from: ${origin}`;
 }
 
-function extractTelegramQuoteRichTexts(richTexts: unknown): string {
-  if (!Array.isArray(richTexts)) return "";
-  return joinRichTextParts(
-    richTexts.map((part) => extractTelegramRichText(part).trim()),
-    "\n",
-  );
-}
-
-function extractRawTelegramQuoteText(
-  quote: TelegramTextQuote | undefined,
-): string {
-  if (!quote) return "";
-  return (
-    extractTelegramQuoteRichTexts(quote.rich_texts) ||
-    (typeof quote.text === "string" ? quote.text : "")
-  ).trim();
-}
-
 export function extractTelegramQuoteText(
   quote: TelegramTextQuote | undefined,
 ): string {
-  const raw = extractRawTelegramQuoteText(quote);
-  return raw ? truncateTelegramReplyContextText(raw) : "";
+  if (!quote) return "";
+  // Top-level Rich texts are separate selections (paragraphs, cells, etc.).
+  // Position is approximate; the excerpt itself is authoritative.
+  const rich = Array.isArray(quote.rich_texts)
+    ? quote.rich_texts.map(extractTelegramRichText).join("\n")
+    : "";
+  const text = rich || (typeof quote.text === "string" ? quote.text : "");
+  return quote.is_manual === true ? text : truncateTelegramReplyContextText(text.trim());
 }
 
-function extractRawTelegramReplyContextText(
-  message: TelegramMediaMessage,
-): string {
-  return (
-    extractTelegramRichMessageText(message.reply_to_message?.rich_message) ||
-    message.reply_to_message?.text ||
-    message.reply_to_message?.caption ||
-    ""
-  ).trim();
+function extractTelegramReplyContextText(message: TelegramMediaMessage): string {
+  const { quote, reply_to_message: reply } = message;
+  const selection = extractTelegramQuoteText(quote);
+  if (selection && quote?.is_manual === true) return selection;
+  const original = reply && extractTelegramMessageText(reply);
+  return original ? truncateTelegramReplyContextText(original) : selection;
 }
 
 function summarizeTelegramExternalReplyMedia(
@@ -672,17 +658,6 @@ function summarizeTelegramExternalReplyMedia(
   return labels.join(" ");
 }
 
-function formatTelegramReplyHeader(
-  tag: "reply" | "quote",
-  from: string | undefined,
-  chat: string | undefined,
-): string {
-  const parts: string[] = [tag];
-  if (from) parts.push(`from:${from}`);
-  if (chat) parts.push(`chat:${chat}`);
-  return `[${parts.join("|")}]`;
-}
-
 export function buildTelegramReplyContextBlock(
   message: TelegramMediaMessage,
   replyFiles: Pick<DownloadedTelegramFile, "path">[] = [],
@@ -705,44 +680,22 @@ export function buildTelegramReplyContextBlock(
         formatUser(message.reply_to_message.from),
       )
     : externalOrigin?.from;
+  const text = extractTelegramReplyContextText(message);
+  const media = !message.reply_to_message && summarizeTelegramExternalReplyMedia(message.external_reply);
+  const attributionOnly = externalOrigin?.from ||
+    (options?.includeEmptyReplyHeader && message.reply_to_message &&
+      !isSyntheticForumTopicReply(message.reply_to_message));
+  if (!text && !media && !attributionOnly && !replyFiles.length &&
+      !options?.unavailable?.length && !replyOutputs.length) return "";
+
   const chat = externalOrigin?.chat;
-  const rawQuoteText = extractRawTelegramQuoteText(message.quote);
-  const quoteText = rawQuoteText
-    ? truncateTelegramReplyContextText(rawQuoteText)
-    : "";
-  const rawReplyText = message.reply_to_message
-    ? extractRawTelegramReplyContextText(message)
-    : summarizeTelegramExternalReplyMedia(message.external_reply);
-  const replyText = rawReplyText
-    ? truncateTelegramReplyContextText(rawReplyText)
-    : "";
-  const sections: string[] = [];
-  if (quoteText) {
-    sections.push(`${formatTelegramReplyHeader("quote", from, chat)} ${quoteText}`);
-  }
-  const replyMatchesQuote =
-    quoteText.length > 0 &&
-    normalizeTelegramReplyComparisonText(rawReplyText) ===
-      normalizeTelegramReplyComparisonText(rawQuoteText);
-  if (replyText && !replyMatchesQuote) {
-    sections.push(`${formatTelegramReplyHeader("reply", from, chat)} ${replyText}`);
-  } else if (
-    !quoteText &&
-    !replyText &&
-    (replyFiles.length > 0 || options?.unavailable?.length ||
-      replyOutputs.length > 0 ||
-      (options?.includeEmptyReplyHeader &&
-        message.reply_to_message !== undefined &&
-        !isSyntheticForumTopicReply(message.reply_to_message)) ||
-      (!message.reply_to_message &&
-        message.external_reply !== undefined &&
-        (from !== undefined || chat !== undefined)))
-  ) {
-    sections.push(formatTelegramReplyHeader("reply", from, chat));
-  }
-  if (replyFiles.length || options?.unavailable?.length) {
-    sections.push(appendTelegramAttachmentSection("", replyFiles, { from, unavailable: options?.unavailable }));
-  }
+  const header = `[reply${from ? `|from:${from}` : ""}${chat ? `|chat:${chat}` : ""}]`;
+  const body = [text, media].filter(Boolean).join("\n");
+  const sections = [appendTelegramAttachmentSection(
+    body ? `${header} ${body}` : header,
+    replyFiles,
+    { from, unavailable: options?.unavailable },
+  )];
   if (replyOutputs.length > 0) {
     const outputHeader = `[outputs${from ? `|from:${from}` : ""}]`;
     sections.push(
@@ -750,36 +703,6 @@ export function buildTelegramReplyContextBlock(
     );
   }
   return sections.join("\n\n");
-}
-
-function appendTelegramReplyContext(
-  text: string,
-  replyContext: string,
-): string {
-  if (!replyContext) return text;
-  return text ? `${text}\n\n${replyContext}` : `_\n\n${replyContext}`;
-}
-
-export function extractTelegramMessagesText(
-  messages: TelegramMediaMessage[],
-): string {
-  return messages.map(extractTelegramMessageText).filter(Boolean).join("\n\n");
-}
-
-export function extractTelegramMessagesPromptText(
-  messages: TelegramMediaMessage[],
-): string {
-  const text = extractTelegramMessagesText(messages);
-  const seen = new Set<string>();
-  const replyBlocks: string[] = [];
-  for (const message of messages) {
-    const block = buildTelegramReplyContextBlock(message);
-    if (block && !seen.has(block)) {
-      seen.add(block);
-      replyBlocks.push(block);
-    }
-  }
-  return appendTelegramReplyContext(text, replyBlocks.join("\n\n"));
 }
 
 export function isTelegramForwardedMessage(message: Pick<TelegramMediaMessage, "forward_origin" | "forward_from" | "forward_sender_name">): boolean {

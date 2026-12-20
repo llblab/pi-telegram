@@ -2167,9 +2167,11 @@ export function createTelegramInboundRouteRuntime<
             !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))) throw new TelegramApi.TelegramApiAuthorityError(false);
       };
       return { assertCurrent, classify(file, error, reply, exhausted) {
-        if (!file.source || file.source.scope !== undefined ||
-            (file.source.chat && file.source.chat.id !== target.chatId) ||
-            !(reply ? first.reply_to_message?.message_id === file.source.messageId : ids.includes(file.source.messageId))) return;
+        const source = file.source;
+        if (!source || source.scope !== undefined ||
+            (source.chat && source.chat.id !== target.chatId) ||
+            !(reply ? messages.some(message => message.reply_to_message?.message_id === source.messageId)
+              : ids.includes(source.messageId))) return;
         for (const [index, message] of messages.entries()) {
           Updates.assertTelegramUpdateExecutionCurrent(message);
           if (message.message_id !== ids[index] || message.chat.type !== "private" ||

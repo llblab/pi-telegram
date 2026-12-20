@@ -294,6 +294,11 @@ export function extractTelegramGroupHistoryContent(
   return combined ? truncateHistoryText(combined) : undefined;
 }
 
+function withoutQuote(entry: StoredHistoryEntry): StoredHistoryEntry {
+  const { quotedText: _text, externalReplyFrom: _from, quotedSenderId: _sender, ...rest } = entry;
+  return rest;
+}
+
 function estimateEntryBytes(entry: TelegramGroupHistoryEntry): number {
   return (
     TELEGRAM_GROUP_HISTORY_ENTRY_OVERHEAD_BYTES +
@@ -389,12 +394,7 @@ export function createTelegramGroupHistoryBuffer(options?: {
             (entry.quotedText !== undefined || entry.externalReplyFrom !== undefined)
           ) {
             bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(entry));
-            const {
-              quotedText: _quotedText,
-              externalReplyFrom: _externalReplyFrom,
-              quotedSenderId: _quotedSenderId,
-              ...redacted
-            } = entry;
+            const redacted = withoutQuote(entry);
             bucket.bytes += estimateEntryBytes(redacted);
             retained.push(redacted);
             continue;
@@ -431,23 +431,13 @@ export function createTelegramGroupHistoryBuffer(options?: {
         } else if (previous.editDate !== undefined && entry.editDate === undefined) return;
       }
       bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(previous));
-      const {
-        quotedText: previousQuotedText,
-        externalReplyFrom: previousExternalReplyFrom,
-        quotedSenderId: previousQuotedSenderId,
-        ...previousBase
-      } = previous;
-      const nextQuotedText = quotedAuthorDenied ? undefined : (entry.quotedText ?? previousQuotedText);
-      const nextExternalReplyFrom = quotedAuthorDenied ? undefined : (entry.externalReplyFrom ?? previousExternalReplyFrom);
-      const nextQuotedSenderId = quotedAuthorDenied ? undefined : (entry.quotedSenderId ?? previousQuotedSenderId);
+      // Edits replace the message body, not the original reply source. In
+      // particular an edit without author metadata cannot revive a purged quote.
       const updated: StoredHistoryEntry = {
-        ...previousBase,
+        ...(quotedAuthorDenied ? withoutQuote(previous) : previous),
         editDate: entry.editDate ?? previous.editDate,
         updateId: entry.updateId ?? previous.updateId,
         text: entry.text,
-        ...(nextQuotedText ? { quotedText: nextQuotedText } : {}),
-        ...(nextExternalReplyFrom ? { externalReplyFrom: nextExternalReplyFrom } : {}),
-        ...(nextQuotedSenderId !== undefined ? { quotedSenderId: nextQuotedSenderId } : {}),
         ...(entry.edited ? { edited: true } : {}),
       };
       bucket.entries[existingIndex] = updated;

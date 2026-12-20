@@ -16,8 +16,6 @@ import {
   collectTelegramMessageIds,
   downloadTelegramMessageFiles,
   extractTelegramForwardContextText,
-  extractTelegramMessagesPromptText,
-  extractTelegramMessagesText,
   extractTelegramMessageText,
   formatTelegramHistoryText,
   guessMediaType,
@@ -108,13 +106,6 @@ export function createTelegramTurnPrefix(
     if (normalized) parts.push(`${key}:${normalized}`);
   }
   return `[${parts.join("|")}]`;
-}
-
-function formatTelegramTurnPrefix(
-  _message: TelegramTurnMessage,
-  basePrefix = TELEGRAM_PREFIX,
-): string {
-  return basePrefix;
 }
 
 export { truncateTelegramQueueSummary };
@@ -248,73 +239,36 @@ export function buildTelegramTurnPrompt(options: {
   return prompt;
 }
 
-// Preserve the rendered section verbatim: unavailable labels are not filesystem paths.
-function buildEditedTelegramPromptText(options: {
-  existingPrompt: string;
-  telegramPrefix: string;
-  rawText: string;
-}) {
-  const marker = "\n\nCurrent Telegram message:";
-  const folded = options.existingPrompt.includes(TELEGRAM_FOLDED_HISTORY_HEADER);
-  const current = folded ? options.existingPrompt.lastIndexOf(marker) : -1;
-  const start = current < 0 ? 0 : current + marker.length;
-  const index = options.existingPrompt.indexOf("\n\n[attachments]", start);
-  const suffix = index < 0 ? "" : options.existingPrompt.slice(index);
-  const attachments = suffix.slice(2).split("\n\n", 1)[0] ?? "";
-  const prefix = current < 0
-    ? appendTelegramPromptText(options.telegramPrefix, options.rawText)
-    : options.existingPrompt.slice(0, start) + (options.rawText ? "\n" + options.rawText : "");
-  return { text: prefix + suffix, attachments };
-}
-
-/** Messages already folded into this prompt, read back from its own history block. */
-function readTelegramFoldedHistory(turn: PendingTelegramTurn): string {
-  const block = turn.content[0];
-  if (block?.type !== "text") return "";
-  const opening = `\n\n${TELEGRAM_FOLDED_HISTORY_HEADER}\n\n1. `;
-  const start = block.text.indexOf(opening);
-  const end = block.text.lastIndexOf("\n\nCurrent Telegram message:");
-  return start === -1 || end <= start
-    ? ""
-    : block.text.slice(start + opening.length, end);
-}
-
-export function updateTelegramPromptTurnText(options: {
-  turn: PendingTelegramTurn;
-  telegramPrefix: string;
-  rawText: string;
-  statusText?: string;
-}): PendingTelegramTurn {
-  let attachments = "";
-  const nextContent = options.turn.content.map((block, index) => {
-    if (index !== 0 || block.type !== "text") return block;
-    const updated = buildEditedTelegramPromptText({
-      existingPrompt: block.text,
-      telegramPrefix: options.telegramPrefix,
-      rawText: options.rawText,
-    });
-    attachments = updated.attachments;
-    return {
-      ...block,
-      text: updated.text,
-    };
+// Only the admitted source body is editable. Suffixes are opaque: quotes and
+// transcripts can contain arbitrary strings that look like prompt delimiters.
+function editPrivateTurn(
+  item: PendingTelegramTurn,
+  sourceMessageId: number,
+  replacement: string,
+): PendingTelegramTurn {
+  const edit = item.textEdit;
+  if (!edit?.parts.some(([id]) => id === sourceMessageId)) return item;
+  let offset = edit.historyStart;
+  const parts = edit.parts.map(([id, length]) => {
+    if (length && offset > edit.historyStart) offset += 2;
+    const original = item.historyText.slice(offset, offset + length);
+    offset += length;
+    return { id, text: id === sourceMessageId ? replacement : original };
   });
+  const body = parts.map(part => part.text).filter(Boolean).join("\n\n");
+  const original = item.historyText.slice(edit.historyStart, offset);
+  const render = (text: string) => edit.folded && text ? "\n" + text : appendTelegramPromptText("", text);
   return {
-    ...options.turn,
-    content: nextContent,
-    historyText: [
-      readTelegramFoldedHistory(options.turn),
-      options.rawText || "(no text)",
-      attachments,
-    ]
-      .filter(Boolean)
-      .join("\n\n"),
-    statusSummary: formatTelegramTurnStatusSummary(
-      options.statusText ?? options.rawText,
-      [],
-      [],
-      attachments.split("\n").slice(1).map(line => basename(line.slice(2))),
-    ),
+    ...item,
+    textEdit: { ...edit, parts: parts.map(({ id, text }) => [id, text.length]) },
+    content: item.content.map((block, i) => i || block.type !== "text" ? block : {
+      ...block,
+      text: block.text.slice(0, edit.promptStart) + render(body) +
+        block.text.slice(edit.promptStart + render(original).length),
+    }),
+    historyText: item.historyText.slice(0, edit.historyStart) + (body || "(no text)") +
+      item.historyText.slice(original ? offset : offset + "(no text)".length),
+    statusSummary: body ? formatTelegramTurnStatusSummary(body, []) : edit.emptySummary,
   };
 }
 
@@ -325,11 +279,10 @@ export function updateQueuedTelegramPromptTurnText<
   sourceMessageId: number | undefined;
   source?: { chatId: number; threadId?: number; senderId?: number };
   pendingDispatch?: boolean;
-  telegramPrefix: string;
   rawText: string;
-  statusText?: string;
 }): { items: TelegramQueueItem<TContext>[]; changed: boolean } {
-  if (options.sourceMessageId === undefined) {
+  const { sourceMessageId } = options;
+  if (sourceMessageId === undefined) {
     return { items: options.items, changed: false };
   }
   let changed = false;
@@ -338,7 +291,7 @@ export function updateQueuedTelegramPromptTurnText<
     if (
       item.kind !== "prompt" || item.steerAttempted || (index === 0 && options.pendingDispatch) ||
       (source && (source.chatId !== item.chatId || source.threadId !== item.target?.threadId)) ||
-      !item.sourceMessageIds.includes(options.sourceMessageId as number)
+      !item.sourceMessageIds.includes(sourceMessageId)
     ) {
       return item;
     }
@@ -354,13 +307,9 @@ export function updateQueuedTelegramPromptTurnText<
         statusSummary: truncateTelegramQueueSummary(options.rawText),
       };
     }
-    changed = true;
-    return updateTelegramPromptTurnText({
-      turn: item,
-      telegramPrefix: options.telegramPrefix,
-      rawText: options.rawText,
-      statusText: options.statusText,
-    });
+    const updated = editPrivateTurn(item, sourceMessageId, options.rawText);
+    if (updated !== item) changed = true;
+    return updated;
   });
   return { items, changed };
 }
@@ -380,17 +329,15 @@ export function createTelegramQueuedPromptEditRuntime<
   return {
     updateFromEditedMessage: (message: TMessage & { message_thread_id?: number }, ctx: TContext): boolean => {
       const group = message.chat?.type === "group" || message.chat?.type === "supergroup";
-      const rawText = group ? deps.getGroupEditText?.(message) : extractTelegramMessagesPromptText([message]);
+      const rawText = group ? deps.getGroupEditText?.(message) : extractTelegramMessageText(message);
       // Removing the mention is not a cancellation; only addressed edits revise an accepted group request.
       if (rawText === undefined) return false;
       const { changed, items } = updateQueuedTelegramPromptTurnText({
         items: deps.getQueuedItems(),
         sourceMessageId: message.message_id,
-        telegramPrefix: TELEGRAM_PREFIX,
         source: message.chat && { chatId: message.chat.id, threadId: message.message_thread_id, senderId: message.from?.id },
         pendingDispatch: deps.hasPendingDispatch?.(),
         rawText,
-        statusText: extractTelegramMessagesText([message]),
       });
       if (changed) {
         deps.setQueuedItems(items);
@@ -404,6 +351,7 @@ export function createTelegramQueuedPromptEditRuntime<
 export interface BuildTelegramPromptTurnOptions {
   telegramPrefix: string;
   messages: TelegramTurnMessage[];
+  editSources?: NonNullable<PendingTelegramTurn["textEdit"]>["parts"];
   historyTurns?: PendingTelegramTurn[];
   queueOrder: number;
   rawText: string;
@@ -469,7 +417,8 @@ export function createTelegramPromptTurnRuntimePreparer<
   ctx?: TContext,
 ) => Promise<TelegramPreparedPromptTurn> {
   return async (messages, ctx) => {
-    const rawText = extractTelegramMessagesText(messages);
+    const sourceTexts = messages.map(extractTelegramMessageText);
+    const rawText = sourceTexts.filter(Boolean).join("\n\n");
     // Text-only turns must not consult attachment transport authority.
     let policy: ReturnType<NonNullable<typeof deps.captureUnavailable>> | null = null;
     const download: DownloadTelegramMessageFilesDeps["downloadFile"] = (id, name, source) => {
@@ -488,39 +437,43 @@ export function createTelegramPromptTurnRuntimePreparer<
       policy?.assertCurrent?.();
     };
     assertCurrent?.();
-    const replyUnavailable: UnavailableTelegramAttachment[] = [];
     const unavailable: (UnavailableTelegramAttachment & { messageId: number })[] = [];
-    const skip = (reply: boolean) => (file: TelegramFileInfo, error: unknown, exhausted: boolean) => {
-      assertCurrent?.();
-      if (!file.source) return false;
-      const label = policy?.classify(file, error, reply, exhausted);
-      if (label === "retry") return label;
-      if (!label) return false;
-      if (reply) replyUnavailable.push(label);
-      else unavailable.push({ ...label, messageId: file.source.messageId });
-      return true;
-    };
-    const replyFiles = firstMessage?.reply_to_message
-      ? await downloadTelegramMessageFiles(
-          [firstMessage.reply_to_message as typeof firstMessage],
-          { downloadFile: download }, skip(true),
-        )
-      : [];
-    assertCurrent?.();
-    const processedReply =
-      deps.processAttachments && replyFiles.length > 0
-        ? await deps.processAttachments(replyFiles, "", ctx as TContext, assertCurrent)
-        : undefined;
-    assertCurrent?.();
-    const replyContext = firstMessage
-      ? buildTelegramReplyContextBlock(
-          firstMessage,
-          processedReply?.promptFiles ?? replyFiles,
-          processedReply?.handlerOutputs,
-          { unavailable: replyUnavailable },
-        )
-      : "";
-    const forwardEntries = messages.flatMap((message) => {
+    const skip = (replyFailures?: UnavailableTelegramAttachment[]) =>
+      (file: TelegramFileInfo, error: unknown, exhausted: boolean) => {
+        assertCurrent();
+        if (!file.source) return false;
+        const label = policy?.classify(file, error, !!replyFailures, exhausted);
+        if (label === "retry") return label;
+        if (!label) return false;
+        if (replyFailures) replyFailures.push(label);
+        else unavailable.push({ ...label, messageId: file.source.messageId });
+        return true;
+      };
+    const replyBlocks = new Set<string>();
+    const replies = new Map<number | object, {
+      files: DownloadedTelegramTurnFile[];
+      outputs?: string[];
+      unavailable: UnavailableTelegramAttachment[];
+    }>();
+    for (const message of messages) {
+      const reply = message.reply_to_message;
+      const key = reply?.message_id || reply;
+      let media = key ? replies.get(key) : undefined;
+      if (reply && key && !media) {
+        const failed: UnavailableTelegramAttachment[] = [];
+        const files = await downloadTelegramMessageFiles([reply as TMessage], { downloadFile: download }, skip(failed));
+        assertCurrent();
+        const processed = deps.processAttachments && files.length
+          ? await deps.processAttachments(files, "", ctx as TContext, assertCurrent)
+          : undefined;
+        assertCurrent();
+        media = { files: processed?.promptFiles ?? files, outputs: processed?.handlerOutputs, unavailable: failed };
+        replies.set(key, media);
+      }
+      const block = buildTelegramReplyContextBlock(message, media?.files, media?.outputs, { unavailable: media?.unavailable });
+      if (block) replyBlocks.add(block);
+    }
+    const forwardEntries = messages.flatMap((message, index) => {
       const context = extractTelegramForwardContextText(
         message,
         deps.getAllowedUserId?.(),
@@ -529,7 +482,7 @@ export function createTelegramPromptTurnRuntimePreparer<
         ? [
             {
               context,
-              text: extractTelegramMessageText(message),
+              text: sourceTexts[index]!,
               message,
               paths: new Set<string>(),
             },
@@ -542,7 +495,7 @@ export function createTelegramPromptTurnRuntimePreparer<
         forwardEntries.find(entry => entry.message.message_id === source?.messageId)?.paths.add(path);
         return path;
       },
-    }, skip(false));
+    }, skip());
     assertCurrent?.();
     const processed = deps.processAttachments
       ? await deps.processAttachments(files, rawText, ctx as TContext, assertCurrent)
@@ -558,6 +511,9 @@ export function createTelegramPromptTurnRuntimePreparer<
         return true;
       });
     };
+    const forwardedMessages = new Set(forwardEntries.map(entry => entry.message));
+    const localParts = messages.flatMap((message, index) => forwardedMessages.has(message)
+      ? [] : [{ id: message.message_id, text: sourceTexts[index]! }]);
     if (forwardEntries.length === 1 && messages.length === 1) {
       const [forward] = forwardEntries;
       sourceBlocks.push(
@@ -570,12 +526,8 @@ export function createTelegramPromptTurnRuntimePreparer<
       );
       promptRawText = "";
     } else if (forwardEntries.length > 0 && processed.rawText === rawText) {
-      const forwardedMessages = new Set(
-        forwardEntries.map((entry) => entry.message),
-      );
-      promptRawText = messages
-        .filter((message) => !forwardedMessages.has(message))
-        .map(extractTelegramMessageText)
+      promptRawText = localParts
+        .map(part => part.text)
         .filter(Boolean)
         .join("\n\n");
       sourceBlocks.push(
@@ -600,7 +552,7 @@ export function createTelegramPromptTurnRuntimePreparer<
         ),
       );
     }
-    if (replyContext) sourceBlocks.push(replyContext);
+    sourceBlocks.push(...replyBlocks);
     const sourceContext = sourceBlocks.join("\n\n");
     // Compute voice mode once and pass it to both the turn builder and the prompt contribution helper
     const voiceReplyMode = deps.getVoiceReplyMode?.();
@@ -621,6 +573,11 @@ export function createTelegramPromptTurnRuntimePreparer<
       messages,
       readBinaryFile: readFile,
       rawText: promptRawText,
+      editSources: processed.rawText === rawText
+        ? localParts.map(({ id, text }) => [id, text.length])
+        : messages.length === 1 && !forwardEntries.length
+          ? [[messages[0]!.message_id, promptRawText.length]]
+          : undefined,
       sourceContext,
       statusText: processed.rawText,
       files,
@@ -756,14 +713,22 @@ function buildPreparedTelegramPromptTurn(
     (f) => f.kind === "voice" || f.kind === "audio",
   );
   const voiceReplyMode = options.voiceReplyMode ?? getTelegramVoiceReplyMode();
+  const history = (options.historyTurns ?? []).map(turn => turn.historyText).filter(Boolean);
+  const textEdit = options.editSources?.length && options.editSources.every(([id]) => id > 0) && {
+    promptStart: options.historyTurns?.length
+      ? buildTelegramTurnPrompt({ telegramPrefix: options.telegramPrefix, historyTurns: options.historyTurns, rawText: "", files: [] }).length
+      : options.telegramPrefix.length,
+    historyStart: history.reduce((length, part) => length + part.length + 2, 0),
+    folded: !!options.historyTurns?.length,
+    parts: options.editSources,
+    emptySummary: formatTelegramTurnStatusSummary("", options.displayFiles ?? options.promptFiles ?? options.files,
+      options.handlerOutputs, options.unavailable?.map(file => telegramAttachmentLabel(file.fileName))),
+  };
   const content: TelegramPromptContent[] = [
     {
       type: "text",
       text: buildTelegramTurnPrompt({
-        telegramPrefix: formatTelegramTurnPrefix(
-          firstMessage,
-          options.telegramPrefix,
-        ),
+        telegramPrefix: options.telegramPrefix,
         rawText: options.rawText,
         files: options.files,
         promptFiles: options.promptFiles,
@@ -801,6 +766,7 @@ function buildPreparedTelegramPromptTurn(
     target,
     replyToMessageId: Reflect.get(firstMessage, REPLY_ANCHOR_SUPPRESSED) === true ? 0 : firstMessage.message_id,
     sourceMessageIds: collectTelegramMessageIds(options.messages),
+    ...(textEdit ? { textEdit } : {}),
     queueOrder: options.queueOrder,
     queueLane: "default",
     laneOrder: options.queueOrder,
@@ -808,7 +774,7 @@ function buildPreparedTelegramPromptTurn(
     content,
     // Folded messages stay part of this turn's history, so a later fold keeps them.
     historyText: [
-      ...(options.historyTurns ?? []).map((turn) => turn.historyText),
+      ...history,
       appendTelegramSourceContext(
         formatTelegramHistoryText(
           options.rawText,
