@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, normalize, relative } from "node:path";
 import test from "node:test";
 import ts from "typescript";
+import { parse as parseYaml } from "yaml";
 import { runNodeEval } from "./fixtures/node-eval.ts";
 import { createIntegrationShardSelector, waitForCondition } from "./fixtures/shared.ts";
 
@@ -699,13 +700,85 @@ test("CI build compiler entry cannot certify held body completion or publication
   }
 });
 
+test("Release CI waits only for one exact main attempt and reconfirms it before publication", async () => {
+  const result = await runNodeEval(String.raw`
+    import assert from "node:assert/strict";
+    import { resolveValidation } from "./.github/release-validation.mjs";
+    const repo = "owner/project", sha = "a".repeat(40), start = Date.now();
+    const run = {
+      repository: { full_name: repo }, head_repository: { full_name: repo },
+      path: ".github/workflows/validate.yml", event: "push", head_branch: "main", head_sha: sha,
+      status: "completed", conclusion: "success", id: 17, run_attempt: 2, created_at: new Date(start).toISOString(),
+    };
+    const pending = { ...run, status: "queued", conclusion: null };
+    const running = { ...pending, status: "in_progress" };
+    const offline = new Error("offline");
+    const check = async (replies, expected, elapsed) => {
+      let time = start, reads = 0;
+      const proof = await resolveValidation({
+        repo, sha, mode: expected === undefined ? "select" : "confirm", expected,
+        now: () => time, pause: async ms => { time += ms; },
+        read: () => {
+          assert.ok(reads < 100, "wait must be bounded");
+          const reply = replies[Math.min(reads++, replies.length - 1)];
+          if (reply instanceof Error) throw reply;
+          return JSON.stringify(Array.isArray(reply) ? { total_count: reply.length, workflow_runs: reply } : reply);
+        },
+      });
+      if (elapsed !== undefined) assert.equal(time - start, elapsed);
+      return proof;
+    };
+    assert.equal(await check([[run]], undefined, 0), "17:2");
+    assert.equal(await check([[run]], "17:2", 0), "17:2");
+    assert.equal(await check([[], [pending], offline, [running], [run]], undefined, 150000), "17:2");
+    assert.equal(await check([[]], undefined, 90000), null);
+    const old = { ...run, created_at: new Date(start - 86400000).toISOString(), updated_at: run.created_at };
+    assert.equal(await check([[old]], undefined, 0), null);
+    for (const runs of [[], [old], [running]]) await assert.rejects(check([runs], "17:2"));
+    await assert.rejects(check([[run]], "17:1"), /Mismatched/);
+    await assert.rejects(check([[pending], []]), /disappeared/);
+    await assert.rejects(check([[running]]), /Timed out/);
+    await assert.rejects(check([[running], offline, offline, offline, [run]]), /offline/);
+    await assert.rejects(check([[run, run]]), /Ambiguous/);
+    await assert.rejects(check([{ total_count: 1, workflow_runs: [] }]), /Ambiguous/);
+    for (const change of [
+      { repository: null }, { head_repository: { full_name: "other/project" } }, { event: "pull_request" },
+      { path: ".github/workflows/other.yml" }, { head_branch: "dev" }, { head_sha: "b".repeat(40) },
+      { id: 18 }, { run_attempt: 3 }, { status: "in_progress" }, { conclusion: "failure" },
+      { conclusion: "cancelled" }, { created_at: "invalid" },
+    ]) await assert.rejects(check([[running], [{ ...run, ...change }]]), /Mismatched|did not succeed/);
+  `);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+});
+
+test("Release CI gates publication on confirmed reuse or a successful tag matrix", () => {
+  const { env, jobs: { evidence, validate, publish } } = parseYaml(releaseWorkflowSource);
+  const matrix = parseYaml(validateWorkflowSource);
+  assert.ok("workflow_call" in matrix.on);
+  assert.deepEqual(matrix.on.push.branches, ["main"]);
+  assert.equal(matrix.jobs.validate.if, undefined, "Main success must cover the unconditional matrix");
+  assert.match(env.VALIDATION_RUNS, /workflows\/validate\.yml\/runs\?event=push&branch=main&head_sha=\$\{\{ github.sha \}\}&per_page=2$/u);
+  assert.deepEqual(evidence.permissions, { actions: "read", contents: "read" });
+  assert.ok(evidence["timeout-minutes"] > 60);
+  assert.equal(evidence.steps.at(-1).run, "node .github/release-validation.mjs select");
+  assert.equal(validate.uses, "./.github/workflows/validate.yml");
+  assert.equal(validate.needs, "evidence");
+  assert.equal(validate.if, "needs.evidence.outputs.route == 'matrix'");
+  assert.deepEqual(publish.needs, ["evidence", "validate"]);
+  assert.equal(publish.if.replace(/\s+/gu, " "), "${{ !cancelled() && needs.evidence.result == 'success' && " +
+    "((needs.evidence.outputs.route == 'reuse' && needs.validate.result == 'skipped') || " +
+    "(needs.evidence.outputs.route == 'matrix' && needs.validate.result == 'success')) }}");
+  const steps: { run?: string; if?: string; env?: Record<string, string> }[] = publish.steps;
+  const publishIndex = steps.findIndex(step => step.run?.startsWith("npm publish "));
+  assert.ok(publishIndex > 0);
+  const preflight = steps.slice(0, publishIndex);
+  const confirm = preflight.find(step => step.run?.endsWith("release-validation.mjs confirm"));
+  assert.equal(confirm?.if, "needs.evidence.outputs.route == 'reuse'");
+  assert.equal(confirm?.env?.EXPECTED_PROOF, "${{ needs.evidence.outputs.proof }}");
+  assert.ok(preflight.some(step => step.run === "npm run audit" && !step.if));
+});
+
 test("Release CI validates exact tags and publishes through npm Trusted Publisher", () => {
-  assert.match(validateWorkflowSource, /^  workflow_call:$/m);
-  assert.match(
-    releaseWorkflowSource,
-    /uses: \.\/\.github\/workflows\/validate\.yml/,
-  );
-  assert.match(releaseWorkflowSource, /needs: validate/);
   assert.match(
     releaseWorkflowSource,
     /group: release-\$\{\{ github\.ref_name \}\}/,
