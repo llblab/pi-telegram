@@ -6,10 +6,17 @@
 
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import {
+  stripCrossTabTelegramReplyContext,
+  type TelegramExternalReplyInfo,
+  type TelegramTextQuote,
+} from "./media.ts";
 import { withoutTelegramTurnReplyAnchor } from "./turns.ts";
 
 import {
+  hasTelegramBusCapability,
   isSameTelegramBusFollowerRegistration,
+  TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
   type TelegramBusEnvelope,
   type TelegramBusFollowerView,
   type TelegramBusForeignUpdateSettlement,
@@ -220,6 +227,8 @@ export interface TelegramUpdateMessage {
   from?: TelegramUser;
   message_id?: number;
   message_thread_id?: number;
+  external_reply?: TelegramExternalReplyInfo;
+  quote?: TelegramTextQuote;
   pi_telegram_agent_source_thread?: string;
   forum_topic_created?: unknown;
   forum_topic_closed?: unknown;
@@ -280,6 +289,8 @@ export interface TelegramGuestMessage {
   /** Text sent together with a photo, document or other media. */
   caption?: string;
   reply_to_message?: TelegramUpdateMessage;
+  external_reply?: TelegramExternalReplyInfo;
+  quote?: TelegramTextQuote;
 }
 
 export function getTelegramMessageTarget(
@@ -8127,7 +8138,8 @@ export function createTelegramQueueHandoffReconciliationRuntimeAssembly<
     isFollowerRegistered: deps.isFollowerRegistered,
     isBusEnabled: deps.isBusEnabled,
     canHandoffWithLeader: deps.canHandoffWithLeader,
-    listFollowers: deps.listFollowers,
+    listFollowers: () => deps.listFollowers().filter(follower =>
+      hasTelegramBusCapability(follower.protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF)),
     createRecipientJournalBindingKey(recipient) {
       if (!recipient.profileKey || !recipient.sessionId) return undefined;
       return deps.createRecipientJournalResolver(
@@ -9098,9 +9110,9 @@ export function createTelegramUpdateAdmissionWorkerRuntime<
       // Journal/source evidence remains the original; only the warm released handler projection changes destination.
       const projectTo = (destination: TelegramTarget & { threadId: number }): TUpdate => ({ ...prepared,
         ...(prepared.message ? { message: prepared.message.message_thread_id === destination.threadId ? { ...prepared.message }
-          : withoutTelegramTurnReplyAnchor({ ...prepared.message, message_thread_id: destination.threadId, reply_to_message: undefined }) } : {}),
+          : withoutTelegramTurnReplyAnchor(stripCrossTabTelegramReplyContext({ ...prepared.message, message_thread_id: destination.threadId })) } : {}),
         ...(prepared.edited_message ? { edited_message: prepared.edited_message.message_thread_id === destination.threadId ? { ...prepared.edited_message }
-          : withoutTelegramTurnReplyAnchor({ ...prepared.edited_message, message_thread_id: destination.threadId, reply_to_message: undefined }) } : {}),
+          : withoutTelegramTurnReplyAnchor(stripCrossTabTelegramReplyContext({ ...prepared.edited_message, message_thread_id: destination.threadId })) } : {}),
       } as TUpdate);
       const routed = target ? projectTo(target) : prepared;
       try {

@@ -5,6 +5,7 @@
  */
 import { Type } from "@sinclair/typebox";
 import { TELEGRAM_DEFAULT_PROFILE_NAME, TELEGRAM_GROUP_HISTORY_TOOL_NAME, } from "./config.js";
+import { extractTelegramQuoteText, formatTelegramExternalReplyOrigin, } from "./media.js";
 export const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_MESSAGES = 512;
 export const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_AGE_MS = 60 * 60 * 1_000;
 export const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_BYTES = 256 * 1024;
@@ -145,10 +146,16 @@ export function extractTelegramGroupHistoryContent(message) {
     const combined = [...placeholders, ...(text ? [text] : [])].join(" ").trim();
     return combined ? truncateHistoryText(combined) : undefined;
 }
+function withoutQuote(entry) {
+    const { quotedText: _text, externalReplyFrom: _from, quotedSenderId: _sender, ...rest } = entry;
+    return rest;
+}
 function estimateEntryBytes(entry) {
     return (TELEGRAM_GROUP_HISTORY_ENTRY_OVERHEAD_BYTES +
         Buffer.byteLength(entry.text, "utf8") +
-        Buffer.byteLength(entry.senderLabel, "utf8"));
+        Buffer.byteLength(entry.senderLabel, "utf8") +
+        (entry.quotedText ? Buffer.byteLength(entry.quotedText, "utf8") : 0) +
+        (entry.externalReplyFrom ? Buffer.byteLength(entry.externalReplyFrom, "utf8") : 0));
 }
 function resolveGroupHistoryCaps(access, chatId) {
     const group = access?.groups?.find((entry) => entry.chatId === chatId);
@@ -208,19 +215,31 @@ export function createTelegramGroupHistoryBuffer(options) {
                 continue;
             }
             if (denied.size) {
-                bucket.entries = bucket.entries.filter(entry => {
-                    if (entry.senderId === undefined || !denied.has(entry.senderId))
-                        return true;
-                    bucket.bytes -= estimateEntryBytes(entry);
-                    return false;
-                });
+                const retained = [];
+                for (const entry of bucket.entries) {
+                    if (entry.senderId !== undefined && denied.has(entry.senderId)) {
+                        bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(entry));
+                        continue;
+                    }
+                    if (entry.quotedSenderId !== undefined &&
+                        denied.has(entry.quotedSenderId) &&
+                        (entry.quotedText !== undefined || entry.externalReplyFrom !== undefined)) {
+                        bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(entry));
+                        const redacted = withoutQuote(entry);
+                        bucket.bytes += estimateEntryBytes(redacted);
+                        retained.push(redacted);
+                        continue;
+                    }
+                    retained.push(entry);
+                }
+                bucket.entries = retained;
             }
             pruneBucket(bucket, time, caps);
             if (!bucket.entries.length)
                 buckets.delete(key);
         }
     };
-    const upsertEntry = (bucket, entry, nowMs, caps) => {
+    const upsertEntry = (bucket, entry, nowMs, caps, quotedAuthorDenied = false) => {
         const existingIndex = bucket.entries.findIndex((item) => item.messageId === entry.messageId);
         if (existingIndex !== -1) {
             const previous = bucket.entries[existingIndex];
@@ -241,8 +260,10 @@ export function createTelegramGroupHistoryBuffer(options) {
                     return;
             }
             bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(previous));
+            // Edits replace the message body, not the original reply source. In
+            // particular an edit without author metadata cannot revive a purged quote.
             const updated = {
-                ...previous,
+                ...(quotedAuthorDenied ? withoutQuote(previous) : previous),
                 editDate: entry.editDate ?? previous.editDate,
                 updateId: entry.updateId ?? previous.updateId,
                 text: entry.text,
@@ -315,6 +336,30 @@ export function createTelegramGroupHistoryBuffer(options) {
                 Number.isSafeInteger(message.reply_to_message.message_id)
                 ? message.reply_to_message.message_id
                 : undefined;
+            const rawQuotedSenderId = message.reply_to_message?.from?.id ??
+                message.external_reply?.origin?.sender_user?.id;
+            const quotedSenderId = typeof rawQuotedSenderId === "number" &&
+                Number.isSafeInteger(rawQuotedSenderId)
+                ? rawQuotedSenderId
+                : undefined;
+            const quotedAuthorDenied = quotedSenderId !== undefined &&
+                (access?.denyUsers?.some((entry) => entry.userId === quotedSenderId) ??
+                    false);
+            const quotedText = quotedAuthorDenied
+                ? undefined
+                : extractTelegramQuoteText(message.quote) || undefined;
+            const externalOrigin = !quotedAuthorDenied &&
+                replyToMessageId === undefined &&
+                message.external_reply
+                ? formatTelegramExternalReplyOrigin(message.external_reply, {
+                    formatUser: (user) => user ? formatHistorySenderLabel(user) : undefined,
+                })
+                : undefined;
+            const externalReplyFrom = externalOrigin?.from
+                ? externalOrigin.chat
+                    ? `${externalOrigin.from} (${externalOrigin.chat})`
+                    : externalOrigin.from
+                : externalOrigin?.chat;
             upsertEntry(bucket, {
                 messageId,
                 timestampMs,
@@ -322,13 +367,20 @@ export function createTelegramGroupHistoryBuffer(options) {
                 senderLabel: formatHistorySenderLabel(message.from),
                 ...(message.from?.is_bot ? { isBot: true } : {}),
                 ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+                ...(externalReplyFrom ? { externalReplyFrom } : {}),
+                ...(quotedText ? { quotedText } : {}),
+                ...(!quotedAuthorDenied &&
+                    quotedSenderId !== undefined &&
+                    (quotedText !== undefined || externalReplyFrom !== undefined)
+                    ? { quotedSenderId }
+                    : {}),
                 text: content,
                 ...(input.edited ? {
                     edited: true,
                     editDate: Number.isSafeInteger(message.edit_date) ? message.edit_date : undefined,
                     updateId: Number.isSafeInteger(input.updateId) ? input.updateId : undefined,
                 } : {}),
-            }, currentMs, caps);
+            }, currentMs, caps, quotedAuthorDenied);
             return true;
         },
         query(input) {
@@ -364,7 +416,9 @@ export function createTelegramGroupHistoryBuffer(options) {
                 }
                 if (queryText &&
                     !entry.text.toLowerCase().includes(queryText) &&
-                    !entry.senderLabel.toLowerCase().includes(queryText)) {
+                    !entry.senderLabel.toLowerCase().includes(queryText) &&
+                    !(entry.quotedText?.toLowerCase().includes(queryText) ?? false) &&
+                    !(entry.externalReplyFrom?.toLowerCase().includes(queryText) ?? false)) {
                     return false;
                 }
                 return true;
@@ -378,7 +432,7 @@ export function createTelegramGroupHistoryBuffer(options) {
             return {
                 chatId: input.chatId,
                 ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
-                entries: entries.map(({ editDate: _date, updateId: _id, ...entry }) => entry),
+                entries: entries.map(({ editDate: _date, updateId: _id, quotedSenderId: _quotedSenderId, ...entry }) => entry),
                 truncated,
                 bufferSinceMs: bucket?.entries[0]?.timestampMs ?? null,
                 privacyModeMayHideMessages,
@@ -481,7 +535,7 @@ export function registerTelegramGroupHistoryTool(pi, deps) {
                 description: "Only return messages strictly older than this Telegram message_id.",
             })),
             query: Type.Optional(Type.String({
-                description: "Optional case-insensitive substring filter over message text and sender labels.",
+                description: "Optional case-insensitive substring filter over message text, sender labels, quoted text, and external reply attribution.",
             })),
         }),
         async execute(_toolCallId, params) {

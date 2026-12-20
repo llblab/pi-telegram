@@ -1083,6 +1083,14 @@ test("Bus follower receiver stages authenticated queue handoff payloads", async 
       },
     );
     assert.equal(staged.length, 1);
+    const legacy = createTelegramBusProtocolIdentity({ runtimeBuild: "legacy", capabilities: ["queue-handoff-v1"] });
+    for (const local of [false, true]) {
+      localProtocol = local ? legacy : TEST_BUS_PROTOCOL_IDENTITY;
+      leaderProtocol = local ? TEST_BUS_PROTOCOL_IDENTITY : legacy;
+      const response = await sendTelegramBusLocalEnvelope({ socketPath, envelope: { ...envelope, requestId: `legacy:${local}` } });
+      assert.equal(response?.kind === "bus.ack" && response.ok, false);
+      assert.equal(staged.length, 1, "A peer that cannot retain edit boundaries must not stage the receipt");
+    }
     const steerProtocol = createTelegramBusProtocolIdentity({ runtimeBuild: "steer", capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_QUEUE_STEER] });
     for (const missing of ["local", "leader", "none"] as const) {
       localProtocol = missing === "local" ? TEST_BUS_PROTOCOL_IDENTITY : steerProtocol;

@@ -1579,13 +1579,16 @@ function createTelegramLiveRebindSelectionPreparation<
     // Each selected owner gets a fresh fenced copy of the original, retargeted to the new Thread. These stay
     // closures because `source` is reassigned after a held selection is frozen.
     const retargetedOriginal = () => [
-      Updates.carryTelegramUpdateExecutionFence(original, {
-        ...original,
-        message_thread_id: target.threadId,
-        ...(original.message_thread_id === target.threadId
-          ? {}
-          : { message_id: 0, reply_to_message: undefined }),
-      } as TMessage),
+      Updates.carryTelegramUpdateExecutionFence(
+        original,
+        (original.message_thread_id === target.threadId
+          ? { ...original, message_thread_id: target.threadId }
+          : Media.stripCrossTabTelegramReplyContext({
+              ...original,
+              message_thread_id: target.threadId,
+              message_id: 0,
+            })) as TMessage,
+      ),
     ];
     const selectedPorts = (label: string) => ({
       assertSourceCurrent() {

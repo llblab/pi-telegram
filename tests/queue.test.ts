@@ -1063,6 +1063,15 @@ test("Queue handoff payload preserves prompts and reconstructs controls without 
     ],
   });
   const promptPayload = createTelegramQueueHandoffPayload(prompt);
+  const textEdit = { promptStart: 7, historyStart: 0, folded: false, parts: [[2, 6]], emptySummary: "" };
+  const wire = { ...createTelegramQueueHandoffPayload(createQueueTestPromptTurn({
+    admissionReceipts: [receipt], content: [{ type: "text", text: "handoff prompt" }],
+  })), textEdit, historyText: "prompt" };
+  assert.deepEqual(parseTelegramQueueHandoffPayload(wire), wire);
+  for (const invalid of [{ promptStart: -1 }, { historyStart: 1 }, { parts: [[3, 6]] },
+    { parts: [] }, { parts: [[2, 5]] }, { parts: [[2, 7]] }, { parts: [[2, 1], [2, 3]] }, { folded: true }]) {
+    assert.equal(parseTelegramQueueHandoffPayload({ ...wire, textEdit: { ...textEdit, ...invalid } }), undefined);
+  }
   assert.deepEqual(
     restoreTelegramQueueHandoffPayload(promptPayload, () =>
       assert.fail("prompt restore must not request a control execution"),

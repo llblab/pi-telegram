@@ -78,7 +78,16 @@ export interface TelegramQueueItemBase {
     statusSummary: string;
     admissionReceipts?: TelegramQueueAdmissionReceipt[];
 }
+/** UTF-16 offsets before the current body and ordered source lengths (excluding separators). */
+interface TelegramTextEdit {
+    promptStart: number;
+    historyStart: number;
+    folded: boolean;
+    parts: [number, number][];
+    emptySummary: string;
+}
 export interface PendingTelegramTurn extends TelegramQueueItemBase {
+    textEdit?: TelegramTextEdit;
     kind: "prompt";
     sourceMessageIds: number[];
     queuedAttachments: QueuedAttachment[];
@@ -132,6 +141,7 @@ export interface TelegramQueueHandoffBase {
     admissionReceipts: TelegramQueueAdmissionReceipt[];
 }
 export interface TelegramPromptQueueHandoffPayload extends TelegramQueueHandoffBase {
+    textEdit?: TelegramTextEdit;
     kind: "prompt";
     sourceMessageIds: number[];
     queuedAttachments: QueuedAttachment[];

@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+## 0.71.0: Quoted Replies
+
+- `Quoted replies`: Select a passage in Telegram to give Pi the full selection without the start of the original message. Ordinary replies now include up to 4,096 characters. Private chats, groups and Guest Mode use the same rules for plain and Rich text, preserving inline spacing and paragraph breaks.
+- `Reply sources`: Replies from another chat or topic retain the excerpt and available attribution without downloading external files. When routing between Threads, explicit selections travel without the old reply anchor. Group history can search quoted text and external attribution, and edits cannot restore quotes removed by a block.
+- `Queue`: Editing a queued message preserves its reply, attachments, handler output and neighboring messages in a combined turn. Update every participating instance before transferring queued work: `queue-handoff-v2` carries the editable boundaries and refuses incompatible peers.
+
 ## 0.70.0: Testing Architecture
 
 - `Slot rotation`: At full capacity, a new connection can reuse an eligible slot after durable local retirement without waiting for Telegram to delete the old Thread. An unconfirmed cleanup can leave an unbound tab but cannot block later connections. An interrupted attempt resumes without repeating deletion. Live instances, accepted work and uncertain custody remain protected.

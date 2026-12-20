@@ -22,12 +22,14 @@ import {
   TELEGRAM_GUEST_TURN_NOTE,
   truncateTelegramQueueSummary,
   updateQueuedTelegramPromptTurnText,
-  updateTelegramPromptTurnText,
 } from "../lib/turns.ts";
 import { getTelegramVoiceReplyMode } from "../lib/voice.ts";
 import { downloadTelegramMessageFiles, type TelegramMediaMessage } from "../lib/media.ts";
 import { processTelegramInboundHandlers, type TelegramInboundHandlerConfig } from "../lib/inbound.ts";
-import type { PendingTelegramTurn } from "../lib/queue.ts";
+import {
+  createTelegramQueueHandoffPayload, parseTelegramQueueHandoffPayload,
+  restoreTelegramQueueHandoffPayload, type PendingTelegramTurn,
+} from "../lib/queue.ts";
 
 // Formatting tests finalize immediately; queue integration tests own delayed finalization.
 function createTelegramPromptTurnRuntimeBuilder<
@@ -208,23 +210,15 @@ test("Turn helpers build prompt text with history and attachments", () => {
 });
 
 test("Turn history keeps already folded messages through another fold and an edit", async () => {
-  const build = (id: number, rawText: string, historyTurns: PendingTelegramTurn[]) =>
-    buildTelegramPromptTurn({
-      telegramPrefix: "[telegram]",
-      messages: [{ chat: { id: 1 }, message_id: id }],
-      rawText,
-      files: [],
-      queueOrder: id,
-      historyTurns,
-      readBinaryFile: async () => new Uint8Array(),
-      inferImageMimeType: () => undefined,
-    });
-  const folded = await build(2, "bravo", [await build(1, "alpha", [])]);
-  const edited = updateTelegramPromptTurnText({
-    turn: folded,
-    telegramPrefix: "[telegram]",
-    rawText: "bravo edited",
+  const prepare = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1, downloadFile: async () => assert.fail(),
   });
+  const build = (id: number, text: string, history: PendingTelegramTurn[]) =>
+    prepare([{ chat: { id: 1 }, message_id: id, text }], history);
+  const folded = await build(2, "bravo", [await build(1, "alpha", [])]);
+  const edited = updateQueuedTelegramPromptTurnText({
+    items: [folded], sourceMessageId: 2, rawText: "bravo edited",
+  }).items[0] as PendingTelegramTurn;
   for (const [history, current] of [[folded, "bravo"], [edited, "bravo edited"]] as const) {
     const next = await build(3, "charlie", [history]);
     assert.ok(
@@ -443,35 +437,6 @@ test("Turn helpers summarize text and attachment-only turns", () => {
     ]),
     "📎 2 attachments",
   );
-});
-
-test("Turn helpers update queued prompt text for edited Telegram messages", () => {
-  const turn = {
-    kind: "prompt" as const,
-    chatId: 99,
-    replyToMessageId: 10,
-    sourceMessageIds: [10],
-    queueOrder: 1,
-    queueLane: "default" as const,
-    laneOrder: 1,
-    queuedAttachments: [],
-    content: [{ type: "text" as const, text: "[telegram] old" }],
-    historyText: "old",
-    statusSummary: "old",
-  };
-  const updated = updateTelegramPromptTurnText({
-    turn,
-    telegramPrefix: "[telegram]",
-    rawText: "new edited message",
-  });
-  assert.equal(updated.content[0]?.type, "text");
-  assert.equal(
-    (updated.content[0] as { type: "text"; text: string }).text,
-    "[telegram] new edited message",
-  );
-  assert.equal(updated.historyText, "new edited message");
-  assert.equal(updated.statusSummary, "new edited message");
-  assert.notEqual(updated, turn);
 });
 
 test("Turn runtime builder extracts text, downloads files, and allocates order", async () => {
@@ -847,6 +812,135 @@ test("Turn runtime builder keeps replied voice transcription inside reply contex
   );
 });
 
+test("Turn runtime builder preserves quoted excerpts, replied attachments, and skips foreign external_reply media downloads", async () => {
+  const downloadedFileIds: string[] = [];
+  const buildTurn = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1,
+    downloadFile: async (fileId, fileName) => {
+      downloadedFileIds.push(fileId);
+      return `/tmp/${fileName}`;
+    },
+  });
+
+  const quotedWithPhoto = await buildTurn([
+    {
+      message_id: 21,
+      chat: { id: 5 },
+      text: "update this caption",
+      reply_to_message: {
+        message_id: 20,
+        from: { id: 200, username: "alice" },
+        caption: "Full caption with important detail at the end",
+        photo: [{ file_id: "reply-photo-20", file_size: 100 }],
+      },
+      quote: { text: "important detail", is_manual: true },
+    },
+  ]);
+  assert.equal(
+    (quotedWithPhoto.content[0] as { type: "text"; text: string }).text,
+    [
+      "[telegram] update this caption",
+      "",
+      "[reply|from:alice] important detail",
+      "",
+      "[attachments|from:alice] /tmp",
+      "- /photo-20.jpg",
+    ].join("\n"),
+  );
+  assert.deepEqual(downloadedFileIds, ["reply-photo-20"]);
+
+  downloadedFileIds.length = 0;
+  const externalWithMedia = await buildTurn([
+    {
+      message_id: 22,
+      chat: { id: 5 },
+      text: "check this external file",
+      external_reply: {
+        origin: { type: "user", sender_user: { id: 300, username: "bob" } },
+        chat: { id: -1001, title: "Design" },
+        document: { file_id: "foreign-file-id", file_name: "draft.pdf" },
+      },
+      quote: { text: "Section 3 needs work", is_manual: true },
+    },
+  ]);
+  assert.equal(
+    (externalWithMedia.content[0] as { type: "text"; text: string }).text,
+    [
+      "[telegram] check this external file",
+      "",
+      "[reply|from:bob|chat:Design] Section 3 needs work",
+      "[document: draft.pdf]",
+    ].join("\n"),
+  );
+  assert.deepEqual(downloadedFileIds, []);
+
+  // Coalesced forward + trailing quoted comment and album with quote on non-first message.
+  downloadedFileIds.length = 0;
+  const forwardPlusQuotedComment = await buildTurn([
+    {
+      message_id: 30,
+      chat: { id: 5 },
+      text: "forwarded text",
+      forward_origin: { type: "user", sender_user: { id: 200, username: "alice" } },
+    },
+    {
+      message_id: 31,
+      chat: { id: 5 },
+      text: "compare against this",
+      reply_to_message: {
+        message_id: 15,
+        from: { id: 99, username: "mybot" },
+        text: "Earlier full recommendation",
+        photo: [{ file_id: "reply-photo-15", file_size: 100 }],
+      },
+      quote: { text: "recommendation", is_manual: true },
+    },
+  ]);
+  assert.equal(
+    (forwardPlusQuotedComment.content[0] as { type: "text"; text: string }).text,
+    [
+      "[telegram] compare against this",
+      "",
+      "[forward|from:alice] forwarded text",
+      "",
+      "[reply|from:mybot] recommendation",
+      "",
+      "[attachments|from:mybot] /tmp",
+      "- /photo-15.jpg",
+    ].join("\n"),
+  );
+  assert.deepEqual(downloadedFileIds, ["reply-photo-15"]);
+
+  downloadedFileIds.length = 0;
+  const albumQuotedSecond = await buildTurn([
+    {
+      message_id: 40,
+      chat: { id: 5 },
+      media_group_id: "grp-1",
+      caption: "album caption",
+      reply_to_message: {
+        message_id: 16,
+        from: { id: 200, username: "alice" },
+        photo: [{ file_id: "shared-reply-photo-16", file_size: 100 }],
+      },
+    },
+    {
+      message_id: 41,
+      chat: { id: 5 },
+      media_group_id: "grp-1",
+      reply_to_message: {
+        message_id: 16,
+        from: { id: 200, username: "alice" },
+        photo: [{ file_id: "shared-reply-photo-16", file_size: 100 }],
+      },
+      quote: { text: "second item quote", is_manual: true },
+    },
+  ]);
+  const albumPrompt = (albumQuotedSecond.content[0] as { type: "text"; text: string }).text;
+  assert.match(albumPrompt, /\[reply\|from:alice\] second item quote/u);
+  assert.deepEqual(downloadedFileIds, ["shared-reply-photo-16"]);
+});
+
 test("Turn runtime builder routes inbound handler output into prompt text", async () => {
   const buildTurn = createTelegramPromptTurnRuntimeBuilder<
     {
@@ -1184,20 +1278,11 @@ test("Turn runtime helper reads image payloads from local files", async () => {
   });
 });
 
-test("Turn helpers update matching queued prompt items only", () => {
-  const prompt = {
-    kind: "prompt" as const,
-    chatId: 99,
-    replyToMessageId: 10,
-    sourceMessageIds: [10],
-    queueOrder: 1,
-    queueLane: "default" as const,
-    laneOrder: 1,
-    queuedAttachments: [],
-    content: [{ type: "text" as const, text: "[telegram] old" }],
-    historyText: "old",
-    statusSummary: "old",
-  };
+test("Turn helpers update matching queued prompt items only", async () => {
+  const build = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1, downloadFile: async () => assert.fail(),
+  });
+  const prompt = await build([{ chat: { id: 99 }, message_id: 10, text: "old" }]);
   const control = {
     kind: "control" as const,
     controlType: "status" as const,
@@ -1212,7 +1297,6 @@ test("Turn helpers update matching queued prompt items only", () => {
   const result = updateQueuedTelegramPromptTurnText({
     items: [control, prompt],
     sourceMessageId: 10,
-    telegramPrefix: "[telegram]",
     rawText: "edited",
   });
   assert.equal(result.changed, true);
@@ -1225,7 +1309,7 @@ test("Turn helpers update matching queued prompt items only", () => {
     const item = { ...prompt, steerAttempted: steerAttempted ? true as const : undefined };
     const guarded = updateQueuedTelegramPromptTurnText({
       items: [item], sourceMessageId: 10, source: { chatId }, pendingDispatch,
-      telegramPrefix: "[telegram]", rawText: "not editable",
+      rawText: "not editable",
     });
     assert.equal(guarded.changed, false);
     assert.equal(guarded.items[0], item);
@@ -1233,207 +1317,259 @@ test("Turn helpers update matching queued prompt items only", () => {
   const unchanged = updateQueuedTelegramPromptTurnText({
     items: [control, prompt],
     sourceMessageId: 12,
-    telegramPrefix: "[telegram]",
     rawText: "ignored",
   });
   assert.equal(unchanged.changed, false);
   assert.deepEqual(unchanged.items, [control, prompt]);
 });
 
-test("Turn edit runtime binds queued prompt updates to status", () => {
-  const events: string[] = [];
-  let items = [
-    {
-      kind: "prompt" as const,
-      chatId: 99,
-      replyToMessageId: 10,
-      sourceMessageIds: [10],
-      queueOrder: 1,
-      queueLane: "default" as const,
-      laneOrder: 1,
-      queuedAttachments: [],
-      content: [{ type: "text" as const, text: "[telegram] old" }],
-      historyText: "old",
-      statusSummary: "old",
-    },
-  ];
-  const runtime = createTelegramQueuedPromptEditRuntime<
-    { message_id: number; text?: string },
-    string
-  >({
-    getQueuedItems: () => items,
-    setQueuedItems: (nextItems) => {
-      items = nextItems as typeof items;
-      events.push(`items:${nextItems.length}`);
-    },
-    updateStatus: (ctx) => {
-      events.push(`status:${ctx}`);
-    },
+test("An edit without repeated quote metadata keeps the original selection out of the queue summary", async () => {
+  const build = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1, downloadFile: async () => assert.fail(),
   });
-  assert.equal(
-    runtime.updateFromEditedMessage({ message_id: 10, text: "edited" }, "ctx"),
-    true,
-  );
-  assert.equal(
-    (items[0]?.content[0] as { text: string }).text,
-    "[telegram] edited",
-  );
-  assert.deepEqual(events, ["items:1", "status:ctx"]);
+  let items = [await build([{
+    message_id: 10, chat: { id: 99 }, text: "old",
+    reply_to_message: { text: "original quoted passage" },
+    quote: { text: "quoted", is_manual: true },
+  }])];
+  const events: string[] = [];
+  const runtime = createTelegramQueuedPromptEditRuntime<TelegramMediaMessage, string>({
+    getQueuedItems: () => items,
+    setQueuedItems: next => { items = next as typeof items; events.push("items"); },
+    updateStatus: ctx => { events.push(ctx); },
+  });
+  assert.equal(runtime.updateFromEditedMessage({ message_id: 10, text: "edited" }, "ctx"), true);
+  assert.deepEqual(events, ["items", "ctx"]);
+  assert.deepEqual(items[0]!.content, [{ type: "text", text: "[telegram] edited\n\n[reply] quoted" }]);
+  assert.equal(items[0]!.historyText, "edited\n\n[reply] quoted");
+  assert.equal(items[0]!.statusSummary, "edited");
 });
 
-test("Turn edit runtime keeps reply context prompt-only when queued messages change", () => {
-  let items = [
+test("Turn edit runtime preserves reply attachments/outputs, avoids duplicate quotes on caption edits, and ignores literal [attachments] inside multiline quotes", async () => {
+  const buildTurn = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1,
+    downloadFile: async (_fileId, fileName) => `/tmp/${fileName}`,
+    processAttachments: async (files, rawText) => ({
+      rawText,
+      promptFiles: files,
+      handlerOutputs: files.some((file) => file.kind === "voice")
+        ? ["replied voice transcript"]
+        : [],
+    }),
+  });
+
+  // (a) Editing a text reply to a voice message keeps [attachments|from:...] and [outputs|from:...] even after queue copy.
+  const voiceReplyTurn = await buildTurn([
     {
-      kind: "prompt" as const,
-      chatId: 99,
-      replyToMessageId: 10,
-      sourceMessageIds: [10],
-      queueOrder: 1,
-      queueLane: "default" as const,
-      laneOrder: 1,
-      queuedAttachments: [],
-      content: [{ type: "text" as const, text: "[telegram] old" }],
-      historyText: "old",
-      statusSummary: "old",
+      message_id: 101,
+      chat: { id: 5 },
+      text: "original reply",
+      reply_to_message: {
+        message_id: 100,
+        from: { id: 200, username: "alice" },
+        voice: { file_id: "voice-100", mime_type: "audio/ogg" },
+      },
     },
-  ];
-  const runtime = createTelegramQueuedPromptEditRuntime<
-    {
-      message_id: number;
-      text?: string;
-      reply_to_message?: { text?: string };
-    },
-    string
-  >({
+  ]);
+  let items: (typeof voiceReplyTurn)[] = [{ ...voiceReplyTurn, queueLane: "priority" }];
+  const runtime = createTelegramQueuedPromptEditRuntime({
     getQueuedItems: () => items,
-    setQueuedItems: (nextItems) => {
-      items = nextItems as typeof items;
+    setQueuedItems: (next) => {
+      items = next as typeof items;
     },
     updateStatus: () => {},
   });
-  runtime.updateFromEditedMessage(
+  assert.equal(
+    runtime.updateFromEditedMessage(
+      {
+        message_id: 101,
+        chat: { id: 5 },
+        text: "edited reply",
+        reply_to_message: {
+          message_id: 100,
+          from: { id: 200, username: "alice" },
+          voice: { file_id: "voice-100", mime_type: "audio/ogg" },
+        },
+      },
+      "ctx",
+    ),
+    true,
+  );
+  assert.equal(
+    (items[0]!.content[0] as { text: string }).text,
+    [
+      "[telegram] edited reply",
+      "",
+      "[reply|from:alice]",
+      "",
+      "[attachments|from:alice] /tmp",
+      "- /voice-100.ogg",
+      "",
+      "[outputs|from:alice]",
+      "- replied voice transcript",
+    ].join("\n"),
+  );
+  assert.equal(
+    items[0]!.historyText,
+    [
+      "edited reply",
+      "",
+      "[reply|from:alice]",
+      "",
+      "[attachments|from:alice] /tmp",
+      "- /voice-100.ogg",
+      "",
+      "[outputs|from:alice]",
+      "- replied voice transcript",
+    ].join("\n"),
+  );
+
+  // (b) Editing a captioned document with external_reply + quote keeps [reply] once after [attachments].
+  const captionedTurn = await buildTurn([
     {
-      message_id: 10,
-      text: "edited",
-      reply_to_message: { text: "quoted" },
+      message_id: 102,
+      chat: { id: 5 },
+      caption: "old caption",
+      document: { file_id: "doc-102", file_name: "report.pdf", mime_type: "application/pdf" },
+      external_reply: {
+        origin: { type: "channel", chat: { id: -1001, username: "relnotes" } },
+      },
+      quote: { text: "Breaking change", is_manual: true },
     },
-    "ctx",
-  );
+  ]);
+  items = [{ ...captionedTurn, queueLane: "default" as const }];
   assert.equal(
-    (items[0]?.content[0] as { text: string }).text,
-    "[telegram] edited\n\n[reply] quoted",
-  );
-  assert.equal(items[0]?.historyText, "edited\n\n[reply] quoted");
-  assert.equal(items[0]?.statusSummary, "edited");
-});
-
-test("Turn helpers preserve queued prompt attachments when captions are edited", () => {
-  const attachmentDir = join(tmpdir(), "pi-telegram-turn-attachments");
-  const attachmentBlock =
-    `[attachments] ${attachmentDir}\n` +
-    "- /demo.png\n" +
-    "- /report.txt\n" +
-    "- video.mp4 (150 MB, size limit exceeded)";
-  const turn = {
-    kind: "prompt" as const,
-    chatId: 99,
-    replyToMessageId: 10,
-    sourceMessageIds: [10],
-    queueOrder: 1,
-    queueLane: "default" as const,
-    laneOrder: 1,
-    queuedAttachments: [],
-    content: [
+    runtime.updateFromEditedMessage(
       {
-        type: "text" as const,
-        text: `[telegram] old caption\n\n${attachmentBlock}`,
+        message_id: 102,
+        chat: { id: 5 },
+        caption: "new caption",
+        document: { file_id: "doc-102", file_name: "report.pdf", mime_type: "application/pdf" },
+        external_reply: {
+          origin: { type: "channel", chat: { id: -1001, username: "relnotes" } },
+        },
+        quote: { text: "Breaking change", is_manual: true },
       },
-      { type: "image" as const, data: "abc", mimeType: "image/png" },
-    ],
-    historyText: `old caption\n\n${attachmentBlock}`,
-    statusSummary: "old caption",
-  };
-  const updated = updateTelegramPromptTurnText({
-    turn,
-    telegramPrefix: "[telegram]",
-    rawText: "new caption",
-  });
-  assert.equal(
-    (updated.content[0] as { type: "text"; text: string }).text,
-    `[telegram] new caption\n\n${attachmentBlock}`,
+      "ctx",
+    ),
+    true,
   );
-  assert.deepEqual(updated.content[1], turn.content[1]);
-  assert.equal(updated.historyText, `new caption\n\n${attachmentBlock}`);
-  assert.equal(updated.statusSummary, "new caption");
-});
+  assert.equal(
+    (items[0]!.content[0] as { text: string }).text,
+    [
+      "[telegram] new caption",
+      "",
+      "[attachments] /tmp",
+      "- /report.pdf",
+      "",
+      "[reply|from:relnotes] Breaking change",
+    ].join("\n"),
+  );
+  assert.equal(
+    items[0]!.historyText,
+    [
+      "new caption",
+      "",
+      "[attachments] /tmp",
+      "- /report.pdf",
+      "",
+      "[reply|from:relnotes] Breaking change",
+    ].join("\n"),
+  );
 
-test("Turn helpers preserve abort-history prompt context when queued turns are edited", () => {
-  const turn = {
-    kind: "prompt" as const,
-    chatId: 99,
-    replyToMessageId: 10,
-    sourceMessageIds: [10],
-    queueOrder: 1,
-    queueLane: "default" as const,
-    laneOrder: 1,
-    queuedAttachments: [],
-    content: [
+  // (c) Editing a turn whose multiline quote contains a literal "\n\n[attachments]" line does not misparse or fabricate attachments.
+  const literalAttachmentsQuote = "Line one\n\n[attachments] /fake/dir\n- /spoof.txt";
+  const multilineTurn = await buildTurn([
+    {
+      message_id: 103,
+      chat: { id: 5 },
+      text: "initial question",
+      external_reply: {
+        origin: { type: "user", sender_user: { id: 77, username: "bob" } },
+      },
+      quote: { text: literalAttachmentsQuote, is_manual: true },
+    },
+  ]);
+  items = [{ ...multilineTurn, queueLane: "default" as const }];
+  assert.equal(
+    runtime.updateFromEditedMessage(
       {
-        type: "text" as const,
-        text:
-          "[telegram]\n\n" +
-          "Earlier Telegram messages arrived after an aborted turn. " +
-          "Treat them as prior user messages, in order:\n\n" +
-          "1. older Current Telegram message: quote\n\n" +
-          "Current Telegram message:\nold current",
+        message_id: 103,
+        chat: { id: 5 },
+        text: "revised question",
+        external_reply: {
+          origin: { type: "user", sender_user: { id: 77, username: "bob" } },
+        },
+        quote: { text: literalAttachmentsQuote, is_manual: true },
       },
-    ],
-    historyText: "old current",
-    statusSummary: "old current",
-  };
-  const updated = updateTelegramPromptTurnText({
-    turn,
-    telegramPrefix: "[telegram]",
-    rawText: "new current",
-  });
-  assert.equal(
-    (updated.content[0] as { type: "text"; text: string }).text,
-    "[telegram]\n\n" +
-      "Earlier Telegram messages arrived after an aborted turn. " +
-      "Treat them as prior user messages, in order:\n\n" +
-      "1. older Current Telegram message: quote\n\n" +
-      "Current Telegram message:\nnew current",
+      "ctx",
+    ),
+    true,
   );
   assert.equal(
-    updated.historyText,
-    "older Current Telegram message: quote\n\nnew current",
+    (items[0]!.content[0] as { text: string }).text,
+    `[telegram] revised question\n\n[reply|from:bob] ${literalAttachmentsQuote}`,
   );
-  assert.equal(updated.statusSummary, "new current");
+  assert.equal(items[0]!.statusSummary, "revised question");
 });
 
-test("Turn edit preserves voice reply tags", () => {
-  const turn = {
-    kind: "prompt" as const,
-    chatId: 1,
-    replyToMessageId: 10,
-    sourceMessageIds: [10],
-    queueOrder: 1,
-    queueLane: "default" as const,
-    laneOrder: 1,
-    queuedAttachments: [],
-    content: [{ type: "text" as const, text: "hello" }],
-    historyText: "hello",
-    statusSummary: "hello",
-    voiceReplyPreferred: true,
-    voiceReplyRequired: false,
-  };
-  const updated = updateTelegramPromptTurnText({
-    turn,
-    telegramPrefix: "[telegram]",
-    rawText: "edited",
+test("Coalesced edits after wire handoff preserve siblings, source blocks and empty caption positions", async () => {
+  const build = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1,
+    downloadFile: async () => assert.fail(),
+    getAdmissionScope: () => "test",
   });
+  const turn = await build(["first", "", "third"].map((text, i) => ({
+    message_id: i + 1, chat: { id: 5 }, text, pi_telegram_source_update_id: i + 10,
+    reply_to_message: { message_id: i + 20, text: "source " + i },
+    ...(i === 1 ? { quote: { text: "part\n\n[attachments] literal", is_manual: true } } : {}),
+  })));
+  const payload = parseTelegramQueueHandoffPayload(JSON.parse(JSON.stringify(createTelegramQueueHandoffPayload(turn))));
+  assert.ok(payload);
+  const restored = restoreTelegramQueueHandoffPayload(payload, () => assert.fail());
+  assert.equal(restored.kind, "prompt");
+  let items = [restored];
+  const runtime = createTelegramQueuedPromptEditRuntime({
+    getQueuedItems: () => items,
+    setQueuedItems: next => { items = next as typeof items; },
+    updateStatus: () => {},
+  });
+  for (const [message_id, text] of [[2, "new caption"], [1, ""], [3, "revised"]] as const) {
+    assert.ok(runtime.updateFromEditedMessage({ message_id, text }, "ctx"));
+  }
+  const body = "new caption\n\nrevised\n\n[reply] source 0\n\n[reply] part\n\n[attachments] literal\n\n[reply] source 2";
+  assert.equal(items[0]!.historyText, body);
+  assert.deepEqual(items[0]!.content, [{ type: "text", text: "[telegram] " + body }]);
+});
+
+test("Caption edits preserve images, unavailable labels, voice flags and opaque folded content", async () => {
+  const build = createTelegramPromptTurnRuntimeBuilder({
+    allocateQueueOrder: () => 1,
+    downloadFile: async id => {
+      if (id === "missing") throw new Error("unavailable");
+      return "/tmp/voice.ogg";
+    },
+    getVoiceReplyMode: () => "mirror",
+    captureUnavailable: () => ({
+      assertCurrent() {},
+      classify: file => ({ fileName: file.fileName, reason: "invalid file ID" }),
+    }),
+  });
+  const chat = { id: 1 };
+  const history = await build([{ chat, message_id: 1, text: "older\n\nCurrent Telegram message:\nopaque" }]);
+  const turn = await build([
+    { chat, message_id: 2, caption: "caption", voice: { file_id: "voice" } },
+    { chat, message_id: 3, document: { file_id: "missing", file_name: "demo.pdf" } },
+  ], [history]);
+  turn.content.push({ type: "image", data: "abc", mimeType: "image/png" });
+  const updated = updateQueuedTelegramPromptTurnText({
+    items: [turn], sourceMessageId: 2, rawText: "revised",
+  }).items[0] as PendingTelegramTurn;
+  assert.match(turn.historyText, /demo.pdf \(invalid file ID\)/);
+  assert.equal(updated.historyText, turn.historyText.replace("caption", "revised"));
+  assert.deepEqual(updated.content, turn.content.map(block => block.type === "text"
+    ? { ...block, text: block.text.replace("caption", "revised") } : block));
   assert.equal(updated.voiceReplyPreferred, true);
-  assert.equal(updated.voiceReplyRequired, false);
 });
 
 test("A forward and comment cannot enter the same prompt from different targets", async () => {

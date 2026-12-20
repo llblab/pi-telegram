@@ -33,21 +33,50 @@ export interface TelegramMessageUser {
     last_name?: string;
     username?: string;
 }
+interface TelegramOriginChat {
+    title?: string;
+    username?: string;
+    id?: number;
+}
 export interface TelegramMessageForwardOrigin {
     type?: string;
     sender_user?: TelegramMessageUser;
     sender_user_name?: string;
-    sender_chat?: {
-        title?: string;
-        username?: string;
-        id?: number;
-    };
-    chat?: {
-        title?: string;
-        username?: string;
-        id?: number;
-    };
+    sender_chat?: TelegramOriginChat;
+    chat?: TelegramOriginChat;
     author_signature?: string;
+}
+export interface TelegramTextQuote {
+    text?: string;
+    entities?: unknown[];
+    rich_texts?: unknown[];
+    position?: number;
+    is_manual?: boolean;
+}
+export interface TelegramExternalReplyInfo {
+    origin?: TelegramMessageForwardOrigin;
+    chat?: TelegramOriginChat;
+    message_id?: number;
+    photo?: TelegramPhotoSize[];
+    document?: TelegramDocument;
+    video?: TelegramVideo;
+    video_note?: TelegramVideoNote;
+    audio?: TelegramAudio;
+    voice?: TelegramVoice;
+    animation?: TelegramAnimation;
+    sticker?: TelegramSticker;
+    poll?: {
+        question?: string;
+    };
+    location?: unknown;
+    contact?: unknown;
+    venue?: {
+        title?: string;
+    };
+    checklist?: {
+        title?: string;
+    };
+    story?: unknown;
 }
 export interface TelegramReplyToMessage {
     message_id?: number;
@@ -66,6 +95,7 @@ export interface TelegramReplyToMessage {
 }
 export interface TelegramSticker {
     file_id: string;
+    emoji?: string;
     is_video?: boolean;
     is_animated?: boolean;
 }
@@ -84,6 +114,8 @@ export interface TelegramMediaMessage {
     caption?: string;
     rich_message?: TelegramRichMessage;
     reply_to_message?: TelegramReplyToMessage;
+    external_reply?: TelegramExternalReplyInfo;
+    quote?: TelegramTextQuote;
     media_group_id?: string;
     photo?: TelegramPhotoSize[];
     document?: TelegramDocument;
@@ -191,11 +223,22 @@ export interface DownloadTelegramMessageFilesDeps {
     downloadFile: (fileId: string, fileName: string, source?: TelegramAttachmentSource) => Promise<string>;
 }
 export declare function guessMediaType(path: string): string | undefined;
-export declare function extractTelegramMessageText(message: TelegramMediaMessage): string;
+export declare function extractTelegramMessageText(message: Pick<TelegramMediaMessage, "rich_message" | "text" | "caption">): string;
+/** An explicit selection travels as text, never as an old Thread's anchor or file source. */
+export declare function stripCrossTabTelegramReplyContext<TMessage extends object>(message: TMessage): TMessage;
+export declare function formatTelegramExternalReplyOrigin(externalReply: TelegramExternalReplyInfo | undefined, options?: {
+    formatUser?: (user: TelegramMessageUser | undefined) => string | undefined;
+}): {
+    from?: string;
+    chat?: string;
+};
 export declare function extractTelegramForwardContextText(message: TelegramMediaMessage, allowedUserId?: number): string;
-export declare function buildTelegramReplyContextBlock(message: TelegramMediaMessage, replyFiles?: Pick<DownloadedTelegramFile, "path">[], replyOutputs?: readonly string[], unavailable?: readonly UnavailableTelegramAttachment[]): string;
-export declare function extractTelegramMessagesText(messages: TelegramMediaMessage[]): string;
-export declare function extractTelegramMessagesPromptText(messages: TelegramMediaMessage[]): string;
+export declare function extractTelegramQuoteText(quote: TelegramTextQuote | undefined): string;
+export declare function buildTelegramReplyContextBlock(message: TelegramMediaMessage, replyFiles?: Pick<DownloadedTelegramFile, "path">[], replyOutputs?: readonly string[], options?: {
+    formatUser?: (user: TelegramMessageUser | undefined) => string | undefined;
+    includeEmptyReplyHeader?: boolean;
+    unavailable?: readonly UnavailableTelegramAttachment[];
+}): string;
 export declare function isTelegramForwardedMessage(message: Pick<TelegramMediaMessage, "forward_origin" | "forward_from" | "forward_sender_name">): boolean;
 export declare function extractFirstTelegramMessageText(messages: readonly TelegramMediaMessage[]): string;
 export declare function hasTelegramMessagesPromptContent(messages: TelegramMediaMessage[]): boolean;
@@ -342,3 +385,4 @@ export declare function appendTelegramAttachmentSection(text: string, files: Pic
 export declare function formatTelegramHistoryText(rawText: string, files: DownloadedTelegramFile[], handlerOutputs?: string[], unavailable?: readonly UnavailableTelegramAttachment[]): string;
 export declare function downloadTelegramMessageFiles(messages: TelegramMediaMessage[], deps: DownloadTelegramMessageFilesDeps, onFailure?: (file: TelegramFileInfo, error: unknown, exhausted: boolean) => boolean | "retry"): Promise<DownloadedTelegramMessageFile[]>;
 export declare function collectTelegramFileInfos(messages: TelegramMediaMessage[]): TelegramFileInfo[];
+export {};

@@ -11,6 +11,12 @@ import {
   TELEGRAM_GROUP_HISTORY_TOOL_NAME,
   type TelegramProfileAccessConfig,
 } from "./config.ts";
+import {
+  extractTelegramQuoteText,
+  formatTelegramExternalReplyOrigin,
+  type TelegramExternalReplyInfo,
+  type TelegramTextQuote,
+} from "./media.ts";
 import type { ExtensionAPI } from "./pi.ts";
 
 export const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_MESSAGES = 512;
@@ -126,6 +132,8 @@ export interface TelegramGroupHistoryMessageLike extends TelegramGroupMessageAdd
     message_id?: number;
     from?: { id?: number; is_bot?: boolean; username?: string };
   };
+  external_reply?: TelegramExternalReplyInfo;
+  quote?: TelegramTextQuote;
   photo?: unknown;
   voice?: unknown;
   video_note?: unknown;
@@ -146,6 +154,8 @@ export interface TelegramGroupHistoryEntry {
   senderLabel: string;
   isBot?: boolean;
   replyToMessageId?: number;
+  externalReplyFrom?: string;
+  quotedText?: string;
   text: string;
   edited?: boolean;
 }
@@ -192,6 +202,7 @@ export interface TelegramGroupHistoryBuffer {
 interface StoredHistoryEntry extends TelegramGroupHistoryEntry {
   editDate?: number;
   updateId?: number;
+  quotedSenderId?: number;
 }
 
 interface TelegramGroupHistoryBucket {
@@ -283,11 +294,18 @@ export function extractTelegramGroupHistoryContent(
   return combined ? truncateHistoryText(combined) : undefined;
 }
 
+function withoutQuote(entry: StoredHistoryEntry): StoredHistoryEntry {
+  const { quotedText: _text, externalReplyFrom: _from, quotedSenderId: _sender, ...rest } = entry;
+  return rest;
+}
+
 function estimateEntryBytes(entry: TelegramGroupHistoryEntry): number {
   return (
     TELEGRAM_GROUP_HISTORY_ENTRY_OVERHEAD_BYTES +
     Buffer.byteLength(entry.text, "utf8") +
-    Buffer.byteLength(entry.senderLabel, "utf8")
+    Buffer.byteLength(entry.senderLabel, "utf8") +
+    (entry.quotedText ? Buffer.byteLength(entry.quotedText, "utf8") : 0) +
+    (entry.externalReplyFrom ? Buffer.byteLength(entry.externalReplyFrom, "utf8") : 0)
   );
 }
 
@@ -364,11 +382,26 @@ export function createTelegramGroupHistoryBuffer(options?: {
         continue;
       }
       if (denied.size) {
-        bucket.entries = bucket.entries.filter(entry => {
-          if (entry.senderId === undefined || !denied.has(entry.senderId)) return true;
-          bucket.bytes -= estimateEntryBytes(entry);
-          return false;
-        });
+        const retained: StoredHistoryEntry[] = [];
+        for (const entry of bucket.entries) {
+          if (entry.senderId !== undefined && denied.has(entry.senderId)) {
+            bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(entry));
+            continue;
+          }
+          if (
+            entry.quotedSenderId !== undefined &&
+            denied.has(entry.quotedSenderId) &&
+            (entry.quotedText !== undefined || entry.externalReplyFrom !== undefined)
+          ) {
+            bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(entry));
+            const redacted = withoutQuote(entry);
+            bucket.bytes += estimateEntryBytes(redacted);
+            retained.push(redacted);
+            continue;
+          }
+          retained.push(entry);
+        }
+        bucket.entries = retained;
       }
       pruneBucket(bucket, time, caps);
       if (!bucket.entries.length) buckets.delete(key);
@@ -380,6 +413,7 @@ export function createTelegramGroupHistoryBuffer(options?: {
     entry: StoredHistoryEntry,
     nowMs: number,
     caps: { maxMessages: number; maxAgeMs: number; maxBytes: number },
+    quotedAuthorDenied = false,
   ): void => {
     const existingIndex = bucket.entries.findIndex(
       (item) => item.messageId === entry.messageId,
@@ -397,8 +431,10 @@ export function createTelegramGroupHistoryBuffer(options?: {
         } else if (previous.editDate !== undefined && entry.editDate === undefined) return;
       }
       bucket.bytes = Math.max(0, bucket.bytes - estimateEntryBytes(previous));
+      // Edits replace the message body, not the original reply source. In
+      // particular an edit without author metadata cannot revive a purged quote.
       const updated: StoredHistoryEntry = {
-        ...previous,
+        ...(quotedAuthorDenied ? withoutQuote(previous) : previous),
         editDate: entry.editDate ?? previous.editDate,
         updateId: entry.updateId ?? previous.updateId,
         text: entry.text,
@@ -477,6 +513,35 @@ export function createTelegramGroupHistoryBuffer(options?: {
         Number.isSafeInteger(message.reply_to_message.message_id)
           ? message.reply_to_message.message_id
           : undefined;
+      const rawQuotedSenderId =
+        message.reply_to_message?.from?.id ??
+        message.external_reply?.origin?.sender_user?.id;
+      const quotedSenderId =
+        typeof rawQuotedSenderId === "number" &&
+        Number.isSafeInteger(rawQuotedSenderId)
+          ? rawQuotedSenderId
+          : undefined;
+      const quotedAuthorDenied =
+        quotedSenderId !== undefined &&
+        (access?.denyUsers?.some((entry) => entry.userId === quotedSenderId) ??
+          false);
+      const quotedText = quotedAuthorDenied
+        ? undefined
+        : extractTelegramQuoteText(message.quote) || undefined;
+      const externalOrigin =
+        !quotedAuthorDenied &&
+        replyToMessageId === undefined &&
+        message.external_reply
+          ? formatTelegramExternalReplyOrigin(message.external_reply, {
+              formatUser: (user) =>
+                user ? formatHistorySenderLabel(user) : undefined,
+            })
+          : undefined;
+      const externalReplyFrom = externalOrigin?.from
+        ? externalOrigin.chat
+          ? `${externalOrigin.from} (${externalOrigin.chat})`
+          : externalOrigin.from
+        : externalOrigin?.chat;
       upsertEntry(
         bucket,
         {
@@ -486,6 +551,13 @@ export function createTelegramGroupHistoryBuffer(options?: {
           senderLabel: formatHistorySenderLabel(message.from),
           ...(message.from?.is_bot ? { isBot: true } : {}),
           ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
+          ...(externalReplyFrom ? { externalReplyFrom } : {}),
+          ...(quotedText ? { quotedText } : {}),
+          ...(!quotedAuthorDenied &&
+          quotedSenderId !== undefined &&
+          (quotedText !== undefined || externalReplyFrom !== undefined)
+            ? { quotedSenderId }
+            : {}),
           text: content,
           ...(input.edited ? {
             edited: true,
@@ -495,6 +567,7 @@ export function createTelegramGroupHistoryBuffer(options?: {
         },
         currentMs,
         caps,
+        quotedAuthorDenied,
       );
       return true;
     },
@@ -538,7 +611,9 @@ export function createTelegramGroupHistoryBuffer(options?: {
         if (
           queryText &&
           !entry.text.toLowerCase().includes(queryText) &&
-          !entry.senderLabel.toLowerCase().includes(queryText)
+          !entry.senderLabel.toLowerCase().includes(queryText) &&
+          !(entry.quotedText?.toLowerCase().includes(queryText) ?? false) &&
+          !(entry.externalReplyFrom?.toLowerCase().includes(queryText) ?? false)
         ) {
           return false;
         }
@@ -555,7 +630,7 @@ export function createTelegramGroupHistoryBuffer(options?: {
       return {
         chatId: input.chatId,
         ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
-        entries: entries.map(({ editDate: _date, updateId: _id, ...entry }) => entry),
+        entries: entries.map(({ editDate: _date, updateId: _id, quotedSenderId: _quotedSenderId, ...entry }) => entry),
         truncated,
         bufferSinceMs: bucket?.entries[0]?.timestampMs ?? null,
         privacyModeMayHideMessages,
@@ -713,7 +788,7 @@ export function registerTelegramGroupHistoryTool(
       ),
       query: Type.Optional(
         Type.String({
-          description: "Optional case-insensitive substring filter over message text and sender labels.",
+          description: "Optional case-insensitive substring filter over message text, sender labels, quoted text, and external reply attribution.",
         }),
       ),
     }),

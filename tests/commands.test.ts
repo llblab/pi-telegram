@@ -2866,7 +2866,9 @@ for (const surface of ["held", "selected"] as const) for (const name of ["contin
       expectedText = fault === "template-slash" ? "/stop quoted argument" : "Use quoted argument; tail; quoted argument tail";
     writeFileSync(template.path, `---\ndescription: fixture\n---\n${fault === "template-slash" ? "/stop $1" : "Use $1; $2; $@"}`, "utf8");
     const target = { chatId: 7, threadId: 42 }, originals = { update_id: 100, message: { ...f.message, message_thread_id: fault === "same-target" ? 42 : 10,
-      text: name === "continue" ? "/continue@fixture ignored args" : '/selected_template@fixture "quoted argument" tail', reply_to_message: { message_id: 2, text: "captured old reply" } } };
+      text: name === "continue" ? "/continue@fixture ignored args" : '/selected_template@fixture "quoted argument" tail',
+      reply_to_message: { message_id: 2, text: "captured old reply" },
+      quote: { text: "captured quote", is_manual: true } } };
     let item: Queue.PendingTelegramTurn | undefined, selectedOriginal: typeof f.message | undefined;
     f.deps.assertExecutionCurrent = assertTelegramUpdateExecutionCurrent;
     f.deps.enqueueContinueTurn = async () => assert.fail("Held continue cannot fall back to ordinary command admission");
@@ -2885,6 +2887,8 @@ for (const surface of ["held", "selected"] as const) for (const name of ["contin
       item = name === "continue" ? { ...turn, queueLane: "control", laneOrder: 1, statusSummary: "continue" } : turn;
       store.setQueuedItems([...store.getQueuedItems(), item]);
       assert.equal(item.replyToMessageId, fault === "same-target" ? 11 : 0);
+      assert.equal(Reflect.get(message, "reply_to_message") !== undefined, fault === "same-target");
+      assert.deepEqual(Reflect.get(message, "quote"), originals.message.quote);
       if (fault === "bad-receipt") item.admissionReceipts![0]!.sourceUpdateIds = [101];
       admission.report(item.admissionReceipts ?? []);
       if (fault === "recipient-after") recipientCurrent = false;

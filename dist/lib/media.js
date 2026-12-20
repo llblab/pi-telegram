@@ -6,7 +6,7 @@
 import { basename, dirname } from "node:path";
 import * as Machine from "./machine.js";
 const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
-const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 1000;
+const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 4096;
 const ATTACHMENT_MIME = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/u;
 function attachmentString(value, max) {
     return typeof value === "string" && value.length > 0 && value.length <= max && !!value.trim() && value.isWellFormed() &&
@@ -86,7 +86,8 @@ function extractTelegramRichText(value) {
     if (typeof value === "string")
         return value;
     if (Array.isArray(value)) {
-        return joinRichTextParts(value.map(extractTelegramRichText));
+        // Inline arrays may have significant whitespace even at nested boundaries.
+        return value.map(extractTelegramRichText).join("");
     }
     if (typeof value !== "object" || value === null)
         return "";
@@ -104,9 +105,10 @@ function extractTelegramRichText(value) {
 function extractTelegramRichBlockText(block) {
     if (typeof block !== "object" || block === null)
         return "";
-    const directText = extractTelegramRichText(getObjectField(block, "text"));
+    const directText = extractTelegramRichText(block);
+    const credit = extractTelegramRichText(getObjectField(block, "credit"));
     if (directText)
-        return directText;
+        return credit ? `${directText}\n${credit}` : directText;
     const summary = extractTelegramRichText(getObjectField(block, "summary"));
     const nestedBlocks = extractTelegramRichMessageBlocksText(getObjectField(block, "blocks"));
     const items = getObjectField(block, "items");
@@ -133,7 +135,7 @@ function extractTelegramRichBlockText(block) {
             .join("\n")
         : "";
     const caption = extractTelegramRichText(getObjectField(block, "caption"));
-    return joinRichTextParts([summary, nestedBlocks, itemText, cellText, caption], "\n");
+    return joinRichTextParts([summary, nestedBlocks, itemText, cellText, caption, credit], "\n");
 }
 function extractTelegramRichMessageBlocksText(blocks) {
     if (!Array.isArray(blocks))
@@ -149,10 +151,64 @@ export function extractTelegramMessageText(message) {
         message.caption ||
         "").trim();
 }
+function sliceUtf16Safe(text, maxUnits) {
+    if (text.length <= maxUnits)
+        return text;
+    let end = maxUnits;
+    if (end > 0) {
+        const code = text.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff)
+            end -= 1;
+    }
+    return text.slice(0, end);
+}
 function truncateTelegramReplyContextText(text) {
     if (text.length <= TELEGRAM_REPLY_CONTEXT_MAX_LENGTH)
         return text;
-    return `${text.slice(0, TELEGRAM_REPLY_CONTEXT_MAX_LENGTH).trimEnd()}…`;
+    return `${sliceUtf16Safe(text, TELEGRAM_REPLY_CONTEXT_MAX_LENGTH).trimEnd()}…`;
+}
+function formatTelegramMediaSummaryLabel(value, maxLength = 120) {
+    if (typeof value !== "string")
+        return undefined;
+    const normalized = value
+        .replace(/[\[\]\r\n]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    if (!normalized)
+        return undefined;
+    if (normalized.length <= maxLength)
+        return normalized;
+    return `${sliceUtf16Safe(normalized, maxLength).trimEnd()}…`;
+}
+function isSyntheticForumTopicReply(reply) {
+    const record = reply;
+    return (record.forum_topic_created !== undefined ||
+        record.forum_topic_closed !== undefined ||
+        record.forum_topic_reopened !== undefined);
+}
+/** An explicit selection travels as text, never as an old Thread's anchor or file source. */
+export function stripCrossTabTelegramReplyContext(message) {
+    const { reply_to_message: reply, external_reply: external, quote } = message;
+    if (external)
+        return { ...message, reply_to_message: undefined };
+    const selected = quote?.is_manual === true && extractTelegramQuoteText(quote);
+    return {
+        ...message,
+        reply_to_message: undefined,
+        quote: selected ? quote : undefined,
+        ...(selected && reply?.from
+            ? { external_reply: { origin: { type: "user", sender_user: reply.from } } }
+            : {}),
+    };
+}
+function formatTelegramContextAttributeValue(value) {
+    if (!value)
+        return undefined;
+    const normalized = value
+        .replace(/[\]\n\r|]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    return normalized || undefined;
 }
 function formatTelegramUser(user) {
     if (!user)
@@ -167,19 +223,68 @@ function formatTelegramUser(user) {
         .trim();
     return name || undefined;
 }
-function formatTelegramForwardOriginIdentifier(message) {
-    const origin = message.forward_origin;
-    const user = origin?.sender_user ?? message.forward_from;
-    if (user?.username)
-        return user.username;
-    if (typeof user?.id === "number")
-        return String(user.id);
-    const chat = origin?.sender_chat ?? origin?.chat;
-    if (chat?.username)
-        return chat.username;
-    if (typeof chat?.id === "number")
+function formatTelegramOriginChat(chat, preferTitle = false) {
+    if (!chat)
+        return undefined;
+    if (typeof chat.username === "string" && chat.username.trim()) {
+        return chat.username.trim();
+    }
+    if (preferTitle && typeof chat.title === "string" && chat.title.trim()) {
+        return chat.title.trim();
+    }
+    if (typeof chat.id === "number")
         return String(chat.id);
-    return origin?.sender_user_name ?? message.forward_sender_name;
+    if (typeof chat.title === "string" && chat.title.trim()) {
+        return chat.title.trim();
+    }
+    return undefined;
+}
+function formatTelegramOriginIdentifier(origin, options) {
+    const formatUser = options?.formatUser ?? formatTelegramUser;
+    const user = origin?.sender_user ?? options?.fallbackUser;
+    const formattedUser = formatUser(user);
+    if (formattedUser)
+        return formattedUser;
+    const chat = formatTelegramOriginChat(origin?.sender_chat ?? origin?.chat, options?.preferChatTitle);
+    if (chat)
+        return chat;
+    const senderName = origin?.sender_user_name?.trim() || options?.fallbackSenderName?.trim();
+    if (senderName)
+        return senderName;
+    return origin?.author_signature?.trim() || undefined;
+}
+function formatTelegramForwardOriginIdentifier(message) {
+    return formatTelegramOriginIdentifier(message.forward_origin, {
+        fallbackUser: message.forward_from,
+        fallbackSenderName: message.forward_sender_name,
+    });
+}
+export function formatTelegramExternalReplyOrigin(externalReply, options) {
+    if (!externalReply)
+        return {};
+    const origin = externalReply.origin;
+    const originFrom = formatTelegramContextAttributeValue(formatTelegramOriginIdentifier(origin, {
+        preferChatTitle: true,
+        formatUser: options?.formatUser,
+    }));
+    const originChat = origin?.sender_chat ?? origin?.chat;
+    const containerChat = externalReply.chat;
+    const originChatLabel = formatTelegramContextAttributeValue(formatTelegramOriginChat(originChat, true));
+    const containerLabel = formatTelegramContextAttributeValue(formatTelegramOriginChat(containerChat, true));
+    if (!originFrom) {
+        return containerLabel ? { from: containerLabel } : {};
+    }
+    const sameChat = originChat !== undefined &&
+        containerChat !== undefined &&
+        (typeof originChat.id === "number" && typeof containerChat.id === "number"
+            ? originChat.id === containerChat.id
+            : originChatLabel !== undefined &&
+                containerLabel !== undefined &&
+                originChatLabel.toLowerCase() === containerLabel.toLowerCase());
+    return {
+        from: originFrom,
+        ...(containerLabel && !sameChat ? { chat: containerLabel } : {}),
+    };
 }
 export function extractTelegramForwardContextText(message, allowedUserId) {
     const originUser = message.forward_origin?.sender_user ?? message.forward_from;
@@ -189,42 +294,99 @@ export function extractTelegramForwardContextText(message, allowedUserId) {
         return "";
     return `from: ${origin}`;
 }
-function extractTelegramReplyContextText(message) {
-    const quoted = (extractTelegramRichMessageText(message.reply_to_message?.rich_message) ||
-        message.reply_to_message?.text ||
-        message.reply_to_message?.caption ||
-        "").trim();
-    return quoted ? truncateTelegramReplyContextText(quoted) : "";
+export function extractTelegramQuoteText(quote) {
+    if (!quote)
+        return "";
+    // Top-level Rich texts are separate selections (paragraphs, cells, etc.).
+    // Position is approximate; the excerpt itself is authoritative.
+    const rich = Array.isArray(quote.rich_texts)
+        ? quote.rich_texts.map(extractTelegramRichText).join("\n")
+        : "";
+    const text = rich || (typeof quote.text === "string" ? quote.text : "");
+    return quote.is_manual === true ? text : truncateTelegramReplyContextText(text.trim());
 }
-export function buildTelegramReplyContextBlock(message, replyFiles = [], replyOutputs = [], unavailable = []) {
-    const from = formatTelegramUser(message.reply_to_message?.from);
-    const header = from ? `[reply|from:${from}]` : "[reply]";
+function extractTelegramReplyContextText(message) {
+    const { quote, reply_to_message: reply } = message;
+    const selection = extractTelegramQuoteText(quote);
+    if (selection && quote?.is_manual === true)
+        return selection;
+    const original = reply && extractTelegramMessageText(reply);
+    return original ? truncateTelegramReplyContextText(original) : selection;
+}
+function summarizeTelegramExternalReplyMedia(externalReply) {
+    if (!externalReply)
+        return "";
+    const labels = [];
+    if (Array.isArray(externalReply.photo) && externalReply.photo.length > 0) {
+        labels.push("[photo]");
+    }
+    if (externalReply.voice)
+        labels.push("[voice]");
+    if (externalReply.video_note)
+        labels.push("[video_note]");
+    if (externalReply.video)
+        labels.push("[video]");
+    if (externalReply.audio)
+        labels.push("[audio]");
+    if (externalReply.animation) {
+        labels.push("[animation]");
+    }
+    else if (externalReply.document) {
+        const fileName = formatTelegramMediaSummaryLabel(externalReply.document.file_name);
+        labels.push(fileName ? `[document: ${fileName}]` : "[document]");
+    }
+    if (externalReply.sticker) {
+        const emoji = formatTelegramMediaSummaryLabel(externalReply.sticker.emoji, 16);
+        labels.push(emoji ? `[sticker ${emoji}]` : "[sticker]");
+    }
+    if (externalReply.poll) {
+        const question = formatTelegramMediaSummaryLabel(externalReply.poll.question);
+        labels.push(question ? `[poll: ${question}]` : "[poll]");
+    }
+    if (externalReply.checklist) {
+        const title = formatTelegramMediaSummaryLabel(externalReply.checklist.title);
+        labels.push(title ? `[checklist: ${title}]` : "[checklist]");
+    }
+    if (externalReply.venue) {
+        const title = formatTelegramMediaSummaryLabel(externalReply.venue.title);
+        labels.push(title ? `[venue: ${title}]` : "[venue]");
+    }
+    else if (externalReply.location) {
+        labels.push("[location]");
+    }
+    if (externalReply.contact)
+        labels.push("[contact]");
+    if (externalReply.story)
+        labels.push("[story]");
+    return labels.join(" ");
+}
+export function buildTelegramReplyContextBlock(message, replyFiles = [], replyOutputs = [], options) {
+    const formatUser = options?.formatUser ?? formatTelegramUser;
+    const externalOrigin = !message.reply_to_message && message.external_reply
+        ? formatTelegramExternalReplyOrigin(message.external_reply, {
+            formatUser,
+        })
+        : undefined;
+    const from = message.reply_to_message
+        ? formatTelegramContextAttributeValue(formatUser(message.reply_to_message.from))
+        : externalOrigin?.from;
     const text = extractTelegramReplyContextText(message);
-    const replyBlock = text ? `${header} ${text}` : header;
-    const sections = [appendTelegramAttachmentSection(replyBlock, replyFiles, { from, unavailable })];
+    const media = !message.reply_to_message && summarizeTelegramExternalReplyMedia(message.external_reply);
+    const attributionOnly = externalOrigin?.from ||
+        (options?.includeEmptyReplyHeader && message.reply_to_message &&
+            !isSyntheticForumTopicReply(message.reply_to_message));
+    if (!text && !media && !attributionOnly && !replyFiles.length &&
+        !options?.unavailable?.length && !replyOutputs.length)
+        return "";
+    const chat = externalOrigin?.chat;
+    const header = `[reply${from ? `|from:${from}` : ""}${chat ? `|chat:${chat}` : ""}]`;
+    const body = [text, media].filter(Boolean).join("\n");
+    const sections = [appendTelegramAttachmentSection(body ? `${header} ${body}` : header, replyFiles, { from, unavailable: options?.unavailable })];
     if (replyOutputs.length > 0) {
         const outputHeader = `[outputs${from ? `|from:${from}` : ""}]`;
         sections.push(`${outputHeader}\n${replyOutputs.map((output) => `- ${output}`).join("\n")}`);
     }
-    if (text || replyFiles.length || unavailable.length || replyOutputs.length) {
-        return sections.join("\n\n");
-    }
-    return "";
-}
-function appendTelegramReplyContext(text, replyContext) {
-    if (!replyContext)
-        return text;
-    return text ? `${text}\n\n${replyContext}` : `_\n\n${replyContext}`;
-}
-export function extractTelegramMessagesText(messages) {
-    return messages.map(extractTelegramMessageText).filter(Boolean).join("\n\n");
-}
-export function extractTelegramMessagesPromptText(messages) {
-    const text = extractTelegramMessagesText(messages);
-    const firstMessage = messages[0];
-    if (!firstMessage)
-        return text;
-    return appendTelegramReplyContext(text, buildTelegramReplyContextBlock(firstMessage));
+    return sections.join("\n\n");
 }
 export function isTelegramForwardedMessage(message) {
     return message.forward_origin !== undefined || message.forward_from !== undefined || typeof message.forward_sender_name === "string";

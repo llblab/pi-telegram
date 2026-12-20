@@ -41,6 +41,7 @@ import {
   getTelegramBusRegistrationCompatibility,
   getTelegramBusSocketPath,
   hasTelegramBusCapability,
+  TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
   hasTelegramBusSteerQueueHandoffCapability,
   hasTelegramBusLiveConnectionEvictionCapability,
   supportsTelegramBusLiveConnectionEviction,
@@ -5071,8 +5072,11 @@ export function createTelegramBusForwardedUpdateReceiverRuntime<TContext>(
             result: receipt,
           };
         }
-        if (envelope.payload.queueLane === "steer" &&
-            ![deps.getLocalProtocol?.(), deps.getLeaderProtocol?.()].every(hasTelegramBusSteerQueueHandoffCapability)) {
+        const peers = [deps.getLocalProtocol?.(), deps.getLeaderProtocol?.()];
+        if (!peers.every(peer => hasTelegramBusCapability(peer, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF))) {
+          throw new Error("Telegram queue handoff capability was not negotiated.");
+        }
+        if (envelope.payload.queueLane === "steer" && !peers.every(hasTelegramBusSteerQueueHandoffCapability)) {
           throw new Error("Steer queue handoff capability was not negotiated.");
         }
         if (!deps.handleQueueHandoff) {

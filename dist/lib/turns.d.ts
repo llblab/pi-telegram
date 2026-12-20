@@ -51,12 +51,6 @@ export declare function buildTelegramTurnPrompt(options: {
     groupTurn?: boolean;
     allowedUserTurn?: boolean;
 }): string;
-export declare function updateTelegramPromptTurnText(options: {
-    turn: PendingTelegramTurn;
-    telegramPrefix: string;
-    rawText: string;
-    statusText?: string;
-}): PendingTelegramTurn;
 export declare function updateQueuedTelegramPromptTurnText<TContext = unknown>(options: {
     items: TelegramQueueItem<TContext>[];
     sourceMessageId: number | undefined;
@@ -66,9 +60,7 @@ export declare function updateQueuedTelegramPromptTurnText<TContext = unknown>(o
         senderId?: number;
     };
     pendingDispatch?: boolean;
-    telegramPrefix: string;
     rawText: string;
-    statusText?: string;
 }): {
     items: TelegramQueueItem<TContext>[];
     changed: boolean;
@@ -86,6 +78,7 @@ export declare function createTelegramQueuedPromptEditRuntime<TMessage extends T
 export interface BuildTelegramPromptTurnOptions {
     telegramPrefix: string;
     messages: TelegramTurnMessage[];
+    editSources?: NonNullable<PendingTelegramTurn["textEdit"]>["parts"];
     historyTurns?: PendingTelegramTurn[];
     queueOrder: number;
     rawText: string;

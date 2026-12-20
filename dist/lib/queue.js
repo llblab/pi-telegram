@@ -64,6 +64,41 @@ function parseQueuePayloadReceipt(value, kind) {
             : {}),
     };
 }
+// Check offsets against both projections before a handoff can transfer editability.
+function validTextEdit(edit, ids, content, history) {
+    const block = content[0];
+    if (!isQueuePayloadRecord(edit) || block?.type !== "text" ||
+        typeof edit.folded !== "boolean" || typeof edit.emptySummary !== "string" ||
+        !Array.isArray(edit.parts) || !edit.parts.length || edit.parts.length > ids.length ||
+        typeof edit.promptStart !== "number" || typeof edit.historyStart !== "number" ||
+        !Number.isSafeInteger(edit.promptStart) || edit.promptStart < 0 || edit.promptStart > block.text.length ||
+        !Number.isSafeInteger(edit.historyStart) || edit.historyStart < 0 || edit.historyStart > history.length)
+        return false;
+    let previous = -1;
+    let length = 0;
+    for (const part of edit.parts) {
+        if (!Array.isArray(part) || part.length !== 2 || !Number.isSafeInteger(part[0]) || part[0] <= 0 ||
+            !Number.isSafeInteger(part[1]) || part[1] < 0)
+            return false;
+        previous = ids.indexOf(part[0], previous + 1);
+        if (previous < 0)
+            return false;
+        if (part[1]) {
+            if (length && !history.startsWith("\n\n", edit.historyStart + length))
+                return false;
+            length += (length ? 2 : 0) + part[1];
+            if (edit.historyStart + length > history.length)
+                return false;
+        }
+    }
+    const boundary = (text, end) => end === text.length || text.startsWith("\n\n", end);
+    const body = history.slice(edit.historyStart, edit.historyStart + length);
+    const separator = !length ? "" : edit.folded ? "\n" : body.startsWith("\n") ? "" : " ";
+    return (length > 0 || history.startsWith("(no text)", edit.historyStart)) &&
+        boundary(history, edit.historyStart + (length || "(no text)".length)) &&
+        block.text.startsWith(separator + body, edit.promptStart) &&
+        boundary(block.text, edit.promptStart + separator.length + length);
+}
 /** Data decoder shared by authenticated IPC and cold storage; decoding grants no admission. */
 export function parseTelegramQueueHandoffPayload(value) {
     if (!isQueuePayloadRecord(value) ||
@@ -149,6 +184,7 @@ export function parseTelegramQueueHandoffPayload(value) {
                         typeof content.mimeType !== "string"
                     : true)) ||
         typeof value.historyText !== "string" ||
+        (value.textEdit !== undefined && !validTextEdit(value.textEdit, value.sourceMessageIds, value.content, value.historyText)) ||
         (value.priorityEmoji !== undefined &&
             typeof value.priorityEmoji !== "string") ||
         (value.reactionSuppressionEmoji !== undefined &&
@@ -162,6 +198,7 @@ export function parseTelegramQueueHandoffPayload(value) {
         kind: "prompt",
         ...base,
         sourceMessageIds: value.sourceMessageIds,
+        ...(value.textEdit !== undefined ? { textEdit: value.textEdit } : {}),
         queuedAttachments: value.queuedAttachments,
         content: value.content,
         historyText: value.historyText,
@@ -484,6 +521,10 @@ export function createTelegramQueueHandoffPayload(item, options = {}) {
     if (item.queueLane === "steer" && (item.guestQueryId !== undefined || item.guestInlineMessageId !== undefined)) {
         throw new Error("Guest prompts cannot use Steer queue transfer.");
     }
+    if (item.kind === "prompt" && item.textEdit !== undefined &&
+        !validTextEdit(item.textEdit, item.sourceMessageIds, item.content, item.historyText)) {
+        throw new Error("Invalid Telegram text edit ranges.");
+    }
     if (item.queueLane === "steer" && options.steerSupported !== true) {
         throw new Error("Steer queue transfer requires compatible lane support.");
     }
@@ -519,6 +560,7 @@ export function createTelegramQueueHandoffPayload(item, options = {}) {
         kind: item.kind,
         ...base,
         sourceMessageIds: item.sourceMessageIds,
+        ...(item.textEdit ? { textEdit: item.textEdit } : {}),
         queuedAttachments: item.queuedAttachments,
         content: item.content,
         historyText: item.historyText,
