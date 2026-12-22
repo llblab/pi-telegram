@@ -272,7 +272,10 @@ export interface TelegramConfigStore {
     hasBotToken: () => boolean;
     getAllowedUserId: () => number | undefined;
     getLegacyPollingCursor: () => number | undefined;
-    removeLegacyPollingCursor: () => void;
+    captureLegacyPollingCursor: (expected: number) => {
+        withCursor: (publish: () => void) => void;
+        remove: (confirm: () => void) => Promise<void>;
+    };
     getInboundHandlers: () => TelegramInboundHandlerConfig[] | undefined;
     getAttachmentHandlers: () => TelegramInboundHandlerConfig[] | undefined;
     getOutboundHandlers: () => TelegramOutboundHandlerConfig[] | undefined;

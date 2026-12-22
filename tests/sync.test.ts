@@ -25,7 +25,9 @@ import {
   markTelegramSyncSliceSuspect,
   recoverStaleTelegramTopicApiError,
   settleStaleTelegramTopicExecutionFailure,
+  createTelegramStaleTopicApiErrorRecoveryRuntime,
 } from "../lib/sync.ts";
+import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
 import { TelegramApiStaleTargetError, TelegramApiCommitUnknownError } from "../lib/telegram-api.ts";
 import {
   createTelegramWorkspaceAdmissionLedger,
@@ -242,6 +244,85 @@ test("Stale target recovery obeys exact retained-fence scope before mutation", a
     }
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+for (const mode of ["stale", "multipart", "unaddressed", "unrelated", "server"] as const)
+test(`Stale proxy and worker preserve exact journal disposition under busy State (${mode})`, async t => {
+  const { withTelegramRuntimeStateTransaction } = await import("../lib/locks.ts");
+  const { readTelegramSyncBlockTotals } = await import("../lib/loop-lag.ts");
+  const { createTelegramBusLeaderApiProxy } = await import("../lib/bus-leader.ts");
+  const { createTelegramUpdateAdmissionWorkerRuntime } = await import("../lib/updates.ts");
+  const { createTelegramUpdateJournalStore, createTelegramUpdateJournalBotIdentity } = await import("../lib/journal.ts");
+  const { createTelegramApiClient, setTelegramApiHttpsFetchForTesting } = await import("../lib/telegram-api.ts");
+  const { setTestFetch } = await import("./fixtures/shared.ts");
+  const dir = await mkdtemp(join(tmpdir(), "stale-state-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { admission } = delayedWorkspaceAdmission(dir, () => {}, "default", "123:test", () => false);
+  const target = { chatId: 7, threadId: 42 };
+  const store = createTopicStore([{ target, status: "active" }]);
+  const phases: unknown[] = [], executed: number[] = [], completed: number[] = [];
+  const deps = { topicTargetStore: store, getWorkspaceAdmission: () => admission,
+    getSyncState: createUnknownTelegramSyncState, setSyncState() {},
+    recordEvent(_category: string, _error: unknown, details?: Record<string, unknown>) { phases.push(details?.phase); } };
+  const recover = createTelegramStaleTopicApiErrorRecoveryRuntime(deps);
+  const waits = () => readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
+  const before = waits();
+  const busy = <T>(run: () => T) => withTelegramRuntimeStateTransaction(join(dir, "admission-state.json"), run);
+  let requests = 0, original: unknown, propagated: unknown;
+  const status = mode === "server" ? 503 : 400;
+  const description = mode === "unrelated" ? "Bad Request: message is too long" : "Bad Request: message thread not found";
+  const respond = async () => {
+    requests++;
+    return Response.json({ ok: false, error_code: status, description }, { status });
+  };
+  t.after(setTestFetch(respond));
+  t.after(setTelegramApiHttpsFetchForTesting(respond));
+  const client = createTelegramApiClient(() => "123:test");
+  const proxy = createTelegramBusLeaderApiProxy({
+    call: client.call, callMultipart: client.callMultipart, async downloadFile() { assert.fail("Unexpected download"); },
+    recoverStaleTargetError(body, error) { original = error; return busy(() => recover(body, error)); },
+  });
+  const path = join(dir, "journal.json");
+  const open = () => createTelegramUpdateJournalStore({ path, profileName: "default",
+    botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "123:test" }) });
+  const journal = open();
+  const worker = createTelegramUpdateAdmissionWorkerRuntime({
+    journal, hasAuthority: () => true, isContextCurrent: () => true, getJournalBindingKey: () => "fixture",
+    async defaultHandle(update) {
+      executed.push(update.update_id);
+      if (update.update_id !== 1) return;
+      const body = { chat_id: "7", ...(mode === "unaddressed" ? {} : { message_thread_id: "42" }) };
+      if (mode === "multipart") await proxy("callMultipart", ["sendDocument", body, "document", path, "test.json", { maxAttempts: 1 }]);
+      else await proxy("call", ["sendMessage", { ...body, text: "test" }, { maxAttempts: 1 }]);
+    },
+    settleTerminalExecutionFailure(error) {
+      propagated = error;
+      return busy(() => settleStaleTelegramTopicExecutionFailure(error, deps));
+    },
+    onUpdateCompleted(id) { completed.push(id); },
+    // A second signal is not a retry deadline; leave nonterminal work scheduled.
+    getNowMs: () => 1000, scheduleRetry: () => 1, cancelRetry() {},
+  });
+  try {
+    worker.start("ctx"); await worker.waitForDrain();
+    journal.appendBatch([1, 2].map(update_id => ({ update_id, message: { message_id: update_id, chat: { id: 7 }, text: "work" } })));
+    worker.signal(); await worker.waitForDrain();
+    worker.signal(); await worker.waitForDrain();
+    const terminal = mode === "stale" || mode === "multipart";
+    assert.equal(requests, 1);
+    assert.ok(original instanceof Error);
+    if (mode === "server") assert.ok(original instanceof TelegramApiCommitUnknownError);
+    else assert.ok(original.message.includes(description));
+    assert.equal(propagated, original);
+    assert.deepEqual(executed, [1, 2]);
+    assert.deepEqual(completed, terminal ? [1, 2] : [2]);
+    assert.deepEqual(open().read().entries.map(e => [e.updateId, e.state]), terminal ? [] : [[1, "retry-wait"]]);
+    assert.equal(waits(), before);
+    assert.deepEqual(phases, terminal ? ["stale-target-recovery-failed", "stale-target-recovery-failed"] : []);
+    assert.equal(store.records[0]?.status, "active");
+    assert.equal(store.persisted, false);
+    assert.deepEqual(admission.read().leases, []);
+  } finally { await worker.stop(); }
 });
 
 test("Telegram sync terminally settles authenticated stale evidence after leader recovery", async () => {
@@ -1589,6 +1670,37 @@ test("Topic lifecycle sync does not delete unknown created topics during provisi
   assert.equal(events[0]?.phase, "topic-lifecycle-provisioning-skip");
 });
 
+for (const loss of ["none", "acquire", "gate", "release"] as const) {
+  test(`Topic lifecycle preserves its original epoch across State and local waits (${loss})`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-telegram-sync-wait-"));
+    try {
+      let epoch = 1, writes = 0;
+      const { admission, attempts } = delayedWorkspaceAdmission(dir, phase => {
+        if (phase === loss) epoch++;
+      });
+      const runtime = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => admission });
+      const store = createTelegramTopicTargetStore({ path: join(dir, "targets.json") });
+      const handler = createTelegramObservedTopicLifecycleSyncHandler({
+        topicTargetStore: store, isBusEnabled: () => false, callApi: async () => { throw new Error("unexpected API"); },
+        getCurrentLeaderEpoch: () => epoch, assertExecutionCurrent() {}, runWorkspaceOperation: runtime.run,
+        getSyncState: createUnknownTelegramSyncState, setSyncState() { writes++; },
+      });
+      const pending = handler({ kind: "closed", target: { chatId: 7, threadId: 42 }, message: {} });
+      if (loss === "gate") await runtime.runExclusive(async () => {
+        const deadline = performance.now() + 1000;
+        while (!admission.read().leases.length && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 2));
+        assert.equal(admission.read().leases.length, 1);
+        epoch++;
+      });
+      if (loss === "none") await pending;
+      else await assert.rejects(pending, /ownership/u);
+      assert.equal(writes, loss === "none" || loss === "release" ? 2 : 0);
+      assert.equal(attempts(), loss === "acquire" ? 2 : 4);
+      assert.deepEqual(admission.read().leases, []);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+}
+
 test("Observed topic lifecycle stops before state or store mutation behind retained fences", async () => {
   for (const phase of ["fenced", "deletion-issued"] as const) {
     const dir = await mkdtemp(join(tmpdir(), "pi-telegram-lifecycle-admission-"));
@@ -1677,7 +1789,8 @@ test("Preserved leader quit requires unchanged authority, completed suspension a
     let suspended = false;
     let armed = false;
     let loads = 0;
-    const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "admission.json"),
+    const ledger = race === "none" ? delayedWorkspaceAdmission(dir, () => {}).admission :
+      createTelegramWorkspaceAdmissionLedger({ path: join(dir, "admission.json"),
       profileKey: "default", owner: { processId: process.pid, processBirthId: `${process.pid}:leader-quit` },
       getProcessLiveness: () => "alive" });
     const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => ledger });
@@ -1747,8 +1860,13 @@ test("Preserved leader quit requires unchanged authority, completed suspension a
   }
 });
 
-test("Thread disconnect assembly distinguishes manual stop from restart suspension", async () => {
+test("Thread disconnect assembly distinguishes manual stop from restart suspension", async (t) => {
   const events: string[] = [];
+  const dir = await mkdtemp(join(tmpdir(), "pt-disconnect-wait-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let generation = 1, follower = 1;
+  let epoch: number | undefined = 1;
+  let delayed = delayedWorkspaceAdmission(dir, () => {});
   const assembly = createTelegramThreadDisconnectAssembly({
     instanceId: "runtime:1",
     getCurrentThreadRecord: () => undefined,
@@ -1774,15 +1892,39 @@ test("Thread disconnect assembly distinguishes manual stop from restart suspensi
       events.push("suspend");
     },
     recordRuntimeEvent: () => {},
-    runWorkspaceOperation,
+    getFollowerGeneration: () => follower,
+    getCurrentLeaderEpoch: () => epoch,
+    captureStopPolling() {
+      const expected = generation;
+      return { isCurrent: () => generation === expected, async stop() {
+        assert.equal(generation, expected);
+        generation++;
+        events.push("captured-stop");
+        return "stopped";
+      } };
+    },
+    runWorkspaceOperation: createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => delayed.admission }).run,
   });
 
   assert.equal(await assembly.disconnect(), "stopped");
+  assert.equal(delayed.attempts(), 4);
+  delayed = delayedWorkspaceAdmission(dir, () => {});
   assert.equal(
     await assembly.cleanupForSessionRestart(),
     "Telegram bridge suspended for session restart.",
   );
-  assert.deepEqual(events, ["stop", "suspend"]);
+  assert.equal(delayed.attempts(), 4);
+  delayed = delayedWorkspaceAdmission(dir, () => { generation++; });
+  await assert.rejects(assembly.cleanupForSessionRestart(), /superseded/);
+  assert.equal(delayed.attempts(), 2);
+  assert.deepEqual(delayed.admission.read().leases, []);
+  delayed = delayedWorkspaceAdmission(dir, () => { follower++; });
+  await assert.rejects(assembly.disconnect(), /superseded/);
+  assert.equal(delayed.attempts(), 2);
+  delayed = delayedWorkspaceAdmission(dir, () => { epoch = undefined; });
+  assert.match(await assembly.disconnect(), /cleanup was not confirmed/);
+  assert.equal(delayed.attempts(), 2);
+  assert.deepEqual(events, ["captured-stop", "suspend", "captured-stop"]);
 });
 
 test("Thread disconnect and restart cleanup stop before mutation behind every retained fence phase", async () => {

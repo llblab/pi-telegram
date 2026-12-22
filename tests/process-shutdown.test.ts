@@ -247,7 +247,7 @@ async function createPiPrintFixtureExtension(tempDir: string): Promise<string> {
       `  pi.on("session_shutdown", () => { traceProcessStage("session-shutdown"); });\n` +
       `  const agentDir = process.env.PI_CODING_AGENT_DIR;\n` +
       `  if (process.env.PI_TELEGRAM_TEST_LOCK_MODE === "owner" && agentDir) {\n` +
-      `    const ownersDir = join(agentDir, "tmp", "pi-telegram");\n` +
+      `    const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");\n` +
       `    mkdirSync(ownersDir, { recursive: true });\n` +
       `    writeFileSync(join(ownersDir, "state.json"), JSON.stringify({ version: 2, profiles: { default: { transport: { pid: process.pid } } } }) + "\\n", { mode: 0o600 });\n` +
       `  }\n` +
@@ -319,7 +319,7 @@ async function createPiPrintAgentDir(
     JSON.stringify(config, null, "\t") + "\n",
     "utf8",
   );
-  const ownersDir = join(agentDir, "tmp", "pi-telegram");
+  const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");
   await mkdir(ownersDir, { recursive: true });
   await writeFile(
     join(ownersDir, "state.json"),
@@ -517,7 +517,7 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
     const markerPath = process.env.PI_TELEGRAM_TEST_METHOD_MARKER;
     const stopPath = process.env.PI_TELEGRAM_TEST_STOP_PATH;
     const cwd = "/repo/parent-owner";
-    const ownersDir = join(agentDir, "tmp", "pi-telegram");
+    const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");
     mkdirSync(ownersDir, { recursive: true });
     writeFileSync(
       join(ownersDir, "state.json"),
@@ -1000,7 +1000,7 @@ test("Extension session shutdown lets an active polling owner process exit", asy
       JSON.stringify({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0 }) + "\\n",
       "utf8",
     );
-    const ownersDir = join(agentDir, "tmp", "pi-telegram");
+    const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");
     await mkdir(ownersDir, { recursive: true });
     await writeFile(
       join(ownersDir, "state.json"),
@@ -1008,15 +1008,19 @@ test("Extension session shutdown lets an active polling owner process exit", asy
       { encoding: "utf8", mode: 0o600 },
     );
 
+    ${processProbePrelude("child")}
+    const polling = Promise.withResolvers();
+    let aborted = false;
     globalThis.fetch = async (input, init = {}) => {
       const method = String(input).split("/").at(-1);
       if (method === "deleteWebhook") {
         return { json: async () => ({ ok: true, result: true }) };
       }
       if (method === "getUpdates") {
+        polling.resolve();
         const signal = init.signal;
         return new Promise((_, reject) => {
-          const abort = () => reject(new DOMException("stop", "AbortError"));
+          const abort = () => { aborted = true; reject(new DOMException("stop", "AbortError")); };
           if (signal?.aborted) {
             abort();
             return;
@@ -1058,10 +1062,20 @@ test("Extension session shutdown lets an active polling owner process exit", asy
       abort: () => {},
     };
     await handlers.get("session_start")?.({}, ctx);
-    await new Promise((resolve) => setImmediate(resolve));
-    await handlers.get("session_shutdown")?.({}, ctx);
-    await rm(agentDir, { recursive: true, force: true });
-  `);
+    const deadline = setTimeout(() => polling.reject(new Error("No active poll before shutdown")), 5000);
+    try {
+      await polling.promise;
+      if (aborted) throw new Error("Poll already aborted before shutdown");
+      await handlers.get("session_shutdown")?.({}, ctx);
+      if (!aborted) throw new Error("Shutdown did not abort the active poll");
+    } finally {
+      clearTimeout(deadline);
+      await rm(agentDir, { recursive: true, force: true });
+    }
+    traceProcessStage("event-loop-drained");
+  `, { exitTimeoutMs: 3000 });
+
+  assert.match(result.stderr, /"stage":"event-loop-drained"/);
 
   assert.equal(result.code, 0, result.stderr);
   assert.equal(result.signal, null, result.stderr);

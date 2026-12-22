@@ -2760,10 +2760,6 @@ test("Command handler target runtime binds command targets into command handling
       calls.push(`rename:${name}`);
       return { ok: true, threadName: name };
     },
-    resetCurrentThreadName: async () => {
-      calls.push("reset-name");
-      return { ok: true, threadName: "A" };
-    },
     openThreadNameDialog: async () => {
       calls.push("name-dialog");
     },
@@ -2834,8 +2830,8 @@ test("Command handler target runtime binds command targets into command handling
     "show:ctx",
     "rename:Navigator",
     "reply:<b>✅ Thread display name saved as <i>Navigator</i>.</b>",
-    "reset-name",
-    "reply:<b>✅ Automatic Thread display name restored as <i>A</i>.</b>",
+    "rename:A",
+    "reply:<b>✅ Thread display name saved as <i>A</i>.</b>",
     "name-dialog",
     "show:ctx",
     "reply:<b>🚫 Confirmation delivery is unavailable.</b>",
@@ -2856,7 +2852,7 @@ for (const surface of ["held", "selected"] as const) for (const name of ["contin
     const f = createFencedCommandTargetFixture(), dir = mkdtempSync(join(tmpdir(), "pi-held-continue-")), path = join(dir, "journal.json");
     const identity = { instanceId: "recipient", processId: process.pid, processBirthId: `${process.pid}:held-continue`, sessionGeneration: 1 };
     const binding = createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => undefined, getBotToken: () => "fixture", getBotId: () => undefined,
-      getJournalPath: () => path, getQueueRuntimeIdentity: () => identity, withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) })()!;
+      getJournalPath: () => path, getQueueRuntimeIdentity: () => identity, withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) })()!;
     const journal = binding.journal, store = Queue.createTelegramQueueStore<typeof f.ctx>();
     const neighbor: Queue.PendingTelegramTurn = { kind: "prompt", chatId: 7, queueOrder: 1, replyToMessageId: 1, target: { chatId: 7, threadId: 10 },
       queueLane: "default", laneOrder: 1, statusSummary: "old work", historyText: "old work", sourceMessageIds: [1], content: [], queuedAttachments: [] };
@@ -2936,8 +2932,11 @@ for (const surface of ["held", "selected"] as const) for (const name of ["contin
         return queue;
       };
     }
+    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof f.ctx>({
+      resolveBinding: () => binding, createWorker: () => worker,
+    });
     try {
-      worker.start(f.ctx); await worker.waitForDrain();
+      await lifecycle.onSessionStart(f.ctx); await worker.waitForDrain();
       const held = surface === "held" ? worker.prepareLiveInput!(f.ctx, [100])! : undefined;
       journal.appendBatch([originals]); worker.signal(); await worker.waitForDrain();
       if (held) assert.ok(held.confirmSaved());
@@ -2980,6 +2979,16 @@ for (const surface of ["held", "selected"] as const) for (const name of ["contin
         assert.deepEqual(item.target, { chatId: 7, threadId: 42 }); assert.equal(item.queueLane, name === "continue" ? "control" : "default");
         assert.equal(item.historyText, name === "continue" ? "continue" : expectedText);
         assert.equal(settlement.isItemReady(item), ready);
+        if (fault === "current") {
+          const receipt = item.admissionReceipts![0]!;
+          const expectedOwner = lifecycle.getQueueReceiptOwner(receipt)!;
+          assert.deepEqual(expectedOwner, publicationOwner);
+          assert.throws(() => lifecycle.offerQueueReceiptHandoff({ ...receipt, expectedOwner,
+            recipientOwner: { ...identity, instanceId: "peer", processId: process.pid + 1, processBirthId: "peer-birth" },
+            handoffToken: "z".repeat(32), isCurrent: () => true }), /handoff authority/);
+          assert.equal(journal.read().entries[0]?.queueHandoff, undefined);
+          assert.ok(settlement.isItemReady(item), "Only ordinary transfer is excluded, not local scoped settlement");
+        }
       }
       if (fault === "worker-stopped") {
         await worker.stop();
@@ -3008,7 +3017,7 @@ for (const surface of ["held", "selected"] as const) for (const name of ["contin
       if (completed) assert.deepEqual(plan.inspectCompletion(), expectedSource);
       const retained = journal.read().entries.find(entry => entry.updateId === 100);
       if (retained && fault !== "source-changed") assert.deepEqual(retained.update, originals);
-    } finally { await worker.stop(); rmSync(dir, { recursive: true, force: true }); }
+    } finally { await lifecycle.onSessionShutdown(); rmSync(dir, { recursive: true, force: true }); }
   });
 }
 
@@ -3441,13 +3450,13 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
       await lifecycle.onSessionStart(f.ctx); await worker.waitForDrain();
       try {
         const refusal = ["no-owner", "no-native", "wrong-command", "plan-refused", "plan-throw"].includes(mode);
-        if (refusal) { assert.throws(() => peer.save(envelope, f.ctx, () => true)); assert.equal(appends, ["plan-refused", "plan-throw"].includes(mode) ? 1 : 0);
-          if (prepares) { assert.throws(() => peer.save(envelope, f.ctx, () => true)); assert.equal(prepares, 1); }
+        if (refusal) { await assert.rejects(() => peer.save(envelope, f.ctx, () => true)); assert.equal(appends, ["plan-refused", "plan-throw"].includes(mode) ? 1 : 0);
+          if (prepares) { await assert.rejects(() => peer.save(envelope, f.ctx, () => true)); assert.equal(prepares, 1); }
           assert.equal(defaults, 0); assert.equal(menus, 0); assert.equal(applications, 0); return; }
-        const saved = peer.save(envelope, f.ctx, () => true); assert.deepEqual(saved.selectedCommand, fields.selectedCommand);
+        const saved = await peer.save(envelope, f.ctx, () => true); assert.deepEqual(saved.selectedCommand, fields.selectedCommand);
         assert.ok(saved.preparedSource); assert.deepEqual(saved.preparedSource, plan!.source);
         apply.preparedSource = { ...saved.preparedSource }; release.preparedSource = { ...saved.preparedSource };
-        if (mode === "save-retry") assert.deepEqual(peer.save(envelope, f.ctx, () => true), saved);
+        if (mode === "save-retry") assert.deepEqual(await peer.save(envelope, f.ctx, () => true), saved);
         assert.equal(prepares, 1); assert.equal(getters, 1); assert.equal(appends, 1); assert.equal(menus, 0); assert.equal(defaults, 0);
         const before = readFileSync(options.path, "utf8");
         if (mode === "proof-wrong") apply.preparedSource!.sourceSha256 = "f".repeat(64);
@@ -3813,7 +3822,10 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
           if (rootPlan) { const execute = rootPlan.execute; rootPlan.execute = async () => { completed++; return execute(); }; }
           return rootPlan;
         } };
-        const rootAdmission = { prepareLiveInput: worker.prepareLiveInput!, appendBatch: journal.appendBatch, getJournalBindingKey: () => binding };
+        const rootAdmission = { prepareLiveInput: worker.prepareLiveInput!, getJournalBindingKey: () => binding,
+          async appendLiveInput(updates: Parameters<typeof journal.appendBatch>[0], current: () => boolean) {
+            journal.appendBatch(updates, undefined, current);
+          } };
         const peer = rootMode ? createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => rootAdmission, applyTarget: targetOwner!,
           getCommandOwner(input, ctx) {
             rootGetters++;
@@ -3828,7 +3840,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
           } }) : undefined;
         const rootFields = { requestId: "root-status", recipientInstanceId: "old", recipientRegistrationGeneration: "registration", recipientSessionId: "session",
           recipientBindingKey: binding, operationId: "restore", selectedCommand: { name: "start" as const, target: { ...workspace.request.target } }, sentAtMs: 1000 };
-        const saved = peer?.save({ ...rootFields, kind: "leader.prepareLiveRebind", updates: [{ update_id: 100, message: {
+        const saved = await peer?.save({ ...rootFields, kind: "leader.prepareLiveRebind", updates: [{ update_id: 100, message: {
           message_id: 100, message_thread_id: 10, text: "/start", from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } } }] }, f.ctx, () => true);
         const afterSave = rootMode ? readFileSync(sourceOptions.path, "utf8") : undefined;
         if (rootMode) { assert.ok(rootPlan); source = saved!.preparedSource; assert.deepEqual(source, rootPlan.source); assert.equal(rootPreparations, 1);
@@ -4571,78 +4583,71 @@ test("Selected explicit name refuses dialogs, groups, other leaves and missing m
   const f = createFencedCommandTargetFixture();
   const admission = { assertSourceCurrent() { assert.fail("No source"); }, assertRecipientCurrent() { assert.fail("No recipient"); }, reportCompleted() { assert.fail("No report"); } };
   f.deps.renameCurrentThread = async () => ({ ok: true });
-  f.deps.resetCurrentThreadName = async () => ({ ok: true });
   const handler = createTelegramCommandHandlerTargetRuntime(f.deps), command = { name: "name", args: "Navigator" };
   for (const name of ["help", "status", "continue", "extension"]) assert.equal(handler.prepareSelectedNameCommand({ ...command, name }, [f.message], f.ctx, admission), undefined);
   for (const args of ["", "   "]) assert.equal(handler.prepareSelectedNameCommand({ ...command, args }, [f.message], f.ctx, admission), undefined);
   for (const messages of [[], [f.message, f.message]]) assert.equal(handler.prepareSelectedNameCommand(command, messages, f.ctx, admission), undefined);
   assert.equal(createTelegramCommandHandlerTargetRuntime({ ...f.deps, renameCurrentThread: undefined }).prepareSelectedNameCommand(command, [f.message], f.ctx, admission), undefined);
-  assert.equal(createTelegramCommandHandlerTargetRuntime({ ...f.deps, resetCurrentThreadName: undefined }).prepareSelectedNameCommand({ ...command, args: "A" }, [f.message], f.ctx, admission), undefined);
   assert.deepEqual(f.effects, []);
 });
 
-for (const kind of ["rename", "reset"] as const) {
-  for (const mode of ["current", "failed-result", "source-entry", "recipient-entry", "source-result", "recipient-result", "owner-throw", "report-refused", "report-lost", "report-recipient-loss", "reply-loss", "captured"] as const) {
-    test(`Selected explicit name completes the exact owner result before independent reply (${kind}/${mode})`, async () => {
-      const f = createFencedCommandTargetFixture(), owner = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
-      let source = mode !== "source-entry", recipient = mode !== "recipient-entry", reports = 0, mutations = 0, sends = 0;
-      const assertRecipientCurrent = () => { if (!recipient) throw new Error("Recipient revoked"); };
-      const effect = async (target: { chatId: number; threadId?: number }, options?: { assertAuthority?: () => void }) => {
-        options?.assertAuthority?.();
-        assert.deepEqual(target, { chatId: 7, threadId: 41, replyToMessageId: 11 });
-        assert.equal(typeof options?.assertAuthority, "function", "Mutation must receive exact semantic authority");
-        mutations++; target.threadId = 99;
-        await owner.promise;
-        options?.assertAuthority?.();
-        if (mode === "owner-throw") throw new Error("Owner result lost");
-        return mode === "failed-result" ? { ok: false, message: "Not saved" } : { ok: true, threadName: "Confirmed" };
-      };
-      f.deps.renameCurrentThread = async (target, name, options) => { assert.equal(name, "Navigator"); return effect(target, options); };
-      f.deps.resetCurrentThreadName = effect;
-      f.deps.sendTextReply = async (chat, anchor, text, options) => {
-        assert.deepEqual([chat, anchor, options?.target?.threadId], [7, 11, 41]);
-        assert.equal(options?.assertAuthority, assertRecipientCurrent);
-        assert.equal(options?.parseMode, "HTML");
-        assert.equal(text, mode === "failed-result" ? "<b>⚠️ Not saved</b>" : kind === "rename"
-          ? "<b>✅ Thread display name saved as <i>Confirmed</i>.</b>" : "<b>✅ Automatic Thread display name restored as <i>Confirmed</i>.</b>");
-        assert.equal(reports, 1); sends++;
-        await reply.promise; options?.assertAuthority?.();
-      };
-      const admission = {
-        assertSourceCurrent() { if (!source) throw new Error("Source revoked"); }, assertRecipientCurrent,
-        reportCompleted() {
-          reports++; source = false; f.revoke();
-          if (mode === "report-lost") throw new Error("Report lost");
-          if (mode === "report-recipient-loss") recipient = false;
-          return mode !== "report-refused";
-        },
-      };
-      const command = { name: "name", args: kind === "rename" ? " Navigator " : " A " };
-      const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedNameCommand(command, [f.message], f.ctx, admission)!;
-      if (mode === "captured") {
-        command.args = "Changed"; f.message.chat.id = 99; f.message.message_id = 99; f.message.message_thread_id = 99;
-        f.deps.renameCurrentThread = async () => assert.fail("No replaced rename");
-        f.deps.resetCurrentThreadName = async () => assert.fail("No replaced reset");
-        f.deps.sendTextReply = async () => assert.fail("No replaced reply");
-        admission.reportCompleted = () => assert.fail("No replaced report");
-      }
-      const result = dispatch();
-      const success = ["current", "failed-result", "captured"].includes(mode);
-      const observed = success ? result.then(value => assert.equal(value, true)) : assert.rejects(result, /revoked|lost|refused/);
-      assert.equal(reports, 0, "Held mutation is not semantic completion");
-      if (mode === "source-result") source = false;
-      if (mode === "recipient-result") recipient = false;
-      owner.resolve(); await new Promise<void>(resolve => setImmediate(resolve));
-      const completed = !["source-entry", "recipient-entry", "source-result", "recipient-result", "owner-throw"].includes(mode);
-      assert.equal(reports, completed ? 1 : 0);
-      assert.equal(mutations, ["source-entry", "recipient-entry"].includes(mode) ? 0 : 1);
-      assert.equal(sends, success || mode === "reply-loss" ? 1 : 0);
-      if (mode === "reply-loss") { recipient = false; admission.assertRecipientCurrent = () => {}; }
-      reply.resolve(); await observed;
-      if (!["source-entry", "recipient-entry"].includes(mode)) assert.equal(await dispatch(), false, "Issued owner/report/reply cannot repeat");
-      assert.deepEqual(f.effects, [], "Naming cannot touch queue/abort/fold/dispatch semantics");
-    });
-  }
+for (const mode of ["current", "failed-result", "source-entry", "recipient-entry", "source-result", "recipient-result", "owner-throw", "report-refused", "report-lost", "report-recipient-loss", "reply-loss", "captured"] as const) {
+  test(`Selected explicit name completes the exact owner result before independent reply (rename/${mode})`, async () => {
+    const f = createFencedCommandTargetFixture(), owner = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
+    let source = mode !== "source-entry", recipient = mode !== "recipient-entry", reports = 0, mutations = 0, sends = 0;
+    const assertRecipientCurrent = () => { if (!recipient) throw new Error("Recipient revoked"); };
+    const effect = async (target: { chatId: number; threadId?: number }, options?: { assertAuthority?: () => void }) => {
+      options?.assertAuthority?.();
+      assert.deepEqual(target, { chatId: 7, threadId: 41, replyToMessageId: 11 });
+      assert.equal(typeof options?.assertAuthority, "function", "Mutation must receive exact semantic authority");
+      mutations++; target.threadId = 99;
+      await owner.promise;
+      options?.assertAuthority?.();
+      if (mode === "owner-throw") throw new Error("Owner result lost");
+      return mode === "failed-result" ? { ok: false, message: "Not saved" } : { ok: true, threadName: "Confirmed" };
+    };
+    f.deps.renameCurrentThread = async (target, name, options) => { assert.equal(name, "T"); return effect(target, options); };
+    f.deps.sendTextReply = async (chat, anchor, text, options) => {
+      assert.deepEqual([chat, anchor, options?.target?.threadId], [7, 11, 41]);
+      assert.equal(options?.assertAuthority, assertRecipientCurrent);
+      assert.equal(options?.parseMode, "HTML");
+      assert.equal(text, mode === "failed-result" ? "<b>⚠️ Not saved</b>" : "<b>✅ Thread display name saved as <i>Confirmed</i>.</b>");
+      assert.equal(reports, 1); sends++;
+      await reply.promise; options?.assertAuthority?.();
+    };
+    const admission = {
+      assertSourceCurrent() { if (!source) throw new Error("Source revoked"); }, assertRecipientCurrent,
+      reportCompleted() {
+        reports++; source = false; f.revoke();
+        if (mode === "report-lost") throw new Error("Report lost");
+        if (mode === "report-recipient-loss") recipient = false;
+        return mode !== "report-refused";
+      },
+    };
+    const command = { name: "name", args: " T " };
+    const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedNameCommand(command, [f.message], f.ctx, admission)!;
+    if (mode === "captured") {
+      command.args = "Changed"; f.message.chat.id = 99; f.message.message_id = 99; f.message.message_thread_id = 99;
+      f.deps.renameCurrentThread = async () => assert.fail("No replaced rename");
+      f.deps.sendTextReply = async () => assert.fail("No replaced reply");
+      admission.reportCompleted = () => assert.fail("No replaced report");
+    }
+    const result = dispatch();
+    const success = ["current", "failed-result", "captured"].includes(mode);
+    const observed = success ? result.then(value => assert.equal(value, true)) : assert.rejects(result, /revoked|lost|refused/);
+    assert.equal(reports, 0, "Held mutation is not semantic completion");
+    if (mode === "source-result") source = false;
+    if (mode === "recipient-result") recipient = false;
+    owner.resolve(); await new Promise<void>(resolve => setImmediate(resolve));
+    const completed = !["source-entry", "recipient-entry", "source-result", "recipient-result", "owner-throw"].includes(mode);
+    assert.equal(reports, completed ? 1 : 0);
+    assert.equal(mutations, ["source-entry", "recipient-entry"].includes(mode) ? 0 : 1);
+    assert.equal(sends, success || mode === "reply-loss" ? 1 : 0);
+    if (mode === "reply-loss") { recipient = false; admission.assertRecipientCurrent = () => {}; }
+    reply.resolve(); await observed;
+    if (!["source-entry", "recipient-entry"].includes(mode)) assert.equal(await dispatch(), false, "Issued owner/report/reply cannot repeat");
+    assert.deepEqual(f.effects, [], "Naming cannot touch queue/abort/fold/dispatch semantics");
+  });
 }
 
 for (const mode of ["invalid", "validation-loss", "format-loss"] as const) {
@@ -4683,60 +4688,58 @@ for (const boundary of ["mutation", "completion"] as const) {
   });
 }
 
-for (const kind of ["rename", "reset"] as const) {
-  for (const mode of ["current", "mutation-response-loss", "reply-response-loss"] as const) {
-    test(`Selected explicit name composes captured binding/rendered/direct ports (${kind}/${mode})`, async () => {
-      const f = createFencedCommandTargetFixture(), originalFetch = globalThis.fetch, networkFamily = process.env.PI_TELEGRAM_NETWORK_FAMILY;
-      delete process.env.PI_TELEGRAM_NETWORK_FAMILY; resetTransportReplyDedup();
-      const held = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
-      let source = true, recipient = true, reports = 0, publications = 0;
-      const requests: Record<string, unknown>[] = [], ownership: number[] = [];
-      globalThis.fetch = async (_input, init) => {
-        const body = JSON.parse(String(init?.body)); requests.push(body);
-        if (body.name && mode === "mutation-response-loss" || !body.name && requests.length === 2) {
-          entered.resolve(); await held.promise;
-        }
-        return new Response(JSON.stringify({ ok: true, result: body.name ? true : { message_id: requests.length } }));
-      };
-      try {
-        const api = createDefaultTelegramBridgeApiRuntime({ getBotToken: () => "123:fixture", recordRuntimeEvent() {} });
-        const mutation = async (target: { chatId: number; threadId?: number }, options?: { assertAuthority?: () => void }) => {
-          await api.call("editForumTopic", { chat_id: target.chatId, message_thread_id: target.threadId, name: "Confirmed" }, options);
-          options?.assertAuthority?.(); publications++; return { ok: true, threadName: "Confirmed" };
-        };
-        const rename = createTelegramThreadDisplayNameRenameBinding(), reset = createTelegramThreadDisplayNameResetBinding();
-        rename.bind((target, _name, options) => mutation(target, options)); reset.bind(mutation);
-        f.deps.renameCurrentThread = rename.rename; f.deps.resetCurrentThreadName = reset.reset;
-        const rendered = createTelegramRenderedMessageDeliveryRuntime<unknown>({
-          renderTelegramMessage: () => [{ text: "name-first" }, { text: "name-tail" }], sendMessage: api.sendMessage,
-          editMessage: api.editMessageText, sendRichMessage: api.sendRichMessage, recordOwnership({ messageId }) { ownership.push(messageId); },
-        });
-        f.deps.sendTextReply = rendered.sendTextReply;
-        const admission = {
-          assertSourceCurrent() { if (!source) throw new Error("Source revoked"); },
-          assertRecipientCurrent() { if (!recipient) throw new Error("Recipient revoked"); },
-          reportCompleted() { reports++; source = false; f.revoke(); return true; },
-        };
-        const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedNameCommand({ name: "name", args: kind === "rename" ? "Navigator" : "A" }, [f.message], f.ctx, admission)!;
-        const result = dispatch();
-        const observed = mode === "current" ? result.then(value => assert.equal(value, true)) : assert.rejects(result, /authority is unavailable/);
-        await entered.promise;
-        assert.deepEqual([reports, publications], mode === "mutation-response-loss" ? [0, 0] : [1, 1]);
-        if (mode === "mutation-response-loss") source = false;
-        if (mode === "reply-response-loss") { recipient = false; admission.assertRecipientCurrent = () => {}; }
-        held.resolve(); await observed;
-        assert.equal(await dispatch(), false);
-        assert.equal(requests.length, mode === "current" ? 3 : mode === "mutation-response-loss" ? 1 : 2);
-        assert.equal(ownership.length, mode === "current" ? 2 : 0);
-        assert.ok(requests.every(body => body.chat_id === 7 && body.message_thread_id === 41 && !("assertAuthority" in body)));
-        if (mode !== "mutation-response-loss") assert.deepEqual(requests[1]?.reply_parameters, { message_id: 11, allow_sending_without_reply: true });
-        assert.deepEqual(f.effects, []);
-      } finally {
-        held.resolve(); globalThis.fetch = originalFetch;
-        if (networkFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = networkFamily;
+for (const mode of ["current", "mutation-response-loss", "reply-response-loss"] as const) {
+  test(`Selected explicit name composes captured binding/rendered/direct ports (rename/${mode})`, async () => {
+    const f = createFencedCommandTargetFixture(), originalFetch = globalThis.fetch, networkFamily = process.env.PI_TELEGRAM_NETWORK_FAMILY;
+    delete process.env.PI_TELEGRAM_NETWORK_FAMILY; resetTransportReplyDedup();
+    const held = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+    let source = true, recipient = true, reports = 0, publications = 0;
+    const requests: Record<string, unknown>[] = [], ownership: number[] = [];
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)); requests.push(body);
+      if (body.name && mode === "mutation-response-loss" || !body.name && requests.length === 2) {
+        entered.resolve(); await held.promise;
       }
-    });
-  }
+      return new Response(JSON.stringify({ ok: true, result: body.name ? true : { message_id: requests.length } }));
+    };
+    try {
+      const api = createDefaultTelegramBridgeApiRuntime({ getBotToken: () => "123:fixture", recordRuntimeEvent() {} });
+      const mutation = async (target: { chatId: number; threadId?: number }, options?: { assertAuthority?: () => void }) => {
+        await api.call("editForumTopic", { chat_id: target.chatId, message_thread_id: target.threadId, name: "Confirmed" }, options);
+        options?.assertAuthority?.(); publications++; return { ok: true, threadName: "Confirmed" };
+      };
+      const rename = createTelegramThreadDisplayNameRenameBinding();
+      rename.bind((target, name, options) => { assert.equal(name, "T"); return mutation(target, options); });
+      f.deps.renameCurrentThread = rename.rename;
+      const rendered = createTelegramRenderedMessageDeliveryRuntime<unknown>({
+        renderTelegramMessage: () => [{ text: "name-first" }, { text: "name-tail" }], sendMessage: api.sendMessage,
+        editMessage: api.editMessageText, sendRichMessage: api.sendRichMessage, recordOwnership({ messageId }) { ownership.push(messageId); },
+      });
+      f.deps.sendTextReply = rendered.sendTextReply;
+      const admission = {
+        assertSourceCurrent() { if (!source) throw new Error("Source revoked"); },
+        assertRecipientCurrent() { if (!recipient) throw new Error("Recipient revoked"); },
+        reportCompleted() { reports++; source = false; f.revoke(); return true; },
+      };
+      const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedNameCommand({ name: "name", args: "T" }, [f.message], f.ctx, admission)!;
+      const result = dispatch();
+      const observed = mode === "current" ? result.then(value => assert.equal(value, true)) : assert.rejects(result, /authority is unavailable/);
+      await entered.promise;
+      assert.deepEqual([reports, publications], mode === "mutation-response-loss" ? [0, 0] : [1, 1]);
+      if (mode === "mutation-response-loss") source = false;
+      if (mode === "reply-response-loss") { recipient = false; admission.assertRecipientCurrent = () => {}; }
+      held.resolve(); await observed;
+      assert.equal(await dispatch(), false);
+      assert.equal(requests.length, mode === "current" ? 3 : mode === "mutation-response-loss" ? 1 : 2);
+      assert.equal(ownership.length, mode === "current" ? 2 : 0);
+      assert.ok(requests.every(body => body.chat_id === 7 && body.message_thread_id === 41 && !("assertAuthority" in body)));
+      if (mode !== "mutation-response-loss") assert.deepEqual(requests[1]?.reply_parameters, { message_id: 11, allow_sending_without_reply: true });
+      assert.deepEqual(f.effects, []);
+    } finally {
+      held.resolve(); globalThis.fetch = originalFetch;
+      if (networkFamily === undefined) delete process.env.PI_TELEGRAM_NETWORK_FAMILY; else process.env.PI_TELEGRAM_NETWORK_FAMILY = networkFamily;
+    }
+  });
 }
 
 test("Selected start refuses non-owner first contact, groups and other commands without source admission", () => {

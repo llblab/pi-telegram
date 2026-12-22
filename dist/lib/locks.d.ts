@@ -84,7 +84,9 @@ export type TelegramOwnedStatePublicationResult<T> = {
 };
 export interface TelegramLockRuntime<TContext extends TelegramLockContext> {
     acquire: (ctx: TContext, options?: TelegramLockAcquireOptions) => TelegramLockAcquireResult;
+    acquireForStart?: (ctx: TContext, options: TelegramLockAcquireOptions, isCurrent: () => boolean) => TelegramLockAcquireResult | undefined | Promise<TelegramLockAcquireResult | undefined>;
     release: () => TelegramLockState;
+    captureRelease?: () => (isCurrent: () => boolean) => Promise<TelegramLockState>;
     getState: () => TelegramLockState;
     /** Read-only original foreign owner/profile/endpoint scope; never polling acquisition or takeover authority. */
     captureFollowerRegistrationScope: (owner: TelegramLockEntry) => () => boolean;
@@ -98,11 +100,11 @@ export interface TelegramLockRuntime<TContext extends TelegramLockContext> {
     owns: (ctx?: TelegramLockContext) => boolean;
     commitIfOwned: (commit: () => void) => boolean;
     /** Holds the exact owner transaction for the operation's synchronous prefix, not a returned promise's lifetime. */
-    withOwnedTransport: <T>(operation: () => T) => T | undefined;
+    withOwnedTransport: <T>(operation: () => T, mode?: "try") => T | undefined;
     /** Consolidated-store publication; domain reducers retain their own exact payload/CAS rules. */
     publishStateSectionIfOwned?: <T>(section: "workspace" | "runtime", mutate: TelegramRuntimeStateSectionReducer<T>, options: TelegramOwnedStatePublicationOptions) => TelegramOwnedStatePublicationResult<T>;
     refresh: (ctx?: TelegramLockContext) => boolean;
-    /** The polling journal named by owners.json for this key, owned or not. */
+    /** The retained polling journal for this profile, with or without a transport owner. */
     getJournalPath: () => string | undefined;
 }
 interface TelegramLockOwnershipGuard<TContext extends TelegramLockContext> {
@@ -130,11 +132,13 @@ interface TelegramLockRuntimeOptions {
     mintLeaderEpoch?: () => number | string;
     runtimeGeneration?: number;
     staleHeartbeatMs?: number;
+    /** Production journal namespace; independent lock stores can carry opaque references. */
+    journalRoot?: string;
     /** First leader without an inherited pointer names the polling journal it creates. */
     createJournalPath?: (ctx: TelegramLockContext) => string | undefined;
 }
 /**
- * Leader polling journal: the path owners.json names, else the session that would host it on acquisition.
+ * Leader polling journal: the path transport names, else the session that would host it on acquisition.
  * Without a session identity, the flat root `inbox` remains the compatibility fallback.
  */
 export declare function createTelegramLeaderJournalPathResolver(deps: {
@@ -143,7 +147,7 @@ export declare function createTelegramLeaderJournalPathResolver(deps: {
     getProfileName: () => string | undefined;
 }): {
     createJournalPath: () => string | undefined;
-    resolve(profileName?: string): string;
+    resolve(profileName?: string | undefined): string;
 };
 /** A released key keeps only `{ journalPath }`: no owner, but the successor's polling custody. */
 export declare function readTelegramLockJournalPath(value: unknown): string | undefined;
@@ -180,6 +184,9 @@ export declare function readTelegramPrivateFile(path: string, maxBytes: number):
 export declare function publishTelegramPrivateFile(path: string, temporaryBasePath: string, contents: string, label: string, onBoundary?: (boundary: "after-write-before-rename" | "after-rename") => void): void;
 /** Rename one Telegram runtime artifact with bounded Windows sharing retries. */
 export declare function renameTelegramPathWithRetry(sourcePath: string, destinationPath: string, options?: TelegramRenameRetryOptions): boolean;
+/** No callback entered at this acquisition site. Never use an inner refusal to replay an outer operation. */
+export declare class TelegramFileTransactionBusyError extends Error {
+}
 /** A refusal of guard evidence, never permission to clear the guard or retry its protected operation. */
 export declare class TelegramFileTransactionGuardError extends Error {
     readonly code = "guard-unverifiable";
@@ -190,6 +197,11 @@ export declare class TelegramFileTransactionGuardError extends Error {
         phase?: "acquire" | "release";
     });
 }
+/** Opportunistic housekeeping never waits on or reclaims an occupied transaction. */
+export declare const TELEGRAM_TRY_FILE_TRANSACTION: Readonly<{
+    readonly attempts: 1;
+    readonly recoverAbandoned: false;
+}>;
 export interface TelegramFileTransactionOptions {
     recoveryRename?: typeof renameSync;
     publishRename?: typeof renameSync;
@@ -198,10 +210,49 @@ export interface TelegramFileTransactionOptions {
     attempts?: number;
     retryDelayMs?: number;
 }
+export declare function isTelegramOwnerControlled(stat: {
+    uid: bigint;
+    mode: bigint;
+}): boolean;
+/**
+ * One non-waiting attempt on a dedicated, stable mutex file. Only the synchronous prefix is protected.
+ * Every entrant uses the resource's same path while it is live. Only a higher-level lifetime
+ * barrier that excludes all opens through close can retire a mutex; never unlink for contention.
+ */
+export declare function tryTelegramSqliteTransaction<T>(path: string, operation: () => T): {
+    acquired: false;
+} | {
+    acquired: true;
+    result: T;
+};
+/** Retry only before entry. Nested callers may not defer a mutation past their enclosing transaction. */
+export declare function withTelegramSqliteTransaction<T>(path: string, operation: () => T, timeoutMs?: number): Promise<T>;
+/** One lazy physical layout per composition. Session authority remains with the caller across the await. */
+export declare function createTelegramRuntimeStorageGate(getRoot: () => string): {
+    isReady: () => boolean;
+    assertReady: (path?: string) => void;
+    stateTransaction: (<T>(path: string, operation: () => T, options?: TelegramRuntimeStateTransactionOptions) => T) & {
+        assertReady: (path?: string) => void;
+    };
+    prepare(): Promise<void>;
+};
+/** Coordinated upgrade only. A successful move says nothing about election or missing polling custody. */
+export declare function relocateTelegramRuntimeFiles(root: string, onBoundary?: (phase: "planned" | "linked" | "moved") => void, assertCurrent?: () => void): Promise<"absent" | "current" | "relocated">;
 export declare function withTelegramFileTransaction<T>(transactionPath: string, operation: () => T, options?: TelegramFileTransactionOptions): T;
-type TelegramRuntimeStateTransactionOptions = Pick<TelegramFileTransactionOptions, "recoverAbandoned">;
-export type TelegramRuntimeStateTransaction = <T>(path: string, operation: () => T, options?: TelegramRuntimeStateTransactionOptions) => T;
-export declare function withTelegramRuntimeStateTransaction<T>(path: string, operation: () => T, options?: TelegramRuntimeStateTransactionOptions): T;
+type TelegramRuntimeStateTransactionOptions = Pick<TelegramFileTransactionOptions, "recoverAbandoned" | "attempts">;
+export interface TelegramRuntimeStateTransaction {
+    <T>(path: string, operation: () => T, options?: TelegramRuntimeStateTransactionOptions): T;
+    /** Reads, including cache hits, must cross the same storage boundary as writers. */
+    assertReady?: (path: string) => void;
+}
+export declare function runTelegramRuntimeStatePhase(transact: TelegramRuntimeStateTransaction, path: string, operation: (loan: TelegramRuntimeStateTransaction) => void, shouldEnter: () => boolean, options?: Pick<TelegramRuntimeStateTransactionOptions, "recoverAbandoned">): void | Promise<void>;
+/** Synchronous callers can absorb ordinary overlap, but never wait under another mutex. */
+export declare function withTelegramSynchronousSqliteTransaction<T>(mutex: string, operation: () => T, contention: string, options?: {
+    mode?: "try";
+    budgetMs?: number;
+    beforeAttempt?: () => void;
+}): T;
+export declare const withTelegramRuntimeStateTransaction: TelegramRuntimeStateTransaction;
 export type TelegramRuntimeStateSection = "transport" | "workspace" | "admission" | "runtime";
 type TelegramRuntimeStateProfile = Partial<Record<TelegramRuntimeStateSection, unknown>>;
 interface TelegramRuntimeStateFile {
@@ -224,12 +275,15 @@ export declare function readTelegramRuntimeState(path: string, observeDecoded?: 
  * explicitly clear the slot. Each factory instance owns its slot; no state is shared across instances.
  */
 export declare function createTelegramRuntimeStateReadCache<T>(read: (path: string) => T): (path: string, scope: string) => T;
+/** Connection preparation may wait for State, but never repeats validation or reset after entry. */
+export declare function prepareTelegramRuntimeState(path: string, validateProfile: Parameters<typeof resetDamagedTelegramRuntimeState>[1], assertCurrent: () => void, transact: TelegramRuntimeStateTransaction, inspect?: TelegramRuntimeStateResetInspection): boolean | Promise<boolean>;
+type TelegramRuntimeStateResetInspection = (state: TelegramRuntimeStateFile, resetting: boolean) => void;
 /**
  * Operator-approved optimistic recovery before leader acquisition: when the shared envelope, any transport section or a
  * caller-validated section is damaged, publish a fresh empty envelope instead of refusing. All profiles lose runtime
  * continuity. Filesystem access errors are not damage and still throw. Returns whether a reset was published.
  */
-export declare function resetDamagedTelegramRuntimeState(path: string, validateProfile?: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void, assertCurrent?: () => void, transact?: TelegramRuntimeStateTransaction): boolean;
+export declare function resetDamagedTelegramRuntimeState(path: string, validateProfile?: (profile: string, sections: Readonly<TelegramRuntimeStateProfile>) => void, assertAuthority?: () => void, transact?: TelegramRuntimeStateTransaction, inspect?: TelegramRuntimeStateResetInspection): boolean;
 /** Pure section reducer: receives the stored section and its profile, returns the next section and result. */
 export type TelegramRuntimeStateSectionReducer<T> = (current: unknown, observed: Readonly<TelegramRuntimeStateProfile>) => TelegramRuntimeStateMutation<T>;
 export interface TelegramRuntimeStateMutation<T> {
@@ -238,6 +292,7 @@ export interface TelegramRuntimeStateMutation<T> {
 }
 interface TelegramRuntimeStatePublicationOptions {
     stateTransaction?: TelegramRuntimeStateTransaction;
+    transactionOptions?: TelegramRuntimeStateTransactionOptions;
     /** Exact domain authority, recaptured by the caller before invoking this synchronous transaction. */
     isCurrent: () => boolean;
     onPublicationBoundary?: (boundary: "before-write" | "after-write-before-rename" | "after-rename") => void;
@@ -249,6 +304,7 @@ export interface TelegramOwnedStatePublicationOptions extends TelegramRuntimeSta
         path: string;
         profile: string;
     };
+    stateLoan?: TelegramRuntimeStateTransaction;
 }
 /**
  * One physical read/check/write transaction for one named section. The caller supplies domain policy; copies expose
@@ -265,7 +321,26 @@ export declare function retireTelegramOfflineLegacyTransportOwner(path: string, 
     instanceId: string;
     leaderEpoch: string;
 }): boolean;
-export declare function createTelegramLockRuntime<TContext extends TelegramLockContext>(options?: TelegramLockRuntimeOptions): TelegramLockRuntime<TContext>;
+/** Claim one Worker endpoint for an already elected epoch, never elect or release an owner. */
+export declare function claimTelegramElectedWorkerTransport(input: {
+    path: string;
+    profile: string;
+    owner: TelegramLockEntry;
+    endpoint: string;
+    isBootCurrent: () => boolean;
+}): Promise<{
+    isCurrent: () => boolean;
+    assertCurrent: () => void;
+    seal(): void;
+    withOwnedTransport: <T>(operation: () => T) => T;
+    withRequestIssuance: (operation: () => Promise<Response>) => Promise<Response>;
+    publishIfOwned<T>(section: "workspace" | "runtime", mutate: TelegramRuntimeStateSectionReducer<T>, publication: TelegramOwnedStatePublicationOptions): TelegramOwnedStatePublicationResult<T>;
+    commitEndpointPublication(commit: () => void): Promise<boolean>;
+}>;
+export declare function createTelegramLockRuntime<TContext extends TelegramLockContext>(options?: TelegramLockRuntimeOptions): TelegramLockRuntime<TContext> & {
+    capturePollingOwner(session: TelegramOwnedStateSessionPort<TContext>): () => boolean;
+    commitEndpointPublication(commit: () => void): Promise<boolean>;
+};
 export declare function createTelegramLockOwnershipGuard<TContext extends TelegramLockContext>(lock: TelegramLockRuntime<TContext>): TelegramLockOwnershipGuard<TContext>;
 export declare function createTelegramDirectDeliveryOwnershipChecker<TContext extends TelegramLockContext>(deps: {
     lock: TelegramLockRuntime<TContext>;
@@ -294,10 +369,15 @@ type TelegramLockedPollingStartResult = {
     canTakeover?: boolean;
     owner?: string;
 };
+type TelegramConnectionProfiles = {
+    selected: string;
+    outgoing?: string;
+    inspectOnly?: true;
+};
 export interface TelegramLockedPollingRuntime<TContext extends TelegramLockContext> {
     start: (ctx: TContext, options?: TelegramLockedPollingStartOptions) => Promise<TelegramLockedPollingStartResult>;
     /** Explicit-connect preparation before profile teardown; does not acquire transport or grant cleanup authority. */
-    prepareConnection: (ctx: TContext, isCurrent: () => boolean) => boolean;
+    prepareConnection: (ctx: TContext, isCurrent: () => boolean, profiles?: TelegramConnectionProfiles) => boolean | Promise<boolean>;
     stop: () => Promise<string>;
     /** Capture one disconnect attempt before cleanup awaits; a newer start revokes it. */
     captureStop: () => {
@@ -319,7 +399,9 @@ export interface TelegramLockedPollingRuntime<TContext extends TelegramLockConte
 interface TelegramLockedPollingRuntimeDeps<TContext extends TelegramLockContext> {
     lock: TelegramLockRuntime<TContext>;
     /** Optimistically replaces a damaged shared runtime state before a non-election acquisition. */
-    resetDamagedState?: (assertCurrent: () => void) => boolean;
+    resetDamagedState?: (assertCurrent: () => void, profiles: TelegramConnectionProfiles) => boolean | Promise<boolean>;
+    /** Observe admission without granting reset or cleanup authority on automatic starts. */
+    assertConnectionAdmission?: (path: string, profiles: TelegramConnectionProfiles) => void;
     captureConfigScope?: (profile?: string) => () => boolean;
     captureStorageScope?: (expected?: {
         path: string;

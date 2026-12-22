@@ -2,12 +2,60 @@
  * Native Workspace fixtures shared by binding, Restore transition, routing and IPC tests.
  * Zones: telegram
  */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TelegramFileTransactionBusyError, withTelegramRuntimeStateTransaction } from "../../lib/locks.ts";
+import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } from "../../lib/workspace-admission.ts";
+
 import { createTelegramTopicTargetStore, createTelegramWorkspaceBindingIdentity,
   type TelegramWorkspaceRestore, type TelegramWorkspaceRestoreOptions, type TelegramWorkspaceRestoreAuthority,
   type TelegramWorkspaceRestoreRequest, type TelegramTopicTargetStore } from "../../lib/threads.ts";
+
+export function sweepFromPeer(dir: string, profile = "work", botToken = "123:fixture", kept: string[] = []) {
+  const sessions = join(dir, "sessions");
+  const result = spawnSync(process.execPath, ["--input-type=module"], { timeout: 10000, encoding: "utf8", input: `
+    import assert from "node:assert/strict";
+    import { createTelegramLockRuntime } from "${new URL("../../dist/lib/locks.js", import.meta.url)}";
+    import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBotIdentity } from "${new URL("../../dist/lib/journal.js", import.meta.url)}";
+    import { createTelegramSessionFolderSweeper } from "${new URL("../../dist/lib/recovery.js", import.meta.url)}";
+    import { readTelegramSyncBlockTotals } from "${new URL("../../dist/lib/loop-lag.js", import.meta.url)}";
+    const lock = createTelegramLockRuntime({ statePath: ${JSON.stringify(join(dir, "state.json"))}, key: ${JSON.stringify(profile)}, instanceId: "sweeper" });
+    assert.ok(lock.acquire({ cwd: "/fixture" }).ok);
+    const serialize = createTelegramJournalSourceSerialization(() => ${JSON.stringify(join(dir, "runtime", "journals.mutex.sqlite"))});
+    const removed = createTelegramSessionFolderSweeper({ serialize, withOwnedTransport: lock.withOwnedTransport,
+      getBotIdentity: () => createTelegramUpdateJournalBotIdentity({ botToken: ${JSON.stringify(botToken)} }),
+      getSessionsDir: () => ${JSON.stringify(sessions)}, getKeptSessionIds: () => ${JSON.stringify(kept)}, getProfileName: () => ${JSON.stringify(profile)} }).sweep();
+    assert.equal(readTelegramSyncBlockTotals()["transaction-lock-wait"], undefined);
+    lock.release();
+    console.log(JSON.stringify(removed));
+  ` });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  return JSON.parse(result.stdout) as string[];
+}
+
+export function delayedWorkspaceAdmission(dir: string, onWait: (phase: "acquire" | "release") => void,
+  profileName = "default", botToken = "123:test", enabled = () => true) {
+  let attempts = 0;
+  const admission = createTelegramWorkspaceAdmissionLedger({
+    path: join(dir, "admission-state.json"), stateProfile: profileName,
+    profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName, botToken }),
+    owner: { processId: process.pid, processBirthId: `${process.pid}:sync-wait` },
+    getProcessLiveness: () => "alive", getNowMs: () => 100,
+    stateTransaction(path, run, options) {
+      const attempt = enabled() ? ++attempts : 0;
+      if (attempt === 1 || attempt === 3) {
+        const phase = attempt === 1 ? "acquire" : "release";
+        queueMicrotask(() => onWait(phase));
+        throw new TelegramFileTransactionBusyError("held lifecycle State");
+      }
+      return withTelegramRuntimeStateTransaction(path, run, options);
+    },
+  });
+  return { admission, attempts: () => attempts };
+}
 
 export async function withWorkspaceRelocationFixture(
   role: "leader" | "follower",

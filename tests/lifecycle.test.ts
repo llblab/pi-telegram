@@ -425,15 +425,47 @@ function createLifecycleContext(): ExtensionContext {
   return {} as ExtensionContext;
 }
 
+test("Session generation fence admits only the current prepared start and drops failed authority", async () => {
+  const store = createTelegramSessionContextStore<ExtensionContext>();
+  const ctx = createLifecycleContext(), events: string[] = [];
+  let preparation = Promise.withResolvers<void>();
+  const runtime = createTelegramSessionGenerationFence(store, {
+    async onSessionStart() { events.push("start"); },
+    async onSessionShutdown() { events.push("stop"); },
+  }, () => preparation.promise);
+  const start = () => runtime.onSessionStart({} as never, ctx);
+  const old = start();
+  const oldPreparation = preparation;
+  preparation = Promise.withResolvers<void>();
+  const next = start();
+  oldPreparation.resolve(); await old;
+  assert.deepEqual(events, []);
+  preparation.reject(new Error("storage refused"));
+  await assert.rejects(next, /storage refused/);
+  assert.equal(store.get(), undefined);
+  preparation = Promise.withResolvers<void>();
+  const stopped = start();
+  await runtime.onSessionShutdown({} as never, ctx);
+  preparation.resolve(); await stopped;
+  assert.deepEqual(events, []);
+  await start();
+  await runtime.onSessionShutdown({} as never, ctx);
+  assert.deepEqual(events, ["start", "stop"]);
+});
+
 test("Session generation fence ignores delayed shutdown from a replaced context", async () => {
   const store = createTelegramSessionContextStore<ExtensionContext>();
-  const shutdowns: ExtensionContext[] = [];
+  const shutdowns: ExtensionContext[] = [], seals: ExtensionContext[] = [];
+  let replaceDuringSeal = false;
   const runtime = createTelegramSessionGenerationFence(store, {
     onSessionStart: async () => undefined,
     onSessionShutdown: async (_event, ctx) => {
       shutdowns.push(ctx);
     },
-  });
+  }, undefined, { sealHandoffSession() {
+    seals.push(store.get()!);
+    if (replaceDuringSeal) store.set(store.get()!);
+  } });
   const oldContext = { cwd: "/old" } as ExtensionContext;
   const newContext = { cwd: "/new" } as ExtensionContext;
 
@@ -443,9 +475,17 @@ test("Session generation fence ignores delayed shutdown from a replaced context"
 
   assert.equal(store.get(), newContext);
   assert.deepEqual(shutdowns, []);
+  assert.deepEqual(seals, []);
+  replaceDuringSeal = true;
+  await runtime.onSessionShutdown({} as never, newContext);
+  assert.deepEqual(seals, [newContext]);
+  assert.equal(store.get(), newContext);
+  assert.deepEqual(shutdowns, []);
+  replaceDuringSeal = false;
   await runtime.onSessionShutdown({} as never, newContext);
   assert.equal(store.get(), undefined);
   assert.deepEqual(shutdowns, [newContext]);
+  assert.deepEqual(seals, [newContext, newContext]);
 });
 
 test("Session replacement connection claims before queue startup and replaces ordinary auto-restore", async () => {
@@ -466,6 +506,7 @@ test("Session replacement connection claims before queue startup and replaces or
           suspendPolling: async () => {}, updateStatus() {}, recordRuntimeEvent() {},
         },
         services: {
+          async prepareStorage() { events.push("storage"); },
           connection: {
             prepare() {
               events.push("claim-intent");
@@ -485,7 +526,7 @@ test("Session replacement connection claims before queue startup and replaces or
       await runtime.onSessionStart({ type: "session_start", reason }, createLifecycleContext());
       assert.deepEqual(
         events,
-        ["claim-intent", "config", ...(resumeIntent ? ["activate-profile"] : []), "delivery", resumeIntent ? "resume-connect" : "auto-restore"],
+        ["storage", "claim-intent", "config", ...(resumeIntent ? ["activate-profile"] : []), "delivery", resumeIntent ? "resume-connect" : "auto-restore"],
         `${reason}:${resumeIntent}`,
       );
     }
@@ -633,6 +674,8 @@ test("Bridge Queue teardown fences receipt-bearing Steer across reused-context r
       isIdle: () => true, hasPendingMessages: () => false, isContextCurrent: contexts.isCurrent, isContextAborted: () => false,
       promptDispatch: { startTypingLoop() {}, onPromptDispatchStart() {}, onPromptDispatchFailure() {} },
       updateStatus() {}, sendTextReply: async () => undefined, sendUserMessage: () => assert.fail("Teardown cannot replay a packet") });
+    const delivery = Promise.withResolvers<void>();
+    let sealed = false;
     const runtime = createTelegramBridgeSessionLifecycleAssembly<Queue.TelegramQueueItem<ExtensionContext>>({
       contextStore: contexts,
       queue: { getCurrentModel: () => undefined, loadConfig: async () => {},
@@ -649,11 +692,16 @@ test("Bridge Queue teardown fences receipt-bearing Steer across reused-context r
           if (outcome === "replaced") { contexts.set(ctx); store.setQueuedItems(replacement); deferred.bind(ctx); }
         } },
       services: { resumeGroupedInput() {}, suspendGroupedInput() { events.push("media"); },
-        delivery: { onSessionStart: async () => {}, onSessionShutdown: async () => {} }, polling: { onSessionStart: async () => {} },
-        inboundWorker: { async onSessionShutdown() { events.push("worker"); } },
+        delivery: { onSessionStart: async () => {}, async onSessionShutdown() {
+          assert.ok(sealed); await delivery.promise;
+        } }, polling: { onSessionStart: async () => {} },
+        inboundWorker: { sealHandoffSession() { sealed = true; }, async onSessionShutdown() { events.push("worker"); } },
         capabilityMonitor: { start() {}, stop() {} }, queueWatchdog: { start() {}, stop() {} } },
     });
     const shutdown = runtime.onSessionShutdown({ type: "session_shutdown", reason: "reload" }, ctx);
+    assert.ok(sealed);
+    assert.deepEqual(events, []);
+    delivery.resolve();
     if (outcome === "refused") {
       await assert.rejects(shutdown, /could not be discarded durably/);
       assert.equal(store.getQueuedItems(), originals); assert.deepEqual(discarded, originals);

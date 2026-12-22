@@ -153,6 +153,12 @@ export interface TelegramMenuMessageRuntimeDeps {
   ) => Promise<number | undefined>;
 }
 
+export interface TelegramMenuPublicationProof {
+  assertAuthority: () => void;
+  isCurrent: () => boolean;
+  observe: () => void | Promise<void>;
+}
+
 /** Per-open delivery lifetime; never retain this guard in stored callback state. */
 export function createTelegramMenuDelivery<TModel extends MenuModel>(
   target: TelegramTarget,
@@ -160,6 +166,7 @@ export function createTelegramMenuDelivery<TModel extends MenuModel>(
   deps: Pick<TelegramMenuMessageRuntimeDeps, "sendInteractiveMessage"> & {
     storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
   },
+  publication?: TelegramMenuPublicationProof,
 ) {
   const assertAuthority = options?.assertAuthority,
     capturedTarget = { ...target };
@@ -171,6 +178,17 @@ export function createTelegramMenuDelivery<TModel extends MenuModel>(
       assertAuthority?.();
     } catch {
       throw new TelegramApiAuthorityError(requestIssued);
+    }
+  };
+  const selected = publication && assertAuthority === publication.assertAuthority ? { ...publication } : undefined;
+  const observePublished = () => {
+    if (!selected) return assertCurrent();
+    const refuse = (cause?: unknown): never => { throw new TelegramApiAuthorityError(true, { cause }); };
+    try {
+      if (!selected.isCurrent()) refuse();
+      return selected.observe()?.catch(refuse);
+    } catch (error) {
+      return refuse(error);
     }
   };
   assertCurrent();
@@ -194,11 +212,11 @@ export function createTelegramMenuDelivery<TModel extends MenuModel>(
           : sendOptions,
       );
       requestIssued = true;
-      assertCurrent();
+      const waiting = observePublished();
+      if (waiting) await waiting;
       return messageId;
     },
     storeModelMenuState: (state: TelegramModelMenuState<TModel>) => {
-      assertCurrent();
       if (
         assertAuthority &&
         (state.chatId !== capturedTarget.chatId ||
@@ -206,8 +224,13 @@ export function createTelegramMenuDelivery<TModel extends MenuModel>(
       ) {
         throw new TelegramApiAuthorityError(requestIssued);
       }
-      storeModelMenuState(state);
-      assertCurrent();
+      const publish = () => {
+        if (selected && !selected.isCurrent()) throw new TelegramApiAuthorityError(true);
+        storeModelMenuState(state);
+        return observePublished();
+      };
+      const waiting = observePublished();
+      return waiting ? waiting.then(publish) : publish();
     },
   };
 }

@@ -22,7 +22,7 @@ export interface TelegramStatusMenuOpenDeps<TModel extends MenuModel = MenuModel
     getThinkingLevel: () => ThinkingLevel;
     getQueueItemCount?: () => number;
     sendStatusMenu: (state: TelegramModelMenuState<TModel>, statusHtml: string, activeModel: TModel | undefined, thinkingLevel: ThinkingLevel, queueItemCount: number) => Promise<number | undefined>;
-    storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
+    storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void | Promise<void>;
 }
 export declare function openTelegramStatusMenu<TModel extends MenuModel = MenuModel>(deps: TelegramStatusMenuOpenDeps<TModel>): Promise<void>;
 export declare function handleTelegramStatusMenuCallbackAction(callbackQueryId: string, data: string | undefined, activeModel: MenuModel | undefined, deps: TelegramStatusMenuCallbackDeps): Promise<boolean>;

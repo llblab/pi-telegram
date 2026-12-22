@@ -45,6 +45,10 @@ export function createTelegramPreservedLeaderQuitHandler(deps) {
             await deps.runWorkspaceOperation({
                 operationId: createTelegramWorkspaceAdmissionOperationId(),
                 operationKind: "workspace.preserve-leader-quit",
+                assertCurrent() {
+                    if (!isCurrent())
+                        throw new Error("Telegram leader quit was superseded.");
+                },
                 scopes: [{ kind: "profile" }],
             }, async () => {
                 if (!isCurrent())
@@ -83,15 +87,36 @@ function createTelegramSessionRestartThreadCleanupHandler(deps) {
     });
 }
 export function createTelegramThreadDisconnectAssembly(deps) {
+    const capture = () => {
+        const polling = deps.captureStopPolling?.();
+        const session = deps.getSessionGeneration?.();
+        const follower = deps.getFollowerGeneration?.();
+        const profile = deps.getProfileName?.();
+        const epoch = deps.getCurrentLeaderEpoch?.();
+        if (!polling)
+            return { isCurrent: deps.isDisconnectCurrent, stop: deps.stopPolling };
+        const sameConnection = () => polling.isCurrent() && deps.isDisconnectCurrent?.() !== false &&
+            deps.getSessionGeneration?.() === session && deps.getFollowerGeneration?.() === follower &&
+            deps.getProfileName?.() === profile;
+        return {
+            isCurrent: () => sameConnection() && deps.getCurrentLeaderEpoch?.() === epoch,
+            stop() {
+                // Losing leadership can prevent cleanup without replacing the local connection.
+                const currentEpoch = deps.getCurrentLeaderEpoch?.();
+                if (!sameConnection() || (currentEpoch !== undefined && currentEpoch !== epoch))
+                    throw new Error("Telegram disconnect was superseded by a new connection.");
+                return polling.stop();
+            },
+        };
+    };
     return {
         async disconnect() {
-            const captured = deps.captureStopPolling?.();
-            const stop = captured?.stop ?? deps.stopPolling;
+            const { isCurrent, stop } = capture();
             let stopAttempted = false;
             const disconnect = createTelegramManualThreadDisconnectHandler({
                 ...deps,
                 workspaceOperationKind: "workspace.disconnect-thread",
-                isDisconnectCurrent: captured?.isCurrent ?? deps.isDisconnectCurrent,
+                isDisconnectCurrent: isCurrent,
                 stopPolling() {
                     stopAttempted = true;
                     return stop();
@@ -125,10 +150,12 @@ export function createTelegramThreadDisconnectAssembly(deps) {
                 return `${stopped}${separator}Thread cleanup was not confirmed. Check /telegram-status --debug.`;
             }
         },
-        cleanupForSessionRestart: createTelegramSessionRestartThreadCleanupHandler({
-            ...deps,
-            suspendPolling: deps.suspendPolling,
-        }),
+        cleanupForSessionRestart() {
+            return createTelegramSessionRestartThreadCleanupHandler({
+                ...deps,
+                isDisconnectCurrent: capture().isCurrent,
+            })();
+        },
     };
 }
 export function createTelegramManualThreadDisconnectHandler(deps) {
@@ -232,6 +259,7 @@ export function createTelegramManualThreadDisconnectHandler(deps) {
     return () => deps.runWorkspaceOperation({
         operationId: createTelegramWorkspaceAdmissionOperationId(),
         operationKind: deps.workspaceOperationKind ?? "workspace.disconnect-thread",
+        assertCurrent: deps.isDisconnectCurrent ? assertCurrent : undefined,
         scopes: [{ kind: "profile" }],
     }, operation);
 }
@@ -361,18 +389,33 @@ export function captureTelegramStaleTargetRequestRecovery(body, deps) {
             !isCurrent())
             return;
         if (await recoverStaleTelegramTopicApiError({ chat_id: target.chatId, message_thread_id: target.threadId }, error, { ...deps, isCurrent, isAuthorityCurrent })) {
-            deps.onRecovered();
+            if (isAuthorityCurrent())
+                deps.onRecovered();
         }
     };
 }
 export function createTelegramStaleTopicApiErrorRecoveryRuntime(deps) {
-    return (apiBody, error) => recoverStaleTelegramTopicApiError(apiBody, error, deps);
+    return (apiBody, error) => recoverStaleTargetBestEffort(apiBody, error, deps);
+}
+// A secondary recovery failure cannot replace the original Telegram error at
+// the proxy or turn a proven terminal worker outcome into an execution retry.
+async function recoverStaleTargetBestEffort(body, error, deps) {
+    try {
+        return await recoverStaleTelegramTopicApiError(body, error, deps);
+    }
+    catch (failure) {
+        try {
+            deps.recordEvent("bus", failure, { phase: "stale-target-recovery-failed" });
+        }
+        catch { /* Diagnostics do not own execution settlement. */ }
+        return false;
+    }
 }
 export async function settleStaleTelegramTopicExecutionFailure(error, deps) {
     const target = getTelegramApiErrorRequestTarget(error);
     if (!target || !isTelegramTopicTargetStaleError(error))
         return false;
-    await recoverStaleTelegramTopicApiError({ chat_id: target.chatId, message_thread_id: target.threadId }, error, deps);
+    await recoverStaleTargetBestEffort({ chat_id: target.chatId, message_thread_id: target.threadId }, error, deps);
     return true;
 }
 export async function recoverStaleTelegramTopicApiError(apiBody, error, deps) {
@@ -429,6 +472,10 @@ export async function recoverStaleTelegramTopicApiError(apiBody, error, deps) {
         ledger: admission,
         operationId: createTelegramWorkspaceAdmissionOperationId(),
         operationKind: "workspace.recover-stale-target",
+        assertCurrent: deps.isCurrent ? () => {
+            if (!deps.isCurrent?.())
+                throw new Error("Telegram stale target recovery lost ownership.");
+        } : undefined,
         scopes: [{ kind: "target", target }],
         operation: recover,
         onReleaseError(releaseError) {
@@ -843,27 +890,40 @@ export function markTelegramSyncSliceFresh(state, slice, input) {
     };
 }
 export function createTelegramObservedTopicLifecycleSyncHandler(deps) {
-    const syncTopicLifecycle = createTelegramTopicLifecycleSyncHandler(deps);
-    const operation = async (lifecycle) => {
-        const nowMs = deps.getNowMs ?? Date.now;
-        deps.assertExecutionCurrent?.(lifecycle.message);
-        deps.setSyncState(markTelegramSyncSliceSuspect(deps.getSyncState(), "topic-state", {
-            nowMs: nowMs(),
-            reason: `topic-${lifecycle.kind}`,
-            action: "topic-lifecycle",
-        }));
-        await syncTopicLifecycle(lifecycle);
-        deps.assertExecutionCurrent?.(lifecycle.message);
-        deps.setSyncState(markTelegramSyncSliceFresh(deps.getSyncState(), "topic-state", {
-            nowMs: nowMs(),
-            action: "topic-lifecycle",
-        }));
+    return async (update) => {
+        const lifecycle = { ...update, target: { ...update.target } };
+        const epoch = deps.getCurrentLeaderEpoch?.();
+        const assertCurrent = () => {
+            deps.assertExecutionCurrent?.(lifecycle.message);
+            if (deps.getCurrentLeaderEpoch?.() !== epoch)
+                throw new Error("Telegram topic lifecycle lost ownership.");
+        };
+        const syncTopicLifecycle = createTelegramTopicLifecycleSyncHandler({
+            ...deps, assertExecutionCurrent: assertCurrent,
+        });
+        const operation = async () => {
+            const nowMs = deps.getNowMs ?? Date.now;
+            assertCurrent();
+            deps.setSyncState(markTelegramSyncSliceSuspect(deps.getSyncState(), "topic-state", {
+                nowMs: nowMs(),
+                reason: `topic-${lifecycle.kind}`,
+                action: "topic-lifecycle",
+            }));
+            await syncTopicLifecycle(lifecycle);
+            assertCurrent();
+            deps.setSyncState(markTelegramSyncSliceFresh(deps.getSyncState(), "topic-state", {
+                nowMs: nowMs(),
+                action: "topic-lifecycle",
+            }));
+        };
+        await deps.runWorkspaceOperation({
+            assertCurrent: deps.assertExecutionCurrent || epoch !== undefined ? assertCurrent : undefined,
+            operationId: createTelegramWorkspaceAdmissionOperationId(),
+            operationKind: "workspace.sync-topic-lifecycle",
+            scopes: [{ kind: "profile" }],
+        }, operation);
+        assertCurrent();
     };
-    return (lifecycle) => deps.runWorkspaceOperation({
-        operationId: createTelegramWorkspaceAdmissionOperationId(),
-        operationKind: "workspace.sync-topic-lifecycle",
-        scopes: [{ kind: "profile" }],
-    }, () => operation(lifecycle));
 }
 export function createTelegramTopicLifecycleSyncHandler(deps) {
     return async (lifecycle) => {

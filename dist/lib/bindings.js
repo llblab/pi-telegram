@@ -29,9 +29,9 @@ import { isTelegramThreadTarget } from "./target.js";
 import * as TelegramApi from "./telegram-api.js";
 /** Compose any registered held command over captured recipient effects; no ordinary follower API fallback. */
 export function createTelegramFollowerSelectedCommandBinding(deps) {
-    const { ctx, operationId, registrationGeneration, name, recipient, command, deliver, recordOwnership, } = deps, target = { ...deps.target };
+    const { ctx, operationId, registrationGeneration, name, recipient, command, deliver, recordOwnership, isCurrentMenuOwnership, } = deps, target = { ...deps.target };
     const prepare = command.prepareHeldCommand, canPrepare = command.canPrepareHeldCommand;
-    const isCurrent = recipient.isCurrent, assertRecipientCurrent = recipient.assertRecipientCurrent, menu = deps.menu, menuPorts = menu && { ...menu };
+    const isCurrent = recipient.isCurrent, assertRecipientCurrent = recipient.assertRecipientCurrent, assertRecipientCurrentBounded = recipient.assertRecipientCurrentBounded, menu = deps.menu, menuPorts = menu && { ...menu };
     if ([
         prepare,
         canPrepare,
@@ -58,23 +58,29 @@ export function createTelegramFollowerSelectedCommandBinding(deps) {
         deps.recipient === recipient &&
         recipient.isCurrent === isCurrent &&
         recipient.assertRecipientCurrent === assertRecipientCurrent &&
+        recipient.assertRecipientCurrentBounded === assertRecipientCurrentBounded &&
         deps.command === command &&
         command.prepareHeldCommand === prepare &&
         command.canPrepareHeldCommand === canPrepare &&
         deps.deliver === deliver &&
         deps.recordOwnership === recordOwnership &&
+        deps.isCurrentMenuOwnership === isCurrentMenuOwnership &&
         deps.menu === menu &&
         (!menuPorts ||
             Object.entries(menuPorts).every(([key, value]) => Reflect.get(menu, key) === value));
     const current = () => portsCurrent() && isCurrent.call(recipient) && portsCurrent();
     if (!current())
         return undefined;
+    const boundedRecipient = assertRecipientCurrentBounded && ((isScopeCurrent, assertObserved) => assertRecipientCurrentBounded.call(recipient, () => (isScopeCurrent?.() ?? true) && current(), assertObserved));
     const api = BusApi.createTelegramSelectedMenuTextApi({
         operationId,
         registrationGeneration,
         target,
         assertAuthority: assertRecipientCurrent,
-        deliver,
+        assertResultAuthority: boundedRecipient,
+        deliver(effect, assertAuthority) {
+            return deliver.call(deps, effect, assertAuthority, boundedRecipient);
+        },
     });
     const rendered = Replies.createTelegramRenderedMessageDeliveryRuntime({
         sendMessage: api.sendMessage,
@@ -83,23 +89,54 @@ export function createTelegramFollowerSelectedCommandBinding(deps) {
         async sendRichMessage() {
             throw new Error("Selected command has no rich or ordinary API fallback.");
         },
-    });
+    }, menuPorts && boundedRecipient && isCurrentMenuOwnership ? {
+        assertAuthority: assertRecipientCurrent,
+        publishOwnership({ chatId, messageId, target: receiptTarget }) {
+            const refuseIssued = () => { throw new TelegramApi.TelegramApiAuthorityError(true); };
+            if (chatId !== target.chatId || receiptTarget?.chatId !== chatId ||
+                receiptTarget.threadId !== target.threadId || !Number.isSafeInteger(messageId) || messageId <= 0)
+                refuseIssued();
+            const observe = (isScopeCurrent) => {
+                try {
+                    return boundedRecipient(isScopeCurrent)?.catch(refuseIssued);
+                }
+                catch {
+                    refuseIssued();
+                }
+            };
+            const recordAndObserve = () => {
+                if (!current())
+                    refuseIssued();
+                const record = recordOwnership({ chatId, messageId, target: { ...target } });
+                return observe(() => !!record && record.chatId === chatId && record.messageId === messageId &&
+                    record.target.chatId === chatId && record.target.threadId === target.threadId && isCurrentMenuOwnership(record));
+            };
+            // Both observations may wait for entry. The one-shot write is between them, outside State.
+            const waiting = observe();
+            return waiting ? waiting.then(recordAndObserve) : recordAndObserve();
+        },
+    } : undefined);
     const menus = menuPorts &&
         Menu.createTelegramMenuActionRuntime({
             ...menuPorts,
             sendTextReply: rendered.sendTextReply,
             sendInteractiveMessage: rendered.sendInteractiveMessage,
             editInteractiveMessage: rendered.editInteractiveMessage,
-        });
+        }, boundedRecipient ? {
+            assertAuthority: assertRecipientCurrent,
+            isCurrent: current,
+            observe: boundedRecipient,
+        } : undefined);
     const effects = {
         sendTextReply: rendered.sendTextReply,
-        ...(menus ? { showStatus: menus.sendStatusMessage } : {}),
+        ...(menus ? { showStatus: menus.sendStatusMessage, assertStatusPublicationCurrent: boundedRecipient } : {}),
     };
     if (!canPrepare.call(command, name, effects) || !current())
         return undefined;
     return {
         isCurrent: current,
         assertRecipientCurrent,
+        assertRecipientCurrentBounded: boundedRecipient,
         prepare(readiness, context, input) {
             if (!current() ||
                 context !== ctx ||
@@ -155,16 +192,30 @@ export function createTelegramQueueBindingRuntime(deps) {
         if (admission.kind !== "acquired") {
             throw new Error(`Telegram Workspace admission refused active-turn protection: ${admission.reason}.`);
         }
+        const reportRelease = (error) => {
+            try {
+                deps.recordRuntimeEvent?.("dispatch", error, { phase: "active-turn-protection-release" });
+            }
+            catch { /* Cleanup diagnostics cannot replace a registration or submission outcome. */ }
+        };
+        const release = () => {
+            try {
+                void admission.release()?.catch(reportRelease);
+            }
+            catch (error) {
+                reportRelease(error);
+            }
+        };
         try {
             if (!isRegistrationCurrent()) {
                 throw new Error("Telegram follower registration is no longer published for the active turn.");
             }
         }
         catch (error) {
-            admission.release();
+            release();
             throw error;
         }
-        return admission.release;
+        return release;
     };
     const dispatch = Queue.createTelegramQueueDispatchRuntime({
         ...deps.store,
@@ -610,7 +661,7 @@ export function createTelegramLiveTargetWorkObserver(deps) {
         };
     };
 }
-export function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, groupHistory, }) {
+export function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isStorageReady, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, groupHistory, }) {
     GenerativeApps.registerTelegramBindTool(pi, {
         agentDir,
         onOwnerObserved: buttonActionStore.observeAppOwner,
@@ -677,6 +728,7 @@ export function registerTelegramCommandsAndTools({ pi, handleInternalAction, age
         }, { deliverAs: "nextTurn" });
     };
     Commands.registerTelegramBridgeCommands(pi, {
+        isStorageReady,
         handleInternalAction,
         promptForConfig: async (ctx, profileName) => {
             const nextProfileName = profileName ?? undefined;
@@ -789,7 +841,12 @@ export function registerTelegramCommandsAndTools({ pi, handleInternalAction, age
                     throw new Error("Telegram connection profile selection changed.");
                 return true;
             };
-            const reset = selectedToken ? lockedPollingRuntime.prepareConnection(ctx, isSelectionCurrent) : false;
+            const selected = Config.TELEGRAM_DEFAULT_PROFILE_NAME;
+            const reset = selectedToken || previousProfileName ? await lockedPollingRuntime.prepareConnection(ctx, isSelectionCurrent, {
+                selected,
+                outgoing: previousProfileName,
+                ...(!selectedToken ? { inspectOnly: true } : {}),
+            }) : false;
             if (!isSelectionCurrent())
                 return;
             if (previousProfileName) {
@@ -830,10 +887,16 @@ export function registerTelegramCommandsAndTools({ pi, handleInternalAction, age
                     throw new Error("Telegram connection profile selection changed.");
                 return true;
             };
-            const reset = selectedToken ? lockedPollingRuntime.prepareConnection(ctx, isSelectionCurrent) : false;
+            const outgoing = previousProfileName ?? Config.TELEGRAM_DEFAULT_PROFILE_NAME;
+            const switching = outgoing !== profileName;
+            const reset = selectedToken || switching ? await lockedPollingRuntime.prepareConnection(ctx, isSelectionCurrent, {
+                selected: profileName,
+                outgoing: switching ? outgoing : undefined,
+                ...(!selectedToken ? { inspectOnly: true } : {}),
+            }) : false;
             if (!isSelectionCurrent())
                 return false;
-            if (previousProfileName !== profileName) {
+            if (switching) {
                 await (stopPolling ?? lockedPollingRuntime.stop)();
                 if (!isSelectionCurrent())
                     return false;
@@ -854,7 +917,7 @@ export function registerTelegramCommandsAndTools({ pi, handleInternalAction, age
         },
     });
 }
-export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, activityRuntime, activityVerbosityRuntime, diagnostics, assistantOutputRuntime, sessionLifecycleRuntime, configStore, abort, typing, lifecycle, activeTurnRuntime, telegramQueueStore, modelSwitchController, previewRuntime, promptDispatchRuntime, deferredQueueDispatchRuntime, modelContextAvailabilityRuntime, disconnectOnQuit, shutdownGenerativeAppLiveSurfaces, resolveAutomaticThreadCleanupEnabled, buttonActionStore, callMultipart, sendChatAction, sendRecordVoiceAction, sendMarkdownReply, sendTextReply, sendAgentNotice, dispatchNextQueuedTelegramTurn, onSteerTurnEnd, releaseNativeSteerProtection, onPromptHandedOff, answerGuestQuery, editGuestInlineMessage, deleteMessage, sendGuestReply, editGuestReply, stopGuestPlaceholder, stopGroupPlaceholder, deleteGroupPlaceholder, activeToolFence, preparePreviewDelivery, finalizeMarkdownPreview, proactivePushTargetGetter, getAssistantRenderingMode, recordMessageOwnership, canSendAgentActivity, isSessionContextActive = () => true, getSessionGeneration, isTurnTransportActive, updateStatus, recordRuntimeEvent, onSessionSettled, }) {
+export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, activityRuntime, activityVerbosityRuntime, diagnostics, assistantOutputRuntime, sessionLifecycleRuntime, configStore, abort, typing, lifecycle, activeTurnRuntime, telegramQueueStore, modelSwitchController, previewRuntime, promptDispatchRuntime, deferredQueueDispatchRuntime, modelContextAvailabilityRuntime, disconnectOnQuit, shutdownGenerativeAppLiveSurfaces, resolveAutomaticThreadCleanupEnabled, buttonActionStore, callMultipart, sendChatAction, sendRecordVoiceAction, sendMarkdownReply, sendTextReply, sendAgentNotice, dispatchNextQueuedTelegramTurn, onSteerTurnEnd, releaseNativeSteerProtection, onPromptHandedOff, answerGuestQuery, editGuestInlineMessage, deleteMessage, sendGuestReply, editGuestReply, stopGuestPlaceholder, stopGroupPlaceholder, deleteGroupPlaceholder, activeToolFence, preparePreviewDelivery, finalizeMarkdownPreview, proactivePushTargetGetter, getAssistantRenderingMode, recordMessageOwnership, canSendAgentActivity, isStorageReady, isSessionContextActive = () => true, getSessionGeneration, isTurnTransportActive, updateStatus, recordRuntimeEvent, onSessionSettled, }) {
     const baseAgentEndResetter = Runtime.createTelegramAgentEndResetter({
         abort,
         typing,
@@ -1128,19 +1191,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
         recordRuntimeEvent,
     });
     const messageActivityHooks = messageActivityTypingHooks;
-    Lifecycle.registerTelegramLifecycleHooks(pi, {
-        isSessionActive: isSessionContextActive,
-        ...sessionLifecycleRuntime,
-        ...agentLifecycleHooks,
-        ...(onSteerTurnEnd ? {
-            onTurnEnd(event, ctx) {
-                const result = onSteerTurnEnd(event, ctx);
-                return result ? { ...result, entries: [...event.entries, ...(result.entries ?? [])] } : undefined;
-            },
-        } : {}),
-        onInput(event) {
-            activityRuntime.recordInputSource(event.source ?? "unknown");
-        },
+    const bindSurface = (services) => ({
         async onSessionStart(event, ctx) {
             activeToolFence?.restore();
             buttonActionStore.clear?.();
@@ -1154,7 +1205,7 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
             activityRuntime.onSessionStart?.();
             activityVerbosityRuntime?.reset();
             modelContextAvailabilityRuntime.reconcile();
-            await sessionLifecycleRuntime.onSessionStart(event, ctx);
+            await services.onSessionStart(event, ctx);
         },
         async onSessionShutdown(event, ctx) {
             const generation = getSessionGeneration?.();
@@ -1199,8 +1250,23 @@ export function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, 
             }
             if (!isCurrent())
                 return;
-            await sessionLifecycleRuntime.onSessionShutdown(event, ctx);
+            await services.onSessionShutdown(event, ctx);
         },
+    });
+    Lifecycle.registerTelegramLifecycleHooks(pi, {
+        isSessionActive: ctx => isSessionContextActive(ctx) && isStorageReady?.() !== false,
+        onModelSelect: sessionLifecycleRuntime.onModelSelect,
+        ...agentLifecycleHooks,
+        ...(onSteerTurnEnd ? {
+            onTurnEnd(event, ctx) {
+                const result = onSteerTurnEnd(event, ctx);
+                return result ? { ...result, entries: [...event.entries, ...(result.entries ?? [])] } : undefined;
+            },
+        } : {}),
+        onInput(event) {
+            activityRuntime.recordInputSource(event.source ?? "unknown");
+        },
+        ...(sessionLifecycleRuntime.bindSessionSurface?.(bindSurface) ?? bindSurface(sessionLifecycleRuntime)),
         async onSessionBeforeCompact(event, ctx) {
             if (!isSessionContextActive(ctx))
                 return;

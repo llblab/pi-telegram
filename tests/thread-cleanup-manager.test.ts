@@ -25,6 +25,8 @@ import {
   executeTelegramInactiveThreadCleanup,
   planTelegramInactiveThreadCleanup,
 } from "../lib/thread-cleanup-manager.ts";
+import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
+import { createTelegramWorkspaceOperationRuntime } from "../lib/workspace-retirement.ts";
 import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } from "../lib/workspace-admission.ts";
 import { createTelegramTopicTargetStore, createTelegramWorkspaceBindingIdentity } from "../lib/threads.ts";
 import { resolveTelegramServiceJournalStorage, resolveTelegramTempDir } from "../lib/paths.ts";
@@ -227,7 +229,7 @@ async function withManualCleanupRuntime(run: (fixture: {
   ledger: ReturnType<typeof createTelegramWorkspaceAdmissionLedger>;
   state: { epoch: number; protection: "clear" | "protected"; duringFence: boolean; unknownDelete: boolean; lateEpoch: boolean; lateCommit: boolean; noLeader: boolean; loadDrift: boolean; failCommit: boolean; deletes: number; loads: number };
   rebuild(): ReturnType<typeof createTelegramInactiveThreadCleanupRuntime>;
-}) => Promise<void>): Promise<void> {
+}) => Promise<void>, wait?: "none" | "acquire" | "release" | "fence" | "stale-fence" | "settle" | "settle-confirm" | "settle-complete"): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "pi-manual-cleanup-runtime-"));
   try {
     const state = { epoch: 1, protection: "clear" as "clear" | "protected", duringFence: false,
@@ -243,7 +245,12 @@ async function withManualCleanupRuntime(run: (fixture: {
     const ledgerOptions = { path: join(dir, "ledger.json"), stateProfile: "work",
       profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
       owner: cleanupOwner, getNowMs: () => 100 };
-    const ledger = createTelegramWorkspaceAdmissionLedger(ledgerOptions);
+    let destructive = false, attempts = 0;
+    const ledger = wait ? delayedWorkspaceAdmission(dir, phase => {
+      if (phase === wait || wait === "stale-fence" || wait === (phase === "acquire" ? "settle-confirm" : "settle-complete")) state.epoch++;
+    }, "work", "fixture", () => wait.startsWith("settle") ? state.deletes > 0 :
+      !wait.endsWith("fence") || (destructive && ++attempts <= 2)).admission : createTelegramWorkspaceAdmissionLedger(ledgerOptions);
+    const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => ledger });
     const rebuild = () => createTelegramInactiveThreadCleanupRuntime({
       store: { ...threads, async load() { state.loads++; await threads.load(); if (state.loadDrift) state.epoch++; },
         async commitInactiveWorkspaceCleanup(candidate, current) {
@@ -263,13 +270,8 @@ async function withManualCleanupRuntime(run: (fixture: {
         admissionProfileKey: authority.ledger.getProfileKey(), getNowMs: () => 100 }); },
       getProtection() { return { liveOwner: "clear", acceptedWork: state.duringFence && ledger.read().fence ? "protected" : state.protection, deliveryAuthority: "clear" }; },
       getProcessLiveness: () => "alive",
-      async runExclusive(operation) { return operation(); },
-      async runWorkspaceOperation(input, operation) {
-        assert.deepEqual(input.scopes, [{ kind: "profile" }]);
-        const acquired = ledger.acquireAdmission({ ...input, scope: { kind: "profile" } });
-        if (acquired.kind !== "acquired") throw new Error("review admission blocked");
-        try { return await operation(); } finally { ledger.releaseAdmission(acquired.lease); }
-      },
+      runExclusive(operation) { destructive = true; return operations.runExclusive(operation); },
+      runWorkspaceOperation: operations.run,
       async deleteThread(authorize) {
         assert.deepEqual(authorize(), { chatId: 7, threadId: 42 });
         assert.equal(ledger.read().fence?.phase, "deletion-issued");
@@ -282,6 +284,43 @@ async function withManualCleanupRuntime(run: (fixture: {
     await run({ runtime: rebuild(), threads, ledger, state, rebuild });
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
+
+test("Cleanup review refuses superseded State waits without issuing deletion", async () => {
+  for (const phase of ["acquire", "release"] as const) {
+    await withManualCleanupRuntime(async ({ runtime, ledger, state }) => {
+      await assert.rejects(runtime.review(), /authority changed/);
+      assert.equal(state.loads, phase === "acquire" ? 0 : 1);
+      assert.deepEqual(ledger.read().leases, []);
+      assert.equal(state.deletes, 0);
+    }, phase);
+  }
+});
+
+for (const wait of ["fence", "stale-fence"] as const)
+test(`Manual cleanup waits before destructive admission only (${wait})`, async () => {
+  await withManualCleanupRuntime(async ({ runtime, ledger, state }) => {
+    const review = await runtime.review();
+    const result = await runtime.clean(review.operationId!);
+    assert.equal(result.deleted, wait === "fence" ? 1 : 0);
+    assert.equal(state.deletes, result.deleted);
+    assert.equal(ledger.read().fence, undefined);
+    assert.deepEqual(ledger.read().leases, []);
+  }, wait);
+});
+
+for (const wait of ["settle", "settle-confirm", "settle-complete"] as const)
+test(`Manual deletion never reissues across State settlement waits (${wait})`, async () => {
+  await withManualCleanupRuntime(async ({ runtime, ledger, threads, state, rebuild }) => {
+    const review = await runtime.review();
+    const result = await runtime.clean(review.operationId!);
+    assert.equal(state.deletes, 1);
+    assert.equal(result.deleted, wait === "settle" ? 1 : 0);
+    assert.equal(ledger.read().fence?.phase, wait === "settle-confirm" ? "deletion-issued" : wait === "settle-complete" ? "commit-ready" : undefined);
+    assert.equal(!!threads.getWorkspaceBinding("/retained"), wait === "settle-confirm");
+    await rebuild().clean(review.operationId!);
+    assert.equal(state.deletes, 1);
+  }, wait);
+});
 
 test("Manual Settings cleanup reviews without deleting and confirms only the exact slotless target", async () => {
   await withManualCleanupRuntime(async ({ runtime, threads, state, ledger }) => {
@@ -298,7 +337,7 @@ test("Manual Settings cleanup reviews without deleting and confirms only the exa
     await runtime.clean(review.operationId!);
     assert.equal(state.deletes, 1);
     assert.ok(state.loads >= 3, "review, candidate and fenced revalidation reload the canonical store");
-  });
+  }, "none");
 });
 
 test("Manual cleanup refuses absent leadership and authority loss during fresh loading", async () => {

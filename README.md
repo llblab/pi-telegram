@@ -16,6 +16,8 @@ This repository is an actively maintained standalone fork of [`badlogic/pi-teleg
 
 ## Install
 
+**Upgrading a shared installation:** stop all Pi instances using the same agent directory, update them together, then restart. The first session moves shared State and logs into `runtime/` using same-filesystem hard links. Do not mix versions or delete files to resolve a conflict. See [storage and recovery](./docs/architecture.md#consolidated-runtime-root).
+
 From npm:
 
 ```bash

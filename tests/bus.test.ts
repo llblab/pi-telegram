@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 
@@ -287,7 +287,7 @@ for (const mode of ["current", "generic", "legacy-mode", "without-branch", "old-
 
 for (const mode of ["completed", "unknown", "not-issued", "no-ack", "released", "wrong-source", "extra-source", "extra-result", "extra-recipient", "bad-command", "not-issued-ack", "wrong-key", "missing-proof", "lost-response"] as const) {
   test(`Status completion controller observes exact expected source without issuing work (${mode})`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-status-observe-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "observe", "consolidated");
+    const dir = mkdtempSync(join(tmpdir(), "pi-status-observe-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "observe");
     const preparedSource = { journalBindingKey: "journal", updateId: 100, sourceSha256: "a".repeat(64) }, selectedCommand = { name: "start" as const, target: { chatId: 7, threadId: 42 } };
     const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
     let calls = 0;
@@ -320,7 +320,7 @@ for (const mode of ["completed", "unknown", "not-issued", "no-ack", "released", 
 for (const phase of ["save", "apply", "release"] as const) {
   for (const mode of ["current", "generic-ack", "wrong-target", "wrong-name", "extra-ack", "lost-ack", "missing-local", "missing-peer", "legacy-local", "legacy-peer", "delivery-missing", "target-mismatch", "late-protocol", "mutated-input", "missing-source", "source-key", "source-id", "source-hash", "source-extra", "input-source-bad"] as const) {
     test(`Selected status controller binds exact singleton branch across one IPC attempt (${phase}/${mode})`, async () => {
-      const dir = mkdtempSync(join(tmpdir(), "pi-status-input-wire-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "status", "consolidated");
+      const dir = mkdtempSync(join(tmpdir(), "pi-status-input-wire-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "status");
       const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-thread-rebind-command-set-v1"];
       const local = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: mode === "missing-local" ? caps.slice(0, -1) : mode === "legacy-local" ? caps.map(cap => cap === "live-thread-rebind-command-set-v1" ? "live-thread-rebind-status-v1" : cap) : caps });
       const follower = { instanceId: "follower", sessionId: "session", slot: "A", cwd: dir, pid: process.pid, processBirthId: `${process.pid}:status-wire`, sessionGeneration: 1,
@@ -668,24 +668,18 @@ test("Wrapped follower owner keys expose their raw process-birth identity", () =
   }
 });
 
-test("Bus process runtime resolves live profile endpoints", () => {
-  let profileName: string | undefined;
-  const runtime = createTelegramBusProcessRuntime({
-    getActiveProfileName: () => profileName,
-    pid: 42,
-    parentPid: 7,
-    parentProcessIdentity: "7:start:test",
-    createdAtMs: 1000,
-  });
+test("Bus process runtime retains its owner and resolves endpoints through its original profile selector", () => {
+  let profile: string | undefined;
+  const input = { getActiveProfileName: () => profile, pid: 42, parentPid: 7, parentProcessIdentity: "7:start:test", createdAtMs: 1000 };
+  const runtime = createTelegramBusProcessRuntime(input);
   assert.equal(runtime.instanceId, "42:1000");
   assert.equal(runtime.manualFollowerOwnerId, "7:start:test");
-  const defaultLeaderPath = runtime.getLeaderSocketPath();
-  const defaultFollowerPath = runtime.getFollowerSocketPath();
-  profileName = "work";
-  assert.notEqual(runtime.getLeaderSocketPath(), defaultLeaderPath);
-  assert.notEqual(runtime.getFollowerSocketPath(), defaultFollowerPath);
-  assert.match(runtime.getLeaderSocketPath(), /work/);
-  assert.match(runtime.getFollowerSocketPath(), /work/);
+  input.getActiveProfileName = () => "replacement";
+  for (const next of [undefined, "work", "other"]) {
+    profile = next;
+    assert.equal(runtime.getLeaderSocketPath(), getTelegramBusSocketPath(undefined, undefined, next));
+    assert.equal(runtime.getFollowerSocketPath(), getTelegramBusFollowerSocketPath(runtime.instanceId, undefined, undefined, next));
+  }
 });
 
 test("Bus process runtime falls back to pid without a parent pid", () => {
@@ -699,25 +693,7 @@ test("Bus process runtime falls back to pid without a parent pid", () => {
   assert.equal(runtime.manualFollowerOwnerId, "42:start:test");
 });
 
-test("Bus transport boundary derives socket and pipe endpoints", () => {
-  assert.equal(
-    getTelegramBusLeaderEndpoint({ agentDir: "/agent", platform: "linux" }),
-    join("/agent", "tmp", "pi-telegram", "bus.sock"),
-  );
-  assert.equal(
-    getTelegramBusFollowerEndpoint({
-      agentDir: "/agent",
-      platform: "linux",
-      instanceId: "pid:123",
-    }),
-    join("/agent", "tmp", "pi-telegram", "followers", "pid_123.sock"),
-  );
-  const pipe = getTelegramBusLeaderEndpoint({
-    agentDir: "C:\\Users\\Admin\\.pi\\agent",
-    platform: "win32",
-  });
-  assert.match(pipe, /^\\\\\.\\pipe\\pi-telegram-.+-bus$/);
-  assert.equal(getTelegramBusTransportKind(pipe), "pipe");
+test("Explicit IPC endpoints retain their platform transport resolution", () => {
   assert.equal(getTelegramBusTransportKind("/tmp/bus.sock"), "socket");
   assert.equal(
     getTelegramBusTransportKind(
@@ -799,45 +775,40 @@ test("Bus transport error classifier marks transient IPC failures retryable", ()
   );
 });
 
-// Uses POSIX absolute agent paths for both layouts, which a Windows host cannot resolve as exact absolute paths.
-test("Consolidated IPC uses short collision-resistant profile/recipient names and never redirects outside runtime", { skip: process.platform === "win32" }, () => {
-  const agentDir = "/agent";
+for (const platform of ["linux", "win32"] as const) test(`Canonical IPC scopes profile and recipient endpoints (${platform})`, {
+  skip: platform === "linux" && process.platform === "win32",
+}, () => {
+  const agentDir = platform === "win32" ? "C:\\Users\\Admin\\.pi\\agent" : "/agent";
   const profiles = [undefined, "work", "WORK", "work/name", "work_name", "x".repeat(300)];
-  for (const platform of ["linux", "win32"] as const) {
-    const leaders = profiles.map(profile => getTelegramBusSocketPath(agentDir, platform, profile, "consolidated"));
-    const followers = profiles.map(profile => getTelegramBusFollowerSocketPath("pid:123", agentDir, platform, profile, "consolidated"));
-    assert.equal(new Set([...leaders, ...followers]).size, profiles.length * 2);
-    assert.equal(leaders[0], getTelegramBusSocketPath(agentDir, platform, "default", "consolidated"));
-    assert.notEqual(followers[1], getTelegramBusFollowerSocketPath("pid_123", agentDir, platform, "work", "consolidated"));
-    for (const endpoint of [...leaders, ...followers]) {
-      if (platform === "linux") assert.match(endpoint, /^\/agent\/tmp\/pi-telegram\/runtime\/(?:bus|f)\.[a-f0-9]{16}\.sock$/u);
-      else assert.equal(getTelegramBusTransportKind(endpoint), "pipe");
+  const leaders = profiles.map(profile => getTelegramBusSocketPath(agentDir, platform, profile));
+  const followers = profiles.map(profile => getTelegramBusFollowerSocketPath("pid:123", agentDir, platform, profile));
+  assert.equal(new Set([...leaders, ...followers]).size, profiles.length * 2);
+  assert.equal(leaders[0], getTelegramBusSocketPath(agentDir, platform, "default"));
+  assert.equal(followers[0], getTelegramBusFollowerSocketPath("pid:123", agentDir, platform, "default"));
+  assert.notEqual(followers[1], getTelegramBusFollowerSocketPath("pid_123", agentDir, platform, "work"));
+  for (const [prefix, endpoints] of [["bus", leaders], ["f", followers]] as const) {
+    for (const endpoint of endpoints) {
+      if (platform === "linux") {
+        assert.equal(dirname(endpoint), join(agentDir, "tmp", "pi-telegram", "runtime"));
+        assert.match(basename(endpoint), new RegExp(`^${prefix}\\.[a-f0-9]{16}\\.sock$`, "u"));
+      } else {
+        assert.match(endpoint, /^\\\\\.\\pipe\\pi-telegram-[A-Za-z0-9_-]{16}-(?:bus|follower)-[a-f0-9]{16}$/u);
+      }
       assert.equal(resolveTelegramBusSocketPath(endpoint, platform), endpoint);
     }
   }
-  const longLogical = getTelegramBusSocketPath("/" + "long".repeat(30), "linux", "work", "consolidated");
+  if (platform === "win32") return;
+  const longLogical = getTelegramBusSocketPath("/" + "long".repeat(30), "linux", "work");
   assert.match(longLogical, /\/tmp\/pi-telegram\/runtime\/bus\.[a-f0-9]{16}\.sock$/u, "Logical identity stays in the runtime namespace");
   assert.match(resolveTelegramBusSocketPath(longLogical, "linux"), /pi-telegram-[^/]+\/[a-f0-9]{16}\.sock$/u,
     "Only an over-capacity socket uses the bounded private fallback");
-  assert.throws(() => getTelegramBusFollowerSocketPath("pid:123", "relative-agent", "linux", "work", "consolidated"), /exact absolute runtime path/u);
-});
-
-test("Consolidated bus process runtime retains its layout and selector while resolving current profile values", () => {
-  let profile: string | undefined = "work";
-  const input = { pid: 42, parentPid: 1, createdAtMs: 1000, getActiveProfileName: () => profile, endpointLayout: "consolidated" as const };
-  const runtime = createTelegramBusProcessRuntime(input);
-  input.getActiveProfileName = () => "replacement";
-  input.endpointLayout = undefined as unknown as "consolidated";
-  assert.equal(runtime.getLeaderSocketPath(), getTelegramBusSocketPath(undefined, undefined, "work", "consolidated"));
-  assert.equal(runtime.getFollowerSocketPath(), getTelegramBusFollowerSocketPath(runtime.instanceId, undefined, undefined, "work", "consolidated"));
-  profile = "other";
-  assert.equal(runtime.getLeaderSocketPath(), getTelegramBusSocketPath(undefined, undefined, "other", "consolidated"));
+  assert.throws(() => getTelegramBusFollowerSocketPath("pid:123", "relative-agent", "linux", "work"), /exact absolute runtime path/u);
 });
 
 test("Consolidated native IPC request/ACK and profile restart keep every socket/staging artifact below runtime", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-ipc-"));
   let profile = "work";
-  const socketPath = () => getTelegramBusSocketPath(dir, process.platform, profile, "consolidated");
+  const socketPath = () => getTelegramBusSocketPath(dir, process.platform, profile);
   const server = createTelegramBusLocalServer({ socketPath,
     handleEnvelope: envelope => ({ kind: "bus.ack", requestId: envelope.requestId, ok: true }) });
   try {
@@ -852,60 +823,6 @@ test("Consolidated native IPC request/ACK and profile restart keep every socket/
       await server.stop();
     }
   } finally { await server.stop(); rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("Bus socket path is scoped under the agent temp directory", () => {
-  assert.equal(
-    getTelegramBusSocketPath("/agent", "linux"),
-    join("/agent", "tmp", "pi-telegram", "bus.sock"),
-  );
-  assert.equal(
-    getTelegramBusFollowerSocketPath("pid:123", "/agent", "linux"),
-    join("/agent", "tmp", "pi-telegram", "followers", "pid_123.sock"),
-  );
-});
-
-test("Bus socket paths isolate named profiles and preserve default Unix paths", () => {
-  assert.equal(
-    getTelegramBusSocketPath("/agent", "linux", "work"),
-    join("/agent", "tmp", "pi-telegram", "bus.work.sock"),
-  );
-  assert.equal(
-    getTelegramBusFollowerSocketPath("pid:123", "/agent", "linux", "work"),
-    join("/agent", "tmp", "pi-telegram", "followers", "work", "pid_123.sock"),
-  );
-  assert.notEqual(
-    getTelegramBusSocketPath("/agent", "linux", "work"),
-    getTelegramBusSocketPath("/agent", "linux", "personal"),
-  );
-});
-
-test("Bus socket path uses profile-scoped Windows named pipes on win32", () => {
-  assert.match(
-    getTelegramBusSocketPath("C:\\Users\\me\\.pi\\agent", "win32"),
-    /^\\\\\.\\pipe\\pi-telegram-[A-Za-z0-9_-]{16}-bus$/,
-  );
-  assert.match(
-    getTelegramBusFollowerSocketPath(
-      "pid:123/unsafe",
-      "C:\\Users\\me\\.pi\\agent",
-      "win32",
-    ),
-    /^\\\\\.\\pipe\\pi-telegram-[A-Za-z0-9_-]{16}-follower-pid_123_unsafe$/,
-  );
-  assert.match(
-    getTelegramBusSocketPath("C:\\Users\\me\\.pi\\agent", "win32", "work"),
-    /^\\\\\.\\pipe\\pi-telegram-[A-Za-z0-9_-]{16}-bus-work$/,
-  );
-  assert.match(
-    getTelegramBusFollowerSocketPath(
-      "pid:123/unsafe",
-      "C:\\Users\\me\\.pi\\agent",
-      "win32",
-      "work",
-    ),
-    /^\\\\\.\\pipe\\pi-telegram-[A-Za-z0-9_-]{16}-follower-work-pid_123_unsafe$/,
-  );
 });
 
 test("Bus request id factory owns one monotonic instance sequence", () => {
@@ -2070,7 +1987,7 @@ test("Old bus server stop cannot invalidate a replacement endpoint generation", 
 });
 
 for (const artifact of ["source", "compiled"] as const)
-for (const boundary of ["stop", "restart", "replacement", "join", "commit-stop", "commit-caught-loss", "provider"] as const)
+for (const boundary of ["stop", "restart", "replacement", "join", "commit-wait", "commit-stop", "commit-caught-loss", "provider"] as const)
 test(`Native server startup retains its original publication lifetime (${artifact}/${boundary})`, async () => {
   const Model = artifact === "source" ? { createTelegramBusLocalServer, resolveTelegramBusSocketPath, sendTelegramBusLocalEnvelope }
     : await import("../dist/lib/bus.js");
@@ -2078,7 +1995,10 @@ test(`Native server startup retains its original publication lifetime (${artifac
   let ready!: () => void, release!: () => void, armed = true, secondSettled = false, stopping: Promise<void> | undefined, locator = socketPath;
   const gate = new Promise<void>(resolve => { release = resolve; }), entered = new Promise<void>(resolve => { ready = resolve; });
   const server = Model.createTelegramBusLocalServer({ socketPath: () => locator,
-    async beforeEndpointPublication() { if (armed) { ready(); await gate; } },
+    async beforeEndpointPublication() { if (armed && boundary !== "commit-wait") { ready(); await gate; } },
+    ...(boundary === "commit-wait" ? { async commitEndpointPublication(commit: () => void) {
+      ready(); await gate; commit(); return true;
+    } } : {}),
     ...(["commit-stop", "commit-caught-loss"].includes(boundary) ? { commitEndpointPublication(commit: () => void) {
       if (armed) stopping = server.stop();
       if (boundary === "commit-caught-loss") { try { commit(); } catch { /* The producer catches original authority loss. */ } } else commit();
@@ -2096,7 +2016,7 @@ test(`Native server startup retains its original publication lifetime (${artifac
       await new Promise<void>(resolve => setImmediate(resolve));
       assert.equal(secondSettled, false, "A concurrent start must join actual endpoint publication, not the merely allocated server handle");
     }
-    if (boundary === "stop" || boundary === "restart") await server.stop();
+    if (boundary === "stop" || boundary === "restart" || boundary === "commit-wait") await server.stop();
     if (boundary === "provider") locator = join(dir, "replacement-source.sock");
     if (boundary === "restart") { armed = false; await server.start(); }
     if (boundary === "replacement") await replacement.start();
@@ -2106,7 +2026,7 @@ test(`Native server startup retains its original publication lifetime (${artifac
     await second; await stopping;
     if (boundary === "join") assert.deepEqual(result, { ok: true });
     else assert.ok("error" in result && result.error instanceof Error, "A stopped start cannot publish success after its original generation ended");
-    if (["stop", "commit-stop", "commit-caught-loss", "provider"].includes(boundary)) {
+    if (["stop", "commit-wait", "commit-stop", "commit-caught-loss", "provider"].includes(boundary)) {
       assert.equal((await probeTelegramBusEndpoint({ endpoint, timeoutMs: 50 })).reachable, false);
       if (getTelegramBusTransportKind(endpoint) === "socket") assert.throws(() => lstatSync(endpoint), { code: "ENOENT" }, "No late dangling endpoint may be published by the stopped start");
     } else {
@@ -2440,11 +2360,14 @@ test("Bus local client accepts a buffered response after its event loop resumes 
         instanceId: "stall-test",
       })
     : resolveTelegramBusSocketPath(join(dir, "bus.sock"));
+  const responseTimeoutMs = 100;
+  const stall = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
   const worker = new Worker(
     `
       import { createServer } from "node:net";
       import { parentPort, workerData } from "node:worker_threads";
 
+      const { stall, timeoutMs } = workerData;
       const server = createServer((socket) => {
         let buffer = "";
         socket.setEncoding("utf8");
@@ -2454,21 +2377,22 @@ test("Bus local client accepts a buffered response after its event loop resumes 
           const newlineIndex = buffer.indexOf("\\n");
           if (newlineIndex < 0) return;
           const envelope = JSON.parse(buffer.slice(0, newlineIndex));
-          parentPort.postMessage("received");
-          setTimeout(() => {
-            socket.end(JSON.stringify({
-              kind: "bus.ack",
-              requestId: envelope.requestId,
-              ok: true,
-            }) + "\\n", () => {
-              server.close(() => parentPort.close());
-            });
-          }, 5);
+          Atomics.wait(stall, 0, 0, timeoutMs);
+          if (Atomics.load(stall, 0) !== 1) return;
+          // A named pipe's EOF can wait for the reader. Observe the ACK write separately.
+          socket.write(JSON.stringify({
+            kind: "bus.ack",
+            requestId: envelope.requestId,
+            ok: true,
+          }) + "\\n", (error) => {
+            if (!error) Atomics.compareExchange(stall, 1, 0, 1);
+            socket.end(() => server.close(() => parentPort.close()));
+          });
         });
       });
       server.listen(workerData.socketPath, () => parentPort.postMessage("ready"));
     `,
-    { eval: true, workerData: { socketPath } },
+    { eval: true, workerData: { socketPath, stall, timeoutMs: responseTimeoutMs } },
   );
   try {
     await new Promise<void>((resolve, reject) => {
@@ -2478,22 +2402,28 @@ test("Bus local client accepts a buffered response after its event loop resumes 
       });
       worker.once("error", reject);
     });
-    const received = new Promise<void>((resolve) => {
-      worker.once("message", () => resolve());
-    });
-    const responsePromise = sendTelegramBusLocalEnvelope({
+    let wroteDuringStall = false;
+    const response = await sendTelegramBusLocalEnvelope({
       socketPath,
-      timeoutMs: 100,
+      timeoutMs: responseTimeoutMs,
       envelope: {
         kind: "follower.heartbeat",
         requestId: "inst-a:stalled-event-loop",
         instanceId: "inst-a",
         sentAtMs: 2000,
       },
-    });
-    await received;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
-    assert.deepEqual(await responsePromise, {
+      onRequestIssued() {
+        // Enter the stall after the native request write, without depending on a worker
+        // timer or servicing a parent message first. Close the witness before returning to I/O.
+        queueMicrotask(() => {
+          Atomics.store(stall, 0, 1);
+          Atomics.notify(stall, 0);
+          Atomics.wait(stall, 2, 0, 150);
+          wroteDuringStall = Atomics.exchange(stall, 1, 2) === 1;
+        });
+      },
+    }).finally(() => assert.ok(wroteDuringStall, "The peer must complete the native ACK write during the client stall"));
+    assert.deepEqual(response, {
       kind: "bus.ack",
       requestId: "inst-a:stalled-event-loop",
       ok: true,

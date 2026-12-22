@@ -81,9 +81,13 @@ export interface TelegramReplyTransport<TReplyMarkup> {
     }) => Promise<number | undefined>;
 }
 export declare function buildTelegramReplyTransport<TReplyMarkup>(deps: TelegramReplyDeliveryDeps<TReplyMarkup>): TelegramReplyTransport<TReplyMarkup>;
+type TelegramSelectedMenuOwnershipPublication = {
+    assertAuthority: () => void;
+    publishOwnership: (receipt: Parameters<TelegramReplyOwnershipRecorder["record"]>[0]) => void | Promise<void>;
+};
 export declare function sendTelegramRenderedChunks<TReplyMarkup>(chatId: number, chunks: TelegramRenderedChunk[], deps: TelegramReplyDeliveryDeps<TReplyMarkup>, options?: TelegramUiReplyTargetOptions & {
     replyMarkup?: TReplyMarkup;
-}): Promise<number | undefined>;
+}, selectedMenu?: TelegramSelectedMenuOwnershipPublication): Promise<number | undefined>;
 export declare function editTelegramRenderedMessage<TReplyMarkup>(chatId: number, messageId: number, chunks: TelegramRenderedChunk[], deps: TelegramReplyDeliveryDeps<TReplyMarkup>, options?: TelegramUiReplyTargetOptions & {
     replyMarkup?: TReplyMarkup;
 }): Promise<number | undefined>;
@@ -154,8 +158,8 @@ export interface TelegramRenderedMessageDeliveryRuntimeDeps<TReplyMarkup> extend
     getAssistantRenderingMode?: () => TelegramAssistantRenderingMode;
     sendRichMessage: (body: TelegramSendRichMessageBody, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<TelegramSentMessage>;
 }
-export declare function createTelegramRenderedMessageDeliveryRuntime<TReplyMarkup>(deps: TelegramRenderedMessageDeliveryRuntimeDeps<TReplyMarkup>): TelegramRenderedMessageDeliveryRuntime<TReplyMarkup>;
-export declare function createTelegramRenderedMessageRuntime<TReplyMarkup>(deps: TelegramRenderedMessageRuntimeDeps<TReplyMarkup>): TelegramRenderedMessageRuntime<TReplyMarkup>;
+export declare function createTelegramRenderedMessageDeliveryRuntime<TReplyMarkup>(deps: TelegramRenderedMessageDeliveryRuntimeDeps<TReplyMarkup>, selectedMenu?: TelegramSelectedMenuOwnershipPublication): TelegramRenderedMessageDeliveryRuntime<TReplyMarkup>;
+export declare function createTelegramRenderedMessageRuntime<TReplyMarkup>(deps: TelegramRenderedMessageRuntimeDeps<TReplyMarkup>, sendInteractiveChunks?: TelegramReplyTransport<TReplyMarkup>["sendRenderedChunks"]): TelegramRenderedMessageRuntime<TReplyMarkup>;
 /**
  * Guest reply sender: answers guest queries with native Rich Markdown content.
  * Guest queries use InlineQueryResult input_message_content rather than chat

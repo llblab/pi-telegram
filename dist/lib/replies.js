@@ -158,21 +158,24 @@ export function buildTelegramReplyTransport(deps) {
         },
     };
 }
-export async function sendTelegramRenderedChunks(chatId, chunks, deps, options) {
+export async function sendTelegramRenderedChunks(chatId, chunks, deps, options, selectedMenu) {
     return sendTelegramChunkSequence(chatId, chunks, options?.replyToMessageId, options, deps.recordOwnership, (chunk, fields, callOptions) => deps.sendMessage({
         chat_id: chatId,
         text: chunk.text,
         parse_mode: chunk.parseMode,
         ...fields,
-    }, callOptions));
+    }, callOptions), selectedMenu);
 }
 /**
  * Ordered chunk delivery: only the first chunk replies, only the last carries markup, and authority is rechecked
  * before issuance and after every response/ownership publication.
  */
-async function sendTelegramChunkSequence(chatId, chunks, replyToMessageId, options, recordOwnership, send) {
+async function sendTelegramChunkSequence(chatId, chunks, replyToMessageId, options, recordOwnership, send, selectedMenu) {
     const authorityOptions = captureTelegramUiAuthorityOptions(options);
     const target = options?.target && { ...options.target }, assertAuthority = getTelegramUiAuthorityAssertion(authorityOptions), replyMarkup = options?.replyMarkup;
+    const publishSelectedOwnership = chunks.length === 1 && selectedMenu && authorityOptions?.assertAuthority === selectedMenu.assertAuthority
+        ? selectedMenu.publishOwnership
+        : undefined;
     assertTelegramInlineKeyboardCallbackData(replyMarkup);
     let lastMessageId;
     for (const [index, chunk] of chunks.entries()) {
@@ -183,13 +186,23 @@ async function sendTelegramChunkSequence(chatId, chunks, replyToMessageId, optio
                 ...(replyParameters ? { reply_parameters: replyParameters } : {}),
                 ...(target ? getTelegramTargetThreadParams(target) : {}),
             }, authorityOptions);
-            assertTelegramApiCallAuthority(assertAuthority, true);
+            // The exact selected publisher uses its bounded canonical proof before and after ownership publication.
+            if (!publishSelectedOwnership)
+                assertTelegramApiCallAuthority(assertAuthority, true);
             return sent;
         });
-        assertTelegramApiCallAuthority(assertAuthority, true);
-        lastMessageId = sent.message_id;
-        recordOwnership?.({ chatId, messageId: sent.message_id, target });
-        assertTelegramApiCallAuthority(assertAuthority, true);
+        if (publishSelectedOwnership) {
+            lastMessageId = sent.message_id;
+            const waiting = publishSelectedOwnership({ chatId, messageId: lastMessageId, target });
+            if (waiting)
+                await waiting;
+        }
+        else {
+            assertTelegramApiCallAuthority(assertAuthority, true);
+            lastMessageId = sent.message_id;
+            recordOwnership?.({ chatId, messageId: lastMessageId, target });
+            assertTelegramApiCallAuthority(assertAuthority, true);
+        }
     }
     return lastMessageId;
 }
@@ -505,12 +518,13 @@ async function sendTelegramNativeRichMessage(chatId, richMessage, deps, options)
     assertTelegramApiCallAuthority(assertAuthority, true);
     return sent.message_id;
 }
-export function createTelegramRenderedMessageDeliveryRuntime(deps) {
-    const replyTransport = buildTelegramReplyTransport({
+export function createTelegramRenderedMessageDeliveryRuntime(deps, selectedMenu) {
+    const ports = {
         recordOwnership: deps.recordOwnership,
         sendMessage: deps.sendMessage,
         editMessage: deps.editMessage,
-    });
+    };
+    const replyTransport = buildTelegramReplyTransport(ports);
     return {
         replyTransport,
         ...createTelegramRenderedMessageRuntime({
@@ -520,10 +534,10 @@ export function createTelegramRenderedMessageDeliveryRuntime(deps) {
             recordOwnership: deps.recordOwnership,
             getAssistantRenderingMode: deps.getAssistantRenderingMode,
             sendRichMessage: deps.sendRichMessage,
-        }),
+        }, selectedMenu && ((chatId, chunks, options) => sendTelegramRenderedChunks(chatId, chunks, ports, options, selectedMenu))),
     };
 }
-export function createTelegramRenderedMessageRuntime(deps) {
+export function createTelegramRenderedMessageRuntime(deps, sendInteractiveChunks) {
     const runtime = {
         sendTextReply: async (chatId, replyToMessageId, text, options) => {
             return sendTelegramPlainReply(text, {
@@ -669,12 +683,16 @@ export function createTelegramRenderedMessageRuntime(deps) {
                 ...options,
                 target: options?.target && { ...options.target },
             };
-            return deps.replyTransport.sendRenderedChunks(chatId, deps.renderTelegramMessage(text, { mode }), {
+            const chunks = deps.renderTelegramMessage(text, { mode });
+            const delivery = {
                 replyMarkup,
-                target: options?.target,
-                replyToMessageId: options?.replyToMessageId,
+                target: options.target,
+                replyToMessageId: options.replyToMessageId,
                 ...captureTelegramUiAuthorityOptions(options),
-            });
+            };
+            return sendInteractiveChunks
+                ? sendInteractiveChunks(chatId, chunks, delivery)
+                : deps.replyTransport.sendRenderedChunks(chatId, chunks, delivery);
         },
         sendSectionRichMessage: (chatId, message, options) => sendTelegramNativeRichMessage(chatId, message, {
             recordOwnership: deps.recordOwnership,

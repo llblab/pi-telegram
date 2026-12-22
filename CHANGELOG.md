@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+## 0.72.0: SQLite Runtime Storage
+
+- `Upgrade`: Stop all Pi instances sharing an agent directory, update them together, then restart. First startup moves State and both log generations into `runtime/` without moving journals. Concurrent starters serialize the move and resume verified interruptions. Conflicting layouts refuse startup; do not delete State, journals, or locks to force it.
+- `SQLite mutexes`: State, diagnostic logs, and journal writes use SQLite for cross-process exclusion; State and journals remain JSON. Log writers do not sleep on the Pi thread while waiting for a mutex, and a busy State defers log rotation rather than blocking event append.
+- `Journal safety`: Cleanup skips busy or ambiguous families, protects saved and local Workspace bindings, and reclaims the mutex when an eligible recipient journal retires. A storage-root change invalidates bound handles rather than redirecting writes. A polling write that would leave the cursor behind an active update refuses before acknowledgement; follower inboxes still accept out-of-order updates without a cursor.
+- `Threads`: `/name T` and the name dialog accept a literal one-letter manual title without changing the slot. Use **Reset to automatic** to clear the override. Removing the implicit reset prevents a stall when `/name` resolves a previously unbound tab.
+- `Restore`: After exact source removal is acknowledged, the leader can wait briefly for a busy Workspace lock before verifying and settling the donor. The follower can likewise wait when confirming a returned menu. Neither check repeats the command or the menu send, and both require current authority.
+- `Transport`: The dedicated Transport Worker is exercised in integration fixtures. Live Pi sessions retain the existing transport in this release.
+
 ## 0.71.0: Quoted Replies
 
 - `Quoted replies`: Select a passage in Telegram to give Pi the full selection without the start of the original message. Ordinary replies now include up to 4,096 characters. Private chats, groups and Guest Mode use the same rules for plain and Rich text, preserving inline spacing and paragraph breaks.

@@ -33,8 +33,6 @@ import {
   resolveTelegramThreadCleanupWorkPath,
   resolveTelegramUpdateJournalPath,
   resolveTelegramUpdateJournalPathForProfile,
-  resolveTelegramWorkspaceAdmissionPath,
-  resolveTelegramWorkspaceAdmissionPathForProfile,
 } from "../lib/paths.ts";
 
 test("Consolidated service journal paths isolate raw profile identities and bind guards/staging to the same root", () => {
@@ -60,8 +58,8 @@ test("Consolidated service journal paths isolate raw profile identities and bind
 
 test("Consolidated state has one root path independent of logical profile names", () => {
   const agentDir = resolve("fixture-agent");
-  assert.equal(resolveTelegramStatePath(agentDir), join(resolveTelegramTempDir(agentDir), "state.json"));
-  assert.equal(resolveTelegramStatePath(), join(resolveTelegramTempDir(), "state.json"));
+  assert.equal(resolveTelegramStatePath(agentDir), join(resolveTelegramTempDir(agentDir), "runtime", "state.json"));
+  assert.equal(resolveTelegramStatePath(), join(resolveTelegramTempDir(), "runtime", "state.json"));
 });
 
 test("Storage path reference admission requires exact absolute spelling without repairing aliases", () => {
@@ -156,7 +154,7 @@ await test("resolveTelegramTempDir canonicalizes a symlinked agent directory for
 await test("resolveTelegramRuntimeLogPath", () => {
   assert.ok(
     resolveTelegramRuntimeLogPath().endsWith(
-      join("tmp", "pi-telegram", "logs.jsonl"),
+      join("tmp", "pi-telegram", "runtime", "logs.jsonl"),
     ),
     "runtime log path ends with the platform-native logs.jsonl suffix",
   );
@@ -193,17 +191,9 @@ test("profile-only storage callbacks bind the configured agent directory", () =>
     resolveTelegramUpdateJournalPathForProfile("work"),
     resolveTelegramUpdateJournalPath(agentDir, "work"),
   );
-  assert.equal(
-    resolveTelegramWorkspaceAdmissionPathForProfile("work"),
-    resolveTelegramWorkspaceAdmissionPath(agentDir, "work"),
-  );
   assert.notEqual(
     resolveTelegramUpdateJournalPathForProfile("work"),
     resolveTelegramUpdateJournalPath("work"),
-  );
-  assert.notEqual(
-    resolveTelegramWorkspaceAdmissionPathForProfile("work"),
-    resolveTelegramWorkspaceAdmissionPath("work"),
   );
 });
 
@@ -250,8 +240,8 @@ await test("explicit default profile keeps canonical unsuffixed paths", () => {
 await test("Diagnostic display paths are shared across default and named profiles", () => {
   const agentDir = join(homedir(), ".pi", "agent");
   const expected = {
-    state: "~/.pi/agent/tmp/pi-telegram/state.json",
-    logs: "~/.pi/agent/tmp/pi-telegram/logs.jsonl",
+    state: "~/.pi/agent/tmp/pi-telegram/runtime/state.json",
+    logs: "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl",
   };
   for (const profile of [undefined, "default", "work"]) {
     assert.deepEqual(getTelegramDiagnosticsDisplayPaths(profile, agentDir), expected);
@@ -269,8 +259,8 @@ await test("Diagnostic display paths follow a non-default agent dir", () => {
     // Windows may resolve the temp directory outside the resolved home directory, so a display path is
     // compared separator-neutral: only the exact agent directory and file names are asserted.
     const normalizedDisplay = (value: string): string => value.split("\\").join("/");
-    assert.ok(normalizedDisplay(display.state).endsWith("tmp/pi-telegram/state.json"), display.state);
-    assert.ok(normalizedDisplay(display.logs).endsWith("tmp/pi-telegram/logs.jsonl"), display.logs);
+    assert.ok(normalizedDisplay(display.state).endsWith("tmp/pi-telegram/runtime/state.json"), display.state);
+    assert.ok(normalizedDisplay(display.logs).endsWith("tmp/pi-telegram/runtime/logs.jsonl"), display.logs);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

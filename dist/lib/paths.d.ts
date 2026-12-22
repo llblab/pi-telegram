@@ -31,9 +31,9 @@ export declare function resolveTelegramConfigPath(): string;
 export declare function resolveTelegramTempDir(agentDir?: string): string;
 /** Consolidated-root service artifacts (transaction guards, staging and IPC), never session custody. */
 export declare function resolveTelegramRuntimeDir(agentDir?: string): string;
-/** Rotated shared runtime event segments, outside the persistent root-file census. */
-export declare function resolveTelegramRuntimeLogsDir(agentDir?: string): string;
-/** Consolidated runtime state for every logical profile (`tmp/pi-telegram/state.json`). */
+/** Keep service artifacts colocated for runtime files and separate for standalone root fixtures. */
+export declare function resolveTelegramArtifactDirectory(path: string): string;
+/** Consolidated runtime state for every logical profile. */
 export declare function resolveTelegramStatePath(agentDir?: string): string;
 /** Flat attachment scratch directory (<agentDir>/tmp/pi-telegram/attachments). */
 export declare function resolveTelegramAttachmentsDir(agentDir?: string): string;
@@ -48,10 +48,6 @@ export declare function getTelegramDiagnosticsDisplayPaths(_profileName?: string
     state: string;
     logs: string;
 };
-/** Durable Workspace admission ledger (<agentDir>/tmp/pi-telegram/workspace-admission[.<profile>].json). */
-export declare function resolveTelegramWorkspaceAdmissionPath(agentDir?: string, profileName?: string): string;
-/** Profile-only callback shape; binds storage to the configured agent directory. */
-export declare function resolveTelegramWorkspaceAdmissionPathForProfile(profileName?: string): string;
 /** Consolidated non-session service journal (`journals/<kind>.<profile sha256>.json`) and its runtime namespace. */
 export declare function resolveTelegramServiceJournalStorage(kind: "thread-cleanup" | "channel-posts", agentDir?: string, profileName?: string): {
     path: string;
@@ -91,9 +87,13 @@ export declare function getTelegramRecipientJournalHash(recipientBindingKey: str
 export declare function resolveTelegramSessionJournalPath(sessionId: string, recipientBindingKey: string, agentDir?: string, profileName?: string): string;
 /** Leader polling journal hosted by the session that first led (`sessions/<id>/inbox[.<profile>].json`); owners.json names it. */
 export declare function resolveTelegramSessionPollingJournalPath(sessionId: string, agentDir?: string, profileName?: string): string;
-/** Accept only a canonical `sessions/<id>/inbox[.<profile>].json` beneath this agent's runtime. */
-export declare function isTelegramSessionPollingJournalPath(path: string, agentDir?: string): boolean;
-/** Runtime event log (<agentDir>/tmp/pi-telegram/logs.jsonl). */
+/** Polling mutexes are namespace metadata, not evidence that an inbox was published. */
+export declare function isTelegramSessionPollingMutexName(name: string): boolean;
+/** Flat family, optional profile and optional evidence directory, in census order. */
+export declare const TELEGRAM_FLAT_JOURNAL_NAME: RegExp;
+/** Exact lexical polling address, independent of file existence. Physical checks belong to the journal. */
+export declare function isTelegramPollingJournalPath(path: string, root: string, profile?: string): boolean;
+/** Shared active runtime event log. */
 export declare function resolveTelegramRuntimeLogPath(agentDir?: string): string;
-/** Bounded previous shared log segment below `logs/`. */
+/** Bounded previous shared log segment. */
 export declare function resolveTelegramPreviousSharedRuntimeLogPath(agentDir?: string): string;

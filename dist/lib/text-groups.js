@@ -52,6 +52,30 @@ function canAppendTelegramTextGroupMessage(group, message) {
         (text.length > 0 || isTelegramForwardedMessage(message)) &&
         (isTelegramForwardedMessage(message) || !isTelegramTextGroupCommand(text)));
 }
+/** Identify neighboring native comment/Forward pairs before either recipient consumes the batch. */
+export function visitTelegramForwardCommentPairs(updates, visit) {
+    for (let index = 0; index + 1 < updates.length; index += 1) {
+        const left = updates[index], right = updates[index + 1];
+        const comment = left.message, forwarded = right.message;
+        if (!comment || !forwarded)
+            continue;
+        const commentText = extractTelegramTextGroupText(comment);
+        const commentKey = getTelegramTextGroupKey(comment);
+        const forwardedKey = getTelegramTextGroupKey(forwarded);
+        if (!commentKey ||
+            commentKey !== forwardedKey ||
+            !commentText ||
+            isTelegramTextGroupCommand(commentText) ||
+            isTelegramForwardedMessage(comment) ||
+            !isTelegramForwardedMessage(forwarded) ||
+            forwarded.message_id <= comment.message_id ||
+            forwarded.message_id >
+                comment.message_id + TELEGRAM_TEXT_GROUP_MAX_MESSAGE_ID_GAP) {
+            continue;
+        }
+        visit(left, right);
+    }
+}
 export function createTelegramTextGroupController(options = {}) {
     const plannedForwardCommentStarts = new Set();
     const plannedForwardCommentEnds = new Set();
@@ -110,28 +134,10 @@ export function createTelegramTextGroupController(options = {}) {
     };
     return {
         prepareUpdateBatch(updates) {
-            for (let index = 0; index + 1 < updates.length; index += 1) {
-                const comment = updates[index]?.message;
-                const forwarded = updates[index + 1]?.message;
-                if (!comment || !forwarded)
-                    continue;
-                const commentText = extractTelegramTextGroupText(comment);
-                const commentKey = getTelegramTextGroupKey(comment);
-                const forwardedKey = getTelegramTextGroupKey(forwarded);
-                if (!commentKey ||
-                    commentKey !== forwardedKey ||
-                    !commentText ||
-                    isTelegramTextGroupCommand(commentText) ||
-                    isTelegramForwardedMessage(comment) ||
-                    !isTelegramForwardedMessage(forwarded) ||
-                    forwarded.message_id <= comment.message_id ||
-                    forwarded.message_id >
-                        comment.message_id + TELEGRAM_TEXT_GROUP_MAX_MESSAGE_ID_GAP) {
-                    continue;
-                }
-                plannedForwardCommentStarts.add(getTelegramTextGroupMessageIdentity(comment));
-                plannedForwardCommentEnds.add(getTelegramTextGroupMessageIdentity(forwarded));
-            }
+            visitTelegramForwardCommentPairs(updates, (comment, forwarded) => {
+                plannedForwardCommentStarts.add(getTelegramTextGroupMessageIdentity(comment.message));
+                plannedForwardCommentEnds.add(getTelegramTextGroupMessageIdentity(forwarded.message));
+            });
         },
         getPreparedForwardingPosition(message) {
             const identity = getTelegramTextGroupMessageIdentity(message);

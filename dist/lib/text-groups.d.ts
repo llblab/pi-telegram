@@ -53,6 +53,10 @@ export interface TelegramGroupedInputClearerDeps {
     clearMediaGroups: () => void;
     clearTextGroups: () => void;
 }
+/** Identify neighboring native comment/Forward pairs before either recipient consumes the batch. */
+export declare function visitTelegramForwardCommentPairs<TUpdate extends {
+    message?: TelegramTextGroupMessage;
+}>(updates: readonly TUpdate[], visit: (comment: TUpdate, forwarded: TUpdate) => void): void;
 export declare function createTelegramTextGroupController<TMessage extends TelegramTextGroupMessage, TContext = unknown>(options?: TelegramTextGroupControllerOptions): TelegramTextGroupController<TMessage, TContext>;
 export declare function createTelegramTextGroupDispatchRuntime<TMessage extends TelegramTextGroupMessage, TContext>(deps: {
     textGroups: TelegramTextGroupController<TMessage, TContext>;

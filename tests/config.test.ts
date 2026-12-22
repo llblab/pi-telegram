@@ -1367,7 +1367,7 @@ test("Journal source serialization never blocks pairing observation, sender admi
         ["--experimental-strip-types", "--input-type=module", "--eval", script], { timeout: 15_000 });
       try {
         // Config authority is a separate outer lock: holding journal serialization never delays it.
-        createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"))(() => {
+        createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"))(() => {
           fs.writeFileSync(startPath, "start");
           const deadline = Date.now() + 8000;
           while (!fs.existsSync(enteredPath)) {

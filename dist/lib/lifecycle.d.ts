@@ -50,6 +50,7 @@ export interface TelegramLifecycleRegistrationDeps {
     onAgentSettled?: (event: AgentSettledEvent, ctx: ExtensionContext) => Promise<void> | void;
 }
 export interface TelegramSessionLifecycleHooks {
+    bindSessionSurface?: (wrap: (services: TelegramSessionLifecycleHooks) => TelegramSessionLifecycleHooks) => TelegramSessionLifecycleHooks;
     onSessionStart: (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>;
     onSessionShutdown: (event: SessionShutdownEvent, ctx: ExtensionContext) => Promise<void>;
 }
@@ -129,8 +130,9 @@ export declare function createTelegramSessionDrainObserver<TContext, TAuthority>
     isAuthorityActive: (authority: TAuthority) => boolean;
     onDrained: (ctx: TContext) => void;
 }): () => (() => void) | undefined;
-export declare function createTelegramSessionGenerationFence(store: TelegramSessionContextStore<ExtensionContext>, hooks: TelegramSessionLifecycleHooks): TelegramSessionLifecycleHooks;
+export declare function createTelegramSessionGenerationFence(store: TelegramSessionContextStore<ExtensionContext>, services: TelegramSessionLifecycleHooks, prepareStorage?: () => Promise<void>, handoff?: Pick<TelegramBridgeSessionServiceRuntime["inboundWorker"], "beginHandoffSession" | "sealHandoffSession">): TelegramSessionLifecycleHooks;
 export interface TelegramBridgeSessionServiceRuntime {
+    prepareStorage?: () => Promise<void>;
     connection?: TelegramConnectionLifecycle;
     settleSessionReplacement?: (ctx: ExtensionContext) => void;
     resumeGroupedInput(ctx: ExtensionContext): void;
@@ -143,7 +145,9 @@ export interface TelegramBridgeSessionServiceRuntime {
         onSessionStart(event: SessionStartEvent, ctx: ExtensionContext): Promise<void>;
     };
     inboundWorker: {
-        onSessionShutdown(): Promise<void>;
+        beginHandoffSession?(generation: number): void;
+        sealHandoffSession?(generation: number): void;
+        onSessionShutdown(generation: number): Promise<void>;
     };
     capabilityMonitor: {
         start(ctx: ExtensionContext): void;
@@ -169,6 +173,7 @@ export interface TelegramBridgeSessionLifecyclePorts<TQueueItem, TModel = unknow
     queue: Omit<Queue.TelegramSessionLifecycleRuntimeDeps<ExtensionContext, TQueueItem, TModel>, "isSessionActive" | "stopPolling" | "clearPendingMediaGroups">;
     follower: Omit<BusFollower.TelegramBusFollowerSessionRefreshHookDeps<ExtensionContext>, "isSessionActive"> & BusFollower.TelegramBusFollowerSessionReplacementSuspenderDeps;
     services: {
+        prepareStorage?: TelegramBridgeSessionServiceRuntime["prepareStorage"];
         mediaGroup: {
             resume(ctx: ExtensionContext): void;
             suspend(): void;

@@ -6,14 +6,15 @@
  * It does not own polling, update execution, queue admission, or follower routing.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, } from "node:fs";
+import { chmodSync, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { TELEGRAM_STRICT_READ_FLAGS, renameTelegramPathWithRetry, withTelegramFileTransaction, } from "./locks.js";
-import { decodeTelegramSessionDirectoryName, encodeTelegramSessionDirectoryName, getTelegramProfilePathSuffix, getTelegramRecipientJournalHash, resolveTelegramRuntimeDir, TELEGRAM_DEFAULT_PROFILE_NAME, } from "./paths.js";
+import { TELEGRAM_STRICT_READ_FLAGS, TelegramFileTransactionBusyError, isTelegramOwnerControlled, isTelegramOwnerPrivate, renameTelegramPathWithRetry, tryTelegramSqliteTransaction, withTelegramSynchronousSqliteTransaction, } from "./locks.js";
+import { decodeTelegramSessionDirectoryName, encodeTelegramSessionDirectoryName, getTelegramProfilePathSuffix, getTelegramRecipientJournalHash, isTelegramPollingJournalPath, isTelegramSessionPollingMutexName, TELEGRAM_FLAT_JOURNAL_NAME, resolveTelegramRuntimeDir, TELEGRAM_DEFAULT_PROFILE_NAME, } from "./paths.js";
 import { getTelegramProcessLiveness, } from "./process-identity.js";
 import { hasOnlyWireKeys as hasOnlyKeys, isNonEmptyWireString as isNonEmptyString, isWireRecord as isRecord, isNonNegativeWireInteger as isSafeNonNegativeInteger, } from "./wire.js";
-import { getTelegramWorkspaceAdmissionScopeKey, runWithTelegramWorkspaceAdmissions, } from "./workspace-admission.js";
+import { getTelegramWorkspaceAdmissionScopeKey, runWithTelegramWorkspaceAdmissions, runWithTelegramWorkspaceAdmissionsAsync, TelegramWorkspaceAdmissionError, } from "./workspace-admission.js";
 export const TELEGRAM_UPDATE_JOURNAL_VERSION = 1;
 export const TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION = 2;
 export const TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION = 3;
@@ -126,9 +127,17 @@ export function discoverTelegramSessionJournalPaths(input) {
                 complete = false;
                 break;
             }
+            const guards = new Map();
             for (const entry of scan(directory)) {
                 if (!complete)
                     break;
+                // Guard residue is not a source. Never open its SQLite file as evidence.
+                if (recordSessionGuardName(guards, entry.name))
+                    continue;
+                if (TELEGRAM_JOURNAL_STAGE_NAME.test(entry.name)) {
+                    complete = isTelegramJournalStageFile(lstatSync(join(directory, entry.name), { bigint: true }));
+                    continue;
+                }
                 // The leader polling journal and legacy recovery folders are not recipient custody.
                 if (entry.name === "recovery" ||
                     /^inbox(?:\.[a-zA-Z0-9._-]+)?\.json(?:\.segments|\.retained)?$/u.test(entry.name))
@@ -148,6 +157,9 @@ export function discoverTelegramSessionJournalPaths(input) {
                     continue;
                 paths.add(join(directory, entry.name.replace(/\.(?:segments|retained)$/u, "")));
             }
+            if (complete)
+                for (const [snapshot, names] of guards)
+                    inspectSessionGuardNames(join(directory, snapshot), names);
         }
     }
     catch {
@@ -1060,6 +1072,11 @@ function parsePollingBatch(value, path) {
         throw createJournalError("invalid", path, "invalid polling batch evidence");
     return { pollingBatch: batch };
 }
+/** Entries are ordered. An inherited cursor must cover new entries, and a first cursor must cover retained ones. */
+function assertJournalCursorCoverage(path, cursor, entries) {
+    if (cursor !== undefined && entries.length && cursor < entries.at(-1).updateId)
+        throw createJournalError("invalid", path, "has an admission cursor behind its active entries");
+}
 function parseJournalFile(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERSION) {
     assertSupportedJournalVersion(value, path, version);
     assertJournalExclusionCursor(value, path, version);
@@ -1093,11 +1110,7 @@ function parseJournalFile(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERSION
             throw createJournalError("invalid", path, "contains duplicate or unordered entry ids");
         }
     }
-    if (entries.length > 0 &&
-        value.acceptedThroughUpdateId !== undefined &&
-        value.acceptedThroughUpdateId < entries.at(-1).updateId) {
-        throw createJournalError("invalid", path, "has an admission cursor behind its active entries");
-    }
+    assertJournalCursorCoverage(path, value.acceptedThroughUpdateId, entries);
     const queuedReceipts = new Map();
     for (const entry of entries) {
         if (entry.state !== "queued" || !entry.queueKind || !entry.queueReceiptId) {
@@ -1396,6 +1409,34 @@ function parseJournalSegment(value, path, version = TELEGRAM_UPDATE_JOURNAL_VERS
 }
 export function inspectTelegramUpdateJournalFamily(input) {
     return acquireTelegramUpdateJournalFamily(input).evidence;
+}
+/** Read outside State. Only the metadata recheck may run under the sweep's ordered guards. */
+export function captureTelegramJournalSweepCheck(directory, path, profile, botIdentity) {
+    const { evidence, assertCurrent } = acquireTelegramUpdateJournalFamily({
+        directory, path, profile, botIdentity,
+        limits: { maxFiles: 1024, maxBytes: TELEGRAM_UPDATE_JOURNAL_MAX_BYTES * 2,
+            maxEntries: TELEGRAM_UPDATE_JOURNAL_MAX_ENTRIES, maxWork: TELEGRAM_UPDATE_JOURNAL_MAX_ENTRIES * 1024 },
+    }, undefined, false, true);
+    if (evidence.kind !== "present" || evidence.file.entries.some(entry => entry.queueHandoff !== undefined || entry.queueOwner?.handoffId !== undefined))
+        return undefined;
+    // Registration can move to the successor before its sequential adoption finishes.
+    // The committed tombstone names the session; a process-local reference cannot protect a peer sweep.
+    const successors = new Set();
+    for (const disposition of evidence.file.operatorDispositions ?? []) {
+        if ("dispositionKind" in disposition && disposition.dispositionKind === "legacy-custody" &&
+            disposition.action === "discard" && disposition.operatorAuthorityId.startsWith(TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX))
+            successors.add(disposition.operatorAuthorityId.slice(TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX.length));
+    }
+    const adoptable = evidence.file.entries.some(isAdoptablePendingEntry);
+    return (kept, protectPending) => {
+        if (protectPending && adoptable)
+            return false;
+        for (const session of successors)
+            if (kept.has(session))
+                return false;
+        assertCurrent();
+        return true;
+    };
 }
 /** Classifies private originals against exact discard tombstones; never replay or deletion authority. */
 export function inspectTelegramUpdateJournalRetention(input) {
@@ -1854,13 +1895,17 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
         throw createJournalError("io", path, "could not establish strict journal evidence", error);
     }
 }
+function sessionRecipientPath(directory, profile, sessionId, recipientBindingKey) {
+    const session = encodeTelegramSessionDirectoryName(sessionId);
+    if (!session || !recipientBindingKey)
+        return undefined;
+    return join(directory, "sessions", session, `journal.${getTelegramRecipientJournalHash(recipientBindingKey)}${getTelegramProfilePathSuffix(profile)}.json`);
+}
 export function isTelegramSessionRecipientMissing(namespace, sessionId, recipientBindingKey, recoveryKey) {
     const scope = namespace.sessionRecipientScope;
-    const session = encodeTelegramSessionDirectoryName(sessionId);
-    if (!scope || !session || !recipientBindingKey)
+    const path = scope && sessionRecipientPath(scope.directory, scope.profile, sessionId, recipientBindingKey);
+    if (!scope || !path)
         return false;
-    const suffix = getTelegramProfilePathSuffix(scope.profile);
-    const path = join(scope.directory, "sessions", session, `journal.${getTelegramRecipientJournalHash(recipientBindingKey)}${suffix}.json`);
     return recoveryKey === createTelegramUpdateJournalBindingKey({ path, profileName: scope.profile, botIdentity: scope.botIdentity }) &&
         !namespace.sources.some(source => source.path === path);
 }
@@ -1877,8 +1922,10 @@ export function createTelegramWorkspaceJournalAccess(deps) {
         const botToken = deps.getBotToken();
         if (!botToken)
             throw new Error("Telegram namespace inspection requires current bot identity.");
+        const directory = deps.getDirectory();
+        deps.serialize.assertRoot?.(directory);
         return {
-            directory: deps.getDirectory(),
+            directory,
             profile: deps.getProfileName() ?? "default",
             pollingPath: deps.getPollingPath(deps.getProfileName()),
             botIdentity: createTelegramUpdateJournalBotIdentity({
@@ -1904,6 +1951,7 @@ export function createTelegramWorkspaceJournalAccess(deps) {
 /** Explicit allocation pressure only. The caller holds profile admission and the Workspace gate.
  * Do not turn a failed census into permission to retire: selection always takes a fresh snapshot. */
 export function recoverTelegramWorkspaceJournalTail(input, serialize, isCurrent, canReset) {
+    serialize.assertRoot?.(input.directory);
     return serialize(() => {
         try {
             inspectTelegramSessionJournalNamespace(input);
@@ -1915,14 +1963,14 @@ export function recoverTelegramWorkspaceJournalTail(input, serialize, isCurrent,
                 return false;
             let reset = false;
             // This ordinary store owns the family transaction, version checks and segment-first reset.
-            createTelegramUpdateJournalStore({
+            openRecoveryStore(serialize, {
                 path: error.path, profileName: input.profile, botIdentity: input.botIdentity,
                 onRecovery(event) { reset = event.kind === "reset"; },
             }).read();
             return reset;
         }
         return false;
-    });
+    }, "try");
 }
 function inspectTelegramJournalNamespace(input, includeSessions) {
     const { directory, profile, limits } = input;
@@ -1947,8 +1995,10 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
     const expected = validateBotIdentity(input.botIdentity, directory);
     if (!isAbsolute(directory) || resolve(directory) !== directory)
         fail("requires a canonical directory anchor");
-    const metadata = (target, runtimeKind) => {
+    const metadata = (target, runtimeKind, stage = false) => {
         const value = lstatSync(target, { bigint: true });
+        if (stage && !isTelegramJournalStageFile(value))
+            fail("has an invalid staged journal entry");
         if (runtimeKind && (value.isSymbolicLink() || (runtimeKind === "file" ? !value.isFile() || value.nlink !== 1n : !value.isDirectory())))
             fail("has a linked or unexpected runtime entry");
         // Only known non-source runtime payloads may churn; directories retain their original physical identity.
@@ -1967,17 +2017,8 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
     const suffix = profile === "default" ? "" : `.${profile}`;
     const pollingPath = input.pollingPath ?? join(directory, `inbox${suffix}.json`);
     const polling = relative(directory, pollingPath);
-    {
-        const parts = polling.split(sep);
-        if (!isAbsolute(pollingPath) ||
-            resolve(pollingPath) !== pollingPath ||
-            parts.at(-1) !== `inbox${suffix}.json` ||
-            !(parts.length === 1 ||
-                (parts.length === 3 &&
-                    parts[0] === "sessions" &&
-                    decodeTelegramSessionDirectoryName(parts[1]) !== undefined)))
-            fail("requires a canonical polling journal path");
-    }
+    if (!isTelegramPollingJournalPath(pollingPath, directory, profile))
+        fail("requires a canonical polling journal path");
     try {
         const root = lstatSync(directory);
         if (!root.isDirectory() ||
@@ -1988,7 +2029,7 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
         const census = () => {
             const entries = new Map();
             const families = new Map(), profiles = new Set();
-            const scan = (parent, visit) => {
+            const scan = (parent, visit, allowStage = false) => {
                 const handle = opendirSync(parent, { bufferSize: 1 });
                 try {
                     for (;;) {
@@ -2005,8 +2046,11 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
                             ? entry.name === "state.json" || entry.name === "logs.jsonl" ? "file"
                                 : entry.name === "runtime" || entry.name === "logs" ? "directory" : undefined
                             : undefined;
-                        entries.set(key, metadata(target, runtimeKind));
-                        visit(entry.name, target);
+                        const stage = allowStage && TELEGRAM_JOURNAL_STAGE_NAME.test(entry.name);
+                        const guard = allowStage && getTelegramSessionGuardSnapshotName(entry.name);
+                        entries.set(key, metadata(target, guard ? "file" : runtimeKind, stage));
+                        if (!stage)
+                            visit(entry.name, target);
                     }
                 }
                 finally {
@@ -2025,20 +2069,25 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
                     fail("has an unclassified journal evidence entry");
                 requireType(path, false);
             });
-            const session = (target) => scan(target, (name, path) => {
-                if (name === "recovery")
-                    return;
-                const match = /^(?:journal\.[a-f0-9]{16}|inbox)(?:\.([a-z0-9]{1,32}))?\.json(\.(?:segments|retained))?$/u.exec(name);
-                if (!match || match[1] === "default")
-                    fail("has an unclassified session journal entry");
-                requireType(path, !!match[2]);
-                if (match[2])
-                    evidenceDirectory(path, match[2] === ".retained");
-                const base = path.replace(/\.(?:segments|retained)$/u, ""), familyProfile = match[1] ?? "default";
-                profiles.add(familyProfile);
-                if (familyProfile === profile && base !== pollingPath)
-                    families.set(base, "session");
-            });
+            const session = (target) => {
+                const guards = new Map();
+                scan(target, (name, path) => {
+                    if (name === "recovery" || recordSessionGuardName(guards, name))
+                        return;
+                    const match = /^(?:journal\.[a-f0-9]{16}|inbox)(?:\.([a-z0-9]{1,32}))?\.json(\.(?:segments|retained))?$/u.exec(name);
+                    if (!match || match[1] === "default")
+                        fail("has an unclassified session journal entry");
+                    requireType(path, !!match[2]);
+                    if (match[2])
+                        evidenceDirectory(path, match[2] === ".retained");
+                    const base = path.replace(/\.(?:segments|retained)$/u, ""), familyProfile = match[1] ?? "default";
+                    profiles.add(familyProfile);
+                    if (familyProfile === profile && base !== pollingPath)
+                        families.set(base, "session");
+                }, true);
+                for (const [snapshot, names] of guards)
+                    inspectSessionGuardNames(join(target, snapshot), names);
+            };
             scan(directory, (name, target) => {
                 // Legacy quarantine folders are disposable housekeeping, never journal authority.
                 if (name.toLowerCase() === "recovery")
@@ -2061,7 +2110,7 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
                     fail("has a misplaced session journal");
                 if (!/inbox/iu.test(name))
                     return;
-                const match = /^(inbox|follower-inbox-[a-f0-9]{16})(?:\.([a-z0-9]{1,32}))?\.json(\.(?:segments|retained))?$/u.exec(name);
+                const match = TELEGRAM_FLAT_JOURNAL_NAME.exec(name);
                 if (!match ||
                     match[2] === "default" ||
                     (!includeSessions && match[3] === ".retained"))
@@ -2073,7 +2122,7 @@ function inspectTelegramJournalNamespace(input, includeSessions) {
                 profiles.add(familyProfile);
                 if (familyProfile === profile && base !== pollingPath)
                     families.set(base, match[1] === "inbox" ? "session" : "follower");
-            });
+            }, true);
             return {
                 entries: [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
                 families: [...families].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
@@ -2200,6 +2249,33 @@ const TELEGRAM_CLEANUP_PLAIN_UPDATE_KINDS = [
     "callback_query",
     "message_reaction",
 ];
+export function withTelegramThreadCleanupIssuance(owned, serialize, clear, issue) {
+    // Only pre-entry contention at either guard is an exact unsent veto. Never
+    // reinterpret an error from inspection, issuance or guard release as retryable.
+    let enteredState = false;
+    try {
+        return owned(() => {
+            enteredState = true;
+            let enteredSource = false;
+            try {
+                return serialize(() => {
+                    enteredSource = true;
+                    return clear() ? issue() : "blocked";
+                }, "try");
+            }
+            catch (error) {
+                if (!enteredSource && error instanceof TelegramFileTransactionBusyError)
+                    return "blocked";
+                throw error;
+            }
+        }, "try");
+    }
+    catch (error) {
+        if (!enteredState && error instanceof TelegramFileTransactionBusyError)
+            return "blocked";
+        throw error;
+    }
+}
 /** Complete-empty protection only; caller holds source serialization through consumption. Never deletion authority. */
 export function isTelegramThreadCleanupJournalNamespaceClear(input) {
     if (!input.requiredJournalBindingKeys.length ||
@@ -2286,6 +2362,7 @@ export function isTelegramThreadCleanupJournalNamespaceClear(input) {
 }
 /** Demand-driven recovery only; caller holds temporary-cleanup admission. Never a deletion grant. */
 export function recoverTelegramThreadCleanupDeadQueueOwners(input) {
+    input.withSourceSerialization.assertRoot?.(input.directory);
     return input.withSourceSerialization(() => {
         const assertCurrent = () => {
             if (!input.isCurrent())
@@ -2342,11 +2419,9 @@ export function recoverTelegramThreadCleanupDeadQueueOwners(input) {
         for (const plan of dead) {
             assertCurrent();
             removed += input.withSourceReference(plan.path, () => {
-                const journal = createTelegramUpdateJournalStore({
+                const journal = openRecoveryStore(input.withSourceSerialization, {
                     path: plan.path, profileName: input.profile, botIdentity: input.botIdentity,
                     queueRuntimeIdentity: input.recoveryOwner,
-                    // This private synchronous store stays inside the cross-family serializer already held above.
-                    withSourceSerialization(operation) { assertCurrent(); return operation(); },
                     sourceAccess: { directory: dirname(plan.path), limits: input.limits },
                     getQueueProcessLiveness(owner) {
                         assertCurrent();
@@ -2355,14 +2430,14 @@ export function recoverTelegramThreadCleanupDeadQueueOwners(input) {
                         return result;
                     },
                     withWriterAdmission(operation) { assertCurrent(); return operation(); },
-                });
+                }, assertCurrent);
                 // The journal transaction rechecks whole-group identity, absence of handoff and fresh process-death proof.
                 return journal.recoverDeadQueueOwner(plan.recovery).recoveredUpdateIds.length;
             });
         }
         assertCurrent();
         return removed;
-    });
+    }, "try");
 }
 function cloneEntry(entry) {
     return {
@@ -2460,12 +2535,142 @@ function publishTelegramUpdateJournalSegmentUnlocked(path, segment, onPublicatio
     if (latestRevision !== segment.previousRevision) {
         throw new Error("Telegram update journal segment revision has a gap.");
     }
-    writeJournalFile(segmentPath, serialized, onPublicationBoundary);
+    writeJournalFile(path, serialized, onPublicationBoundary, segmentPath);
     return {
         path: segmentPath,
         revision: segment.revision,
         serializedBytes: Buffer.byteLength(serialized),
     };
+}
+const SESSION_JOURNAL_SNAPSHOT = /^(?:journal\.[a-f0-9]{16}|inbox)(?:\.(?!default\.)[a-z0-9]{1,32})?\.json$/u;
+const JOURNAL_MUTEX_SUFFIX = ".mutex.sqlite";
+const SESSION_GUARD_GENERATION = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+const heldJournalSources = new Set();
+function isSessionJournal(path) {
+    return basename(dirname(dirname(path))) === "sessions" && SESSION_JOURNAL_SNAPSHOT.test(basename(path));
+}
+export function getTelegramSessionGuardSnapshotName(name) {
+    const mutex = name.endsWith("-journal") ? name.slice(0, -8) : name;
+    if (isTelegramSessionPollingMutexName(name))
+        return mutex.slice(0, -JOURNAL_MUTEX_SUFFIX.length);
+    if (!mutex.endsWith(JOURNAL_MUTEX_SUFFIX))
+        return undefined;
+    const stem = mutex.slice(0, -JOURNAL_MUTEX_SUFFIX.length), split = stem.lastIndexOf(".");
+    const snapshot = stem.slice(0, split);
+    if (snapshot.startsWith("journal.") && SESSION_JOURNAL_SNAPSHOT.test(snapshot) &&
+        SESSION_GUARD_GENERATION.test(stem.slice(split + 1)))
+        return snapshot;
+}
+function recordSessionGuardName(guards, name) {
+    const snapshot = getTelegramSessionGuardSnapshotName(name);
+    if (!snapshot)
+        return false;
+    const names = guards.get(snapshot);
+    if (names)
+        names.push(name);
+    else
+        guards.set(snapshot, [name]);
+    return true;
+}
+/** SQLite files are metadata only. Only one mutex and its own rollback sidecar can describe a family. */
+function inspectSessionGuardNames(path, names) {
+    if (!names.length)
+        return undefined;
+    const mutexName = names.find(name => name.endsWith(JOURNAL_MUTEX_SUFFIX));
+    if (!mutexName || names.length > 2 || names.some(name => name !== mutexName && name !== `${mutexName}-journal`))
+        throw createJournalError("conflict", path, "has an unclassified journal guard generation");
+    for (const name of names) {
+        const file = join(dirname(path), name);
+        const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+        if (!stat && name !== mutexName)
+            continue; // SQLite may have just closed its rollback sidecar.
+        if (!stat?.isFile() || stat.nlink !== 1n || !isTelegramOwnerControlled(stat))
+            throw createJournalError("conflict", file, "requires a single owner-controlled journal guard");
+    }
+    return join(dirname(path), mutexName);
+}
+function inspectSessionRecipientGuard(path) {
+    const parent = dirname(path), snapshot = basename(path), prefix = `${snapshot}.`;
+    if (!lstatSync(parent, { throwIfNoEntry: false }))
+        return undefined;
+    observeJournalPublicationDirectory(parent);
+    const handle = opendirSync(parent);
+    const names = [];
+    try {
+        for (let entry; (entry = handle.readSync());) {
+            if (!entry.name.toLowerCase().startsWith(prefix) || !/\.mutex\.sqlite(?:-journal)?$/iu.test(entry.name))
+                continue;
+            if (getTelegramSessionGuardSnapshotName(entry.name) !== snapshot || names.length === 2)
+                throw createJournalError("conflict", path, "has an unclassified journal guard generation");
+            names.push(entry.name);
+        }
+    }
+    finally {
+        handle.closeSync();
+    }
+    return inspectSessionGuardNames(path, names);
+}
+function assertJournalSourceHeld(path) {
+    if (!heldJournalSources.has(join(getTelegramUpdateJournalRoot(path), "runtime", JOURNAL_SOURCE_MUTEX)))
+        throw createJournalError("conflict", path, "requires source exclusion before opening a session journal guard");
+}
+/** Read-only locator for the current guard; never creates a generation. */
+export function getTelegramJournalFamilyMutexPath(path) {
+    const root = getTelegramUpdateJournalRoot(path);
+    if (isSessionJournal(path)) {
+        if (basename(path).startsWith("inbox."))
+            return `${path}${JOURNAL_MUTEX_SUFFIX}`;
+        const mutex = inspectSessionRecipientGuard(path);
+        if (!mutex)
+            throw createJournalError("conflict", path, "has no published session journal guard");
+        return mutex;
+    }
+    // Flat families keep their stable guard in runtime/. Fold aliases before choosing a name.
+    const key = relative(root, path).normalize("NFC").toUpperCase().normalize("NFC");
+    const flatName = key.toLowerCase();
+    const match = TELEGRAM_FLAT_JOURNAL_NAME.exec(flatName);
+    if (match && !match[3])
+        return join(root, "runtime", `${flatName}${JOURNAL_MUTEX_SUFFIX}`);
+    const digest = createHash("sha256").update(key).digest("hex");
+    return join(root, "runtime", `journal-family.${digest}${JOURNAL_MUTEX_SUFFIX}`);
+}
+function withJournalMutex(mutex, operation) {
+    const attempt = tryTelegramSqliteTransaction(mutex, operation);
+    if (!attempt.acquired)
+        throw new TelegramFileTransactionBusyError(`Telegram journal family SQLite mutex is busy: ${mutex}`);
+    return attempt.result;
+}
+/** Standalone publications and stores open and close the guard inside source exclusion. */
+export function withTelegramJournalFamilyTransaction(path, operation) {
+    if (!isSessionJournal(path))
+        return withJournalMutex(getTelegramJournalFamilyMutexPath(path), operation);
+    assertJournalSourceHeld(path);
+    // Validate existing ancestors before SQLite can create the session directory.
+    const parent = dirname(path);
+    if (lstatSync(parent, { throwIfNoEntry: false }))
+        observeJournalPublicationDirectory(parent);
+    else if (lstatSync(dirname(parent), { throwIfNoEntry: false }))
+        observeJournalPublicationDirectory(dirname(parent));
+    const mutex = basename(path).startsWith("inbox.") ? `${path}${JOURNAL_MUTEX_SUFFIX}`
+        : inspectSessionRecipientGuard(path) ?? `${path}.${randomUUID()}${JOURNAL_MUTEX_SUFFIX}`;
+    return withJournalMutex(mutex, operation);
+}
+/** Only the sweeper may retire a session guard. The outer source stays held through close and unlink. */
+export function retireTelegramSessionJournalFamily(path, remove) {
+    if (!isSessionJournal(path) || !basename(path).startsWith("journal."))
+        throw createJournalError("conflict", path, "is not a sweepable journal family");
+    assertJournalSourceHeld(path);
+    const mutex = inspectSessionRecipientGuard(path);
+    if (!mutex) {
+        remove();
+        return;
+    }
+    if (!withJournalMutex(mutex, remove))
+        return;
+    // SQLite can leave a cold rollback sidecar after abrupt death. Acquisition has resolved
+    // any hot transaction, and the source guard still excludes all new opens.
+    rmSync(`${mutex}-journal`, { force: true });
+    unlinkSync(mutex);
 }
 export function publishTelegramUpdateJournalSegment(path, segment) {
     if (segment.version !== TELEGRAM_UPDATE_JOURNAL_VERSION ||
@@ -2476,7 +2681,11 @@ export function publishTelegramUpdateJournalSegment(path, segment) {
         !Array.isArray(segment.removedUpdateIds)) {
         throw new Error("Telegram update journal segment is invalid.");
     }
-    return withTelegramFileTransaction(`${path}.transaction`, () => publishTelegramUpdateJournalSegmentUnlocked(path, segment));
+    const { assertStorage, underNamespace } = bindJournalStorage(path, undefined);
+    return underNamespace(() => {
+        assertStorage();
+        return withTelegramJournalFamilyTransaction(path, () => publishTelegramUpdateJournalSegmentUnlocked(path, segment));
+    });
 }
 function normalizeCapacityLimit(value, fallback, label) {
     const resolved = value ?? fallback;
@@ -2612,39 +2821,78 @@ function projectCommittedAbandonmentTarget(entry, operatorAuthorityId) {
             sourceSha256: createTelegramUpdateJournalEntryDigest(entry).sourceSha256 })
         : undefined;
 }
-function writeJournalFile(path, serialized, onPublicationBoundary, stagingPath = path) {
-    const tempPath = `${stagingPath}.${process.pid}.${randomUUID()}.tmp`;
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+const TELEGRAM_JOURNAL_STAGE_PREFIX = ".pt-journal-";
+const TELEGRAM_JOURNAL_STAGE_NAME = /^\.pt-journal-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp$/u;
+function isTelegramJournalStageFile(stat) {
+    return stat.isFile() && stat.nlink === 1n && isTelegramOwnerPrivate(stat);
+}
+function observeJournalPublicationDirectory(destination) {
+    const view = lstatSync(destination, { bigint: true });
+    if (!view.isDirectory() || !isTelegramOwnerControlled(view) || realpathSync(destination) !== destination)
+        throw createJournalError("conflict", destination, "requires a canonical owner-controlled journal directory");
+    return view;
+}
+function writeJournalFile(path, serialized, onPublicationBoundary, target = path) {
+    const staging = dirname(path), destination = dirname(target);
+    mkdirSync(destination, { recursive: true, mode: 0o700 });
+    onPublicationBoundary?.("before-write", target);
+    // Stay with the exact source's session, but outside evidence subtrees that reset and sweep remove.
+    const before = observeJournalPublicationDirectory(staging);
+    const parent = destination === staging ? before : observeJournalPublicationDirectory(destination);
+    if (before.dev !== parent.dev)
+        throw createJournalError("conflict", destination, "requires staging on the publication filesystem");
+    const tempPath = join(staging, `${TELEGRAM_JOURNAL_STAGE_PREFIX}${randomUUID()}.tmp`);
+    const fd = openSync(tempPath, "wx", 0o600);
+    let file;
+    const ownsTemp = () => {
+        const after = observeJournalPublicationDirectory(staging);
+        if (before.dev !== after.dev || before.ino !== after.ino)
+            return false;
+        const current = lstatSync(tempPath, { bigint: true, throwIfNoEntry: false });
+        return file && current && isTelegramJournalStageFile(current) &&
+            current.dev === before.dev && current.ino === file.ino && current.dev === file.dev;
+    };
     try {
-        onPublicationBoundary?.("before-write", path);
-        writeFileSync(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
-        chmodSync(tempPath, 0o600);
-        onPublicationBoundary?.("after-write-before-rename", path);
-        if (!renameTelegramPathWithRetry(tempPath, path)) {
-            throw new Error("Temporary journal file disappeared before publication.");
-        }
-        chmodSync(path, 0o600);
-    }
-    finally {
         try {
-            unlinkSync(tempPath);
+            file = fstatSync(fd, { bigint: true });
+            writeFileSync(fd, serialized, "utf8");
+            fchmodSync(fd, 0o600);
+        }
+        finally {
+            closeSync(fd);
+        }
+        onPublicationBoundary?.("after-write-before-rename", target);
+        const after = destination === staging ? undefined : observeJournalPublicationDirectory(destination);
+        if ((after && (after.dev !== parent.dev || after.ino !== parent.ino)) || !ownsTemp())
+            throw createJournalError("conflict", target, "publication storage changed");
+        // A mount boundary may still reject rename despite equal device numbers. Never copy or restage.
+        if (!renameTelegramPathWithRetry(tempPath, target))
+            throw new Error("Temporary journal file disappeared before publication.");
+    }
+    catch (error) {
+        try {
+            if (ownsTemp())
+                unlinkSync(tempPath);
         }
         catch {
-            // The successful atomic rename already consumed the temporary path.
+            // Unpublished private residue is not journal evidence. Preserve the original failure.
         }
+        throw error;
     }
 }
-function getTelegramUpdateJournalLowCursorStopRoot(path) {
+function getTelegramUpdateJournalRoot(path) {
     if (!isNonEmptyString(path)) {
-        throw new Error("Telegram low-cursor stop requires a journal path.");
+        throw new Error("Telegram update journal requires a path.");
     }
-    const absolute = resolve(path);
-    const parent = dirname(absolute);
+    if (!isAbsolute(path) || resolve(path) !== path)
+        throw createJournalError("conflict", path, "requires a canonical journal path");
+    const parent = dirname(path);
     const grandparent = dirname(parent);
-    return basename(grandparent) === "sessions" &&
-        decodeTelegramSessionDirectoryName(basename(parent)) !== undefined
-        ? dirname(grandparent)
-        : parent;
+    if (basename(grandparent) !== "sessions")
+        return parent;
+    if (decodeTelegramSessionDirectoryName(basename(parent)) === undefined)
+        throw createJournalError("conflict", path, "requires a canonical session directory");
+    return dirname(grandparent);
 }
 /** Stable profile+bot polling source scope; independent of the current polling host path or session folder. */
 export function getTelegramUpdateJournalLowCursorStopPath(input) {
@@ -2657,7 +2905,7 @@ export function getTelegramUpdateJournalLowCursorStopPath(input) {
     }
     const botIdentity = validateBotIdentity(input.botIdentity, input.path);
     const profileHash = createHash("sha256").update(profile).digest("hex");
-    return join(getTelegramUpdateJournalLowCursorStopRoot(input.path), "journals", `low-cursor-stop.${profileHash}.${botIdentity.tokenSha256}.json`);
+    return join(getTelegramUpdateJournalRoot(input.path), "journals", `low-cursor-stop.${profileHash}.${botIdentity.tokenSha256}.json`);
 }
 function validateLowCursorStopShape(value, path) {
     if (!isRecord(value) ||
@@ -2974,7 +3222,10 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(deps) {
             botId: deps.getBotId(),
         });
         const path = deps.getJournalPath(configuredProfileName);
+        const storage = bindJournalStorage(path, deps.withSourceSerialization);
         const workspaceAdmission = deps.getWorkspaceAdmission?.();
+        if (deps.getWorkspaceAdmission && !workspaceAdmission)
+            throw new TelegramWorkspaceAdmissionError("state-unavailable", "Telegram journal Workspace admission authority is unavailable.");
         const sourceAccess = {
             directory: dirname(path),
             limits: {
@@ -2995,19 +3246,13 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(deps) {
             ...(deps.withWriterAdmission
                 ? { withWriterAdmission: deps.withWriterAdmission }
                 : {}),
-            ...(deps.withSourceSerialization
-                ? { withSourceSerialization: deps.withSourceSerialization }
-                : {}),
             ...(deps.onRecovery ? { onRecovery: deps.onRecovery } : {}),
         };
-        const journal = createTelegramUpdateJournalStore(options);
+        const journal = openJournalStore(options, storage);
         // Scoped completion and receipt observation always use strict private handles; see TELEGRAM_STRICT_READ_FLAGS.
         const strict = deps.strictSourceAccess ?? true;
-        const completionJournal = deps.withSourceSerialization
-            ? createTelegramUpdateJournalStore({
-                ...options,
-                ...(strict ? { sourceAccess } : {}),
-            })
+        const completionJournal = storage.withSourceSerialization
+            ? openJournalStore({ ...options, ...(strict ? { sourceAccess } : {}) }, storage)
             : undefined;
         // Queue receipt readiness gates every ordinary prompt; without strict handles it uses the ordinary journal read.
         const observeQueuedReceipt = (expected) => strict
@@ -3016,19 +3261,30 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(deps) {
                 ...expected,
                 queueOwner: validateQueuedReceiptObservation(expected, path),
             }, path);
+        const recoveryKey = createTelegramUpdateJournalBindingKey({ path, profileName, botIdentity });
         return {
-            runtimeKey: JSON.stringify({
-                path,
-                profileName,
-                botIdentity,
-            }),
-            recoveryKey: createTelegramUpdateJournalBindingKey({
-                path,
-                profileName,
-                botIdentity,
-            }),
+            runtimeKey: JSON.stringify({ path, profileName, botIdentity }),
+            recoveryKey,
+            ...(strict && completionJournal?.acceptAdmitted && options.queueRuntimeIdentity ? {
+                async acceptHandoffForSettlement(sourceKey, input, assertActive, onReleaseError) {
+                    if (sourceKey !== recoveryKey)
+                        throw createJournalError("conflict", path, "mismatched handoff source binding");
+                    const group = { queueKind: input.queueKind, receiptId: input.receiptId, sourceUpdateIds: [...input.sourceUpdateIds] };
+                    validateQueuedReceiptObservation({ ...group, queueOwner: input.expectedOwner }, path);
+                    const accepted = await completionJournal.acceptAdmitted(input, assertActive, onReleaseError);
+                    if (accepted.duplicate)
+                        return { accepted };
+                    const exact = { ...group, queueOwner: { ...accepted.queueOwner } };
+                    return { accepted, complete(isCurrent) {
+                            if (!isCurrent())
+                                throw createJournalError("conflict", path, "requires current accepted handoff authority");
+                            return completionJournal.completeQueued([exact], isCurrent);
+                        } };
+                },
+            } : {}),
             readForProtection() {
                 // Protection must never turn corruption/recovery into empty-work evidence.
+                storage.assertStorage();
                 const evidence = inspectTelegramUpdateJournalFamily({
                     ...sourceAccess,
                     path,
@@ -3055,12 +3311,7 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(deps) {
                     },
                     inspectQueuedReceipt: observeQueuedReceipt,
                     isQueueReceiptCurrent(receipt, owner) {
-                        if (receipt.journalBindingKey !==
-                            createTelegramUpdateJournalBindingKey({
-                                path,
-                                profileName,
-                                botIdentity,
-                            }))
+                        if (receipt.journalBindingKey !== recoveryKey)
                             return false;
                         return (observeQueuedReceipt({
                             queueKind: receipt.queueKind,
@@ -3109,6 +3360,42 @@ export function createTelegramUpdateJournalReferenceRegistry(input = {}) {
         },
     };
 }
+/** The legacy transfer precedes worker creation; its caller holds the exact polling reference. */
+export function captureTelegramLegacyCursorTransfer(binding, resolve, isCurrent, isPending, withCursor, onReleaseError) {
+    const { readCursorSource, appendAdmitted } = binding.journal;
+    if (!readCursorSource || !appendAdmitted)
+        throw new Error("Telegram legacy cursor admission is unavailable.");
+    const { runtimeKey, recoveryKey } = binding;
+    const current = () => {
+        if (!isCurrent())
+            return false;
+        const live = resolve();
+        return live?.runtimeKey === runtimeKey && live.recoveryKey === recoveryKey;
+    };
+    const assertCurrent = () => {
+        if (!current())
+            throw new Error("Telegram legacy cursor transfer authority changed.");
+    };
+    let original;
+    return {
+        assertCurrent,
+        readJournal() {
+            const file = readCursorSource();
+            original ??= file;
+            return file;
+        },
+        publishJournalCursor(cursor) {
+            if (!original)
+                throw new Error("Missing Telegram legacy cursor predecessor.");
+            const legacy = original;
+            original = undefined;
+            return appendAdmitted([], current, () => {
+                if (!isPending())
+                    throw new Error("Telegram legacy cursor transfer was superseded.");
+            }, onReleaseError, { legacy, cursor, withCursor });
+        },
+    };
+}
 export function withTelegramResolvedUpdateJournalReference(input) {
     const binding = input.resolveBinding();
     if (!binding)
@@ -3134,7 +3421,7 @@ function validateQueuedReceiptObservation(expected, path) {
     }
     return validateJournalQueueOwner(expected.queueOwner, path);
 }
-function inspectJournalQueuedReceipt(file, expected, path) {
+function inspectJournalQueuedReceipt(file, expected, path, offer) {
     if (!isTelegramUpdateJournalLegacyFamilyVersion(file.version))
         throw createJournalError("invalid", path, "queue receipt observation requires an exact legacy v1 source handle");
     const { queueOwner } = expected;
@@ -3143,7 +3430,8 @@ function inspectJournalQueuedReceipt(file, expected, path) {
         entries.some((entry, index) => entry.updateId !== expected.sourceUpdateIds[index] ||
             entry.state !== "queued" ||
             entry.queueKind !== expected.queueKind ||
-            entry.queueHandoff !== undefined ||
+            entry.queueHandoff?.handoffId !== offer?.handoffId ||
+            !isDeepStrictEqual(entry.queueHandoff?.recipientOwner, offer?.recipientOwner) ||
             !isDeepStrictEqual(entry.queueOwner, queueOwner)))
         return undefined;
     return {
@@ -3240,6 +3528,7 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
             return undefined;
         const getRoot = () => deps.getRuntimeDir?.() ?? dirname(deps.getLeaderJournalPath(profile));
         const root = getRoot();
+        deps.base.withSourceSerialization?.assertRoot?.(root);
         const parts = relative(root, path).split(sep);
         const suffix = escapeTelegramJournalPathPattern(getTelegramProfilePathSuffix(profile));
         const flat = new RegExp(`^(?:inbox|follower-inbox-[a-f0-9]{16})${suffix}\\.json$`, "u");
@@ -3289,7 +3578,7 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
         resolveFollower,
         resolveActive,
         getActiveRecoveryKey: () => resolveActive()?.recoveryKey,
-        prepareActiveFollowerSuccession(isCurrent) {
+        async prepareActiveFollowerSuccession(isCurrent) {
             const recipientBindingKey = deps.getActiveFollowerBindingKey();
             const sessionId = deps.getActiveFollowerSessionId?.();
             if (!sessionId)
@@ -3298,14 +3587,17 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
             const result = previous &&
                 previous.recipientBindingKey === recipientBindingKey &&
                 previous.sessionId !== sessionId
-                ? runtime.adoptPredecessorPending({
+                ? await runtime.adoptPredecessorPending({
                     recipientBindingKey,
                     predecessorSessionId: previous.sessionId,
                     successorSessionId: sessionId,
                     isCurrent,
                 })
                 : undefined;
-            // Only a completed adoption advances the predecessor; failures retry idempotently on the next preparation.
+            // Only an acknowledged preparation may advance the predecessor.
+            if (previous !== preparedFollower || !isCurrent() ||
+                deps.getActiveFollowerBindingKey() !== recipientBindingKey || deps.getActiveFollowerSessionId?.() !== sessionId)
+                throw new Error("Telegram session adoption lost successor authority.");
             preparedFollower = { recipientBindingKey, sessionId };
             return result;
         },
@@ -3343,7 +3635,34 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
             const queueOwner = validateQueuedReceiptObservation(expected, getTelegramUpdateJournalBindingPath(journalBindingKey) ?? "journal");
             return inspectHistoricalSource(journalBindingKey, (file, _originals, path) => inspectJournalQueuedReceipt(file, { ...expected, queueOwner }, path));
         },
-        adoptPredecessorPending(input) {
+        resolveHandoffSource(source) {
+            const root = deps.getRuntimeDir?.(), profile = deps.base.getProfileName();
+            if (!root || !deps.base.withSourceSerialization?.assertRoot)
+                return undefined;
+            deps.base.withSourceSerialization.assertRoot(root);
+            if (source.kind === "polling") {
+                if (!isTelegramPollingJournalPath(source.pointer, root, profile))
+                    return undefined;
+                const binding = resolveLeader();
+                return binding?.acceptHandoffForSettlement && getTelegramUpdateJournalBindingPath(binding.recoveryKey) === source.pointer
+                    ? binding : undefined;
+            }
+            const expected = sessionRecipientPath(root, profile, source.sessionId, source.recipientBindingKey);
+            if (!expected)
+                return undefined;
+            const binding = createFollowerResolver(source.recipientBindingKey, true, source.sessionId)();
+            return binding?.acceptHandoffForSettlement && getTelegramUpdateJournalBindingPath(binding.recoveryKey) === expected
+                ? binding : undefined;
+        },
+        hasQueueHandoffOffer(localKey, input) {
+            const expected = { queueKind: input.queueKind, receiptId: input.receiptId,
+                sourceUpdateIds: input.sourceUpdateIds, queueOwner: input.expectedOwner };
+            const queueOwner = validateQueuedReceiptObservation(expected, "queue handoff");
+            const recipientOwner = validateJournalQueueOwnerIdentity(input.recipientOwner, "queue handoff");
+            const handoffId = createTelegramUpdateQueueHandoffId({ ...input, recipientOwner });
+            return inspectHistoricalSource(localKey, (file, _originals, path) => !!inspectJournalQueuedReceipt(file, { ...expected, queueOwner }, path, { handoffId, recipientOwner })) === true;
+        },
+        async adoptPredecessorPending(input) {
             const { recipientBindingKey, predecessorSessionId, successorSessionId, isCurrent, } = input;
             if (!recipientBindingKey ||
                 !predecessorSessionId ||
@@ -3360,7 +3679,7 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
             const predecessor = createFollowerResolver(recipientBindingKey, false, predecessorSessionId)();
             const successor = createFollowerResolver(recipientBindingKey, false, successorSessionId)();
             if (!predecessor?.readForProtection ||
-                !successor ||
+                !successor?.readForProtection ||
                 predecessor.recoveryKey === successor.recoveryKey) {
                 throw new Error("Telegram session adoption requires exact predecessor and successor journals.");
             }
@@ -3387,7 +3706,22 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
                     continue;
                 }
                 assertCurrent();
-                successor.journal.appendBatch([entry.update]);
+                if (successor.journal.appendAdmitted) {
+                    // A release failure cannot undo publication, but must stop this sequence
+                    // before another predecessor entry is committed away.
+                    let releaseFailure;
+                    await successor.journal.appendAdmitted([entry.update], isCurrent, assertCurrent, error => { releaseFailure = { error }; });
+                    if (releaseFailure)
+                        throw releaseFailure.error;
+                }
+                else {
+                    successor.journal.appendBatch([entry.update], undefined, isCurrent);
+                }
+                assertCurrent();
+                const saved = successor.readForProtection().entries.find(candidate => candidate.updateId === entry.updateId);
+                if (!saved || !isAdoptablePendingEntry(saved) || !isDeepStrictEqual(saved.update, entry.update))
+                    throw new Error("Telegram session adoption could not confirm successor custody.");
+                assertCurrent();
                 result.adoptedUpdateIds.push(entry.updateId);
             }
             return result;
@@ -3401,6 +3735,11 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
     };
     return runtime;
 }
+const JOURNAL_SOURCE_MUTEX = "journals.mutex.sqlite";
+const rootedSourceAttempts = new WeakMap();
+export function getTelegramJournalSourceMutexPath(runtimeDir) {
+    return join(runtimeDir, JOURNAL_SOURCE_MUTEX);
+}
 /**
  * Journal-owned cross-family source serializer, lock-only and never authorization. Its guard lives
  * in the runtime service directory, so journal work never touches `telegram.json` or its
@@ -3408,8 +3747,82 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
  * owners inside it. Callbacks must be synchronous: a returned promise is unprotected after its
  * synchronous prefix.
  */
-export function createTelegramJournalSourceSerialization(getTransactionPath = () => join(resolveTelegramRuntimeDir(), "journals.transaction")) {
-    return (operation) => withTelegramFileTransaction(getTransactionPath(), operation);
+export function createTelegramJournalSourceSerialization(getTransactionPath = () => getTelegramJournalSourceMutexPath(resolveTelegramRuntimeDir())) {
+    const guard = getTransactionPath();
+    if (!isAbsolute(guard) || resolve(guard) !== guard || !guard.endsWith(".mutex.sqlite"))
+        throw createJournalError("conflict", guard, "requires a canonical source mutex");
+    const directory = dirname(guard);
+    const rooted = basename(directory) === "runtime";
+    if (rooted && guard !== getTelegramJournalSourceMutexPath(directory))
+        throw createJournalError("conflict", guard, "requires the common journal source mutex");
+    const root = rooted ? dirname(directory) : undefined;
+    let lost = false;
+    const changed = () => {
+        lost = true;
+        throw createJournalError("conflict", guard, "source serialization root changed");
+    };
+    const bindDirectory = (directory) => {
+        let identity;
+        return () => {
+            const current = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+            if (identity) {
+                if (!current || current.dev !== identity.dev || current.ino !== identity.ino)
+                    changed();
+            }
+            else if (current) {
+                if (!current.isDirectory() || realpathSync(directory) !== directory)
+                    changed();
+                identity = current;
+            }
+            return current !== undefined;
+        };
+    };
+    const checkRoot = root ? bindDirectory(root) : undefined;
+    const checkDirectory = bindDirectory(directory);
+    const assertCurrent = () => {
+        if (lost || getTransactionPath() !== guard)
+            changed();
+        checkRoot?.();
+        checkDirectory();
+    };
+    const assertRoot = (directory, familyDirectory) => {
+        assertCurrent();
+        // Reject a foreign explicit path without invalidating unrelated bindings on the correct root.
+        if (directory !== root)
+            throw createJournalError("conflict", directory, "is outside the serialized journal root");
+        if (familyDirectory && familyDirectory !== root) {
+            // Only sessions/<id> can intervene. Neither component may redirect an otherwise exact path.
+            for (const component of [dirname(familyDirectory), familyDirectory]) {
+                const stat = lstatSync(component, { throwIfNoEntry: false });
+                if (!stat)
+                    break;
+                if (!stat.isDirectory())
+                    throw createJournalError("conflict", component, "requires an unlinked session directory");
+            }
+        }
+    };
+    const checked = (operation) => () => {
+        assertCurrent();
+        heldJournalSources.add(guard);
+        try {
+            const result = operation();
+            assertCurrent();
+            return result;
+        }
+        finally {
+            heldJournalSources.delete(guard);
+        }
+    };
+    const serialize = (operation, mode) => withTelegramSynchronousSqliteTransaction(guard, checked(operation), `Telegram journal source SQLite mutex is busy: ${guard}`, { mode, budgetMs: 2_000, beforeAttempt: assertCurrent });
+    // An extra unrooted gate cannot certify a family root or lend its mutex to an append.
+    if (!root)
+        return serialize;
+    const serializer = Object.freeze(Object.assign(serialize, { assertRoot }));
+    rootedSourceAttempts.set(serializer, operation => {
+        assertCurrent();
+        return tryTelegramSqliteTransaction(guard, checked(operation));
+    });
+    return serializer;
 }
 /** Exact unhanded queued receipt member: requested id, queue kind and owner identity. */
 function isExactQueuedReceiptEntry(entry, requestedIds, queueKind, owner) {
@@ -3421,7 +3834,9 @@ function isExactQueuedReceiptEntry(entry, requestedIds, queueKind, owner) {
         areTelegramUpdateJournalQueueOwnersEqual(entry.queueOwner, owner));
 }
 function createTelegramJournalQueueReceiptOperations(context) {
-    const { path, queueRuntimeIdentity, runMutation, sourceAccess, version, publishMutation, onPublicationBoundary, getNowMs, getQueueProcessLiveness, runHandoffMutation, runMutationCore, } = context;
+    const { path, queueRuntimeIdentity, runMutation, sourceAccess, version, publishMutation, onPublicationBoundary, getNowMs, getQueueProcessLiveness, runMutationCore, } = context;
+    // Handoff and dead-owner disposal may change only proven custody, never repair a damaged family.
+    const readCustody = (read) => sourceAccess ? read() : context.readCurrentStrict(false);
     const assertCurrentHandoff = (input) => {
         if (input.isCurrent && !input.isCurrent()) {
             throw createJournalError("conflict", path, "queue handoff authority is no longer current");
@@ -3479,7 +3894,7 @@ function createTelegramJournalQueueReceiptOperations(context) {
         }
         return receiptEntries;
     };
-    const completeQueued = (receipts, completionInput, exact = false) => runMutation((readCurrent) => {
+    const completeQueued = (receipts, completionInput, exact = false, isCurrent) => runMutation((readCurrent) => {
         if (exact && !sourceAccess)
             throw createJournalError("invalid", path, "source completion requires an exact source handle");
         const completions = exact
@@ -3552,6 +3967,8 @@ function createTelegramJournalQueueReceiptOperations(context) {
             : current.file.sourceCompletions;
         if (sourceCompletions?.length)
             validateJournalSourceCompletions(sourceCompletions, path, version);
+        if (isCurrent && !isCurrent())
+            throw createJournalError("conflict", path, "queued completion authority changed");
         const published = publishMutation(current, current.file.entries.filter((entry) => !requestedUpdateIds.has(entry.updateId)), true, current.file.operatorDispositions, current.file.acceptedThroughUpdateId, onPublicationBoundary, sourceCompletions);
         return {
             removedUpdateIds,
@@ -3672,13 +4089,13 @@ function createTelegramJournalQueueReceiptOperations(context) {
                 };
             });
         },
-        offerQueuedHandoff(input) {
-            return runHandoffMutation((readCurrent) => {
+        offer(input, run) {
+            return run((readCurrent) => {
                 const { expectedOwner, recipientOwner, requestedIds, handoffId } = validateQueueHandoffInput(input, "offer");
                 if (isTelegramUpdateJournalQueueOwnerProcess(expectedOwner, recipientOwner)) {
                     throw createJournalError("conflict", path, `cannot hand queue receipt ${input.receiptId} to the same runtime process`);
                 }
-                const current = readCurrent();
+                const current = readCustody(readCurrent);
                 const receiptEntries = getExactQueuedReceiptEntries(current, input, requestedIds);
                 if (receiptEntries.some((entry) => !entry.queueOwner ||
                     !areTelegramUpdateJournalQueueOwnersEqual(entry.queueOwner, expectedOwner))) {
@@ -3722,10 +4139,10 @@ function createTelegramJournalQueueReceiptOperations(context) {
                 };
             });
         },
-        acceptQueuedHandoff(input) {
-            return runHandoffMutation((readCurrent) => {
+        accept(input, run) {
+            return run((readCurrent) => {
                 const { expectedOwner, recipientOwner, requestedIds, handoffId } = validateQueueHandoffInput(input, "accept");
-                const current = readCurrent();
+                const current = readCustody(readCurrent);
                 const receiptEntries = getExactQueuedReceiptEntries(current, input, requestedIds);
                 const existingOwner = receiptEntries[0]?.queueOwner;
                 if (existingOwner &&
@@ -3796,7 +4213,7 @@ function createTelegramJournalQueueReceiptOperations(context) {
         cancelQueuedHandoff(input) {
             return runMutation((readCurrent) => {
                 const { expectedOwner, recipientOwner, requestedIds, handoffId } = validateQueueHandoffInput(input, "cancel");
-                const current = readCurrent();
+                const current = readCustody(readCurrent);
                 const receiptEntries = getExactQueuedReceiptEntries(current, input, requestedIds);
                 if (receiptEntries.some((entry) => !entry.queueOwner ||
                     !areTelegramUpdateJournalQueueOwnersEqual(entry.queueOwner, expectedOwner))) {
@@ -3825,8 +4242,8 @@ function createTelegramJournalQueueReceiptOperations(context) {
                 };
             });
         },
-        completeQueued(receipts) {
-            return completeQueued(receipts);
+        completeQueued(receipts, isCurrent) {
+            return completeQueued(receipts, undefined, false, isCurrent);
         },
         completeQueuedExact(receipts, completions) {
             return completeQueued(receipts, completions, true);
@@ -3903,7 +4320,7 @@ function createTelegramJournalQueueReceiptOperations(context) {
                     }
                     requestedIds.add(updateId);
                 }
-                const current = readCurrent();
+                const current = readCustody(readCurrent);
                 const receiptEntries = current.file.entries.filter((entry) => entry.queueReceiptId === input.receiptId);
                 if ((input.queueKind !== "prompt" && input.queueKind !== "control") ||
                     !isNonEmptyString(input.receiptId) ||
@@ -3932,7 +4349,7 @@ function createTelegramJournalQueueReceiptOperations(context) {
                     entryCount: published.file.entries.length,
                     serializedBytes: published.serializedBytes,
                 };
-            });
+            }, "try");
         },
         inspectQueuedReceipt(expected) {
             return runMutationCore((readCurrent) => {
@@ -3980,7 +4397,8 @@ function createTelegramJournalDispositionOperations(context) {
                     throw createJournalError("conflict", path, `cannot fail ${entry.state} update ${input.updateId}`);
                 }
                 const previousAttemptCount = entry.failure?.attemptCount ?? 0;
-                if (previousAttemptCount !== input.expectedAttemptCount) {
+                if (previousAttemptCount !== input.expectedAttemptCount ||
+                    (input.expectedSourceSha256 !== undefined && createTelegramUpdateJournalEntryDigest(entry).sourceSha256 !== input.expectedSourceSha256)) {
                     throw createJournalError("conflict", path, `update ${input.updateId} execution attempt changed`);
                 }
                 const failure = {
@@ -4232,10 +4650,10 @@ function createTelegramJournalDispositionOperations(context) {
                         entry: expected,
                         requestedDisposition: disposition,
                     };
-                    writeJournalFile(retainedPath, `${JSON.stringify(copy)}\n`, (boundary, target) => {
+                    writeJournalFile(path, `${JSON.stringify(copy)}\n`, (boundary, target) => {
                         onPublicationBoundary?.(boundary, target);
                         assertCurrent();
-                    });
+                    }, retainedPath);
                 }
                 assertCurrent();
                 assertRetention(readRetention(), disposition);
@@ -4509,8 +4927,80 @@ function createTelegramJournalRoutingInputs(context) {
         },
     };
 }
+/** Only private synchronous recovery stores may borrow their enclosing source transaction. */
+function openRecoveryStore(serialize, options, assertCurrent) {
+    const held = Object.assign((operation) => {
+        assertCurrent?.();
+        return operation();
+    }, { assertRoot: serialize.assertRoot });
+    return openJournalStore(options, bindJournalStorage(options.path, held), "try");
+}
+/** Ordinary and strict views share one physical namespace, independently of receipt capabilities. */
+function bindSessionJournalLifetime(path) {
+    if (!isSessionJournal(path)) {
+        // Do not let a noncanonical spelling of a session snapshot select a different guard.
+        if (isAbsolute(path) && basename(dirname(dirname(path))).toLowerCase() === "sessions" &&
+            (SESSION_JOURNAL_SNAPSHOT.test(basename(path).toLowerCase()) ||
+                lstatSync(path, { throwIfNoEntry: false }) && realpathSync(path) !== path))
+            throw createJournalError("conflict", path, "requires a canonical session journal path");
+        return () => { };
+    }
+    // Polling families are never retired by the session sweep.
+    if (basename(path).startsWith("inbox."))
+        return () => { };
+    let mutex = inspectSessionRecipientGuard(path);
+    // Before the first new-protocol writer, an existing legacy snapshot can disappear at sweep.
+    const legacy = !mutex ? lstatSync(path, { bigint: true, throwIfNoEntry: false }) : undefined;
+    return () => {
+        if (mutex) {
+            if (lstatSync(mutex, { throwIfNoEntry: false }))
+                return;
+        }
+        else {
+            const current = legacy && lstatSync(path, { bigint: true, throwIfNoEntry: false });
+            if (!legacy || current && legacy.dev === current.dev && legacy.ino === current.ino &&
+                legacy.birthtimeNs === current.birthtimeNs && legacy.ctimeNs === current.ctimeNs) {
+                mutex = inspectSessionRecipientGuard(path);
+                return;
+            }
+        }
+        throw createJournalError("conflict", path, "session journal guard generation was retired or replaced");
+    };
+}
+function bindJournalStorage(path, withSourceSerialization) {
+    const inherited = withSourceSerialization?.assertRoot;
+    const directory = dirname(path);
+    if (inherited) {
+        const root = getTelegramUpdateJournalRoot(path);
+        inherited(root, directory);
+        const assertLifetime = bindSessionJournalLifetime(path);
+        const assertStorage = () => { inherited(root, directory); assertLifetime(); };
+        // The rooted serializer (or its synchronous recovery borrower) already encloses these operations.
+        return { path, withSourceSerialization, assertStorage, assertLifetime, underNamespace: (operation) => operation() };
+    }
+    // An unrooted injection is only an additional gate. Wait for strict reference checks before
+    // creating any directories. Never resolve a relative evidence key against the process cwd.
+    let independent;
+    const assertLifetime = bindSessionJournalLifetime(path);
+    const assertStorage = () => {
+        if (independent)
+            independent.assertRoot(getTelegramUpdateJournalRoot(path), directory);
+        assertLifetime();
+    };
+    const underNamespace = (operation, mode) => {
+        if (!independent) {
+            const guard = getTelegramJournalSourceMutexPath(join(getTelegramUpdateJournalRoot(path), "runtime"));
+            independent = createTelegramJournalSourceSerialization(() => guard);
+        }
+        assertStorage();
+        return independent(operation, mode);
+    };
+    return { path, withSourceSerialization, assertStorage, assertLifetime, underNamespace };
+}
 export function createTelegramUpdateJournalStore(options) {
-    const path = options.path;
+    return openJournalStore(options, bindJournalStorage(options.path, options.withSourceSerialization));
+}
+function openJournalStore(options, { path, withSourceSerialization, assertStorage, assertLifetime, underNamespace }, transactionMode) {
     const profile = options.profileName ?? TELEGRAM_DEFAULT_PROFILE_NAME;
     if (!path)
         throw new Error("Telegram update journal path is required.");
@@ -4527,9 +5017,12 @@ export function createTelegramUpdateJournalStore(options) {
     const maxEntries = normalizeCapacityLimit(options.maxEntries, TELEGRAM_UPDATE_JOURNAL_MAX_ENTRIES, "entry limit");
     const maxBytes = normalizeCapacityLimit(options.maxBytes, TELEGRAM_UPDATE_JOURNAL_MAX_BYTES, "byte limit");
     const getNowMs = options.getNowMs ?? Date.now;
-    const onPublicationBoundary = options.onPublicationBoundary;
     const workspaceAdmission = options.workspaceAdmission;
-    const withSourceSerialization = options.withSourceSerialization;
+    const boundary = options.onPublicationBoundary;
+    const onPublicationBoundary = (phase, target) => {
+        boundary?.(phase, target);
+        assertStorage();
+    };
     const sourceAccess = options.sourceAccess && {
         directory: options.sourceAccess.directory,
         limits: { ...options.sourceAccess.limits },
@@ -4894,8 +5387,11 @@ export function createTelegramUpdateJournalStore(options) {
             }
             const serialized = serializeJournalFile(reset);
             const serializedBytes = assertCapacity(reset, serialized);
+            // The segment-first reset must also reject a known unusable layout before erasing history.
             if (provedDiscards?.length)
                 writeJournalFile(path, serialized, onPublicationBoundary);
+            else
+                observeJournalPublicationDirectory(dirname(path));
             deleteDamaged(segmentDirectory, "journal segment history");
             // Keep the original segment-first reset when there is no terminal evidence to preserve.
             if (!provedDiscards?.length) {
@@ -4931,17 +5427,23 @@ export function createTelegramUpdateJournalStore(options) {
             source,
         };
     };
-    const runJournalTransaction = (operation) => {
+    const runJournalTransaction = (operation, mode = transactionMode) => {
         try {
+            // Admission hooks may have changed the root or session directory after the caller's first check.
+            assertStorage();
             // Acquire before the transaction helper can create parents or staging names.
             // The config continuation excludes participating writers through consumption.
             const source = acquireSource();
             const readSource = () => source ? readAcquiredSource(source) : readCurrent();
-            return withTelegramFileTransaction(`${path}.transaction`, () => {
-                // A different source serializer must not carry stale evidence through this family fence.
-                source?.assertCurrent();
-                return operation(readSource);
-            });
+            return underNamespace(() => {
+                assertLifetime();
+                return withTelegramJournalFamilyTransaction(path, () => {
+                    assertLifetime(); // Pin a newly created generation before any publication replaces the snapshot.
+                    // A standalone admission hook may have observed evidence before physical exclusion.
+                    source?.assertCurrent();
+                    return operation(readSource);
+                });
+            }, mode);
         }
         catch (error) {
             if (error instanceof TelegramUpdateJournalError)
@@ -4949,23 +5451,26 @@ export function createTelegramUpdateJournalStore(options) {
             throw createJournalError("io", path, "mutation failed", error);
         }
     };
-    const runMutationCore = (operation) => withSourceSerialization
-        ? withSourceSerialization(() => runJournalTransaction(operation))
-        : runJournalTransaction(operation);
-    const runMutation = (operation) => options.withWriterAdmission
-        ? options.withWriterAdmission(() => runMutationCore(operation))
-        : runMutationCore(operation);
+    const runMutationCore = (operation, mode) => withSourceSerialization
+        ? withSourceSerialization(() => runJournalTransaction(operation, mode), mode)
+        : runJournalTransaction(operation, mode);
+    const withWriterAdmission = (operation) => {
+        assertStorage();
+        return options.withWriterAdmission
+            ? options.withWriterAdmission(() => { assertStorage(); return operation(); })
+            : operation();
+    };
+    const runMutation = (operation, mode) => withWriterAdmission(() => runMutationCore(operation, mode));
+    const handoffAdmission = (ledger) => ({
+        ledger, operationId: `journal-handoff:${randomUUID()}`, operationKind: "queue.handoff",
+        scopes: [{ kind: "profile" }],
+    });
     const runHandoffMutation = (operation) => {
         if (!workspaceAdmission)
             return runMutation(operation);
-        const admitted = () => runWithTelegramWorkspaceAdmissions({
-            ledger: workspaceAdmission,
-            operationId: `journal-handoff:${randomUUID()}`,
-            operationKind: "queue.handoff",
-            scopes: [{ kind: "profile" }],
-            operation: () => runMutationCore(operation),
-        });
-        return options.withWriterAdmission ? options.withWriterAdmission(admitted) : admitted();
+        return withWriterAdmission(() => runWithTelegramWorkspaceAdmissions({
+            ...handoffAdmission(workspaceAdmission), operation: () => runMutationCore(operation),
+        }));
     };
     const assertSourceResources = (files, bytes, work, collections) => {
         if (!sourceAccess)
@@ -5012,8 +5517,7 @@ export function createTelegramUpdateJournalStore(options) {
                 source.segments.reduce((sum, item) => sum + item.work, segmentWork), collections);
         }
         const segmentPath = getTelegramUpdateJournalSegmentPath(path, segment.revision);
-        // A crash may retain staging, so keep it outside the strictly enumerated segment directory.
-        writeJournalFile(segmentPath, segmentText, publicationBoundary, path);
+        writeJournalFile(path, segmentText, publicationBoundary, segmentPath);
         if (compact) {
             writeJournalFile(path, serialized, publicationBoundary);
             // Snapshot scope must not change. Preserve a validated redundant ID witness instead.
@@ -5072,6 +5576,8 @@ export function createTelegramUpdateJournalStore(options) {
         const previousEntries = new Map(current.file.entries.map((entry) => [entry.updateId, entry]));
         if (withPairingAdmission || current.source)
             parseJournalFile(file, path, version);
+        else
+            assertJournalCursorCoverage(path, acceptedThroughUpdateId, entries);
         const serialized = serializeJournalFile(file);
         const serializedBytes = assertCapacity(file, serialized);
         const changed = contentChanged ||
@@ -5280,7 +5786,6 @@ export function createTelegramUpdateJournalStore(options) {
         getQueueProcessLiveness,
         onPublicationBoundary,
         runMutation,
-        runHandoffMutation,
         runMutationCore,
         readCurrentStrict,
         publishMutation,
@@ -5298,18 +5803,201 @@ export function createTelegramUpdateJournalStore(options) {
                 return undefined;
             }
         };
-        const current = options.withWriterAdmission
-            ? options.withWriterAdmission(attempt)
-            : attempt();
+        const current = withWriterAdmission(attempt);
         return current
             ? project(current)
             : runMutation((readCurrent) => project(readCurrent()));
     };
+    function assertBootstrap(file, cursor) {
+        if (file.acceptedThroughUpdateId !== cursor || file.entries.length || file.pollingBatch ||
+            file.emptyProbeStop || file.sourceCompletions?.length || file.operatorDispositions?.length)
+            throw createJournalError("conflict", path, "bootstrap requires unchanged empty custody");
+    }
+    function prepareAppend(poll, ...[updates, requestedAcceptedThroughUpdateId, isCurrent, pollingBatch, reopen]) {
+        if (pollingBatch)
+            parsePollingBatch({ pollingBatch, acceptedThroughUpdateId: requestedAcceptedThroughUpdateId }, path);
+        const assertAppendAuthority = () => {
+            if (isCurrent !== undefined && isCurrent() !== true) {
+                throw createJournalError("conflict", path, "append authority is no longer current");
+            }
+        };
+        const canonicalUpdates = updates.map((update) => normalizeIncomingJournaledUpdate(update, path));
+        const normalizedUpdates = [];
+        for (const normalized of canonicalUpdates) {
+            const previous = normalizedUpdates.at(-1);
+            if (previous && normalized.update_id < previous.update_id) {
+                throw createJournalError("invalid", path, "received an unordered update batch");
+            }
+            if (previous?.update_id === normalized.update_id) {
+                if (!isDeepStrictEqual(previous, normalized)) {
+                    throw createJournalError("conflict", path, `received conflicting update ${normalized.update_id}`);
+                }
+                continue;
+            }
+            normalizedUpdates.push(normalized);
+        }
+        // Config encloses legacy publication only. Neither journal guard may wait inside it.
+        const mode = withPairedAdmission || withPairingAdmission || poll && "legacy" in poll ? "try" : undefined;
+        const transactionalAppendWithEvidence = (preApprovalExcluded) => runJournalTransaction((readCurrent) => {
+            // A refused append must not enter the recovery-capable read path.
+            assertAppendAuthority();
+            if (withPairingAdmission &&
+                (typeof preApprovalExcluded !== "boolean" ||
+                    requestedAcceptedThroughUpdateId === undefined)) {
+                throw createJournalError("pairing-evidence", path, "requires exclusion evidence and an admission cursor");
+            }
+            if (requestedAcceptedThroughUpdateId !== undefined &&
+                !isSafeNonNegativeInteger(requestedAcceptedThroughUpdateId)) {
+                throw createJournalError("invalid", path, "received an invalid admission cursor");
+            }
+            let current;
+            try {
+                current = poll && !sourceAccess ? readCurrentStrict(false) : readCurrent();
+                if (poll && "legacy" in poll) {
+                    if (current.file.acceptedThroughUpdateId !== undefined || !isDeepStrictEqual(current.file, poll.legacy))
+                        throw createJournalError("conflict", path, "legacy cursor source changed before admission");
+                }
+                else if (poll?.bootstrap)
+                    assertBootstrap(current.file, undefined);
+                else if (poll && current.file.acceptedThroughUpdateId !== poll.expectedCursor)
+                    throw createJournalError("conflict", path, "polling cursor changed before admission");
+            }
+            catch (error) {
+                // A retry through the ordinary cursor reader could repair or replace this evidence.
+                if (poll && "preventRetry" in poll)
+                    poll.preventRetry();
+                throw error;
+            }
+            const entriesById = new Map(current.file.entries.map((entry) => [entry.updateId, entry]));
+            if (reopen) {
+                if (!isCurrent || (current.file.revision ?? 0) !== reopen.revision ||
+                    !isDeepStrictEqual(current.file.pollingBatch, reopen.previous) ||
+                    !permitsPollingCutover(current.file, pollingBatch, normalizedUpdates.map(update => update.update_id)) ||
+                    !Object.hasOwn(reopen, "offset") || reopen.offset !== undefined ||
+                    readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity }), getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256))
+                    throw createJournalError("conflict", path, "polling cutover is not authorized");
+            }
+            const previousAcceptedThroughUpdateId = reopen ? undefined : current.file.acceptedThroughUpdateId;
+            const discardedUpdateIds = new Set([
+                ...(current.file.operatorDispositions ?? [])
+                    .filter((disposition) => disposition.action === "discard")
+                    .map((disposition) => disposition.updateId),
+                ...(current.file.sourceCompletions ?? []).map((completion) => completion.updateId),
+            ]);
+            let admittedAtMs;
+            const addedUpdateIds = [];
+            const duplicateUpdateIds = [];
+            for (const update of normalizedUpdates) {
+                if (discardedUpdateIds.has(update.update_id)) {
+                    duplicateUpdateIds.push(update.update_id);
+                    continue;
+                }
+                const existing = entriesById.get(update.update_id);
+                if (existing) {
+                    if (!isDeepStrictEqual(existing.update, update)) {
+                        throw createJournalError("conflict", path, `received conflicting update ${update.update_id}`);
+                    }
+                    duplicateUpdateIds.push(update.update_id);
+                    continue;
+                }
+                if (withPairingAdmission &&
+                    previousAcceptedThroughUpdateId !== undefined &&
+                    update.update_id <= previousAcceptedThroughUpdateId) {
+                    duplicateUpdateIds.push(update.update_id);
+                    continue;
+                }
+                if (admittedAtMs === undefined) {
+                    admittedAtMs = getNowMs();
+                    if (!isSafeNonNegativeInteger(admittedAtMs)) {
+                        throw createJournalError("invalid", path, "received an invalid admission timestamp");
+                    }
+                }
+                const entry = {
+                    updateId: update.update_id,
+                    update,
+                    ...(withPairingAdmission
+                        ? { preApprovalExcluded: preApprovalExcluded }
+                        : {}),
+                    admittedAtMs,
+                    state: "pending",
+                };
+                entriesById.set(entry.updateId, entry);
+                addedUpdateIds.push(entry.updateId);
+            }
+            const batchLastUpdateId = normalizedUpdates.at(-1)?.update_id;
+            if (requestedAcceptedThroughUpdateId !== undefined &&
+                batchLastUpdateId !== undefined &&
+                requestedAcceptedThroughUpdateId < batchLastUpdateId) {
+                throw createJournalError("invalid", path, "received an admission cursor behind its batch");
+            }
+            if (requestedAcceptedThroughUpdateId !== undefined &&
+                previousAcceptedThroughUpdateId !== undefined &&
+                requestedAcceptedThroughUpdateId < previousAcceptedThroughUpdateId) {
+                throw createJournalError("conflict", path, "received a regressing admission cursor");
+            }
+            const acceptedThroughUpdateId = requestedAcceptedThroughUpdateId ?? previousAcceptedThroughUpdateId;
+            const contentChanged = addedUpdateIds.length > 0;
+            // Duplicates still acknowledge admission to the caller.
+            assertAppendAuthority();
+            const published = publishMutation(current, contentChanged
+                ? Array.from(entriesById.values()).sort((left, right) => left.updateId - right.updateId)
+                : current.file.entries, contentChanged, current.file.operatorDispositions, acceptedThroughUpdateId, poll && "preventRetry" in poll ? (stage, target) => {
+                if (stage === "after-write-before-rename")
+                    poll.preventRetry();
+                onPublicationBoundary?.(stage, target);
+            } : onPublicationBoundary, current.file.sourceCompletions, pollingBatch);
+            const result = {
+                nonExcludedUpdateIds: normalizedUpdates.flatMap((update) => {
+                    const entry = entriesById.get(update.update_id);
+                    return entry && entry.preApprovalExcluded !== true
+                        ? [entry.updateId]
+                        : [];
+                }),
+                addedUpdateIds,
+                duplicateUpdateIds,
+                entryCount: published.file.entries.length,
+                serializedBytes: published.serializedBytes,
+            };
+            return result;
+        }, mode);
+        // Sender admission is the outer config authority; journal serialization nests inside it.
+        const serializedAppend = (preApprovalExcluded) => withSourceSerialization
+            ? withSourceSerialization(() => transactionalAppendWithEvidence(preApprovalExcluded), mode)
+            : transactionalAppendWithEvidence(preApprovalExcluded);
+        const append = () => {
+            if (withPairedAdmission) {
+                const result = withPairedAdmission(normalizedUpdates, () => serializedAppend());
+                if (!result.admitted)
+                    throw createJournalError("sender-denied", path, "refused paired-only sender admission");
+                return result.value;
+            }
+            if (withPairingAdmission)
+                return withPairingAdmission(serializedAppend);
+            return serializedAppend();
+        };
+        const admission = () => {
+            if (!workspaceAdmission)
+                return undefined;
+            const operationHash = createHash("sha256").update(path).update("\0");
+            for (const update of canonicalUpdates) {
+                operationHash.update(String(update.update_id)).update("\0");
+            }
+            operationHash.update(String(requestedAcceptedThroughUpdateId ?? "none"));
+            return {
+                ledger: workspaceAdmission,
+                operationId: `journal:${operationHash.digest("hex")}`,
+                operationKind: "journal.append",
+                scopes: getTelegramUpdateJournalAdmissionScopes(canonicalUpdates),
+            };
+        };
+        return { append, admission, appendUnderSource: () => transactionalAppendWithEvidence() };
+    }
+    const { offer, accept, ...queueOperations } = createTelegramJournalQueueReceiptOperations(operations);
     const journal = {
         read: () => readProjected(projectRead),
         readPollingCursor: () => readProjected(current => current.file.acceptedThroughUpdateId),
         readLowCursorStop() {
-            const root = getTelegramUpdateJournalLowCursorStopRoot(path);
+            const root = getTelegramUpdateJournalRoot(path);
             const guardPath = getTelegramUpdateJournalLowCursorStopPath({
                 path,
                 profileName: profile,
@@ -5317,18 +6005,19 @@ export function createTelegramUpdateJournalStore(options) {
             });
             const readEvidence = () => {
                 // Validate live source authority without entering journal staging or recovery.
-                acquireSource();
-                return readLowCursorStopEvidence(guardPath, root, profile, expectedIdentity.tokenSha256);
+                const source = acquireSource();
+                return underNamespace(() => {
+                    source?.assertCurrent();
+                    return readLowCursorStopEvidence(guardPath, root, profile, expectedIdentity.tokenSha256);
+                });
             };
             const readSerialized = () => withSourceSerialization
                 ? withSourceSerialization(readEvidence)
                 : readEvidence();
-            return options.withWriterAdmission
-                ? options.withWriterAdmission(readSerialized)
-                : readSerialized();
+            return withWriterAdmission(readSerialized);
         },
         completeEmptyProbe(stop, revision, isCurrent) {
-            const root = getTelegramUpdateJournalLowCursorStopRoot(path);
+            const root = getTelegramUpdateJournalRoot(path);
             const guard = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity });
             runMutation(read => {
                 const check = () => {
@@ -5361,7 +6050,7 @@ export function createTelegramUpdateJournalStore(options) {
                 last: validated.last,
                 count: validated.count,
             };
-            const root = getTelegramUpdateJournalLowCursorStopRoot(path);
+            const root = getTelegramUpdateJournalRoot(path);
             const guardPath = getTelegramUpdateJournalLowCursorStopPath({
                 path,
                 profileName: profile,
@@ -5413,164 +6102,12 @@ export function createTelegramUpdateJournalStore(options) {
                 return recorded;
             });
         },
-        appendBatch(updates, requestedAcceptedThroughUpdateId, isCurrent, pollingBatch, reopen) {
-            if (pollingBatch)
-                parsePollingBatch({ pollingBatch, acceptedThroughUpdateId: requestedAcceptedThroughUpdateId }, path);
-            const assertAppendAuthority = () => {
-                if (isCurrent !== undefined && isCurrent() !== true) {
-                    throw createJournalError("conflict", path, "append authority is no longer current");
-                }
-            };
-            const canonicalUpdates = updates.map((update) => normalizeIncomingJournaledUpdate(update, path));
-            const normalizedUpdates = [];
-            for (const normalized of canonicalUpdates) {
-                const previous = normalizedUpdates.at(-1);
-                if (previous && normalized.update_id < previous.update_id) {
-                    throw createJournalError("invalid", path, "received an unordered update batch");
-                }
-                if (previous?.update_id === normalized.update_id) {
-                    if (!isDeepStrictEqual(previous, normalized)) {
-                        throw createJournalError("conflict", path, `received conflicting update ${normalized.update_id}`);
-                    }
-                    continue;
-                }
-                normalizedUpdates.push(normalized);
-            }
-            const transactionalAppendWithEvidence = (preApprovalExcluded) => runJournalTransaction((readCurrent) => {
-                // A refused append must not enter the recovery-capable read path.
-                assertAppendAuthority();
-                if (withPairingAdmission &&
-                    (typeof preApprovalExcluded !== "boolean" ||
-                        requestedAcceptedThroughUpdateId === undefined)) {
-                    throw createJournalError("pairing-evidence", path, "requires exclusion evidence and an admission cursor");
-                }
-                if (requestedAcceptedThroughUpdateId !== undefined &&
-                    !isSafeNonNegativeInteger(requestedAcceptedThroughUpdateId)) {
-                    throw createJournalError("invalid", path, "received an invalid admission cursor");
-                }
-                const current = readCurrent();
-                const entriesById = new Map(current.file.entries.map((entry) => [entry.updateId, entry]));
-                if (reopen) {
-                    if (!isCurrent || (current.file.revision ?? 0) !== reopen.revision ||
-                        !isDeepStrictEqual(current.file.pollingBatch, reopen.previous) ||
-                        !permitsPollingCutover(current.file, pollingBatch, normalizedUpdates.map(update => update.update_id)) ||
-                        !Object.hasOwn(reopen, "offset") || reopen.offset !== undefined ||
-                        readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity }), getTelegramUpdateJournalLowCursorStopRoot(path), profile, expectedIdentity.tokenSha256))
-                        throw createJournalError("conflict", path, "polling cutover is not authorized");
-                }
-                const previousAcceptedThroughUpdateId = reopen ? undefined : current.file.acceptedThroughUpdateId;
-                const discardedUpdateIds = new Set([
-                    ...(current.file.operatorDispositions ?? [])
-                        .filter((disposition) => disposition.action === "discard")
-                        .map((disposition) => disposition.updateId),
-                    ...(current.file.sourceCompletions ?? []).map((completion) => completion.updateId),
-                ]);
-                let admittedAtMs;
-                const addedUpdateIds = [];
-                const duplicateUpdateIds = [];
-                for (const update of normalizedUpdates) {
-                    if (discardedUpdateIds.has(update.update_id)) {
-                        duplicateUpdateIds.push(update.update_id);
-                        continue;
-                    }
-                    const existing = entriesById.get(update.update_id);
-                    if (existing) {
-                        if (!isDeepStrictEqual(existing.update, update)) {
-                            throw createJournalError("conflict", path, `received conflicting update ${update.update_id}`);
-                        }
-                        duplicateUpdateIds.push(update.update_id);
-                        continue;
-                    }
-                    if (withPairingAdmission &&
-                        previousAcceptedThroughUpdateId !== undefined &&
-                        update.update_id <= previousAcceptedThroughUpdateId) {
-                        duplicateUpdateIds.push(update.update_id);
-                        continue;
-                    }
-                    if (admittedAtMs === undefined) {
-                        admittedAtMs = getNowMs();
-                        if (!isSafeNonNegativeInteger(admittedAtMs)) {
-                            throw createJournalError("invalid", path, "received an invalid admission timestamp");
-                        }
-                    }
-                    const entry = {
-                        updateId: update.update_id,
-                        update,
-                        ...(withPairingAdmission
-                            ? { preApprovalExcluded: preApprovalExcluded }
-                            : {}),
-                        admittedAtMs,
-                        state: "pending",
-                    };
-                    entriesById.set(entry.updateId, entry);
-                    addedUpdateIds.push(entry.updateId);
-                }
-                const batchLastUpdateId = normalizedUpdates.at(-1)?.update_id;
-                if (requestedAcceptedThroughUpdateId !== undefined &&
-                    batchLastUpdateId !== undefined &&
-                    requestedAcceptedThroughUpdateId < batchLastUpdateId) {
-                    throw createJournalError("invalid", path, "received an admission cursor behind its batch");
-                }
-                if (requestedAcceptedThroughUpdateId !== undefined &&
-                    previousAcceptedThroughUpdateId !== undefined &&
-                    requestedAcceptedThroughUpdateId < previousAcceptedThroughUpdateId) {
-                    throw createJournalError("conflict", path, "received a regressing admission cursor");
-                }
-                const acceptedThroughUpdateId = requestedAcceptedThroughUpdateId ?? previousAcceptedThroughUpdateId;
-                const contentChanged = addedUpdateIds.length > 0;
-                // Duplicates still acknowledge admission to the caller.
-                assertAppendAuthority();
-                const published = publishMutation(current, contentChanged
-                    ? Array.from(entriesById.values()).sort((left, right) => left.updateId - right.updateId)
-                    : current.file.entries, contentChanged, current.file.operatorDispositions, acceptedThroughUpdateId, onPublicationBoundary, current.file.sourceCompletions, pollingBatch);
-                const result = {
-                    nonExcludedUpdateIds: normalizedUpdates.flatMap((update) => {
-                        const entry = entriesById.get(update.update_id);
-                        return entry && entry.preApprovalExcluded !== true
-                            ? [entry.updateId]
-                            : [];
-                    }),
-                    addedUpdateIds,
-                    duplicateUpdateIds,
-                    entryCount: published.file.entries.length,
-                    serializedBytes: published.serializedBytes,
-                };
-                return result;
+        appendBatch(...args) {
+            const prepared = prepareAppend(undefined, ...args);
+            return withWriterAdmission(() => {
+                const input = prepared.admission();
+                return input ? runWithTelegramWorkspaceAdmissions({ ...input, operation: prepared.append }) : prepared.append();
             });
-            // Sender admission is the outer config authority; journal serialization nests inside it.
-            const serializedAppend = (preApprovalExcluded) => withSourceSerialization
-                ? withSourceSerialization(() => transactionalAppendWithEvidence(preApprovalExcluded))
-                : transactionalAppendWithEvidence(preApprovalExcluded);
-            const append = () => {
-                if (withPairedAdmission) {
-                    const result = withPairedAdmission(normalizedUpdates, () => serializedAppend());
-                    if (!result.admitted)
-                        throw createJournalError("sender-denied", path, "refused paired-only sender admission");
-                    return result.value;
-                }
-                if (withPairingAdmission)
-                    return withPairingAdmission(serializedAppend);
-                return serializedAppend();
-            };
-            const admittedAppend = () => {
-                if (!workspaceAdmission)
-                    return append();
-                const operationHash = createHash("sha256").update(path).update("\0");
-                for (const update of canonicalUpdates) {
-                    operationHash.update(String(update.update_id)).update("\0");
-                }
-                operationHash.update(String(requestedAcceptedThroughUpdateId ?? "none"));
-                return runWithTelegramWorkspaceAdmissions({
-                    ledger: workspaceAdmission,
-                    operationId: `journal:${operationHash.digest("hex")}`,
-                    operationKind: "journal.append",
-                    scopes: getTelegramUpdateJournalAdmissionScopes(canonicalUpdates),
-                    operation: append,
-                });
-            };
-            return options.withWriterAdmission
-                ? options.withWriterAdmission(admittedAppend)
-                : admittedAppend();
         },
         removeCompleted(updateIds) {
             return removeCompleted(updateIds);
@@ -5587,9 +6124,101 @@ export function createTelegramUpdateJournalStore(options) {
                 return inspectJournalSourceCompletion(current.file, completion, path);
             });
         },
-        ...createTelegramJournalQueueReceiptOperations(operations),
+        ...queueOperations,
+        offerQueuedHandoff: input => offer(input, runHandoffMutation),
+        acceptQueuedHandoff: input => accept(input, runHandoffMutation),
         ...createTelegramJournalDispositionOperations(operations),
     };
+    // A synchronous writer loan must never escape into an admission wait.
+    if (workspaceAdmission && !options.withWriterAdmission) {
+        const readCursorSource = () => {
+            assertStorage();
+            return readCurrentStrict(false).file;
+        };
+        const admittedHandoff = (mutate) => async (input, assertActive, onReleaseError) => {
+            assertStorage();
+            const { isCurrent, ...data } = input;
+            const request = { ...structuredClone(data), isCurrent };
+            return runWithTelegramWorkspaceAdmissionsAsync({
+                ...handoffAdmission(workspaceAdmission), assertCurrent: assertActive, onReleaseError,
+                async operation() {
+                    assertStorage();
+                    // Full donor/recipient proof outside State, then again at the fresh family CAS.
+                    if (!isCurrent())
+                        throw createJournalError("conflict", path, "queue handoff authority is no longer current");
+                    return mutate(request, runMutationCore);
+                },
+            });
+        };
+        journal.offerAdmitted = admittedHandoff(offer);
+        journal.acceptAdmitted = admittedHandoff(accept);
+        journal.readCursorSource = readCursorSource;
+        journal.assertBootstrap = cursor => assertBootstrap(readCursorSource(), cursor);
+        const trySource = withSourceSerialization && rootedSourceAttempts.get(withSourceSerialization);
+        journal.appendAdmitted = async (updates, isCurrent, assertActive, onReleaseError, polling, forwarded) => {
+            assertStorage();
+            if (polling && !("prepare" in polling) && updates.length)
+                throw createJournalError("invalid", path, "cursor transfer cannot append history");
+            const poll = polling && ("legacy" in polling
+                ? { ...polling, legacy: structuredClone(polling.legacy) }
+                : polling.bootstrap ? { ...polling } : { ...polling, evidence: structuredClone(polling.evidence) });
+            const probe = poll && "prepare" in poll ? poll.cutover : undefined;
+            const cutover = probe && { ...probe, previous: structuredClone(probe.previous) };
+            const current = cutover ? () => isCurrent() && cutover.current() : isCurrent;
+            const prepared = prepareAppend(poll, updates, poll?.cursor, current, poll?.evidence, cutover);
+            const canWaitForSource = !withPairedAdmission && !withPairingAdmission &&
+                (poll ? "prepare" in poll && !cutover : forwarded === true);
+            await runWithTelegramWorkspaceAdmissionsAsync({
+                ...prepared.admission(),
+                assertCurrent: assertActive,
+                onReleaseError,
+                async operation(assertLeasesCurrent) {
+                    assertStorage();
+                    if (poll && "legacy" in poll) {
+                        poll.withCursor(() => { prepared.append(); });
+                        return;
+                    }
+                    // Clearance observes Workspace and the journal namespace. Never recurse
+                    // into those guards from the State loan or the serialized family CAS.
+                    if (cutover && (!current() || cutover.clearanceRevision?.() !== cutover.revision))
+                        throw createJournalError("conflict", path, "polling cutover clearance changed");
+                    const prepareWorker = (result) => {
+                        // Same synchronous turn as publication and mutex close, before any worker microtask.
+                        if (poll && "prepare" in poll && current())
+                            poll.prepare(result);
+                    };
+                    if (!canWaitForSource || !trySource || !assertLeasesCurrent) {
+                        prepareWorker(prepared.append());
+                        return;
+                    }
+                    const deadline = performance.now() + 2_000;
+                    let waited = false;
+                    for (;;) {
+                        assertActive();
+                        if (!current())
+                            throw createJournalError("conflict", path, "append authority changed during source admission");
+                        const attempt = trySource(() => {
+                            if (waited)
+                                assertLeasesCurrent();
+                            return prepared.appendUnderSource();
+                        });
+                        if (attempt.acquired) {
+                            prepareWorker(attempt.result);
+                            return;
+                        }
+                        const remaining = deadline - performance.now();
+                        if (remaining <= 0)
+                            break;
+                        waited = true;
+                        await delay(Math.min(5, remaining));
+                        if (performance.now() >= deadline)
+                            break;
+                    }
+                    throw new TelegramFileTransactionBusyError("Telegram journal source SQLite mutex is busy.");
+                },
+            });
+        };
+    }
     if (isTelegramUpdateJournalLegacyFamilyVersion(version))
         journal.routingInputs = createTelegramJournalRoutingInputs(operations);
     // All reads validate the selected v1/v2 version before admitting entries.

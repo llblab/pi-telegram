@@ -12,7 +12,6 @@ import {
   dirname,
   isAbsolute,
   join,
-  relative,
   resolve,
   sep,
 } from "node:path";
@@ -119,16 +118,15 @@ export function resolveTelegramRuntimeDir(
   return join(resolveTelegramTempDir(agentDir), "runtime");
 }
 
-/** Rotated shared runtime event segments, outside the persistent root-file census. */
-export function resolveTelegramRuntimeLogsDir(
-  agentDir = resolveAgentDir(),
-): string {
-  return join(resolveTelegramTempDir(agentDir), "logs");
+/** Keep service artifacts colocated for runtime files and separate for standalone root fixtures. */
+export function resolveTelegramArtifactDirectory(path: string): string {
+  const parent = dirname(path);
+  return basename(parent) === "runtime" ? parent : join(parent, "runtime");
 }
 
-/** Consolidated runtime state for every logical profile (`tmp/pi-telegram/state.json`). */
+/** Consolidated runtime state for every logical profile. */
 export function resolveTelegramStatePath(agentDir = resolveAgentDir()): string {
-  return join(resolveTelegramTempDir(agentDir), "state.json");
+  return join(resolveTelegramRuntimeDir(agentDir), "state.json");
 }
 
 /** Flat attachment scratch directory (<agentDir>/tmp/pi-telegram/attachments). */
@@ -194,26 +192,6 @@ export function getTelegramDiagnosticsDisplayPaths(
     state: display(resolveTelegramStatePath(agentDir)),
     logs: display(resolveTelegramRuntimeLogPath(agentDir)),
   };
-}
-
-/** Durable Workspace admission ledger (<agentDir>/tmp/pi-telegram/workspace-admission[.<profile>].json). */
-export function resolveTelegramWorkspaceAdmissionPath(
-  agentDir = resolveAgentDir(),
-  profileName?: string,
-): string {
-  return resolveTelegramProfileTempFilePath(
-    "workspace-admission",
-    "json",
-    agentDir,
-    profileName,
-  );
-}
-
-/** Profile-only callback shape; binds storage to the configured agent directory. */
-export function resolveTelegramWorkspaceAdmissionPathForProfile(
-  profileName?: string,
-): string {
-  return resolveTelegramWorkspaceAdmissionPath(resolveAgentDir(), profileName);
 }
 
 /** Consolidated non-session service journal (`journals/<kind>.<profile sha256>.json`) and its runtime namespace. */
@@ -433,30 +411,35 @@ export function resolveTelegramSessionPollingJournalPath(
   );
 }
 
-/** Accept only a canonical `sessions/<id>/inbox[.<profile>].json` beneath this agent's runtime. */
-export function isTelegramSessionPollingJournalPath(
-  path: string,
-  agentDir = resolveAgentDir(),
-): boolean {
-  const parts = relative(resolveTelegramSessionsDir(agentDir), path).split(sep);
-  return (
-    isAbsolute(path) &&
-    parts.length === 2 &&
-    decodeTelegramSessionDirectoryName(parts[0]!) !== undefined &&
-    /^inbox(?:\.[a-zA-Z0-9._-]+)?\.json$/u.test(parts[1]!)
-  );
+/** Polling mutexes are namespace metadata, not evidence that an inbox was published. */
+export function isTelegramSessionPollingMutexName(name: string): boolean {
+  return /^inbox(?:\.(?!default\.)[a-z0-9]{1,32})?\.json\.mutex\.sqlite(?:-journal)?$/u.test(name);
 }
 
-/** Runtime event log (<agentDir>/tmp/pi-telegram/logs.jsonl). */
+/** Flat family, optional profile and optional evidence directory, in census order. */
+export const TELEGRAM_FLAT_JOURNAL_NAME =
+  /^(inbox|follower-inbox-[a-f0-9]{16})(?:\.([a-z0-9]{1,32}))?\.json(\.(?:segments|retained))?$/u;
+
+/** Exact lexical polling address, independent of file existence. Physical checks belong to the journal. */
+export function isTelegramPollingJournalPath(path: string, root: string, profile?: string): boolean {
+  if (!isAbsolute(path) || resolve(path) !== path) return false;
+  const name = `inbox${getTelegramProfilePathSuffix(profile)}.json`;
+  if (path === join(root, name)) return true;
+  const session = basename(dirname(path));
+  return decodeTelegramSessionDirectoryName(session) !== undefined &&
+    path === join(root, "sessions", session, name);
+}
+
+/** Shared active runtime event log. */
 export function resolveTelegramRuntimeLogPath(
   agentDir = resolveAgentDir(),
 ): string {
-  return resolveTelegramProfileTempFilePath("logs", "jsonl", agentDir);
+  return join(resolveTelegramRuntimeDir(agentDir), "logs.jsonl");
 }
 
-/** Bounded previous shared log segment below `logs/`. */
+/** Bounded previous shared log segment. */
 export function resolveTelegramPreviousSharedRuntimeLogPath(
   agentDir = resolveAgentDir(),
 ): string {
-  return join(resolveTelegramRuntimeLogsDir(agentDir), "logs._prev.jsonl");
+  return join(resolveTelegramRuntimeDir(agentDir), "logs._prev.jsonl");
 }

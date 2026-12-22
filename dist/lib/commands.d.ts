@@ -52,7 +52,10 @@ export interface TelegramHeldCommandReply {
     }): Promise<unknown>;
 }
 /** Captured recipient effects; a supplied but unavailable effect never falls back to ordinary dispatch. */
-export type TelegramHeldCommandEffects<TContext> = Partial<TelegramHeldCommandReply & Pick<TelegramCommandHandlerTargetRuntimeDeps<TelegramCommandRuntimeMessage, TContext>, "showStatus">>;
+export type TelegramHeldCommandEffects<TContext> = Partial<TelegramHeldCommandReply & Pick<TelegramCommandHandlerTargetRuntimeDeps<TelegramCommandRuntimeMessage, TContext>, "showStatus"> & {
+    /** Recipient-only observation after the detached menu returns; never send or admit input. */
+    assertStatusPublicationCurrent(isCurrent: () => boolean): void | Promise<void>;
+}>;
 export interface ParsedTelegramCommand {
     name: string;
     args: string;
@@ -265,6 +268,7 @@ export interface TelegramBridgeCommandStartPollingResult {
     owner?: string;
 }
 export interface TelegramBridgeCommandRegistrationDeps {
+    isStorageReady?: () => boolean;
     handleInternalAction?: TelegramSessionActionRuntime["handleInternalAction"];
     promptForConfig: (ctx: ExtensionCommandContext, profileName?: string) => Promise<void>;
     getStatusLines: (options?: TelegramBridgeStatusLineOptions) => string[];
@@ -611,7 +615,6 @@ export interface TelegramCommandRuntimeDeps<TMessage extends TelegramCommandRunt
     getBotUsername?: () => string | undefined;
     validateThreadName?: (threadName: string) => string | undefined;
     renameCurrentThread?: TelegramThreadDisplayNameRenamePort;
-    resetCurrentThreadName?: TelegramThreadDisplayNameResetPort;
     openThreadNameDialog?: (message: TMessage, ctx: TContext, admission?: {
         assertSemanticCurrent(): void;
         assertRecipientCurrent(): void;

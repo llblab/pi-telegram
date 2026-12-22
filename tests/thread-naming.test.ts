@@ -519,11 +519,10 @@ test("Thread recovery identities remain compact capitalized Latin names", () => 
 test("Manual Thread display names accept bounded printable ASCII", () => {
   for (const name of [
     "Jname", "name", "Follower", "J identity", "J-identity", "Word Word",
-    "wasd_123!?+$@",
+    "wasd_123!?+$@", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ",
   ]) {
     assert.equal(getTelegramManualThreadDisplayNameValidationError(name), undefined, name);
   }
-  assert.match(getTelegramManualThreadDisplayNameValidationError("A") ?? "", /reset/);
   assert.match(getTelegramManualThreadDisplayNameValidationError("   ") ?? "", /empty/);
   assert.match(getTelegramManualThreadDisplayNameValidationError("🌙") ?? "", /printable ASCII/);
   assert.match(getTelegramManualThreadDisplayNameValidationError("line\nbreak") ?? "", /printable ASCII/);

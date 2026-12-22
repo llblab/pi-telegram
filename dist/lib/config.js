@@ -770,7 +770,7 @@ export function createTelegramConfigStore(options = {}) {
         config = nextConfig;
         observeAccess(previous);
     };
-    const withPersistedPairingProfile = (profileName, tokenSha256, observe) => {
+    const withPersistedProfile = (profileName, tokenSha256, observe) => {
         if ((profileName !== TELEGRAM_DEFAULT_PROFILE_NAME &&
             !isValidTelegramProfileName(profileName)) ||
             !/^[a-f0-9]{64}$/u.test(tokenSha256)) {
@@ -862,12 +862,37 @@ export function createTelegramConfigStore(options = {}) {
         getAllowedUserId: () => getEffectiveConfig().allowedUserId,
         getLegacyPollingCursor: () => getEffectiveConfig()
             .lastUpdateId,
-        removeLegacyPollingCursor: () => {
-            const next = {
-                ...getEffectiveConfig(),
+        captureLegacyPollingCursor(expected) {
+            const profile = activeProfileName ?? TELEGRAM_DEFAULT_PROFILE_NAME, generation = profileGeneration;
+            const token = resolveTelegramBotToken(getEffectiveConfig().botToken, env);
+            if (!token || !Number.isSafeInteger(expected) || expected < 0)
+                throw new Error("Invalid Telegram legacy polling cursor authority.");
+            const digest = createHash("sha256").update(token).digest("hex");
+            const withCursor = (run) => withPersistedProfile(profile, digest, (latest, selected) => {
+                const cursor = selected;
+                if (profileGeneration !== generation || (activeProfileName ?? TELEGRAM_DEFAULT_PROFILE_NAME) !== profile ||
+                    resolveTelegramBotToken(getEffectiveConfig().botToken, env) !== token ||
+                    getEffectiveConfig().lastUpdateId !== expected ||
+                    cursor.lastUpdateId !== expected)
+                    throw new Error("Telegram legacy polling cursor changed before transfer.");
+                return run(latest, cursor);
+            });
+            return {
+                withCursor: publish => withCursor(() => publish()),
+                remove(confirm) {
+                    const cleanup = persistQueue.then(() => {
+                        const merged = withCursor((latest, selected) => {
+                            confirm();
+                            delete selected.lastUpdateId;
+                            writeTelegramConfigInTransaction(agentDir, configPath, latest);
+                            return latest;
+                        });
+                        adoptPersistedConfig(merged, true);
+                    });
+                    persistQueue = cleanup.catch(() => undefined);
+                    return cleanup;
+                },
             };
-            delete next.lastUpdateId;
-            setEffectiveConfig(next);
         },
         getInboundHandlers: () => [
             ...(config.inboundHandlers ?? []),
@@ -880,12 +905,12 @@ export function createTelegramConfigStore(options = {}) {
             nextConfig.allowedUserId = userId;
             setEffectiveConfig(nextConfig);
         },
-        withPairingAdmission: (profileName, tokenSha256, publish) => withPersistedPairingProfile(profileName, tokenSha256, (_latest, profile) => publish(profile.allowedUserId === undefined)),
+        withPairingAdmission: (profileName, tokenSha256, publish) => withPersistedProfile(profileName, tokenSha256, (_latest, profile) => publish(profile.allowedUserId === undefined)),
         withPairedUserAdmission: (profileName, tokenSha256, userId, publish, assertExecutionCurrent) => {
             if (!Number.isSafeInteger(userId) || userId <= 0)
                 return { admitted: false };
             assertExecutionCurrent?.();
-            return withPersistedPairingProfile(profileName, tokenSha256, (latest, profile) => {
+            return withPersistedProfile(profileName, tokenSha256, (latest, profile) => {
                 if (profile.allowedUserId !== userId)
                     return { admitted: false };
                 assertExecutionCurrent?.();

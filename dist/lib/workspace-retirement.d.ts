@@ -4,7 +4,7 @@
  * Owns fail-closed protection, demand-driven pressure retirement, exact-intent admission,
  * successor recovery, and one-shot cleanup independent of durable slot release.
  */
-import { type TelegramJournalNamespaceInspection, type TelegramUpdateJournalDeadQueueOwnerRecoveryInput, type TelegramUpdateJournalDeadQueueOwnerRecoveryResult, type TelegramUpdateJournalEntry, type TelegramUpdateJournalQueueOwnerIdentity } from "./journal.ts";
+import { type TelegramJournalNamespaceInspection, type TelegramUpdateJournalStore, type TelegramUpdateJournalEntry, type TelegramUpdateJournalQueueOwnerIdentity } from "./journal.ts";
 import { type TelegramTarget } from "./target.ts";
 import { type TelegramWorkspaceThreadDeletionTransport } from "./telegram-api.ts";
 import { type TelegramTopicTargetStore, type TelegramWorkspaceExternalProtectionEvidence, type TelegramWorkspaceJournalSource, type TelegramWorkspaceProtectionState, type TelegramWorkspaceRetirementIntent, type TelegramWorkspaceRevokedWriter, type TelegramWorkspaceThreadBinding } from "./threads.ts";
@@ -15,6 +15,7 @@ export interface TelegramWorkspaceOperationGate {
 }
 export declare function createTelegramWorkspaceOperationGate(): TelegramWorkspaceOperationGate;
 export type TelegramWorkspaceOperationRunner = <T>(input: {
+    assertCurrent?: () => void;
     operationId: string;
     operationKind: string;
     scopes: readonly TelegramWorkspaceAdmissionScope[];
@@ -23,6 +24,7 @@ export interface TelegramWorkspaceOperationRuntime extends TelegramWorkspaceOper
     run: TelegramWorkspaceOperationRunner;
 }
 export declare function createTelegramWorkspaceOperationRuntime(input?: {
+    gate?: TelegramWorkspaceOperationGate;
     getWorkspaceAdmission?: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission"> | undefined;
     onReleaseError?: (error: unknown, operationKind: string) => void;
 }): TelegramWorkspaceOperationRuntime;
@@ -185,9 +187,7 @@ export interface TelegramWorkspaceDeadQueueJournalBinding {
     readForProtection?: () => {
         entries: readonly TelegramUpdateJournalEntry[];
     };
-    journal: {
-        recoverDeadQueueOwner: (input: TelegramUpdateJournalDeadQueueOwnerRecoveryInput) => TelegramUpdateJournalDeadQueueOwnerRecoveryResult;
-    };
+    journal: Pick<TelegramUpdateJournalStore, "recoverDeadQueueOwner">;
 }
 export type TelegramWorkspaceDeadQueueReclamation = {
     kind: "not-needed";
@@ -257,7 +257,7 @@ export type TelegramWorkspaceRetirementExecution = {
 };
 export declare function executeTelegramWorkspaceRetirement(input: {
     store: Pick<TelegramTopicTargetStore, "captureWorkspaceSlotOccupancy" | "listWorkspaceBindings" | "listWorkspaceRetirementIntents" | "commitWorkspaceRetirement" | "removeWorkspaceRetirementIntent" | "markStaleByTarget" | "persist">;
-    admission: Pick<TelegramWorkspaceAdmissionLedger, "getOwner" | "read" | "acquireRetirementFence" | "adoptRetirementFence" | "issueDeletionPermit" | "completeReleasedSlot" | "completeRejectedRetirementFence" | "releaseUnissuedRetirementFence" | "completeRetirementFence">;
+    admission: Pick<TelegramWorkspaceAdmissionLedger, "getOwner" | "read" | "acquireRetirementFence" | "acquireFenceWhenCurrent" | "settlementPhase" | "adoptRetirementFence" | "issueDeletionPermit" | "completeReleasedSlot" | "completeRejectedRetirementFence" | "releaseUnissuedRetirementFence" | "completeRetirementFence">;
     intent: TelegramWorkspaceRetirementIntent;
     getExternalProtection: (binding: TelegramWorkspaceThreadBinding) => TelegramWorkspaceExternalProtectionEvidence;
     getLeaderEpoch: () => number | string | undefined;
@@ -335,6 +335,8 @@ export interface TelegramWorkspaceSlotRotationPorts extends TelegramWorkspaceOpe
 }
 /** Retry allocation once, only after the failed operation released all ordinary leases. */
 export declare function createTelegramWorkspaceSlotRotation(input: TelegramWorkspaceSlotRotationPorts & {
+    getSessionGeneration?: () => number;
+    onReleaseError?: (error: unknown, operationKind: string) => void;
     store: TelegramTopicTargetStore;
     getLeaderEpoch: () => number | string | undefined;
     getExternalProtection: TelegramWorkspaceProtectionObserver["capture"];

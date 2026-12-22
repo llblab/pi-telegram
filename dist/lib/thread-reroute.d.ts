@@ -45,6 +45,7 @@ interface TelegramTemporaryThreadSourceScope {
 }
 /** Fenced temporary-Thread authority; see `captureTemporaryThreadAuthority`. */
 interface TemporaryThreadAuthority {
+    assertAdmission: () => void;
     store: Threads.TelegramWorkspaceRestore;
     operatorUserId: number;
     journalBindingKey: string;

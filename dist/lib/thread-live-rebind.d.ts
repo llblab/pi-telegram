@@ -83,7 +83,7 @@ export declare function createTelegramLiveRebindCoordinator(input: {
     authority: Threads.TelegramWorkspaceRestoreAuthority;
     messages: readonly unknown[];
     restoreStore: Threads.TelegramWorkspaceRestore;
-    threadStore: Pick<Threads.TelegramTopicTargetStore, "withWorkspaceRestoreSnapshot">;
+    threadStore: Pick<Threads.TelegramTopicTargetStore, "withWorkspaceRestoreSnapshot" | "withBoundedWorkspaceRestoreSnapshot">;
     getRecipient(): (Threads.TelegramWorkspaceRestoreRecipient & {
         bindingKey: string;
     }) | undefined;
@@ -168,6 +168,7 @@ export interface TelegramLiveRebindRuntimeDeps<TContext> {
     openSettingsMenu?: (chatId: number, replyToMessageId: number | undefined, ctx: TContext, threadId?: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     threadStore?: Threads.TelegramTopicTargetStore;
     runWorkspaceOperation?: <T>(input: {
+        assertCurrent?: () => void;
         operationId: string;
         operationKind: string;
         scopes: readonly [{
@@ -180,7 +181,6 @@ export interface TelegramLiveRebindRuntimeDeps<TContext> {
     /** Captures independent recipient authority, never the source execution or dialog handle. */
     captureThreadNameRecipientAuthority?: (target: Queue.TelegramQueueTarget, ctx: TContext) => (() => void) | undefined;
     renameCurrentThread?: Commands.TelegramThreadDisplayNameRenamePort;
-    resetCurrentThreadName?: Commands.TelegramThreadDisplayNameResetPort;
     isIdle: (ctx: TContext) => boolean;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }

@@ -152,6 +152,7 @@ export interface TelegramLifecycleRegistrationDeps {
 }
 
 export interface TelegramSessionLifecycleHooks {
+  bindSessionSurface?: (wrap: (services: TelegramSessionLifecycleHooks) => TelegramSessionLifecycleHooks) => TelegramSessionLifecycleHooks;
   onSessionStart: (
     event: SessionStartEvent,
     ctx: ExtensionContext,
@@ -501,24 +502,52 @@ export function createTelegramSessionDrainObserver<TContext, TAuthority>(deps: {
 
 export function createTelegramSessionGenerationFence(
   store: TelegramSessionContextStore<ExtensionContext>,
-  hooks: TelegramSessionLifecycleHooks,
+  services: TelegramSessionLifecycleHooks,
+  prepareStorage?: () => Promise<void>,
+  handoff?: Pick<TelegramBridgeSessionServiceRuntime["inboundWorker"], "beginHandoffSession" | "sealHandoffSession">,
 ): TelegramSessionLifecycleHooks {
-  return {
+  let preparing: number | undefined;
+  const fence = (hooks: TelegramSessionLifecycleHooks): TelegramSessionLifecycleHooks => ({
     async onSessionStart(event, ctx) {
       const generation = store.set(ctx);
-      await hooks.onSessionStart(event, ctx);
+      handoff?.beginHandoffSession?.(generation);
       if (!store.isCurrent(ctx, generation)) return;
+      if (prepareStorage) {
+        preparing = generation;
+        try {
+          await prepareStorage();
+        } catch (error) {
+          if (!store.isCurrent(ctx, generation)) return;
+          store.clear(ctx);
+          throw error;
+        } finally {
+          if (preparing === generation) preparing = undefined;
+        }
+        if (!store.isCurrent(ctx, generation)) return;
+      }
+      await hooks.onSessionStart(event, ctx);
     },
     async onSessionShutdown(event, ctx) {
       const generation = store.getGeneration();
       if (!store.isCurrent(ctx, generation)) return;
-      await hooks.onSessionShutdown(event, ctx);
+      // An interrupted preparation has not started any storage-backed services.
+      if (preparing !== generation) {
+        // The Pi surface can await diagnostics and button publication before service teardown.
+        handoff?.sealHandoffSession?.(generation);
+        if (!store.isCurrent(ctx, generation)) return;
+        await hooks.onSessionShutdown(event, ctx);
+      }
       if (store.isCurrent(ctx, generation)) store.clear(ctx);
     },
-  };
+  });
+  // Storage-backed bindings must start and stop inside the same generation as the services.
+  return prepareStorage || handoff?.sealHandoffSession
+    ? { ...fence(services), bindSessionSurface: wrap => fence(wrap(services)) }
+    : fence(services);
 }
 
 export interface TelegramBridgeSessionServiceRuntime {
+  prepareStorage?: () => Promise<void>;
   connection?: TelegramConnectionLifecycle;
   settleSessionReplacement?: (ctx: ExtensionContext) => void;
   resumeGroupedInput(ctx: ExtensionContext): void;
@@ -533,7 +562,11 @@ export interface TelegramBridgeSessionServiceRuntime {
       ctx: ExtensionContext,
     ): Promise<void>;
   };
-  inboundWorker: { onSessionShutdown(): Promise<void> };
+  inboundWorker: {
+    beginHandoffSession?(generation: number): void;
+    sealHandoffSession?(generation: number): void;
+    onSessionShutdown(generation: number): Promise<void>;
+  };
   capabilityMonitor: { start(ctx: ExtensionContext): void; stop(): void };
   queueWatchdog: { start(ctx: ExtensionContext): void; stop(): void };
   guestPlaceholder?: { stopAll(): void };
@@ -582,6 +615,7 @@ export interface TelegramBridgeSessionLifecyclePorts<
   > &
     BusFollower.TelegramBusFollowerSessionReplacementSuspenderDeps;
   services: {
+    prepareStorage?: TelegramBridgeSessionServiceRuntime["prepareStorage"];
     mediaGroup: {
       resume(ctx: ExtensionContext): void;
       suspend(): void;
@@ -613,6 +647,7 @@ export function createTelegramBridgeSessionLifecycleDeps<
     queue: ports.queue,
     follower: ports.follower,
     services: {
+      prepareStorage: ports.services.prepareStorage,
       resumeGroupedInput(ctx) {
         ports.services.mediaGroup.resume(ctx);
         ports.services.textGroup.resume(ctx);
@@ -725,7 +760,7 @@ export function createTelegramBridgeSessionLifecycleAssembly<
       deps.services.capabilityMonitor.stop();
       await queueLifecycle(ctx, generation, { preserveTarget }).onSessionShutdown(event, ctx);
       if (!isCurrent()) return;
-      await deps.services.inboundWorker.onSessionShutdown();
+      await deps.services.inboundWorker.onSessionShutdown(generation);
       if (!isCurrent()) return;
       try {
         await preserveThread?.();
@@ -739,6 +774,8 @@ export function createTelegramBridgeSessionLifecycleAssembly<
   return createTelegramSessionGenerationFence(
     deps.contextStore,
     servicesLifecycle,
+    deps.services.prepareStorage,
+    deps.services.inboundWorker,
   );
 }
 
@@ -1116,6 +1153,7 @@ export function registerTelegramLifecycleHooks(
     ) => TelegramBeforeAgentStartReturn,
   ) => void;
   registerBeforeAgentStart("before_agent_start", async (event, ctx) => {
+    if (!isActive(ctx)) return;
     return deps.onBeforeAgentStart(event, ctx);
   });
   pi.on("model_select", async (event, ctx) => {

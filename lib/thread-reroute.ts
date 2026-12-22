@@ -354,6 +354,7 @@ interface TelegramTemporaryThreadSourceScope {
 
 /** Fenced temporary-Thread authority; see `captureTemporaryThreadAuthority`. */
 interface TemporaryThreadAuthority {
+  assertAdmission: () => void;
   store: Threads.TelegramWorkspaceRestore;
   operatorUserId: number;
   journalBindingKey: string;
@@ -364,6 +365,26 @@ interface TemporaryThreadAuthority {
   adopt: (
     entry: Threads.TelegramTemporaryThreadEntry,
   ) => Threads.TelegramTemporaryThreadEntry | undefined;
+}
+
+// State entry must not resolve journal bindings or inspect custody under the borrowed guard.
+// Each operation rechecks its full source and target evidence after local gate entry.
+function assertRoutingAdmission(current: boolean): void {
+  if (!current) throw new Error("Telegram routing admission authority changed.");
+}
+
+function captureRoutingAdmission<M extends TelegramRoutedMessage, Q extends TelegramRoutedCallbackQuery, C>(
+  deps: TelegramThreadRerouteRuntimeDeps<M, Q, C>, ctx: C,
+): (() => void) | undefined {
+  const epoch = deps.getCurrentLeaderEpoch?.();
+  if (epoch === undefined) return undefined;
+  const generation = deps.getSessionGeneration?.(), scope = deps.getAdmissionScope?.();
+  const instance = deps.getCurrentInstanceId?.(), operator = deps.configStore.getAllowedUserId();
+  return () => assertRoutingAdmission(
+    deps.getCurrentLeaderEpoch?.() === epoch && deps.getSessionGeneration?.() === generation &&
+    deps.getAdmissionScope?.() === scope && deps.getCurrentInstanceId?.() === instance &&
+    deps.configStore.getAllowedUserId() === operator && deps.isContextActive?.(ctx) !== false,
+  );
 }
 
 export type TelegramRoutedCallbackQuery = Updates.TelegramCallbackQuery &
@@ -767,6 +788,7 @@ function createTelegramTemporaryThreadCleanup<
     await deps.runWorkspaceOperation(
       {
         operationId: `temporary-thread-cleanup-${randomBytes(16).toString("hex")}`,
+        assertCurrent: cap.assertAdmission,
         operationKind: "workspace.temporary-thread",
         scopes: [{ kind: "profile" }],
       },
@@ -1255,6 +1277,7 @@ function createTelegramHistoricalRoutingInput<
       journalBindingKey,
       isCurrent: preparedCurrent,
     } = input;
+    const routingSources = new Set(input.routingSourceIds);
     const transport = captureTransport ? captureTransport(ctx) : () => true;
     const cap =
       transport &&
@@ -1279,6 +1302,10 @@ function createTelegramHistoricalRoutingInput<
         {
           operationId: `new-world-${randomBytes(16).toString("hex")}`,
           operationKind: "workspace.forget-previous-world",
+          assertCurrent() {
+            cap.assertAdmission();
+            assertRoutingAdmission(!signal.aborted);
+          },
           scopes: [{ kind: "profile" }],
         },
         async () => {
@@ -1299,7 +1326,7 @@ function createTelegramHistoricalRoutingInput<
                 (source) =>
                   source.journalBindingKey === journalBindingKey &&
                   source.updateIds.some((id) =>
-                    input.routingSourceIds?.includes(id),
+                    routingSources.has(id),
                   ),
               );
             const previousInstanceForwardResolved =
@@ -1382,7 +1409,7 @@ function createTelegramHistoricalRoutingInput<
                     chat_id: target.chatId,
                     message_thread_id: target.threadId,
                   },
-                  { maxAttempts: 1, retrySafety: "non-idempotent" },
+                  { maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: () => assertRoutingAdmission(cap.isCurrent()) },
                 )) === true
               )
                 result.deleted++;
@@ -1629,7 +1656,7 @@ function createTelegramHistoricalRoutingInput<
     const sendTextReply = deps.sendTextReply, editInteractiveMessage = deps.editInteractiveMessage;
     const message = source.original.update.message as
       Partial<TMessage> | undefined;
-    const runtimeCurrent = () =>
+    const admissionCurrent = () =>
       !signal.aborted &&
       operator !== undefined &&
       epoch !== undefined &&
@@ -1638,7 +1665,8 @@ function createTelegramHistoricalRoutingInput<
       deps.getCurrentLeaderEpoch?.() === epoch &&
       deps.getSessionGeneration?.() === generation &&
       deps.getCurrentInstanceId?.() === instanceId &&
-      deps.getAdmissionScope?.() === scope &&
+      deps.getAdmissionScope?.() === scope;
+    const runtimeCurrent = () => admissionCurrent() && operator !== undefined &&
       deps.getAdmissionJournalBinding?.() === source.journalBindingKey &&
       source.original.routingInput?.operatorUserId === operator &&
       message?.from?.id === operator &&
@@ -1650,6 +1678,7 @@ function createTelegramHistoricalRoutingInput<
       {
         operationId: `routing-expiry-${randomBytes(16).toString("hex")}`,
         operationKind: "workspace.expire-unbound-routing",
+        assertCurrent: () => assertRoutingAdmission(admissionCurrent()),
         scopes: [{ kind: "profile" }],
       },
       async () => {
@@ -1862,12 +1891,14 @@ function createTelegramHistoricalRoutingInput<
       epoch === undefined
     )
       return unavailable();
-    const current = () =>
+    const generation = deps.getSessionGeneration?.();
+    const admissionCurrent = () =>
       execution.isCurrent() &&
       deps.isContextActive?.(ctx) === true &&
+      deps.getSessionGeneration?.() === generation &&
       deps.configStore.getAllowedUserId() === owner &&
-      deps.getAdmissionJournalBinding?.() === journalBindingKey &&
       deps.getCurrentLeaderEpoch?.() === epoch;
+    const current = () => admissionCurrent() && deps.getAdmissionJournalBinding?.() === journalBindingKey;
     const parsed = query
       .data!.slice(prefix.length)
       .match(/^([a-z0-9]+):(retry:(\d+)|refresh|more)$/);
@@ -1962,6 +1993,7 @@ function createTelegramHistoricalRoutingInput<
           {
             operationId: `workspace-cancellation-recovery:${query.id}`,
             operationKind: "workspace.recover-unbound-cancellation",
+            assertCurrent: () => assertRoutingAdmission(admissionCurrent()),
             scopes: [{ kind: "profile" }],
           },
           async () => {
@@ -2117,7 +2149,7 @@ interface TelegramRerouteChooserPublicationContext<
     id: string,
     messageId: number | undefined,
   ) => void;
-  readonly pendingUnboundRerouteMediaGroups: Map<string, { messages: TMessage[]; timer: ReturnType<typeof setTimeout>; }>;
+  readonly pendingUnboundRerouteMediaGroups: Map<string, { messages: TMessage[]; timer: ReturnType<typeof setTimeout>; guards: Array<(() => void) | undefined> }>;
   readonly reservedCommandNames: () => Set<string>;
   readonly getPromptTemplateCommands: () => ReturnType<typeof PromptTemplates.getTelegramPromptTemplateCommands>;
   readonly moveAllTabSourceIntoTab: (
@@ -2337,7 +2369,7 @@ function createTelegramRerouteChooserPublication<
   const sendUnboundRerouteChooserNow = async (
     messages: TMessage[],
     ctx: TContext,
-    reportDeferred = true,
+    assertAlbumCurrent?: () => void,
   ): Promise<void> => {
     const message = messages[0];
     if (!message || !deps.threadStore) return;
@@ -2379,7 +2411,7 @@ function createTelegramRerouteChooserPublication<
       messages,
       command ? "command" : "prompt",
     );
-    if (reportDeferred) {
+    if (!assertAlbumCurrent) {
       for (const source of messages) {
         Updates.reportTelegramUpdateDeferred(source);
       }
@@ -2388,6 +2420,7 @@ function createTelegramRerouteChooserPublication<
       messages,
       ctx,
     );
+    assertAlbumCurrent?.();
     const pending = pendingUnboundReroutes.get(rerouteId)!;
     if (inTemporaryThread) pending.temporaryMembership = true;
     // Any input kind, single or grouped, is cancellable once every source can be retained privately.
@@ -2467,15 +2500,27 @@ function createTelegramRerouteChooserPublication<
     const existing = pendingUnboundRerouteMediaGroups.get(groupKey);
     if (existing) clearTimeout(existing.timer);
     const messages = [...(existing?.messages ?? []), message];
+    const authority = deps.runWorkspaceOperation && captureRoutingAdmission(deps, ctx);
+    const execution = Updates.createTelegramUpdateExecutionFenceGuard(message);
+    const messageId = message.message_id;
+    const guards = [...(existing?.guards ?? []), authority && (() => {
+      authority();
+      execution();
+      assertRoutingAdmission(message.message_id === messageId && Media.getTelegramMediaGroupKey(message) === groupKey);
+    })];
+    const assertCurrent = () => { for (const guard of guards) guard?.(); };
     const timer = setTimeout(() => {
       pendingUnboundRerouteMediaGroups.delete(groupKey);
       // A media group's timer runs outside any request, so it takes the same profile admission as a single message.
-      const send = (): Promise<void> =>
-        sendUnboundRerouteChooserNow(messages, ctx, false);
+      const send = async (): Promise<void> => {
+        assertCurrent();
+        await sendUnboundRerouteChooserNow(messages, ctx, assertCurrent);
+      };
       const task = deps.runWorkspaceOperation
         ? deps.runWorkspaceOperation(
             {
               operationId: `workspace-unbound-group:${groupKey}:${randomBytes(8).toString("hex")}`,
+              assertCurrent: guards.every(Boolean) ? assertCurrent : undefined,
               operationKind: "workspace.route-unbound-thread",
               scopes: [{ kind: "profile" }],
             },
@@ -2489,7 +2534,7 @@ function createTelegramRerouteChooserPublication<
       });
     }, 1200);
     timer.unref?.();
-    pendingUnboundRerouteMediaGroups.set(groupKey, { messages, timer });
+    pendingUnboundRerouteMediaGroups.set(groupKey, { messages, timer, guards });
     Updates.reportTelegramUpdateDeferred(message);
   };
   const getKnownTelegramAllTabCommand = (messages: readonly TelegramRoutedMessage[]): Commands.ParsedTelegramCommand | undefined => {
@@ -2565,35 +2610,32 @@ function createTelegramRerouteChooserPublication<
     if (!message) return false;
     if (messages.some(input => input.message_thread_id !== undefined))
       throw new Error("An addressed Telegram input cannot open an All routing tab.");
-    const updateIds = Updates.collectTelegramAdmissionSourceUpdateIds([
-      ...messages,
-    ]).sort((a, b) => a - b);
+    const updateIds = Updates.collectTelegramAdmissionSourceUpdateIds(messages);
     const updateId = updateIds[0];
-    const group = { journalBindingKey: "", updateIds };
-    const execution = Updates.getTelegramUpdateExecutionFence(message);
-    const cap = captureTemporaryThreadAuthority(
-      ctx,
-      () => execution?.isCurrent() === true,
-    );
+    const operator = deps.configStore.getAllowedUserId();
+    const originals = messages.map(input => ({
+      input, messageId: input.message_id, execution: Updates.getTelegramUpdateExecutionFence(input),
+    }));
+    const sourcesCurrent = () => messages.length === originals.length &&
+      originals.every(({ input, messageId, execution }, index) =>
+        messages[index] === input && input.message_id === messageId && input.message_thread_id === undefined &&
+        input.chat.type === "private" && input.chat.id === operator && input.from?.id === operator &&
+        execution !== undefined && Updates.getTelegramUpdateExecutionFence(input) === execution && execution.isCurrent());
+    const cap = captureTemporaryThreadAuthority(ctx, sourcesCurrent);
     if (
       !cap ||
       !deps.runWorkspaceOperation ||
       !deps.callApi ||
       updateId === undefined ||
       updateIds.length !== messages.length ||
-      messages.some(
-        (held) =>
-          held.chat.type !== "private" ||
-          held.chat.id !== cap.operatorUserId ||
-          held.from?.id !== cap.operatorUserId,
-      ) ||
+      operator !== cap.operatorUserId ||
       !cap.isCurrent()
     )
       return false;
     const { store, operatorUserId, journalBindingKey, epoch, authority } = cap,
       current = cap.isCurrent;
     const source = { journalBindingKey, updateId };
-    group.journalBindingKey = journalBindingKey;
+    const group = { journalBindingKey, updateIds };
     const find = () =>
       store
         .listTemporaryThreads()
@@ -2610,6 +2652,10 @@ function createTelegramRerouteChooserPublication<
       {
         operationId: `temporary-thread-${randomBytes(16).toString("hex")}`,
         operationKind: "workspace.temporary-thread",
+        assertCurrent() {
+          cap.assertAdmission();
+          assertRoutingAdmission(sourcesCurrent());
+        },
         scopes: [{ kind: "profile" }],
       },
       async () => {
@@ -2676,6 +2722,7 @@ function createTelegramRerouteChooserPublication<
               chat_id: operatorUserId,
               name: TELEGRAM_TEMPORARY_THREAD_NAME,
             },
+            { maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: () => assertRoutingAdmission(current()) },
           );
         } catch (error) {
           deps.recordRuntimeEvent?.("routing", error, {
@@ -3389,13 +3436,14 @@ function createTelegramTemporaryThreadTabs<
       !journalBindingKey
     )
       return undefined;
-    const isCurrent = (): boolean =>
+    const admissionCurrent = (): boolean =>
       deps.isContextActive?.(ctx) === true &&
       deps.getCurrentInstanceId?.() === instanceId &&
       deps.getSessionGeneration?.() === generation &&
       deps.getAdmissionScope?.() === scope &&
       deps.getCurrentLeaderEpoch?.() === epoch &&
-      deps.configStore.getAllowedUserId() === operatorUserId &&
+      deps.configStore.getAllowedUserId() === operatorUserId;
+    const isCurrent = (): boolean => admissionCurrent() &&
       deps.getAdmissionJournalBinding?.() === journalBindingKey &&
       (extra?.() ?? true);
     const authority = {
@@ -3410,6 +3458,7 @@ function createTelegramTemporaryThreadTabs<
       epoch,
       generation,
       authority,
+      assertAdmission: () => assertRoutingAdmission(admissionCurrent()),
       isCurrent,
       adopt: (entry) =>
         isDeepStrictEqual(entry.executor, authority.executor)
@@ -4021,6 +4070,7 @@ export function createTelegramThreadRerouteRuntime<
     string,
     {
       messages: TMessage[];
+      guards: Array<(() => void) | undefined>;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
@@ -4215,6 +4265,7 @@ export function createTelegramThreadRerouteRuntime<
         deps.runWorkspaceOperation!(
           {
             operationId: `temporary-thread-retire-${randomBytes(16).toString("hex")}`,
+            assertCurrent: cap.assertAdmission,
             operationKind: "workspace.temporary-thread",
             scopes: [{ kind: "profile" }],
           },
@@ -4605,7 +4656,9 @@ export function createTelegramThreadRerouteRuntime<
     const sources = pending?.messages ?? [];
     const execution = Updates.getTelegramUpdateExecutionFence(query);
     const readers = pending && cancellation && execution ? captureOrphanCancellationReaders() : undefined;
-    const isAuthorityCurrent = () =>
+    const generation = deps.getSessionGeneration?.();
+    const admissionCurrent = () =>
+      deps.getSessionGeneration?.() === generation &&
       !!cancellation &&
       execution?.isCurrent() === true &&
       sources.length > 0 &&
@@ -4618,8 +4671,9 @@ export function createTelegramThreadRerouteRuntime<
       query.from.id === cancellation.ownerUserId &&
       !query.from.is_bot &&
       deps.configStore.getAllowedUserId() === cancellation.ownerUserId &&
-      deps.getAdmissionJournalBinding?.() === cancellation.journalBindingKey &&
       deps.getCurrentLeaderEpoch?.() === cancellation.leaderEpoch;
+    const isAuthorityCurrent = () => admissionCurrent() &&
+      deps.getAdmissionJournalBinding?.() === cancellation!.journalBindingKey;
     const isCurrent = () =>
       isAuthorityCurrent() &&
       !!pending &&
@@ -4657,6 +4711,7 @@ export function createTelegramThreadRerouteRuntime<
         {
           operationId: `workspace-reroute-cancel:${query.id}`,
           operationKind: "workspace.cancel-unbound-routing",
+          assertCurrent: () => assertRoutingAdmission(admissionCurrent()),
           scopes: [{ kind: "profile" }],
         },
         async () => {
@@ -4705,7 +4760,7 @@ export function createTelegramThreadRerouteRuntime<
         },
       );
       // Cleanup reacquires profile admission through the existing one-shot runner; callback feedback owns no delete grant.
-      if (cancellationAnswer)
+      if (cancellationAnswer && isAuthorityCurrent())
         await Promise.all([
           deps.answerCallbackQuery(query.id, cancellationAnswer),
           deleteAllTabCopies(pending!),
@@ -4890,11 +4945,10 @@ export function createTelegramThreadRerouteRuntime<
     query: TCallbackQuery,
     ctx: TContext,
     afterAdmission: (release: () => Promise<void>) => void,
+    assertExecutionCurrent: () => void,
   ): Promise<boolean> => {
     const parsed = parseTelegramUnboundRerouteCallbackData(query.data);
     if (!parsed) return false;
-    const assertExecutionCurrent =
-      Updates.createTelegramUpdateExecutionFenceGuard(query);
     assertExecutionCurrent();
     const chatId = query.message?.chat?.id;
     const pending = pendingUnboundReroutes.get(parsed.rerouteId);
@@ -5389,12 +5443,29 @@ export function createTelegramThreadRerouteRuntime<
     if (!parsed) return false;
     return withPendingRerouteSelection(parsed.rerouteId, query, async () => {
       let release: (() => Promise<void>) | undefined;
-      const operation = () => executeUnboundRerouteCallbackOperation(query, ctx, value => { release = value; });
+      const authority = deps.runWorkspaceOperation && captureRoutingAdmission(deps, ctx);
+      const execution = Updates.createTelegramUpdateExecutionFenceGuard(query);
+      const pending = pendingUnboundReroutes.get(parsed.rerouteId);
+      const { data, id } = query;
+      const sender = query.from.id, chat = query.message?.chat.id, thread = query.message?.message_thread_id;
+      const message = query.message?.message_id;
+      const assertCurrent = () => {
+        authority?.();
+        execution();
+        assertRoutingAdmission(query.id === id && query.data === data && query.from.id === sender &&
+          query.message?.chat.id === chat && query.message?.message_thread_id === thread && query.message?.message_id === message);
+      };
+      const operation = () => {
+        const selected = pendingUnboundReroutes.get(parsed.rerouteId);
+        assertRoutingAdmission(!selected || selected === pending);
+        return executeUnboundRerouteCallbackOperation(query, ctx, value => { release = value; }, assertCurrent);
+      };
       try {
         if (!deps.runWorkspaceOperation) return await operation();
         return await deps.runWorkspaceOperation(
           {
             operationId: `workspace-reroute:${query.id}`,
+            assertCurrent: authority ? assertCurrent : undefined,
             operationKind: "workspace.route-unbound-thread",
             scopes: [{ kind: "profile" }],
           },

@@ -186,7 +186,7 @@ export function createTelegramLiveRebindCoordinator(input: {
   restoreStore: Threads.TelegramWorkspaceRestore;
   threadStore: Pick<
     Threads.TelegramTopicTargetStore,
-    "withWorkspaceRestoreSnapshot"
+    "withWorkspaceRestoreSnapshot" | "withBoundedWorkspaceRestoreSnapshot"
   >;
   getRecipient():
     | (Threads.TelegramWorkspaceRestoreRecipient & { bindingKey: string })
@@ -340,18 +340,30 @@ export function createTelegramLiveRebindCoordinator(input: {
       ? intent
       : undefined;
   };
-  const canonical = (expected: Threads.TelegramWorkspaceLiveRebindIntent) => {
-    if (!current() || !isDeepStrictEqual(retained(), expected)) return false;
+  const checkCanonical = (expected: Threads.TelegramWorkspaceLiveRebindIntent, waitForEntry = false) => {
+    const { threadStore, restoreStore } = input;
+    const bounded = threadStore.withBoundedWorkspaceRestoreSnapshot, read = restoreStore.listLiveRebindings;
+    const proofCurrent = waitForEntry ? () => current() &&
+      input.threadStore === threadStore && threadStore.withBoundedWorkspaceRestoreSnapshot === bounded &&
+      input.restoreStore === restoreStore && restoreStore.listLiveRebindings === read : current;
+    if (!proofCurrent() || !isDeepStrictEqual(retained(), expected)) return false;
     let confirmed = false;
-    input.threadStore.withWorkspaceRestoreSnapshot(expected, (snapshot) => {
+    const observe: Parameters<typeof input.threadStore.withWorkspaceRestoreSnapshot>[1] = snapshot => {
       const owner = findRelocatedBindingOwner(snapshot, request)?.owner;
       confirmed =
-        current() &&
+        proofCurrent() &&
         owner?.instanceId === recipient!.instanceId &&
         isDeepStrictEqual(owner.owner, request.owner.owner);
-    });
-    return confirmed && current();
+    };
+    const waiting = waitForEntry
+      ? bounded.call(threadStore, expected, observe, proofCurrent)
+      : threadStore.withWorkspaceRestoreSnapshot(expected, observe);
+    const finish = () => confirmed && proofCurrent();
+    return waiting
+      ? waiting.then(() => finish() && isDeepStrictEqual(retained(), expected) && proofCurrent())
+      : finish();
   };
+  const canonical = (expected: Threads.TelegramWorkspaceLiveRebindIntent) => checkCanonical(expected) === true;
   let preparation: Updates.TelegramLiveDeferredInputPreparation | undefined;
   let saved = false,
     commitIssued = false,
@@ -432,10 +444,11 @@ export function createTelegramLiveRebindCoordinator(input: {
         !matches(observation) ||
         observation?.status !== "released" ||
         !("action" in observation) ||
-        observation.action !== "release" ||
-        !canonical(intent)
+        observation.action !== "release"
       )
         return "unknown";
+      const proof = checkCanonical(intent, !!held);
+      if (!(proof instanceof Promise ? await proof : proof)) return "unknown";
     }
     if (held) {
       const observation = await runFollower("observe-command");
@@ -445,10 +458,12 @@ export function createTelegramLiveRebindCoordinator(input: {
         !("command" in observation) ||
         observation.command !== "completed" ||
         !preparedSource ||
-        !isDeepStrictEqual(observation.sourceAck, preparedSource) ||
-        !canonical(intent)
+        !isDeepStrictEqual(observation.sourceAck, preparedSource)
       )
         return "unknown";
+      // The exact ACK is already validated. Only State entry may wait; neither the RPC nor donor settlement is repeated.
+      const proof = checkCanonical(intent, true);
+      if (!(proof instanceof Promise ? await proof : proof)) return "unknown";
     }
     const accepted = acceptInput(intent);
     if (!accepted) return "unknown";
@@ -787,6 +802,7 @@ export interface TelegramLiveRebindRuntimeDeps<TContext> {
   threadStore?: Threads.TelegramTopicTargetStore;
   runWorkspaceOperation?: <T>(
     input: {
+      assertCurrent?: () => void;
       operationId: string;
       operationKind: string;
       scopes: readonly [{ kind: "profile" }];
@@ -808,7 +824,6 @@ export interface TelegramLiveRebindRuntimeDeps<TContext> {
     ctx: TContext,
   ) => (() => void) | undefined;
   renameCurrentThread?: Commands.TelegramThreadDisplayNameRenamePort;
-  resetCurrentThreadName?: Commands.TelegramThreadDisplayNameResetPort;
   isIdle: (ctx: TContext) => boolean;
   recordRuntimeEvent?: (
     category: string,
@@ -1013,27 +1028,32 @@ function createTelegramLiveRebindRecipientInspection<
           isDeepStrictEqual(findReference(), reference)
         );
       };
+      // Only local identity checks run under State. Recollect journal and canonical work evidence inside the gate.
+      const admissionCurrent = () =>
+        deps.isContextActive?.(ctx) === true &&
+        deps.runWorkspaceOperation === run &&
+        deps.getCurrentInstanceId?.() === instanceId &&
+        deps.getCurrentLeaderEpoch?.() === epoch &&
+        deps.getSessionGeneration?.() === generation &&
+        deps.getAdmissionScope?.() === scope &&
+        deps.configStore.getAllowedUserId() === operatorUserId &&
+        ports.getSessionId(ctx) === sessionId && ports.getCwd(ctx) === cwd &&
+        deps.workspaceRestoreRecipient === ports;
+      const assertCurrent = () => {
+        if (!admissionCurrent()) throw new Error("Live-rebind admission authority changed.");
+      };
       const current = () =>
         (!admittedOrigin || admittedOrigin()) &&
         deps.hasWorkspaceLiveRebindAuthority?.() === true &&
-        deps.isContextActive?.(ctx) === true &&
-        deps.workspaceRestoreRecipient === ports &&
+        admissionCurrent() &&
         (followerMode || ports.observeLeaderWork === collector) &&
         deps.threadStore === threads &&
         threads.withWorkspaceLiveRebindSnapshot === snapshot &&
         (!cleanupMode ||
           threads.isWorkspaceLiveRebindCleanupTargetProtected === protection) &&
         deps.getWorkspaceRestoreStore?.() === store &&
-        deps.runWorkspaceOperation === run &&
-        deps.getCurrentInstanceId?.() === instanceId &&
-        deps.getCurrentLeaderEpoch?.() === epoch &&
-        deps.getSessionGeneration?.() === generation &&
-        deps.getAdmissionScope?.() === scope &&
         deps.getAdmissionJournalBinding?.() === journalBindingKey &&
         (!issueMode || deps.callApi === callApi) &&
-        deps.configStore.getAllowedUserId() === operatorUserId &&
-        ports.getSessionId(ctx) === sessionId &&
-        ports.getCwd(ctx) === cwd &&
         followerCurrent();
       // After the issue marker, the exact issued row (not the released original) is the canonical evidence.
       const assertCanonical = (
@@ -1215,13 +1235,13 @@ function createTelegramLiveRebindRecipientInspection<
         // Pre-dispatch calls are private to the chooser callback already holding the same profile admission/gate.
         return admittedOrigin ? await execute() : await run({
           operationId: `live-${mode}-${randomBytes(16).toString("hex")}`,
-          operationKind: "workspace.live-rebind-cleanup", scopes: [{ kind: "profile" }],
+          operationKind: "workspace.live-rebind-cleanup", assertCurrent, scopes: [{ kind: "profile" }],
         }, execute);
       }
       const observation = await run(
         {
           operationId: `live-${mode}-${randomBytes(16).toString("hex")}`,
-          operationKind: "workspace.live-rebind-observe",
+          operationKind: "workspace.live-rebind-observe", assertCurrent,
           scopes: [{ kind: "profile" }],
         },
         async () => sample(),
@@ -2235,7 +2255,7 @@ export function createTelegramLiveRebindRuntime<
         return deps.cancelNextDispatchAnnouncement ? { kind: "stop", command } : undefined;
       case "name": {
         const args = command.args.trim();
-        const available = args ? (/^[A-Z]$/.test(args) ? deps.resetCurrentThreadName : deps.renameCurrentThread)
+        const available = args ? deps.renameCurrentThread
           : deps.sendInteractiveMessage && deps.captureThreadNameRecipientAuthority;
         return available ? { kind: "name", command } : undefined;
       }
@@ -2331,8 +2351,8 @@ export function createTelegramLiveRebindRuntime<
   };
   /** End an unissued attempt honestly under fresh admission and current operator authority; no executor grant is borrowed. */
   const terminalizeUnissuedLiveRebindCleanup = async (
-    operationId: string,
-    ctx: TContext,
+    expected: Threads.TelegramWorkspaceLiveRebindIntent,
+    current: () => boolean,
   ): Promise<void> => {
     const run = deps.runWorkspaceOperation,
       store = deps.getWorkspaceRestoreStore?.();
@@ -2347,24 +2367,25 @@ export function createTelegramLiveRebindRuntime<
       operatorUserId === undefined
     )
       return;
-    const current = () =>
-      deps.isContextActive?.(ctx) === true &&
-      deps.getWorkspaceRestoreStore?.() === store &&
-      deps.getCurrentInstanceId?.() === instanceId &&
-      deps.getCurrentLeaderEpoch?.() === epoch &&
-      deps.configStore.getAllowedUserId() === operatorUserId;
+    const assertCurrent = () => {
+      if (!current() || deps.runWorkspaceOperation !== run)
+        throw new Error("Live-rebind cleanup expiry authority changed.");
+    };
     await run(
       {
         operationId: `live-cleanup-expiry-${randomBytes(16).toString("hex")}`,
+        assertCurrent,
         operationKind: "workspace.live-rebind-cleanup",
         scopes: [{ kind: "profile" }],
       },
       async () => {
+        assertCurrent();
         const intent = store
           .listLiveRebindings()
-          .find((value) => value.request.operationId === operationId);
+          .find((value) => value.request.operationId === expected.request.operationId);
         if (
           !current() ||
+          !isDeepStrictEqual(intent, expected) ||
           intent?.phase !== "released" ||
           intent.cleanup !== undefined ||
           intent.operatorUserId !== operatorUserId
@@ -2447,7 +2468,7 @@ export function createTelegramLiveRebindRuntime<
         )
           return;
         if (Date.now() - startedAtMs >= pacing.windowMs) {
-          return terminalizeUnissuedLiveRebindCleanup(operationId, ctx);
+          return terminalizeUnissuedLiveRebindCleanup(intent, current);
         }
         continued = true;
         scheduleLiveRebindCleanup(

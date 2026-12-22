@@ -399,6 +399,7 @@ export interface TelegramStatusRuntimeDeps<
   statusKey?: string;
   getStatusBarState: (ctx: TContext, error?: string) => TelegramStatusBarState;
   getBridgeStatusLineState: () => TelegramBridgeStatusLineState;
+  getAcceptedThroughUpdateId?: () => number | undefined;
 }
 
 export interface TelegramBridgeStatusConfig {
@@ -761,8 +762,14 @@ export function createTelegramStatusRuntime<
         buildTelegramStatusBarText(theme, deps.getStatusBarState(ctx, error)),
       );
     },
-    getStatusLines: (options) =>
-      buildTelegramBridgeStatusLines(deps.getBridgeStatusLineState(), options),
+    getStatusLines(options) {
+      const state = deps.getBridgeStatusLineState();
+      if (!options?.verbose || !deps.getAcceptedThroughUpdateId)
+        return buildTelegramBridgeStatusLines(state, options);
+      return buildTelegramBridgeStatusLines({
+        ...state, lastUpdateId: deps.getAcceptedThroughUpdateId(),
+      }, options);
+    },
     getStatusState: deps.getBridgeStatusLineState,
   };
 }
@@ -775,6 +782,7 @@ export function createTelegramBridgeStatusRuntime<
 ): TelegramStatusRuntime<TContext> {
   return createTelegramStatusRuntime({
     statusKey: deps.statusKey,
+    getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
     getStatusBarState: (_ctx, error) => {
       const config = deps.getConfig();
       const queuedItems = deps.getQueuedItems();
@@ -844,7 +852,6 @@ export function createTelegramBridgeStatusRuntime<
         ...(deps.getInboundWorkerState
           ? { inboundWorker: deps.getInboundWorkerState() }
           : {}),
-        lastUpdateId: deps.getAcceptedThroughUpdateId?.(),
         activeSourceMessageIds: deps.getActiveSourceMessageIds(),
         hasActiveTurn: deps.hasActiveTurn(),
         pendingDispatch: deps.hasDispatchPending(),
@@ -972,7 +979,7 @@ export interface TelegramRuntimeProjectionStorage {
     scope: TelegramRuntimeProjectionScope,
     mutate: (current: unknown) => { value: unknown; changed: boolean },
     isCurrent: () => boolean,
-  ) => boolean;
+  ) => boolean | Promise<boolean>;
 }
 export interface TelegramRuntimeProjectionStoreOptions {
   getPath: () => string;
@@ -987,7 +994,7 @@ export function createTelegramRuntimeProjectionStore(
   options: TelegramRuntimeProjectionStoreOptions,
 ): {
   read: () => TelegramStoredRuntimeProjection | undefined;
-  persist: (snapshot: TelegramStatusSnapshot) => Promise<boolean>;
+  persist: (snapshot: TelegramStatusSnapshot, isScheduled?: () => boolean) => Promise<boolean>;
 } {
   let publicationQueue = Promise.resolve();
   const { getPath, getProfile: readProfile, captureAuthority } = options;
@@ -1010,7 +1017,8 @@ export function createTelegramRuntimeProjectionStore(
         return undefined;
       }
     },
-    async persist(snapshot) {
+    async persist(snapshot, isScheduled) {
+      if (isScheduled?.() === false) return false;
       const path = getPath(),
         profile = getProfile(),
         authority = captureAuthority();
@@ -1038,7 +1046,7 @@ export function createTelegramRuntimeProjectionStore(
         delete volatile.lastSuccessfulResponseUpdateCount;
       }
       const isCurrent = (): boolean =>
-        getPath() === path && getProfile() === profile && authority() === true;
+        isScheduled?.() !== false && getPath() === path && getProfile() === profile && authority() === true;
       const isUnchanged = (
         current: unknown,
       ): current is TelegramStoredRuntimeProjection => {
@@ -1046,7 +1054,7 @@ export function createTelegramRuntimeProjectionStore(
         const { writtenAtMs: _writtenAtMs, ...existing } = current;
         return isDeepStrictEqual(existing, semantic);
       };
-      const publication = publicationQueue.then(() => {
+      const publication = publicationQueue.then(async () => {
         if (!isCurrent()) return false;
         // Observational state needs no transaction when the published projection already matches.
         try {
@@ -1055,7 +1063,7 @@ export function createTelegramRuntimeProjectionStore(
           // An unreadable envelope stays with the transactional publisher's fail-closed path.
         }
         return (
-          publish(
+          await publish(
             { path, profile },
             (current) => {
               if (isUnchanged(current))
@@ -1394,8 +1402,8 @@ export function buildTelegramBridgeStatusLines(
     sync: full && state.syncState ? Object.fromEntries(Object.entries(state.syncState).map(([name, slice]) =>
       [name, { status: slice?.status ?? "unknown", reconcile: slice?.lastReconcileAction, reason: slice?.reason }])) : undefined,
     diagnostics: {
-      state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/state.json",
-      logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/logs.jsonl",
+      state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/runtime/state.json",
+      logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl",
       full: full ? undefined : "/telegram-status full",
     },
     events: full ? eventReport(state.recentRuntimeEvents) : undefined,

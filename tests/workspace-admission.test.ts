@@ -19,13 +19,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createTelegramLockRuntime, readTelegramRuntimeState, mutateTelegramRuntimeStateSection } from "../lib/locks.ts";
+import { createTelegramLockRuntime, readTelegramRuntimeState, mutateTelegramRuntimeStateSection, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError } from "../lib/locks.ts";
 import { getTelegramProcessBirthIdentity } from "../lib/process-identity.ts";
 import {
   createTelegramWorkspaceAdmissionLedger,
   createTelegramWorkspaceAdmissionProfileKey,
   createTelegramWorkspaceAdmissionRuntimeBinding,
   runWithTelegramWorkspaceAdmissionsAsync,
+  settleTelegramWorkspaceFence,
   resolveTelegramWorkspaceDestructiveFenceKind,
   normalizeTelegramWorkspaceJournalWriterClosureFence,
   normalizeTelegramWorkspaceJournalWriterProtocolMode,
@@ -36,7 +37,7 @@ import {
   type TelegramWorkspaceDeletionFenceKind,
   type TelegramWorkspaceRetirementFence,
 } from "../lib/workspace-admission.ts";
-import { resolveTelegramWorkspaceAdmissionPath } from "../lib/paths.ts";
+import { resolveTelegramStatePath } from "../lib/paths.ts";
 import { runNodeEval } from "./fixtures/node-eval.ts";
 
 const profileKey = "profile:test";
@@ -134,6 +135,44 @@ test("live follower revocation excludes overlapping writers in either admission 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+for (const fault of ["before", "after", "missing"] as const)
+test(`Deferred active turn release never retries uncertain entry or removes a sibling (${fault})`, async () => {
+  const { dir, path } = createTempPath();
+  try {
+    let armed = false, entries = 0;
+    const ledger = createTelegramWorkspaceAdmissionLedger({ path, stateProfile: "default", profileKey: rootProfileKey,
+      owner, getProcessLiveness: () => "alive",
+      publishRename(from, to) {
+        if (armed && fault === "before") throw new TelegramFileTransactionBusyError("inside release");
+        renameSync(from, to);
+      },
+      stateTransaction(file, run, options) {
+        return withTelegramRuntimeStateTransaction(file, () => {
+          if (armed) entries++;
+          const result = run();
+          if (armed && fault === "after") throw new TelegramFileTransactionBusyError("lost release ACK");
+          return result;
+        }, options);
+      },
+    });
+    const first = ledger.acquireActiveTurn(target);
+    assert.equal(first.kind, "acquired");
+    const original = ledger.read().leases[0]!;
+    const sibling = createStateLedger({ path });
+    armed = true;
+    const pending = withTelegramRuntimeStateTransaction(path, () => first.release());
+    assert.ok(pending);
+    assert.equal(first.release(), pending);
+    if (fault === "missing") assert.ok(sibling.releaseAdmission(original));
+    assert.equal(sibling.acquireActiveTurn(target).kind, "acquired");
+    const retained = sibling.read().leases.filter(lease => fault === "before" || lease.operationId !== original.operationId);
+    await assert.rejects(pending, fault === "missing" ? /disappeared/ : fault === "before" ? /consolidated admission state operation failed/ : TelegramFileTransactionBusyError);
+    assert.equal(first.release(), pending);
+    assert.equal(entries, 1);
+    assert.deepEqual(sibling.read().leases, retained);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("active turns and exact revocation exclude each other across ledger instances", () => {
@@ -303,6 +342,101 @@ test("Consolidated admission observes without creation and refuses malformed or 
       assert.throws(() => ledger.acquireAdmission({ operationId: "bad", operationKind: "send", scope: { kind: "profile" } }));
       assert.equal(readFileSync(temp.path, "utf8"), raw);
     }
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Scoped admission fences another isolate before business, including disjoint scopes", async () => {
+  const result = await runNodeEval(`
+    import assert from 'node:assert/strict';
+    import { once } from 'node:events';
+    import { mkdtempSync, rmSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { tmpdir } from 'node:os';
+    import { Worker } from 'node:worker_threads';
+    import * as A from './lib/workspace-admission.ts';
+    const dir = mkdtempSync(join(tmpdir(), 'telegram-scoped-admission-'));
+    const options = { path: join(dir, 'state.json'), stateProfile: 'default',
+      profileKey: A.createTelegramWorkspaceAdmissionProfileKey({ profileName: 'default', botToken: 'test' }),
+      owner: { processId: process.pid, processBirthId: process.pid + ':fixture' } };
+    const ledger = A.createTelegramWorkspaceAdmissionLedger({ ...options, getProcessLiveness: () => 'alive' });
+    const scope = threadId => ({ kind: 'target', target: { chatId: 7, threadId } });
+    const input = { ledger, operationKind: 'journal.append', operationId: 'original', scopes: [scope(2)], assertCurrent() {} };
+    try {
+      await A.runWithTelegramWorkspaceAdmissionsAsync({ ...input, async operation() {
+        const [original] = ledger.read().leases;
+        assert.ok(original);
+        const worker = new Worker(\`
+          const { workerData } = require('node:worker_threads');
+          const assert = require('node:assert/strict');
+          (async () => {
+            const A = await import(workerData.url);
+            const ledger = A.createTelegramWorkspaceAdmissionLedger({ ...workerData.options, getProcessLiveness: () => 'alive' });
+            const { original, scopes } = workerData;
+            assert.throws(() => ledger.releaseAdmission(original), /issuer is not current/);
+            const input = { ledger, operationId: 'original', operationKind: 'journal.append', scopes, assertCurrent() {} };
+            await assert.rejects(A.runWithTelegramWorkspaceAdmissionsAsync({ ...input, async operation() { assert.fail('foreign effect'); } }), /unresolved scoped invocation/);
+            await A.runWithTelegramWorkspaceAdmissionsAsync({ ...input, operationId: 'sibling', async operation() {
+              assert.equal(ledger.read().leases.length, 2);
+            } });
+            assert.deepEqual(ledger.read().leases, [original]);
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+        \`, { eval: true, execArgv: ['--experimental-strip-types'],
+          workerData: { url: new URL('./lib/workspace-admission.ts', import.meta.url).href, options, original, scopes: [scope(3)] } });
+        try { assert.deepEqual(await once(worker, 'exit'), [0]); } finally { await worker.terminate(); }
+        assert.deepEqual(ledger.read().leases, [original]);
+      } });
+      assert.deepEqual(ledger.read().leases, []);
+      await A.runWithTelegramWorkspaceAdmissionsAsync({ ...input, async operation() { assert.equal(ledger.read().leases.length, 1); } });
+      assert.deepEqual(ledger.read().leases, []);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  `);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+});
+
+test("Retained legacy scoped authority blocks new grouped work without pruning or mutation", async () => {
+  const temp = createTempPath();
+  try {
+    const live = createStateLedger({ path: temp.path });
+    const acquired = live.acquireAdmission({ operationId: "fixture-direct", operationKind: "journal.append", scope: { kind: "target", target } });
+    assert.equal(acquired.kind, "acquired");
+    const raw = JSON.parse(readFileSync(temp.path, "utf8"));
+    const old = raw.profiles.default.admission.leases[0];
+    old.operationId = `admission:${"a".repeat(64)}`;
+    const bytes = JSON.stringify(raw);
+    writeFileSync(temp.path, bytes);
+    const stopped = createStateLedger({ path: temp.path, getProcessLiveness: () => "dead" });
+    const scope = { kind: "target", target: { ...target, threadId: target.threadId + 1 } } as const;
+    await assert.rejects(runWithTelegramWorkspaceAdmissionsAsync({ ledger: stopped,
+      operationId: "new-group", operationKind: "journal.append", scopes: [scope], assertCurrent() {},
+      async operation() { assert.fail("unresolved legacy group"); },
+    }), /unresolved scoped invocation/);
+    assert.equal(readFileSync(temp.path, "utf8"), bytes);
+    const sibling = stopped.acquireAdmission({ operationId: "independent-direct", operationKind: "api.sendMessage", scope });
+    assert.equal(sibling.kind, "acquired");
+    assert.deepEqual(stopped.read().leases, [old, ...(sibling.kind === "acquired" ? [sibling.lease] : [])]);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("A stopped process does not resolve a scoped publication outcome", async () => {
+  const temp = createTempPath();
+  try {
+    const issued = createStateLedger({ path: temp.path, publishRename(from, to) {
+      renameSync(from, to);
+      throw new Error("fixture lost acquisition result");
+    } });
+    const run = (ledger: TelegramWorkspaceAdmissionLedger, operationId: string, operation: () => Promise<void>) =>
+      runWithTelegramWorkspaceAdmissionsAsync({ ledger, operationId, operationKind: "journal.append",
+        scopes: [{ kind: "target", target }], assertCurrent() {}, operation });
+    await assert.rejects(run(issued, "original", async () => assert.fail("publication not confirmed")),
+      error => isAdmissionError(error, "publication-unknown"));
+    const fresh = createStateLedger({ path: temp.path, owner: { processId: 102, processBirthId: "102:start:successor" },
+      getProcessLiveness: candidate => candidate.processId === owner.processId ? "dead" : "alive" });
+    const [retained] = fresh.read().leases;
+    assert.ok(retained);
+    await assert.rejects(run(fresh, "original", async () => assert.fail("original invocation still unresolved")),
+      /unresolved scoped invocation/);
+    await run(fresh, "independent", async () => assert.equal(fresh.read().leases.length, 2));
+    assert.deepEqual(fresh.read().leases, [retained]);
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
@@ -575,20 +709,6 @@ test("Consolidated admission refuses nested unknown evidence without silently dr
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
-test("Consolidated admission binding resolves independent profile sections without legacy fallback", () => {
-  const temp = createTempPath();
-  let profileName: string | undefined;
-  try {
-    const binding = createTelegramWorkspaceAdmissionRuntimeBinding({ getStatePath: () => temp.path, getProfileName: () => profileName, getBotToken: () => "root-test-token", owner, getProcessLiveness: () => "alive" });
-    binding.resolve()!.acquireAdmission({ operationId: "default", operationKind: "send", scope: { kind: "profile" } });
-    profileName = "other";
-    const next = binding.resolve()!;
-    assert.equal(next.read().leases.length, 0);
-    next.acquireAdmission({ operationId: "other", operationKind: "send", scope: { kind: "profile" } });
-    assert.deepEqual(Object.keys(readTelegramRuntimeState(temp.path).profiles).sort(), ["default", "other"]);
-  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
-});
-
 test("Consolidated admission cross-process contenders share one guard without overlap", async () => {
   const temp = createTempPath(), readyAdmission = join(temp.dir, "ready-admission"), readyFence = join(temp.dir, "ready-fence"), startPath = join(temp.dir, "start");
   try {
@@ -599,6 +719,35 @@ test("Consolidated admission cross-process contenders share one guard without ov
     const results = await Promise.all([admission, fence]);
     assert.equal(results.filter(result => result.kind === "acquired").length, 1);
     assert.equal(results.filter(result => result.kind === "blocked").length, 1);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Issued fence adoption is synchronous and an uncertain terminal CAS never replays", async () => {
+  const temp = createTempPath();
+  try {
+    const ledger = createStateLedger({ path: temp.path });
+    const issued = ledger.issueDeletionPermit(acquireFence(ledger)).fence;
+    const replacement = { owner: { processId: 102, processBirthId: "102:successor" }, leaderEpoch: "epoch-two" };
+    let fault = false, attempts = 0;
+    const next = createTelegramWorkspaceAdmissionLedger({ path: temp.path, stateProfile: "default", profileKey: rootProfileKey,
+      owner: replacement.owner, getProcessLiveness: () => "alive",
+      stateTransaction(path, run, options) {
+        assert.equal(options?.attempts, 1);
+        attempts++;
+        const value = withTelegramRuntimeStateTransaction(path, run, options);
+        if (fault) throw new TelegramFileTransactionBusyError("lost terminal result");
+        return value;
+      } });
+    withTelegramRuntimeStateTransaction(temp.path, () => {
+      assert.throws(() => next.adoptRetirementFence(issued, replacement), TelegramFileTransactionBusyError);
+    });
+    assert.deepEqual(next.read().fence, issued);
+    const adopted = next.adoptRetirementFence(issued, replacement);
+    assert.equal(next.issueDeletionPermit(adopted).kind, "already-issued");
+    fault = true;
+    await assert.rejects(settleTelegramWorkspaceFence(next, "completeReleasedSlot", adopted, () => true), /lost terminal result/);
+    assert.equal(attempts, 4);
+    assert.equal(ledger.read().fence, undefined);
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
@@ -777,6 +926,34 @@ test("Workspace protocol reclosure recovers lost publication acknowledgement exa
   }
 });
 
+test("Writer closure and installation never defer a synchronous State decision", () => {
+  const temp = createTempPath();
+  try {
+    const ledger = createTelegramWorkspaceAdmissionLedger({ path: temp.path, stateProfile: "default", profileKey: rootProfileKey,
+      owner, getProcessLiveness: () => "alive", getNowMs: () => 1000,
+      stateTransaction(path, run, options) {
+        assert.equal(options?.attempts, 1);
+        return withTelegramRuntimeStateTransaction(path, run, options);
+      } });
+    const busy = (operation: () => unknown) => withTelegramRuntimeStateTransaction(temp.path, () => {
+      assert.throws(operation, TelegramFileTransactionBusyError);
+    });
+    const acquire = () => ledger.acquireJournalWriterClosure({ operationId: "closure:install", recoveryKey: "journal:work", requestedAtMs: 900 });
+    busy(acquire);
+    const acquired = acquire();
+    assert.ok(acquired.kind === "acquired");
+    const protocol = { startupAuthorityId: "operator-cutover:1", writerInventorySha256: "a".repeat(64) };
+    busy(() => ledger.releaseJournalWriterClosure(acquired.fence));
+    busy(() => ledger.installJournalWriterProtocolMode(acquired.fence, protocol));
+    assert.deepEqual(ledger.read().fence, acquired.fence);
+    const { mode } = ledger.installJournalWriterProtocolMode(acquired.fence, protocol);
+    busy(() => ledger.acquireJournalWriterAdmission({ operationId: "writer:active", ...protocol,
+      closureOperationId: acquired.fence.operationId, recoveryKey: acquired.fence.recoveryKey }));
+    assert.deepEqual(ledger.read().writerProtocolMode, mode);
+    assert.deepEqual(ledger.read().leases, []);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
 test("Workspace ledger round-trips writer closure and blocks profile admission", () => {
   const temp = createTempPath();
   try {
@@ -876,96 +1053,87 @@ test("Workspace destructive fence distinguishes manual cleanup while legacy reti
   }
 });
 
-for (const consolidated of [false, true]) {
-  test(`Workspace F1 provider retains only unchanged complete authority (${consolidated ? "consolidated" : "standalone"})`, () => {
-    const temp = createTempPath();
-    try {
-      let profile: string | undefined;
-      let token = "synthetic-token";
-      let path = temp.path;
-      const argumentsSeen: (string | undefined)[] = [];
-      const input = {
-        getProfileName: () => profile,
-        getBotToken: () => token,
-        owner: { ...owner },
-        getNowMs: undefined as (() => number) | undefined,
-        getProcessLiveness: undefined as ((owner: TelegramWorkspaceAdmissionOwner) => "alive") | undefined,
-        ...(consolidated ? { getStatePath: () => path } : {
-          getPath: (value?: string) => { argumentsSeen.push(value); return path; },
-        }),
-      };
-      const runtime = createTelegramWorkspaceAdmissionRuntimeBinding(input);
-      let previous = runtime.resolve()!;
-      const unchanged = () => assert.equal(runtime.resolve(), previous);
-      const changed = () => {
-        const next = runtime.resolve()!;
-        assert.notEqual(next, previous);
-        previous = next;
-        unchanged();
-      };
+test("Workspace admission binding retains only unchanged complete State authority", () => {
+  const temp = createTempPath();
+  try {
+    let profile: string | undefined;
+    let token = "synthetic-token";
+    let path = temp.path;
+    const input = {
+      getProfileName: () => profile,
+      getBotToken: () => token,
+      getStatePath: () => path,
+      owner: { ...owner },
+      getNowMs: undefined as (() => number) | undefined,
+      getProcessLiveness: undefined as ((owner: TelegramWorkspaceAdmissionOwner) => "alive") | undefined,
+    };
+    const runtime = createTelegramWorkspaceAdmissionRuntimeBinding(input);
+    let previous = runtime.resolve()!;
+    const unchanged = () => assert.equal(runtime.resolve(), previous);
+    const changed = () => {
+      const next = runtime.resolve()!;
+      assert.notEqual(next, previous);
+      previous = next;
       unchanged();
-      input.owner = { ...input.owner };
-      unchanged(); // Semantic owner equality, not object equality.
-      profile = "default";
-      unchanged(); // The default alias is the same authority if the actual path is equal.
-      if (!consolidated) assert.deepEqual(argumentsSeen.slice(0, 4), [undefined, undefined, undefined, "default"]);
-      path = join(temp.dir, "other.json"); changed();
-      path = temp.path; changed(); // Single entry, never resurrect the old capability.
-      profile = "work"; changed();
-      if (!consolidated) { profile = " work "; unchanged(); }
-      token = "rotated-token"; changed();
-      input.owner.processBirthId = "101:new-birth"; changed();
-      input.owner.processId = 102; input.owner.processBirthId = "102:new-birth"; changed();
-      input.getNowMs = Date.now; unchanged(); // Explicit default is equivalent.
-      input.getNowMs = () => 100; changed();
-      input.getNowMs = () => 100; changed(); // Equal values do not mean equal callback policy.
-      input.getProcessLiveness = () => "alive"; changed();
-      input.getProcessLiveness = () => "alive"; changed();
-      assert.deepEqual(readdirSync(temp.dir), [], "resolution performs no storage IO");
-    } finally { rmSync(temp.dir, { recursive: true, force: true }); }
-  });
+    };
+    unchanged();
+    input.owner = { ...input.owner };
+    unchanged(); // Semantic owner equality, not object equality.
+    profile = "default";
+    unchanged();
+    path = join(temp.dir, "other.json"); changed();
+    path = temp.path; changed(); // Single entry, never resurrect the old capability.
+    profile = "work"; changed();
+    token = "rotated-token"; changed();
+    input.owner.processBirthId = "101:new-birth"; changed();
+    input.owner.processId = 102; input.owner.processBirthId = "102:new-birth"; changed();
+    input.getNowMs = Date.now; unchanged(); // Explicit default is equivalent.
+    input.getNowMs = () => 100; changed();
+    input.getNowMs = () => 100; changed(); // Equal values do not mean equal callback policy.
+    input.getProcessLiveness = () => "alive"; changed();
+    input.getProcessLiveness = () => "alive"; changed();
+    assert.deepEqual(readdirSync(temp.dir), [], "resolution performs no storage IO");
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
 
-  test(`Workspace F1 provider forgets unsuccessful observations (${consolidated ? "consolidated" : "standalone"})`, () => {
-    const temp = createTempPath();
-    try {
-      let token: string | undefined = "synthetic-token";
-      let path = temp.path;
-      let profile = "work";
-      let failure = false;
-      const input = {
-        getProfileName: () => { if (failure) throw new Error("provider failed"); return profile; },
-        getBotToken: () => token,
-        owner: { ...owner },
-        ...(consolidated ? { getStatePath: () => path } : { getPath: () => path }),
-      };
-      const runtime = createTelegramWorkspaceAdmissionRuntimeBinding(input);
-      let previous = runtime.resolve()!;
-      const restored = () => {
-        const next = runtime.resolve()!;
-        assert.notEqual(next, previous);
-        assert.equal(runtime.resolve(), next);
-        previous = next;
-      };
-      token = undefined; assert.equal(runtime.resolve(), undefined);
-      token = "synthetic-token"; restored();
-      failure = true; assert.throws(runtime.resolve, /provider failed/);
-      failure = false; restored();
-      path = ""; assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
-      path = temp.path; restored();
-      profile = " "; assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
-      profile = "work"; restored();
-      input.owner.processBirthId = "invalid";
-      assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
-      input.owner.processBirthId = owner.processBirthId; restored();
-      if (consolidated) {
-        profile = " work "; // Normalized key cannot bypass exact section validation on reuse.
-        assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
-        profile = "work"; restored();
-      }
-      assert.deepEqual(readdirSync(temp.dir), []);
-    } finally { rmSync(temp.dir, { recursive: true, force: true }); }
-  });
-}
+test("Workspace admission binding forgets unsuccessful State observations", () => {
+  const temp = createTempPath();
+  try {
+    let token: string | undefined = "synthetic-token";
+    let path = temp.path;
+    let profile = "work";
+    let failure = false;
+    const input = {
+      getProfileName: () => { if (failure) throw new Error("provider failed"); return profile; },
+      getBotToken: () => token,
+      getStatePath: () => path,
+      owner: { ...owner },
+    };
+    const runtime = createTelegramWorkspaceAdmissionRuntimeBinding(input);
+    let previous = runtime.resolve()!;
+    const restored = () => {
+      const next = runtime.resolve()!;
+      assert.notEqual(next, previous);
+      assert.equal(runtime.resolve(), next);
+      previous = next;
+    };
+    token = undefined; assert.equal(runtime.resolve(), undefined);
+    token = "synthetic-token"; restored();
+    failure = true; assert.throws(runtime.resolve, /provider failed/);
+    failure = false; restored();
+    path = ""; assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
+    path = temp.path; restored();
+    profile = " "; assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
+    profile = "work"; restored();
+    input.owner.processBirthId = "invalid";
+    assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
+    input.owner.processBirthId = owner.processBirthId; restored();
+    profile = " work "; // Normalized key cannot bypass exact section validation on reuse.
+    assert.throws(runtime.resolve, error => isAdmissionError(error, "invalid-input"));
+    profile = "work"; restored();
+    assert.deepEqual(readdirSync(temp.dir), []);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
 
 test("Workspace F1 provider preserves captured getters and the supplied mutable owner fence", () => {
   const temp = createTempPath();
@@ -989,81 +1157,51 @@ test("Workspace F1 provider preserves captured getters and the supplied mutable 
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
-test("Workspace admission runtime binds profile paths to stable bot identity", () => {
-  const temp = createTempPath();
+test("Workspace admission binding keeps State sections separate and rebinds only after the old bot's lease is released", () => {
+  const temp = createTempPath(), path = resolveTelegramStatePath(temp.dir);
   try {
-    assert.equal(
-      resolveTelegramWorkspaceAdmissionPath(temp.dir),
-      join(temp.dir, "tmp", "pi-telegram", "workspace-admission.json"),
-    );
-    assert.equal(
-      resolveTelegramWorkspaceAdmissionPath(temp.dir, "work"),
-      join(temp.dir, "tmp", "pi-telegram", "workspace-admission.work.json"),
-    );
-    const firstProfileKey = createTelegramWorkspaceAdmissionProfileKey({
-      profileName: "work",
-      botToken: "secret-a",
-    });
-    assert.notEqual(
-      firstProfileKey,
-      createTelegramWorkspaceAdmissionProfileKey({
-        profileName: "work",
-        botToken: "secret-b",
-      }),
-    );
-    assert.equal(firstProfileKey.includes("secret"), false);
-
     let activeProfile: string | undefined;
     let botToken = "secret-default";
     const runtime = createTelegramWorkspaceAdmissionRuntimeBinding({
       getProfileName: () => activeProfile,
       getBotToken: () => botToken,
-      getPath: (profileName) =>
-        resolveTelegramWorkspaceAdmissionPath(temp.dir, profileName),
+      getStatePath: () => path,
       owner,
       getProcessLiveness: () => "alive",
     });
+    const acquire = (ledger: TelegramWorkspaceAdmissionLedger, operationId: string) =>
+      ledger.acquireAdmission({ operationId, operationKind: "journal.append", scope: { kind: "profile" } });
     const initial = runtime.resolve()!;
-    const initialProfileKey = initial.getProfileKey();
-    const lease = initial.acquireAdmission({
-      operationId: "runtime-binding-lease",
-      operationKind: "journal.append",
-      scope: { kind: "profile" },
-    });
+    const lease = acquire(initial, "original");
     assert.equal(lease.kind, "acquired");
 
     activeProfile = "work";
     botToken = "secret-work";
     const work = runtime.resolve()!;
-    assert.notEqual(work.getProfileKey(), initialProfileKey);
     assert.deepEqual(work.read().leases, []);
+    assert.equal(acquire(work, "other").kind, "acquired");
+    const before = readFileSync(path, "utf8");
+    const { profiles } = readTelegramRuntimeState(path);
+    assert.deepEqual(Object.keys(profiles).sort(), ["default", "work"]);
+    assert.equal(before.includes("secret-"), false);
 
     activeProfile = undefined;
-    botToken = "secret-default";
-    assert.equal(runtime.resolve()?.getProfileKey(), initialProfileKey);
     botToken = "rotated-default";
     const conflicting = runtime.resolve()!;
-    assert.notEqual(conflicting.getProfileKey(), initialProfileKey);
-    assert.throws(
-      () => conflicting.read(),
-      (error) => isAdmissionError(error, "invalid-state"),
-    );
+    assert.notEqual(conflicting.getProfileKey(), initial.getProfileKey());
+    assert.throws(() => conflicting.read(), error => isAdmissionError(error, "invalid-state"));
+    assert.throws(() => acquire(conflicting, "foreign"), error => isAdmissionError(error, "invalid-state"));
+    assert.equal(readFileSync(path, "utf8"), before);
+
     botToken = "secret-default";
     const original = runtime.resolve()!;
-    if (lease.kind === "acquired") {
-      assert.equal(original.releaseAdmission(lease.lease), true);
-    }
+    assert.equal(original.getProfileKey(), initial.getProfileKey());
+    assert.ok(lease.kind === "acquired" && original.releaseAdmission(lease.lease));
     botToken = "rotated-default";
     const rebound = runtime.resolve()!;
     assert.deepEqual(rebound.read().leases, []);
-    assert.equal(
-      rebound.acquireAdmission({
-        operationId: "rotated-lease",
-        operationKind: "journal.append",
-        scope: { kind: "profile" },
-      }).kind,
-      "acquired",
-    );
+    assert.equal(acquire(rebound, "rotated").kind, "acquired");
+    assert.deepEqual(readTelegramRuntimeState(path).profiles.work, profiles.work);
   } finally {
     rmSync(temp.dir, { recursive: true, force: true });
   }
@@ -1221,6 +1359,82 @@ test("Admission release and acquisition retries are exact and idempotent", () =>
   } finally {
     rmSync(temp.dir, { recursive: true, force: true });
   }
+});
+
+test("A failed third State publication unwinds only this attempt's earlier leases in reverse order", async () => {
+  const temp = createTempPath(), path = join(temp.dir, "state.json");
+  try {
+    const observer = createStateLedger({ path });
+    const sibling = observer.acquireAdmission({ operationId: "independent", operationKind: "other", scope: { kind: "profile" } });
+    assert.equal(sibling.kind, "acquired");
+    const history: number[][] = [];
+    const ledger = createStateLedger({ path, publishRename(from, to) {
+      const state = readTelegramRuntimeState(String(from));
+      const leases = state.profiles.default!.admission as ReturnType<typeof observer.read>;
+      history.push(leases.leases.flatMap(row => row.scope.kind === "target" ? [row.scope.target.threadId!] : []));
+      if (history.length === 3) throw new TelegramFileTransactionBusyError("inside publication");
+      renameSync(from, to);
+    } });
+    const errors: unknown[] = [];
+    await assert.rejects(runWithTelegramWorkspaceAdmissionsAsync({ ledger, operationId: "multi", operationKind: "test",
+      scopes: [12, 10, 11].map(threadId => ({ kind: "target", target: { ...target, threadId } })),
+      assertCurrent() {}, onReleaseError(error) { errors.push(error); },
+      async operation() { assert.fail("partial acquisition must not execute"); },
+    }));
+    assert.deepEqual(history, [[10], [10, 11], [10, 11, 12], [10], []]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(observer.read().leases, [sibling.lease]);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Async State admission yields before acquisition and release without replaying business work", async () => {
+  const temp = createTempPath();
+  const path = join(temp.dir, "state.json");
+  let calls = 0, releaseBusy = true, attempts = 0;
+  const errors: unknown[] = [];
+  const ledger = createTelegramWorkspaceAdmissionLedger({ path, stateProfile: "default", profileKey: rootProfileKey,
+    owner, getProcessLiveness: () => "alive", stateTransaction(file, run, options) {
+      if (calls && releaseBusy) {
+        attempts++;
+        throw new TelegramFileTransactionBusyError("release held");
+      }
+      return withTelegramRuntimeStateTransaction(file, run, options);
+    } });
+  const input = { ledger, operationId: "yield-test", operationKind: "api.sendMessage", assertCurrent() {},
+    scopes: [{ kind: "target", target }] as const, onReleaseError(error: unknown) { errors.push(error); },
+    async operation() {
+      calls++;
+      assert.equal(ledger.read().leases.length, 1);
+      withTelegramRuntimeStateTransaction(path, () => undefined);
+      return 42;
+    } };
+  try {
+    const pending = withTelegramRuntimeStateTransaction(path, () => runWithTelegramWorkspaceAdmissionsAsync(input));
+    void pending.catch(() => undefined);
+    assert.equal(calls, 0);
+    const until = performance.now() + 1000;
+    while (!attempts && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.ok(attempts);
+    await assert.rejects(runWithTelegramWorkspaceAdmissionsAsync(input), /already active/);
+    releaseBusy = false;
+    assert.equal(await pending, 42);
+    assert.equal(calls, 1);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(ledger.read().leases, []);
+    let current = true;
+    const stale = withTelegramRuntimeStateTransaction(path, () => runWithTelegramWorkspaceAdmissionsAsync({
+      ...input, assertCurrent() { if (!current) throw new Error("superseded"); },
+    }));
+    current = false;
+    await assert.rejects(stale, /superseded/);
+    let entries = 0;
+    await assert.rejects(runWithTelegramWorkspaceAdmissionsAsync({
+      ...input, assertCurrent() { entries++; throw new TelegramFileTransactionBusyError("after entry"); },
+    }), /after entry/);
+    assert.equal(entries, 1);
+    assert.equal(calls, 1);
+    assert.deepEqual(ledger.read().leases, []);
+  } finally { releaseBusy = false; rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
 test("Concurrent admitted operations cannot share one live operation identity", async () => {
@@ -1613,7 +1827,7 @@ function runRaceParticipant(input: {
   const processIdentityUrl = new URL("../lib/process-identity.ts", import.meta.url).href;
   const source = `
     import { existsSync, writeFileSync } from "node:fs";
-    import { createTelegramWorkspaceAdmissionLedger } from ${JSON.stringify(moduleUrl)};
+    import { createTelegramWorkspaceAdmissionLedger, getTelegramWorkspaceAdmissionPhase } from ${JSON.stringify(moduleUrl)};
     import { getTelegramProcessBirthIdentity } from ${JSON.stringify(processIdentityUrl)};
     const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
     const owner = { processId: process.pid, processBirthId: getTelegramProcessBirthIdentity(process.pid, Date.now()) };
@@ -1623,9 +1837,17 @@ function runRaceParticipant(input: {
     writeFileSync(process.env.READY_PATH, "ready");
     while (!existsSync(process.env.START_PATH)) sleep(2);
     const action = process.env.ACTION;
-    const result = action === "admission"
-      ? ledger.acquireAdmission({ operationId: process.env.OPERATION_ID, operationKind: "journal.append", scope: { kind: "target", target: ${JSON.stringify(target)} } })
-      : ledger.acquireRetirementFence({ operationId: process.env.OPERATION_ID, retirementIntentId: "intent-race", bindingKey: "binding-race", slot: "A", target: ${JSON.stringify(target)}, leaderEpoch: "epoch-race", retirementRequestedAtMs: 1 });
+    const request = { operationId: process.env.OPERATION_ID, operationKind: "journal.append", scope: { kind: "target", target: ${JSON.stringify(target)} } };
+    const fence = { operationId: process.env.OPERATION_ID, retirementIntentId: "intent-race", bindingKey: "binding-race", slot: "A", target: ${JSON.stringify(target)}, leaderEpoch: "epoch-race", retirementRequestedAtMs: 1 };
+    const phase = getTelegramWorkspaceAdmissionPhase(ledger);
+    let result;
+    if (!phase) result = action === "admission" ? ledger.acquireAdmission(request) : ledger.acquireRetirementFence(fence);
+    else if (action !== "admission") result = await ledger.acquireFenceWhenCurrent(fence, () => true);
+    else {
+      let calls = 0;
+      await phase(ports => { calls++; result = ports.acquireAdmission(request); }, () => true);
+      if (calls !== 1) throw new Error("Admission must enter once");
+    }
     process.stdout.write(JSON.stringify({ action, kind: result.kind, reason: result.reason }));
     if (result.kind === "acquired") sleep(250);
   `;

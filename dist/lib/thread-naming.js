@@ -336,9 +336,6 @@ export function getTelegramManualThreadDisplayNameValidationError(threadName) {
     }
     if (normalized.length > 96)
         reasons.push("it is longer than 96 characters");
-    if (/^[A-Z]$/.test(normalized)) {
-        reasons.push("a bare slot letter is reserved for reset to automatic");
-    }
     if (reasons.length === 0)
         return undefined;
     return `Invalid Telegram Thread display name: ${reasons.join("; ")}. Use 1–96 printable ASCII characters.`;

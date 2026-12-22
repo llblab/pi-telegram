@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, realpath, rm, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
@@ -47,6 +48,8 @@ import {
 } from "../lib/workspace-slots.ts";
 import { resolveTelegramSessionJournalPath, resolveTelegramFollowerJournalPath, resolveTelegramSessionPollingJournalPath, resolveTelegramTempDir } from "../lib/paths.ts";
 import { createTelegramWorkspaceAdmissionLedger } from "../lib/workspace-admission.ts";
+import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
+import { tryTelegramSqliteTransaction, TelegramFileTransactionBusyError } from "../lib/locks.ts";
 import {
   createTelegramUpdateJournalBotIdentity,
   createTelegramUpdateJournalBindingKey,
@@ -57,6 +60,7 @@ import {
   inspectTelegramUpdateJournalFamily,
   inspectTelegramSessionJournalNamespace,
   recoverTelegramWorkspaceJournalTail,
+  getTelegramJournalFamilyMutexPath,
   createTelegramJournalSourceSerialization,
   type TelegramUpdateJournalEntry,
 } from "../lib/journal.ts";
@@ -146,7 +150,7 @@ test("Pressure recovery resets only a broken v1 recipient tail before fresh prot
   const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture:pressure", botId: 7 });
   const input = { directory, profile: "default", botIdentity,
     limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 } };
-  const serialize = createTelegramJournalSourceSerialization(() => join(directory, "journals.transaction"));
+  const serialize = createTelegramJournalSourceSerialization(() => join(directory, "runtime", "journals.mutex.sqlite"));
   try {
     await mkdir(join(directory, "sessions", "old"), { recursive: true });
     const journal = createTelegramUpdateJournalStore({ path, botIdentity });
@@ -160,9 +164,46 @@ test("Pressure recovery resets only a broken v1 recipient tail before fresh prot
     assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => false, () => true), false);
     assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => false), false);
     assert.equal(await readFile(tail, "utf8"), "");
-    assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => true), true);
-    assert.equal(inspectTelegramSessionJournalNamespace(input).sources.length, 2);
+    const lag = await import("../lib/loop-lag.ts");
+    const waits = () => lag.readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
+    const before = waits(), snapshot = await readFile(path);
+    let approvals = 0;
+    const recover = () => recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => { approvals++; return true; });
+    serialize(() => assert.throws(recover, /source SQLite mutex is busy/));
+    assert.equal(approvals, 0);
+    assert.equal(tryTelegramSqliteTransaction(getTelegramJournalFamilyMutexPath(path), () => {
+      // Guard metadata is not custody; test contention at the recovery store's own family acquisition.
+      assert.throws(recover, error => error instanceof Error && error.cause instanceof TelegramFileTransactionBusyError && /family SQLite mutex is busy/.test(error.cause.message));
+    }).acquired, true);
+    assert.equal(approvals, 1);
+    assert.equal(waits(), before);
+    assert.deepEqual(await readFile(path), snapshot);
+    assert.equal(await readFile(tail, "utf8"), "");
+    const siblingPath = join(directory, "sessions", "old", "journal.bbbbbbbbbbbbbbbb.json");
+    const sibling = createTelegramUpdateJournalStore({ path: siblingPath, botIdentity });
+    sibling.appendBatch([{ update_id: 3 }]);
+    sibling.appendBatch([{ update_id: 4 }]);
+    const siblingTail = join(siblingPath + ".segments", "0000000000000001.json");
+    await writeFile(siblingTail, "");
+    let committed = 0;
+    const loseAck = Object.assign(<T>(run: () => T, mode?: "try"): T => {
+      const result = serialize(run, mode);
+      assert.equal(result, true);
+      committed++;
+      throw new Error("Lost reset ACK");
+    }, { assertRoot: serialize.assertRoot });
+    assert.throws(() => recoverTelegramWorkspaceJournalTail(input, loseAck, () => true, () => true), /Lost reset ACK/);
+    assert.equal(committed, 1);
+    assert.throws(() => inspectTelegramSessionJournalNamespace(input), "Partial progress never clears the namespace");
+    const remaining = (await Promise.all([tail, siblingTail].map(async file => {
+      try { return await readFile(file, "utf8"); }
+      catch (error) { assert.equal((error as NodeJS.ErrnoException).code, "ENOENT"); return undefined; }
+    }))).filter(value => value !== undefined);
+    assert.deepEqual(remaining, [""], "One operation cannot reset both damaged families");
+    assert.equal(recover(), true);
+    assert.equal(inspectTelegramSessionJournalNamespace(input).sources.length, 3);
     assert.deepEqual(journal.read().entries, []);
+    assert.deepEqual(sibling.read().entries, []);
     assert.equal(recoverTelegramWorkspaceJournalTail(input, serialize, () => true, () => true), false);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
@@ -323,6 +364,35 @@ for (const scope of ["binding", "shared", "discovered"] as const) for (const ava
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 }
+
+for (const loss of ["none", "acquire", "release"] as const)
+test(`Pressure recovery retains originating session across State waits (${loss})`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-pressure-wait-"));
+  try {
+    let generation = 1, resets = 0, allocations = 0;
+    const delayed = delayedWorkspaceAdmission(dir, phase => { if (phase === loss) generation++; });
+    const gate = createTelegramWorkspaceOperationGate();
+    const rotate = createTelegramWorkspaceSlotRotation({
+      store: createTelegramTopicTargetStore({ path: join(dir, "workspace.json") }),
+      getAdmission: () => delayed.admission, getLeaderEpoch: () => 1, getSessionGeneration: () => generation,
+      runExclusive: gate.runExclusive, getExternalProtection: clearExternalProtection, recordEvent() {},
+      async recoverDamagedJournal(current) {
+        assert.ok(current());
+        assert.deepEqual(delayed.admission.read().leases.map(row => row.scope), [{ kind: "profile" }]);
+        resets++;
+        return true;
+      },
+      async selectAndRevokePrunedWriter() { throw new Error("reached selection"); },
+      async deleteThread() { assert.fail("unexpected deletion"); },
+    });
+    await assert.rejects(rotate(async () => { allocations++; throw new TelegramWorkspaceSlotUnavailableError(); }),
+      loss === "none" ? /reached selection/ : /lost leader authority/);
+    assert.equal(allocations, 1);
+    assert.equal(resets, loss === "acquire" ? 0 : 1);
+    assert.equal(delayed.attempts(), resets ? 4 : 2);
+    assert.deepEqual(delayed.admission.read().leases, []);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 const clearExternalProtection = () => ({
   liveOwner: "clear" as const,
@@ -829,6 +899,19 @@ for (const scenario of ["subset", "late-pending", "unavailable", "corrupt", "wro
   });
 }
 
+test("Workspace gate rechecks originating authority at dequeue and advances after refusal", async () => {
+  const runtime = createTelegramWorkspaceOperationRuntime();
+  let current = true;
+  const first = runtime.runExclusive(async () => { current = false; });
+  const stale = runtime.run({
+    operationId: "waiting", operationKind: "workspace.test", scopes: [{ kind: "profile" }],
+    assertCurrent() { if (!current) throw new Error("superseded"); },
+  }, async () => assert.fail("obsolete operation entered"));
+  await first;
+  await assert.rejects(stale, /superseded/u);
+  assert.equal(await runtime.runExclusive(async () => "next"), "next");
+});
+
 test("Journal pruning admission spans durable binding publication", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-journal-prune-admission-"));
   const admission = createRetirementAdmission(
@@ -1171,14 +1254,11 @@ test("Pressure rotation reclaims exact queued custody only after native dead-own
       store, getAdmission: () => admission, getLeaderEpoch: () => 1,
       runExclusive: operations.runExclusive,
       getExternalProtection: getProtection, recordEvent() {},
-      reclaimDeadOwnerQueuedWork(binding, isCurrent) {
-        return operations.run({ operationId: "dead-owner-reclamation-fixture",
-          operationKind: "workspace.reclaim-dead-owner-queue",
-          scopes: [{ kind: "target", target: binding.target }] }, async () => {
-          const result = await reclaim(binding, isCurrent);
-          reclamations.push(result);
-          return result;
-        });
+      async reclaimDeadOwnerQueuedWork(binding, isCurrent) {
+        assert.deepEqual(admission.read().leases.map(row => row.scope), [{ kind: "target", target: binding.target }]);
+        const result = await reclaim(binding, isCurrent);
+        reclamations.push(result);
+        return result;
       },
       async deleteThread(authorize) { authorize(); deletions++; },
     });
@@ -1225,8 +1305,9 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       const paths = [pollingPath, ...addresses.map(source => resolveTelegramSessionJournalPath(source.sessionId, key, dir, "work"))];
       const missing = scenario.startsWith("missing-");
       const reclaimedSlot = scenario === "queued" || scenario === "missing-folder" || scenario === "missing-file";
+      const open = (path: string) => createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity, queueRuntimeIdentity: deadOwner });
       const journals = paths.map((path, i) => {
-        const journal = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity, queueRuntimeIdentity: deadOwner });
+        const journal = open(path);
         journal.appendBatch([{ update_id: i === 2 ? 44 : i + 1, message: { message_id: i + 1, chat: { id: 7, type: "private" },
           from: { id: 7, is_bot: false }, message_thread_id: initial.target.threadId, text: "isolated metadata fixture" } }]);
         if (i !== 2 || scenario === "delivery-protected" || (missing && scenario !== "missing-with-pending")) journal.removeCompleted([i === 2 ? 44 : i + 1]);
@@ -1297,14 +1378,15 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
         runExclusive: gate, getExternalProtection: observer.capture, recordEvent() {},
         async pruneJournalEvidence(binding, isCurrent) {
           prunes++;
-          if (scenario === "missing-late-write") journals[1]!.appendBatch([{ update_id: 99 }]);
+          if (scenario === "missing-late-write") open(paths[1]!).appendBatch([{ update_id: 99 }]);
           observingPrune = true; try { return await prune(binding, isCurrent); } finally { observingPrune = false; }
         },
         async reclaimDeadOwnerQueuedWork(binding, isCurrent) {
           reclaimed++;
           assert.deepEqual(binding.journalSources, [addresses[1]], "reclamation receives the acknowledged current metadata frame");
-          return operations.run({ operationId: "metadata-reclamation", operationKind: "workspace.reclaim-dead-owner-queue",
-            scopes: [{ kind: "target", target: binding.target }] }, () => reclaim(binding, isCurrent));
+          assert.ok(inGate);
+          assert.equal(admission.read().leases.length, 1);
+          return reclaim(binding, isCurrent);
         },
         async deleteThread(authorize) { assert.deepEqual(authorize(), initial.target); deletions++; },
       });
@@ -1344,7 +1426,7 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       if (!reclaimedSlot) assert.deepEqual(cold.getWorkspaceBinding("/repo/0")?.journalSources,
         expectedPrunes === 0 ? addresses : scenario === "delivery-protected" ? undefined :
           scenario === "missing-late-write" ? [addresses[0]] : [addresses[1]]);
-      if (scenario === "missing-late-write") assert.deepEqual(journals[1]!.read().entries.map(entry => entry.updateId), [99]);
+      if (scenario === "missing-late-write") assert.deepEqual(open(paths[1]!).read().entries.map(entry => entry.updateId), [99]);
       else if (missing) await assert.rejects(readFile(paths[1]!), { code: "ENOENT" });
       else assert.deepEqual(await readFile(paths[1]!), oldImage, "the dropped metadata address's physical source remains untouched");
       if (scenario !== "corrupt") assert.deepEqual(journals[2]!.read().entries.map(entry => entry.updateId),
@@ -1733,7 +1815,7 @@ test("Dead-owner reclamation refuses replacement and partial custody, then resum
   });
 });
 
-for (const scenario of ["dead", "unavailable", "corrupt", "pending", "alive", "authority-loss", "partial-publication"] as const) {
+for (const scenario of ["dead", "unavailable", "corrupt", "pending", "alive", "authority-loss", "partial-publication", "source-busy", "family-busy", "lost-ack", "late-corrupt"] as const) {
   test(`Session-qualified dead-owner reclamation resolves exact native journal families (${scenario})`, { skip: process.platform === "win32" }, async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-session-dead-owner-")));
     const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "7:session-pressure" });
@@ -1743,6 +1825,8 @@ for (const scenario of ["dead", "unavailable", "corrupt", "pending", "alive", "a
     const binding: TelegramWorkspaceThreadBinding = { ...createTelegramWorkspaceBindingIdentity("/repo/session-pressure", 0, "session-new")!,
       target: { chatId: 7, threadId: 42 }, slot: "A", inactiveSinceMs: 1, updatedAtMs: 2,
       journalBindingsComplete: true, journalSources };
+    const lag = await import("../lib/loop-lag.ts");
+    const waits = () => lag.readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
     let current = true, interrupt = false;
     const mutations: number[] = [], resolved: string[] = [];
     try {
@@ -1756,8 +1840,9 @@ for (const scenario of ["dead", "unavailable", "corrupt", "pending", "alive", "a
           chat: { id: 7, type: "private" }, text: `retained-${sessionId}` } }]);
         if (scenario !== "pending" || index === 0) writer.markQueued({ queueKind: "prompt", receiptId: "same-receipt-name",
           sourceUpdateIds: [index + 1], owner });
+        const serialize = createTelegramJournalSourceSerialization(() => join(resolveTelegramTempDir(dir), "runtime", "journals.mutex.sqlite"));
         const journal = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity,
-          queueRuntimeIdentity: recoveryOwner, getQueueProcessLiveness: () => "dead",
+          withSourceSerialization: serialize, queueRuntimeIdentity: recoveryOwner, getQueueProcessLiveness: () => "dead",
           onPublicationBoundary(point) {
             if (index === 1 && interrupt && point === "after-write-before-rename") {
               interrupt = false; throw new Error("fixture session publication interrupted");
@@ -1769,8 +1854,20 @@ for (const scenario of ["dead", "unavailable", "corrupt", "pending", "alive", "a
               limits: { maxFiles: 128, maxBytes: 1_000_000, maxEntries: 128, maxWork: 10_000 } });
             if (evidence.kind !== "present") throw new Error("fixture exact session source unavailable");
             return { entries: evidence.file.entries };
-          }, journal: { recoverDeadQueueOwner(input: Parameters<typeof journal.recoverDeadQueueOwner>[0]) {
-            mutations.push(index); return journal.recoverDeadQueueOwner(input);
+          }, journal: { recoverDeadQueueOwner(...args: Parameters<typeof journal.recoverDeadQueueOwner>) {
+            mutations.push(index);
+            const recover = () => journal.recoverDeadQueueOwner(...args);
+            if (index === 1 && mutations.length === 2) {
+              if (scenario === "source-busy") return serialize(recover);
+              if (scenario === "family-busy") {
+                const held = tryTelegramSqliteTransaction(getTelegramJournalFamilyMutexPath(path), recover);
+                assert.ok(held.acquired);
+                return held.result;
+              }
+              if (scenario === "lost-ack") { recover(); throw new Error("Lost CAS acknowledgement"); }
+              if (scenario === "late-corrupt") writeFileSync(path, "{late damage");
+            }
+            return recover();
           } } };
       });
       assert.equal(basename(sources[0]!.path), basename(sources[1]!.path), "same recipient hash, independent session custody");
@@ -1800,13 +1897,24 @@ for (const scenario of ["dead", "unavailable", "corrupt", "pending", "alive", "a
           return scenario === "alive" && owner.processId === 1002 ? "alive" : "dead";
         }, isBindingCurrent: () => current,
       });
+      const initialWaits = waits();
       const outcome = await reclaim(binding, () => current);
+      assert.equal(waits(), initialWaits);
       assert.deepEqual(resolved, ["session-old", "session-new"]);
       if (scenario === "dead") {
         assert.deepEqual(outcome, { kind: "recovered", receipts: 2, updateIds: [1, 2] });
         assert.deepEqual(mutations, [0, 1]);
         assert.deepEqual(sources.map(source => source.readForProtection().entries), [[], []]);
-      } else if (scenario === "partial-publication") {
+      } else if (scenario === "lost-ack" || scenario === "late-corrupt") {
+        assert.deepEqual(outcome, { kind: "blocked", reason: "mutation-refused" });
+        assert.deepEqual(sources[0]!.readForProtection().entries, []);
+        if (scenario === "late-corrupt") assert.equal(await readFile(sources[1]!.path, "utf8"), "{late damage");
+        else {
+          assert.deepEqual(sources[1]!.readForProtection().entries, []);
+          assert.deepEqual(await reclaim(binding, () => current), { kind: "not-needed" });
+        }
+        assert.deepEqual(mutations, [0, 1]);
+      } else if (scenario === "partial-publication" || scenario === "source-busy" || scenario === "family-busy") {
         assert.deepEqual(outcome, { kind: "blocked", reason: "mutation-refused" });
         assert.deepEqual(sources.map(source => source.readForProtection().entries.map(entry => entry.updateId)), [[], [2]],
           "partial terminal disposal is not rolled back or replayed");
@@ -2386,6 +2494,40 @@ test("Ambiguous persistence after durable rename reloads committed retirement wi
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+for (const fault of ["none", "epoch", "protection", "removed", "permit-busy", "complete", "stale-complete"] as const)
+test(`Pressure fence waits without replaying its deletion permit (${fault})`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-fence-wait-"));
+  try {
+    let epoch = 1, protectedNow = false, calls = 0, attempts = 0;
+    const { admission } = delayedWorkspaceAdmission(dir, phase => {
+      if (phase !== "acquire") return;
+      if (fault === "epoch" || fault === "stale-complete") epoch++;
+      if (fault === "protection") protectedNow = true;
+      if (fault === "removed") assert.ok(store.removeWorkspaceRetirementIntent(intent));
+    }, "default", "123:test", () => fault.endsWith("complete") ? calls > 0 : ++attempts <= (fault === "permit-busy" ? 3 : 2));
+    const store = createTelegramTopicTargetStore({ path: join(dir, "workspace.json") });
+    const binding = { ...createTelegramWorkspaceBindingIdentity("/repo")!, target: { chatId: 7, threadId: 42 },
+      slot: "A", inactiveSinceMs: 1, updatedAtMs: 2 };
+    const intent = { id: "retire:a", reason: "pressure" as const, profileKey: admission.getProfileKey(), binding, leaderEpoch: 1, requestedAtMs: 3 };
+    store.upsertWorkspaceBinding(binding); store.upsertWorkspaceRetirementIntent(intent); await store.persist();
+    const execute = () => executeTelegramWorkspaceRetirement({ store, intent, admission,
+      getExternalProtection: () => protectedNow ? protectedEvidence() : clearExternalProtection(),
+      getLeaderEpoch: () => epoch, getProfileKey: admission.getProfileKey,
+      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
+      async deleteForumTopic() { calls++; },
+    });
+    if (fault === "permit-busy") {
+      await assert.rejects(execute(), /held lifecycle State/);
+      assert.equal(admission.read().fence?.phase, "fenced");
+      assert.equal(calls, 0);
+      assert.equal((await execute()).kind, "retired");
+    } else assert.equal((await execute()).kind, fault === "none" || fault === "complete" ? "retired" : "retained");
+    assert.equal(calls, fault === "none" || fault === "permit-busy" || fault.endsWith("complete") ? 1 : 0);
+    assert.equal(admission.read().fence?.phase, fault === "stale-complete" ? "deletion-issued" : undefined);
+    assert.equal(!!store.getWorkspaceBinding("/repo"), !calls);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("Failed retirement publication retains the slot and never starts or replays cleanup", async () => {

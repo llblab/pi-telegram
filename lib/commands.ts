@@ -114,7 +114,10 @@ export type TelegramHeldCommandEffects<TContext> = Partial<
         TContext
       >,
       "showStatus"
-    >
+    > & {
+      /** Recipient-only observation after the detached menu returns; never send or admit input. */
+      assertStatusPublicationCurrent(isCurrent: () => boolean): void | Promise<void>;
+    }
 >;
 
 export interface ParsedTelegramCommand {
@@ -698,6 +701,7 @@ export interface TelegramBridgeCommandStartPollingResult {
 }
 
 export interface TelegramBridgeCommandRegistrationDeps {
+  isStorageReady?: () => boolean;
   handleInternalAction?: TelegramSessionActionRuntime["handleInternalAction"];
   promptForConfig: (
     ctx: ExtensionCommandContext,
@@ -1085,12 +1089,18 @@ export function registerTelegramBridgeCommands(
   deps: TelegramBridgeCommandRegistrationDeps,
 ): void {
   const handleInternalAction = deps.handleInternalAction;
+  const storageReady = (ctx: ExtensionCommandContext) => {
+    if (deps.isStorageReady?.() !== false) return true;
+    ctx.ui.notify("Telegram storage is not ready. Check session startup diagnostics.", "error");
+    return false;
+  };
   let connectAttempt = 0;
   pi.registerCommand("telegram-setup", {
     description: "<profile> — Configure Telegram bot token",
     getArgumentCompletions: (argumentPrefix) =>
       getTelegramProfileCompletions(deps, argumentPrefix),
     handler: async (args, ctx) => {
+      if (!storageReady(ctx)) return;
       await deps.promptForConfig(ctx, parseTelegramProfileArg(args));
     },
   });
@@ -1098,6 +1108,7 @@ export function registerTelegramBridgeCommands(
     description: "Show Telegram bridge status [full]",
     getArgumentCompletions: prefix => "full".startsWith(prefix.trimStart()) ? [{ value: "full", label: "full" }] : null,
     handler: async (args, ctx) => {
+      if (!storageReady(ctx)) return;
       const detail = args.trim();
       if (detail && !/^(?:full|(?:--)?(?:debug|verbose))$/i.test(detail))
         throw new Error("Usage: /telegram-status [full]");
@@ -1110,6 +1121,7 @@ export function registerTelegramBridgeCommands(
     getArgumentCompletions: (argumentPrefix) =>
       getTelegramProfileCompletions(deps, argumentPrefix),
     handler: async (args, ctx) => {
+      if (!storageReady(ctx)) return;
       const words = args.trim().split(/\s+/);
       // Service dispatch never inherits profile activation or explicit-connect recovery authority.
       if (words.some(word =>
@@ -1309,6 +1321,7 @@ export function registerTelegramBridgeCommands(
   pi.registerCommand("telegram-disconnect", {
     description: "Stop Telegram and delete current thread in Threaded Mode",
     handler: async (_args, ctx) => {
+      if (!storageReady(ctx)) return;
       const generation = deps.getSessionGeneration?.();
       const isCurrent = () =>
         (generation === undefined ||
@@ -1958,7 +1971,6 @@ export interface TelegramCommandRuntimeDeps<
   getBotUsername?: () => string | undefined;
   validateThreadName?: (threadName: string) => string | undefined;
   renameCurrentThread?: TelegramThreadDisplayNameRenamePort;
-  resetCurrentThreadName?: TelegramThreadDisplayNameResetPort;
   openThreadNameDialog?: (
     message: TMessage,
     ctx: TContext,
@@ -3201,7 +3213,6 @@ export function createTelegramCommandHandlerTargetRuntime<
     }),
     validateThreadName: deps.validateThreadName,
     renameCurrentThread: deps.renameCurrentThread,
-    resetCurrentThreadName: deps.resetCurrentThreadName,
     openThreadNameDialog: deps.openThreadNameDialog,
     sendTextReply: commandTargetRuntime.sendTextReply,
     recordRuntimeEvent: deps.recordRuntimeEvent,
@@ -3720,7 +3731,11 @@ export function createTelegramCommandHandler<
     completion: "before-effect",
     effect: "showStatus",
     prepare(ctx, effects) {
-      const scopedStatus = effects?.showStatus;
+      const scopedStatus = effects?.showStatus,
+        assertPublication = effects?.assertStatusPublicationCurrent;
+      const portsCurrent = () => !effects || (
+        effects.showStatus === scopedStatus && effects.assertStatusPublicationCurrent === assertPublication
+      );
       const captured = {
         ...deps,
         showStatus: scopedStatus
@@ -3743,10 +3758,11 @@ export function createTelegramCommandHandler<
       };
       return {
         captured,
-        portsCurrent: () => !effects || effects.showStatus === scopedStatus,
+        portsCurrent,
         async run({ message, command, assertRecipient }) {
           scheduleTelegramCommandEffect(ctx, command.name, "menu-render", captured,
-            () => captured.showStatus(message, ctx, { assertAuthority: assertRecipient }), assertRecipient);
+            () => captured.showStatus(message, ctx, { assertAuthority: assertRecipient }), assertRecipient,
+            assertPublication && (() => assertPublication.call(effects, portsCurrent)));
           return true;
         },
       };
@@ -4297,9 +4313,7 @@ export function createTelegramCommandHandler<
         messages.length !== 1 ||
         !original ||
         !threadName ||
-        (/^[A-Z]$/.test(threadName)
-          ? !captured.resetCurrentThreadName
-          : !captured.renameCurrentThread)
+        !captured.renameCurrentThread
       )
         return undefined;
       const message = copySelectedReplyAnchor(original);
@@ -4657,6 +4671,7 @@ function scheduleTelegramCommandEffect<TContext>(
     },
   effect: () => Promise<void>,
   assertExecutionCurrent?: () => void,
+  assertEffectSettled?: () => void | Promise<void>,
 ): void {
   const work = deps.beginCommandEffectWork?.();
   let started = false,
@@ -4667,7 +4682,15 @@ function scheduleTelegramCommandEffect<TContext>(
       assertExecutionCurrent?.();
       started = true;
       await effect();
-      assertExecutionCurrent?.();
+      if (assertEffectSettled) {
+        // Waiting for a final observation cannot turn an already returned effect into non-issuance.
+        outcome = "unconfirmed";
+        const waiting = assertEffectSettled();
+        if (waiting) await waiting;
+        outcome = "settled";
+      } else {
+        assertExecutionCurrent?.();
+      }
     })
     .catch((error) => {
       // A failed started effect cannot prove non-issuance; never turn its uncertainty into known idle.
@@ -4822,27 +4845,6 @@ async function handleTelegramNameCommand<
       await reply(
         formatTelegramInformationHeading("🏷️", "Usage: /name Navigator"),
       );
-    return;
-  }
-  if (/^[A-Z]$/.test(threadName) && deps.resetCurrentThreadName) {
-    admission?.assertSemanticCurrent();
-    const target = getTelegramCommandMessageTarget(message);
-    const result = admission
-      ? await deps.resetCurrentThreadName(target, {
-          assertAuthority: admission.assertSemanticCurrent,
-        })
-      : await deps.resetCurrentThreadName(target);
-    admission?.assertSemanticCurrent();
-    await reply(
-      result.ok && !result.message
-        ? formatTelegramAutomaticThreadDisplayNameRestoredHeading(
-            result.threadName ?? threadName,
-          )
-        : formatTelegramInformationHeading(
-            result.ok ? "✅" : "⚠️",
-            result.message ?? "Thread display name reset failed.",
-          ),
-    );
     return;
   }
   admission?.assertSemanticCurrent();

@@ -11,6 +11,7 @@ import {
   sendTelegramModelMenuMessage,
   updateTelegramModelMenuMessage,
   type TelegramMenuMessageRuntimeDeps,
+  type TelegramMenuPublicationProof,
   type TelegramModelMenuState,
   type TelegramReplyMarkup,
 } from "./menu-model.ts";
@@ -588,6 +589,7 @@ export function createTelegramMenuActionRuntime<
   TModel extends MenuModel = MenuModel,
 >(
   deps: TelegramMenuActionRuntimeDeps<TContext, TModel>,
+  statusPublication?: TelegramMenuPublicationProof,
 ): TelegramMenuActionRuntime<TContext, TModel> {
   return {
     updateModelMenuMessage: (state, ctx) =>
@@ -616,6 +618,7 @@ export function createTelegramMenuActionRuntime<
         { chatId, threadId },
         options,
         deps,
+        statusPublication,
       );
       return openTelegramStatusMenu({
         isIdle: () => deps.isIdle(ctx),

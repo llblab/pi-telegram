@@ -876,7 +876,10 @@ export interface TelegramConfigStore {
   hasBotToken: () => boolean;
   getAllowedUserId: () => number | undefined;
   getLegacyPollingCursor: () => number | undefined;
-  removeLegacyPollingCursor: () => void;
+  captureLegacyPollingCursor: (expected: number) => {
+    withCursor: (publish: () => void) => void;
+    remove: (confirm: () => void) => Promise<void>;
+  };
   getInboundHandlers: () => TelegramInboundHandlerConfig[] | undefined;
   getAttachmentHandlers: () => TelegramInboundHandlerConfig[] | undefined;
   getOutboundHandlers: () => TelegramOutboundHandlerConfig[] | undefined;
@@ -1298,7 +1301,7 @@ export function createTelegramConfigStore(
     config = nextConfig;
     observeAccess(previous);
   };
-  const withPersistedPairingProfile = <T>(
+  const withPersistedProfile = <T>(
     profileName: string,
     tokenSha256: string,
     observe: (latest: TelegramConfig, profile: TelegramBotProfile) => T,
@@ -1397,13 +1400,38 @@ export function createTelegramConfigStore(
     getLegacyPollingCursor: () =>
       (getEffectiveConfig() as TelegramConfig & TelegramLegacyCursorCarrier)
         .lastUpdateId,
-    removeLegacyPollingCursor: () => {
-      const next = {
-        ...(getEffectiveConfig() as TelegramConfig &
-          TelegramLegacyCursorCarrier),
+    captureLegacyPollingCursor(expected) {
+      const profile = activeProfileName ?? TELEGRAM_DEFAULT_PROFILE_NAME, generation = profileGeneration;
+      const token = resolveTelegramBotToken(getEffectiveConfig().botToken, env);
+      if (!token || !Number.isSafeInteger(expected) || expected < 0)
+        throw new Error("Invalid Telegram legacy polling cursor authority.");
+      const digest = createHash("sha256").update(token).digest("hex");
+      const withCursor = <T>(run: (latest: TelegramConfig, selected: TelegramLegacyCursorCarrier) => T) =>
+        withPersistedProfile(profile, digest, (latest, selected) => {
+          const cursor = selected as TelegramLegacyCursorCarrier;
+          if (profileGeneration !== generation || (activeProfileName ?? TELEGRAM_DEFAULT_PROFILE_NAME) !== profile ||
+              resolveTelegramBotToken(getEffectiveConfig().botToken, env) !== token ||
+              (getEffectiveConfig() as TelegramLegacyCursorCarrier).lastUpdateId !== expected ||
+              cursor.lastUpdateId !== expected)
+            throw new Error("Telegram legacy polling cursor changed before transfer.");
+          return run(latest, cursor);
+        });
+      return {
+        withCursor: publish => withCursor(() => publish()),
+        remove(confirm) {
+          const cleanup = persistQueue.then(() => {
+            const merged = withCursor((latest, selected) => {
+              confirm();
+              delete selected.lastUpdateId;
+              writeTelegramConfigInTransaction(agentDir, configPath, latest);
+              return latest;
+            });
+            adoptPersistedConfig(merged, true);
+          });
+          persistQueue = cleanup.catch(() => undefined);
+          return cleanup;
+        },
       };
-      delete next.lastUpdateId;
-      setEffectiveConfig(next);
     },
     getInboundHandlers: () => [
       ...(config.inboundHandlers ?? []),
@@ -1417,7 +1445,7 @@ export function createTelegramConfigStore(
       setEffectiveConfig(nextConfig);
     },
     withPairingAdmission: (profileName, tokenSha256, publish) =>
-      withPersistedPairingProfile(
+      withPersistedProfile(
         profileName,
         tokenSha256,
         (_latest, profile) => publish(profile.allowedUserId === undefined),
@@ -1432,7 +1460,7 @@ export function createTelegramConfigStore(
       if (!Number.isSafeInteger(userId) || userId <= 0)
         return { admitted: false };
       assertExecutionCurrent?.();
-      return withPersistedPairingProfile(
+      return withPersistedProfile(
         profileName,
         tokenSha256,
         (latest, profile) => {

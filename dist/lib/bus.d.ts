@@ -4,7 +4,7 @@
  * Owns serializable bus envelopes, socket/auth helpers, local IPC client/server primitives,
  * cross-instance forwarding helpers, and the live follower registry model.
  */
-import { type TelegramBusEndpointLayout, type TelegramBusTransportEventRecorder, type TelegramBusTransportRetryPolicy } from "./bus-transport.ts";
+import { type TelegramBusTransportEventRecorder, type TelegramBusTransportRetryPolicy } from "./bus-transport.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import { type TelegramLockEntry, type TelegramLockState } from "./locks.ts";
 import type { TelegramFollowerReadiness } from "./polling.ts";
@@ -21,14 +21,12 @@ interface TelegramBusProcessRuntime {
 }
 export declare function createCurrentTelegramBusProcessRuntime(input: {
     getActiveProfileName: () => string | undefined;
-    endpointLayout?: TelegramBusEndpointLayout;
     pid?: number;
     parentPid?: number;
     createdAtMs?: number;
 }): TelegramBusProcessRuntime;
 export declare function createTelegramBusProcessRuntime(input: {
     getActiveProfileName: () => string | undefined;
-    endpointLayout?: TelegramBusEndpointLayout;
     pid: number;
     parentPid: number;
     parentProcessIdentity?: string;
@@ -37,6 +35,8 @@ export declare function createTelegramBusProcessRuntime(input: {
 export declare function createTelegramBusAuthSecret(): string;
 export declare const TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION: "durable-follower-admission-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF: "queue-handoff-v2";
+/** Private exact-target lookup, independent of the ability to accept an offer. */
+export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET: "queue-target-v1";
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
 export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_STEER: "queue-steer-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY: "explicit-connect-recovery-v1";
@@ -208,8 +208,8 @@ export declare function getTelegramBusRegistrationCompatibility(input: {
     local: TelegramBusProtocolIdentity;
     remote?: TelegramBusProtocolIdentity;
 }): TelegramBusProtocolCompatibility;
-export declare function getTelegramBusSocketPath(agentDir?: string, platform?: NodeJS.Platform, profileName?: string, layout?: TelegramBusEndpointLayout): string;
-export declare function getTelegramBusFollowerSocketPath(instanceId: string, agentDir?: string, platform?: NodeJS.Platform, profileName?: string, layout?: TelegramBusEndpointLayout): string;
+export declare function getTelegramBusSocketPath(agentDir?: string, platform?: NodeJS.Platform, profileName?: string): string;
+export declare function getTelegramBusFollowerSocketPath(instanceId: string, agentDir?: string, platform?: NodeJS.Platform, profileName?: string): string;
 export interface TelegramBusInstanceRegistration {
     instanceId: string;
     previousInstanceId?: string;
@@ -232,8 +232,11 @@ export interface TelegramBusFollowerView extends TelegramBusInstanceRegistration
     registrationIncarnation?: string;
     lastHeartbeatMs: number;
 }
+type ComparableRegistration = Omit<TelegramBusInstanceRegistration, "connectedAtMs"> & {
+    connectedAtMs?: number;
+};
 /** Whether a live follower is still exactly the captured registration: identity, process, session, endpoint and negotiated protocol. */
-export declare function isSameTelegramBusFollowerRegistration(live: TelegramBusInstanceRegistration, captured: TelegramBusInstanceRegistration): boolean;
+export declare function isSameTelegramBusFollowerRegistration(live: ComparableRegistration, captured: ComparableRegistration): boolean;
 export declare function getTelegramFollowerTargetOwnership(input: {
     target: TelegramTarget;
     followers: readonly TelegramBusFollowerView[];
@@ -449,6 +452,7 @@ export type TelegramBusEnvelope = ({
     sentAtMs: number;
 } | {
     kind: "leader.offerQueueHandoff";
+    recipientProof?: string;
     requestId: string;
     recipientInstanceId: string;
     recipientRegistrationGeneration: string;
@@ -463,6 +467,7 @@ export type TelegramBusEnvelope = ({
     sentAtMs: number;
 } | {
     kind: "follower.offerQueueHandoff";
+    routeProof?: string;
     requestId: string;
     instanceId: string;
     registrationGeneration: string;
@@ -476,6 +481,14 @@ export type TelegramBusEnvelope = ({
     handoffToken: string;
     payload: TelegramQueueHandoffPayload;
     sentAtMs: number;
+} | {
+    kind: "follower.resolveQueueTarget";
+    requestId: string;
+    instanceId: string;
+    registrationGeneration: string;
+    target: TelegramTarget & {
+        threadId: number;
+    };
 } | {
     kind: "follower.resolveAgentTarget";
     requestId: string;
@@ -528,7 +541,7 @@ export type TelegramBusFollowerQueueHandoffOffer = Omit<Extract<TelegramBusEnvel
 /** Leader-routed queue handoff offer as donors and leaders exchange it before envelope framing. */
 export type TelegramBusLeaderQueueHandoffOffer = Omit<Extract<TelegramBusEnvelope, {
     kind: "leader.offerQueueHandoff";
-}>, "kind">;
+}>, "kind" | "recipientProof">;
 type TelegramBusEnvelopeTrafficClass = "bootstrap" | "generation-fenced" | "response";
 export declare function getTelegramBusEnvelopeTrafficClass(envelope: TelegramBusEnvelope): TelegramBusEnvelopeTrafficClass;
 export declare function createTelegramBusRequestId(input: {
@@ -580,12 +593,14 @@ interface TelegramBusLocalServerDeps {
     handleEnvelope: (envelope: TelegramBusEnvelope) => Promise<TelegramBusEnvelope | undefined> | TelegramBusEnvelope | undefined;
     recordTransportEvent?: TelegramBusTransportEventRecorder;
     beforeEndpointPublication?: () => Promise<void> | void;
-    commitEndpointPublication?: (commit: () => void) => boolean;
+    commitEndpointPublication?: (commit: () => void) => boolean | Promise<boolean>;
     requestLedgerMaxEntries?: number;
     /** Artifact-only gate, called before every lookup and again before releasing an ACK. */
     captureArtifactAuthority?: (envelope: Extract<TelegramBusEnvelope, {
         kind: "follower.callApi";
     }>) => (() => boolean) | undefined;
+    /** Seal the native response path without an ACK when the service loses authority. */
+    canRespond?: () => boolean;
     shouldDropResponse?: (request: TelegramBusEnvelope, response: TelegramBusEnvelope) => boolean;
 }
 /** Local IPC issuance proof only: this callback/error never enters the envelope or certifies a remote API effect. */
@@ -602,6 +617,8 @@ interface TelegramBusLocalClientOptions {
     /** Original registration-only budget. Never consulted after issuance or serialized. */
     connectionReadiness?: TelegramFollowerReadiness;
     assertAuthority?: () => void;
+    /** Selected menus only: check local identity on receipt; the caller owns the exact result's State proof. */
+    assertResponseAuthority?: () => void;
     onRequestIssued?: () => void;
     socketPath: string;
     envelope: TelegramBusEnvelope;
@@ -634,11 +651,13 @@ export declare function createTelegramBusForeignOwnedUpdateForwarder<TContext, T
         query: TCallbackQuery;
         ownership: TelegramBusForwardOwnership;
         ctx: TContext;
+        assertAuthority?: () => void;
     }) => Promise<TelegramBusForeignUpdateSettlement>;
     forwardReaction: (input: {
         reactionUpdate: TReactionUpdate;
         ownership: TelegramBusForwardOwnership;
         ctx: TContext;
+        assertAuthority?: () => void;
     }) => Promise<TelegramBusForeignUpdateSettlement>;
     forwardMessage: (input: {
         message: TMessage;
@@ -651,6 +670,7 @@ export declare function createTelegramBusForeignOwnedUpdateForwarder<TContext, T
         message: TMessage;
         ownership: TelegramBusForwardOwnership;
         ctx: TContext;
+        assertAuthority?: () => void;
     }) => Promise<TelegramBusForeignUpdateSettlement>;
 };
 export declare function listTelegramBusLiveThreadTargets(input: {
@@ -739,6 +759,24 @@ export interface TelegramBusFollowerRegistry {
 }
 export declare function createTelegramBusForwardOwnershipValidator(registry: Pick<TelegramBusFollowerRegistry, "get">): (ownership: TelegramBusForwardOwnership) => boolean;
 export declare function createTelegramBusFollowerRegistry(): TelegramBusFollowerRegistry;
+/** A routing candidate, never a registration grant or a source path. */
+/** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
+export declare function telegramQueueRecipientProof(incarnation: string | undefined, token: string): string | undefined;
+export declare function parseTelegramBusQueueTarget(value: unknown): {
+    target: {
+        chatId: number;
+        threadId: number;
+    };
+    protocol: TelegramBusProtocolIdentity;
+    routeProof: string;
+    instanceId: string;
+    registrationGeneration: string;
+    profileKey: string;
+    sessionId: string;
+    pid: number;
+    processBirthId: string;
+    sessionGeneration: number;
+} | undefined;
 /** Shared closed text-effect codec; parsing alone supplies no recipient or issuance authority. */
 export declare function parseTelegramBusSelectedMenuTextEffect(effect: unknown): TelegramBusSelectedMenuTextEffect | undefined;
 export type TelegramBusDownloadFailure = {

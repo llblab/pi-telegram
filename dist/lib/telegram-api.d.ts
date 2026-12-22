@@ -6,7 +6,7 @@
  * multipart sending, runtime transport binding, and Telegram temp-file lifecycle.
  */
 import { type TelegramAttachmentRequestCandidate, type TelegramAttachmentSource, type TelegramExternalReplyInfo, type TelegramMessageForwardOrigin, type TelegramTextQuote } from "./media.ts";
-import type { TelegramWorkspaceAdmissionLedger, TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
+import { type TelegramWorkspaceAdmissionLedger, type TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
 export declare const TELEGRAM_FILE_MAX_BYTES: number;
 /** First positive safe-integer byte limit among ordered env names, else the caller's default. */
 export declare function getTelegramByteLimitFromEnv(env: NodeJS.ProcessEnv, names: readonly string[], defaultValue: number): number;
@@ -329,8 +329,8 @@ export declare class TelegramApiAuthorityError extends Error {
 }
 /** Recheck caller authority, classifying refusal by whether a Bot API request was already issued. */
 export declare function assertTelegramApiCallAuthority(assertAuthority: (() => void) | undefined, requestIssued: boolean, errorOptions?: ErrorOptions): void;
-export interface TelegramFileDownloadOptions {
-    signal?: AbortSignal;
+type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">>;
+export interface TelegramFileDownloadOptions extends Pick<TelegramApiCallOptions, "signal" | "assertAuthority" | "withRequestIssuance"> {
     maxFileSizeBytes?: number;
 }
 export type TelegramGuestCachedMediaResult = {
@@ -376,7 +376,7 @@ export interface TelegramEditGuestInlineMessageContent {
     richMessage?: TelegramInputRichMessage;
     parseMode?: "HTML";
 }
-export interface TelegramAnswerCallbackQueryOptions extends Pick<TelegramApiCallOptions, "assertAuthority"> {
+export interface TelegramAnswerCallbackQueryOptions extends Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance"> {
     recordRuntimeEvent?: (kind: "api", error: unknown, details?: Record<string, unknown>) => void;
 }
 export interface TelegramApiClient {
@@ -412,6 +412,7 @@ export declare class TelegramApiWorkspaceAdmissionError extends Error {
 export declare function isTelegramTypingChatAction(method: string, body: Record<string, unknown>): boolean;
 export declare function getTelegramApiWorkspaceAdmissionScope(body: Record<string, unknown>): TelegramWorkspaceAdmissionScope | undefined;
 export declare function createTelegramApiWorkspaceAdmissionClient(client: TelegramApiClient, admission: TelegramApiWorkspaceAdmissionPort | (() => TelegramApiWorkspaceAdmissionPort | undefined), options?: {
+    captureAuthority?: () => (() => boolean) | undefined;
     onReleaseError?: (error: unknown, method: string) => void;
     createOperationId?: () => string;
 }): TelegramApiClient;
@@ -640,9 +641,12 @@ export declare function createDefaultTelegramBridgeApiRuntime(deps: {
     getBotToken: () => string | undefined;
     getBotScope?: () => string | undefined;
     isThreadedMode?: () => boolean;
+    tempDir?: string;
+    requestAuthority?: TelegramApiRequestAuthority;
     recordRuntimeEvent: TelegramBridgeApiRuntimeDeps["recordRuntimeEvent"];
     captureRequestErrorHandler?: TelegramBridgeApiRuntimeDeps["captureRequestErrorHandler"];
     targetActivity?: TelegramApiTargetActivityRuntime;
+    captureWorkspaceAuthority?: () => (() => boolean) | undefined;
     workspaceAdmission?: TelegramApiWorkspaceAdmissionPort | (() => TelegramApiWorkspaceAdmissionPort | undefined);
 }): TelegramBridgeApiRuntime & {
     deleteWorkspaceThread: TelegramWorkspaceThreadDeletionTransport;
@@ -656,5 +660,6 @@ export declare function createTelegramBridgeApiRuntime(deps: TelegramBridgeApiRu
 export declare function createTelegramApiClient(getBotToken: () => string | undefined, options?: TelegramAnswerCallbackQueryOptions & {
     now?: () => number;
     isThreadedMode?: () => boolean;
+    requestAuthority?: TelegramApiRequestAuthority;
 }): TelegramApiClient;
 export {};

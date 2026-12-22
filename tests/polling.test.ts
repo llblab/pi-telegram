@@ -56,7 +56,13 @@ import {
   TelegramPollingLowCursorStopError,
 } from "../lib/polling.ts";
 import * as Journal from "../lib/journal.ts";
-import { createTelegramLockRuntime } from "../lib/locks.ts";
+import { createTelegramConfigStore } from "../lib/config.ts";
+import { createTelegramBusAwareApiRuntime } from "../lib/bus-api.ts";
+import { createTelegramApiClient, createTelegramBridgeApiRuntime, setTelegramApiHttpsFetchForTesting, TelegramApiAuthorityError } from "../lib/telegram-api.ts";
+import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
+import { createTelegramUpdateAdmissionLifecycleRuntime, createTelegramUpdateWorkerRuntime } from "../lib/updates.ts";
+import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } from "../lib/workspace-admission.ts";
+import { createTelegramLockRuntime, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction, withTelegramRuntimeStateTransaction } from "../lib/locks.ts";
 import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
 import { createTelegramFailureRunLog } from "../lib/logging.ts";
 
@@ -102,7 +108,7 @@ test(`Native polling retains journal authority across an unverifiable source gua
   const journalModule = artifact === "source" ? await import("../lib/journal.ts") : await import("../dist/lib/journal.js");
   const polling = artifact === "source" ? { runTelegramPollLoop } : await import("../dist/lib/polling.js");
   const lag = artifact === "source" ? await import("../lib/loop-lag.ts") : await import("../dist/lib/loop-lag.js");
-  const dir = fs.mkdtempSync(join(tmpdir(), "pt-poll-guard-")), path = join(dir, "journal.json"), guard = join(dir, "runtime", "journals.transaction");
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-poll-guard-")), path = join(dir, "journal.json"), guard = join(dir, "runtime", "journals.mutex.sqlite");
   const serialize = journalModule.createTelegramJournalSourceSerialization(() => guard);
   const journal = journalModule.createTelegramUpdateJournalStore({ path, withSourceSerialization: serialize,
     botIdentity: journalModule.createTelegramUpdateJournalBotIdentity({ botToken: "123:offline-polling-observation", botId: 77 }) });
@@ -110,7 +116,9 @@ test(`Native polling retains journal authority across an unverifiable source gua
   try {
     journal.appendBatch([{ update_id: 1, message: { text: "already accepted" } }], 1);
     const original = journal.read(), originalBytes = fs.readFileSync(path, "utf8");
-    fs.mkdirSync(guard, { mode: 0o700 }); fs.writeFileSync(join(guard, "owner.fixture.json"), "", { mode: 0o600 });
+    const alias = join(dir, "linked-source-mutex");
+    fs.linkSync(guard, alias);
+    const inode = fs.lstatSync(guard).ino;
     const waits = lag.readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
     h.deps.getAcceptedThroughUpdateId = () => journal.read().acceptedThroughUpdateId;
     h.deps.getJournalEntryCount = () => journal.read().entries.length;
@@ -119,18 +127,19 @@ test(`Native polling retains journal authority across an unverifiable source gua
     h.deps.sleep = async delay => {
       retries++; assert.equal(retries, 1); assert.equal(delay, 1000);
       assert.equal(signals, 0); assert.equal(h.errors.length, 1);
-      assert.ok(h.errors[0] instanceof Error); assert.equal(h.errors[0].name, "TelegramFileTransactionGuardError");
+      assert.ok(h.errors[0] instanceof Error); assert.equal(h.errors[0].name, "TelegramPrivateFileError");
       assert.deepEqual(journal.read(), original); assert.equal(fs.readFileSync(path, "utf8"), originalBytes);
-      assert.equal(fs.readFileSync(join(guard, "owner.fixture.json"), "utf8"), "");
+      assert.equal(fs.lstatSync(guard).ino, inode);
+      assert.equal(fs.lstatSync(alias).ino, inode);
       assert.equal(lag.readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0, waits);
       // This fixture is the sole writer: simulate a separately authorized repair, never automatic cleanup.
-      fs.rmSync(guard, { recursive: true });
+      fs.unlinkSync(alias);
     };
     await polling.runTelegramPollLoop(h.deps);
     assert.equal(retries, 1); assert.equal(signals, 1);
     assert.equal(journal.read().acceptedThroughUpdateId, 2);
     assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [1, 2]);
-    assert.deepEqual(journal.read().entries[0], original.entries[0]); assert.equal(fs.existsSync(guard), false);
+    assert.deepEqual(journal.read().entries[0], original.entries[0]); assert.equal(fs.lstatSync(guard).ino, inode);
   } finally { h.controller.abort(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -546,7 +555,108 @@ test("Polling cursor cutover never removes config authority when journal publica
     }),
     /journal publication failed/u,
   );
+  await assert.rejects(cutOverTelegramPollingCursor({
+    getLegacyCursor: () => 5, readJournal: () => ({ entries: [] }),
+    publishJournalCursor: async () => {}, removeLegacyCursor() { removeCalls++; },
+  }), /not confirmed/);
   assert.equal(removeCalls, 0);
+});
+
+for (const fault of ["none", "binding", "pending", "cancel", "release", "lost", "disk", "token", "profile", "existing", "early-disk", "early-token", "queued-before", "queued-after", "source-busy", "family-busy"] as const)
+test(`Legacy cursor transfer pins the journal through confirmed config cleanup (${fault})`, async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-legacy-")), path = join(dir, "inbox.work.json"), configPath = join(dir, "telegram.json");
+  const botToken = "123:test", botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
+  const disk = { profiles: { work: { botToken, lastUpdateId: 5 }, default: { botToken: "456:other", lastUpdateId: 90 } } };
+  fs.writeFileSync(configPath, JSON.stringify(disk), { mode: 0o600 });
+  const config = createTelegramConfigStore({ agentDir: dir, configPath });
+  const registry = Journal.createTelegramUpdateJournalReferenceRegistry({ maxActive: 1 });
+  const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity, profileName: "work" });
+  let pending = true, selected = path, cleanup = 0, publications = 0;
+  const phases: string[] = [], releaseErrors: unknown[] = [];
+  let queued: Promise<void> | undefined;
+  try {
+    await config.load();
+    assert.ok(config.activateProfile("work"));
+    peer.appendBatch([{ update_id: 7 }], fault === "existing" ? 8 : undefined);
+    const { admission } = delayedWorkspaceAdmission(dir, phase => {
+      assert.deepEqual(registry.list(), [{ referenceClass: "polling-cursor", recoveryKey }]);
+      assert.equal(fs.existsSync(`${configPath}.transaction`), false);
+      assert.equal(config.getLegacyPollingCursor(), 5);
+      phases.push(phase);
+      if (phase === "acquire") {
+        if (fault === "binding") selected = join(dir, "foreign.work.json");
+        if (fault === "pending") peer.appendBatch([{ update_id: 9 }]);
+        if (fault === "cancel") pending = false;
+        if (fault === "early-disk" || fault === "early-token") {
+          if (fault === "early-disk") disk.profiles.work.lastUpdateId = 12;
+          else disk.profiles.work.botToken = "789:changed";
+          fs.writeFileSync(configPath, JSON.stringify(disk));
+        }
+      } else if (fault === "release") pending = false;
+    }, "work", botToken);
+    const resolve = Journal.createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => "work",
+      getBotToken: () => botToken, getBotId: () => 123, getJournalPath: () => selected, getWorkspaceAdmission: () => admission,
+      withSourceSerialization(run, mode) {
+        assert.equal(mode, "try");
+        assert.ok(fs.existsSync(`${configPath}.transaction`));
+        if (fault === "source-busy") {
+          const attempt = tryTelegramSqliteTransaction(join(dir, "runtime", "journals.mutex.sqlite"), run);
+          assert.ok(attempt.acquired);
+          return attempt.result;
+        }
+        if (fault === "family-busy") return Journal.withTelegramJournalFamilyTransaction(path, run);
+        const result = run();
+        publications++;
+        if (fault === "lost") throw new Error("lost cursor ACK");
+        return result;
+      } });
+    const recoveryKey = resolve()!.recoveryKey, profile = config.captureConnectionScope();
+    const cursor = config.captureLegacyPollingCursor(5);
+    const operation = Journal.withTelegramResolvedUpdateJournalReference({ registry, resolveBinding: resolve, referenceClass: "polling-cursor",
+      operation(binding) {
+        return cutOverTelegramPollingCursor({ getLegacyCursor: config.getLegacyPollingCursor,
+          ...Journal.captureTelegramLegacyCursorTransfer(binding, resolve, () => pending && profile(), () => pending, cursor.withCursor, error => releaseErrors.push(error)),
+          removeLegacyCursor(confirm) {
+            cleanup++;
+            const persist = () => config.persist({ ...config.get(), botUsername: "queued" });
+            if (fault === "queued-before") queued = persist();
+            const removal = cursor.remove(() => {
+              assert.equal(registry.list()[0]?.recoveryKey, recoveryKey);
+              confirm();
+            });
+            if (fault === "queued-after") queued = persist();
+            if (fault === "profile") { config.activateProfile("default"); config.activateProfile("work"); }
+            if (fault === "disk") disk.profiles.work.lastUpdateId = 12;
+            if (fault === "token") disk.profiles.work.botToken = "789:changed";
+            disk.profiles.default.lastUpdateId = 91;
+            fs.writeFileSync(configPath, JSON.stringify(disk));
+            return removal;
+          },
+        });
+      },
+    })!;
+    const success = fault === "none" || fault === "existing" || fault === "queued-after";
+    if (success) await operation;
+    else if (fault.endsWith("-busy")) await assert.rejects(operation,
+      error => error instanceof Journal.TelegramUpdateJournalError && error.cause instanceof TelegramFileTransactionBusyError);
+    else await assert.rejects(operation);
+    await queued;
+    assert.deepEqual(registry.list(), []);
+    assert.deepEqual(releaseErrors, []);
+    assert.deepEqual(admission.read().leases, []);
+    assert.deepEqual(phases, fault === "existing" ? [] : fault === "cancel" ? ["acquire"] : ["acquire", "release"]);
+    const published = !["existing", "binding", "pending", "cancel", "early-disk", "early-token", "source-busy", "family-busy"].includes(fault);
+    assert.equal(publications, Number(published));
+    assert.equal(cleanup, Number(success || ["disk", "token", "profile", "queued-before"].includes(fault)));
+    assert.equal(peer.readPollingCursor(), fault === "existing" ? 8 : published ? 7 : undefined);
+    assert.deepEqual(peer.read().entries.map(entry => entry.updateId), fault === "pending" ? [7, 9] : [7]);
+    assert.equal(config.getLegacyPollingCursor(), success ? undefined : 5);
+    const saved = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    assert.equal(saved.profiles.work.lastUpdateId, success ? undefined : disk.profiles.work.lastUpdateId);
+    assert.equal(saved.profiles.work.botToken, disk.profiles.work.botToken);
+    if (fault.startsWith("queued-")) assert.equal(saved.profiles.work.botUsername, "queued");
+    assert.equal(saved.profiles.default.lastUpdateId, disk.profiles.default.lastUpdateId);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("Polling batch admission journals one latest cursor before worker signal", async () => {
@@ -697,7 +807,7 @@ test("Poll loop stops on one low batch, preserves custody, and guards restart be
   const open = (journalPath: string) => Journal.createTelegramUpdateJournalStore({
     path: journalPath,
     botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:abc", botId: 77 }),
-    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.lock")),
+    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.mutex.sqlite")),
   });
   try {
     const owner = (instanceId: string, pid: number) => createTelegramLockRuntime({
@@ -2690,6 +2800,88 @@ test("Only a durable empty-probe receipt retires offset 1 across restart", async
   }
 });
 
+for (const fault of ["clear", "epoch", "binding", "posted", "missing", "wrong", "unreadable", "resume", "full", "webhook", "unlink-lost"] as const)
+test(`Empty head probe keeps exact journal custody through confirmation (${fault})`, async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-head-")), path = join(dir, "inbox.json");
+  const registry = Journal.createTelegramUpdateJournalReferenceRegistry({ maxActive: 1 });
+  const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture" });
+  const store = Journal.createTelegramUpdateJournalStore({ path, botIdentity });
+  const h = firstObservationHarness();
+  const stop = { savedCursor: 20, first: 7, last: 8, count: 2 };
+  const binding = { runtimeKey: "active", recoveryKey: "original", journal: store };
+  let current = true, live = binding, probes = 0, completions = 0, webhooks = 0, ordinary = 0;
+  const observed: string[] = [];
+  const hold = fault === "full" ? registry.acquire({ referenceClass: "polling-cursor", recoveryKey: "other" }) : undefined;
+  try {
+    store.appendBatch([], 20);
+    store.recordLowCursorStop({ ...stop, isCurrent: () => true });
+    if (fault === "resume") {
+      let checks = 0;
+      assert.throws(() => store.completeEmptyProbe(stop, 0, () => ++checks < 3));
+      assert.deepEqual(store.read().emptyProbeStop, stop);
+    }
+    const revision = store.read().revision ?? 0;
+    h.deps.onFirstUpdateBatch = undefined;
+    h.deps.getPollingSnapshot = () => {
+      const file = store.read();
+      if (webhooks && fault === "webhook") delete file.emptyProbeStop;
+      return file;
+    };
+    h.deps.getAcceptedThroughUpdateId = store.readPollingCursor;
+    h.deps.readLowCursorStop = store.readLowCursorStop;
+    h.deps.captureProbeScope = () => ({ runtimeKey: binding.runtimeKey, recoveryKey: binding.recoveryKey,
+      current: () => current, clearanceRevision: () => store.read().revision ?? 0,
+      withEmptyProbe: async run => registry.withReference({ referenceClass: "polling-cursor", recoveryKey: binding.recoveryKey }, () => run({
+        current: () => live === binding,
+        readLowCursorStop() {
+          if (completions && fault === "unreadable") throw new Error("stop unavailable");
+          return store.readLowCursorStop();
+        },
+        readCursorSource() {
+          const file = store.read();
+          if (completions && fault === "missing") delete file.emptyProbeStop;
+          if (completions && fault === "wrong") file.emptyProbeStop = { ...stop, savedCursor: 21 };
+          return file;
+        },
+        completeEmptyProbe(expected, rev, check) {
+          completions++;
+          observed.push(...registry.list().map(entry => entry.recoveryKey));
+          store.completeEmptyProbe(expected, rev, check);
+          if (fault === "unlink-lost") throw new Error("lost unlink acknowledgement");
+        },
+      })),
+    });
+    h.deps.getUpdatesRequestBudgetMs = () => {
+      if (fault === "epoch") queueMicrotask(() => { current = false; });
+      if (fault === "binding") queueMicrotask(() => { live = { ...binding, recoveryKey: "foreign" }; });
+      return 1000;
+    };
+    h.deps.getUpdates = async (body, _signal, assertAuthority) => {
+      if (body.limit !== 1) { ordinary++; throw new DOMException("end", "AbortError"); }
+      probes++;
+      observed.push(...registry.list().map(entry => entry.recoveryKey));
+      if (fault === "posted") {
+        current = false;
+        assertAuthority?.();
+        observed.push("unguarded-response");
+      }
+      return [];
+    };
+    h.deps.deleteWebhook = async () => { webhooks++; };
+    const ok = fault === "clear" || fault === "resume";
+    if (ok) await h.run(); else await assert.rejects(h.run(), TelegramPollingLowCursorStopError);
+    const completed = ok || ["missing", "wrong", "unreadable", "webhook", "unlink-lost"].includes(fault);
+    assert.equal(probes, ["epoch", "binding", "resume", "full"].includes(fault) ? 0 : 1);
+    assert.equal(completions, Number(completed));
+    assert.deepEqual(observed, Array(probes + completions).fill("original"));
+    assert.deepEqual([webhooks, ordinary], ok ? [1, 1] : fault === "webhook" ? [1, 0] : [0, 0]);
+    assert.equal(registry.list().length, Number(!!hold));
+    assert.deepEqual(store.readLowCursorStop(), completed ? undefined : stop);
+    assert.equal(store.read().revision ?? 0, revision + Number(completed && fault !== "resume"));
+    assert.deepEqual(store.read().emptyProbeStop, completed ? stop : undefined);
+  } finally { hold?.(); h.controller.abort(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("A refused legacy probe never clears the stop or starts normal polling", async () => {
   for (const reason of ["nonempty", "lost", "stale", "revision", "zero"]) {
     const h = firstObservationHarness();
@@ -2700,7 +2892,12 @@ test("A refused legacy probe never clears the stop or starts normal polling", as
     h.deps.captureProbeScope = () => ({ runtimeKey: "active", recoveryKey: "binding",
       current: () => !(reason === "stale" && requests.length),
       clearanceRevision: () => reason === "revision" ? requests.length : 0,
-      completeEmptyProbe: () => { h.events.push("clear"); } });
+      withEmptyProbe: run => run({
+        current: () => true,
+        readCursorSource: () => ({ acceptedThroughUpdateId: reason === "zero" ? 0 : 20, entries: [] }),
+        readLowCursorStop: h.deps.readLowCursorStop!,
+        completeEmptyProbe: () => { h.events.push("clear"); },
+      }) });
     h.deps.deleteWebhook = async () => { h.events.push("webhook"); };
     h.deps.getUpdates = async request => {
       requests.push(request.offset);
@@ -2732,12 +2929,425 @@ test("Legacy stop preflight distinguishes clearance from replay authority before
   }
 });
 
+for (const fault of ["none", "acquire", "release", "cursor", "replace", "corrupt", "uncertain", "transient", "first-read"] as const)
+test(`Ordinary polling prepares committed input before readers across State waits (${fault})`, { timeout: 5000 }, async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-ordinary-"));
+  const path = join(dir, "inbox.json"), botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:test" });
+  const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity });
+  peer.appendBatch([], 1);
+  const events: string[] = [], state = createTelegramPollingControllerState();
+  const wire = [{ update_id: 2, text: "original" }, { update_id: 3, text: "filtered" }];
+  let current = true, refs = 0, calls = 0;
+  let attempts = 0, busy = 0, publicationStarted = false, retries = 0, failedReads = 0;
+  let captured = false, controllerFailures = 0;
+  const transient = fault === "transient" || fault === "first-read";
+  const onWait = (phase: "acquire" | "release") => {
+    events.push(phase);
+    assert.equal(refs, 2);
+    if (fault === phase) current = false;
+    if (phase === "acquire") {
+      wire[0]!.text = "changed";
+      if (fault === "cursor") peer.appendBatch([], 2);
+      if (fault === "corrupt") fs.writeFileSync(path, "{");
+      if (fault === "replace") void lifecycle.onTransportChanged("next");
+    }
+  };
+  const admission = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "state.json"), stateProfile: "default",
+    profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "default", botToken: "123:test" }),
+    owner: { processId: process.pid, processBirthId: `${process.pid}:poll` }, getProcessLiveness: () => "alive",
+    stateTransaction(candidate, run, options) {
+      const attempt = ++attempts;
+      if (attempt !== 1 && attempt !== 3) return withTelegramRuntimeStateTransaction(candidate, run, options);
+      assert.equal(options?.attempts, 1);
+      return withTelegramRuntimeStateTransaction(candidate, () => {
+        try { return withTelegramRuntimeStateTransaction(candidate, run, options); }
+        catch (error) {
+          if (error instanceof TelegramFileTransactionBusyError) busy++;
+          queueMicrotask(() => onWait(attempt === 1 ? "acquire" : "release"));
+          throw error;
+        }
+      });
+    } });
+  const store = Journal.createTelegramUpdateJournalStore({ path, botIdentity, workspaceAdmission: admission,
+    withSourceSerialization(run) {
+      const value = run();
+      if (publicationStarted && fault === "uncertain") throw new Error("lost publication acknowledgement");
+      return value;
+    },
+    onPublicationBoundary(stage) {
+      if (stage !== "after-write-before-rename") return;
+      publicationStarted = true;
+      queueMicrotask(() => events.push(`reader:${peer.readPollingCursor()}`));
+    } });
+  const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+    resolveBinding() {
+      if (captured && transient && calls === (fault === "first-read" ? 0 : 1) && failedReads === 0) {
+        failedReads++;
+        throw new Error("temporary binding read failure");
+      }
+      return { journal: store, runtimeKey: "same", recoveryKey: "same" };
+    },
+    acquireSourceReference() { refs++; return () => { refs--; }; },
+    createWorker: journal => createTelegramUpdateWorkerRuntime({ journal, hasAuthority: () => false,
+      executeUpdate: () => assert.fail("unexpected execution") }),
+  });
+  const assembly = createTelegramDurablePollingRuntimeAssembly<typeof wire[number], string>({
+    state, getConfig: () => ({ botToken: "123:test" }), hasBotToken: () => true, deleteWebhook: async () => {},
+    async getUpdates() {
+      if (++calls === 1 || (fault === "transient" && calls === 2)) return wire;
+      throw new DOMException("stop", "AbortError");
+    },
+    filterEphemeralUpdates: batch => batch.slice(0, 1),
+    prepareUpdateBatch: batch => events.push(`prepare:${batch.map(update => update.text).join()}:${peer.readPollingCursor()}`),
+    journal: {
+      capturePollingAppend(check) {
+        captured = true;
+        return lifecycle.capturePollingAppend(() => current && check());
+      },
+      appendBatch: () => assert.fail("not bootstrap or cutover"),
+      getPollingSnapshot: store.read, getAcceptedThroughUpdateId: store.readPollingCursor,
+      readLowCursorStop: store.readLowCursorStop, recordLowCursorStop: store.recordLowCursorStop,
+      getEntryCount: () => store.read().entries.length, getBootstrapEntryCount: () => 0,
+      signalWorker: () => events.push("signal"), onSessionStart: lifecycle.onSessionStart,
+    },
+    recordRuntimeEvent(_category, _error, details) { if (details?.phase === "controller") controllerFailures++; },
+    sleep: async () => { if (++retries > 1 || !transient) throw new Error("unexpected retry"); }, stopTypingLoop() {}, updateStatus() {},
+  });
+  try {
+    await assembly.admission.start(TEST_CONTEXT);
+    await state.pollingPromise;
+    const signaled = fault === "none" || transient;
+    assert.equal(calls, fault === "transient" ? 3 : signaled ? 2 : 1);
+    assert.equal(controllerFailures, ["cursor", "corrupt", "uncertain"].includes(fault) ? 1 : 0);
+    assert.equal(busy, fault === "replace" ? 1 : 2);
+    const committed = signaled || fault === "release" || fault === "uncertain";
+    assert.deepEqual(events, ["acquire", ...(committed && fault !== "uncertain" ? ["prepare:original:3"] : []),
+      ...(committed ? ["reader:3"] : []), ...(fault === "replace" ? [] : ["release"]), ...(signaled ? ["signal"] : [])]);
+    assert.equal(retries, transient ? 1 : 0);
+    assert.equal(refs, 1);
+    assert.deepEqual(admission.read().leases, []);
+    if (fault === "corrupt") { assert.equal(fs.readFileSync(path, "utf8"), "{"); return; }
+    const file = peer.read();
+    assert.equal(file.acceptedThroughUpdateId, committed ? 3 : fault === "cursor" ? 2 : 1);
+    assert.deepEqual(file.entries.map(entry => entry.update.text), committed ? ["original"] : []);
+    if (committed) assert.deepEqual(file.pollingBatch?.map(entry => entry.updateId), [2, 3]);
+  } finally { await assembly.admission.stop(); await lifecycle.onSessionShutdown(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const fault of ["unavailable", "replaced-during-wait", "replacement", "binding", "microtask", "issuance", "healthy"] as const)
+test(`Ordinary polling distinguishes owner evidence before the next request (${fault})`, { timeout: 5000 }, async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-owner-")), statePath = join(dir, "state.json");
+  const path = join(dir, "inbox.json"), ctx = { cwd: dir };
+  const lock = createTelegramLockRuntime({ statePath, instanceId: "original", createJournalPath: () => path });
+  const acquired = lock.acquire(ctx);
+  assert.ok(acquired.ok);
+  const admission = createTelegramWorkspaceAdmissionLedger({ path: statePath, stateProfile: "default",
+    profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "default", botToken: "123:test" }),
+    owner: { processId: process.pid, processBirthId: `${process.pid}:poll` }, getProcessLiveness: () => "alive" });
+  let token = "123:test", waits = 0, signals = 0;
+  const unavailable = fault === "unavailable" || fault === "replaced-during-wait";
+  const replace = () => {
+    const peer = createTelegramLockRuntime({ statePath, instanceId: "peer", pid: process.pid + 1, isProcessAlive: () => true });
+    assert.ok(peer.acquire(ctx, { force: true, expectedOwner: acquired.lock }).ok);
+  };
+  const resolveBinding = Journal.createTelegramUpdateJournalRuntimeBindingResolver({
+    getProfileName: () => "default", getBotToken: () => token, getBotId: () => 123,
+    getJournalPath: () => lock.getJournalPath()!, getWorkspaceAdmission: () => admission,
+    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite")),
+  });
+  const store = resolveBinding()!.journal;
+  store.appendBatch([], 1);
+  const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({ resolveBinding,
+    createWorker: journal => createTelegramUpdateWorkerRuntime({ journal, hasAuthority: () => false,
+      executeUpdate: () => assert.fail("unexpected execution") }),
+  });
+  const renew = () => {
+    lock.release();
+    assert.ok(lock.acquire(ctx).ok);
+    assert.notEqual(lock.getOwnedLeaderEpoch(), acquired.lock.leaderEpoch);
+  };
+  const state = createTelegramPollingControllerState(), offsets: unknown[] = [];
+  const assembly = createTelegramDurablePollingRuntimeAssembly<{ update_id: number }, typeof ctx>({
+    state, getConfig: () => ({ botToken: "123:test" }), hasBotToken: () => true, deleteWebhook: async () => {},
+    getUpdatesRequestBudgetMs() {
+      if (fault === "microtask") queueMicrotask(renew);
+      return 1000;
+    },
+    async getUpdates(request, _signal, assertAuthority) {
+      if (fault === "issuance") {
+        renew();
+        assertAuthority?.();
+      }
+      offsets.push(request.offset);
+      if (offsets.length === 1) {
+        if (unavailable) {
+          fs.renameSync(statePath, `${statePath}.held`);
+          fs.mkdirSync(statePath);
+        }
+        if (fault === "binding") token = "456:other";
+        if (fault === "replacement") replace();
+      } else if (fault !== "unavailable" || offsets.length > 2) throw new DOMException("stop", "AbortError");
+      return [{ update_id: 2 }];
+    },
+    journal: {
+      capturePollingAppend(check) {
+        const owned = lock.capturePollingOwner({ get: () => ctx, getGeneration: () => 1, isCurrent: () => true });
+        return lifecycle.capturePollingAppend(() => check() && owned());
+      },
+      appendBatch: () => assert.fail("unexpected bootstrap"), getPollingSnapshot: store.read,
+      getAcceptedThroughUpdateId: store.readPollingCursor, readLowCursorStop: store.readLowCursorStop,
+      recordLowCursorStop: store.recordLowCursorStop, getEntryCount: () => 0, getBootstrapEntryCount: () => 0,
+      signalWorker() { signals++; }, onSessionStart: lifecycle.onSessionStart,
+    },
+    async sleep() {
+      if (++waits > 1 || !unavailable) throw new Error("unexpected retry");
+      assert.deepEqual(store.read().entries, []);
+      fs.rmdirSync(statePath);
+      fs.renameSync(`${statePath}.held`, statePath);
+      if (fault === "replaced-during-wait") replace();
+    }, stopTypingLoop() {}, updateStatus() {},
+  });
+  try {
+    await assembly.admission.start(ctx);
+    await state.pollingPromise;
+    const accepted = fault === "healthy" || fault === "unavailable";
+    const renewed = fault === "microtask" || fault === "issuance";
+    assert.deepEqual(offsets, renewed ? [] : fault === "unavailable" ? [2, 2, 3] : accepted ? [2, 3] : [2]);
+    if (renewed) assert.notEqual(lock.getOwnedLeaderEpoch(), acquired.lock.leaderEpoch);
+    assert.equal(signals, accepted ? 1 : 0);
+    assert.equal(store.readPollingCursor(), accepted ? 2 : 1);
+    assert.equal(waits, unavailable ? 1 : 0);
+    assert.equal(lock.owns(ctx), fault !== "replacement" && fault !== "replaced-during-wait");
+  } finally { await assembly.admission.stop(); await lifecycle.onSessionShutdown(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const fault of ["none", "empty", "pending", "cursor", "corrupt", "uncertain", "release", "epoch", "webhook", "invalid"] as const)
+test(`Initial sync preserves original empty custody across State admission (${fault})`, { timeout: 5000 }, async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-initial-")), path = join(dir, "inbox.json");
+  const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:test" });
+  const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity });
+  const offsets: unknown[] = [], phases: string[] = [], state = createTelegramPollingControllerState();
+  let current = true, epoch = 1, staged = 0, failures = 0, prepared = 0, signals = 0, legacy = 0;
+  const { admission } = delayedWorkspaceAdmission(dir, phase => {
+    phases.push(phase);
+    if (phase === "acquire") {
+      if (fault === "pending") peer.appendBatch([{ update_id: 4 }]);
+      if (fault === "cursor") peer.appendBatch([], 5);
+      if (fault === "corrupt") fs.writeFileSync(path, "{", { mode: 0o600 });
+    } else if (fault === "release") peer.appendBatch([{ update_id: 11 }], 11);
+  });
+  const store = Journal.createTelegramUpdateJournalStore({ path, botIdentity, workspaceAdmission: admission,
+    onPublicationBoundary(stage) { if (stage === "after-write-before-rename") staged++; },
+    withSourceSerialization(run) {
+      const result = run();
+      if (staged && fault === "uncertain") throw new Error("lost bootstrap acknowledgement");
+      return result;
+    } });
+  const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+    resolveBinding: () => ({ journal: store, runtimeKey: "initial", recoveryKey: "initial" }),
+    createWorker: journal => createTelegramUpdateWorkerRuntime({ journal, hasAuthority: () => false,
+      executeUpdate: () => assert.fail("unexpected execution") }),
+  });
+  const assembly = createTelegramDurablePollingRuntimeAssembly<{ update_id: number }, string>({
+    state, getConfig: () => ({ botToken: "123:test" }), hasBotToken: () => true,
+    async deleteWebhook() { if (fault === "webhook") epoch++; },
+    getUpdatesRequestBudgetMs() { if (fault === "epoch") queueMicrotask(() => { current = false; }); return 1000; },
+    async getUpdates(request, _signal, assertAuthority) {
+      offsets.push(request.offset);
+      if (offsets.length > 1) throw new DOMException("stop", "AbortError");
+      assertAuthority?.();
+      return fault === "empty" ? [] : [{ update_id: fault === "invalid" ? -1 : 10 }];
+    },
+    prepareUpdateBatch() { prepared++; },
+    journal: {
+      capturePollingAppend(check) {
+        const original = epoch;
+        return lifecycle.capturePollingAppend(() => current && epoch === original && check());
+      },
+      appendBatch() { legacy++; throw new Error("unexpected synchronous bootstrap"); },
+      getPollingSnapshot: store.read, getAcceptedThroughUpdateId: store.readPollingCursor,
+      readLowCursorStop: store.readLowCursorStop, recordLowCursorStop: store.recordLowCursorStop,
+      getEntryCount: () => store.read().entries.length, getBootstrapEntryCount: () => 0,
+      signalWorker() { signals++; }, onSessionStart: lifecycle.onSessionStart,
+    },
+    recordRuntimeEvent(_category, _error, details) { if (details?.phase === "controller") failures++; },
+    sleep: async () => { throw new Error("unexpected retry"); }, stopTypingLoop() {}, updateStatus() {},
+  });
+  try {
+    await assembly.admission.start(TEST_CONTEXT);
+    await state.pollingPromise;
+    const stale = fault === "epoch" || fault === "webhook";
+    assert.deepEqual(offsets, fault === "none" ? [-1, 11] : fault === "empty" ? [-1, undefined] : stale ? [] : [-1]);
+    assert.deepEqual([legacy, prepared, signals], [0, 0, 0]);
+    assert.deepEqual(phases, stale || fault === "invalid" ? [] : ["acquire", "release"]);
+    assert.deepEqual(admission.read().leases, []);
+    assert.equal(staged, ["none", "uncertain", "release"].includes(fault) ? 1 : 0);
+    assert.equal(failures, stale || fault === "none" || fault === "empty" ? 0 : 1);
+    if (fault === "corrupt") { assert.equal(fs.readFileSync(path, "utf8"), "{"); return; }
+    const cold = peer.read();
+    assert.equal(cold.acceptedThroughUpdateId, fault === "cursor" ? 5 : fault === "release" ? 11 : staged ? 10 : undefined);
+    assert.deepEqual(cold.entries.map(entry => entry.updateId), fault === "pending" ? [4] : fault === "release" ? [11] : []);
+    assert.equal(cold.pollingBatch, undefined);
+  } finally { await assembly.admission.stop(); await lifecycle.onSessionShutdown(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const fault of ["before", "after", "unavailable", "transport", "network", "healthy"] as const)
+test(`Native initial sync never reissues or falls through on lost evidence (${fault})`, { timeout: 5000 }, async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-initial-http-")), path = join(dir, "inbox.json");
+  const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:test" });
+  const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity });
+  const { admission } = delayedWorkspaceAdmission(dir, () => {});
+  const journal = Journal.createTelegramUpdateJournalStore({ path, botIdentity, workspaceAdmission: admission });
+  let unavailable = false, attempts = 0, requests = 0, sleeps = 0, failures = 0;
+  const issued: boolean[] = [];
+  const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+    resolveBinding() {
+      if (unavailable) { unavailable = false; throw new Error("transient post-issue evidence loss"); }
+      return { journal, runtimeKey: "initial", recoveryKey: "initial" };
+    },
+    createWorker: source => createTelegramUpdateWorkerRuntime({ journal: source, hasAuthority: () => false,
+      executeUpdate: () => assert.fail("unexpected execution") }),
+  });
+  const previous = globalThis.fetch;
+  globalThis.fetch = async () => {
+    requests++;
+    if (fault === "after") peer.appendBatch([{ update_id: 4 }]);
+    if (fault === "unavailable") unavailable = true;
+    if (fault === "network") throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+    if (fault === "transport") return new Response(JSON.stringify({ ok: false, error_code: 503, description: "fixture" }), { status: 503 });
+    return new Response(JSON.stringify({ ok: true, result: [{ update_id: 10 }] }));
+  };
+  const restore = setTelegramApiHttpsFetchForTesting(globalThis.fetch);
+  const client = createTelegramApiClient(() => "123:test");
+  const directRuntime = createTelegramBridgeApiRuntime({ client: { ...client, call(method, body, options) {
+    if (fault === "before") peer.appendBatch([{ update_id: 4 }]);
+    return client.call(method, body, { ...options, async sleep() { sleeps++; } });
+  } }, tempDir: dir, maxFileSizeBytes: 1, tempFileMaxAgeMs: 1, recordRuntimeEvent() {} });
+  const api = createTelegramBusAwareApiRuntime({ directRuntime, ownsDirect: () => true,
+    callFollowerApi: async () => assert.fail("unexpected forwarding") });
+  const state = createTelegramPollingControllerState();
+  const assembly = createTelegramDurablePollingRuntimeAssembly<{ update_id: number }, string>({
+    state, getConfig: () => ({ botToken: "123:test" }), hasBotToken: () => true, deleteWebhook: async () => {},
+    async getUpdates(body, signal, guard) {
+      if (++attempts > 1) throw new DOMException("stop", "AbortError");
+      assert.deepEqual(body, { offset: -1, limit: 1, timeout: 0 });
+      try { return await api.getUpdates(body, signal, guard); }
+      catch (error) { if (error instanceof TelegramApiAuthorityError) issued.push(error.requestIssued); throw error; }
+    },
+    journal: {
+      capturePollingAppend: lifecycle.capturePollingAppend, appendBatch: () => assert.fail("unexpected sync publication"),
+      getPollingSnapshot: journal.read, getAcceptedThroughUpdateId: journal.readPollingCursor,
+      readLowCursorStop: journal.readLowCursorStop, recordLowCursorStop: journal.recordLowCursorStop,
+      getEntryCount: () => journal.read().entries.length, getBootstrapEntryCount: () => 0,
+      signalWorker: () => assert.fail("history must not wake worker"), onSessionStart: lifecycle.onSessionStart,
+    },
+    recordRuntimeEvent(_category, _error, details) { if (details?.phase === "controller") failures++; },
+    sleep: async () => { sleeps++; }, stopTypingLoop() {}, updateStatus() {},
+  });
+  try {
+    await assembly.admission.start(TEST_CONTEXT);
+    await state.pollingPromise;
+    assert.deepEqual(issued, fault === "before" ? [false] : fault === "after" || fault === "unavailable" ? [true] : []);
+    assert.equal(requests, fault === "before" ? 0 : 1);
+    assert.equal(attempts, fault === "healthy" ? 2 : 1);
+    assert.equal(sleeps, 0);
+    assert.equal(failures, fault === "healthy" ? 0 : 1);
+    assert.equal(peer.readPollingCursor(), fault === "healthy" ? 10 : undefined);
+    assert.deepEqual(peer.read().entries.map(entry => entry.updateId), fault === "before" || fault === "after" ? [4] : []);
+    assert.deepEqual(admission.read().leases, []);
+  } finally {
+    restore(); globalThis.fetch = previous;
+    await assembly.admission.stop(); await lifecycle.onSessionShutdown(); fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const fault of ["none", "clearance", "revision", "packet", "authority", "release", "lost", "binding", "payload"] as const)
+test(`Disjoint cutover revalidates the original packet after State wait (${fault})`, { timeout: 5000 }, async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "pt-disjoint-")), path = join(dir, "inbox.json");
+  const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:test" });
+  const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity });
+  const previous = [{ updateId: 100, sourceSha256: "a".repeat(64) }];
+  peer.appendBatch([], 100, undefined, previous);
+  const wire = [{ update_id: 7, text: "original" }, { update_id: 8, text: "filtered" }];
+  const events: string[] = [], offsets: unknown[] = [], state = createTelegramPollingControllerState();
+  let current = true, clear = true, staged = 0, retries = 0, stops = 0;
+  const { admission } = delayedWorkspaceAdmission(dir, phase => {
+    events.push(phase);
+    if (phase === "acquire") {
+      wire[0]!.text = "changed";
+      if (fault === "clearance") clear = false;
+      if (fault === "authority") current = false;
+      if (fault === "revision") peer.appendBatch([], 101, undefined, [{ updateId: 101, sourceSha256: "b".repeat(64) }]);
+      if (fault === "packet") {
+        const file = JSON.parse(fs.readFileSync(path, "utf8"));
+        file.pollingBatch[0].sourceSha256 = "c".repeat(64);
+        fs.writeFileSync(path, JSON.stringify(file));
+      }
+    } else if (fault === "release") current = false;
+  });
+  const store = Journal.createTelegramUpdateJournalStore({ path, botIdentity, workspaceAdmission: admission,
+    onPublicationBoundary(stage) {
+      if (stage !== "after-write-before-rename") return;
+      staged++;
+      queueMicrotask(() => events.push(`reader:${peer.readPollingCursor()}`));
+    },
+    withSourceSerialization(run) {
+      const result = run();
+      if (staged && fault === "lost") throw new Error("lost cutover ACK");
+      return result;
+    } });
+  const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+    resolveBinding: () => ({ journal: store, runtimeKey: "active", recoveryKey: "binding" }),
+    createWorker: journal => createTelegramUpdateWorkerRuntime({ journal, hasAuthority: () => false,
+      executeUpdate: () => assert.fail("unexpected execution") }),
+  });
+  const assembly = createTelegramDurablePollingRuntimeAssembly<typeof wire[number], string>({
+    state, getConfig: () => ({ botToken: "123:test" }), hasBotToken: () => true, deleteWebhook: async () => {},
+    captureProbeScope: () => ({ runtimeKey: "active", recoveryKey: fault === "binding" ? "foreign" : "binding",
+      current: () => current, clearanceRevision() {
+        assert.equal(withTelegramRuntimeStateTransaction(join(dir, "admission-state.json"), () => true, { attempts: 1 }), true,
+          "Clearance observation runs outside the State admission phase");
+        return clear ? peer.read().revision ?? 0 : undefined;
+      } }),
+    async getUpdates(request) {
+      offsets.push(request.offset);
+      if (offsets.length > 1) throw new DOMException("stop", "AbortError");
+      return wire;
+    },
+    filterEphemeralUpdates: batch => fault === "payload" ? [{ ...batch[0]!, text: "substituted" }] : batch.slice(0, 1),
+    prepareUpdateBatch: batch => events.push(`prepare:${batch.map(update => update.text).join()}`),
+    journal: {
+      capturePollingAppend: lifecycle.capturePollingAppend, appendBatch: () => assert.fail("unexpected synchronous cutover"),
+      getPollingSnapshot: store.read, getAcceptedThroughUpdateId: store.readPollingCursor,
+      readLowCursorStop: store.readLowCursorStop, recordLowCursorStop(input) { stops++; return store.recordLowCursorStop(input); },
+      getEntryCount: () => 0, getBootstrapEntryCount: () => 0, signalWorker: () => events.push("signal"),
+      onSessionStart: lifecycle.onSessionStart,
+    },
+    sleep: async () => { retries++; throw new Error("unexpected retry"); }, stopTypingLoop() {}, updateStatus() {},
+  });
+  try {
+    await assembly.admission.start(TEST_CONTEXT);
+    await state.pollingPromise;
+    const committed = fault === "none" || fault === "lost" || fault === "release";
+    assert.deepEqual(offsets, fault === "none" ? [undefined, 9] : [undefined]);
+    assert.deepEqual([stops, retries, staged], [0, 0, Number(committed)]);
+    assert.deepEqual(events, fault === "binding" || fault === "payload" ? [] : ["acquire", ...(committed && fault !== "lost" ? ["prepare:original"] : []),
+      ...(committed ? ["reader:8"] : []), "release", ...(fault === "none" ? ["signal"] : [])]);
+    assert.deepEqual(admission.read().leases, []);
+    const cold = peer.read();
+    assert.equal(cold.acceptedThroughUpdateId, committed ? 8 : fault === "revision" ? 101 : 100);
+    assert.deepEqual(cold.entries.map(entry => entry.update.text), committed ? ["original"] : []);
+    if (committed) assert.deepEqual(cold.pollingBatch?.map(entry => entry.updateId), [7, 8]);
+    if (fault === "packet") assert.equal(cold.pollingBatch?.[0]?.sourceSha256, "c".repeat(64));
+  } finally { await assembly.admission.stop(); await lifecycle.onSessionShutdown(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("Disjoint probe uses the durable filter, cutover CAS, preparation and worker in order", async () => {
   const dir = fs.mkdtempSync(join(tmpdir(), "pt-classic-probe-"));
   const path = join(dir, "journal.json");
   const open = () => Journal.createTelegramUpdateJournalStore({ path,
     botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture", botId: 99 }),
-    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.lock")),
+    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.mutex.sqlite")),
   });
   const store = open();
   const events: string[] = [];

@@ -208,12 +208,14 @@ export function createTelegramSelectedMenuTextApi(deps: {
   registrationGeneration: string;
   target: { chatId: number; threadId: number };
   assertAuthority: () => void;
+  /** Optional bounded recipient proof for the validated result only, never for issuance. */
+  assertResultAuthority?: () => void | Promise<void>;
   deliver(
     effect: TelegramBusSelectedMenuTextEffect,
     assertAuthority: () => void,
   ): Promise<TelegramBusSelectedMenuDeliveryObservation>;
 }): Pick<TelegramBridgeApiRuntime, "sendMessage" | "editMessageText"> {
-  const { operationId, registrationGeneration, assertAuthority, deliver } =
+  const { operationId, registrationGeneration, assertAuthority, assertResultAuthority, deliver } =
       deps,
     target = { ...deps.target };
   if (
@@ -301,20 +303,29 @@ export function createTelegramSelectedMenuTextApi(deps: {
       assertCurrent();
       issued = true;
       const observed = await deliver.call(deps, effect, assertAuthority);
-      assertCurrent();
+      // When supplied, the result proof owns the post-return check under its State observation.
+      if (!assertResultAuthority) assertCurrent();
+      const messageId = observed.messageId;
       if (
         observed.operationId !== operationId ||
         observed.registrationGeneration !== registrationGeneration ||
         observed.effect !== effect.kind ||
         observed.recipient.target.chatId !== target.chatId ||
         observed.recipient.target.threadId !== target.threadId ||
-        !Number.isSafeInteger(observed.messageId) ||
-        observed.messageId <= 0 ||
-        (effect.kind === "edit-text" && observed.messageId !== effect.messageId)
+        !Number.isSafeInteger(messageId) ||
+        messageId <= 0 ||
+        (effect.kind === "edit-text" && messageId !== effect.messageId)
       )
         throw new Error("Selected-menu transport result is unconfirmed.");
-      assertCurrent();
-      return observed.messageId;
+      if (assertResultAuthority) {
+        try {
+          const waiting = assertResultAuthority();
+          if (waiting) await waiting;
+        } catch {
+          throw new TelegramApiAuthorityError(true);
+        }
+      } else assertCurrent();
+      return messageId;
     } catch (error) {
       if (
         error instanceof TelegramApiAuthorityError ||
@@ -627,11 +638,16 @@ export function createTelegramBusAwareApiRuntime(
     getUpdates(
       body: Record<string, unknown>,
       signal?: AbortSignal,
+      assertAuthority?: () => void,
     ): Promise<TelegramUpdate[]> {
       if (!deps.ownsDirect()) return rejectTelegramDirectOwnership("getUpdates");
       let lost = false;
       return deps.directRuntime.getUpdates(body, signal, () => {
-        if (!lost && deps.ownsDirect()) return;
+        // Direct ownership can become true again under a newer epoch on this same client.
+        if (!lost && deps.ownsDirect()) {
+          assertAuthority?.();
+          return;
+        }
         lost = true;
         throw new Error("Telegram polling transport authority is unavailable.");
       });

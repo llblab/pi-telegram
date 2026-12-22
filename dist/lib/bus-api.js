@@ -133,7 +133,7 @@ function rejectTelegramDirectOwnership(method) {
 }
 /** Bound selected-menu projection only; no ordinary/raw API fallback and no activation during preparation. */
 export function createTelegramSelectedMenuTextApi(deps) {
-    const { operationId, registrationGeneration, assertAuthority, deliver } = deps, target = { ...deps.target };
+    const { operationId, registrationGeneration, assertAuthority, assertResultAuthority, deliver } = deps, target = { ...deps.target };
     if (typeof assertAuthority !== "function" ||
         typeof deliver !== "function" ||
         !operationId?.trim() ||
@@ -202,18 +202,32 @@ export function createTelegramSelectedMenuTextApi(deps) {
             assertCurrent();
             issued = true;
             const observed = await deliver.call(deps, effect, assertAuthority);
-            assertCurrent();
+            // When supplied, the result proof owns the post-return check under its State observation.
+            if (!assertResultAuthority)
+                assertCurrent();
+            const messageId = observed.messageId;
             if (observed.operationId !== operationId ||
                 observed.registrationGeneration !== registrationGeneration ||
                 observed.effect !== effect.kind ||
                 observed.recipient.target.chatId !== target.chatId ||
                 observed.recipient.target.threadId !== target.threadId ||
-                !Number.isSafeInteger(observed.messageId) ||
-                observed.messageId <= 0 ||
-                (effect.kind === "edit-text" && observed.messageId !== effect.messageId))
+                !Number.isSafeInteger(messageId) ||
+                messageId <= 0 ||
+                (effect.kind === "edit-text" && messageId !== effect.messageId))
                 throw new Error("Selected-menu transport result is unconfirmed.");
-            assertCurrent();
-            return observed.messageId;
+            if (assertResultAuthority) {
+                try {
+                    const waiting = assertResultAuthority();
+                    if (waiting)
+                        await waiting;
+                }
+                catch {
+                    throw new TelegramApiAuthorityError(true);
+                }
+            }
+            else
+                assertCurrent();
+            return messageId;
         }
         catch (error) {
             if (error instanceof TelegramApiAuthorityError ||
@@ -540,13 +554,16 @@ export function createTelegramBusAwareApiRuntime(deps) {
                 ? deps.directRuntime.deleteWebhook(signal)
                 : rejectTelegramDirectOwnership("deleteWebhook");
         },
-        getUpdates(body, signal) {
+        getUpdates(body, signal, assertAuthority) {
             if (!deps.ownsDirect())
                 return rejectTelegramDirectOwnership("getUpdates");
             let lost = false;
             return deps.directRuntime.getUpdates(body, signal, () => {
-                if (!lost && deps.ownsDirect())
+                // Direct ownership can become true again under a newer epoch on this same client.
+                if (!lost && deps.ownsDirect()) {
+                    assertAuthority?.();
                     return;
+                }
                 lost = true;
                 throw new Error("Telegram polling transport authority is unavailable.");
             });
