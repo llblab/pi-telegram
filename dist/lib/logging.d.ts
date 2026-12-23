@@ -46,32 +46,28 @@ interface TelegramRuntimeJsonlEvent {
     details?: Record<string, unknown>;
 }
 interface TelegramRuntimeJsonlLogOptions {
-    path?: TelegramLogPathInput;
-    previousPath?: TelegramLogPathInput;
+    path: TelegramLogPathInput;
+    previousPath: TelegramLogPathInput;
+    getProfileName: () => string | undefined;
+    captureAuthority: () => (() => boolean) | undefined;
+    isStorageReady?: () => boolean;
     maxBytes?: number;
     getNowMs?: () => number;
     canReset?: () => boolean;
     commitReset?: (commit: () => void) => boolean;
-    /** Explicit shared-file protocol; profile-labelled scope reset is an append, never truncation. */
-    sharedProfiles?: {
-        getProfileName: () => string | undefined;
-        captureAuthority: () => (() => boolean) | undefined;
-    };
 }
 interface TelegramRuntimeJsonlLog {
-    getPath: () => string;
     reset: (reason: string, scope?: Record<string, unknown>) => void;
     resetIfScopeChanged: (scopeKey: string, reason: string, scope?: Record<string, unknown>) => void;
     record: (event: TelegramRuntimeJsonlEvent) => void;
 }
-export declare function getTelegramRuntimeLogPath(agentDir?: string, profileName?: string): string;
-export declare function getTelegramPreviousRuntimeLogPath(agentDir?: string, profileName?: string): string;
-export declare function createTelegramRuntimeJsonlLog(options?: TelegramRuntimeJsonlLogOptions): TelegramRuntimeJsonlLog;
+export declare function createTelegramRuntimeJsonlLog(options: TelegramRuntimeJsonlLogOptions): TelegramRuntimeJsonlLog;
 interface TelegramRuntimeDiagnosticsStatusPorts<TContext> {
     instanceId: string;
     updateStatus(ctx: TContext, error?: string): void;
     getStatusState(): Status.TelegramBridgeStatusLineState;
-    persistSnapshot(snapshot: ReturnType<typeof Status.createTelegramStatusSnapshot>): Promise<void>;
+    getStatusLines(options?: Status.TelegramBridgeStatusLineOptions): string[];
+    persistSnapshot(snapshot: ReturnType<typeof Status.createTelegramStatusSnapshot>, isCurrent: () => boolean): Promise<void>;
     session?: {
         get(): TContext | undefined;
         getGeneration(): number;
@@ -98,7 +94,7 @@ interface TelegramRuntimeDiagnosticsRuntime<TContext> {
     scheduleSnapshotPersist(): void;
 }
 export declare function createTelegramRuntimeDiagnosticsRuntime<TContext>(options?: {
-    sharedFile?: boolean;
+    isStorageReady?: () => boolean;
     snapshotTimer?: Pick<Parameters<typeof Status.createTelegramRuntimeDiagnosticsSnapshotScheduler>[0], "setTimer" | "clearTimer">;
 }): TelegramRuntimeDiagnosticsRuntime<TContext>;
 export {};

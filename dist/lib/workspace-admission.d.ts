@@ -5,7 +5,7 @@
  * Excludes journal/API operations, retirement policy, and binding persistence
  */
 import { type PathLike } from "node:fs";
-import { type TelegramRuntimeStateTransaction } from "./locks.ts";
+import { readTelegramRuntimeState, type TelegramRuntimeStateTransaction } from "./locks.ts";
 import { type TelegramProcessLiveness } from "./process-identity.ts";
 import { type TelegramTarget } from "./target.ts";
 export interface TelegramWorkspaceAdmissionOwner {
@@ -147,7 +147,7 @@ interface TelegramWorkspaceAdmissionLedgerSnapshot {
 type TelegramWorkspaceAdmissionPublicationBoundary = "before-write" | "after-write-before-rename";
 interface TelegramWorkspaceAdmissionLedgerOptions {
     path: string;
-    /** Explicit logical section identity for the consolidated root; absent means the standalone ledger adapter. */
+    /** Exact State section identity. Only direct fixture callers omit it to use a standalone file. */
     stateProfile?: string;
     stateTransaction?: TelegramRuntimeStateTransaction;
     profileKey: string;
@@ -165,7 +165,14 @@ export declare class TelegramWorkspaceAdmissionError extends Error {
     readonly code: "invalid-input" | "invalid-state" | "state-unavailable" | "authority-changed" | "admission-blocked" | "publication-unknown";
     constructor(code: TelegramWorkspaceAdmissionError["code"], message: string, options?: ErrorOptions);
 }
+type AdmissionPorts = Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission">;
+declare const admissionPhase: unique symbol;
+type AdmissionPhase = (run: (ports: AdmissionPorts) => void) => void | Promise<void>;
+type FenceSettlement = Pick<TelegramWorkspaceAdmissionLedger, "confirmThreadCleanupAbsence" | "releaseUnissuedThreadCleanupFence" | "completeThreadCleanupFence" | "releaseUnissuedRetirementFence" | "completeReleasedSlot" | "completeRetirementFence" | "completeRejectedRetirementFence">;
+export declare function settleTelegramWorkspaceFence<K extends keyof FenceSettlement>(ledger: Pick<TelegramWorkspaceAdmissionLedger, K | "settlementPhase">, method: K, expected: TelegramWorkspaceRetirementFence, isCurrent: () => boolean): Promise<ReturnType<FenceSettlement[K]>>;
 export interface TelegramWorkspaceAdmissionLedger {
+    settlementPhase?: (isCurrent: () => boolean, apply: (ports: FenceSettlement) => void) => void | Promise<void>;
+    [admissionPhase]?: AdmissionPhase;
     getProfileKey: () => string;
     getOwner: () => TelegramWorkspaceAdmissionOwner;
     listReservedSlots: () => string[];
@@ -181,7 +188,7 @@ export interface TelegramWorkspaceAdmissionLedger {
         threadId: number;
     }) => {
         kind: "acquired";
-        release: () => void;
+        release: () => void | Promise<void>;
     } | Extract<TelegramWorkspaceAdmissionAcquireResult, {
         kind: "blocked";
     }>;
@@ -228,6 +235,7 @@ export interface TelegramWorkspaceAdmissionLedger {
         leaderEpoch: number | string;
         cleanupRequestedAtMs: number;
     }) => TelegramWorkspaceRetirementFenceAcquireResult;
+    acquireFenceWhenCurrent?: (input: Parameters<TelegramWorkspaceAdmissionLedger["acquireRetirementFence" | "acquireThreadCleanupFence"]>[0], isCurrent: () => boolean) => Promise<TelegramWorkspaceRetirementFenceAcquireResult | undefined>;
     adoptRetirementFence: (expected: TelegramWorkspaceRetirementFence, replacement: {
         owner: TelegramWorkspaceAdmissionOwner;
         leaderEpoch: number | string;
@@ -251,6 +259,10 @@ export interface TelegramWorkspaceAdmissionLedger {
 export declare function resolveTelegramWorkspaceDestructiveFenceKind(fence: {
     destructiveKind?: TelegramWorkspaceDestructiveFenceKind;
 }): TelegramWorkspaceDestructiveFenceKind;
+export declare function assertTelegramConnectionAdmission(profiles: ReturnType<typeof readTelegramRuntimeState>["profiles"], affected: {
+    selected: string;
+    outgoing?: string;
+}, resetting?: boolean): void;
 /** Pure damage check for one consolidated admission section under its own stored profile key; throws when invalid. */
 export declare function assertTelegramConsolidatedAdmissionSection(value: unknown, stateProfile: string): void;
 export declare function createTelegramWorkspaceAdmissionOperationId(): string;
@@ -264,18 +276,12 @@ interface TelegramWorkspaceAdmissionRuntimeBinding {
 export declare function createTelegramWorkspaceAdmissionRuntimeBinding(input: {
     getProfileName: () => string | undefined;
     getBotToken: () => string | undefined;
+    getStatePath: () => string;
+    stateTransaction?: TelegramRuntimeStateTransaction;
     owner: TelegramWorkspaceAdmissionOwner;
     getNowMs?: () => number;
     getProcessLiveness?: (owner: TelegramWorkspaceAdmissionOwner) => TelegramProcessLiveness;
-} & ({
-    getPath: (profileName?: string) => string;
-    getStatePath?: never;
-    stateTransaction?: never;
-} | {
-    getStatePath: () => string;
-    getPath?: never;
-    stateTransaction?: TelegramRuntimeStateTransaction;
-})): TelegramWorkspaceAdmissionRuntimeBinding;
+}): TelegramWorkspaceAdmissionRuntimeBinding;
 /** Stable admission-scope identity used by leases and admission-gated journal operations. */
 export declare function getTelegramWorkspaceAdmissionScopeKey(scope: TelegramWorkspaceAdmissionScope): string;
 export declare function runWithTelegramWorkspaceAdmissions<T>(input: {
@@ -285,12 +291,20 @@ export declare function runWithTelegramWorkspaceAdmissions<T>(input: {
     scopes: readonly TelegramWorkspaceAdmissionScope[];
     operation: () => T;
 }): T;
+export declare function getTelegramWorkspaceAdmissionPhase(ledger: AdmissionPorts & {
+    [admissionPhase]?: AdmissionPhase;
+}): AdmissionPhase | undefined;
 export declare function runWithTelegramWorkspaceAdmissionsAsync<T>(input: {
-    ledger: Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission">;
+    ledger: AdmissionPorts & {
+        [admissionPhase]?: AdmissionPhase;
+        read?: TelegramWorkspaceAdmissionLedger["read"];
+    };
+    /** Opt into delayed acquisition only with an originating request fence. */
+    assertCurrent?: () => void;
     operationId: string;
     operationKind: string;
     scopes: readonly TelegramWorkspaceAdmissionScope[];
-    operation: () => Promise<T>;
+    operation: (assertLeasesCurrent?: () => void) => Promise<T>;
     onReleaseError?: (error: unknown) => void;
 }): Promise<T>;
 export declare function createTelegramWorkspaceAdmissionLedger(options: TelegramWorkspaceAdmissionLedgerOptions): TelegramWorkspaceAdmissionLedger;

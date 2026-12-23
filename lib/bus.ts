@@ -41,7 +41,6 @@ import {
   probeTelegramBusEndpoint,
   TELEGRAM_BUS_MAX_DIRECT_UNIX_ENDPOINT_BYTES,
   TelegramBusConnectionReadinessExpiredError,
-  type TelegramBusEndpointLayout,
   type TelegramBusTransportEventRecorder,
   type TelegramBusTransportRetryPolicy,
 } from "./bus-transport.ts";
@@ -88,14 +87,12 @@ interface TelegramBusProcessRuntime {
 
 export function createCurrentTelegramBusProcessRuntime(input: {
   getActiveProfileName: () => string | undefined;
-  endpointLayout?: TelegramBusEndpointLayout;
   pid?: number;
   parentPid?: number;
   createdAtMs?: number;
 }): TelegramBusProcessRuntime {
   return createTelegramBusProcessRuntime({
     getActiveProfileName: input.getActiveProfileName,
-    endpointLayout: input.endpointLayout,
     pid: input.pid ?? process.pid,
     parentPid: input.parentPid ?? process.ppid,
     createdAtMs: input.createdAtMs ?? Date.now(),
@@ -104,14 +101,12 @@ export function createCurrentTelegramBusProcessRuntime(input: {
 
 export function createTelegramBusProcessRuntime(input: {
   getActiveProfileName: () => string | undefined;
-  endpointLayout?: TelegramBusEndpointLayout;
   pid: number;
   parentPid: number;
   parentProcessIdentity?: string;
   createdAtMs: number;
 }): TelegramBusProcessRuntime {
-  const getActiveProfileName = input.getActiveProfileName,
-    endpointLayout = input.endpointLayout;
+  const getActiveProfileName = input.getActiveProfileName;
   const instanceId = `${input.pid}:${input.createdAtMs}`;
   const ownerPid = input.parentPid || input.pid;
   const manualFollowerOwnerId =
@@ -122,21 +117,8 @@ export function createTelegramBusProcessRuntime(input: {
     processId: input.pid,
     processBirthId: getTelegramProcessBirthIdentity(input.pid, instanceId),
     manualFollowerOwnerId,
-    getLeaderSocketPath: () =>
-      getTelegramBusSocketPath(
-        undefined,
-        undefined,
-        getActiveProfileName(),
-        endpointLayout,
-      ),
-    getFollowerSocketPath: () =>
-      getTelegramBusFollowerSocketPath(
-        instanceId,
-        undefined,
-        undefined,
-        getActiveProfileName(),
-        endpointLayout,
-      ),
+    getLeaderSocketPath: () => getTelegramBusSocketPath(undefined, undefined, getActiveProfileName()),
+    getFollowerSocketPath: () => getTelegramBusFollowerSocketPath(instanceId, undefined, undefined, getActiveProfileName()),
   };
 }
 
@@ -150,6 +132,8 @@ export const TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION =
   "durable-follower-admission-v1" as const;
 export const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF =
   "queue-handoff-v2" as const;
+/** Private exact-target lookup, independent of the ability to accept an offer. */
+export const TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET = "queue-target-v1" as const;
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
 export const TELEGRAM_BUS_CAPABILITY_QUEUE_STEER = "queue-steer-v1" as const;
 export const TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY = "explicit-connect-recovery-v1" as const;
@@ -578,14 +562,8 @@ export function getTelegramBusSocketPath(
   agentDir = resolveAgentDir(),
   platform = getPlatform(),
   profileName?: string,
-  layout?: TelegramBusEndpointLayout,
 ): string {
-  return getTelegramBusLeaderEndpoint({
-    agentDir,
-    platform,
-    profileName,
-    layout,
-  });
+  return getTelegramBusLeaderEndpoint({ agentDir, platform, profileName });
 }
 
 export function getTelegramBusFollowerSocketPath(
@@ -593,15 +571,8 @@ export function getTelegramBusFollowerSocketPath(
   agentDir = resolveAgentDir(),
   platform = getPlatform(),
   profileName?: string,
-  layout?: TelegramBusEndpointLayout,
 ): string {
-  return getTelegramBusFollowerEndpoint({
-    agentDir,
-    platform,
-    instanceId,
-    profileName,
-    layout,
-  });
+  return getTelegramBusFollowerEndpoint({ agentDir, platform, instanceId, profileName });
 }
 
 export interface TelegramBusInstanceRegistration {
@@ -628,10 +599,13 @@ export interface TelegramBusFollowerView extends TelegramBusInstanceRegistration
   lastHeartbeatMs: number;
 }
 
+// A target-discovery projection carries no liveness timestamps.
+type ComparableRegistration = Omit<TelegramBusInstanceRegistration, "connectedAtMs"> & { connectedAtMs?: number };
+
 /** Whether a live follower is still exactly the captured registration: identity, process, session, endpoint and negotiated protocol. */
 export function isSameTelegramBusFollowerRegistration(
-  live: TelegramBusInstanceRegistration,
-  captured: TelegramBusInstanceRegistration,
+  live: ComparableRegistration,
+  captured: ComparableRegistration,
 ): boolean {
   return (
     live.instanceId === captured.instanceId &&
@@ -1127,6 +1101,7 @@ export type TelegramBusEnvelope = (
     }
   | {
       kind: "leader.offerQueueHandoff";
+      recipientProof?: string;
       requestId: string;
       recipientInstanceId: string;
       recipientRegistrationGeneration: string;
@@ -1142,6 +1117,7 @@ export type TelegramBusEnvelope = (
     }
   | {
       kind: "follower.offerQueueHandoff";
+      routeProof?: string;
       requestId: string;
       instanceId: string;
       registrationGeneration: string;
@@ -1155,6 +1131,13 @@ export type TelegramBusEnvelope = (
       handoffToken: string;
       payload: TelegramQueueHandoffPayload;
       sentAtMs: number;
+    }
+  | {
+      kind: "follower.resolveQueueTarget";
+      requestId: string;
+      instanceId: string;
+      registrationGeneration: string;
+      target: TelegramTarget & { threadId: number };
     }
   | {
       kind: "follower.resolveAgentTarget";
@@ -1228,7 +1211,7 @@ export type TelegramBusFollowerQueueHandoffOffer = Omit<
 /** Leader-routed queue handoff offer as donors and leaders exchange it before envelope framing. */
 export type TelegramBusLeaderQueueHandoffOffer = Omit<
   Extract<TelegramBusEnvelope, { kind: "leader.offerQueueHandoff" }>,
-  "kind"
+  "kind" | "recipientProof"
 >;
 
 type TelegramBusEnvelopeTrafficClass =
@@ -1509,6 +1492,14 @@ export function parseTelegramBusEnvelope(
         "follower.offerQueueHandoff",
       );
       break;
+    case "follower.resolveQueueTarget": {
+      const target = parseQueueTarget(value.target);
+      if (target && nonempty(requestId, 512) && nonempty(value.instanceId, 256) &&
+          nonempty(value.registrationGeneration, 512) && nonempty(value.auth, 512) &&
+          Object.keys(value).every(key => ["kind", "requestId", "auth", "instanceId", "registrationGeneration", "target"].includes(key)))
+        envelope = { kind, requestId, instanceId: value.instanceId, registrationGeneration: value.registrationGeneration, target };
+      break;
+    }
     case "follower.resolveAgentTarget":
       envelope = parseResolveAgentTargetEnvelope(value, requestId);
       break;
@@ -1704,10 +1695,12 @@ interface TelegramBusLocalServerDeps {
     Promise<TelegramBusEnvelope | undefined> | TelegramBusEnvelope | undefined;
   recordTransportEvent?: TelegramBusTransportEventRecorder;
   beforeEndpointPublication?: () => Promise<void> | void;
-  commitEndpointPublication?: (commit: () => void) => boolean;
+  commitEndpointPublication?: (commit: () => void) => boolean | Promise<boolean>;
   requestLedgerMaxEntries?: number;
   /** Artifact-only gate, called before every lookup and again before releasing an ACK. */
   captureArtifactAuthority?: (envelope: Extract<TelegramBusEnvelope, { kind: "follower.callApi" }>) => (() => boolean) | undefined;
+  /** Seal the native response path without an ACK when the service loses authority. */
+  canRespond?: () => boolean;
   shouldDropResponse?: (
     request: TelegramBusEnvelope,
     response: TelegramBusEnvelope,
@@ -1742,6 +1735,8 @@ interface TelegramBusLocalClientOptions {
   /** Original registration-only budget. Never consulted after issuance or serialized. */
   connectionReadiness?: TelegramFollowerReadiness;
   assertAuthority?: () => void;
+  /** Selected menus only: check local identity on receipt; the caller owns the exact result's State proof. */
+  assertResponseAuthority?: () => void;
   onRequestIssued?: () => void;
   socketPath: string;
   envelope: TelegramBusEnvelope;
@@ -1855,11 +1850,13 @@ export function createTelegramBusForeignOwnedUpdateForwarder<
     query: TCallbackQuery;
     ownership: TelegramBusForwardOwnership;
     ctx: TContext;
+    assertAuthority?: () => void;
   }) => Promise<TelegramBusForeignUpdateSettlement>;
   forwardReaction: (input: {
     reactionUpdate: TReactionUpdate;
     ownership: TelegramBusForwardOwnership;
     ctx: TContext;
+    assertAuthority?: () => void;
   }) => Promise<TelegramBusForeignUpdateSettlement>;
   forwardMessage: (input: {
     message: TMessage;
@@ -1872,6 +1869,7 @@ export function createTelegramBusForeignOwnedUpdateForwarder<
     message: TMessage;
     ownership: TelegramBusForwardOwnership;
     ctx: TContext;
+    assertAuthority?: () => void;
   }) => Promise<TelegramBusForeignUpdateSettlement>;
 } {
   const getNowMs = deps.getNowMs ?? Date.now;
@@ -2137,14 +2135,14 @@ export function createTelegramBusForeignOwnedUpdateForwarder<
     return send(build(base, getNowMs()), ownership, assertAuthority);
   };
   return {
-    forwardCallback: ({ query, ownership }) =>
+    forwardCallback: ({ query, ownership, assertAuthority }) =>
       forward("leader.forwardCallback", query, ownership, (base, sentAtMs) => ({
         kind: "leader.forwardCallback",
         ...base,
         query,
         sentAtMs,
-      })),
-    forwardReaction: ({ reactionUpdate, ownership }) =>
+      }), assertAuthority),
+    forwardReaction: ({ reactionUpdate, ownership, assertAuthority }) =>
       forward(
         "leader.forwardReaction",
         reactionUpdate,
@@ -2155,6 +2153,7 @@ export function createTelegramBusForeignOwnedUpdateForwarder<
           reactionUpdate,
           sentAtMs,
         }),
+        assertAuthority,
       ),
     forwardMessage: ({ message, ownership, assertAuthority }) =>
       forward("leader.forwardMessage", message, ownership, (base, sentAtMs) => {
@@ -2170,7 +2169,7 @@ export function createTelegramBusForeignOwnedUpdateForwarder<
           sentAtMs,
         };
       }, assertAuthority),
-    forwardEditedMessage: ({ message, ownership }) =>
+    forwardEditedMessage: ({ message, ownership, assertAuthority }) =>
       forward(
         "leader.forwardEditedMessage",
         message,
@@ -2181,6 +2180,7 @@ export function createTelegramBusForeignOwnedUpdateForwarder<
           message,
           sentAtMs,
         }),
+        assertAuthority,
       ),
   };
 }
@@ -2836,7 +2836,7 @@ export function createTelegramBusLocalServer(
             await delayTelegramBusTransportRetry(25);
             assertStarting();
           }
-          const publish = (effect: () => void) => {
+          const publish = async (effect: () => void) => {
             assertStarting();
             let issued = false;
             const commit = () => {
@@ -2845,14 +2845,14 @@ export function createTelegramBusLocalServer(
               issued = true;
               effect();
             };
-            const accepted = ports.commit ? ports.commit(commit) : (commit(), true);
+            const accepted = ports.commit ? await ports.commit(commit) : (commit(), true);
             assertStarting();
             if (accepted !== true || !issued) throw new Error("Telegram bus endpoint publication lost transport ownership.");
           };
           if (usesWindowsPipe) {
             await ports.before?.();
             assertStarting();
-            publish(() => {});
+            await publish(() => {});
           }
           assertStarting();
           const startedPath = socketPath;
@@ -2866,7 +2866,7 @@ export function createTelegramBusLocalServer(
               buffer += chunk;
               const lines = buffer.split("\n");
               buffer = lines.pop() ?? "";
-              for (const line of lines) void handleTelegramBusSocketLine(line, socket, handleEnvelopeOnce, ports.record, startedPath, deps.shouldDropResponse);
+              for (const line of lines) void handleTelegramBusSocketLine(line, socket, handleEnvelopeOnce, ports.record, startedPath, deps.shouldDropResponse, deps.canRespond);
             });
             socket.on("close", () => { sockets.delete(socket); ownSockets.delete(socket); });
             socket.on("error", error => {
@@ -2890,7 +2890,7 @@ export function createTelegramBusLocalServer(
             symlinkSync(basename(listenPath), linkPath);
             await ports.before?.();
             assertStarting();
-            publish(() => renameSync(linkPath!, startedPath));
+            await publish(() => renameSync(linkPath!, startedPath));
           }
           assertStarting();
         } catch (error) {
@@ -3024,16 +3024,16 @@ function sendTelegramBusLocalEnvelopeOnce(
 ): Promise<TelegramBusEnvelope | undefined> {
   const timeoutMs = options.timeoutMs ?? 1000;
   return new Promise((resolve, reject) => {
-    const assertAuthority = options.assertAuthority, readiness = options.connectionReadiness;
+    const { assertAuthority, assertResponseAuthority, connectionReadiness: readiness } = options;
     let issued = false;
     const readRemaining = () => {
       const remaining = readiness!.remainingMs();
       if (!Number.isFinite(remaining) || remaining <= 0 || remaining > 2_147_483_647) throw new TelegramBusConnectionReadinessExpiredError();
       return remaining;
     };
-    const assertCurrent = (beforeWrite = false) => {
+    const assertCurrent = (beforeWrite = false, check = assertAuthority) => {
       try {
-        assertAuthority?.();
+        check?.();
       } catch (error) {
         // The caller's reason is a fixed condition label, never request or credential content.
         throw new TelegramBusLocalAuthorityError(
@@ -3116,7 +3116,7 @@ function sendTelegramBusLocalEnvelopeOnce(
       const line = buffer.slice(0, newlineIndex);
       try {
         const response = parseTelegramBusEnvelope(line);
-        assertCurrent();
+        assertCurrent(false, assertResponseAuthority ?? assertAuthority);
         settle(() => resolve(response));
       } catch (error) {
         settle(() => reject(error));
@@ -3138,6 +3138,8 @@ export async function sendTelegramBusLocalEnvelope(
   };
   if (readiness && (options.envelope.kind !== "follower.register" || !originalAuthority || !remainingMs || !wait))
     throw new Error("Connection readiness requires original registration authority.");
+  if (options.assertResponseAuthority && (options.envelope.kind !== "follower.deliverSelectedMenu" || !originalAuthority))
+    throw new Error("Separate response authority requires a guarded selected-menu request.");
   let requestIssued = false;
   const resolvedOptions = {
     ...options,
@@ -3509,9 +3511,16 @@ async function handleTelegramBusSocketLine(
     request: TelegramBusEnvelope,
     response: TelegramBusEnvelope,
   ) => boolean,
+  canRespond?: () => boolean,
 ): Promise<void> {
+  const closeIfSealed = () => {
+    if (canRespond?.() !== false) return false;
+    socket.end();
+    return true;
+  };
   const envelope = parseTelegramBusEnvelope(line);
   if (!envelope) {
+    if (closeIfSealed()) return;
     recordTransportEvent?.("server-invalid-envelope", {
       ...getTelegramBusEndpointDiagnostics(socketPath),
       byteLength: Buffer.byteLength(line),
@@ -3528,7 +3537,7 @@ async function handleTelegramBusSocketLine(
   }
   try {
     const response = await handleEnvelope(envelope);
-    if (response && !shouldDropResponse?.(envelope, response)) {
+    if (!closeIfSealed() && response && !shouldDropResponse?.(envelope, response)) {
       socket.write(encodeTelegramBusEnvelope(response));
     }
   } catch (error) {
@@ -3537,6 +3546,7 @@ async function handleTelegramBusSocketLine(
       ...getTelegramBusEnvelopeDiagnostics(envelope),
       ...classifyTelegramBusTransportError(error),
     });
+    if (closeIfSealed()) return;
     socket.write(
       encodeTelegramBusEnvelope(
         rejectTelegramBusRequest(
@@ -3752,14 +3762,18 @@ function parseQueueHandoffEnvelope(
     sentAtMs: value.sentAtMs,
   };
   if (kind === "leader.offerQueueHandoff") {
+    if (value.recipientProof !== undefined && !isQueueRouteProof(value.recipientProof)) return undefined;
     return typeof value.donorInstanceId === "string"
-      ? { kind, donorInstanceId: value.donorInstanceId, ...fields }
+      ? { kind, donorInstanceId: value.donorInstanceId, ...fields,
+          ...(value.recipientProof ? { recipientProof: value.recipientProof } : {}) }
       : undefined;
   }
+  if (value.routeProof !== undefined && !isQueueRouteProof(value.routeProof)) return undefined;
   return typeof value.instanceId === "string" &&
     typeof value.registrationGeneration === "string"
     ? {
         kind,
+        ...(value.routeProof ? { routeProof: value.routeProof } : {}),
         instanceId: value.instanceId,
         registrationGeneration: value.registrationGeneration,
         ...fields,
@@ -3853,6 +3867,36 @@ const positive = (input: unknown): input is number =>
   Number.isSafeInteger(input) && (input as number) > 0;
 const nonnegative = (input: unknown): input is number =>
   Number.isSafeInteger(input) && (input as number) >= 0;
+
+function parseQueueTarget(value: unknown) {
+  if (!isRecord(value) || Object.keys(value).length !== 2 || !positive(value.chatId) || !positive(value.threadId)) return undefined;
+  return { chatId: value.chatId, threadId: value.threadId };
+}
+
+/** A routing candidate, never a registration grant or a source path. */
+/** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
+export function telegramQueueRecipientProof(incarnation: string | undefined, token: string) {
+  if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation)) return undefined;
+  return createHash("sha256").update(JSON.stringify(["queue-recipient-v1", incarnation, token])).digest("hex");
+}
+
+function isQueueRouteProof(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+}
+
+export function parseTelegramBusQueueTarget(value: unknown) {
+  if (!isRecord(value) || Object.keys(value).length !== 10 || !isQueueRouteProof(value.routeProof)) return undefined;
+  const target = parseQueueTarget(value.target);
+  const protocol = parseTelegramBusProtocolIdentity(value.protocol);
+  if (!target || !protocol || protocol.protocolVersion !== TELEGRAM_BUS_PROTOCOL_VERSION ||
+      !hasTelegramBusCapability(protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF) ||
+      !nonempty(value.instanceId, 256) || !nonempty(value.registrationGeneration, 512) ||
+      !nonempty(value.profileKey, 512) || !nonempty(value.sessionId, 512) ||
+      !positive(value.pid) || !nonempty(value.processBirthId, 512) || !positive(value.sessionGeneration)) return undefined;
+  return { target, protocol, routeProof: value.routeProof, instanceId: value.instanceId, registrationGeneration: value.registrationGeneration,
+    profileKey: value.profileKey, sessionId: value.sessionId, pid: value.pid, processBirthId: value.processBirthId,
+    sessionGeneration: value.sessionGeneration };
+}
 
 /** Shared closed text-effect codec; parsing alone supplies no recipient or issuance authority. */
 export function parseTelegramBusSelectedMenuTextEffect(

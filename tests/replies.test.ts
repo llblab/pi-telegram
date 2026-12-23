@@ -225,6 +225,27 @@ test("Rendered reply fence refuses final success after ownership publication rev
   } finally { f.restore(); }
 });
 
+test("Selected-menu ownership proof cannot replace ordinary, edit, or multi-chunk checks", async () => {
+  for (const mode of ["foreign-authority", "plain", "edit", "multiple"] as const) {
+    let current = true, sent = 0, owned = 0;
+    const assertAuthority = () => { if (!current) throw new Error("Recorded owner lost authority"); };
+    const runtime = createTelegramRenderedMessageDeliveryRuntime({
+      renderTelegramMessage: () => mode === "multiple" ? [{ text: "first" }, { text: "second" }] : [{ text: "menu" }],
+      async sendMessage() { sent++; return { message_id: 1 }; },
+      async editMessage() { sent++; },
+      sendRichMessage: async () => assert.fail("Not a rich send"),
+      recordOwnership() { owned++; current = false; },
+    }, { assertAuthority, publishOwnership: () => assert.fail(`Unscoped publication: ${mode}`) });
+    const options = { target: { chatId: 7, threadId: 42 },
+      assertAuthority: mode === "foreign-authority" ? () => assertAuthority() : assertAuthority };
+    const issued = mode === "plain" ? runtime.sendTextReply(7, undefined, "text", options) :
+      mode === "edit" ? runtime.editInteractiveMessage(7, 1, "menu", "html", {}, options) :
+        runtime.sendInteractiveMessage(7, "menu", "html", {}, options);
+    await assert.rejects(issued, { name: "TelegramApiAuthorityError", requestIssued: true }, mode);
+    assert.deepEqual({ sent, owned }, { sent: 1, owned: 1 }, mode);
+  }
+});
+
 for (const issued of [false, true]) {
   test(`Rendered reply fence ${issued ? "retains issued" : "releases unissued"} reply anchor after authority refusal`, async () => {
     const target = { chatId: 7, threadId: 42 };

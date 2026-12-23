@@ -12,16 +12,46 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  VALIDATION_RUNS: repos/${{ github.repository }}/actions/workflows/validate.yml/runs?event=push&branch=main&head_sha=${{ github.sha }}&per_page=2
+
 jobs:
+  evidence:
+    name: Wait for main validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      route: ${{ steps.select.outputs.route }}
+      proof: ${{ steps.select.outputs.proof }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Wait for the exact main push or select a full tag matrix
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/release-validation.mjs select
+
   validate:
+    needs: evidence
+    if: needs.evidence.outputs.route == 'matrix'
     permissions:
       contents: read
     uses: ./.github/workflows/validate.yml
 
   publish:
-    needs: validate
+    needs: [evidence, validate]
+    if: >-
+      ${{ !cancelled() && needs.evidence.result == 'success' &&
+          ((needs.evidence.outputs.route == 'reuse' && needs.validate.result == 'skipped') ||
+           (needs.evidence.outputs.route == 'matrix' && needs.validate.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
       id-token: write
     steps:
@@ -85,6 +115,13 @@ jobs:
           writeFileSync("release-title.txt", `${title}\n`);
           writeFileSync("release-notes.md", `${notes}\n`);
           NODE
+      # A publish-only rerun inherits outputs from earlier jobs, not their freshness.
+      - name: Confirm the same successful main attempt
+        if: needs.evidence.outputs.route == 'reuse'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_PROOF: ${{ needs.evidence.outputs.proof }}
+        run: node .github/release-validation.mjs confirm
       - name: Verify npm supports Trusted Publisher
         run: |
           node --input-type=module <<'NODE'
@@ -104,6 +141,8 @@ jobs:
       - name: Install exact dependencies
         timeout-minutes: 5
         run: npm ci --timing
+      - name: Refresh dependency audit before publication
+        run: npm run audit
       - name: Resolve npm publication state
         id: npm-state
         env:

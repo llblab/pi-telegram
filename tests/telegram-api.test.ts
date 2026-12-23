@@ -64,6 +64,7 @@ import {
 } from "../lib/telegram-api.ts";
 import { isTelegramTopicTargetStaleError } from "../lib/threads.ts";
 import { createTelegramWorkspaceAdmissionLedger } from "../lib/workspace-admission.ts";
+import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
 import { createTelegramAssistantPreviewRuntime } from "../lib/preview.ts";
 import { createTelegramBusAwareApiRuntime } from "../lib/bus-api.ts";
 import { createGuestMarkdownReplyEditor } from "../lib/replies.ts";
@@ -337,6 +338,67 @@ test("API Workspace admission scope is exact, chat-wide, or conservatively profi
     { kind: "profile" },
   );
   assert.equal(getTelegramApiWorkspaceAdmissionScope({ timeout: 30 }), undefined);
+});
+
+test("Uncaptured API admission refuses busy State without delayed issuance", async t => {
+  const { withTelegramRuntimeStateTransaction } = await import("../lib/locks.ts");
+  const { readTelegramSyncBlockTotals } = await import("../lib/loop-lag.ts");
+  const dir = await mkdtemp(join(tmpdir(), "api-state-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { admission } = delayedWorkspaceAdmission(dir, () => {}, "default", "123:test", () => false);
+  const issued: unknown[] = [];
+  const client = createTelegramApiWorkspaceAdmissionClient({
+    async call<T>(_method: string, body: Record<string, unknown>) { issued.push(body.text); return true as T; },
+    async callMultipart() { throw new Error("Unexpected multipart"); }, async downloadFile() { return ""; }, async answerCallbackQuery() {},
+  }, () => admission, { captureAuthority: () => undefined });
+  const send = (text: string) => client.call("sendMessage", { chat_id: 7, message_thread_id: 42, text });
+  const waits = () => readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
+  const before = waits();
+  await assert.rejects(withTelegramRuntimeStateTransaction(join(dir, "admission-state.json"), () => send("busy")), /State SQLite mutex is busy/);
+  assert.equal(waits(), before);
+  assert.deepEqual(issued, []);
+  await send("fresh");
+  assert.deepEqual(issued, ["fresh"]);
+  assert.deepEqual(admission.read().leases, []);
+});
+
+for (const kind of ["json", "multipart", "bytes"] as const)
+test(`Delayed API admission preserves ${kind} request and settlement`, async () => {
+  for (const loss of ["none", "acquire", "release", "failure", "no-owner"] as const) {
+    const dir = await mkdtemp(join(tmpdir(), "pt-api-wait-"));
+    try {
+      let current = true, calls = 0;
+      const fields = { chat_id: "7", message_thread_id: "42", caption: "original" };
+      const bytes = new Uint8Array([1]);
+      const delayed = delayedWorkspaceAdmission(dir, phase => {
+        if (phase === loss) current = false;
+        fields.message_thread_id = "99"; fields.caption = "changed"; bytes[0] = 2;
+      });
+      const issue = async <T>(body: Record<string, unknown>, payload?: Uint8Array) => {
+        calls++;
+        assert.deepEqual(body, { chat_id: "7", message_thread_id: "42", caption: "original" });
+        if (kind === "bytes") assert.equal(payload?.[0], 1);
+        assert.deepEqual(delayed.admission.read().leases[0]?.scope, { kind: "target", target: { chatId: 7, threadId: 42 } });
+        if (loss === "failure") throw new Error("unknown result");
+        return true as T;
+      };
+      const client = createTelegramApiWorkspaceAdmissionClient({
+        call: (_, body) => issue(body), callMultipart: (_, body) => issue(body),
+        callArtifactBytes: (body, data) => issue(body, data),
+        async downloadFile() { return ""; }, async answerCallbackQuery() {},
+      }, delayed.admission, { captureAuthority: () => loss === "no-owner" ? undefined : () => current });
+      const request = kind === "json" ? client.call("sendMessage", fields) : kind === "multipart"
+        ? client.callMultipart("sendDocument", fields, "document", "fixture", "fixture")
+        : client.callArtifactBytes!(fields, bytes, "fixture", {});
+      if (loss === "no-owner") await assert.rejects(request, /held lifecycle State/);
+      else if (loss === "acquire") await assert.rejects(request, /authority is unavailable/);
+      else if (loss === "failure") await assert.rejects(request, /unknown result/);
+      else assert.equal(await request, true);
+      assert.equal(calls, loss === "acquire" || loss === "no-owner" ? 0 : 1);
+      assert.equal(delayed.attempts(), loss === "no-owner" ? 1 : calls ? 4 : 2);
+      assert.deepEqual(delayed.admission.read().leases, []);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }
 });
 
 test("JSON and multipart API calls hold exact Workspace admission through settlement", async () => {
@@ -1747,6 +1809,51 @@ for (const mode of ["synchronous", "deferred", "duplicate"] as const) {
       assert.throws(savedIssue, { name: "TelegramApiAuthorityError" });
       assert.equal(calls, mode === "deferred" ? 0 : 1);
     } finally { restoreFetch(); restoreEnv(); }
+  });
+}
+
+for (const loss of ["none", "before-content", "after-content"] as const) {
+  test(`Transport issuance fences both file requests (${loss})`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pt-api-file-epoch-"));
+    const requests: string[] = [];
+    let guardActive = false, guardCount = 0, current = true;
+    const api = createDefaultTelegramBridgeApiRuntime({
+      getBotToken: () => "123:synthetic", tempDir: dir, recordRuntimeEvent() {},
+      requestAuthority: {
+        assertAuthority() { assert.ok(current); },
+        withRequestIssuance(issue) {
+          guardCount++;
+          if (guardCount === 2 && loss === "before-content") throw new Error("epoch replaced");
+          assert.ok(!guardActive);
+          guardActive = true;
+          try { return issue(); } finally { guardActive = false; }
+        },
+      },
+    });
+    const restoreFetch = setTestFetch(async input => {
+      assert.ok(guardActive, "native requests must be inside the issuance scope");
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/getFile")) {
+        requests.push("metadata");
+        return createApiJsonResponse({ file_path: "files/item", file_size: 4 });
+      }
+      assert.ok(path.endsWith("/files/item"));
+      requests.push("content");
+      await Promise.resolve();
+      assert.ok(!guardActive, "the issuance scope must not cover the response");
+      if (loss === "after-content") current = false;
+      return new Response("data");
+    });
+    try {
+      const file = api.downloadFile("fixture", "target.bin");
+      if (loss === "none") assert.equal(await readFile(await file, "utf8"), "data");
+      else {
+        await assert.rejects(file, { name: "TelegramApiAuthorityError", requestIssued: loss === "after-content" });
+        assert.deepEqual(await readdir(dir), []);
+      }
+      assert.equal(guardCount, 2);
+      assert.deepEqual(requests, loss === "before-content" ? ["metadata"] : ["metadata", "content"]);
+    } finally { restoreFetch(); await rm(dir, { force: true, recursive: true }); }
   });
 }
 

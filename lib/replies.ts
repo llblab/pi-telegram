@@ -298,6 +298,13 @@ export function buildTelegramReplyTransport<TReplyMarkup>(
   };
 }
 
+type TelegramSelectedMenuOwnershipPublication = {
+  assertAuthority: () => void;
+  publishOwnership: (
+    receipt: Parameters<TelegramReplyOwnershipRecorder["record"]>[0],
+  ) => void | Promise<void>;
+};
+
 export async function sendTelegramRenderedChunks<TReplyMarkup>(
   chatId: number,
   chunks: TelegramRenderedChunk[],
@@ -305,6 +312,7 @@ export async function sendTelegramRenderedChunks<TReplyMarkup>(
   options?: TelegramUiReplyTargetOptions & {
     replyMarkup?: TReplyMarkup;
   },
+  selectedMenu?: TelegramSelectedMenuOwnershipPublication,
 ): Promise<number | undefined> {
   return sendTelegramChunkSequence(
     chatId,
@@ -322,6 +330,7 @@ export async function sendTelegramRenderedChunks<TReplyMarkup>(
         },
         callOptions,
       ),
+    selectedMenu,
   );
 }
 
@@ -345,11 +354,15 @@ async function sendTelegramChunkSequence<TChunk, TReplyMarkup>(
     },
     callOptions: TelegramApiUiAuthorityOptions | undefined,
   ) => Promise<TelegramSentMessage>,
+  selectedMenu?: TelegramSelectedMenuOwnershipPublication,
 ): Promise<number | undefined> {
   const authorityOptions = captureTelegramUiAuthorityOptions(options);
   const target = options?.target && { ...options.target },
     assertAuthority = getTelegramUiAuthorityAssertion(authorityOptions),
     replyMarkup = options?.replyMarkup;
+  const publishSelectedOwnership = chunks.length === 1 && selectedMenu && authorityOptions?.assertAuthority === selectedMenu.assertAuthority
+    ? selectedMenu.publishOwnership
+    : undefined;
   assertTelegramInlineKeyboardCallbackData(replyMarkup);
   let lastMessageId: number | undefined;
   for (const [index, chunk] of chunks.entries()) {
@@ -368,14 +381,21 @@ async function sendTelegramChunkSequence<TChunk, TReplyMarkup>(
           },
           authorityOptions,
         );
-        assertTelegramApiCallAuthority(assertAuthority, true);
+        // The exact selected publisher uses its bounded canonical proof before and after ownership publication.
+        if (!publishSelectedOwnership) assertTelegramApiCallAuthority(assertAuthority, true);
         return sent;
       },
     );
-    assertTelegramApiCallAuthority(assertAuthority, true);
-    lastMessageId = sent.message_id;
-    recordOwnership?.({ chatId, messageId: sent.message_id, target });
-    assertTelegramApiCallAuthority(assertAuthority, true);
+    if (publishSelectedOwnership) {
+      lastMessageId = sent.message_id;
+      const waiting = publishSelectedOwnership({ chatId, messageId: lastMessageId, target });
+      if (waiting) await waiting;
+    } else {
+      assertTelegramApiCallAuthority(assertAuthority, true);
+      lastMessageId = sent.message_id;
+      recordOwnership?.({ chatId, messageId: lastMessageId, target });
+      assertTelegramApiCallAuthority(assertAuthority, true);
+    }
   }
   return lastMessageId;
 }
@@ -922,12 +942,14 @@ export interface TelegramRenderedMessageDeliveryRuntimeDeps<
 
 export function createTelegramRenderedMessageDeliveryRuntime<TReplyMarkup>(
   deps: TelegramRenderedMessageDeliveryRuntimeDeps<TReplyMarkup>,
+  selectedMenu?: TelegramSelectedMenuOwnershipPublication,
 ): TelegramRenderedMessageDeliveryRuntime<TReplyMarkup> {
-  const replyTransport = buildTelegramReplyTransport({
+  const ports = {
     recordOwnership: deps.recordOwnership,
     sendMessage: deps.sendMessage,
     editMessage: deps.editMessage,
-  });
+  };
+  const replyTransport = buildTelegramReplyTransport(ports);
   return {
     replyTransport,
     ...createTelegramRenderedMessageRuntime({
@@ -938,12 +960,14 @@ export function createTelegramRenderedMessageDeliveryRuntime<TReplyMarkup>(
       recordOwnership: deps.recordOwnership,
       getAssistantRenderingMode: deps.getAssistantRenderingMode,
       sendRichMessage: deps.sendRichMessage,
-    }),
+    }, selectedMenu && ((chatId, chunks, options) =>
+      sendTelegramRenderedChunks(chatId, chunks, ports, options, selectedMenu))),
   };
 }
 
 export function createTelegramRenderedMessageRuntime<TReplyMarkup>(
   deps: TelegramRenderedMessageRuntimeDeps<TReplyMarkup>,
+  sendInteractiveChunks?: TelegramReplyTransport<TReplyMarkup>["sendRenderedChunks"],
 ): TelegramRenderedMessageRuntime<TReplyMarkup> {
   const runtime: TelegramRenderedMessageRuntime<TReplyMarkup> = {
     sendTextReply: async (chatId, replyToMessageId, text, options) => {
@@ -1151,16 +1175,16 @@ export function createTelegramRenderedMessageRuntime<TReplyMarkup>(
         ...options,
         target: options?.target && { ...options.target },
       };
-      return deps.replyTransport.sendRenderedChunks(
-        chatId,
-        deps.renderTelegramMessage(text, { mode }),
-        {
-          replyMarkup,
-          target: options?.target,
-          replyToMessageId: options?.replyToMessageId,
-          ...captureTelegramUiAuthorityOptions(options),
-        },
-      );
+      const chunks = deps.renderTelegramMessage(text, { mode });
+      const delivery = {
+        replyMarkup,
+        target: options.target,
+        replyToMessageId: options.replyToMessageId,
+        ...captureTelegramUiAuthorityOptions(options),
+      };
+      return sendInteractiveChunks
+        ? sendInteractiveChunks(chatId, chunks, delivery)
+        : deps.replyTransport.sendRenderedChunks(chatId, chunks, delivery);
     },
     sendSectionRichMessage: (chatId, message, options) =>
       sendTelegramNativeRichMessage(

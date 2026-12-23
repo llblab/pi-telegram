@@ -299,6 +299,7 @@ export interface TelegramStatusRuntimeDeps<TContext extends TelegramStatusRuntim
     statusKey?: string;
     getStatusBarState: (ctx: TContext, error?: string) => TelegramStatusBarState;
     getBridgeStatusLineState: () => TelegramBridgeStatusLineState;
+    getAcceptedThroughUpdateId?: () => number | undefined;
 }
 export interface TelegramBridgeStatusConfig {
     botToken?: string;
@@ -434,7 +435,7 @@ export interface TelegramRuntimeProjectionStorage {
     publish: (scope: TelegramRuntimeProjectionScope, mutate: (current: unknown) => {
         value: unknown;
         changed: boolean;
-    }, isCurrent: () => boolean) => boolean;
+    }, isCurrent: () => boolean) => boolean | Promise<boolean>;
 }
 export interface TelegramRuntimeProjectionStoreOptions {
     getPath: () => string;
@@ -447,7 +448,7 @@ export interface TelegramRuntimeProjectionStoreOptions {
 /** Observational runtime storage only; Workspace, admission, transport, logs and recovery remain with their owners. */
 export declare function createTelegramRuntimeProjectionStore(options: TelegramRuntimeProjectionStoreOptions): {
     read: () => TelegramStoredRuntimeProjection | undefined;
-    persist: (snapshot: TelegramStatusSnapshot) => Promise<boolean>;
+    persist: (snapshot: TelegramStatusSnapshot, isScheduled?: () => boolean) => Promise<boolean>;
 };
 export declare function createTelegramRuntimeDiagnosticsSnapshotScheduler(deps: {
     persistSnapshot: (isCurrent: () => boolean) => Promise<void>;

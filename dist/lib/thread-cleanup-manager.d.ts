@@ -3,7 +3,7 @@
  * Zones: telegram threads, workspace lifecycle
  * Owns fail-closed cleanup eligibility projection without persistence or Bot API effects
  */
-import type { TelegramWorkspaceDeletionPermit, TelegramWorkspaceDestructiveFence, TelegramWorkspaceRetirementFence, TelegramWorkspaceAdmissionLedger, TelegramWorkspaceAdmissionOwner } from "./workspace-admission.ts";
+import type { TelegramWorkspaceDeletionPermit, TelegramWorkspaceRetirementFence, TelegramWorkspaceAdmissionLedger, TelegramWorkspaceAdmissionOwner } from "./workspace-admission.ts";
 import type { TelegramTopicTargetStore, TelegramWorkspaceThreadBinding } from "./threads.ts";
 import type { TelegramWorkspaceOperationRunner } from "./workspace-retirement.ts";
 import type { TelegramWorkspaceThreadDeletionTransport } from "./telegram-api.ts";
@@ -199,49 +199,7 @@ export declare function executeTelegramInactiveThreadCleanup(input: {
     entry?: TelegramThreadCleanupWorkEntry;
 }>;
 export declare function createTelegramThreadCleanupPermitRuntime(deps: {
-    ledger: {
-        getProfileKey(): string;
-        read(): {
-            fence?: TelegramWorkspaceDestructiveFence;
-        };
-        acquireThreadCleanupFence(input: {
-            operationId: string;
-            cleanupWorkSetId: string;
-            bindingKey: string;
-            slot: string | null;
-            target: {
-                chatId: number;
-                threadId: number;
-            };
-            leaderEpoch: number | string;
-            cleanupRequestedAtMs: number;
-        }): {
-            kind: "acquired";
-            fence: TelegramThreadCleanupFence;
-            resumed: boolean;
-        } | {
-            kind: "blocked";
-            reason: string;
-        };
-        adoptThreadCleanupFence(fence: TelegramThreadCleanupFence, replacement: {
-            owner: {
-                processId: number;
-                processBirthId: string;
-            };
-            leaderEpoch: number | string;
-        }): TelegramThreadCleanupFence;
-        issueThreadCleanupDeletionPermit(fence: TelegramThreadCleanupFence): {
-            kind: "issued";
-            fence: TelegramThreadCleanupFence;
-            permit: TelegramThreadCleanupDeletionPermit;
-        } | {
-            kind: "already-issued";
-            fence: TelegramThreadCleanupFence;
-        };
-        confirmThreadCleanupAbsence(fence: TelegramThreadCleanupFence): TelegramThreadCleanupFence;
-        releaseUnissuedThreadCleanupFence(fence: TelegramThreadCleanupFence): boolean;
-        completeThreadCleanupFence(fence: TelegramThreadCleanupFence): boolean;
-    };
+    ledger: Pick<TelegramWorkspaceAdmissionLedger, "getProfileKey" | "read" | "acquireFenceWhenCurrent" | "acquireThreadCleanupFence" | "adoptThreadCleanupFence" | "issueThreadCleanupDeletionPermit" | "confirmThreadCleanupAbsence" | "releaseUnissuedThreadCleanupFence" | "completeThreadCleanupFence" | "settlementPhase">;
     getLeaderEpoch(): number | string | undefined;
     getProfileName(): string;
     getOwner(): {

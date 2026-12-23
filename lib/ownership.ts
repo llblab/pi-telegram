@@ -57,6 +57,8 @@ export interface TelegramMessageOwnershipStore {
     chatId: number,
     messageId: number,
   ) => TelegramMessageOwnershipRecord | undefined;
+  /** Read an exact recorded receipt without resolving or replacing its owner. */
+  isCurrent: (record: TelegramMessageOwnershipRecord) => boolean;
   getOriginal: (chatId: number, messageId: number) => TelegramMessageOwnershipOrigin | undefined;
   forget: (chatId: number, messageId: number) => boolean;
   forgetTarget: (target: TelegramTarget) => number;
@@ -79,7 +81,7 @@ export interface TelegramBusMessageOwnershipRuntime {
   getForwardOwnership(
     chatId: number,
     messageId: number,
-  ): TelegramBusForwardOwnership | undefined;
+  ): (TelegramBusForwardOwnership & TelegramMessageOwnershipRecord) | undefined;
   /** Read-only candidate for a retained original receiver. Recheck at RPC issue/ACK; generic generation validation is insufficient. */
   getOriginalForwardOwnership(chatId: number, messageId: number):
     (TelegramBusForwardOwnership & TelegramMessageOwnershipOrigin["record"]) | undefined;
@@ -411,6 +413,7 @@ export function createTelegramMessageOwnershipStore(
       }
       return record;
     },
+    isCurrent: record => records.get(getTelegramMessageOwnershipKey(record.chatId, record.messageId, options.getProfileKey?.()))?.current === record,
     getOriginal: (chatId, messageId) => records.get(getTelegramMessageOwnershipKey(chatId, messageId, options.getProfileKey?.()))?.original,
     forget: (chatId, messageId) =>
       records.delete(

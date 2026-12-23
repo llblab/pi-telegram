@@ -142,7 +142,7 @@ export function createTelegramPollingAdmissionRuntime(deps) {
             const isCurrent = () => expectedGeneration === generation && (deps.canStart?.(ctx) ?? true);
             if (!isCurrent())
                 return;
-            await deps.prepareStart?.();
+            await deps.prepareStart?.(isCurrent, () => expectedGeneration === generation);
             if (!isCurrent())
                 return;
             deps.validateStart?.();
@@ -159,14 +159,9 @@ export function createTelegramPollingAdmissionRuntime(deps) {
 }
 /** Own journal-first polling assembly and cursor bootstrap validation. */
 export function createTelegramDurablePollingRuntimeAssembly(deps) {
-    const append = (updates, cursor, evidence, cutover) => {
-        const batch = evidence ?? (updates.length && deps.journal.getPollingSnapshot ? updates.map(pollingDigest) : undefined);
-        const durableUpdates = deps.filterEphemeralUpdates
-            ? deps.filterEphemeralUpdates(updates)
-            : updates;
-        const result = deps.journal.appendBatch(durableUpdates, cursor, batch, cutover);
+    const prepare = (durableUpdates, result) => {
         if (!deps.prepareUpdateBatch)
-            return result;
+            return;
         // No await: an already-draining worker must not observe the new batch before preparation.
         try {
             const included = new Set(result.nonExcludedUpdateIds);
@@ -193,11 +188,36 @@ export function createTelegramDurablePollingRuntimeAssembly(deps) {
                 // Already-published input must still reach the worker if diagnostics fail.
             }
         }
+    };
+    const append = (updates, cursor, evidence, cutover) => {
+        const batch = evidence ?? (updates.length && deps.journal.getPollingSnapshot ? updates.map(pollingDigest) : undefined);
+        const durable = deps.filterEphemeralUpdates?.(updates) ?? updates;
+        const result = deps.journal.appendBatch(durable, cursor, batch, cutover);
+        prepare(durable, result);
         return result;
     };
+    const capture = deps.journal.capturePollingAppend;
     const controller = createTelegramPollingControllerRuntime({
         ...deps,
         appendUpdateBatch: append,
+        capturePollingAdmission: capture && (current => {
+            const grant = capture(current);
+            return {
+                current: grant.current,
+                assertBootstrap: grant.assertBootstrap,
+                bootstrap: grant.bootstrap,
+                append(updates, cursor, expectedCursor, evidence, preventRetry, cutover) {
+                    const batch = evidence ?? updates.map(pollingDigest);
+                    const durable = structuredClone(deps.filterEphemeralUpdates?.(updates) ?? updates);
+                    if (cutover) {
+                        const packet = new Map(batch.map(entry => [entry.updateId, entry.sourceSha256]));
+                        if (durable.some(update => packet.get(update.update_id) !== pollingDigest(update).sourceSha256))
+                            throw new Error("Polling cutover input changed after classification.");
+                    }
+                    return grant.append(durable, { expectedCursor, cursor, evidence: batch, preventRetry, cutover, prepare: result => prepare(durable, result) });
+                },
+            };
+        }),
         admitDisjointProbe(input) {
             const { scope, previous, received, updates, offset, isCurrent } = input;
             if (!scope || !isCurrent() || !scope.current())
@@ -205,9 +225,10 @@ export function createTelegramDurablePollingRuntimeAssembly(deps) {
             const revision = scope.clearanceRevision?.();
             if (revision === undefined || !isCurrent() || !scope.current())
                 return false;
-            append(updates, received.at(-1).updateId, received, {
-                ...scope, previous, revision, offset, current: () => isCurrent() && scope.current(),
-            });
+            const cutover = { ...scope, previous, revision, offset, current: () => isCurrent() && scope.current() };
+            if (input.publish)
+                return input.publish(cutover, received).then(() => true);
+            append(updates, received.at(-1).updateId, received, cutover);
             return true;
         },
         getPollingSnapshot: deps.journal.getPollingSnapshot,
@@ -268,6 +289,7 @@ export function createTelegramPollingControllerRuntime(deps) {
             getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs,
             onFirstUpdateBatch: deps.onFirstUpdateBatch,
             appendUpdateBatch: deps.appendUpdateBatch,
+            capturePollingAdmission: deps.capturePollingAdmission,
             getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
             readLowCursorStop: deps.readLowCursorStop,
             recordLowCursorStop: deps.recordLowCursorStop,
@@ -1155,12 +1177,19 @@ export async function cutOverTelegramPollingCursor(deps) {
     const legacyCursor = deps.getLegacyCursor();
     if (legacyCursor === undefined)
         return;
+    deps.assertCurrent?.();
     const snapshot = deps.readJournal();
-    if (snapshot.acceptedThroughUpdateId === undefined) {
-        const provenEntryCursor = snapshot.entries.at(-1)?.updateId;
-        await deps.publishJournalCursor(Math.max(legacyCursor, provenEntryCursor ?? legacyCursor));
-    }
-    await deps.removeLegacyCursor();
+    const expected = snapshot.acceptedThroughUpdateId ??
+        Math.max(legacyCursor, snapshot.entries.at(-1)?.updateId ?? legacyCursor);
+    if (snapshot.acceptedThroughUpdateId === undefined)
+        await deps.publishJournalCursor(expected);
+    const confirm = () => {
+        deps.assertCurrent?.();
+        if (deps.getLegacyCursor() !== legacyCursor || deps.readJournal().acceptedThroughUpdateId !== expected)
+            throw new Error("Telegram legacy polling cursor transfer was not confirmed.");
+    };
+    confirm();
+    await deps.removeLegacyCursor(confirm);
 }
 function validateTelegramPollingBatchStructure(updates) {
     // Structural and internal ordering failures remain the public base error. Only a fully valid
@@ -1307,6 +1336,7 @@ export function createTelegramPollLoopRunner(deps) {
         getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs,
         onFirstUpdateBatch: deps.onFirstUpdateBatch,
         appendUpdateBatch: deps.appendUpdateBatch,
+        capturePollingAdmission: deps.capturePollingAdmission,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
         readLowCursorStop: deps.readLowCursorStop,
         recordLowCursorStop: deps.recordLowCursorStop,
@@ -1358,7 +1388,7 @@ function reportTelegramPollingResponse(deps, updateCount) {
 function getTelegramPollingAbortReason(signal) {
     return signal.reason ?? new DOMException("Aborted", "AbortError");
 }
-async function requestTelegramUpdatesWithinBudget(deps, body, originalGetUpdates) {
+async function requestTelegramUpdatesWithinBudget(deps, body, originalGetUpdates, assertAuthority) {
     if (deps.signal.aborted)
         throw getTelegramPollingAbortReason(deps.signal);
     const configuredBudgetMs = deps.getUpdatesRequestBudgetMs?.(body);
@@ -1395,9 +1425,12 @@ async function requestTelegramUpdatesWithinBudget(deps, body, originalGetUpdates
             const port = Object.getOwnPropertyDescriptor(deps, "getUpdates");
             if (!port || !Object.hasOwn(port, "value") || port.value !== originalGetUpdates)
                 throw new Error("Telegram polling first-observation request port changed.");
-            return originalGetUpdates.call(deps, body, controller.signal);
         }
-        return deps.getUpdates(body, controller.signal);
+        const request = originalGetUpdates ?? deps.getUpdates;
+        if (!assertAuthority)
+            return request.call(deps, body, controller.signal);
+        assertAuthority();
+        return request.call(deps, body, controller.signal, assertAuthority);
     })
         .catch((error) => {
         if (controller.signal.aborted) {
@@ -1433,6 +1466,10 @@ function isTelegramPollingLowCursorStop(value) {
         stop.first <= stop.last &&
         stop.first <= stop.savedCursor &&
         stop.count <= stop.last - stop.first + 1);
+}
+function matchesPollingStop(stop, value) {
+    return value?.savedCursor === stop.savedCursor && value.first === stop.first &&
+        value.last === stop.last && value.count === stop.count;
 }
 function readTelegramPollingLowCursorStop(deps) {
     if (!deps.readLowCursorStop)
@@ -1541,42 +1578,70 @@ export async function runTelegramPollLoop(deps) {
         });
         throw error;
     }
+    const ordinary = deps.capturePollingAdmission?.(createTelegramPollingGenerationCurrentCheck(deps));
     if (initialLowCursorStop.kind === "present") {
         const stop = initialLowCursorStop.stop;
         // A legacy range cannot authenticate a non-empty response. Only an empty
         // offset-free head probe or the exact durable receipt can release this hold.
         let recovery = "unknown-custody";
-        const snapshot = deps.getPollingSnapshot?.();
-        const initialCursor = snapshot ? snapshot.acceptedThroughUpdateId : deps.getAcceptedThroughUpdateId?.();
-        const resume = initialCursor === 0 && !!snapshot?.emptyProbeStop;
-        if (initialCursor !== stop.savedCursor && !resume)
-            recovery = "cursor-mismatch";
-        else if (stop.last >= stop.savedCursor)
-            recovery = "overlapping-range";
-        else if (probeScope) {
-            try {
-                const owner = createTelegramPollingGenerationCurrentCheck(deps);
-                const current = () => owner() && probeScope.current();
-                const revision = current() ? probeScope.clearanceRevision?.() : undefined;
-                if (revision !== undefined && current() && deps.getAcceptedThroughUpdateId?.() === initialCursor) {
-                    recovery = snapshot?.pollingBatch ? "retained-window" : "legacy-no-window";
-                    if (probeScope.completeEmptyProbe && !deps.onFirstUpdateBatch) {
-                        const head = resume ? [] : await requestTelegramUpdatesWithinBudget(deps, { timeout: 0, limit: 1 });
-                        if (Array.isArray(head) && !head.length && current() && probeScope.clearanceRevision?.() === revision) {
-                            probeScope.completeEmptyProbe(stop, revision, current);
-                            if (current() && deps.getAcceptedThroughUpdateId?.() === 0 && readTelegramPollingLowCursorStop(deps).kind === "none") {
-                                recovery = "reopened";
-                            }
-                        }
+        const owner = createTelegramPollingGenerationCurrentCheck(deps);
+        const current = () => owner() && !!probeScope?.current() && (!ordinary || ordinary.current());
+        const matches = (value) => matchesPollingStop(stop, value);
+        let attempted = false;
+        try {
+            if (stop.last >= stop.savedCursor)
+                recovery = "overlapping-range";
+            else if (probeScope?.withEmptyProbe && !deps.onFirstUpdateBatch) {
+                const reopened = await probeScope.withEmptyProbe(async (journal) => {
+                    const active = () => current() && journal.current();
+                    if (!active())
+                        return false;
+                    const snapshot = journal.readCursorSource();
+                    const resume = snapshot.acceptedThroughUpdateId === 0 && matches(snapshot.emptyProbeStop);
+                    if (!resume && snapshot.acceptedThroughUpdateId !== stop.savedCursor) {
+                        recovery = "cursor-mismatch";
+                        return false;
                     }
-                }
+                    const revision = snapshot.revision ?? 0;
+                    const assertClear = () => {
+                        if (!active() || probeScope.clearanceRevision?.() !== revision ||
+                            !matches(journal.readLowCursorStop()) || !active())
+                            throw new Error("Telegram empty probe clearance changed.");
+                    };
+                    recovery = snapshot.pollingBatch ? "retained-window" : "legacy-no-window";
+                    if (!resume) {
+                        const head = await requestTelegramUpdatesWithinBudget(deps, { timeout: 0, limit: 1 }, undefined, assertClear);
+                        if (!Array.isArray(head) || head.length)
+                            return false;
+                    }
+                    assertClear();
+                    // The commit callback runs under journal exclusion; never re-enter clearance there.
+                    attempted = true;
+                    journal.completeEmptyProbe(stop, revision, active);
+                    if (!active() || journal.readLowCursorStop() !== undefined)
+                        return false;
+                    const file = journal.readCursorSource();
+                    return file.acceptedThroughUpdateId === 0 && !file.pollingBatch && matches(file.emptyProbeStop) &&
+                        !file.entries.length && !file.sourceCompletions?.length && !file.operatorDispositions?.length && active();
+                });
+                if (reopened && current())
+                    recovery = "reopened";
             }
-            catch {
-                // A failed protection read cannot relax the durable stop.
+            else if (probeScope) {
+                const snapshot = deps.getPollingSnapshot?.();
+                const cursor = snapshot ? snapshot.acceptedThroughUpdateId : deps.getAcceptedThroughUpdateId?.();
+                if (cursor !== stop.savedCursor)
+                    recovery = "cursor-mismatch";
+                else if (current() && probeScope.clearanceRevision?.() !== undefined)
+                    recovery = snapshot?.pollingBatch ? "retained-window" : "legacy-no-window";
             }
         }
+        catch {
+            // An unavailable or uncertain observation never authorizes a second probe or removal.
+        }
         if (recovery !== "reopened") {
-            const error = new TelegramPollingLowCursorStopError("existing-stop", `Telegram polling stopped: durable low-cursor stop evidence is present (saved cursor ${stop.savedCursor}, observed ${stop.first}..${stop.last}, ${stop.count} updates).`, { stop });
+            const error = new TelegramPollingLowCursorStopError(attempted ? "unconfirmed-reopen" : "existing-stop", attempted ? "Telegram polling stopped: empty probe completion was not confirmed." :
+                `Telegram polling stopped: durable low-cursor stop evidence is present (saved cursor ${stop.savedCursor}, observed ${stop.first}..${stop.last}, ${stop.count} updates).`, { stop });
             reportTelegramPollingLowCursorStop(deps, error, { reason: error.reason, recovery, ...stop });
             throw error;
         }
@@ -1605,26 +1670,62 @@ export async function runTelegramPollLoop(deps) {
     const snapshot = deps.getPollingSnapshot?.();
     const initialCursor = snapshot ? snapshot.acceptedThroughUpdateId : deps.getAcceptedThroughUpdateId?.();
     const emptyBarrier = !!snapshot?.emptyProbeStop;
+    if (initialLowCursorStop.kind === "present") {
+        const stop = initialLowCursorStop.stop;
+        if (!probeScope?.current() || (ordinary && !ordinary.current()) || initialCursor !== 0 || snapshot?.pollingBatch ||
+            !matchesPollingStop(stop, snapshot?.emptyProbeStop) || readTelegramPollingLowCursorStop(deps).kind !== "none") {
+            const error = new TelegramPollingLowCursorStopError("unconfirmed-reopen", "Telegram polling stopped: empty probe receipt changed before polling.", { stop });
+            reportTelegramPollingLowCursorStop(deps, error, { reason: error.reason, ...stop });
+            throw error;
+        }
+    }
     if (initialCursor === undefined && deps.getJournalEntryCount() > 0) {
         throw new TelegramPollingCursorBootstrapError("Telegram polling cursor is missing while the durable update journal is non-empty.");
     }
+    const assertOrdinaryOwner = ordinary && (() => {
+        if (!ordinary.current())
+            throw new Error("Telegram polling request authority changed.");
+    });
     if (initialCursor === undefined) {
+        const assertInitial = ordinary && (() => ordinary.assertBootstrap(undefined));
         try {
             const request = buildTelegramInitialSyncRequest();
             reportTelegramPollingPhase(deps, "long-poll");
-            const updates = await requestTelegramUpdatesWithinBudget(deps, request);
-            assertTelegramPollingBatchCursorUnchanged(updates, initialCursor, deps.getAcceptedThroughUpdateId?.());
+            const updates = await requestTelegramUpdatesWithinBudget(deps, request, undefined, assertInitial);
+            if (ordinary) {
+                if (!ordinary.current())
+                    return;
+                validateTelegramPollingBatchStructure(updates);
+            }
+            else {
+                assertTelegramPollingBatchCursorUnchanged(updates, initialCursor, deps.getAcceptedThroughUpdateId?.());
+            }
             reportTelegramPollingResponse(deps, updates.length);
             const lastUpdateId = getLatestTelegramUpdateId(updates);
-            if (lastUpdateId !== undefined) {
+            if (lastUpdateId !== undefined)
                 reportTelegramPollingPhase(deps, "persisting-offset", lastUpdateId);
+            if (ordinary) {
+                // Even an empty response must not fall through over new cursorless custody.
+                await ordinary.bootstrap(lastUpdateId);
+                if (!ordinary.current())
+                    return;
+                ordinary.assertBootstrap(lastUpdateId);
+            }
+            else if (lastUpdateId !== undefined)
                 await deps.appendUpdateBatch([], lastUpdateId);
+            if (lastUpdateId !== undefined) {
                 deps.recordRuntimeEvent?.("polling", new Error("Initialized Telegram cursor without executing history."), { phase: "cursor-bootstrap", lastUpdateId });
             }
         }
         catch (error) {
             if (shouldStopTelegramPolling(deps.signal.aborted, error))
                 return;
+            if (ordinary) {
+                if (!ordinary.current())
+                    return;
+                // A later successful authority read cannot certify the outcome of offset -1.
+                throw error;
+            }
             reportTelegramPollingPhase(deps, "retrying");
             if (isTelegramGetUpdatesConflictError(error)) {
                 await retryConflict();
@@ -1650,8 +1751,11 @@ export async function runTelegramPollLoop(deps) {
         throw new Error("Polling evidence cursor changed.");
     while (!deps.signal.aborted) {
         lowCursorStopHandled = false;
+        let unsafeRetry = false;
         try {
             currentUpdateId = undefined;
+            if (ordinary && !ordinary.current())
+                return;
             const requestedAfterUpdateId = deps.getAcceptedThroughUpdateId?.();
             const request = buildTelegramLongPollRequest(probe || requestedAfterUpdateId === acknowledgedCursor ? undefined : requestedAfterUpdateId);
             const admitProbe = probeScope && request.offset === undefined && !deps.onFirstUpdateBatch ? deps.admitDisjointProbe : undefined;
@@ -1662,7 +1766,9 @@ export async function runTelegramPollLoop(deps) {
                 getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs, appendUpdateBatch: deps.appendUpdateBatch,
                 getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId, signalUpdateWorker: deps.signalUpdateWorker, onFirstUpdateBatch: observe } : undefined;
             const token = owner?.config.botToken;
-            let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates);
+            let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates, assertOrdinaryOwner);
+            if (ordinary && !ordinary.current())
+                return;
             const observedPort = Object.getOwnPropertyDescriptor(deps, "onFirstUpdateBatch");
             if ((observedPort && !Object.hasOwn(observedPort, "value")) || observedPort?.value !== observe)
                 throw new Error("Telegram polling first-observation port changed.");
@@ -1719,12 +1825,24 @@ export async function runTelegramPollLoop(deps) {
                     const current = () => probeOwner() && request.offset === undefined && deps.admitDisjointProbe === admitProbe;
                     if (!current() || deps.getAcceptedThroughUpdateId?.() !== requestedAfterUpdateId)
                         throw new Error("Polling probe authority changed.");
-                    if (admitProbe({ scope: probeScope, updates, previous: window, received: updates.map(pollingDigest),
-                        offset: undefined, isCurrent: current })) {
+                    // A failed or uncertain cutover cannot become a fresh probe or stop write.
+                    const preventRetry = () => { unsafeRetry = true; };
+                    const admitted = admitProbe({ scope: probeScope, updates, previous: window, received: updates.map(pollingDigest),
+                        offset: undefined, isCurrent: current,
+                        publish: ordinary && ((cutover, received) => {
+                            preventRetry();
+                            return ordinary.append(updates, received.at(-1).updateId, requestedAfterUpdateId, received, preventRetry, cutover);
+                        }),
+                    });
+                    if (typeof admitted === "boolean" ? admitted : await admitted) {
+                        if (ordinary && (!ordinary.current() || !current() || !probeScope?.current()))
+                            return;
                         probe = undefined;
                         acknowledgedCursor = undefined;
                         consecutiveGetUpdatesConflicts = consecutiveFailures = 0;
                         reportTelegramPollingResponse(deps, updates.length);
+                        if (ordinary && (!ordinary.current() || !current() || !probeScope?.current()))
+                            return;
                         deps.signalUpdateWorker();
                         continue;
                     }
@@ -1739,11 +1857,13 @@ export async function runTelegramPollLoop(deps) {
             currentUpdateId = updates[0]?.update_id;
             await admitTelegramPollingUpdateBatch({
                 updates,
-                appendBatch: evidence ? (batch, cursor) => deps.appendUpdateBatch(batch, cursor, evidence) : deps.appendUpdateBatch,
+                appendBatch: ordinary ? (batch, cursor) => ordinary.append(batch, cursor, requestedAfterUpdateId, evidence, () => { unsafeRetry = true; })
+                    : evidence ? (batch, cursor) => deps.appendUpdateBatch(batch, cursor, evidence) : deps.appendUpdateBatch,
                 getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
                 // Admission rechecks exact cursor equality before classifying or journaling the response.
                 getRequestedSavedCursor: () => requestedAfterUpdateId,
-                signalWorker: deps.signalUpdateWorker,
+                signalWorker: () => { if (!ordinary || ordinary.current())
+                    deps.signalUpdateWorker(); },
                 onPhaseChange: deps.onPhaseChange,
                 recordRuntimeEvent: deps.recordRuntimeEvent,
             });
@@ -1753,10 +1873,22 @@ export async function runTelegramPollLoop(deps) {
             currentUpdateId = undefined;
         }
         catch (error) {
-            if (lowCursorStopHandled)
+            if (lowCursorStopHandled || unsafeRetry)
                 throw error;
             if (shouldStopTelegramPolling(deps.signal.aborted, error))
                 return;
+            if (ordinary) {
+                try {
+                    if (!ordinary.current())
+                        return;
+                }
+                catch (unavailable) {
+                    // No status, conflict takeover or new request until the captured owner is verified.
+                    deps.recordRuntimeEvent?.("polling", unavailable, { phase: "owner-observation" });
+                    await deps.sleep(getTelegramPollingRetryDelayMs(++consecutiveFailures), deps.signal);
+                    continue;
+                }
+            }
             reportTelegramPollingPhase(deps, "retrying", currentUpdateId);
             if (isTelegramGetUpdatesConflictError(error)) {
                 await retryConflict();

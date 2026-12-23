@@ -263,6 +263,7 @@ export function createTelegramMessageOwnershipStore(options = {}) {
             }
             return record;
         },
+        isCurrent: record => records.get(getTelegramMessageOwnershipKey(record.chatId, record.messageId, options.getProfileKey?.()))?.current === record,
         getOriginal: (chatId, messageId) => records.get(getTelegramMessageOwnershipKey(chatId, messageId, options.getProfileKey?.()))?.original,
         forget: (chatId, messageId) => records.delete(getTelegramMessageOwnershipKey(chatId, messageId, options.getProfileKey?.())),
         forgetTarget: (target) => {

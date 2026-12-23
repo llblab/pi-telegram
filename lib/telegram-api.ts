@@ -31,7 +31,7 @@ import {
 } from "./media.ts";
 import { resolveTelegramAttachmentsDir } from "./paths.ts";
 import { TELEGRAM_ARTIFACT_MAX_BYTES } from "./wire.ts";
-import type { TelegramWorkspaceAdmissionLedger, TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
+import { getTelegramWorkspaceAdmissionPhase, type TelegramWorkspaceAdmissionLedger, type TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 
@@ -466,8 +466,9 @@ interface TelegramGetFileResult {
   file_size?: number;
 }
 
-export interface TelegramFileDownloadOptions {
-  signal?: AbortSignal;
+type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">>;
+
+export interface TelegramFileDownloadOptions extends Pick<TelegramApiCallOptions, "signal" | "assertAuthority" | "withRequestIssuance"> {
   maxFileSizeBytes?: number;
 }
 
@@ -519,7 +520,7 @@ export interface TelegramEditGuestInlineMessageContent {
 
 export interface TelegramAnswerCallbackQueryOptions extends Pick<
   TelegramApiCallOptions,
-  "assertAuthority"
+  "assertAuthority" | "withRequestIssuance"
 > {
   recordRuntimeEvent?: (
     kind: "api",
@@ -744,17 +745,19 @@ export function createTelegramApiWorkspaceAdmissionClient(
     | TelegramApiWorkspaceAdmissionPort
     | (() => TelegramApiWorkspaceAdmissionPort | undefined),
   options: {
+    captureAuthority?: () => (() => boolean) | undefined;
     onReleaseError?: (error: unknown, method: string) => void;
     createOperationId?: () => string;
   } = {},
 ): TelegramApiClient {
-  const admit = async <T>(
+  const admit = async <T, B extends Record<string, unknown>>(
     method: string,
-    body: Record<string, unknown>,
-    operation: () => Promise<T>,
+    body: B,
+    callOptions: TelegramApiCallOptions | undefined,
+    operation: (payload: B, options: TelegramApiCallOptions | undefined, bytes?: Uint8Array) => Promise<T>,
+    bytes?: Uint8Array,
   ): Promise<T> => {
-    const scope = getTelegramApiWorkspaceAdmissionScope(body);
-    if (!scope) return operation();
+    if (!("chat_id" in body)) return operation(body, callOptions, bytes);
     const currentAdmission =
       typeof admission === "function" ? admission() : admission;
     if (!currentAdmission) {
@@ -772,11 +775,32 @@ export function createTelegramApiWorkspaceAdmissionClient(
     }
     activeTelegramApiWorkspaceAdmissionOperationIds.add(operationId);
     try {
-      const acquired = currentAdmission.acquireAdmission({
-        operationId,
-        operationKind: `api.${method}`,
-        scope,
+      const phase = getTelegramWorkspaceAdmissionPhase(currentAdmission);
+      const current = phase && options.captureAuthority?.();
+      const assertOwner = () => {
+        if (!current?.() || (typeof admission === "function" && admission() !== currentAdmission))
+          throw new TelegramApiAuthorityError(false);
+      };
+      // Never run the caller's full authority proof inside the State transaction.
+      if (current) body = structuredClone(body);
+      const scope = getTelegramApiWorkspaceAdmissionScope(body);
+      if (!scope) throw new TelegramApiAuthorityError(false);
+      const acquire = (ports: TelegramApiWorkspaceAdmissionPort) => ports.acquireAdmission({
+        operationId, operationKind: `api.${method}`, scope,
       });
+      let acquired: ReturnType<typeof acquire> | undefined;
+      if (phase && current) {
+        const original = callOptions?.assertAuthority;
+        callOptions = { ...callOptions, assertAuthority() { assertOwner(); original?.(); } };
+        if (bytes) {
+          if (!(bytes instanceof Uint8Array) || !bytes.byteLength || bytes.byteLength > TELEGRAM_ARTIFACT_MAX_BYTES)
+            throw new TypeError("Artifact bytes must be bounded and nonempty.");
+          bytes = new Uint8Array(bytes);
+        }
+        const waiting = phase(ports => { assertOwner(); acquired = acquire(ports); });
+        if (waiting) await waiting;
+      } else acquired = acquire(currentAdmission);
+      if (!acquired) throw new TelegramApiAuthorityError(false);
       if (acquired.kind === "blocked") {
         throw new TelegramApiWorkspaceAdmissionError(
           "blocked",
@@ -786,10 +810,20 @@ export function createTelegramApiWorkspaceAdmissionClient(
         );
       }
       try {
-        return await operation();
+        if (current) {
+          assertOwner();
+          callOptions?.signal?.throwIfAborted();
+          assertTelegramApiCallAuthority(callOptions?.assertAuthority, false);
+        }
+        return await operation(body, callOptions, bytes);
       } finally {
         try {
-          if (!currentAdmission.releaseAdmission(acquired.lease)) {
+          const { lease } = acquired;
+          let released = false;
+          const release = (ports: TelegramApiWorkspaceAdmissionPort) => { released = ports.releaseAdmission(lease); };
+          const waiting = phase ? phase(release) : release(currentAdmission);
+          if (waiting) await waiting;
+          if (!released) {
             throw new TelegramApiWorkspaceAdmissionError(
               "release-lost",
               "Telegram API Workspace admission lease disappeared before release.",
@@ -811,10 +845,10 @@ export function createTelegramApiWorkspaceAdmissionClient(
     call: (method, body, callOptions) =>
       isTelegramTypingChatAction(method, body)
         ? client.call(method, body, callOptions)
-        : admit(method, body, () => client.call(method, body, callOptions)),
+        : admit(method, body, callOptions, (payload, opts) => client.call(method, payload, opts)),
     ...(client.reserveArtifact ? { reserveArtifact: client.reserveArtifact } : {}),
     ...(client.callArtifactBytes ? { callArtifactBytes: <T>(fields: Record<string, string>, bytes: Uint8Array, name: string, options: TelegramApiCallOptions) =>
-      admit("sendDocument", fields, () => client.callArtifactBytes!<T>(fields, bytes, name, options)) } : {}),
+      admit("sendDocument", fields, options, (payload, opts, data) => client.callArtifactBytes!<T>(payload, data!, name, opts!), bytes) } : {}),
     callMultipart: (
       method,
       fields,
@@ -823,15 +857,8 @@ export function createTelegramApiWorkspaceAdmissionClient(
       fileName,
       callOptions,
     ) =>
-      admit(method, fields, () =>
-        client.callMultipart(
-          method,
-          fields,
-          fileField,
-          filePath,
-          fileName,
-          callOptions,
-        ),
+      admit(method, fields, callOptions, (payload, opts) =>
+        client.callMultipart(method, payload, fileField, filePath, fileName, opts),
       ),
     downloadFile: client.downloadFile,
     answerCallbackQuery: client.answerCallbackQuery,
@@ -1775,6 +1802,41 @@ function withTelegramTransportDiagnostics(
   return transport ? { ...details, transport } : details;
 }
 
+function createTelegramApiRequestIssuer(options: TelegramApiCallOptions | undefined) {
+  const assertAuthority = options?.assertAuthority;
+  const withRequestIssuance = options?.withRequestIssuance;
+  let issuedRequest = false;
+  const assertCurrent = (cause?: unknown) => assertTelegramApiCallAuthority(
+    assertAuthority, issuedRequest, cause === undefined ? undefined : { cause },
+  );
+  const issueRequest = (issue: () => Promise<Response>): Promise<Response> => {
+    assertCurrent();
+    const issueNow = () => {
+      issuedRequest = true;
+      options?.onRequestIssued?.();
+      return issue();
+    };
+    if (!withRequestIssuance) return issueNow();
+    let open = true, entered = false, issued: Promise<Response> | undefined;
+    try {
+      const returned = withRequestIssuance(() => {
+        if (!open || entered) throw new TelegramApiAuthorityError(issuedRequest);
+        entered = true;
+        return issued = issueNow();
+      });
+      if (!issued || returned !== issued) {
+        void Promise.resolve(returned).catch(() => {});
+        throw new TelegramApiAuthorityError(issuedRequest);
+      }
+      return issued;
+    } catch (error) {
+      void issued?.catch(() => {});
+      throw new TelegramApiAuthorityError(issuedRequest, { cause: error });
+    } finally { open = false; }
+  };
+  return { issueRequest, assertCurrent };
+}
+
 async function callTelegramWithRetry<TResponse>(
   method: string,
   request: (
@@ -1783,34 +1845,7 @@ async function callTelegramWithRetry<TResponse>(
   ) => Promise<Response>,
   options: TelegramApiCallOptions | undefined,
 ): Promise<TResponse> {
-  const assertAuthority = options?.assertAuthority;
-  const withRequestIssuance = options?.withRequestIssuance;
-  let requestIssued = false;
-  const issueRequest = (issue: () => Promise<Response>): Promise<Response> => {
-    assertTelegramApiCallAuthority(assertAuthority, requestIssued);
-    const issueNow = () => {
-      requestIssued = true;
-      options?.onRequestIssued?.();
-      return issue();
-    };
-    if (!withRequestIssuance) return issueNow();
-    let open = true, entered = false, issued: Promise<Response> | undefined;
-    try {
-      const returned = withRequestIssuance(() => {
-        if (!open || entered) throw new TelegramApiAuthorityError(requestIssued);
-        entered = true;
-        return issued = issueNow();
-      });
-      if (!issued || returned !== issued) {
-        void Promise.resolve(returned).catch(() => {});
-        throw new TelegramApiAuthorityError(requestIssued);
-      }
-      return issued;
-    } catch (error) {
-      void issued?.catch(() => {});
-      throw new TelegramApiAuthorityError(requestIssued, { cause: error });
-    } finally { open = false; }
-  };
+  const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options);
   const retrySafe =
     options?.retrySafety === "safe" ||
     (options?.retrySafety !== "non-idempotent" &&
@@ -1850,7 +1885,7 @@ async function callTelegramWithRetry<TResponse>(
   };
   for (let attempt = 0; ; attempt += 1) {
     throwIfTelegramApiCallAborted(options?.signal);
-    assertTelegramApiCallAuthority(assertAuthority, requestIssued);
+    assertCurrent();
     try {
       const result = unwrapTelegramApiResult(
         method,
@@ -1865,12 +1900,12 @@ async function callTelegramWithRetry<TResponse>(
       const messageId = result && typeof result === "object" ? (result as { message_id?: unknown }).message_id : undefined;
       if (method === "sendDocument" && typeof messageId === "number" && Number.isSafeInteger(messageId) && messageId > 0)
         options?.onArtifactMessageId?.(messageId);
-      assertTelegramApiCallAuthority(assertAuthority, requestIssued);
+      assertCurrent();
       return result;
     } catch (error) {
       // Authority refusal is never a transport failure, retry grant or acknowledged success.
       if (error instanceof TelegramApiAuthorityError) throw error;
-      assertTelegramApiCallAuthority(assertAuthority, requestIssued, { cause: error });
+      assertCurrent(error);
       const retryable =
         isRetryableTelegramApiError(error) &&
         !(
@@ -2119,7 +2154,7 @@ export async function downloadTelegramFile(
       configuredBotToken,
       "getFile",
       { file_id: fileId },
-      { signal: options?.signal },
+      options,
     );
   } catch (error) {
     if (isTelegramGetFileCloudTooBigError(error)) {
@@ -2135,13 +2170,19 @@ export async function downloadTelegramFile(
   // Names carry scope and message id, so the same message maps to the same path; publish by rename.
   const targetPath = join(tempDir, sanitizeFileName(suggestedName));
   const partPath = `${targetPath}.${randomUUID()}.part`;
+  const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options);
   const response = await callTelegramTransportRequest((family) =>
-    telegramFetch(
+    issueRequest(() => telegramFetch(
       `${TELEGRAM_API_BASE}/file/bot${configuredBotToken}/${file.file_path}`,
       { signal: options?.signal },
       family,
-    ),
+    )),
   );
+  try { assertCurrent(); }
+  catch (error) {
+    void response.body?.cancel().catch(() => {});
+    throw error;
+  }
   if (!response.ok) {
     throw new TelegramFileContentHttpError(response.status);
   }
@@ -2156,6 +2197,7 @@ export async function downloadTelegramFile(
       partPath,
       options?.maxFileSizeBytes,
     );
+    assertCurrent();
     await publishTelegramDownload(partPath, targetPath, options?.signal);
   } catch (error) {
     await removeTelegramPartialDownload(partPath);
@@ -2177,9 +2219,7 @@ export async function answerTelegramCallbackQuery(
       text
         ? { callback_query_id: callbackQueryId, text }
         : { callback_query_id: callbackQueryId },
-      options.assertAuthority
-        ? { assertAuthority: options.assertAuthority }
-        : undefined,
+      { assertAuthority: options.assertAuthority, withRequestIssuance: options.withRequestIssuance },
     );
   } catch (error) {
     options.recordRuntimeEvent?.(
@@ -2282,9 +2322,12 @@ export function createDefaultTelegramBridgeApiRuntime(deps: {
   getBotToken: () => string | undefined;
   getBotScope?: () => string | undefined;
   isThreadedMode?: () => boolean;
+  tempDir?: string;
+  requestAuthority?: TelegramApiRequestAuthority;
   recordRuntimeEvent: TelegramBridgeApiRuntimeDeps["recordRuntimeEvent"];
   captureRequestErrorHandler?: TelegramBridgeApiRuntimeDeps["captureRequestErrorHandler"];
   targetActivity?: TelegramApiTargetActivityRuntime;
+  captureWorkspaceAuthority?: () => (() => boolean) | undefined;
   workspaceAdmission?:
     | TelegramApiWorkspaceAdmissionPort
     | (() => TelegramApiWorkspaceAdmissionPort | undefined);
@@ -2294,12 +2337,14 @@ export function createDefaultTelegramBridgeApiRuntime(deps: {
   const client = createTelegramApiClient(deps.getBotToken, {
     recordRuntimeEvent: deps.recordRuntimeEvent,
     isThreadedMode: deps.isThreadedMode,
+    requestAuthority: deps.requestAuthority,
   });
   const admittedClient = deps.workspaceAdmission
     ? createTelegramApiWorkspaceAdmissionClient(
         client,
         deps.workspaceAdmission,
         {
+          captureAuthority: deps.captureWorkspaceAuthority,
           onReleaseError(error, method) {
             deps.recordRuntimeEvent("api", error, {
               phase: "workspace-admission-release",
@@ -2316,7 +2361,7 @@ export function createDefaultTelegramBridgeApiRuntime(deps: {
           deps.targetActivity,
         )
       : admittedClient,
-    tempDir: getTelegramApiTempDir(),
+    tempDir: deps.tempDir ?? getTelegramApiTempDir(),
     maxFileSizeBytes: TELEGRAM_INBOUND_FILE_MAX_BYTES,
     tempFileMaxAgeMs: TELEGRAM_TEMP_FILE_MAX_AGE_MS,
     ...(deps.getBotScope ? { getBotScope: deps.getBotScope } : {}),
@@ -2602,7 +2647,13 @@ export function createTelegramBridgeApiRuntime(
         { signal },
       ),
     getUpdates: (body, signal, assertAuthority) =>
-      callRecorded<TelegramUpdate[]>("getUpdates", body, { signal, assertAuthority }),
+      callRecorded<TelegramUpdate[]>("getUpdates", body, {
+        signal, assertAuthority,
+        // A negative offset forgets earlier updates. A retry can select a newer head.
+        ...(typeof body.offset === "number" && body.offset < 0
+          ? { maxAttempts: 1, retrySafety: "non-idempotent" as const }
+          : {}),
+      }),
     setMyCommands: (commands, options) =>
       callRecorded<boolean>("setMyCommands", { commands }, options),
     sendChatAction: (chatId, action, options) =>
@@ -2799,16 +2850,33 @@ export function createTelegramBridgeApiRuntime(
  */
 export function createTelegramApiClient(
   getBotToken: () => string | undefined,
-  options: TelegramAnswerCallbackQueryOptions & { now?: () => number; isThreadedMode?: () => boolean } = {},
+  options: TelegramAnswerCallbackQueryOptions & {
+    now?: () => number;
+    isThreadedMode?: () => boolean;
+    requestAuthority?: TelegramApiRequestAuthority;
+  } = {},
 ): TelegramApiClient {
   const now = options.now ?? Date.now;
   const recordRuntimeEvent = options.recordRuntimeEvent;
   const isThreadedMode = options.isThreadedMode;
+  const transport = options.requestAuthority && { ...options.requestAuthority };
+  const fenceRequest = (local?: TelegramApiCallOptions): TelegramApiCallOptions | undefined => {
+    if (!transport) return local;
+    const assertLocal = local?.assertAuthority;
+    // Two independently acquired issuance scopes can invert the State → source lock order.
+    if (local?.withRequestIssuance) throw new TelegramApiAuthorityError(false);
+    return {
+      ...local,
+      assertAuthority() { transport.assertAuthority(); assertLocal?.(); },
+      withRequestIssuance: transport.withRequestIssuance,
+    };
+  };
   const fenceOutput = (
     method: string,
     body: Record<string, unknown>,
     callOptions?: TelegramApiCallOptions,
   ): TelegramApiCallOptions | undefined => {
+    callOptions = fenceRequest(callOptions);
     if (!isThreadedMode || !/^(send[A-Z]|copyMessages?$|forwardMessages?$)/.test(method)) return callOptions;
     const assertAuthority = () => {
       const chatId = typeof body.chat_id === "number" || typeof body.chat_id === "string"
@@ -2954,14 +3022,12 @@ export function createTelegramApiClient(
         fileId,
         suggestedName,
         tempDir,
-        options,
+        { ...options, ...fenceRequest(options) },
       );
     },
     answerCallbackQuery: async (callbackQueryId, text, authorityOptions) => {
       const assertAuthority = authorityOptions?.assertAuthority;
-      const callbackOptions = assertAuthority
-        ? { ...options, assertAuthority }
-        : options;
+      const callbackOptions = { ...options, ...fenceRequest(assertAuthority ? { ...options, assertAuthority } : options) };
       await answerTelegramCallbackQuery(
         getBotToken(),
         callbackQueryId,

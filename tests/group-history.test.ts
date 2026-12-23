@@ -340,7 +340,7 @@ test("Pre-journal group history batch filter keeps background chatter in RAM onl
     const open = () => Journal.createTelegramUpdateJournalStore({
       path: join(dir, mode + ".json"),
       botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture", botId: 99 }),
-      withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.lock")),
+      withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => join(dir, "journal.mutex.sqlite")),
     });
     open().appendBatch([], 9);
     const offsets: unknown[] = [];

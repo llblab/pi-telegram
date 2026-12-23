@@ -26,10 +26,12 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createTestSourceAbandonmentInspector } from "./fixtures/shared.ts";
+import { runNodeEval } from "./fixtures/node-eval.ts";
 import { getTelegramProcessBirthIdentity } from "../lib/process-identity.ts";
 import { createTelegramConfigStore } from "../lib/config.ts";
-import { withTelegramFileTransaction } from "../lib/locks.ts";
-import { resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
+import { withTelegramFileTransaction, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction } from "../lib/locks.ts";
+import { sweepFromPeer } from "./fixtures/workspace.ts";
+import { resolveTelegramFollowerJournalPath, resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
 import { createTelegramJournalSourceSerialization,
   TELEGRAM_ROUTING_INPUT_TTL_MS,
   createTelegramUpdateJournalBindingKey,
@@ -54,6 +56,9 @@ import { createTelegramJournalSourceSerialization,
   getTelegramUpdateJournalBindingPath,
   getTelegramUpdateJournalLowCursorStopPath,
   publishTelegramUpdateJournalSegment,
+  getTelegramJournalFamilyMutexPath,
+  getTelegramJournalSourceMutexPath,
+  withTelegramJournalFamilyTransaction,
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_BYTES,
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_COUNT,
   createTelegramUpdateJournalStore,
@@ -65,6 +70,7 @@ import { createTelegramJournalSourceSerialization,
 } from "../lib/journal.ts";
 import {
   createTelegramWorkspaceAdmissionLedger,
+  createTelegramWorkspaceAdmissionProfileKey,
   TelegramWorkspaceAdmissionError,
   type TelegramWorkspaceAdmissionLedger,
 } from "../lib/workspace-admission.ts";
@@ -109,7 +115,7 @@ async function withJournalAdmissionFixture(
   try {
     await writeFile(configPath, JSON.stringify({ profiles: { work: { botToken: "123:synthetic-admission", allowedUserId: 7 } } }));
     const config = createTelegramConfigStore({ agentDir: dir, configPath });
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     await config.load(); config.activateProfile("work");
     const runtime = { instanceId: "owner", processId: process.pid, processBirthId: `${process.pid}:fixture-birth` };
     let held = false;
@@ -120,7 +126,7 @@ async function withJournalAdmissionFixture(
       path, profileName: "work", botIdentity, queueRuntimeIdentity: runtime, workspaceAdmission: ledger,
       sourceAccess: { directory: dir, limits: { maxFiles: 1000, maxBytes: 10_000_000, maxEntries: 100, maxWork: 100_000 } },
       withSourceSerialization(operation) {
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalFamilyHeld(path), false);
         return journalSerialization(() => { held = true; try { return operation(); } finally { held = false; } });
       },
       withPairingAdmission(publish) {
@@ -236,7 +242,7 @@ test(`Custody v${version} decodes input claims without granting the ordinary sto
   const validHandoff = { handoffId: `input-handoff-${"a".repeat(32)}`, offeredAtMs: 100,
     recipientOwner: { instanceId: "recipient", processId: 43, processBirthId: "birth-43", sessionGeneration: 2 } };
   try {
-    await writeFile(path, JSON.stringify(file));
+    await mkdir(join(dir, "runtime"), { mode: 0o700 });
     for (const phase of ["ready", "running"] as const) {
       file.entries[0]!.inputClaim.phase = phase;
       await writeFile(path, JSON.stringify(file));
@@ -260,7 +266,8 @@ test(`Custody v${version} decodes input claims without granting the ordinary sto
         assert.throws(() => store.removeCompleted([42]), (error) => isJournalError(error, "unsupported-version"));
       }
       assert.deepEqual(await readFile(path), before);
-      assert.deepEqual(await readdir(dir), ["inbox.work.json"]);
+      assert.deepEqual((await readdir(dir)).sort(), ["inbox.work.json", "runtime"]);
+      assert.deepEqual((await readdir(join(dir, "runtime"))).sort(), ["inbox.work.json.mutex.sqlite", "journals.mutex.sqlite"]);
     }
     const offeredFile = structuredClone(file);
     offeredFile.entries[0]!.inputClaim.phase = "ready";
@@ -610,7 +617,7 @@ test("Live ancestor endpoints tolerate sibling churn while full inspection and s
   const segmentPath = join(segmentDir, "0000000000000002.json");
   const segment = JSON.stringify({ version: 1, revision: 2, previousRevision: 1, profile: "default", botIdentity,
     upsertedEntries: [], removedUpdateIds: [] });
-  const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+  const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
   const probe = (mutate: () => void, live: boolean | "store", accepted: boolean, readNumber = 1) => {
     const original = fs.readSync;
     let changed = false;
@@ -869,6 +876,8 @@ test("Strict family inspection preserves legacy failures, queue owners and hando
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+const stagedJournalName = ".pt-journal-a293be73-afac-4ca2-95ac-e38dbc7033a4.tmp";
+
 test("Session namespace shares budgets, covers segment tails and leaves foreign contents unread", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-session-census-")));
   const directory = join(agentDir, "tmp", "pi-telegram");
@@ -891,6 +900,7 @@ test("Session namespace shares budgets, covers segment tails and leaves foreign 
     await mkdir(`${oldPath}.segments`);
     await writeFile(join(`${oldPath}.segments`, "0000000000000002.json"), JSON.stringify({ version: 1, revision: 2,
       previousRevision: 1, profile: "work", botIdentity, upsertedEntries: [entry(2)], removedUpdateIds: [] }));
+    await writeFile(join(dirname(oldPath), stagedJournalName), "uncommitted and never opened", { mode: 0o600 });
     await writeFile(foreign, "foreign snapshot is never decoded");
     await mkdir(`${foreign}.segments`);
     await writeFile(join(`${foreign}.segments`, "0000000000000001.json"), "foreign segment is never decoded");
@@ -912,7 +922,7 @@ test("Session namespace shares budgets, covers segment tails and leaves foreign 
     assert.equal(oldEvidence.kind, "present");
     if (oldEvidence.kind === "present") assert.deepEqual(oldEvidence.file.entries.map(value => value.updateId), [1, 2]);
     assert.deepEqual(opened.sort(), [legacy, oldPath, newPath, join(`${oldPath}.segments`, "0000000000000002.json")].sort());
-    assert.equal(result.accounting.directoryEntries, 11, "Both profiles' structural entries count against the common tree bound");
+    assert.equal(result.accounting.directoryEntries, 12, "Both profiles and staging count against the common tree bound");
     assert.equal(result.accounting.files, 4);
     const exact = { ...limits, maxDirectoryEntries: result.accounting.directoryEntries, maxFiles: result.accounting.files,
       maxBytes: result.accounting.bytes, maxWork: result.accounting.work, maxEntries: 2 };
@@ -936,7 +946,7 @@ test("Temporary cleanup namespace requires present exact references and complete
   const key = (path: string) => createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity });
   const paths = [pollingPath, historical, current, legacy];
   const references = createTelegramUpdateJournalReferenceRegistry();
-  const journalSerialization = createTelegramJournalSourceSerialization(() => join(agentDir, "journals.transaction"));
+  const journalSerialization = createTelegramJournalSourceSerialization(() => join(agentDir, "journals.mutex.sqlite"));
   const input = { directory, profile, pollingPath, botIdentity,
     requiredJournalBindingKeys: paths.map(key),
     limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 },
@@ -1005,7 +1015,7 @@ test("Canonical follower session journal queue custody vetoes temporary cleanup 
   const key = (path: string) => createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity });
   const limits = { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 };
   const references = createTelegramUpdateJournalReferenceRegistry();
-  const journalSerialization = createTelegramJournalSourceSerialization(() => join(agentDir, "journals.transaction"));
+  const journalSerialization = createTelegramJournalSourceSerialization(() => join(agentDir, "journals.mutex.sqlite"));
   try {
     const polling = createTelegramUpdateJournalStore({ path: pollingPath, profileName: profile, botIdentity });
     polling.appendBatch([{ update_id: 123, message: { message_id: 12, chat: { id: 7, type: "private" },
@@ -1069,8 +1079,11 @@ test("Session namespace reads the owners-named polling journal from a session fo
   } finally { await rm(agentDir, { recursive: true, force: true }); }
 });
 
-for (const kind of ["alias", "unknown", "retained", "linked-session", "linked-snapshot", "linked-segment", "orphan-segments", "identity-conflict"] as const) {
-  test(`Session namespace rejects unclassified or foreign authority (${kind})`, { skip: kind.startsWith("linked") && process.platform === "win32" }, async () => {
+for (const kind of ["alias", "unknown", "retained", "linked-session", "linked-snapshot", "linked-segment", "orphan-segments", "identity-conflict",
+  "unknown-temp", "linked-stage", "hardlinked-stage", "public-stage", "misplaced-stage"] as const) {
+  test(`Session namespace rejects unclassified or foreign authority (${kind})`, {
+    skip: process.platform === "win32" && (kind.startsWith("linked") || kind === "public-stage"),
+  }, async () => {
     const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-session-census-refusal-")));
     const directory = join(agentDir, "tmp", "pi-telegram");
     const folder = join(directory, "sessions", kind === "alias" ? "%61" : "session");
@@ -1089,7 +1102,19 @@ for (const kind of ["alias", "unknown", "retained", "linked-session", "linked-sn
       else {
         await mkdir(folder);
         if (kind === "unknown") await writeFile(join(folder, "journal.bad.json"), "unclassified");
-        else if (kind === "retained") await mkdir(`${path}.retained`);
+        else if (kind === "unknown-temp") await writeFile(join(folder, `${stagedJournalName}.tmp`), "unclassified");
+        else if (kind === "linked-stage") await symlink(join(outside, "original"), join(folder, stagedJournalName));
+        else if (kind === "hardlinked-stage") {
+          fs.chmodSync(join(outside, "original"), 0o600);
+          fs.linkSync(join(outside, "original"), join(folder, stagedJournalName));
+        } else if (kind === "public-stage") {
+          await writeFile(join(folder, stagedJournalName), "unclassified");
+          fs.chmodSync(join(folder, stagedJournalName), 0o644);
+        } else if (kind === "misplaced-stage") {
+          // Nothing in a nested evidence directory is a recognized staging file.
+          await mkdir(`${path}.segments`);
+          await writeFile(join(`${path}.segments`, stagedJournalName), "unclassified", { mode: 0o600 });
+        } else if (kind === "retained") await mkdir(`${path}.retained`);
         else if (kind === "linked-snapshot") await symlink(join(outside, "original"), path);
         else if (kind === "orphan-segments") await mkdir(`${path}.segments`);
         else if (kind === "linked-segment") {
@@ -1105,6 +1130,8 @@ for (const kind of ["alias", "unknown", "retained", "linked-session", "linked-sn
       const tree = await readdir(directory, { recursive: true });
       assert.throws(inspect, error => isJournalError(error, kind === "identity-conflict" ? "identity-mismatch" : "invalid"));
       assert.deepEqual(await readdir(directory, { recursive: true }), tree);
+      if (["unknown-temp", "linked-stage", "hardlinked-stage", "public-stage"].includes(kind))
+        assert.equal(discoverTelegramSessionJournalPaths({ directory }).complete, false);
       assert.equal(await readFile(join(outside, "original"), "utf8"), original);
     } finally { await rm(agentDir, { recursive: true, force: true }); }
   });
@@ -1257,6 +1284,7 @@ test("Session namespace accounts preserved originals across polling, flat and se
 
 async function readJournalFixtureTree(directory: string): Promise<unknown> {
   return Promise.all((await readdir(directory, { recursive: true, withFileTypes: true }))
+    .filter(entry => !entry.name.endsWith(".mutex.sqlite"))
     .sort((left, right) => join(left.parentPath, left.name).localeCompare(join(right.parentPath, right.name)))
     .map(async entry => [join(entry.parentPath, entry.name), entry.isFile() ? await readFile(join(entry.parentPath, entry.name)) : "non-file"]));
 }
@@ -1588,7 +1616,7 @@ for (const liveSource of [false, true]) test(`Pending abandonment retains the or
   await withJournalTempDir(async ({ dir, path }) => {
     const options = liveSource ? {
       sourceAccess: { directory: dir, limits: sourceLimits },
-      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")),
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")),
     } : {};
     const store = createStore(path, options);
     const original = { update_id: 1, message: { message_id: 11, message_thread_id: 99,
@@ -1695,7 +1723,7 @@ test(`Committed orphan origin remains a strict read-only source fact (${artifact
       createTelegramUpdateJournalBindingKey,
       createTelegramUpdateJournalBindingRuntime,
     } : await import("../dist/lib/journal.js");
-    const withSourceSerialization = liveSource ? createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) : undefined;
+    const withSourceSerialization = liveSource ? createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) : undefined;
     const onRecovery = () => { assert.fail("An origin observation cannot repair or rebind its source"); };
     const options = { path, profileName: "work", botIdentity: identity, getNowMs: () => 1000,
       ...(liveSource ? { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization } : {}),
@@ -1773,6 +1801,7 @@ test(`Retained operator disposition decodes without granting retry authority (${
         revision: 1, previousRevision: 0, upsertedEntries: [], removedUpdateIds: [1], operatorDispositions: [disposition],
       }));
     }
+    await mkdir(join(dir, "runtime"), { mode: 0o700 });
     const before = await readJournalFixtureTree(dir);
     const observed = readTelegramUpdateJournalSource({ directory: dir, path, profile: "work", botIdentity: identity, version, limits: sourceLimits });
     assert.equal(observed.kind, "present");
@@ -2000,7 +2029,7 @@ test("Pending abandonment remains unavailable to exclusion-schema inputs", async
 for (const liveSource of [false, true]) test(`Source serialization gates every store mutation once, never reads, while retaining receipt authority (live=${liveSource})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
     const configPath = join(dir, "telegram.json");
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     let acquisitions = 0;
     let held = false;
     let failPublication = false;
@@ -2011,7 +2040,7 @@ for (const liveSource of [false, true]) test(`Source serialization gates every s
       withSourceSerialization(operation) {
         acquisitions++;
         assert.equal(held, false);
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalFamilyHeld(path), false);
         return journalSerialization(() => {
           held = true;
           try { return operation(); } finally { held = false; }
@@ -2019,8 +2048,8 @@ for (const liveSource of [false, true]) test(`Source serialization gates every s
       },
       onPublicationBoundary() {
         assert.equal(held, true);
-        assert.equal(existsSync(join(dir, "journals.transaction")), true);
-        assert.equal(existsSync(`${path}.transaction`), true);
+        assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), true);
+        assert.equal(isJournalFamilyHeld(path), true);
         if (failPublication) throw new Error("synthetic publication failure");
       },
     };
@@ -2032,8 +2061,8 @@ for (const liveSource of [false, true]) test(`Source serialization gates every s
       try { return operation(); } finally {
         assert.equal(acquisitions, before + 1);
         assert.equal(held, false);
-        assert.equal(existsSync(join(dir, "journals.transaction")), false);
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
+        assert.equal(isJournalFamilyHeld(path), false);
       }
     };
     // Reads observe atomic publication without entering serialization or creating guards.
@@ -2041,8 +2070,8 @@ for (const liveSource of [false, true]) test(`Source serialization gates every s
       const before = acquisitions;
       try { return operation(); } finally {
         assert.equal(acquisitions, before);
-        assert.equal(existsSync(join(dir, "journals.transaction")), false);
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
+        assert.equal(isJournalFamilyHeld(path), false);
       }
     };
     assert.equal(unserialized(() => store.read()).version, 1);
@@ -2078,38 +2107,52 @@ for (const liveSource of [false, true]) test(`Source serialization gates every s
   });
 });
 
-test("Live v1 publication refuses an omitted cursor that would trail new entries", async () => {
-  await withJournalTempDir(async ({ dir, path }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
-    let publications = 0;
-    const store = createStore(path, { sourceAccess: { directory: dir, limits: sourceLimits },
-      withSourceSerialization: journalSerialization,
-      onPublicationBoundary() { publications++; } });
-    store.appendBatch([{ update_id: 1 }], 1);
-    const before = store.read();
-    const bytes = await readFile(path);
-    publications = 0;
-    assert.throws(() => store.appendBatch([{ update_id: 2 }]), TelegramUpdateJournalError);
-    assert.equal(publications, 0);
-    assert.deepEqual(await readFile(path), bytes);
-    assert.equal(existsSync(`${path}.segments`), false);
-    assert.deepEqual(store.read(), before);
-    assert.equal(existsSync(`${path}.transaction`), false);
-    assert.equal(existsSync(join(dir, "journals.transaction")), false);
-    assert.deepEqual(store.appendBatch([{ update_id: 2 }], 2).addedUpdateIds, [2]);
-    assert.equal(store.read().acceptedThroughUpdateId, 2);
-    const cursorless = createStore(join(dir, "cursorless.json"), {
-      sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization: journalSerialization });
-    cursorless.appendBatch([{ update_id: 20 }]);
-    cursorless.appendBatch([{ update_id: 10 }]);
-    assert.equal(cursorless.read().acceptedThroughUpdateId, undefined);
-    assert.deepEqual(cursorless.read().entries.map(entry => entry.updateId), [10, 20]);
+for (const strict of [false, true]) for (const cursor of [undefined, 20]) {
+  test(`Journal refuses a cursor behind resulting custody before publication (strict=${strict}, saved=${cursor})`, async () => {
+    await withJournalTempDir(async ({ dir }) => {
+      const directory = join(dir, "sessions", "peer");
+      const path = join(directory, "journal.0123456789abcdef.work.json");
+      await mkdir(directory, { recursive: true });
+      const serialize = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+      const sourceAccess = { directory, limits: sourceLimits };
+      let publications = 0, recoveries = 0;
+      const store = createStore(path, { withSourceSerialization: serialize, ...(strict ? { sourceAccess } : {}),
+        onPublicationBoundary() { publications++; }, onRecovery() { recoveries++; } });
+      store.appendBatch([{ update_id: 20 }], cursor);
+      const group = { queueKind: "prompt" as const, receiptId: "keep", sourceUpdateIds: [20] };
+      const receipt = { ...group, queueOwner: store.markQueued({ ...group, owner: queueOwnerIdentity }).queueOwner! };
+      const observe = () => createStore(path, { sourceAccess, withSourceSerialization: serialize }).inspectQueuedReceipt(receipt);
+      const proof = observe();
+      assert.deepEqual(proof?.receipt, receipt);
+      const before = store.read(), tree = await readJournalFixtureTree(directory);
+      publications = 0;
+      if (cursor === undefined) {
+        // The first cursor must cover the existing tail, even for an empty batch.
+        assert.throws(() => store.appendBatch([], 19), e => isJournalError(e, "invalid"));
+        assert.throws(() => store.appendBatch([{ update_id: 10 }], 10), e => isJournalError(e, "invalid"));
+      } else {
+        // Neither the lower sibling nor the new high ID may commit under an inherited cursor.
+        assert.throws(() => store.appendBatch([{ update_id: 10 }, { update_id: 20 }, { update_id: 21 }]),
+          e => isJournalError(e, "invalid"));
+      }
+      assert.equal(publications, 0);
+      assert.deepEqual(await readJournalFixtureTree(directory), tree);
+      assert.deepEqual(observe(), proof);
+      assert.deepEqual(createStore(path, { onRecovery() { recoveries++; } }).read(), before);
+      assert.equal(recoveries, 0);
+      assert.deepEqual(store.appendBatch([{ update_id: 20 }]).duplicateUpdateIds, [20]);
+      assert.deepEqual(store.appendBatch([{ update_id: 10 }]).addedUpdateIds, [10]);
+      assert.equal(store.readPollingCursor(), cursor);
+      assert.deepEqual(store.appendBatch([{ update_id: 21 }], 21).addedUpdateIds, [21]);
+      assert.equal(store.readPollingCursor(), 21);
+      assert.deepEqual(observe(), proof);
+    });
   });
-});
+}
 
 for (const version of [1, 2] as const) test(`Live v${version} publication refuses generated attempt overflow before writing`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     let publications = 0;
     const store = createStore(path, { sourceAccess: { directory: dir, limits: sourceLimits },
       withSourceSerialization: journalSerialization,
@@ -2139,8 +2182,8 @@ for (const version of [1, 2] as const) test(`Live v${version} publication refuse
     assert.deepEqual(await readFile(segmentPath), segmentBytes);
     assert.deepEqual(await readdir(`${path}.segments`), ["0000000000000001.json"]);
     assert.deepEqual(store.read(), before);
-    assert.equal(existsSync(`${path}.transaction`), false);
-    assert.equal(existsSync(join(dir, "journals.transaction")), false);
+    assert.equal(isJournalFamilyHeld(path), false);
+    assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
     assert.deepEqual(store.removeCompleted([1]).removedUpdateIds, [1]);
     assert.deepEqual(store.read().entries, []);
   });
@@ -2148,7 +2191,7 @@ for (const version of [1, 2] as const) test(`Live v${version} publication refuse
 
 test("Live source refuses references and retained authority before journal staging", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     assert.throws(() => createStore(path, { sourceAccess: { directory: dir, limits: sourceLimits } }), /requires source serialization/);
     const options = { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization: journalSerialization,
       onRecovery() { assert.fail("Strict access must not recover"); }, onPublicationBoundary() { assert.fail("Invalid source must not publish"); } };
@@ -2184,14 +2227,14 @@ test("Live source refuses references and retained authority before journal stagi
       await writeFile(path, value);
       rejected(createStore(path, options));
       assert.equal(await readFile(path, "utf8"), value);
-      assert.deepEqual((await readdir(dir)).sort(), ["inbox.work.json"]);
+      assert.deepEqual((await readdir(dir)).sort(), ["inbox.work.json", "journals.mutex.sqlite"]);
     }
   });
 });
 
 test("Live source logical revision bytes and physical publication limits are independent and captured", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     const access = { directory: dir, limits: { ...sourceLimits } };
     const options = { sourceAccess: access, withSourceSerialization: journalSerialization };
     const store = createStore(path, options);
@@ -2218,8 +2261,8 @@ test("Live source logical revision bytes and physical publication limits are ind
       assert.equal(bounded.read().entries.length, 2);
       assert.throws(() => bounded.appendBatch([{ update_id: 3 }]), (error) => isJournalError(error, "capacity"));
       assert.equal(existsSync(join(`${path}.segments`, "0000000000000002.json")), false);
-      assert.equal(existsSync(`${path}.transaction`), false);
-      assert.equal(existsSync(join(dir, "journals.transaction")), false);
+      assert.equal(isJournalFamilyHeld(path), false);
+      assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
       assert.equal(await readFile(join(`${path}.segments`, "0000000000000001.json"), "utf8"), before);
     }
     assert.equal(createStore(path, { sourceAccess: { directory: dir, limits: sourceLimits },
@@ -2234,7 +2277,7 @@ for (const version of [1, 2] as const) for (const interruption of ["none", "snap
   test(`Live compaction preserves receipt scope and redundant identity witness (v${version}, ${interruption})`, async () => {
     await withJournalTempDir(async ({ dir, path }) => {
       const tokenOnly = { tokenSha256: identity.tokenSha256 };
-      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
       let interrupt = false;
       const options: TelegramUpdateJournalStoreOptions = { path, profileName: "work", botIdentity: tokenOnly,
         getNowMs: () => 1000, sourceAccess: { directory: dir, limits: sourceLimits },
@@ -2327,7 +2370,7 @@ test("Live exact accepted receipts survive current config credential changes wit
     const configPath = join(dir, "telegram.json");
     await writeFile(configPath, JSON.stringify({ profiles: { work: { botToken: "123:journal-secret", allowedUserId: 7 } } }));
     const config = createTelegramConfigStore({ agentDir: dir, configPath });
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     await config.load();
     config.activateProfile("work");
     const options = { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization: journalSerialization,
@@ -2353,7 +2396,7 @@ test("Live exact accepted receipts survive current config credential changes wit
 
 test("Live consumption and publication do not return to ordinary journal scans", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     const store = createStore(path, { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization: journalSerialization });
     const originalRead = fs.readFileSync;
     const originalCensus = fs.readdirSync;
@@ -2377,30 +2420,343 @@ test("Live consumption and publication do not return to ordinary journal scans",
   });
 });
 
-for (const initial of [true, false]) test(`Live publication process interruption leaves a readable family (initial=${initial})`, async () => {
+for (const [lifetime, phase] of [
+  ["process", "initial-staged"], ["process", "before-write"],
+  ["process", "after-write-before-rename"], ["process", "renamed"],
+  ["worker", "after-write-before-rename"], ["worker", "renamed"],
+  ["process", "retained-staged"], ["worker", "retained-staged"],
+] as const) {
+  test(`Session journal crash leaves only committed evidence (${lifetime}/${phase})`, async () => {
+    await withJournalTempDir(async ({ dir }) => {
+      const session = join(dir, "sessions", "probe"), path = join(session, "inbox.work.json");
+      const runtime = join(dir, "runtime"), guard = join(runtime, "journals.mutex.sqlite");
+      const initial = phase === "initial-staged", committed = phase === "renamed", retaining = phase === "retained-staged";
+      const target = initial ? path : join(`${path}.segments`, "0000000000000002.json");
+      await mkdir(session, { recursive: true, mode: 0o700 });
+      const seed = createStore(path);
+      if (!initial) {
+        seed.appendBatch([{ update_id: 1 }], 1);
+        seed.markQueued({ queueKind: "prompt", receiptId: "keep", sourceUpdateIds: [1], owner: queueOwnerIdentity });
+        if (retaining) seed.appendBatch([{ update_id: 2 }], 2);
+      }
+      const before = seed.read();
+      const script = `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        import { parentPort } from "node:worker_threads";
+        import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalStore } from ${JSON.stringify(new URL(lifetime === "worker" ? "../dist/lib/journal.js" : "../lib/journal.ts", import.meta.url).href)};
+        const target = ${JSON.stringify(target)}, phase = ${JSON.stringify(phase)};
+        function halt() {
+          if (!parentPort) process.exit(73);
+          parentPort.postMessage(phase);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+          throw new Error("Journal crash fixture outlived its test");
+        }
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          rename(from, to);
+          if (phase === "renamed" && to === target) halt();
+        };
+        syncBuiltinESMExports();
+        const store = createTelegramUpdateJournalStore({ path: ${JSON.stringify(path)}, profileName: "work", botIdentity: ${JSON.stringify(identity)},
+          sourceAccess: { directory: ${JSON.stringify(session)}, limits: ${JSON.stringify(sourceLimits)} },
+          withSourceSerialization: createTelegramJournalSourceSerialization(() => ${JSON.stringify(guard)}),
+          onPublicationBoundary(boundary, to) {
+            if (phase === "retained-staged") {
+              if (to.startsWith(${JSON.stringify(`${path}.retained${sep}`)}) && boundary === "after-write-before-rename") halt();
+            } else if (to === target && boundary === (phase === "initial-staged" ? "after-write-before-rename" : phase)) halt();
+          } });
+        if (phase === "retained-staged") {
+          const journalBindingKey = createTelegramUpdateJournalBindingKey({ path: ${JSON.stringify(path)}, profileName: "work", botIdentity: ${JSON.stringify(identity)} });
+          store.abandonPending({ journalBindingKey, entry: store.read().entries[1], operatorAuthorityId: "fixture-owner", isCurrent: () => true });
+        } else store.appendBatch([{ update_id: 2 }], 2);
+        process.exit(74);
+      `;
+      if (lifetime === "worker") {
+        const { Worker } = await import("node:worker_threads");
+        const { once } = await import("node:events");
+        const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(script)}`), { execArgv: [] });
+        try {
+          assert.deepEqual(await once(worker, "message", { signal: AbortSignal.timeout(8000) }), [phase]);
+          for (const mutex of [guard, getTelegramJournalFamilyMutexPath(path)]) {
+            assert.deepEqual(tryTelegramSqliteTransaction(mutex, () => assert.fail("Publication already holds the mutex")), { acquired: false });
+          }
+        } finally { assert.equal(await worker.terminate(), 1); }
+      } else {
+        const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script],
+          { encoding: "utf8", timeout: 10000 });
+        assert.equal(child.error, undefined);
+        assert.equal(child.status, 73, child.stderr);
+      }
+      const census = inspectTelegramSessionJournalNamespace({ directory: dir, profile: "work", pollingPath: path,
+        botIdentity: identity, limits: { ...sourceLimits, maxDirectoryEntries: 100 } });
+      assert.equal(census.sources.length, 1);
+      const evidence = census.sources[0]!.evidence;
+      assert.equal(evidence.kind, initial ? "absent" : "present");
+      if (evidence.kind === "present") {
+        assert.deepEqual(evidence.file.entries[0], before.entries[0]);
+        assert.equal(evidence.file.revision, committed ? 2 : before.revision);
+        assert.equal(evidence.file.acceptedThroughUpdateId, committed ? 2 : before.acceptedThroughUpdateId);
+        if (committed) assert.deepEqual(evidence.file.entries.map(e => [e.updateId, e.state]), [[1, "queued"], [2, "pending"]]);
+        else assert.deepEqual(evidence.file.entries, before.entries);
+      }
+      if (retaining) {
+        assert.deepEqual(await readdir(`${path}.retained`), []);
+        assert.equal(census.retainedInputs?.length ?? 0, 0, "Staged bytes are not a retained original");
+      }
+      const leftovers = (await readdir(session)).filter(name => name.endsWith(".tmp"));
+      assert.equal(leftovers.length, retaining || initial || phase === "after-write-before-rename" ? 1 : 0);
+      if (leftovers.length) {
+        const file = await stat(join(session, leftovers[0]!));
+        assert.equal(file.dev, (await stat(dirname(target))).dev);
+        if (process.platform !== "win32") assert.equal(file.mode & 0o777, 0o600);
+        assert.deepEqual(discoverTelegramSessionJournalPaths({ directory: dir, profileName: "work" }),
+          { complete: true, paths: [] }, "Polling and staging files are not recipient references");
+      }
+      const family = getTelegramJournalFamilyMutexPath(path);
+      assert.deepEqual(tryTelegramSqliteTransaction(guard, () => tryTelegramSqliteTransaction(family, () => true)),
+        { acquired: true, result: { acquired: true, result: true } },
+        "Exit releases both guards without reconstructing the journal");
+    });
+  });
+}
+
+for (const held of ["family", "source-and-family"] as const)
+test(`Journal mutexes exclude another process until native Worker exit (${held})`, async () => {
+  await withJournalTempDir(async ({ dir }) => {
+    const { Worker } = await import("node:worker_threads");
+    const { once } = await import("node:events");
+    const session = join(dir, "sessions", "host");
+    const path = join(session, "inbox.work.json"), siblingPath = join(dir, "sessions", "peer", "inbox.work.json");
+    const journal = createStore(path);
+    journal.appendBatch([{ update_id: 1 }], 1);
+    journal.markQueued({ queueKind: "prompt", receiptId: "keep", sourceUpdateIds: [1], owner: queueOwnerIdentity });
+    const queued = journal.read().entries[0];
+    const mutex = getTelegramJournalFamilyMutexPath(path), inode = (await stat(mutex, { bigint: true })).ino;
+    const source = getTelegramJournalSourceMutexPath(join(dir, "runtime")), sourceInode = (await stat(source, { bigint: true })).ino;
+    const independent = join(dir, "independent", "inbox.work.json");
+    createTelegramJournalSourceSerialization(() => source)(() => withTelegramJournalFamilyTransaction(siblingPath, () => {}));
+    const probes = { source, family: mutex, siblingFamily: getTelegramJournalFamilyMutexPath(siblingPath),
+      independentSource: getTelegramJournalSourceMutexPath(join(dirname(independent), "runtime")) };
+    const probe = async (expected: { source: boolean; family: boolean }) => {
+      const peer = await runNodeEval(`
+        import { lstatSync } from "node:fs";
+        import { DatabaseSync } from "node:sqlite";
+        const acquired = {};
+        for (const [resource, path] of Object.entries(${JSON.stringify(probes)})) {
+          if (!lstatSync(path).isFile()) throw new Error("Missing fixture mutex: " + resource);
+          const db = new DatabaseSync(path);
+          try {
+            db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
+            acquired[resource] = true;
+          } catch (error) {
+            if (error.errcode !== 5) throw error;
+            acquired[resource] = false;
+          } finally { db.close(); }
+        }
+        console.log(JSON.stringify(acquired));
+      `, { timeoutMs: 8_000 });
+      assert.equal(peer.code, 0, peer.stderr);
+      assert.deepEqual(JSON.parse(peer.stdout), { ...expected, siblingFamily: true, independentSource: true });
+    };
+    const fixture = `
+      import { parentPort, workerData } from "node:worker_threads";
+      import { createTelegramJournalSourceSerialization } from ${JSON.stringify(new URL("../dist/lib/journal.js", import.meta.url).href)};
+      import { tryTelegramSqliteTransaction } from ${JSON.stringify(new URL("../dist/lib/locks.js", import.meta.url).href)};
+      const holdFamily = () => tryTelegramSqliteTransaction(workerData.mutex, () => {
+        parentPort.postMessage("held");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+        throw new Error("fixture exceeded its lifetime");
+      });
+      if (workerData.source) createTelegramJournalSourceSerialization(() => workerData.source)(holdFamily);
+      else holdFamily();`;
+    const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(fixture)}`), {
+      workerData: { mutex, source: held === "source-and-family" ? source : undefined }, execArgv: [],
+    });
+    try {
+      assert.deepEqual(await once(worker, "message", { signal: AbortSignal.timeout(8_000) }), ["held"]);
+      assert.equal(tryTelegramSqliteTransaction(mutex, () => assert.fail("Family mutex was already held")).acquired, false);
+      const expectedMutex = held === "source-and-family" ? source : mutex;
+      const refused = (error: unknown) => error instanceof Error && error.cause instanceof TelegramFileTransactionBusyError && error.cause.message.endsWith(expectedMutex);
+      assert.throws(() => journal.appendBatch([{ update_id: 2 }], 2), refused);
+      if (held === "source-and-family")
+        assert.throws(() => createStore(siblingPath).appendBatch([{ update_id: 3 }], 3), refused);
+      else assert.deepEqual(createStore(siblingPath).appendBatch([{ update_id: 3 }], 3).addedUpdateIds, [3]);
+      assert.deepEqual(createStore(independent).appendBatch([{ update_id: 4 }], 4).addedUpdateIds, [4]);
+      // Same-process SQLite refusals do not prove that the OS lock survived those descriptor closes.
+      await probe({ source: held === "family", family: false });
+      assert.notEqual(worker.threadId, -1, "Worker must still be holding the transaction");
+    } finally { assert.equal(await worker.terminate(), 1); }
+    await probe({ source: true, family: true });
+    if (held === "source-and-family") assert.deepEqual(createStore(siblingPath).appendBatch([{ update_id: 3 }], 3).addedUpdateIds, [3]);
+    const census = inspectTelegramSessionJournalNamespace({ directory: dir, profile: "work", pollingPath: path, botIdentity: identity,
+      limits: { ...sourceLimits, maxDirectoryEntries: 100 } });
+    assert.equal(census.sources.length, 2);
+    assert.deepEqual(journal.read().entries, [queued]);
+    assert.deepEqual(journal.appendBatch([{ update_id: 2 }], 2).addedUpdateIds, [2]);
+    assert.equal((await stat(mutex, { bigint: true })).ino, inode);
+    assert.equal((await stat(source, { bigint: true })).ino, sourceInode);
+  });
+});
+
+for (const scenario of ["poll", "forward", "lease-lost", "entered-failure"] as const)
+test(`Admitted append waits only for the native source mutex (${scenario})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    if (!initial) createStore(path).appendBatch([{ update_id: 1 }]);
-    const script = `
-      import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalStore } from ${JSON.stringify(new URL("../lib/journal.ts", import.meta.url).href)};
-      const journalSerialization = createTelegramJournalSourceSerialization(() => ${JSON.stringify(join(dir, "journals.transaction"))});
-      const store = createTelegramUpdateJournalStore({ path: ${JSON.stringify(path)}, profileName: 'work', botIdentity: ${JSON.stringify(identity)},
-        sourceAccess: { directory: ${JSON.stringify(dir)}, limits: ${JSON.stringify(sourceLimits)} },
-        withSourceSerialization: journalSerialization,
-        onPublicationBoundary(boundary) { if (boundary === 'after-write-before-rename') process.exit(73); } });
-      store.appendBatch([{ update_id: 2 }]);
-      process.exit(74);
-    `;
-    const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script],
-      { encoding: "utf8", timeout: 10000 });
-    assert.equal(child.error, undefined);
-    assert.equal(child.status, 73, child.stderr);
-    assert.ok((await readdir(dir)).some((name) => name.endsWith(".tmp")), "Actual process interruption retains staging");
-    if (!initial) assert.deepEqual(await readdir(`${path}.segments`), [], "Segment staging must not pollute the strict namespace");
-    // The owned child is terminal: no surviving writer can publish its staged transition.
-    const evidence = readTelegramUpdateJournalSource({ directory: dir, path, profile: "work", botIdentity: identity,
-      version: 1, limits: sourceLimits });
-    assert.equal(evidence.kind, initial ? "absent" : "present");
-    if (evidence.kind === "present") assert.deepEqual(evidence.file.entries.map((entry) => entry.updateId), [1]);
+    const compiled = scenario === "forward" || scenario === "entered-failure";
+    const J = compiled ? await import("../dist/lib/journal.js") as unknown as typeof import("../lib/journal.ts") : await import("../lib/journal.ts");
+    const A = compiled ? await import("../dist/lib/workspace-admission.js") as unknown as typeof import("../lib/workspace-admission.ts") : await import("../lib/workspace-admission.ts");
+    const { Worker } = await import("node:worker_threads");
+    const { once } = await import("node:events");
+    const runtime = join(dir, "runtime"), state = join(runtime, "state.json"), mutex = J.getTelegramJournalSourceMutexPath(runtime);
+    const ledger = A.createTelegramWorkspaceAdmissionLedger({ path: state, stateProfile: "work",
+      profileKey: A.createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
+      owner: { processId: process.pid, processBirthId: getTelegramProcessBirthIdentity(process.pid, "source-wait") } });
+    let armed = false, writes = 0, prepares = 0, guardChecks = 0, microtaskSawPreparation: boolean | undefined;
+    const enteredFailure = new TelegramFileTransactionBusyError("busy-shaped failure after family entry");
+    const releaseErrors: unknown[] = [];
+    const store = J.createTelegramUpdateJournalStore({ path, botIdentity: identity, profileName: "work", workspaceAdmission: ledger,
+      withSourceSerialization: J.createTelegramJournalSourceSerialization(() => mutex), onPublicationBoundary(stage) {
+        if (!armed || stage !== "after-write-before-rename") return;
+        writes++;
+        queueMicrotask(() => { microtaskSawPreparation = prepares === 1; });
+        if (scenario === "entered-failure") throw enteredFailure;
+      } });
+    if (scenario === "poll") store.appendBatch([], 10);
+    else store.appendBatch([{ update_id: 10 }]);
+    const before = store.read();
+    armed = true;
+    const barrier = new Int32Array(new SharedArrayBuffer(4));
+    const fixture = `
+      import { parentPort, workerData } from "node:worker_threads";
+      import { createTelegramJournalSourceSerialization } from ${JSON.stringify(new URL("../dist/lib/journal.js", import.meta.url).href)};
+      createTelegramJournalSourceSerialization(() => workerData.mutex)(() => {
+        parentPort.postMessage("held");
+        const latch = new Int32Array(workerData.latch);
+        if (Atomics.wait(latch, 0, 0, 10_000) === "timed-out") throw Error("holder never released");
+      });`;
+    const holder = new Worker(new URL(`data:text/javascript,${encodeURIComponent(fixture)}`), { workerData: { mutex, latch: barrier.buffer }, execArgv: [] });
+    const exit = once(holder, "exit");
+    void exit.catch(() => undefined);
+    const release = () => { Atomics.store(barrier, 0, 1); Atomics.notify(barrier, 0); };
+    try {
+      assert.deepEqual(await once(holder, "message", { signal: AbortSignal.timeout(8_000) }), ["held"]);
+      const retried = Promise.withResolvers<void>();
+      const polling = scenario === "poll" ? { expectedCursor: 10, cursor: 11, preventRetry() {}, prepare(result: { addedUpdateIds: number[] }) {
+        assert.deepEqual(result.addedUpdateIds, [11]);
+        assert.equal(tryTelegramSqliteTransaction(mutex, () => true).acquired, true, "Prepare after releasing source");
+        prepares++;
+      } } : undefined;
+      let settled = false;
+      const forward = polling ? undefined : true;
+      const outcome = store.appendAdmitted!([{ update_id: 11 }], () => true, () => {
+        if (++guardChecks >= 5) retried.resolve();
+      }, error => releaseErrors.push(error), polling, forward).then(() => ({ ok: true as const }), error => ({ ok: false as const, error }))
+        .finally(() => { settled = true; });
+      await Promise.race([retried.promise, outcome]);
+      assert.equal(settled, false, "Native acquisition refusal must yield without settling or entering append");
+      assert.deepEqual(store.read(), before);
+      assert.equal(writes, 0);
+      const [lease] = ledger.read().leases;
+      assert.ok(lease, "The exact admission lease survives the wait");
+      assert.equal(withTelegramRuntimeStateTransaction(state, () => true, { attempts: 1 }), true, "No State loan survives the source wait");
+      if (scenario === "lease-lost") assert.equal(ledger.releaseAdmission(lease), true);
+      release();
+      assert.deepEqual(await exit, [0]);
+      const result = await outcome;
+      if (scenario === "lease-lost") {
+        assert.equal(result.ok, false);
+        if (!result.ok) assert.match(String(result.error), /leases changed before entry/);
+        assert.equal(writes, 0);
+        assert.equal(releaseErrors.length, 1);
+      } else if (scenario === "entered-failure") {
+        assert.equal(result.ok, false);
+        if (!result.ok) assert.equal(result.error.cause, enteredFailure, String(result.error));
+        assert.equal(writes, 1);
+      } else {
+        if (!result.ok) throw result.error;
+        assert.deepEqual(store.read().entries.map(entry => entry.updateId), polling ? [11] : [10, 11]);
+        assert.equal(store.readPollingCursor(), polling ? 11 : undefined);
+        assert.equal(writes, 1);
+        if (polling) assert.equal(microtaskSawPreparation, true, "Prepare must not yield after durable append");
+      }
+      assert.deepEqual(ledger.read().leases, []);
+      if (!result.ok) assert.deepEqual(store.read(), before);
+    } finally { release(); await exit; }
+  });
+});
+
+test("Journal stages in its family folder and refuses unsafe destinations or rename failure", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const destination = `${path}.segments`;
+    const store = createStore(path);
+    store.appendBatch([{ update_id: 1 }], 1);
+    const before = store.read();
+    const refuse = () => {
+      assert.throws(() => store.appendBatch([{ update_id: 2 }], 2));
+      assert.deepEqual(store.read(), before);
+    };
+    if (process.platform !== "win32") {
+      await rm(destination, { recursive: true, force: true });
+      await symlink(dir, destination, "dir");
+      refuse();
+      await rm(destination);
+      await mkdir(destination, { mode: 0o700 });
+      fs.chmodSync(destination, 0o775);
+      refuse();
+      fs.chmodSync(destination, 0o755);
+    }
+    const original = fs.lstatSync;
+    let observed = false;
+    fs.lstatSync = ((...args: Parameters<typeof fs.lstatSync>) => {
+      const value = Reflect.apply(original, fs, args);
+      if (args[0] === destination && typeof value?.dev === "bigint") {
+        observed = true;
+        value.dev += 1n;
+      }
+      return value;
+    }) as typeof fs.lstatSync;
+    syncBuiltinESMExports();
+    try { refuse(); } finally { fs.lstatSync = original; syncBuiltinESMExports(); }
+    assert.ok(observed);
+
+    const rename = fs.renameSync;
+    let attempts = 0;
+    fs.renameSync = (from, to) => {
+      if (dirname(String(to)) !== destination) return rename(from, to);
+      assert.equal(dirname(String(from)), dirname(path));
+      attempts++;
+      throw Object.assign(new Error("Rename refused"), { code: "EXDEV" });
+    };
+    syncBuiltinESMExports();
+    try { refuse(); } finally { fs.renameSync = rename; syncBuiltinESMExports(); }
+    assert.equal(attempts, 1);
+    assert.deepEqual(await readdir(destination), []);
+    assert.ok(!(await readdir(dirname(path))).some(name => name.endsWith(".tmp")));
+    store.appendBatch([{ update_id: 2 }], 2);
+    assert.equal(store.read().acceptedThroughUpdateId, 2);
+    if (process.platform !== "win32") assert.equal((await stat(destination)).mode & 0o777, 0o755);
+  });
+});
+
+test("Journal refuses a replaced staged file without publishing or removing the substitute", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const destination = `${path}.segments`;
+    let substitute = "";
+    const store = createStore(path, {
+      onPublicationBoundary(boundary, target) {
+        if (boundary !== "after-write-before-rename" || dirname(target) !== destination) return;
+        const name = fs.readdirSync(dir).find(name => name.endsWith(".tmp"));
+        assert.ok(name);
+        substitute = join(dir, name);
+        fs.renameSync(substitute, join(dir, "displaced"));
+        fs.writeFileSync(substitute, "unrelated", { mode: 0o600 });
+      },
+    });
+    store.appendBatch([{ update_id: 1 }], 1);
+    const before = store.read();
+    assert.throws(() => store.appendBatch([{ update_id: 2 }], 2), e => isJournalError(e, "conflict"));
+    assert.equal(await readFile(substitute, "utf8"), "unrelated");
+    assert.deepEqual(store.read(), before);
   });
 });
 
@@ -2411,7 +2767,7 @@ test("Source guard rejection precedes every journal transaction and preserves co
     const store = createStore(path, {
       withSourceSerialization() {
         gates++;
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalFamilyHeld(path), false);
         throw rejection;
       },
       onRecovery() { assert.fail("Recovery before gate"); },
@@ -2433,14 +2789,10 @@ test("Source guard rejection precedes every journal transaction and preserves co
       () => store.recoverDeadQueueOwner({ ...receipt, deadOwner: owner, recoveryOwner: queueOwnerIdentity }),
       () => store.removeCompleted([1]),
     ];
-    const originalMkdtemp = fs.mkdtempSync;
+    const mutex = getTelegramJournalFamilyMutexPath(path);
     const originalRead = fs.readFileSync;
     for (const evidence of ["{", JSON.stringify({ version: 1, profile: "foreign", botIdentity: identity, entries: [] })]) {
       await writeFile(path, evidence);
-      fs.mkdtempSync = ((...args: Parameters<typeof fs.mkdtempSync>) => {
-        assert.equal(String(args[0]).startsWith(`${path}.transaction`), false, "Gate must precede transaction creation");
-        return Reflect.apply(originalMkdtemp, fs, args);
-      }) as typeof fs.mkdtempSync;
       fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
         assert.notEqual(String(args[0]), path, "Gate must precede snapshot reads");
         return Reflect.apply(originalRead, fs, args);
@@ -2451,9 +2803,9 @@ test("Source guard rejection precedes every journal transaction and preserves co
           const before = gates;
           assert.throws(operation, (error) => error === rejection);
           assert.equal(gates, before + 1);
+          assert.equal(existsSync(mutex), false, "Gate must precede family mutex creation");
         }
       } finally {
-        fs.mkdtempSync = originalMkdtemp;
         fs.readFileSync = originalRead;
         syncBuiltinESMExports();
       }
@@ -2465,7 +2817,7 @@ test("Source guard rejection precedes every journal transaction and preserves co
 
 for (const liveSource of [false, true]) test(`Bare v1 source serialization follows Workspace admission and shares canonical input once (live=${liveSource})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "admission.json"), profileKey: "synthetic",
       owner: { processId: process.pid, processBirthId: `${process.pid}:synthetic` }, getProcessLiveness: () => "alive" });
     let held = false;
@@ -2475,15 +2827,15 @@ for (const liveSource of [false, true]) test(`Bare v1 source serialization follo
       ...(liveSource ? { sourceAccess: { directory: dir, limits: sourceLimits } } : {}),
       workspaceAdmission: {
         acquireAdmission(...args) {
-          assert.equal(existsSync(join(dir, "journals.transaction")), false);
-          assert.equal(existsSync(`${path}.transaction`), false);
+          assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
+          assert.equal(isJournalFamilyHeld(path), false);
           const result = ledger.acquireAdmission(...args);
           held = true;
           return result;
         },
         releaseAdmission(...args) {
-          assert.equal(existsSync(join(dir, "journals.transaction")), false);
-          assert.equal(existsSync(`${path}.transaction`), false);
+          assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
+          assert.equal(isJournalFamilyHeld(path), false);
           held = false;
           return ledger.releaseAdmission(...args);
         },
@@ -2491,14 +2843,14 @@ for (const liveSource of [false, true]) test(`Bare v1 source serialization follo
       withSourceSerialization(operation) {
         gates++;
         assert.equal(held, true);
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalFamilyHeld(path), false);
         assert.ok(ledger.read().leases.some((lease) => lease.scope.kind === "chat" && lease.scope.chatId === 7));
         return journalSerialization(operation);
       },
       onPublicationBoundary() {
         assert.equal(held, true);
-        assert.equal(existsSync(join(dir, "journals.transaction")), true);
-        assert.equal(existsSync(`${path}.transaction`), true);
+        assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), true);
+        assert.equal(isJournalFamilyHeld(path), true);
       },
     });
     store.appendBatch([{ update_id: 99, toJSON() { normalizations++; return { update_id: 1, message: { chat: { id: 7 } } }; } }]);
@@ -2513,35 +2865,27 @@ for (const liveSource of [false, true]) test(`Bare v1 source serialization follo
   });
 });
 
-for (const liveSource of [false, true]) test(`Real journal namespace contention excludes every store operation; legacy read is a negative control (live=${liveSource})`, async () => {
+for (const liveSource of [false, true]) test(`Rooted namespace contention excludes every store transaction (live=${liveSource})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const guard = join(dir, "runtime", "journals.mutex.sqlite");
+    const journalSerialization = createTelegramJournalSourceSerialization(() => guard);
     const evidence = JSON.stringify({ version: 1, profile: "foreign", botIdentity: identity, entries: [] });
     await writeFile(path, evidence);
     const journalUrl = new URL("../lib/journal.ts", import.meta.url).href;
     const script = `
-      import fs from 'node:fs';
-      import { syncBuiltinESMExports } from 'node:module';
       import { createTelegramJournalSourceSerialization } from ${JSON.stringify(journalUrl)};
       import { createTelegramUpdateJournalStore } from ${JSON.stringify(journalUrl)};
-      Atomics.wait = () => 'timed-out';
-      const transactionPath = ${JSON.stringify(join(dir, "journals.transaction"))};
-      const original = fs.existsSync;
-      let contentions = 0;
-      fs.existsSync = (...args) => {
-        const exists = Reflect.apply(original, fs, args);
-        if (String(args[0]) === transactionPath && exists) contentions++;
-        return exists;
-      };
-      syncBuiltinESMExports();
-      const journalSerialization = createTelegramJournalSourceSerialization(() => transactionPath);
+      import { TelegramFileTransactionBusyError } from ${JSON.stringify(new URL("../lib/locks.ts", import.meta.url).href)};
+      const transactionPath = ${JSON.stringify(guard)};
+      let refusals = 0;
+      const serialize = createTelegramJournalSourceSerialization(() => transactionPath);
+      const journalSerialization = Object.assign(run => serialize(run, 'try'), { assertRoot: serialize.assertRoot });
       const store = createTelegramUpdateJournalStore({ path: ${JSON.stringify(path)}, profileName: 'work',
         botIdentity: ${JSON.stringify(identity)}, withSourceSerialization: journalSerialization,
         ${liveSource ? `sourceAccess: ${JSON.stringify({ directory: dir, limits: sourceLimits })},` : ""} });
       const methods = Object.keys(store).flatMap(method => method === 'routingInputs'
         ? Object.keys(store.routingInputs).map(key => 'routingInputs.' + key) : [method]);
       for (const method of methods) {
-        const before = contentions;
         try {
           if (method === 'appendBatch') store[method]([{ update_id: 1 }]);
           else if (method === 'recordLowCursorStop') store[method]({ savedCursor: 2, first: 1, last: 1, count: 1, isCurrent: () => true });
@@ -2552,30 +2896,29 @@ for (const liveSource of [false, true]) test(`Real journal namespace contention 
           else store[method]({});
           throw new Error('Operation bypassed source serialization: ' + method);
         } catch (error) {
-          if (!error.message.includes('Timed out acquiring Telegram lock transaction: ' + transactionPath)) throw error;
-          if (contentions <= before) throw new Error('No actual acquisition contention: ' + method);
+          while (error.cause) error = error.cause;
+          if (!(error instanceof TelegramFileTransactionBusyError) || !error.message.endsWith(transactionPath)) throw error;
+          refusals++;
         }
       }
-      console.log(JSON.stringify({ contentions, methods }));
+      console.log(JSON.stringify({ refusals, methods }));
     `;
     journalSerialization(() => {
-      // Every method waits out one lock timeout; slower runners (Windows) need headroom beyond the sum.
       const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script],
         { encoding: "utf8", timeout: 60_000 });
       assert.equal(child.error, undefined);
       assert.equal(child.status, 0, child.stderr);
       const result = JSON.parse(child.stdout);
-      assert.ok(result.contentions > 0, "Actual failed acquisitions, not a pre-attempt marker");
+      assert.equal(result.refusals, result.methods.length, "Each method was refused by the actual source mutex");
       assert.deepEqual(result.methods.sort(), ["read", "readPollingCursor", "readLowCursorStop", "recordLowCursorStop", "completeEmptyProbe", "appendBatch", "abandonPending", "inspectPendingRetention", "markQueued", "markExecutionFailure", "applyOperatorDisposition",
         "offerQueuedHandoff", "acceptQueuedHandoff", "cancelQueuedHandoff", "completeQueued", "completeQueuedExact", "discardQueued", "recoverDeadQueueOwner", "removeCompleted", "removeCompletedExact", "inspectSourceCompletion", "inspectQueuedReceipt", "routingInputs.arm", "routingInputs.select", "routingInputs.expire", "routingInputs.inspectExpiry", "routingInputs.inspectGroupExpiry"].sort());
       assert.equal(fs.readFileSync(path, "utf8"), evidence);
-      assert.equal(existsSync(`${path}.transaction`), false);
+      assert.equal(isJournalFamilyHeld(path), false);
       assert.equal(existsSync(join(dir, "recovery")), false);
-      // The same legacy reader can rewrite this empty foreign snapshot under grant exclusion.
-      assert.equal(createStore(path).read().profile, "work");
-      assert.notEqual(fs.readFileSync(path, "utf8"), evidence);
     });
-    assert.equal(createStore(path, { withSourceSerialization: journalSerialization }).read().profile, "work");
+    // The same empty foreign snapshot can be rebound after release.
+    assert.equal(createStore(path).read().profile, "work");
+    assert.notEqual(fs.readFileSync(path, "utf8"), evidence);
   });
 });
 
@@ -2584,7 +2927,7 @@ for (const liveSource of [false, true]) test(`Paired v1 journal holds Workspace/
     const configPath = join(dir, "telegram.json");
     await writeFile(configPath, JSON.stringify({ profiles: { work: { botToken: "123:journal-secret" } } }));
     const config = createTelegramConfigStore({ agentDir: dir, configPath });
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     await config.load();
     config.activateProfile("work");
     const ledger = createTelegramWorkspaceAdmissionLedger({
@@ -2600,14 +2943,14 @@ for (const liveSource of [false, true]) test(`Paired v1 journal holds Workspace/
       workspaceAdmission: {
         acquireAdmission(...args) {
           assert.equal(existsSync(`${configPath}.transaction`), false);
-          assert.equal(existsSync(`${path}.transaction`), false);
+          assert.equal(isJournalFamilyHeld(path), false);
           const lease = ledger.acquireAdmission(...args);
           held = true;
           return lease;
         },
         releaseAdmission(...args) {
           assert.equal(existsSync(`${configPath}.transaction`), false);
-          assert.equal(existsSync(`${path}.transaction`), false);
+          assert.equal(isJournalFamilyHeld(path), false);
           held = false;
           return ledger.releaseAdmission(...args);
         },
@@ -2615,7 +2958,7 @@ for (const liveSource of [false, true]) test(`Paired v1 journal holds Workspace/
       withSourceSerialization: journalSerialization,
       withPairedAdmission(updates, publish) {
         assert.equal(held, true);
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalFamilyHeld(path), false);
         const message = updates[0]?.message as { from?: { id?: number }; chat?: { id?: number } } | undefined;
         const userId = message?.from?.id;
         if (typeof userId !== "number") return { admitted: false };
@@ -2623,14 +2966,14 @@ for (const liveSource of [false, true]) test(`Paired v1 journal holds Workspace/
         return config.withPairedUserAdmission("work", identity.tokenSha256, userId, () => {
           assert.equal(config.getAllowedUserId(), userId);
           assert.equal(existsSync(`${configPath}.transaction`), true);
-          assert.equal(existsSync(`${path}.transaction`), false);
+          assert.equal(isJournalFamilyHeld(path), false);
           return publish();
         }, () => { if (!current) throw new Error("fixture stale receiver"); });
       },
       onPublicationBoundary(boundary) {
         assert.equal(held, true);
         assert.equal(existsSync(`${configPath}.transaction`), true);
-        assert.equal(existsSync(`${path}.transaction`), true);
+        assert.equal(isJournalFamilyHeld(path), true);
         publications++;
         if (failWrite && boundary === "after-write-before-rename") throw new Error("fixture failed publication");
       },
@@ -2649,8 +2992,8 @@ for (const liveSource of [false, true]) test(`Paired v1 journal holds Workspace/
     const isCurrent = () => {
       assert.equal(held, true);
       assert.ok(ledger.read().leases.some((lease) => lease.operationKind === "journal.append"));
-      assert.equal(existsSync(join(dir, "journals.transaction")), true);
-      assert.equal(existsSync(`${path}.transaction`), true);
+      assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), true);
+      assert.equal(isJournalFamilyHeld(path), true);
       return receiverGeneration === capturedGeneration;
     };
     assert.deepEqual(store.appendBatch([delivery(20)], undefined, isCurrent).addedUpdateIds, [20]);
@@ -2701,7 +3044,7 @@ test("Paired v1 denial does not read or repair retained journal evidence", async
     let recoveries = 0;
     const store = createStore(path, {
       withSourceSerialization() { assert.fail("Sender denial must never fall back to lock-only serialization"); },
-      withPairedAdmission() { gates++; assert.equal(existsSync(`${path}.transaction`), false); return { admitted: false }; },
+      withPairedAdmission() { gates++; assert.equal(isJournalFamilyHeld(path), false); return { admitted: false }; },
       onPublicationBoundary: () => { publications++; },
       onRecovery: () => { recoveries++; },
     });
@@ -2732,7 +3075,7 @@ for (const liveSource of [false, true]) test(`Exclusion journal serializes Works
     const configPath = join(dir, "telegram.json");
     await writeFile(configPath, JSON.stringify({ profiles: { work: { botToken: "123:journal-secret" } } }));
     const config = createTelegramConfigStore({ agentDir: dir, configPath });
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     await config.load();
     assert.equal(config.activateProfile("work"), true);
     const admission = createTelegramWorkspaceAdmissionLedger({
@@ -2747,14 +3090,14 @@ for (const liveSource of [false, true]) test(`Exclusion journal serializes Works
       workspaceAdmission: {
         acquireAdmission(...args) {
           assert.equal(existsSync(`${configPath}.transaction`), false);
-          assert.equal(existsSync(`${path}.transaction`), false);
+          assert.equal(isJournalFamilyHeld(path), false);
           const result = admission.acquireAdmission(...args);
           workspaceHeld = true;
           return result;
         },
         releaseAdmission(...args) {
           assert.equal(existsSync(`${configPath}.transaction`), false);
-          assert.equal(existsSync(`${path}.transaction`), false);
+          assert.equal(isJournalFamilyHeld(path), false);
           workspaceHeld = false;
           return admission.releaseAdmission(...args);
         },
@@ -2762,13 +3105,13 @@ for (const liveSource of [false, true]) test(`Exclusion journal serializes Works
       withSourceSerialization: journalSerialization,
       withPairingAdmission(publish) {
         assert.equal(workspaceHeld, true);
-        assert.equal(existsSync(`${path}.transaction`), false);
+        assert.equal(isJournalFamilyHeld(path), false);
         return config.withPairingAdmission("work", identity.tokenSha256, publish);
       },
       onPublicationBoundary(boundary) {
         if (workspaceHeld) {
           assert.equal(existsSync(`${configPath}.transaction`), true);
-          assert.equal(existsSync(`${path}.transaction`), true);
+          assert.equal(isJournalFamilyHeld(path), true);
           guardedPublications++;
         }
         if (rejectPublication && boundary === "after-write-before-rename") throw new Error("fixture publication failure");
@@ -2991,7 +3334,7 @@ test("Update journal runtime binding separates worker and process recovery ident
 for (const queueKind of ["prompt", "control"] as const) {
   test(`Historical receipt/completion proofs stay scoped across session replacement (${queueKind})`, async () => {
     await withJournalTempDir(async ({ dir }) => {
-      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
       let sessionId: string | undefined = "session-a";
       const runtimeIdentity = { instanceId: "old-runtime", processId: process.pid, processBirthId: "fixture-birth" };
       const runtime = createTelegramUpdateJournalBindingRuntime({
@@ -3046,9 +3389,81 @@ for (const queueKind of ["prompt", "control"] as const) {
   });
 }
 
+for (const phase of ["acquire", "release", "lost-release", "stale"] as const) {
+  test(`Session succession waits for exact State admission before the next tombstone (${phase})`, async () => {
+    await withJournalTempDir(async ({ dir }) => {
+      const root = join(dir, "tmp", "pi-telegram"), state = join(root, "state.json"), key = "manual:session";
+      let hold = false, entries = 0, current = true;
+      const blocked = Promise.withResolvers<void>();
+      const ledger = createTelegramWorkspaceAdmissionLedger({ path: state, stateProfile: "work",
+        profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
+        owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` }, getProcessLiveness: () => "alive",
+        stateTransaction(path, run, options) {
+          if (hold && entries === (phase === "acquire" || phase === "stale" ? 0 : 1)) {
+            blocked.resolve();
+            return withTelegramRuntimeStateTransaction(path, () => withTelegramRuntimeStateTransaction(path, run, options));
+          }
+          entries++;
+          const result = withTelegramRuntimeStateTransaction(path, run, options);
+          if (phase === "lost-release" && entries === 2 && armed) throw new Error("Lost release ACK");
+          return result;
+        },
+      });
+      let armed = false;
+      const runtime = createTelegramUpdateJournalBindingRuntime({
+        base: { getProfileName: () => "work", getBotToken: () => "fixture", getBotId: () => undefined,
+          getWorkspaceAdmission: () => ledger, withSourceSerialization: createTelegramJournalSourceSerialization(() => join(root, "runtime", "journals.mutex.sqlite")) },
+        getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
+        getFollowerJournalPath: (binding, profile, sid) => resolveTelegramSessionJournalPath(sid!, binding, dir, profile),
+        getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: () => true,
+      });
+      const old = runtime.createRecipientResolver(key, "a")()!, next = runtime.createRecipientResolver(key, "b")()!;
+      const updates = [1, 2].map(update_id => ({ update_id, message: { text: String(update_id) } }));
+      old.journal.appendBatch(updates);
+      const sibling = runtime.createRecipientResolver(key, "orphan")()!;
+      sibling.journal.appendBatch([{ update_id: 3 }]);
+      const lag = await import("../lib/loop-lag.ts");
+      const waits = () => lag.readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
+      const before = waits();
+      hold = armed = true; entries = 0;
+      const adopt = async () => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a",
+        successorSessionId: "b", isCurrent: () => current });
+      const pending = adopt();
+      await Promise.race([blocked.promise, pending.then(() => assert.fail("Missing State contention"), () => {})]);
+      hold = false;
+      if (phase === "stale") current = false;
+      if (waits() !== before) await pending.catch(() => {});
+      assert.equal(waits(), before);
+      assert.equal(runtime.inspectSourceAbandonment(old.recoveryKey, 1)?.operatorAuthorityId, TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX + "b");
+      assert.deepEqual(old.journal.read().entries.map(e => e.updateId), [2]);
+      assert.deepEqual(next.journal.read().entries.map(e => e.update), entries ? updates.slice(0, 1) : []);
+      const removed = sweepFromPeer(root, "work", "fixture", ["b"]);
+      assert.ok(removed.includes(resolveTelegramSessionJournalPath("orphan", key, dir, "work")));
+      assert.ok(runtime.inspectSourceAbandonment(old.recoveryKey, 1), "Peer sweep lost the retained predecessor");
+      if (phase === "stale" || phase === "lost-release") {
+        await assert.rejects(pending);
+        assert.deepEqual(old.journal.read().entries.map(e => e.updateId), [2]);
+        current = true; armed = false;
+        const fresh = await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a",
+          successorSessionId: "c", isCurrent: () => current });
+        assert.deepEqual(fresh.adoptedUpdateIds, [2]);
+        assert.deepEqual(runtime.createRecipientResolver(key, "c")()!.journal.read().entries.map(e => e.update), updates.slice(1));
+        assert.deepEqual(next.journal.read().entries.map(e => e.update), phase === "stale" ? [] : updates.slice(0, 1));
+        assert.deepEqual(sweepFromPeer(root, "work", "fixture", ["c"]).filter(path => path === resolveTelegramSessionJournalPath("a", key, dir, "work")), []);
+      } else {
+        assert.deepEqual((await pending).adoptedUpdateIds, [1, 2]);
+        assert.deepEqual(next.journal.read().entries.map(e => e.update), updates);
+      }
+      assert.deepEqual(ledger.read().leases, []);
+      assert.ok(sweepFromPeer(root, "work", "fixture").includes(resolveTelegramSessionJournalPath("a", key, dir, "work")),
+        "No permanent pin after all named successors leave the keep set");
+    });
+  });
+}
+
 test("Session succession adopts only unclaimed predecessor pending input, committing it away before successor admission", async () => {
   await withJournalTempDir(async ({ dir }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     const runtimeIdentity = { instanceId: "same-process", processId: process.pid, processBirthId: "fixture-birth" };
     const runtime = createTelegramUpdateJournalBindingRuntime({
       base: { getProfileName: () => "work", getBotToken: () => "session-adoption-token", getBotId: () => 7,
@@ -3069,13 +3484,13 @@ test("Session succession adopts only unclaimed predecessor pending input, commit
     let current = true;
     const before = await readJournalFixtureTree(dir);
     for (const invalid of [{ predecessorSessionId: "session-b" }, { predecessorSessionId: "" }, { isCurrent: () => false }]) {
-      assert.throws(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
+      await assert.rejects(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
         successorSessionId: "session-b", isCurrent: () => current, ...invalid }), /Telegram session adoption/);
     }
     assert.deepEqual(await readJournalFixtureTree(dir), before, "Refused adoption writes nothing");
     // Authority loss while writing the private copy leaves the executable source in place, uncommitted.
     let checks = 0;
-    assert.throws(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
+    await assert.rejects(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
       successorSessionId: "session-b", isCurrent: () => current && ++checks < 4 }), /lost authority/);
     assert.deepEqual(predecessor.journal.read().entries.map(entry => entry.updateId), [1, 2, 3, 4]);
     assert.deepEqual(successor.journal.read().entries, []);
@@ -3086,7 +3501,7 @@ test("Session succession adopts only unclaimed predecessor pending input, commit
     const crashed = runtime.inspectSourceAbandonment(predecessor.recoveryKey, 4)!;
     assert.equal(crashed.operatorAuthorityId, `${TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX}session-b`);
     assert.equal(crashed.operatorAuthorityId.startsWith("telegram-owner:"), false, "Owner-cancellation consumers cannot match adoption");
-    const adopted = runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
+    const adopted = await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
       successorSessionId: "session-b", isCurrent: () => current });
     assert.deepEqual(adopted, { adoptedUpdateIds: [1, 2], retainedUpdateIds: [] }, "Retry reuses the uncommitted private copy");
     assert.deepEqual(predecessor.journal.read().entries.map(entry => [entry.updateId, entry.state]), [[3, "queued"]],
@@ -3096,9 +3511,9 @@ test("Session succession adopts only unclaimed predecessor pending input, commit
     assert.ok(runtime.inspectSourceAbandonment(predecessor.recoveryKey, 4), "Crash-window original remains privately retained");
     assert.deepEqual(successor.journal.appendBatch([updates.get(2)!]).duplicateUpdateIds, [2],
       "A lost-ACK leader retry de-duplicates in the successor journal");
-    assert.deepEqual(runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
+    assert.deepEqual(await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
       successorSessionId: "session-b", isCurrent: () => current }), { adoptedUpdateIds: [], retainedUpdateIds: [] });
-    assert.deepEqual(runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
+    assert.deepEqual(await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
       successorSessionId: "session-c", isCurrent: () => current }), { adoptedUpdateIds: [], retainedUpdateIds: [] });
     assert.deepEqual(third.journal.read().entries, [], "A later successor cannot re-adopt committed inputs");
   });
@@ -3106,7 +3521,7 @@ test("Session succession adopts only unclaimed predecessor pending input, commit
 
 test("Active follower succession records the first session and advances only after adoption succeeds", async () => {
   await withJournalTempDir(async ({ dir }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     let sessionId: string | undefined, key = "manual:a";
     const runtime = createTelegramUpdateJournalBindingRuntime({
       base: { getProfileName: () => "work", getBotToken: () => "session-succession-token", getBotId: () => 7,
@@ -3115,18 +3530,18 @@ test("Active follower succession records the first session and advances only aft
       getFollowerJournalPath: (bindingKey, profileName, sid) => resolveTelegramSessionJournalPath(sid!, bindingKey, dir, profileName),
       getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => sessionId, isFollowerRegistered: () => true,
     });
-    assert.equal(runtime.prepareActiveFollowerSuccession(() => true), undefined, "No session identity, no succession");
+    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "No session identity, no succession");
     sessionId = "session-a";
     runtime.createRecipientResolver(key, "session-a")()!.journal.appendBatch([{ update_id: 5, message: { text: "pending" } }]);
-    assert.equal(runtime.prepareActiveFollowerSuccession(() => true), undefined, "First preparation only records");
-    assert.equal(runtime.prepareActiveFollowerSuccession(() => true), undefined, "Same-session refresh adopts nothing");
+    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "First preparation only records");
+    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "Same-session refresh adopts nothing");
     sessionId = "session-b";
-    assert.throws(() => runtime.prepareActiveFollowerSuccession(() => false), /lost successor authority/);
+    await assert.rejects(() => runtime.prepareActiveFollowerSuccession(() => false), /lost successor authority/);
     assert.deepEqual(runtime.createRecipientResolver(key, "session-a")()!.journal.read().entries.map(entry => entry.updateId), [5]);
-    assert.deepEqual(runtime.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [5], retainedUpdateIds: [] },
+    assert.deepEqual(await runtime.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [5], retainedUpdateIds: [] },
       "Refused preparation keeps the predecessor and retries");
     key = "manual:other"; sessionId = "session-c";
-    assert.equal(runtime.prepareActiveFollowerSuccession(() => true), undefined, "Another recipient key never adopts");
+    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "Another recipient key never adopts");
     assert.deepEqual(runtime.createRecipientResolver(key, "session-c")()!.journal.read().entries, []);
   });
 });
@@ -3216,7 +3631,7 @@ for (const artifact of ["source", "compiled"] as const)
 test(`Historical orphan origin comes only from the bounded native family snapshot (${artifact})`, async () => {
   const M = artifact === "source" ? { createTelegramUpdateJournalBindingRuntime } : await import("../dist/lib/journal.js");
   await withJournalTempDir(async ({ dir, path }) => {
-    const serialize = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const serialize = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     let serialDepth = 0;
     const runtime = M.createTelegramUpdateJournalBindingRuntime({ base: {
       getProfileName: () => "work", getBotToken: () => "123:journal-secret", getBotId: () => 42,
@@ -3560,6 +3975,135 @@ test("Update journal derives conservative Workspace admission scopes", () => {
   ]);
 });
 
+test("Configured journal admission cannot disappear into an unguarded binding", async () => {
+  await withJournalTempDir(async ({ path }) => {
+    const resolve = createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => "work",
+      getBotToken: () => "fixture", getBotId: () => 7, getJournalPath: () => path,
+      getWorkspaceAdmission: () => undefined });
+    assert.throws(resolve, /admission authority is unavailable/);
+    assert.equal(existsSync(path), false);
+  });
+});
+
+for (const kind of ["append", "handoff"] as const)
+for (const fault of ["acquire", "release", "missing-release"] as const)
+test(`Synchronous journal ${kind} distinguishes State contention before and after publication (${fault})`, async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    let attempts = 0, publications = 0;
+    const ledger = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "state.json"), stateProfile: "work",
+      profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
+      owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` }, getProcessLiveness: () => "alive",
+      stateTransaction(candidate, run, options) {
+        if (++attempts === (fault === "acquire" ? 1 : fault === "release" ? 2 : 0)) throw new TelegramFileTransactionBusyError("held admission");
+        return withTelegramRuntimeStateTransaction(candidate, run, options);
+      } });
+    const store = createStore(path, { workspaceAdmission: fault === "missing-release" ? { acquireAdmission: ledger.acquireAdmission,
+      releaseAdmission(lease) { assert.ok(ledger.releaseAdmission(lease)); return false; } } : ledger,
+      onPublicationBoundary(boundary) { if (boundary === "after-write-before-rename") publications++; } });
+    const seed = createStore(path);
+    const receipt = { queueKind: "prompt" as const, receiptId: "held", sourceUpdateIds: [1] };
+    if (kind === "handoff") seed.appendBatch([{ update_id: 1 }], 1);
+    const expectedOwner = kind === "handoff" ? seed.markQueued({ ...receipt, owner: queueOwnerIdentity }).queueOwner! : undefined;
+    const operation = () => kind === "append" ? store.appendBatch([{ update_id: 1 }], 1) : store.offerQueuedHandoff({ ...receipt,
+      expectedOwner: expectedOwner!, recipientOwner: { ...queueOwnerIdentity, instanceId: "recipient" },
+      handoffToken: createTelegramUpdateQueueHandoffToken(), isCurrent: () => true });
+    assert.throws(operation, fault === "acquire" ? TelegramFileTransactionBusyError : AggregateError);
+    assert.equal(publications, fault === "acquire" ? 0 : 1);
+    assert.equal(ledger.read().leases.length, fault === "release" ? 1 : 0);
+    const cold = createStore(path).read();
+    if (kind === "append") assert.equal(cold.acceptedThroughUpdateId, fault === "acquire" ? undefined : 1);
+    else assert.equal(!!cold.entries[0]?.queueHandoff, fault !== "acquire");
+  });
+});
+
+for (const role of ["Donor offer", "Recipient acceptance"] as const)
+for (const fault of ["none", "acquire", "before-cas", "release", "lost-release", "lost-publication",
+  "damaged", ...(role === "Recipient acceptance" ? ["withdrawn"] : [])])
+test(`${role} waits only before State entry and never repeats publication (${fault})`, async () => {
+  const recipient = role === "Recipient acceptance";
+  await withJournalTempDir(async ({ dir, path }) => {
+    const state = join(dir, "state.json"), seed = createStore(path);
+    seed.appendBatch([{ update_id: 1 }, { update_id: 2 }], 2);
+    const group = { queueKind: "prompt" as const, receiptId: "group", sourceUpdateIds: [1, 2] };
+    const expectedOwner = seed.markQueued({ ...group, owner: queueOwnerIdentity }).queueOwner!;
+    const offer = { ...group, expectedOwner, recipientOwner: { ...queueOwnerIdentity, instanceId: "recipient" },
+      handoffToken: createTelegramUpdateQueueHandoffToken() };
+    const offered = recipient ? seed.offerQueuedHandoff(offer) : undefined;
+    const original = seed.read();
+    let attempts = 0, current = true, inside = false, checks = 0, publications = 0;
+    const ledger = createTelegramWorkspaceAdmissionLedger({ path: state, stateProfile: "work",
+      profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
+      owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` }, getProcessLiveness: () => "alive",
+      stateTransaction(candidate, run, options) {
+        const attempt = ++attempts;
+        assert.equal(options?.attempts, 1);
+        const enter = () => withTelegramRuntimeStateTransaction(candidate, () => {
+          inside = true;
+          try { return run(); } finally { inside = false; }
+        }, options);
+        if (attempt === 3) return withTelegramRuntimeStateTransaction(candidate, () => {
+          if (fault === "release") queueMicrotask(() => { current = false; });
+          return enter();
+        });
+        const result = enter();
+        if (attempt === 4 && fault === "lost-release") throw new TelegramFileTransactionBusyError("lost release ACK");
+        return result;
+      } });
+    const errors: unknown[] = [];
+    const journal = createTelegramUpdateJournalStore({ path, botIdentity: identity, profileName: "work",
+      queueRuntimeIdentity: recipient ? offer.recipientOwner : queueOwnerIdentity, workspaceAdmission: ledger,
+      withSourceSerialization(run) {
+        const result = run();
+        if (fault === "lost-publication" && publications) throw new Error("lost publication ACK");
+        return result;
+      },
+      onPublicationBoundary(boundary) { if (boundary === "after-write-before-rename") publications++; } });
+    const request = { ...structuredClone(offer), isCurrent() {
+        assert.equal(inside, false);
+        return current && (++checks !== 2 || fault !== "before-cas");
+      } };
+    const mutate = recipient ? journal.acceptAdmitted! : journal.offerAdmitted!;
+    const pending = withTelegramRuntimeStateTransaction(state, () => mutate(request, () => {
+      if (!current) throw new Error("obsolete admission");
+    }, error => errors.push(error)));
+    assert.equal(attempts, 1);
+    assert.equal(publications, 0);
+    request.sourceUpdateIds.pop();
+    request.recipientOwner.instanceId = "substitute";
+    if (fault === "withdrawn") seed.cancelQueuedHandoff(offer);
+    if (fault === "damaged") writeFileSync(path, "{broken");
+    if (fault === "acquire") current = false;
+    if (fault === "acquire" || fault === "before-cas" || fault === "lost-publication")
+      await assert.rejects(pending, fault === "acquire" ? /obsolete admission/ : fault === "before-cas" ? /no longer current/ : /lost publication ACK/);
+    else if (fault === "withdrawn") await assert.rejects(pending, /stale or unauthenticated/);
+    else if (fault === "damaged") await assert.rejects(pending);
+    else {
+      const result = await pending;
+      assert.deepEqual("acceptedUpdateIds" in result ? result.acceptedUpdateIds : result.offeredUpdateIds, [1, 2]);
+    }
+    assert.equal(attempts, fault === "acquire" ? 2 : 4);
+    assert.equal(errors.length, fault === "lost-release" ? 1 : 0);
+    assert.equal(current, fault !== "acquire" && fault !== "release");
+    const refused = fault === "acquire" || fault === "before-cas" || fault === "withdrawn" || fault === "damaged";
+    assert.equal(publications, refused ? 0 : 1);
+    if (fault === "damaged") assert.equal(await readFile(path, "utf8"), "{broken");
+    else if (fault === "withdrawn") assert.ok(seed.read().entries.every(e => !e.queueHandoff && e.queueOwner?.acquisitionId === expectedOwner.acquisitionId));
+    else if (refused) assert.deepEqual(seed.read(), original);
+    else if (offered) {
+      const entries = seed.read().entries;
+      assert.equal(entries.length, 2);
+      for (const entry of entries) {
+        assert.equal(entry.queueHandoff, undefined);
+        assert.equal(entry.queueOwner?.handoffId, offered.handoff.handoffId);
+        assert.equal(entry.queueOwner?.instanceId, "recipient");
+        assert.deepEqual(entry.queueOwner, entries[0]!.queueOwner);
+      }
+    }
+    else assert.deepEqual(seed.read().entries.map(entry => entry.queueHandoff?.recipientOwner.instanceId), ["recipient", "recipient"]);
+    assert.deepEqual(ledger.read().leases, []);
+  });
+});
+
 test("Update journal holds Workspace admission through publication and releases it", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
     const admissionPath = join(dir, "workspace-admission.json");
@@ -3767,6 +4311,7 @@ test("Update journal appends batches, deduplicates exact replay, and removes ent
     assert.deepEqual((await readdir(dir)).sort(), [
       "inbox.work.json",
       "inbox.work.json.segments",
+      "runtime",
     ]);
     assert.deepEqual(await readdir(`${path}.segments`), [
       "0000000000000001.json",
@@ -3782,11 +4327,11 @@ for (const liveSource of [false, true]) {
     test(`Exact completed-source removal is atomic and never guesses missing evidence (${scenario}, live=${liveSource})`,
       async () => {
       await withJournalTempDir(async ({ dir, path }) => {
-        const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+        const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
         const store = createStore(path, { ...(liveSource ? { sourceAccess: { directory: dir, limits: sourceLimits } } : {}),
           withSourceSerialization: journalSerialization, onPublicationBoundary() {
-            assert.equal(existsSync(`${path}.transaction`), true);
-            assert.equal(existsSync(join(dir, "journals.transaction")), true);
+            assert.equal(isJournalFamilyHeld(path), true);
+            assert.equal(isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), true);
           } });
         store.appendBatch([{ update_id: 1, message: { text: "first" } }, { update_id: 2, message: { text: "second" } }], 2);
         const sources = store.read().entries.map(createTelegramUpdateJournalEntryDigest);
@@ -3828,7 +4373,7 @@ for (const liveSource of [false, true]) {
           assert.throws(() => store.removeCompletedExact([1, 2], expected), error => isJournalError(error, "conflict"));
         }
         if (scenario !== "match") assert.deepEqual(await fingerprint(), before, "one mismatch retains the entire batch without publication or repair");
-        assert.equal(existsSync(`${path}.transaction`) || existsSync(join(dir, "journals.transaction")), false);
+        assert.equal(isJournalFamilyHeld(path) || isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
       });
     });
   }
@@ -3838,7 +4383,7 @@ for (const scenario of ["match", "missing", "pending", "completed", "subset", "s
   "detached", "invalid", "corrupt", "foreign-token", "unprepared", "offered"] as const) {
   test(`Strict queued receipt inspection observes complete immutable source authority without publication (${scenario})`, async () => {
     await withJournalTempDir(async ({ dir, path }) => {
-      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
       const options = { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization: journalSerialization };
       const store = createStore(path, options);
       store.appendBatch([1, 2, 99].map(update_id => ({ update_id, message: { text: `original-${update_id}` } })), 99);
@@ -3896,12 +4441,12 @@ for (const scenario of ["normal", "control", "subset-proof", "ordinary", "before
   "partial-receipt", "owner", "runtime", "offered", "pending-digest", "unrelated-source", "malformed", "unprepared", "writer-ended", "capacity", "resolver"] as const) {
   test(`Queued source completion requires whole receipt ownership and one atomic scoped ACK (${scenario})`, async () => {
     await withJournalTempDir(async ({ dir, path }) => {
-      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
       let armed = false;
       const options = { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization: journalSerialization,
         ...(scenario === "capacity" ? { maxEntries: 2 } : {}), queueRuntimeIdentity: queueOwnerIdentity,
         onPublicationBoundary(boundary: string) {
-          assert.ok(existsSync(`${path}.transaction`) && existsSync(join(dir, "journals.transaction")));
+          assert.ok(isJournalFamilyHeld(path) && isJournalMutexHeld(join(dir, "journals.mutex.sqlite")));
           if (armed && boundary === scenario) throw new Error("Fixture queued completion publication interrupted");
           if (armed && scenario === "detached-input") completions[0]!.completionSha256 = "f".repeat(64);
         } };
@@ -3972,7 +4517,7 @@ for (const scenario of ["normal", "control", "subset-proof", "ordinary", "before
           assert.deepEqual(cold.inspectSourceCompletion(expected[0]!), expected[0], "capacity never evicts an older ACK");
         }
       }
-      assert.equal(existsSync(`${path}.transaction`) || existsSync(join(dir, "journals.transaction")), false);
+      assert.equal(isJournalFamilyHeld(path) || isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
     });
   });
 }
@@ -3981,7 +4526,7 @@ for (const scenario of ["partial", "reintroduced", "digest", "erasure"] as const
   test(`Cold queued completion rejects incomplete or contradictory receipt disposal (${scenario})`, async () => {
     await withJournalTempDir(async ({ dir, path }) => {
       const options = { sourceAccess: { directory: dir, limits: sourceLimits },
-        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) };
+        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) };
       const store = createStore(path, options);
       store.appendBatch([{ update_id: 1 }, { update_id: 2 }], 2);
       const queued = store.markQueued({ queueKind: "prompt", receiptId: "group", sourceUpdateIds: [1, 2], owner: queueOwnerIdentity });
@@ -4009,12 +4554,12 @@ for (const scenario of ["partial", "reintroduced", "digest", "erasure"] as const
 for (const scenario of ["normal", "before-write", "after-write-before-rename", "lost-ack", "changed", "detached-input", "capacity", "work-bound"] as const) {
   test(`Journal source completion is one atomic, scoped removal ACK (${scenario})`, async () => {
     await withJournalTempDir(async ({ dir, path }) => {
-      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+      const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
       let armed = false;
       let completion: ReturnType<typeof createTelegramUpdateJournalEntryDigest> & { completionSha256: string };
       const options = { sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization: journalSerialization,
         ...(scenario === "capacity" ? { maxEntries: 1 } : {}), onPublicationBoundary(boundary: string) {
-          assert.equal(existsSync(`${path}.transaction`) && existsSync(join(dir, "journals.transaction")), true);
+          assert.equal(isJournalFamilyHeld(path) && isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), true);
           if (armed && boundary === scenario) throw new Error("Fixture source completion publication interrupted");
           if (armed && scenario === "detached-input") completion.completionSha256 = "f".repeat(64);
         } };
@@ -4077,7 +4622,7 @@ for (const scenario of ["normal", "before-write", "after-write-before-rename", "
           assert.throws(() => bounded.inspectSourceCompletion(expected), error => isJournalError(error, "capacity"), "receipt collections consume real source work");
         }
       }
-      assert.equal(existsSync(`${path}.transaction`) || existsSync(join(dir, "journals.transaction")), false);
+      assert.equal(isJournalFamilyHeld(path) || isJournalMutexHeld(join(dir, "journals.mutex.sqlite")), false);
     });
   });
 }
@@ -4086,7 +4631,7 @@ for (const scenario of ["bad-hash", "duplicate-id", "duplicate-scope", "foreign-
   test(`Cold source completion retains unknown or contradictory evidence (${scenario})`, async () => {
     await withJournalTempDir(async ({ dir, path }) => {
       const options = { sourceAccess: { directory: dir, limits: sourceLimits },
-        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) };
+        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) };
       const store = createStore(path, options);
       store.appendBatch([{ update_id: 1 }, { update_id: 2 }], 2);
       const source = createTelegramUpdateJournalEntryDigest(store.read().entries[0]!);
@@ -4126,7 +4671,7 @@ for (const scenario of ["bad-hash", "duplicate-id", "duplicate-scope", "foreign-
 test("Source completion survives ordinary publishers and compaction without replay or empty-scope rebinding", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
     const options = { sourceAccess: { directory: dir, limits: sourceLimits },
-      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) };
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) };
     const store = createStore(path, options);
     store.appendBatch([{ update_id: 1 }], 1);
     const source = createTelegramUpdateJournalEntryDigest(store.read().entries[0]!);
@@ -4157,7 +4702,7 @@ test("Source completion survives ordinary publishers and compaction without repl
 test("Source completion refuses unguarded, malformed, unsupported and foreign-scope publication", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
     const store = createStore(path, { sourceAccess: { directory: dir, limits: sourceLimits },
-      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction")) });
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) });
     store.appendBatch([{ update_id: 1 }], 1);
     const source = createTelegramUpdateJournalEntryDigest(store.read().entries[0]!);
     const completion = { ...source, completionSha256: "a".repeat(64) };
@@ -4387,7 +4932,7 @@ test("Damaged journal reset preserves confirmed abandonment before deleting its 
     const scope = { directory: dir, pollingPath: path, profile: "work", botIdentity: identity,
       limits: { maxDirectoryEntries: 100, maxFiles: 100, maxBytes: 1_000_000, maxEntries: 100, maxWork: 10_000 } };
     const references = createTelegramUpdateJournalReferenceRegistry();
-    const serialize = createTelegramJournalSourceSerialization(() => join(dir, "sources.transaction"));
+    const serialize = createTelegramJournalSourceSerialization(() => join(dir, "sources.mutex.sqlite"));
     const clear = () => serialize(() => isTelegramThreadCleanupJournalNamespaceClear({ ...scope,
       requiredJournalBindingKeys: [journalBindingKey], cleanup: { target: { chatId: 7, threadId: 99 }, ownInputs: [] },
       withSourceReference: (_path, read) => references.withReference({ referenceClass: "operator-disposition", recoveryKey: journalBindingKey }, read),
@@ -4475,7 +5020,7 @@ test("Damaged journal reset does not upgrade archive-only abandonment evidence",
 test("Follower, recipient and path journal bindings expose the same exact queue receipt ports as the leader", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-binding-ports-")));
   try {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     const runtime = { instanceId: "binding-owner", processId: process.pid, processBirthId: `${process.pid}:binding-ports` };
     const bindings = createTelegramUpdateJournalBindingRuntime({
       base: { getProfileName: () => "work", getBotToken: () => "123:synthetic-binding-ports", getBotId: () => 42,
@@ -4634,9 +5179,26 @@ test("Update journal replaces a corrupt snapshot and deletes its segments withou
       upsertedEntries: [], removedUpdateIds: [],
     });
     await writeFile(path, "{ damaged", "utf8");
+    const stage = join(dirname(path), stagedJournalName);
+    await writeFile(stage, "unpublished", { mode: 0o600 });
+    const before = await readJournalFixtureTree(dir);
+    const lstat = fs.lstatSync;
+    let observedDestination = false;
+    fs.lstatSync = ((...args: Parameters<typeof fs.lstatSync>) => {
+      if (args[0] === dir && (args[1] as { bigint?: boolean } | undefined)?.bigint) {
+        observedDestination = true;
+        throw Object.assign(new Error("Cannot verify publication directory"), { code: "EACCES" });
+      }
+      return Reflect.apply(lstat, fs, args);
+    }) as typeof fs.lstatSync;
+    syncBuiltinESMExports();
+    try { assert.throws(() => store.read()); } finally { fs.lstatSync = lstat; syncBuiltinESMExports(); }
+    assert.ok(observedDestination);
+    assert.deepEqual(await readJournalFixtureTree(dir), before, "Refuse an unusable layout before destructive reset");
     const reset = store.read();
     assert.deepEqual(reset.entries, [], "Approved policy: corrupt input is lost, not retained");
     assert.deepEqual(recoveryEvents.map(event => [event.kind, event.deletedPaths]), [["reset", [`${path}.segments`, path]]]);
+    assert.equal(await readFile(stage, "utf8"), "unpublished", "Reset of committed history does not authorize removal of a staged candidate");
     assert.equal(existsSync(`${path}.segments`), false);
     assert.equal(existsSync(join(dir, "recovery")), false);
     assert.deepEqual(store.read().entries, []);
@@ -5497,6 +6059,7 @@ test("Update journal persists retry and terminal execution failure transitions",
   await withJournalTempDir(async ({ path }) => {
     const store = createStore(path);
     store.appendBatch([{ update_id: 1 }, { update_id: 2 }, { update_id: 3 }]);
+    const pendingSource = createTelegramUpdateJournalEntryDigest(store.read().entries[0]!);
     const firstFailure = store.markExecutionFailure({
       updateId: 1,
       expectedAttemptCount: 0,
@@ -5535,14 +6098,24 @@ test("Update journal persists retry and terminal execution failure transitions",
     );
     assert.equal(await readFile(path, "utf8"), beforeStaleAttempt);
 
-    const terminal = store.markExecutionFailure({
+    const nextFailure = {
       updateId: 1,
       expectedAttemptCount: 1,
       failedAtMs: 200,
       failureClass: "handler-timeout",
       summary: "Handler timed out again.",
-      disposition: "failed",
+      disposition: "failed" as const,
       terminalReason: "retry-exhausted:handler-timeout",
+    };
+    assert.throws(
+      () => store.markExecutionFailure({ ...nextFailure, expectedSourceSha256: pendingSource.sourceSha256 }),
+      (error) => isJournalError(error, "conflict"),
+      "Matching the attempt count cannot authorize a different parsed row",
+    );
+    assert.equal(await readFile(path, "utf8"), beforeStaleAttempt);
+    const terminal = store.markExecutionFailure({
+      ...nextFailure,
+      expectedSourceSha256: createTelegramUpdateJournalEntryDigest(firstFailure.entry).sourceSha256,
     });
     assert.match(
       terminal.entry.terminalFailureId ?? "",
@@ -6830,32 +7403,160 @@ test("Update journal reads published state without serialization and repairs onl
   });
 });
 
+test("Production journal bindings refuse root drift before access, admission or either guard", async () => {
+  await withJournalTempDir(async ({ dir }) => {
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const other = join(dir, "replacement");
+    let admissions = 0;
+    const compose = () => createTelegramUpdateJournalBindingRuntime({
+      base: {
+        getProfileName: () => "work", getBotToken: () => "123:journal-secret", getBotId: () => 42,
+        withSourceSerialization: createTelegramJournalSourceSerialization(),
+        withWriterAdmission(operation) { admissions++; return operation(); },
+      },
+      getLeaderJournalPath: profile => resolveTelegramSessionPollingJournalPath("poll", undefined, profile),
+      getFollowerJournalPath: (key, profile, id) => id
+        ? resolveTelegramSessionJournalPath(id, key, undefined, profile)
+        : resolveTelegramFollowerJournalPath(key, undefined, profile),
+      getActiveFollowerBindingKey: () => "recipient", getActiveFollowerSessionId: () => "active",
+      isFollowerRegistered: () => true,
+    });
+    try {
+      process.env.PI_CODING_AGENT_DIR = dir;
+      const runtime = compose(), original = resolveTelegramSessionJournalPath("active", "recipient", dir, "work");
+      const routes = [runtime.resolveLeader, runtime.resolveFollower, runtime.createRecipientResolver("other", "peer"),
+        runtime.createLegacyRecipientResolver("legacy"), runtime.createPathResolver(original)];
+      const bindings = routes.map(resolve => resolve()!);
+      bindings[1]!.journal.appendBatch([{ update_id: 1 }], 1);
+      const before = await readJournalFixtureTree(dir);
+      admissions = 0;
+      process.env.PI_CODING_AGENT_DIR = other;
+      for (const binding of bindings) {
+        assert.throws(() => binding.journal.appendBatch([{ update_id: 2 }], 2), { code: "conflict" });
+        assert.throws(() => binding.journal.read(), { code: "conflict" });
+        assert.throws(() => binding.readForProtection!(), { code: "conflict" });
+      }
+      for (const resolve of routes) assert.throws(resolve, { code: "conflict" });
+      const successor = compose();
+      assert.throws(successor.createPathResolver(original), { code: "conflict" });
+      assert.equal(admissions, 0);
+      assert.deepEqual(await readJournalFixtureTree(dir), before);
+      successor.resolveFollower()!.journal.appendBatch([{ update_id: 3 }], 3);
+      process.env.PI_CODING_AGENT_DIR = dir;
+      assert.throws(() => bindings[1]!.journal.read(), { code: "conflict" }, "observed drift invalidates the old handle");
+      assert.deepEqual(compose().resolveFollower()!.journal.read().entries.map(e => e.updateId), [1]);
+    } finally {
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previous;
+    }
+  });
+});
+
+for (const replaced of ["root", "runtime"] as const)
+test(`Journal source refuses physical replacement of ${replaced} and noncanonical family references`, async () => {
+  await withJournalTempDir(async ({ dir }) => {
+    const root = join(dir, "root"), guard = join(root, "runtime", "journals.mutex.sqlite");
+    const serialize = createTelegramJournalSourceSerialization(() => guard);
+    const open = (path: string) => createTelegramUpdateJournalStore({
+      path, profileName: "work", botIdentity: identity, withSourceSerialization: serialize,
+    });
+    const journal = open(join(root, "inbox.work.json"));
+    journal.appendBatch([{ update_id: 1 }], 1);
+    assert.throws(() => open(root + sep + "." + sep + "inbox.work.json").read(), { code: "conflict" });
+    if (process.platform !== "win32") {
+      const outside = join(dir, "foreign");
+      await mkdir(outside);
+      await symlink(outside, join(root, "sessions"), "dir");
+      assert.throws(() => open(join(root, "sessions", "peer", "inbox.work.json")).appendBatch([{ update_id: 2 }]), { code: "conflict" });
+      assert.deepEqual(await readdir(outside), []);
+    }
+    assert.equal(journal.readPollingCursor(), 1);
+    const moved = replaced === "root" ? root : dirname(guard);
+    fs.renameSync(moved, join(dir, "preserved"));
+    await mkdir(moved);
+    assert.throws(() => journal.read(), { code: "conflict" });
+    assert.throws(() => journal.appendBatch([{ update_id: 3 }]), { code: "conflict" });
+    assert.deepEqual(await readdir(moved), []);
+  });
+});
+
+test("Independent writers pin their root and cannot stage guards in malformed session paths", async () => {
+  await withJournalTempDir(async ({ dir }) => {
+    const root = join(dir, "root"), path = join(root, "inbox.work.json");
+    const invalid = join(root, "sessions", "%61", "inbox.work.json");
+    assert.throws(() => createStore(invalid).appendBatch([], 1), { code: "conflict" });
+    assert.equal(existsSync(root), false);
+    const store = createStore(path);
+    store.appendBatch([], 1);
+    fs.renameSync(root, join(dir, "prior"));
+    await mkdir(root);
+    assert.throws(() => store.appendBatch([], 2), { code: "conflict" });
+    assert.throws(() => store.read(), { code: "conflict" });
+    assert.deepEqual(await readdir(root), []);
+  });
+});
+
+function isJournalFamilyHeld(path: string): boolean {
+  return isJournalMutexHeld(getTelegramJournalFamilyMutexPath(path));
+}
+
+function isJournalMutexHeld(mutex: string): boolean {
+  return existsSync(mutex) && !tryTelegramSqliteTransaction(mutex, () => undefined).acquired;
+}
+
+test("Journal root drift after staging cannot publish a competing revision", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const first = join(dir, "runtime", "journals.mutex.sqlite");
+    let guard = first, staged = false;
+    const journal = createTelegramUpdateJournalStore({
+      path, profileName: "work", botIdentity: identity,
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => guard),
+      onPublicationBoundary(phase, target) {
+        if (phase !== "after-write-before-rename" || !target.includes(".segments")) return;
+        assert.ok(existsSync(first) && isJournalFamilyHeld(path));
+        staged = true;
+        guard = join(dir, "other", "runtime", "journals.mutex.sqlite");
+      },
+    });
+    journal.appendBatch([{ update_id: 1 }], 1);
+    assert.throws(() => journal.appendBatch([{ update_id: 2 }], 2), { code: "conflict" });
+    assert.ok(staged);
+    assert.equal(existsSync(join(dir, "other")), false);
+    const fresh = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity: identity,
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => first) });
+    assert.deepEqual(fresh.appendBatch([{ update_id: 3 }], 3).addedUpdateIds, [3]);
+    assert.deepEqual(fresh.read().entries.map(e => e.updateId), [1, 3]);
+  });
+});
+
 test("Journal source serialization is lock-only and never touches config", async () => {
   await withJournalTempDir(async ({ dir }) => {
     const configPath = join(dir, "telegram.json");
-    const transactionPath = join(dir, "runtime", "journals.transaction");
+    const transactionPath = join(dir, "runtime", "journals.mutex.sqlite");
     await writeFile(configPath, "{broken");
+    assert.throws(() => createTelegramJournalSourceSerialization(() => join(dir, "runtime", "other.mutex.sqlite")),
+      error => isJournalError(error, "conflict"));
     const serialize = createTelegramJournalSourceSerialization(() => transactionPath);
     const result = {};
     assert.equal(serialize(() => {
-      assert.equal(existsSync(transactionPath), true);
+      assert.equal(isJournalMutexHeld(transactionPath), true);
       assert.equal(existsSync(`${configPath}.transaction`), false);
       return result;
     }), result);
     const failure = new Error("source operation failed");
     assert.throws(() => serialize(() => { throw failure; }), (error) => error === failure);
-    assert.equal(existsSync(transactionPath), false);
+    assert.equal(isJournalMutexHeld(transactionPath), false);
     assert.equal(serialize(() => "retry"), "retry");
     assert.equal(await readFile(configPath, "utf8"), "{broken");
     assert.deepEqual((await readdir(dir)).sort(), ["runtime", "telegram.json"]);
     // Misuse witness: an async continuation is outside this synchronous contract.
     let lockAfterAwait: boolean | undefined;
     const unsupported = serialize(async () => {
-      assert.equal(existsSync(transactionPath), true);
+      assert.equal(isJournalMutexHeld(transactionPath), true);
       await Promise.resolve();
-      lockAfterAwait = existsSync(transactionPath);
+      lockAfterAwait = isJournalMutexHeld(transactionPath);
     });
-    assert.equal(existsSync(transactionPath), false);
+    assert.equal(isJournalMutexHeld(transactionPath), false);
     await unsupported;
     assert.equal(lockAfterAwait, false);
   });
@@ -7034,6 +7735,69 @@ test("Routing clocks record their chooser location once and reject malformed loc
   });
 });
 
+
+test("Independent writers, repair and shared cursor evidence contend on the same rooted source", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const guard = join(dir, "runtime", "journals.mutex.sqlite");
+    const peer = join(dir, "sessions", "peer", "inbox.work.json");
+    const damaged = join(dir, "sessions", "other", "journal.0123456789abcdef.work.json");
+    const independent = join(dir, "second-root", "inbox.work.json");
+    const first = createStore(path), second = createStore(peer);
+    const runtime = dirname(guard);
+    await mkdir(runtime);
+    if (process.platform !== "win32") fs.chmodSync(runtime, 0o755);
+    first.appendBatch([], 20);
+    second.appendBatch([], 20);
+    createStore(damaged).appendBatch([{ update_id: 1 }], 1);
+    createStore(damaged).removeCompleted([1]);
+    await rm(damaged);
+    const stop = first.recordLowCursorStop({ savedCursor: 20, first: 7, last: 8, count: 2, isCurrent: () => true });
+    const serialize = createTelegramJournalSourceSerialization(() => guard);
+    const script = `
+      import assert from "node:assert/strict";
+      import * as J from ${JSON.stringify(new URL("../lib/journal.ts", import.meta.url).href)};
+      import { TelegramFileTransactionBusyError } from ${JSON.stringify(new URL("../lib/locks.ts", import.meta.url).href)};
+      const [path, peer, damaged, independent, guard, botIdentity, stop] = ${JSON.stringify([path, peer, damaged, independent, guard, identity, stop])};
+      const open = (path, withSourceSerialization) => J.createTelegramUpdateJournalStore({
+        path, botIdentity, profileName: "work", withSourceSerialization });
+      // Keep native acquisition attempts but omit synchronous retry sleeps in this child only.
+      Atomics.wait = () => "timed-out";
+      const second = open(peer);
+      assert.equal(second.readPollingCursor(), 20);
+      assert.deepEqual(open(independent).appendBatch([{ update_id: 1 }], 1).addedUpdateIds, [1]);
+      const attempts = [
+        () => second.completeEmptyProbe(stop, 0, () => true),
+        () => second.readLowCursorStop(),
+        () => second.recordLowCursorStop({ ...stop, isCurrent: () => true }),
+        () => open(damaged).read(),
+        () => open(peer, operation => operation()).appendBatch([{ update_id: 21 }], 21),
+        () => J.publishTelegramUpdateJournalSegment(path, { version: 1, revision: 1, previousRevision: 0,
+          profile: "work", botIdentity, upsertedEntries: [], removedUpdateIds: [] }),
+      ];
+      for (const attempt of attempts) assert.throws(attempt, error => {
+        while (error.cause) error = error.cause;
+        return error instanceof TelegramFileTransactionBusyError && error.message.endsWith(guard);
+      });
+    `;
+    serialize(() => {
+      const child = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module"],
+        { input: script, encoding: "utf8", timeout: 15000 });
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, child.stderr);
+    });
+    assert.equal(existsSync(damaged), false);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(runtime)).mode & 0o777, 0o755, "Never rewrite inherited runtime permissions");
+      assert.equal((await stat(join(dirname(independent), "runtime"))).mode & 0o077, 0, "New guard parents are private");
+    }
+    assert.deepEqual(second.readLowCursorStop(), stop);
+    assert.equal(second.readPollingCursor(), 20);
+    assert.equal(createStore(damaged).read().revision, 1);
+    second.completeEmptyProbe(stop, 0, () => true);
+    assert.equal(first.readLowCursorStop(), undefined);
+    assert.equal(second.readPollingCursor(), 0);
+  });
+});
 
 test("Session low-cursor stop is shared across canonical session paths per profile and bot and isolated otherwise", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-low-cursor-shared-")));

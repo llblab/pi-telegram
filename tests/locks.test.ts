@@ -5,6 +5,9 @@
  */
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import {
   chmodSync,
   existsSync,
@@ -25,7 +28,7 @@ import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { runNodeEval } from "./fixtures/node-eval.ts";
 import { waitForCondition as observeCondition } from "./fixtures/shared.ts";
-import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBindingRuntime } from "../lib/journal.ts";
+import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalBindingRuntime, createTelegramUpdateJournalBotIdentity } from "../lib/journal.ts";
 import {
   resolveTelegramOwnersPath,
   resolveTelegramSessionsDir,
@@ -35,14 +38,19 @@ import { createTelegramSessionFolderSweeper } from "../lib/recovery.ts";
 import { TelegramFollowerRegistrationCancelledError, type TelegramFollowerRegistrationResult, type TelegramFollowerRegistrationOptions } from "../lib/polling.ts";
 import { createTelegramConfigStore } from "../lib/config.ts";
 import { createTelegramTopicTargetStore } from "../lib/threads.ts";
+import { createTelegramWorkspaceAdmissionRuntimeBinding } from "../lib/workspace-admission.ts";
 import {
   createTelegramLockedPollingRuntime,
+  TelegramFileTransactionBusyError,
+  withTelegramRuntimeStateTransaction,
   createTelegramLockKeyResolver,
   createTelegramLockRuntime,
   readLocks,
   readTelegramRuntimeState,
   retireTelegramOfflineLegacyTransportOwner,
   resetDamagedTelegramRuntimeState,
+  prepareTelegramRuntimeState,
+  runTelegramRuntimeStatePhase,
   mutateTelegramRuntimeStateSection,
   type TelegramRuntimeStateSection,
   resolveTelegramLockKey,
@@ -52,6 +60,10 @@ import {
   TELEGRAM_OWNERSHIP_CHECK_FAILURE_TOLERANCE,
   TELEGRAM_OWNERSHIP_REFRESH_MS,
   withTelegramFileTransaction,
+  tryTelegramSqliteTransaction,
+  withTelegramSqliteTransaction,
+  relocateTelegramRuntimeFiles,
+  createTelegramRuntimeStorageGate,
   publishTelegramPrivateFile,
   readTelegramPrivateFile,
   TelegramPrivateFileError,
@@ -371,7 +383,7 @@ test("Consolidated runtime state publishes only the selected section and profile
     publish("__proto__", "runtime", { polling: false });
     assert.equal(Object.hasOwn(readTelegramRuntimeState(path).profiles, "__proto__"), true, "Profile names cannot mutate object prototypes");
     assert.deepEqual(readdirSync(temp.dir).sort(), ["runtime", "state.json"], "Staging and guards stay below runtime");
-    assert.deepEqual(readdirSync(join(temp.dir, "runtime")), []);
+    assertStateMutexArtifacts(temp.dir);
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
@@ -390,7 +402,7 @@ for (const boundary of ["before-mutation", "after-mutation", "before-write", "af
       assert.equal(ran, boundary !== "before-mutation");
       if (boundary === "after-rename") assert.deepEqual(readTelegramRuntimeState(path).profiles.default?.workspace, { binding: 66, forwardIssued: true });
       else assert.equal(readFileSync(path, "utf8"), before);
-      assert.deepEqual(readdirSync(join(temp.dir, "runtime")), [], "Fault cleanup never leaves an authoritative guard or temporary snapshot");
+      assertStateMutexArtifacts(temp.dir);
     } finally { rmSync(temp.dir, { recursive: true, force: true }); }
   });
 }
@@ -423,7 +435,7 @@ for (const code of ["EPERM", "EACCES", "EBUSY"] as const) for (const revoked of 
         assert.deepEqual(readTelegramRuntimeState(path).profiles.default?.workspace, { binding: 66 });
       }
       assert.equal(attempts, revoked ? 1 : 2, "A sharing retry must revalidate authority before another rename");
-      assert.deepEqual(readdirSync(join(temp.dir, "runtime")), [], "The guard and staged candidate are released");
+      assertStateMutexArtifacts(temp.dir);
     } finally { rmSync(temp.dir, { recursive: true, force: true }); }
   });
 }
@@ -471,6 +483,71 @@ for (const damaged of ["{", "null", '{"version":3,"profiles":{}}', '{"version":2
   });
 }
 
+for (const drift of ["none", "session", "repaired", "after-entry"] as const)
+test(`Connection preparation waits only before damaged State inspection (${drift})`, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json"), ctx = { cwd: "/repo" };
+  const original = JSON.stringify({ version: 2, profiles: { default: { workspace: "damaged" } } });
+  const repaired = JSON.stringify({ version: 2, profiles: { default: { runtime: { kept: true } } } });
+  let session = "a", attempts = 0, inspections = 0, starts = 0;
+  const runtime = createTelegramLockedPollingRuntime({
+    lock: createTelegramLockRuntime({ statePath: path, pid: 10, instanceId: "first" }),
+    getSessionId: () => session, hasBotToken: () => true,
+    startPolling() { starts++; }, async stopPolling() {}, updateStatus() {},
+    resetDamagedState(assertCurrent) {
+      return prepareTelegramRuntimeState(path, (_, sections) => {
+        inspections++;
+        if (sections.workspace === "damaged") throw new Error("bad Workspace");
+      }, assertCurrent, (candidate, run, options) => {
+        attempts++;
+        assert.equal(options?.attempts, 1);
+        const result = withTelegramRuntimeStateTransaction(candidate, run, options);
+        if (drift === "after-entry") throw new TelegramFileTransactionBusyError("after reset");
+        return result;
+      });
+    },
+  });
+  try {
+    writeFileSync(path, original, { mode: 0o600 });
+    const pending = withTelegramRuntimeStateTransaction(path, () => {
+      const task = runtime.start(ctx);
+      assert.equal(attempts, 1); assert.equal(inspections, 0); assert.equal(starts, 0);
+      if (drift === "session") session = "b";
+      if (drift === "repaired") writeFileSync(path, repaired);
+      return task;
+    });
+    if (drift === "session" || drift === "after-entry") {
+      await assert.rejects(pending, drift === "session" ? /superseded/ : /after reset/);
+      assert.equal(starts, 0);
+      if (drift === "session") assert.equal(readFileSync(path, "utf8"), original);
+      else assert.deepEqual(readTelegramRuntimeState(path).profiles, {});
+    } else {
+      assert.ok((await pending).ok);
+      assert.equal(starts, 1);
+      const state = readTelegramRuntimeState(path).profiles.default;
+      assert.equal(state?.workspace, undefined);
+      assert.deepEqual(state?.runtime, drift === "repaired" ? { kept: true } : undefined);
+    }
+    assert.equal(inspections, drift === "session" ? 0 : 1);
+    assert.equal(attempts, 1 + inspections);
+  } finally { if (starts) await runtime.stop(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Automatic binding restore reaches polling without connection reset authority", async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  let started = false, resets = 0;
+  const runtime = createTelegramLockedPollingRuntime({
+    lock: createTelegramLockRuntime({ statePath: path, pid: 10, instanceId: "restore" }),
+    hasBotToken: () => true, getSessionId: () => "remembered", canAutoStartSession: async () => true,
+    resetDamagedState() { resets++; return false; },
+    startPolling() { started = true; }, async stopPolling() {}, updateStatus() {},
+  });
+  try {
+    await runtime.onSessionStart({}, { cwd: "/repo" });
+    await waitForCondition(() => started);
+    assert.equal(resets, 0);
+  } finally { await runtime.stop(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
 test("Healthy runtime state is never reset and elections never reset", async () => {
   const temp = createTempLockPath(), path = join(temp.dir, "state.json");
   try {
@@ -511,7 +588,8 @@ test(`Explicit state recovery rechecks original authority around publication (${
     assert.ok(checks > 0);
     if (phase === "published") assert.deepEqual(readTelegramRuntimeState(path), { version: 2, profiles: {} }, "Lost post-publication authority cannot roll back the committed reset");
     else assert.equal(readFileSync(path, "utf8"), before, "Lost authority before rename preserves the original state");
-    if (existsSync(runtimeDir)) assert.deepEqual(readdirSync(runtimeDir), [], "Only fixture-owned temporary preparation is removed");
+    if (phase === "entry") assert.equal(existsSync(runtimeDir), false);
+    else assertStateMutexArtifacts(temp.dir);
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
@@ -574,16 +652,215 @@ test("Consolidated runtime state serializes competing processes without losing s
     mutateTelegramRuntimeStateSection(path, "other", "admission", () => ({ value: { leases: ["keep"] }, result: true }), { isCurrent: () => true });
     const moduleUrl = new URL("../lib/locks.ts", import.meta.url).href;
     const source = `
-      import { mutateTelegramRuntimeStateSection } from ${JSON.stringify(moduleUrl)};
-      for (let n = 0; n < 40; n++) mutateTelegramRuntimeStateSection(process.env.STATE_PATH, "default", process.env.SECTION,
-        current => ({ value: { count: (current?.count ?? 0) + 1 }, result: true }), { isCurrent: () => true });
+      import { mutateTelegramRuntimeStateSection, withTelegramRuntimeStateTransaction, runTelegramRuntimeStatePhase } from ${JSON.stringify(moduleUrl)};
+      const path = process.env.STATE_PATH;
+      let calls = 0;
+      for (let n = 0; n < 40; n++) await runTelegramRuntimeStatePhase(withTelegramRuntimeStateTransaction, path,
+        loan => mutateTelegramRuntimeStateSection(path, "default", process.env.SECTION,
+          current => { calls++; return { value: { count: (current?.count ?? 0) + 1 }, result: true }; },
+          { stateTransaction: loan, isCurrent: () => true }), () => true);
+      if (calls !== 40) throw new Error("State reducer entered more than once per increment");
     `;
     const children = await Promise.all(["workspace", "runtime"].map(section => runNodeEval(source, { env: { STATE_PATH: path, SECTION: section } })));
     for (const child of children) assert.equal(child.code, 0, child.stderr);
     const file = readTelegramRuntimeState(path);
     assert.deepEqual(file.profiles.default, { workspace: { count: 40 }, runtime: { count: 40 } });
     assert.deepEqual(file.profiles.other?.admission, { leases: ["keep"] });
-    assert.deepEqual(readdirSync(join(temp.dir, "runtime")), []);
+    assertStateMutexArtifacts(temp.dir);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+function assertStateMutexArtifacts(dir: string) {
+  const runtime = join(dir, "runtime");
+  assert.deepEqual(readdirSync(runtime), ["state.json.mutex.sqlite"], "Only the flat State mutex remains");
+  const mutex = statSync(join(runtime, "state.json.mutex.sqlite"));
+  assert.ok(mutex.isFile() && mutex.nlink === 1);
+  if (process.platform !== "win32") assert.equal(mutex.mode & 0o077, 0);
+}
+
+for (const replaced of [false, true])
+test(`Contended election spends only the original unresponsive owner proof (replaced=${replaced})`, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  const expectedOwner = { pid: 20, cwd: "/peer", instanceId: "peer", leaderEpoch: "original", runtimeGeneration: 1 };
+  const publish = () => mutateTelegramRuntimeStateSection(path, "default", "transport",
+    () => ({ value: { ...expectedOwner }, result: true }), { isCurrent: () => true });
+  let starts = 0;
+  const lock = createTelegramLockRuntime({ statePath: path, pid: 10, instanceId: "candidate", isProcessAlive: () => true });
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true,
+    startPolling() { starts++; }, async stopPolling() {}, updateStatus() {} });
+  try {
+    publish();
+    const pending = withTelegramRuntimeStateTransaction(path, () => runtime.start({ cwd: "/repo" },
+      { election: { expectedOwner, unresponsive: true } }));
+    assert.equal(starts, 0);
+    expectedOwner.leaderEpoch = "successor";
+    if (replaced) publish();
+    assert.equal((await pending).ok, !replaced);
+    assert.equal(starts, replaced ? 0 : 1);
+    if (replaced) assert.deepEqual(readTelegramRuntimeState(path).profiles.default?.transport, expectedOwner);
+  } finally { await runtime.stop(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+for (const drift of ["none", "session", "profile", "cwd", "owner", "after-entry"] as const)
+test(`Polling acquisition fences the original State wait (${drift})`, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  const ctx = { cwd: "/original" };
+  let profile = "default", session = "a", attempts = 0, epochs = 0, starts = 0, armed = true;
+  const lock = createTelegramLockRuntime({ statePath: path, key: () => profile, pid: 10, instanceId: "first",
+    isProcessAlive: () => true, mintLeaderEpoch: () => `epoch-${++epochs}`,
+    stateTransaction(candidate, run, options) {
+      if (!armed) return withTelegramRuntimeStateTransaction(candidate, run, options);
+      assert.equal(options?.attempts, 1);
+      if (++attempts === 1) {
+        queueMicrotask(() => {
+          if (drift === "session") session = "b";
+          if (drift === "profile") profile = "work";
+          if (drift === "cwd") ctx.cwd = "/changed";
+          if (drift === "owner") assert.ok(createTelegramLockRuntime({ statePath: path, pid: 20, instanceId: "peer" }).acquire(ctx).ok);
+        });
+        throw new TelegramFileTransactionBusyError("held startup");
+      }
+      const result = withTelegramRuntimeStateTransaction(candidate, run, options);
+      if (drift === "after-entry") throw new TelegramFileTransactionBusyError("after acquisition");
+      return result;
+    } });
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true, getSessionId: () => session,
+    startPolling() { starts++; }, async stopPolling() {}, updateStatus() {} });
+  try {
+    if (drift === "after-entry") await assert.rejects(runtime.start(ctx), /after acquisition/);
+    else assert.equal((await runtime.start(ctx)).ok, drift === "none");
+    const committed = drift === "none" || drift === "after-entry";
+    assert.equal(attempts, committed || drift === "owner" ? 2 : 1);
+    assert.equal(epochs, committed ? 1 : 0);
+    assert.equal(starts, drift === "none" ? 1 : 0);
+    const state = readTelegramRuntimeState(path);
+    assert.equal(state.profiles.work, undefined);
+    assert.equal((state.profiles.default?.transport as { pid?: number } | undefined)?.pid, committed ? 10 : drift === "owner" ? 20 : undefined);
+  } finally { armed = false; await runtime.stop(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+for (const drift of ["none", "profile", "replacement", "after-entry"] as const)
+test(`Endpoint publication waits only before exact State owner entry (${drift})`, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json"), ctx = { cwd: "/repo" };
+  let profile = "default", armed = false, attempts = 0, effects = 0;
+  const lock = createTelegramLockRuntime({ statePath: path, key: () => profile, pid: 10, instanceId: "one",
+    createJournalPath: () => "/original/inbox.json", isProcessAlive: () => true,
+    stateTransaction(candidate, run, options) {
+      if (!armed) return withTelegramRuntimeStateTransaction(candidate, run, options);
+      assert.equal(options?.attempts, 1);
+      if (++attempts === 1) {
+        queueMicrotask(() => {
+          assert.equal(effects, 0);
+          if (drift === "profile") profile = "other";
+          if (drift === "replacement") {
+            armed = false;
+            lock.release();
+            assert.ok(lock.acquire(ctx).ok);
+            armed = true;
+          }
+        });
+        throw new TelegramFileTransactionBusyError("held endpoint");
+      }
+      const result = withTelegramRuntimeStateTransaction(candidate, run, options);
+      if (drift === "after-entry") throw new TelegramFileTransactionBusyError("lost endpoint ACK");
+      return result;
+    } });
+  try {
+    assert.ok(lock.acquire(ctx).ok);
+    armed = true;
+    const pending = lock.commitEndpointPublication(() => { effects++; });
+    if (drift === "after-entry") await assert.rejects(pending, /lost endpoint ACK/);
+    else assert.equal(await pending, drift === "none");
+    const issued = drift === "none" || drift === "after-entry";
+    assert.deepEqual([attempts, effects], issued ? [2, 1] : [1, 0]);
+  } finally { armed = false; profile = "default"; lock.release(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+for (const drift of ["none", "profile", "replacement", "after-entry"] as const)
+test(`Transport stop withdraws delivery before delayed State release (${drift})`, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  let profile = "default", armed = false, attempts = 0, stops = 0, notices = 0;
+  const ctx = { cwd: "/repo" };
+  const lock = createTelegramLockRuntime({ statePath: path, key: () => profile, pid: 10, instanceId: "one",
+    createJournalPath: () => "/original/inbox.json", isProcessAlive: () => true,
+    stateTransaction(candidate, run, options) {
+      if (!armed) return withTelegramRuntimeStateTransaction(candidate, run, options);
+      assert.equal(options?.attempts, 1);
+      if (++attempts === 1) {
+        queueMicrotask(() => {
+          assert.equal(lock.owns(ctx), false);
+          if (drift === "profile") profile = "other";
+          if (drift === "replacement") {
+            armed = false;
+            assert.ok(lock.acquire(ctx).ok);
+            armed = true;
+          }
+        });
+        throw new TelegramFileTransactionBusyError("held release");
+      }
+      const value = withTelegramRuntimeStateTransaction(candidate, run, options);
+      if (drift === "after-entry") throw new TelegramFileTransactionBusyError("after release");
+      return value;
+    } });
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true, startPolling() {},
+    async stopPolling() { stops++; }, updateStatus() {}, onTransportAvailabilityChanged() { notices++; } });
+  try {
+    assert.ok(lock.acquire(ctx).ok);
+    armed = true;
+    if (drift === "none") await runtime.stop();
+    else await assert.rejects(runtime.stop(), drift === "after-entry" ? /after release/ : /superseded/);
+    const retained = drift === "profile" || drift === "replacement";
+    assert.equal(attempts, retained ? 1 : 2);
+    assert.equal(stops, 1); assert.equal(notices, drift === "none" ? 1 : 0);
+    profile = "default";
+    assert.equal(lock.owns(ctx), drift === "replacement");
+    const transport = readTelegramRuntimeState(path).profiles.default?.transport as { pid?: number; journalPath?: string };
+    assert.equal(transport.pid, retained ? 10 : undefined);
+    assert.equal(transport.journalPath, "/original/inbox.json");
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Synchronous transport refresh distinguishes busy confirmation from a verified replacement", () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  let checking = false, attempts = 0;
+  const lock = createTelegramLockRuntime({ statePath: path, pid: 10, instanceId: "first", isProcessAlive: () => true,
+    stateTransaction(candidate, run, options) {
+      if (checking) { attempts++; assert.equal(options?.attempts, 1); }
+      return withTelegramRuntimeStateTransaction(candidate, run, options);
+    } });
+  try {
+    assert.ok(lock.acquire({ cwd: "/repo" }).ok);
+    checking = true;
+    assert.equal(lock.refresh(), true);
+    assert.equal(attempts, 0);
+    mutateTelegramRuntimeStateSection(path, "default", "transport", () => ({ value: { pid: 20, instanceId: "other", leaderEpoch: "next" }, result: true }), { isCurrent: () => true });
+    withTelegramRuntimeStateTransaction(path, () => assert.throws(() => lock.refresh(), TelegramFileTransactionBusyError));
+    assert.equal(attempts, 1);
+    assert.equal(lock.refresh(), false);
+    assert.equal(attempts, 2);
+    assert.equal(lock.getState().kind, "active-elsewhere");
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Owned State publication only borrows a live transaction from its exact storage port and path", () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  const owner = createTelegramLockRuntime({ statePath: path, pid: 10, instanceId: "owner" });
+  let calls = 0;
+  const publish = (stateLoan: typeof withTelegramRuntimeStateTransaction) => owner.publishStateSectionIfOwned!(
+    "workspace", () => { calls++; return { value: { marker: true }, result: true }; }, { stateLoan, isCurrent: () => true });
+  try {
+    assert.ok(owner.acquire({ cwd: "/repo" }).ok);
+    let released!: typeof withTelegramRuntimeStateTransaction;
+    runTelegramRuntimeStatePhase(withTelegramRuntimeStateTransaction, path, loan => {
+      released = loan;
+      assert.equal(publish(loan).committed, true);
+    }, () => true);
+    assert.throws(() => publish(released), /loan/);
+    runTelegramRuntimeStatePhase(withTelegramRuntimeStateTransaction, join(temp.dir, "other.json"),
+      loan => assert.throws(() => publish(loan), /loan/), () => true);
+    runTelegramRuntimeStatePhase((_path, run) => run(), path,
+      loan => assert.throws(() => publish(loan), /loan/), () => true);
+    assert.equal(calls, 1);
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
@@ -1045,10 +1322,21 @@ async function runLockRace(locksPath: string, keys: string[], statePath?: string
   const signals = keys.map((_, index) => ({ ready: join(root, `ready-${index}`), acquired: join(root, `acquired-${index}`) }));
   const children = keys.map((key, index) => runNodeEval(`
     import { existsSync, writeFileSync } from "node:fs";
-    import { createTelegramLockRuntime } from ${JSON.stringify(moduleUrl)};
+    import { createTelegramLockRuntime, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError } from ${JSON.stringify(moduleUrl)};
     const viaSharedState = !!process.env.STATE_PATH;
+    let entered = 0, refused = false;
+    const stateTransaction = (path, operation) => {
+      try { return withTelegramRuntimeStateTransaction(path, () => { entered++; return operation(); }); }
+      catch (error) {
+        if (!entered && error instanceof TelegramFileTransactionBusyError && !refused) {
+          refused = true;
+          writeFileSync(process.env.READY_PATH + ".busy", "", { flag: "wx" });
+        }
+        throw error;
+      }
+    };
     const lock = createTelegramLockRuntime({
-      ...(viaSharedState ? { statePath: process.env.STATE_PATH } : { locksPath: process.env.LOCKS_PATH }),
+      ...(viaSharedState ? { statePath: process.env.STATE_PATH, stateTransaction } : { locksPath: process.env.LOCKS_PATH }),
       key: process.env.LOCK_KEY,
     });
     const sleep = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
@@ -1058,7 +1346,10 @@ async function runLockRace(locksPath: string, keys: string[], statePath?: string
       sleep();
     }
     console.log(${JSON.stringify(readyPrefix)} + process.pid);
-    const acquired = lock.acquire({ cwd: "/race" });
+    const acquired = viaSharedState
+      ? await lock.acquireForStart({ cwd: "/race" }, {}, () => !existsSync(process.env.FINISH_PATH))
+      : lock.acquire({ cwd: "/race" });
+    if (viaSharedState && (!refused || entered !== 1)) throw new Error("Expected pre-entry contention and one election entry");
     console.log(JSON.stringify({ ok: acquired.ok, pid: acquired.ok ? acquired.lock.pid : undefined }));
     writeFileSync(process.env.ACQUIRED_PATH, "");
     // Keep successful owners live until every contender has exercised the real transaction.
@@ -1092,7 +1383,16 @@ async function runLockRace(locksPath: string, keys: string[], statePath?: string
   }
   try {
     await awaitBarrier("ready", 8_000);
-    writeFileSync(start, "");
+    if (statePath) withTelegramRuntimeStateTransaction(statePath, () => {
+      writeFileSync(start, "");
+      const deadline = performance.now() + 1_500;
+      while (!signals.every(signal => existsSync(signal.ready + ".busy"))) {
+        assert.ok(performance.now() < deadline, "Native contenders did not observe the held SQLite mutex");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+      }
+      assert.ok(signals.every(signal => !existsSync(signal.acquired)));
+    });
+    else writeFileSync(start, "");
     await awaitBarrier("acquired", 4_000);
     writeFileSync(finish, "");
     return await childrenDone;
@@ -1144,8 +1444,14 @@ test("Leader journal resolver prefers the owners pointer, then an existing root,
     assert.equal(resolver.resolve("work"), own);
     named = join(runtime, "sessions", "former", "inbox.work.json");
     assert.equal(resolver.resolve("work"), named, "The owners pointer wins");
-    named = join(agentDir, "elsewhere", "inbox.work.json");
-    assert.equal(resolver.resolve("work"), own, "A pointer outside this runtime is ignored");
+    const former = join(runtime, "sessions", "former");
+    for (named of [join(agentDir, "elsewhere", "inbox.work.json"), join(former, "inbox.other.json"),
+      join(former, "inbox.json"), join(runtime, "inbox.other.json"), join(former, "inbox.WORK.json"),
+      `${former}/../former/inbox.work.json`, "inbox.work.json"]) {
+      assert.throws(() => resolver.resolve("work"), /polling journal path/);
+    }
+    named = join(runtime, "inbox.work.json");
+    assert.equal(resolver.resolve("work"), named, "An absent named flat file does not redirect to a session");
     named = undefined;
     mkdirSync(runtime, { recursive: true });
     writeFileSync(join(runtime, "inbox.work.json"), "{}");
@@ -1159,12 +1465,48 @@ test("Leader journal resolver prefers the owners pointer, then an existing root,
   }
 });
 
+test("Contradictory polling authority cannot acquire or rebind an empty foreign inbox", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pt-pointer-")), previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    const journalRoot = resolveTelegramTempDir(dir), statePath = join(journalRoot, "runtime", "state.json");
+    const journalPath = join(journalRoot, "sessions", "former", "inbox.other.json");
+    const original = createTelegramUpdateJournalBindingRuntime({
+      base: { getProfileName: () => "other", getBotToken: () => "123:other", getBotId: () => 123 },
+      getLeaderJournalPath: () => journalPath, getFollowerJournalPath: () => assert.fail(),
+      getActiveFollowerBindingKey: () => "unused", isFollowerRegistered: () => false,
+    });
+    original.resolveLeader()!.journal.appendBatch([], 42);
+    const before = readFileSync(journalPath);
+    const lock = createTelegramLockRuntime({ statePath, key: "work", journalRoot, instanceId: "fixture" });
+    const resolver = createTelegramLeaderJournalPathResolver({ getNamedJournalPath: lock.getJournalPath,
+      getProfileName: () => "work", getSessionId: () => "replacement" });
+    const candidate = createTelegramUpdateJournalBindingRuntime({
+      base: { getProfileName: () => "work", getBotToken: () => "123:work", getBotId: () => 123 },
+      getLeaderJournalPath: resolver.resolve, getFollowerJournalPath: () => assert.fail(),
+      getActiveFollowerBindingKey: () => "unused", isFollowerRegistered: () => false,
+    });
+    for (const pointer of [journalPath, join(journalRoot, "other.json"), ""]) {
+      const state = JSON.stringify({ version: 2, profiles: { work: { transport: { journalPath: pointer } } } });
+      writeFileSync(statePath, state, { mode: 0o600 });
+      assert.throws(() => candidate.resolveLeader()!.journal.readPollingCursor());
+      assert.throws(() => lock.acquire({ cwd: dir }));
+      assert.equal(readFileSync(statePath, "utf8"), state);
+      assert.deepEqual(readFileSync(journalPath), before);
+    }
+    assert.equal(original.resolveLeader()!.journal.readPollingCursor(), 42);
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Leader succession continues the owners-named polling journal, cursor and pending custody", () => {
   const agentDir = mkdtempSync(join(tmpdir(), "pi-telegram-leader-succession-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(agentDir, "journals.transaction"));
+    const journalSerialization = createTelegramJournalSourceSerialization(() => join(agentDir, "journals.mutex.sqlite"));
     const createLeader = (sessionId: string, pid: number) => {
       let lock!: ReturnType<typeof createTelegramLockRuntime>;
       const path = createTelegramLeaderJournalPathResolver({ getNamedJournalPath: () => lock.getJournalPath(),
@@ -1187,6 +1529,8 @@ test("Leader succession continues the owners-named polling journal, cursor and p
     assert.match(JSON.parse(hosted.runtimeKey).path, /sessions[\\/]session-a[\\/]inbox\.json$/u);
     a.lock.release();
     const swept = createTelegramSessionFolderSweeper({ getSessionsDir: () => resolveTelegramSessionsDir(agentDir),
+      getBotIdentity: () => createTelegramUpdateJournalBotIdentity({ botToken: "123:fixture" }),
+      withOwnedTransport: operation => operation(), serialize: createTelegramJournalSourceSerialization(),
       getProfileName: () => undefined, getKeptSessionIds: () => [] }).sweep();
     assert.deepEqual(swept, [], "The sweeper never deletes the polling journal or its hosting folder");
     const b = createLeader("session-b", 202);
@@ -1358,29 +1702,20 @@ test("writeLocks writes private lock files", () => {
 });
 
 for (const artifact of ["source", "compiled"] as const)
-for (const succession of ["removed", "replacement", "logger"] as const)
+for (const succession of ["removed", "replacement"] as const)
 test(`Transaction guard recensus distinguishes a released directory from invalid layout (${artifact}/${succession})`, { skip: process.platform === "win32" }, async () => {
   const moduleUrl = new URL(artifact === "source" ? "../lib/locks.ts" : "../dist/lib/locks.js", import.meta.url).href;
-  const loggerUrl = new URL(artifact === "source" ? "../lib/logging.ts" : "../dist/lib/logging.js", import.meta.url).href;
   const result = await runNodeEval(String.raw`
     import assert from "node:assert/strict";
     import fs from "node:fs";
     import { spawn } from "node:child_process";
     import { syncBuiltinESMExports } from "node:module";
-    import { mock } from "node:test";
     import { tmpdir } from "node:os";
     import { join } from "node:path";
     import { setTimeout as delay } from "node:timers/promises";
     const moduleUrl = ${JSON.stringify(moduleUrl)}, succession = ${JSON.stringify(succession)};
     const Model = await import(moduleUrl);
-    let appendDone = false; const appendFailures = [];
-    mock.module(moduleUrl, { namedExports: { ...Model, withTelegramFileTransaction(...args) {
-      try { return Model.withTelegramFileTransaction(...args); }
-      catch (error) { appendFailures.push({ name: error.name, code: error.code, reason: error.reason, phase: error.phase }); throw error; }
-      finally { appendDone = true; }
-    } } });
-    const Logger = succession === "logger" ? await import(${JSON.stringify(loggerUrl)}) : undefined;
-    const dir = fs.mkdtempSync(join(tmpdir(), "pt-guard-enumeration-")), logPath = join(dir, "logs.jsonl"), guard = logPath + ".transaction";
+    const dir = fs.mkdtempSync(join(tmpdir(), "pt-guard-enumeration-")), guard = join(dir, "config.json.transaction");
     const ready = join(dir, "ready"), release = join(dir, "release"), retired = join(dir, "retired");
     const replacementReady = join(dir, "replacement-ready"), replacementRelease = join(dir, "replacement-release");
     const source = [
@@ -1423,28 +1758,16 @@ test(`Transaction guard recensus distinguishes a released directory from invalid
         } finally { originalDirectory.closeSync(); }
       };
       syncBuiltinESMExports();
-      if (Logger) {
-        const log = Logger.createTelegramRuntimeJsonlLog({ path: logPath, canReset: () => false });
-        for (let index = 0; index < 25; index++) log.record({ at: index, category: "actual-native-batch", message: String(index) });
-        const deadline = Date.now() + 2000;
-        while (!appendDone && Date.now() < deadline) await delay(5);
-        assert.equal(appendDone, true); assert.equal(observedEmpty, true);
-        const records = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
-        assert.equal(records.length, 25, JSON.stringify({ appendFailures, records: records.length }));
-        assert.deepEqual(appendFailures, []);
-        assert.deepEqual(records.map(row => row.message), Array.from({ length: 25 }, (_, index) => String(index)));
-      } else {
-        let failure;
-        try { Model.withTelegramFileTransaction(guard, () => { operations++; }, { attempts: 3, retryDelayMs: 1 }); }
-        catch (error) { failure = error; console.log(JSON.stringify({ name: error.name, code: error.code, reason: error.reason, phase: error.phase })); }
-        assert.equal(observedEmpty, true);
-        if (succession === "removed") { assert.equal(failure, undefined, "A consumed directory observation cannot become stable invalid-layout evidence"); assert.equal(operations, 1); }
-        else {
-          assert.equal(operations, 0, "A changed observation never grants entry past a live replacement");
-          assert.match(failure?.message ?? "", /Timed out acquiring Telegram lock transaction/);
-          const names = readdir(guard); assert.equal(names.length, 1);
-          assert.equal(JSON.parse(fs.readFileSync(join(guard, names[0]), "utf8")).pid, owner.pid);
-        }
+      let failure;
+      try { Model.withTelegramFileTransaction(guard, () => { operations++; }, { attempts: 3, retryDelayMs: 1 }); }
+      catch (error) { failure = error; console.log(JSON.stringify({ name: error.name, code: error.code, reason: error.reason, phase: error.phase })); }
+      assert.equal(observedEmpty, true);
+      if (succession === "removed") { assert.equal(failure, undefined, "A consumed directory observation cannot become stable invalid-layout evidence"); assert.equal(operations, 1); }
+      else {
+        assert.equal(operations, 0, "A changed observation never grants entry past a live replacement");
+        assert.match(failure?.message ?? "", /Timed out acquiring Telegram lock transaction/);
+        const names = readdir(guard); assert.equal(names.length, 1);
+        assert.equal(JSON.parse(fs.readFileSync(join(guard, names[0]), "utf8")).pid, owner.pid);
       }
     } finally {
       fs.readdirSync = readdir; syncBuiltinESMExports();
@@ -1454,7 +1777,7 @@ test(`Transaction guard recensus distinguishes a released directory from invalid
     }
     assert.deepEqual(ownerResult, { code: 0, signal: null }, stderr);
     assert.equal(owner.killed, false);
-  `, { nodeArgs: ["--experimental-test-module-mocks"], timeoutMs: 10000, readiness: { stdoutPrefix: "guard-enumeration-checkpoint ready", startupTimeoutMs: 10000 } });
+  `, { timeoutMs: 10000, readiness: { stdoutPrefix: "guard-enumeration-checkpoint ready", startupTimeoutMs: 10000 } });
   assert.equal(result.signal, null); assert.equal(result.code, 0, result.stdout + result.stderr);
 });
 
@@ -1622,6 +1945,354 @@ test(`Valid live transaction ownership retains ordinary bounded contention (${ar
     });
     assert.equal(forbidden, 0); assert.equal(existsSync(path), false);
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Storage admission fences State readers, retained ledgers and publications across startup and drift", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pt-state-access-"));
+  try {
+    let selected = root;
+    const gate = createTelegramRuntimeStorageGate(() => selected);
+    const statePath = join(root, "runtime", "state.json"), stateTransaction = gate.stateTransaction;
+    const lock = createTelegramLockRuntime<{ cwd: string }>({ statePath, stateTransaction, instanceId: "fixture" });
+    const workspace = createTelegramTopicTargetStore({ path: statePath, consolidated: {
+      stateTransaction, captureAuthority: () => () => true, publishIfOwned: lock.publishStateSectionIfOwned!,
+    } });
+    const binding = createTelegramWorkspaceAdmissionRuntimeBinding({ getStatePath: () => statePath,
+      getProfileName: () => undefined, getBotToken: () => "test", stateTransaction,
+      owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` }, getProcessLiveness: () => "alive" });
+    const ledger = binding.resolve()!;
+    const lease = () => ledger.acquireAdmission({ operationId: "test", operationKind: "send", scope: { kind: "profile" } });
+    const denied = async () => {
+      assert.throws(lock.getState, /not ready/);
+      assert.throws(lock.getStatusLabel, /not ready/);
+      assert.throws(lock.getJournalPath, /not ready/);
+      assert.throws(() => lock.acquire({ cwd: root }), /not ready/);
+      assert.throws(() => lock.withOwnedTransport(() => assert.fail(), "try"), /not ready/);
+      assert.throws(() => ledger.read(), /not ready/);
+      assert.throws(lease, /not ready/);
+      assert.throws(() => workspace.observeWorkspaceSnapshot(() => assert.fail()), /not ready/);
+      await assert.rejects(workspace.refresh!(), /not ready/);
+      assert.throws(() => resetDamagedTelegramRuntimeState(statePath, undefined, undefined, stateTransaction), /not ready/);
+    };
+    await denied();
+    assert.deepEqual(readdirSync(root), []);
+    await gate.prepare();
+    assert.throws(() => stateTransaction(join(root, "state.json"), () => assert.fail()), /path/);
+    assert.equal(lock.acquire({ cwd: root }).ok, true);
+    await workspace.refresh!();
+    assert.equal(workspace.observeWorkspaceSnapshot(() => 42), 42);
+    lease();
+    assert.equal(ledger.read().leases.length, 1);
+    assert.equal(existsSync(join(root, "runtime", "runtime")), false);
+    assert.equal(lock.owns(), true);
+    const before = readFileSync(statePath);
+    assert.throws(() => mutateTelegramRuntimeStateSection(statePath, "default", "runtime",
+      () => ({ value: { changed: true }, result: true }), {
+        stateTransaction, isCurrent: () => true,
+        onPublicationBoundary(phase) {
+          if (phase === "after-write-before-rename") selected = join(root, "other");
+        },
+      }), /not ready/);
+    await denied();
+    assert.deepEqual(readFileSync(statePath), before);
+    assert.equal(existsSync(selected), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Storage admission never follows a changed root or forgets observed drift", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pt-gate-"));
+  try {
+    const first = join(dir, "first"), other = join(dir, "other");
+    let root = first;
+    const gate = createTelegramRuntimeStorageGate(() => root);
+    const start = gate.prepare();
+    root = other;
+    await assert.rejects(start, /root changed/);
+    root = first;
+    await assert.rejects(gate.prepare(), /root changed/);
+    assert.deepEqual(readdirSync(dir), []);
+    const fresh = createTelegramRuntimeStorageGate(() => root);
+    await fresh.prepare();
+    fresh.assertReady();
+    root = other;
+    assert.equal(fresh.isReady(), false);
+    root = first;
+    assert.throws(fresh.assertReady, /not ready/);
+    assert.equal(existsSync(other), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Runtime relocation rejects writable parents but preserves inherited owner-controlled modes", { skip: !process.getuid }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "pt-parent-"));
+  try {
+    const dirs = [root, join(root, "runtime"), join(root, "logs")];
+    for (const dir of dirs) { mkdirSync(dir, { recursive: true }); chmodSync(dir, 0o755); }
+    const state = join(root, "state.json");
+    writeFileSync(state, "original", { mode: 0o600 });
+    for (const dir of dirs) {
+      chmodSync(dir, 0o775);
+      await assert.rejects(relocateTelegramRuntimeFiles(root), /Unresolved/);
+      assert.equal(readFileSync(state, "utf8"), "original");
+      chmodSync(dir, 0o755);
+    }
+    assert.equal(await relocateTelegramRuntimeFiles(root), "relocated");
+    const runtime = dirs[1]!;
+    assert.deepEqual(readdirSync(runtime).sort(), ["relocation.mutex.sqlite", "state.json"]);
+    assert.equal(statSync(join(runtime, "relocation.mutex.sqlite")).mode & 0o777, 0o600);
+    for (const dir of dirs) assert.equal(statSync(dir).mode & 0o777, 0o755);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("SQLite refuses existing mutexes writable by other users without changing them", { skip: !process.getuid }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pt-mutex-mode-")), path = join(dir, "state.json.mutex.sqlite");
+  try {
+    writeFileSync(path, "");
+    chmodSync(path, 0o664);
+    assert.throws(() => tryTelegramSqliteTransaction(path, () => assert.fail("Unsafe mutex granted entry")),
+      error => error instanceof TelegramPrivateFileError && error.failure === "unsafe");
+    assert.equal(statSync(path).mode & 0o777, 0o664);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const drift of ["file", "parent", "linked-parent"]) {
+  test(`Runtime relocation stops before consuming a changed source: ${drift}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "pt-source-"));
+    const logs = join(root, "logs"), name = "logs._prev.jsonl", source = join(logs, name);
+    try {
+      mkdirSync(logs, { mode: 0o700 });
+      writeFileSync(source, "original", { mode: 0o600 });
+      await assert.rejects(relocateTelegramRuntimeFiles(root, phase => {
+        if (phase !== (drift === "linked-parent" ? "linked" : "planned")) return;
+        if (drift === "file") {
+          renameSync(source, `${source}.old`);
+          writeFileSync(source, "other", { mode: 0o600 });
+        } else {
+          renameSync(logs, `${logs}.old`);
+          mkdirSync(logs, { mode: 0o700 });
+          renameSync(join(`${logs}.old`, name), source);
+        }
+      }), /Unresolved/);
+      assert.ok(existsSync(source));
+      assert.equal(existsSync(join(root, "runtime", name)), drift === "linked-parent");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const drift of [false, true])
+test(`Runtime relocation serializes starters across worker death inside a linked pair (drift=${drift})`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "pt-relocate-"));
+  const path = join(root, "state.json"), target = join(root, "runtime", "state.json");
+  writeFileSync(path, "original", { mode: 0o600 });
+  const fixture = `
+    import { relocateTelegramRuntimeFiles } from ${JSON.stringify(new URL("../lib/locks.ts", import.meta.url))};
+    await relocateTelegramRuntimeFiles(${JSON.stringify(root)}, phase => {
+      if (phase === "linked") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+    });`;
+  const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(fixture)}`), { execArgv: ["--experimental-strip-types"] });
+  try {
+    await observeCondition(() => existsSync(target), 10000);
+    assert.equal(statSync(path).nlink, 2);
+    if (!drift) {
+      const starters = Promise.all([relocateTelegramRuntimeFiles(root), relocateTelegramRuntimeFiles(root)]);
+      await worker.terminate();
+      assert.deepEqual((await starters).sort(), ["current", "relocated"]);
+    } else {
+      let selected = root, observed = root;
+      const stale = createTelegramRuntimeStorageGate(() => selected);
+      const transient = createTelegramRuntimeStorageGate(() => observed);
+      const attempts = Promise.allSettled([stale.prepare(), transient.prepare()]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      selected = observed = join(root, "other");
+      assert.equal(transient.isReady(), false);
+      observed = root;
+      await worker.terminate();
+      const results = await attempts;
+      for (const result of results) {
+        assert.equal(result.status, "rejected");
+        assert.match(String(result.reason), /root changed/);
+      }
+      assert.equal(statSync(path).nlink, 2, "stale waiters must not complete the interrupted move");
+      selected = root;
+      await assert.rejects(transient.prepare(), /root changed/);
+      assert.equal(await relocateTelegramRuntimeFiles(root), "relocated");
+    }
+    assert.equal(readFileSync(target, "utf8"), "original");
+    assert.equal(statSync(target).nlink, 1);
+    assert.equal(existsSync(path), false);
+  } finally { await worker.terminate(); rmSync(root, { recursive: true, force: true }); }
+});
+
+for (const fault of ["absent", "replaced", "new-source", "late-link"] as const) {
+  test(`Runtime relocation retains intent on final drift: ${fault}`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "pt-final-"));
+    const state = join(root, "state.json"), log = join(root, "logs.jsonl");
+    const moved = join(root, "runtime", "logs.jsonl");
+    try {
+      for (const file of [state, log]) writeFileSync(file, "original", { mode: 0o600 });
+      await assert.rejects(relocateTelegramRuntimeFiles(root, phase => {
+        if (phase !== "moved" || existsSync(state)) return;
+        if (fault === "late-link") linkSync(moved, `${moved}.link`);
+        else if (fault === "new-source") writeFileSync(log, "late", { mode: 0o600 });
+        else {
+          renameSync(moved, `${moved}.saved`);
+          if (fault === "replaced") writeFileSync(moved, "original", { mode: 0o600 });
+        }
+      }), /Unresolved/);
+      assert.ok(existsSync(join(root, "runtime", "relocation.json")));
+      await assert.rejects(relocateTelegramRuntimeFiles(root), /Unresolved/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test("Runtime relocation resumes only an exact prefix without replacing either generation", async () => {
+  const names = ["logs._prev.jsonl", "logs.jsonl", "state.json"];
+  for (const cut of [0, 1, 2, 3, 4, 5, 6, "mixed", "duplicate", "gap", "changed", "linked"]) {
+    const root = mkdtempSync(join(tmpdir(), "pt-move-"));
+    try {
+      assert.equal(await relocateTelegramRuntimeFiles(root), "absent");
+      mkdirSync(join(root, "logs"));
+      const old = names.map((name, i) => join(root, i ? "" : "logs", name));
+      const next = names.map(name => join(root, "runtime", name));
+      const ids = old.map((file, i) => {
+        writeFileSync(file, `evidence-${i}`, { mode: 0o600 });
+        return statSync(file, { bigint: true }).ino;
+      });
+      if (cut === "mixed") renameSync(old[0]!, next[0]!);
+      else if (cut === "duplicate") writeFileSync(next[2]!, "other", { mode: 0o600 });
+      else if (cut === "linked") linkSync(old[1]!, next[1]!);
+      else {
+        let step = 0;
+        await assert.rejects(relocateTelegramRuntimeFiles(root, () => {
+          if (step++ === (typeof cut === "number" ? cut : 0)) throw new Error("interrupted");
+        }), /interrupted/);
+        if (cut === "gap") renameSync(old[2]!, next[2]!);
+        if (cut === "changed") writeFileSync(old[2]!, "different");
+      }
+      if (typeof cut !== "number") {
+        const snapshot = () => [...old, ...next].map(p => existsSync(p) ? readFileSync(p) : null);
+        const before = snapshot();
+        await assert.rejects(relocateTelegramRuntimeFiles(root), /Unresolved/);
+        assert.deepEqual(snapshot(), before);
+        continue;
+      }
+      assert.equal(await relocateTelegramRuntimeFiles(root), "relocated");
+      assert.equal(await relocateTelegramRuntimeFiles(root), "current");
+      assert.equal(old.some(p => existsSync(p)), false);
+      next.forEach((p, i) => {
+        assert.equal(statSync(p, { bigint: true }).ino, ids[i]);
+        assert.equal(readFileSync(p, "utf8"), `evidence-${i}`);
+      });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
+test("SQLite exclusion separates resources without deferring nested contention or replaying entered work", async () => {
+  const { dir } = createTempLockPath();
+  const state = join(dir, "runtime", "state.mutex.sqlite"), config = join(dir, "runtime", "config.mutex.sqlite");
+  try {
+    let nested: Promise<unknown> | undefined, calls = 0;
+    const failure = Object.assign(new Error("inner operation refused"), { errcode: 5 });
+    await assert.rejects(withTelegramSqliteTransaction(state, () => {
+      calls++;
+      assert.deepEqual(tryTelegramSqliteTransaction(state, () => assert.fail()), { acquired: false });
+      assert.deepEqual(tryTelegramSqliteTransaction(config, () => 42), { acquired: true, result: 42 });
+      nested = withTelegramSqliteTransaction(state, () => { calls++; });
+      throw failure;
+    }), error => error === failure);
+    assert.ok(nested);
+    await assert.rejects(nested, /busy/);
+    assert.equal(calls, 1);
+    const identity = statSync(state, { bigint: true });
+    assert.equal(await withTelegramSqliteTransaction(state, () => "released", 0), "released");
+    assert.equal(statSync(state, { bigint: true }).ino, identity.ino);
+    if (process.platform !== "win32") assert.equal(identity.mode & 0o077n, 0n);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("SQLite exclusion refuses unsafe paths and propagates invalid storage rather than reporting contention", async () => {
+  const { dir } = createTempLockPath(), path = join(dir, "bad.mutex.sqlite");
+  try {
+    const acquire = (file: string) => withTelegramSqliteTransaction(file, () => assert.fail("unexpected entry"));
+    await assert.rejects(acquire(":memory:"), /dedicated path/);
+    await assert.rejects(acquire(join(dir, "state.json")), /dedicated path/);
+    // Prepare debris before any connection exists; never use ordinary file I/O to inspect a mutex.
+    writeFileSync(path, "not a SQLite database", { mode: 0o600 });
+    await assert.rejects(acquire(path), { errcode: 26 });
+    const alias = join(dir, "alias.mutex.sqlite");
+    linkSync(path, alias);
+    await assert.rejects(acquire(alias), { failure: "unsafe" });
+    if (process.platform !== "win32") {
+      const link = join(dir, "link.mutex.sqlite");
+      symlinkSync(path, link);
+      await assert.rejects(acquire(link), { failure: "unsafe" });
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const kind of ["worker", "process"] as const)
+test(`State SQLite mutex stays exclusive while a ${kind} stalls and becomes available on forced exit`, async () => {
+  const { dir } = createTempLockPath(), state = join(dir, "state.json"), ready = join(dir, "held");
+  const mutex = join(dir, "runtime", "state.json.mutex.sqlite");
+  mutateTelegramRuntimeStateSection(state, "sibling", "runtime", () => ({ value: { marker: "retained" }, result: true }), { isCurrent: () => true });
+  const identity = statSync(mutex, { bigint: true });
+  const fixture = `
+    import { writeFileSync } from "node:fs";
+    import { withTelegramRuntimeStateTransaction } from ${JSON.stringify(new URL("../lib/locks.ts", import.meta.url))};
+    withTelegramRuntimeStateTransaction(${JSON.stringify(state)}, () => {
+      writeFileSync(${JSON.stringify(ready)}, "held");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+      throw new Error("holder outlived its test");
+    });
+  `;
+  const holder = kind === "worker"
+    ? new Worker(new URL(`data:text/javascript,${encodeURIComponent(fixture)}`), { execArgv: ["--experimental-strip-types"] })
+    : spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", fixture], { stdio: "inherit" });
+  const exit = once(holder, "exit");
+  let exited = false;
+  void exit.then(() => { exited = true; }, () => { exited = true; });
+  const stop = async () => {
+    if (holder instanceof Worker) await holder.terminate();
+    else holder.kill("SIGKILL");
+    return exit;
+  };
+  try {
+    await observeCondition(() => existsSync(ready) || exited, 10000);
+    assert.equal(exited, false, "holder exited before any contention");
+    assert.equal(existsSync(`${mutex}-journal`), false, "A held mutex keeps rollback bookkeeping off disk");
+    let ticks = 0, calls = 0;
+    const contender = () => ++calls;
+    const timer = setInterval(() => { ticks++; }, 2);
+    try {
+      await assert.rejects(withTelegramSqliteTransaction(mutex, contender, 60), /busy/);
+      assert.ok(ticks > 0, "waiting must allow the event loop to advance");
+    } finally { clearInterval(timer); }
+    assert.equal(calls, 0);
+    // Same-process SQLite connections opened and closed. A separate process must still be excluded.
+    const probe = await runNodeEval(`
+      import { withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError } from ${JSON.stringify(new URL("../dist/lib/locks.js", import.meta.url))};
+      try { console.log(withTelegramRuntimeStateTransaction(${JSON.stringify(state)}, () => true, { attempts: 1 })); }
+      catch (error) { if (!(error instanceof TelegramFileTransactionBusyError)) throw error; console.log(false); }
+    `, { timeoutMs: 10000 });
+    assert.equal(probe.code, 0, probe.stderr);
+    assert.equal(probe.stdout.trim(), "false");
+    assert.equal(exited, false);
+    const acquired = runTelegramRuntimeStatePhase(withTelegramRuntimeStateTransaction, state,
+      loan => mutateTelegramRuntimeStateSection(state, "other", "runtime", () => ({ value: { count: contender() }, result: true }),
+        { stateTransaction: loan, isCurrent: () => true }), () => true);
+    assert.equal(calls, 0);
+    const [code, signal] = await stop();
+    assert.equal(kind === "worker" ? code : signal, kind === "worker" ? 1 : "SIGKILL");
+    await acquired;
+    assert.equal(calls, 1);
+    assert.deepEqual(readTelegramRuntimeState(state).profiles, {
+      sibling: { runtime: { marker: "retained" } }, other: { runtime: { count: 1 } },
+    });
+    assert.equal(statSync(mutex, { bigint: true }).ino, identity.ino);
+    assert.equal(existsSync(`${mutex}-journal`), false, "Forced exit leaves no rollback sidecar");
+  } finally {
+    if (!exited) await stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("File transaction publishes a private directory guard with owner metadata", () => {
@@ -3679,6 +4350,308 @@ test("Locked polling runtime fails startup closed after ownership loss", async (
       "replacement",
     );
   } finally {
+    rmSync(temp.dir, { recursive: true, force: true });
+  }
+});
+
+for (const reason of ["rollback", "conflict"] as const)
+test(`Transport ${reason} cannot release a newer same-runtime epoch`, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json"), ctx = { cwd: "/repo" };
+  const lock = createTelegramLockRuntime({ statePath: path, pid: 10, instanceId: "one" });
+  let replacement: string | number | undefined;
+  const replace = () => {
+    lock.release();
+    assert.ok(lock.acquire(ctx).ok);
+    replacement = lock.getOwnedLeaderEpoch();
+    assert.ok(replacement);
+  };
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true,
+    startPolling() { if (reason === "rollback") { replace(); throw new Error("startup failed"); } },
+    async stopPolling() {}, updateStatus() {} });
+  try {
+    if (reason === "rollback") await assert.rejects(runtime.start(ctx), /startup failed/);
+    else { assert.ok((await runtime.start(ctx)).ok); replace(); await runtime.onPersistentConflict(ctx, 10); }
+    assert.equal(lock.getOwnedLeaderEpoch(), replacement);
+  } finally { await runtime.stop(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+for (const reason of ["rollback", "conflict"] as const)
+for (const drift of ["none", "disconnect", "restart", "after-entry"] as const)
+test(`Transport ${reason} shares delayed teardown (${drift})`, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json"), ctx = { cwd: "/repo" };
+  let starts = 0, stops = 0, attempts = 0, armed = false, statuses = 0;
+  const waiting = Promise.withResolvers<void>();
+  const lock = createTelegramLockRuntime({ statePath: path, pid: 10, instanceId: "one", isProcessAlive: () => true,
+    createJournalPath: () => "/original/inbox.json",
+    stateTransaction(candidate, run, options) {
+      if (!armed) return withTelegramRuntimeStateTransaction(candidate, run, options);
+      if (++attempts === 1) {
+        waiting.resolve();
+        throw new TelegramFileTransactionBusyError("held teardown");
+      }
+      assert.equal(options?.attempts, 1);
+      const value = withTelegramRuntimeStateTransaction(candidate, run, options);
+      armed = false;
+      if (drift === "after-entry") throw new TelegramFileTransactionBusyError("uncertain teardown");
+      return value;
+    } });
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true,
+    startPolling() { if (++starts === 1 && reason === "rollback") { armed = true; throw new Error("startup failed"); } },
+    async stopPolling() { stops++; }, updateStatus() { statuses++; } });
+  try {
+    const first = runtime.start(ctx);
+    if (reason === "conflict") { assert.ok((await first).ok); armed = true; }
+    const teardown = reason === "conflict" ? runtime.onPersistentConflict(ctx, 10) : first;
+    const settled = teardown.then(() => undefined, error => String(error));
+    await waiting.promise;
+    assert.equal(lock.owns(ctx), false);
+    const joining = drift === "disconnect" ? runtime.stop() : drift === "restart" ? runtime.start(ctx) : undefined;
+    await runtime.onPersistentConflict(ctx, 10);
+    const error = await settled;
+    if (reason === "rollback" && !joining) assert.match(error ?? "", /startup failed/);
+    const result = await joining;
+    if (drift === "restart") assert.ok(result && typeof result !== "string" && result.ok);
+    assert.equal(attempts, 2);
+    assert.equal(stops, 1);
+    assert.equal(starts, drift === "restart" ? 2 : 1);
+    assert.equal(lock.owns(ctx), drift === "restart");
+    assert.equal(lock.getJournalPath(), "/original/inbox.json");
+    if (drift === "restart") assert.equal(statuses, reason === "conflict" ? 2 : 1);
+  } finally { armed = false; await runtime.stop(); rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+for (const outcome of ["confirmed", "refused", "diagnostic-failure", "joined-disconnect", "joined-suspend", "joined-start", "joined-auto-start"] as const)
+test(`Locked polling startup rollback requires confirmed stop (${outcome})`, { timeout: 5000 }, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json"), ctx = { cwd: "/repo" };
+  const journalPath = join(temp.dir, "inbox.json");
+  const lock = createTelegramLockRuntime({ statePath: path, instanceId: "rollback", createJournalPath: () => journalPath });
+  const startupError = new Error("Startup failed after acquiring transport.");
+  const stopError = new Error("Startup drain not confirmed.");
+  const enteredStop = Promise.withResolvers<void>(), finishStop = Promise.withResolvers<void>();
+  const reported: unknown[] = [];
+  let starts = 0, stops = 0, autoStartsScheduled = 0;
+  const readOwner = () => readTelegramRuntimeState(path).profiles[TELEGRAM_LOCK_KEY]?.transport;
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true,
+    startPolling() { if (++starts === 1) throw startupError; },
+    async stopPolling() {
+      stops++;
+      enteredStop.resolve();
+      await finishStop.promise;
+      if (outcome !== "confirmed") throw stopError;
+    },
+    updateStatus() {},
+    recordRuntimeEvent(_category, error, details) {
+      if (details?.phase === "auto-start-scheduled") autoStartsScheduled++;
+      if (details?.phase !== "startup-rollback") return;
+      reported.push(error);
+      if (outcome === "diagnostic-failure") throw new Error("Unavailable diagnostics.");
+    },
+  });
+  const start = runtime.start(ctx);
+  void start.catch(() => {});
+  try {
+    await enteredStop.promise;
+    const owner = readOwner();
+    assert.ok(lock.owns(ctx) && lock.getOwnedLeaderEpoch(), "Failed startup entered rollback with an elected owner");
+    const refused = (error: unknown) => error === stopError;
+    const pending = outcome === "joined-disconnect" ? assert.rejects(runtime.stop(), refused)
+      : outcome === "joined-suspend" ? assert.rejects(runtime.suspend(), refused)
+      : outcome === "joined-start" ? runtime.start(ctx).then(result => assert.equal(result.ok, false))
+      : outcome === "joined-auto-start" ? runtime.onSessionStart({}, ctx).then(async () => {
+        assert.equal(autoStartsScheduled, 1, "A real automatic startup was scheduled while rollback was pending");
+        // Observe after the original auto-start timer and its immediate acquisition continuation.
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      })
+      : assert.rejects(start, error => error === startupError);
+    void pending.catch(() => {});
+    finishStop.resolve();
+    await Promise.allSettled([start, pending]);
+    assert.deepEqual(readOwner(), outcome === "confirmed" ? { journalPath } : owner,
+      "A refused drain must preserve the exact transport row; confirmed drain may keep just the journal pointer");
+    await pending;
+    assert.equal(stops, 1);
+    assert.equal(starts, 1);
+    assert.equal(runtime.isSuspended(), false);
+    assert.deepEqual(reported, outcome === "confirmed" ? [] : [stopError]);
+  } finally {
+    finishStop.resolve();
+    await start.catch(() => {});
+    rmSync(temp.dir, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of ["confirmed-suspend", "other-profile", "replacement-epoch", "missing-owner", "refreshed-epoch"] as const)
+test(`Sequential automatic startup preserves unresolved startup drain (${scenario})`, { timeout: 5000 }, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  const original = { cwd: "/repo", sessionId: "original" };
+  const successor = { cwd: original.cwd, sessionId: "successor" };
+  let profile = TELEGRAM_LOCK_KEY;
+  const lock = createTelegramLockRuntime({ statePath: path, key: () => profile, instanceId: "rollback", createJournalPath: () => join(temp.dir, `${profile}-inbox.json`) });
+  const startupError = new Error("Startup failed after acquiring transport.");
+  const starts: { profile: string; epoch: string | number | undefined }[] = [];
+  let stops = 0;
+  let autoResult = Promise.withResolvers<string>();
+  const runtime = createTelegramLockedPollingRuntime<typeof original>({ lock, hasBotToken: () => true,
+    getSessionId: ctx => ctx.sessionId, canAutoStartSession: async () => true,
+    startPolling() {
+      starts.push({ profile, epoch: lock.getOwnedLeaderEpoch() });
+      if (starts.length === 1) throw startupError;
+    },
+    async stopPolling() { if (++stops === 1) throw new Error("Startup drain not confirmed."); },
+    updateStatus() {},
+    recordRuntimeEvent(_category, _error, details) {
+      if (details?.phase === "auto-start-complete") autoResult.resolve(details.phase);
+      if (details?.phase === "auto-start-skip") autoResult.resolve(String(details.reason));
+    },
+  });
+  const owner = () => readTelegramRuntimeState(path).profiles[TELEGRAM_LOCK_KEY]?.transport;
+  const automatic = async () => {
+    autoResult = Promise.withResolvers<string>();
+    await runtime.onSessionStart({}, successor);
+    const result = await Promise.race([autoResult.promise, new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error("No automatic startup disposition")), 1000).unref();
+    })]);
+    return result;
+  };
+  try {
+    if (scenario === "refreshed-epoch") {
+      mutateTelegramRuntimeStateSection(path, profile, "transport", () => ({ value: { pid: process.pid, cwd: original.cwd }, result: undefined }), { isCurrent: () => true });
+    }
+    await assert.rejects(runtime.start(original), error => error === startupError);
+    const elected = owner(), epoch = starts[0]?.epoch;
+    assert.ok(elected && epoch && lock.owns(original));
+    assert.equal(stops, 1);
+    if (scenario === "other-profile") {
+      profile = "sibling";
+      assert.equal(await automatic(), "auto-start-complete");
+      assert.equal(starts.at(-1)?.profile, profile);
+      assert.deepEqual(owner(), elected, "A sibling start cannot mutate the guarded owner");
+      await runtime.stop();
+      profile = TELEGRAM_LOCK_KEY;
+      assert.equal(await automatic(), "startup-drain-unconfirmed", "Stopping a sibling cannot clear the original guard");
+      assert.deepEqual(owner(), elected);
+      assert.equal(starts.length, 2);
+    } else if (scenario === "replacement-epoch") {
+      lock.release();
+      assert.ok(lock.acquire(successor).ok);
+      const replacement = lock.getOwnedLeaderEpoch();
+      assert.ok(replacement && replacement !== epoch);
+      assert.equal(await automatic(), "auto-start-complete");
+      assert.deepEqual(starts.at(-1), { profile, epoch: replacement });
+      assert.equal(starts.length, 2);
+    } else {
+      if (scenario === "missing-owner") lock.release();
+      const before = owner();
+      assert.equal(await automatic(), "startup-drain-unconfirmed");
+      assert.equal(starts.length, 1);
+      assert.equal(stops, 1, "Unattended startup cannot retry or certify the refused stop");
+      assert.deepEqual(owner(), before);
+      if (scenario === "confirmed-suspend") {
+        await runtime.suspend();
+        assert.ok(runtime.isSuspended());
+        assert.deepEqual(owner(), elected, "Proof does not require releasing the epoch");
+        assert.equal(await automatic(), "auto-start-complete");
+        assert.deepEqual(starts[1], { profile, epoch });
+      }
+    }
+  } finally {
+    await runtime.stop();
+    rmSync(temp.dir, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of ["confirmed-stop", "other-profile", "replacement-epoch", "replacement-disappears", "missing-owner"] as const)
+test(`Sequential explicit reconnect respects unresolved startup drain (${scenario})`, { timeout: 5000 }, async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json"), ctx = { cwd: "/repo" };
+  const journalPath = join(temp.dir, "inbox.json");
+  let profile = TELEGRAM_LOCK_KEY, disappearBeforeEntry = false;
+  const readOwner = () => readTelegramRuntimeState(path).profiles[TELEGRAM_LOCK_KEY]?.transport;
+  const lock = createTelegramLockRuntime({ statePath: path, key: () => profile, instanceId: "rollback", createJournalPath: () => journalPath,
+    stateTransaction(candidate, run, options) {
+      if (disappearBeforeEntry) {
+        disappearBeforeEntry = false;
+        mutateTelegramRuntimeStateSection(path, profile, "transport", () => ({ value: { journalPath }, result: undefined }), { isCurrent: () => true });
+        throw new TelegramFileTransactionBusyError("Replacement disappeared before acquisition entry.");
+      }
+      return withTelegramRuntimeStateTransaction(candidate, run, options);
+    },
+  });
+  const startupError = new Error("Startup failed after acquiring transport.");
+  const stopEntered = Promise.withResolvers<void>(), finishStop = Promise.withResolvers<void>();
+  let starts = 0, stops = 0, prepares = 0;
+  const runtime = createTelegramLockedPollingRuntime({ lock, hasBotToken: () => true,
+    resetDamagedState(assertCurrent) {
+      prepares++;
+      return resetDamagedTelegramRuntimeState(path, undefined, assertCurrent);
+    },
+    startPolling() { if (++starts === 1) throw startupError; },
+    async stopPolling() {
+      if (++stops === 1) throw new Error("Startup drain not confirmed.");
+      if (scenario === "confirmed-stop" && stops === 2) {
+        stopEntered.resolve();
+        await finishStop.promise;
+      }
+    },
+    updateStatus() {},
+  });
+  const expectedRefusal = { ok: false, canTakeover: false, message: "Telegram startup rollback could not confirm polling stopped." };
+  let suspension: Promise<void> | undefined;
+  try {
+    await assert.rejects(runtime.start(ctx), error => error === startupError);
+    const elected = readOwner();
+    const epoch = lock.getOwnedLeaderEpoch(), identity = lock.getState();
+    assert.ok(elected && epoch && identity.kind === "active-here");
+    if (scenario === "other-profile") {
+      profile = "sibling";
+      assert.throws(() => runtime.prepareConnection(ctx, () => true, { selected: TELEGRAM_LOCK_KEY }), /could not confirm polling stopped/);
+      assert.deepEqual(readOwner(), elected);
+      assert.ok((await runtime.start(ctx)).ok);
+      assert.equal(prepares, 2);
+      assert.deepEqual(readOwner(), elected, "A sibling start cannot mutate the guarded owner");
+    } else if (scenario === "replacement-epoch" || scenario === "replacement-disappears") {
+      lock.release();
+      assert.ok(lock.acquire(ctx).ok);
+      const replacement = lock.getOwnedLeaderEpoch();
+      assert.ok(replacement && replacement !== epoch);
+      if (scenario === "replacement-disappears") {
+        disappearBeforeEntry = true;
+        assert.deepEqual(await runtime.start(ctx, { election: { expectedOwner: identity.lock } }), expectedRefusal);
+        assert.equal(disappearBeforeEntry, false, "A real acquisition reached its pre-entry refusal");
+        assert.deepEqual(readOwner(), { journalPath }, "The retry cannot turn missing proof into a new epoch");
+        assert.equal(starts, 1);
+        assert.equal(prepares, 1);
+      } else {
+        assert.ok((await runtime.start(ctx)).ok);
+        assert.equal(prepares, 2);
+        assert.equal(lock.getOwnedLeaderEpoch(), replacement);
+      }
+    } else {
+      if (scenario === "missing-owner") lock.release();
+      const before = readOwner();
+      assert.deepEqual(await runtime.start(ctx, { force: true }), expectedRefusal);
+      assert.deepEqual(await runtime.start(ctx, { election: { expectedOwner: identity.lock } }), expectedRefusal);
+      assert.throws(() => runtime.prepareConnection(ctx, () => true), /could not confirm polling stopped/);
+      assert.deepEqual(readOwner(), before);
+      assert.equal(prepares, 1, "A refused start cannot enter damaged-State preparation");
+      assert.equal(starts, 1);
+      assert.equal(stops, 1, "Reconnect cannot retry the refused stop");
+      if (scenario === "confirmed-stop") {
+        suspension = runtime.suspend();
+        await stopEntered.promise;
+        assert.deepEqual(await runtime.start(ctx), expectedRefusal);
+        await runtime.onSessionStart({}, ctx);
+        finishStop.resolve();
+        await suspension;
+        assert.ok(runtime.isSuspended(), "A refused reconnect cannot supersede the confirming stop");
+        assert.deepEqual(readOwner(), elected);
+        assert.ok((await runtime.start(ctx)).ok);
+        assert.equal(lock.getOwnedLeaderEpoch(), epoch);
+      }
+    }
+  } finally {
+    finishStop.resolve();
+    await suspension;
+    await runtime.stop();
     rmSync(temp.dir, { recursive: true, force: true });
   }
 });

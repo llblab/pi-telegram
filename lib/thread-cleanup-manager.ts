@@ -20,12 +20,11 @@ import {
 } from "./wire.ts";
 import type {
   TelegramWorkspaceDeletionPermit,
-  TelegramWorkspaceDestructiveFence,
   TelegramWorkspaceRetirementFence,
   TelegramWorkspaceAdmissionLedger,
   TelegramWorkspaceAdmissionOwner,
 } from "./workspace-admission.ts";
-import { isTelegramWorkspaceRetirementFence } from "./workspace-admission.ts";
+import { isTelegramWorkspaceRetirementFence, settleTelegramWorkspaceFence } from "./workspace-admission.ts";
 import type { TelegramTopicTargetStore, TelegramWorkspaceThreadBinding } from "./threads.ts";
 import type { TelegramWorkspaceOperationRunner } from "./workspace-retirement.ts";
 import type { TelegramWorkspaceThreadDeletionTransport } from "./telegram-api.ts";
@@ -899,46 +898,11 @@ export async function executeTelegramInactiveThreadCleanup(input: {
 }
 
 export function createTelegramThreadCleanupPermitRuntime(deps: {
-  ledger: {
-    getProfileKey(): string;
-    read(): { fence?: TelegramWorkspaceDestructiveFence };
-    acquireThreadCleanupFence(input: {
-      operationId: string;
-      cleanupWorkSetId: string;
-      bindingKey: string;
-      slot: string | null;
-      target: { chatId: number; threadId: number };
-      leaderEpoch: number | string;
-      cleanupRequestedAtMs: number;
-    }):
-      | {
-          kind: "acquired";
-          fence: TelegramThreadCleanupFence;
-          resumed: boolean;
-        }
-      | { kind: "blocked"; reason: string };
-    adoptThreadCleanupFence(
-      fence: TelegramThreadCleanupFence,
-      replacement: {
-        owner: { processId: number; processBirthId: string };
-        leaderEpoch: number | string;
-      },
-    ): TelegramThreadCleanupFence;
-    issueThreadCleanupDeletionPermit(fence: TelegramThreadCleanupFence):
-      | {
-          kind: "issued";
-          fence: TelegramThreadCleanupFence;
-          permit: TelegramThreadCleanupDeletionPermit;
-        }
-      | { kind: "already-issued"; fence: TelegramThreadCleanupFence };
-    confirmThreadCleanupAbsence(
-      fence: TelegramThreadCleanupFence,
-    ): TelegramThreadCleanupFence;
-    releaseUnissuedThreadCleanupFence(
-      fence: TelegramThreadCleanupFence,
-    ): boolean;
-    completeThreadCleanupFence(fence: TelegramThreadCleanupFence): boolean;
-  };
+  ledger: Pick<TelegramWorkspaceAdmissionLedger,
+    | "getProfileKey" | "read" | "acquireFenceWhenCurrent" | "acquireThreadCleanupFence"
+    | "adoptThreadCleanupFence" | "issueThreadCleanupDeletionPermit" | "confirmThreadCleanupAbsence"
+    | "releaseUnissuedThreadCleanupFence" | "completeThreadCleanupFence" | "settlementPhase"
+  >;
   getLeaderEpoch(): number | string | undefined;
   getProfileName(): string;
   getOwner(): { processId: number; processBirthId: string };
@@ -1073,9 +1037,10 @@ export function createTelegramThreadCleanupPermitRuntime(deps: {
       ) {
         return { kind: "already-issued" };
       }
+      const current = () => deps.getLeaderEpoch() === leaderEpoch && deps.getProfileName() === candidate.profileName;
       let acquired;
       try {
-        acquired = deps.ledger.acquireThreadCleanupFence({
+        const request = {
           operationId,
           cleanupWorkSetId: workSetId,
           bindingKey: candidate.bindingKey,
@@ -1083,17 +1048,19 @@ export function createTelegramThreadCleanupPermitRuntime(deps: {
           target: candidate.target,
           leaderEpoch,
           cleanupRequestedAtMs: now(),
-        });
+        };
+        acquired = deps.ledger.acquireFenceWhenCurrent
+          ? await deps.ledger.acquireFenceWhenCurrent(request, current)
+          : deps.ledger.acquireThreadCleanupFence(request);
       } catch {
         return { kind: "blocked" };
       }
-      if (acquired.kind === "blocked") return { kind: "blocked" };
+      if (!acquired || acquired.kind === "blocked") return { kind: "blocked" };
       if (
-        deps.getLeaderEpoch() !== leaderEpoch ||
-        !(await deps.revalidateUnderFence(candidate))
+        !current() || !(await deps.revalidateUnderFence(candidate)) || !current()
       ) {
-        if (acquired.fence.phase === "fenced")
-          deps.ledger.releaseUnissuedThreadCleanupFence(acquired.fence);
+        if (acquired.fence.phase === "fenced" && current())
+          await settleTelegramWorkspaceFence(deps.ledger, "releaseUnissuedThreadCleanupFence", acquired.fence, current);
         return { kind: "blocked" };
       }
       const issued = deps.ledger.issueThreadCleanupDeletionPermit(
@@ -1104,18 +1071,15 @@ export function createTelegramThreadCleanupPermitRuntime(deps: {
         : { kind: "already-issued" };
     },
     async settleDeleted(fence, commit) {
-      const assertAuthority = () => {
+      const current = () => {
         const owner = deps.getOwner();
-        if (deps.getLeaderEpoch() !== fence.leaderEpoch ||
-            owner.processId !== fence.owner.processId || owner.processBirthId !== fence.owner.processBirthId)
-          throw new Error("Telegram Thread cleanup settlement authority changed.");
+        return deps.getLeaderEpoch() === fence.leaderEpoch && deps.ledger.getProfileKey() === fence.profileKey &&
+          owner.processId === fence.owner.processId && owner.processBirthId === fence.owner.processBirthId;
       };
-      assertAuthority();
-      const ready = deps.ledger.confirmThreadCleanupAbsence(fence);
-      const committed = await commit();
-      assertAuthority();
-      if (!committed) return "commit-pending";
-      deps.ledger.completeThreadCleanupFence(ready);
+      const ready = await settleTelegramWorkspaceFence(deps.ledger, "confirmThreadCleanupAbsence", fence, current);
+      if (!current()) throw new Error("Telegram Thread cleanup settlement authority changed.");
+      if (!await commit()) return "commit-pending";
+      await settleTelegramWorkspaceFence(deps.ledger, "completeThreadCleanupFence", ready, current);
       return "completed";
     },
   };
@@ -1189,7 +1153,7 @@ export function createTelegramInactiveThreadCleanupRuntime(deps: {
   return {
     async review() {
       const scope = capture();
-      return createTelegramInactiveThreadCleanupReviewRuntime({
+      const review = await createTelegramInactiveThreadCleanupReviewRuntime({
         getProfileName: () => scope.authority.profileName,
         listBindings: deps.store.listWorkspaceBindings,
         getProtection: deps.getProtection,
@@ -1198,7 +1162,7 @@ export function createTelegramInactiveThreadCleanupRuntime(deps: {
         listPendingCleanups: deps.store.listPendingCleanups,
         getWorkStore() { scope.assertCurrent(); return deps.getWorkStore(scope.authority); },
         runWorkspaceOperation(metadata, operation) {
-          return deps.runWorkspaceOperation(metadata, async () => {
+          return deps.runWorkspaceOperation({ ...metadata, assertCurrent: scope.assertCurrent }, async () => {
             scope.assertCurrent();
             await deps.store.load();
             scope.assertCurrent();
@@ -1206,6 +1170,8 @@ export function createTelegramInactiveThreadCleanupRuntime(deps: {
           });
         },
       }).review();
+      scope.assertCurrent();
+      return review;
     },
     async clean(operationId) {
       const scope = capture();

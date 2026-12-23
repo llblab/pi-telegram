@@ -449,6 +449,8 @@ export interface TelegramInboundRouteRuntimeDeps<
   TModel extends Model.MenuModel,
 > extends ThreadReroute.TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext> {
   privateDeliveryReplies?: TelegramPrivateDeliveryReplyPorts;
+  /** Explicit reset action from the name dialog, never a text command. */
+  resetCurrentThreadName?: Commands.TelegramThreadDisplayNameResetPort;
   notifyRoutingHold?: (ctx: TContext, message: string) => void;
   /** Only a proven unrelated recipient may fall through to unbound routing; missing authority must retry. */
   captureRecreatedFollowerStartRecipient?: (
@@ -2352,7 +2354,6 @@ export function createTelegramInboundRouteRuntime<
     setMyCommands: deps.setMyCommands,
     validateThreadName: deps.validateThreadName,
     renameCurrentThread: deps.renameCurrentThread,
-    resetCurrentThreadName: deps.resetCurrentThreadName,
     openThreadNameDialog: async (message, ctx, admission) => {
       const assertSemanticCurrent = admission?.assertSemanticCurrent;
       const assertSelectedRecipient = admission?.assertRecipientCurrent;
@@ -2585,7 +2586,6 @@ export function createTelegramInboundRouteRuntime<
         const {
           validateThreadName,
           renameCurrentThread,
-          resetCurrentThreadName,
           sendTextReply,
         } = deps;
         const lifetime = threadNameDialog.capture(candidate);
@@ -2593,7 +2593,6 @@ export function createTelegramInboundRouteRuntime<
         const portsCurrent = () =>
           deps.validateThreadName === validateThreadName &&
           deps.renameCurrentThread === renameCurrentThread &&
-          deps.resetCurrentThreadName === resetCurrentThreadName &&
           deps.sendTextReply === sendTextReply;
         const isCurrent = () =>
           portsCurrent() && lifetime.isCurrent() && portsCurrent();
@@ -2634,57 +2633,45 @@ export function createTelegramInboundRouteRuntime<
           lifetime.finish();
           return true;
         }
-        const reset = /^[A-Z]$/.test(name) && !!resetCurrentThreadName;
-        if (!reset) {
-          const validationError = validateThreadName?.(name);
-          if (!isCurrent()) {
-            lifetime.finish();
-            return true;
-          }
-          if (!name || validationError) {
-            await sendTextReply(
-              target.chatId,
-              replyToMessageId,
-              validationError
-                ? Commands.formatTelegramInvalidInstanceName(validationError)
-                : Commands.formatTelegramInformationHeading(
-                    "⚠️",
-                    "Send 1–96 printable ASCII characters.",
-                  ),
-              replyOptions(),
-            );
-            return true;
-          }
+        const validationError = validateThreadName?.(name);
+        if (!isCurrent()) {
+          lifetime.finish();
+          return true;
+        }
+        if (!name || validationError) {
+          await sendTextReply(
+            target.chatId,
+            replyToMessageId,
+            validationError
+              ? Commands.formatTelegramInvalidInstanceName(validationError)
+              : Commands.formatTelegramInformationHeading(
+                  "⚠️",
+                  "Send 1–96 printable ASCII characters.",
+                ),
+            replyOptions(),
+          );
+          return true;
         }
         let reopen = false;
         try {
           if (!isCurrent()) return true;
           const consumed = lifetime.consumeName(name);
           if (consumed.kind !== "name" || !isCurrent()) return true;
-          const result = reset
-            ? await resetCurrentThreadName!({ ...target }, ...ownerOptions)
-            : await renameCurrentThread?.(
-                { ...target },
-                consumed.name,
-                ...ownerOptions,
-              );
+          const result = await renameCurrentThread?.(
+            { ...target },
+            consumed.name,
+            ...ownerOptions,
+          );
           if (!isCurrent()) return true;
           reopen = !result?.ok;
           const replyText =
             result?.ok && !result.message
-              ? reset
-                ? Commands.formatTelegramAutomaticThreadDisplayNameRestoredHeading(
-                    result.threadName ?? name,
-                  )
-                : Commands.formatTelegramThreadDisplayNameSavedHeading(
-                    result.threadName ?? consumed.name,
-                  )
+              ? Commands.formatTelegramThreadDisplayNameSavedHeading(
+                  result.threadName ?? consumed.name,
+                )
               : Commands.formatTelegramInformationHeading(
                   result?.ok ? "✅" : "⚠️",
-                  result?.message ??
-                    (reset
-                      ? "Thread display name reset failed."
-                      : "Thread display name update failed."),
+                  result?.message ?? "Thread display name update failed.",
                 );
           if (result?.ok) {
             Updates.assertTelegramUpdateExecutionCurrent(message);
@@ -2700,7 +2687,7 @@ export function createTelegramInboundRouteRuntime<
             ).catch((error) =>
               deps.recordRuntimeEvent?.("telegram-command", error, {
                 command: "name",
-                phase: reset ? "reset-result" : "rename-result",
+                phase: "rename-result",
               }),
             );
             return true;
@@ -3326,16 +3313,15 @@ export function createTelegramInboundRouteRuntime<
           }
         }
       }
-      const operation = async (): Promise<void> => {
-        const assertExecutionCurrent =
-          Updates.createTelegramUpdateExecutionFenceGuard(message);
-        assertExecutionCurrent();
+      const assertExecutionCurrent = Updates.createTelegramUpdateExecutionFenceGuard(message);
+      const operation = async (assertRoutingCurrent = assertExecutionCurrent): Promise<void> => {
+        assertRoutingCurrent();
         if (!deps.threadStore) {
           await textDispatch.handleMessage(message as TMessage, ctx);
           return;
         }
         await deps.threadStore.load();
-        assertExecutionCurrent();
+        assertRoutingCurrent();
         if (
           Updates.isTelegramHistoricalInput(
             message,
@@ -3441,7 +3427,7 @@ export function createTelegramInboundRouteRuntime<
             slot,
           });
           await deps.threadStore!.persist();
-          assertExecutionCurrent();
+          assertRoutingCurrent();
           deps.setCurrentLeaderIdentity?.({
             target: { ...unboundTarget },
             slot,
@@ -3509,7 +3495,7 @@ export function createTelegramInboundRouteRuntime<
                 throw new TelegramApi.TelegramApiAuthorityError(false);
               registration();
               if (deps.getCurrentLeaderEpoch() !== undefined) throw new TelegramApi.TelegramApiAuthorityError(false);
-              assertExecutionCurrent();
+              assertRoutingCurrent();
             } else if (typeof existing.rerouteConfirmedAtMs !== "number") {
               const nowMs = Date.now();
               deps.threadStore.upsert({
@@ -3518,7 +3504,7 @@ export function createTelegramInboundRouteRuntime<
                 rerouteConfirmedAtMs: nowMs,
               });
               await deps.threadStore.persist();
-              assertExecutionCurrent();
+              assertRoutingCurrent();
             }
             await textDispatch.handleMessage(message as TMessage, ctx);
             return;
@@ -3646,7 +3632,7 @@ export function createTelegramInboundRouteRuntime<
                   "Current leader thread is stale during unbound prompt routing.",
                 );
                 await deps.threadStore.persist();
-                assertExecutionCurrent();
+                assertRoutingCurrent();
                 await deps.sendTextReply(
                   target.chatId,
                   message.message_id,
@@ -3736,13 +3722,28 @@ export function createTelegramInboundRouteRuntime<
         return;
       };
       if (!deps.runWorkspaceOperation) return operation();
+      const epoch = deps.getCurrentLeaderEpoch?.();
+      const follower = epoch === undefined ? deps.captureFollowerRegistrationAuthority?.() : undefined;
+      const generation = deps.getSessionGeneration?.();
+      const owner = deps.configStore.getAllowedUserId();
+      const originalTarget = Updates.getTelegramMessageTarget(message);
+      const messageId = message.message_id;
+      const assertRoutingCurrent = () => {
+        assertExecutionCurrent();
+        follower?.();
+        if (epoch !== deps.getCurrentLeaderEpoch?.() || generation !== deps.getSessionGeneration?.() ||
+            owner !== deps.configStore.getAllowedUserId() || deps.isContextActive?.(ctx) === false ||
+            messageId !== message.message_id || !isDeepStrictEqual(originalTarget, Updates.getTelegramMessageTarget(message)))
+          throw new Error("Telegram unbound routing authority changed.");
+      };
       return deps.runWorkspaceOperation(
         {
           operationId: `workspace-unbound:${message.chat.id}:${message.message_id}`,
           operationKind: "workspace.route-unbound-thread",
+          assertCurrent: epoch !== undefined || follower ? assertRoutingCurrent : undefined,
           scopes: [{ kind: "profile" }],
         },
-        operation,
+        () => operation(assertRoutingCurrent),
       );
     },
   });

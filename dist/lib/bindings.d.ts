@@ -6,9 +6,8 @@
 import * as ActivityVerbosity from "./activity-verbosity.ts";
 import * as Activity from "./activity.ts";
 import type { TelegramActiveToolFence } from "./active-tools.ts";
-import * as BusApi from "./bus-api.ts";
 import type { TelegramBusFollowerCommandOwner } from "./bus-follower.ts";
-import type { TelegramBusLiveRebindWorkState } from "./bus.ts";
+import type { TelegramBusLiveRebindWorkState, TelegramBusSelectedMenuDeliveryObservation, TelegramBusSelectedMenuTextEffect } from "./bus.ts";
 import * as ChannelPosts from "./channel-posts.ts";
 import * as Commands from "./commands.ts";
 import * as Config from "./config.ts";
@@ -22,6 +21,7 @@ import * as Menu from "./menu.ts";
 import * as Model from "./model.ts";
 import * as OutboundAttachments from "./outbound-attachments.ts";
 import * as OutboundHandlers from "./outbound.ts";
+import type { TelegramMessageOwnershipRecord, TelegramMessageOwnershipStore } from "./ownership.ts";
 import * as Pi from "./pi.ts";
 import * as Preview from "./preview.ts";
 import * as Prompts from "./prompts.ts";
@@ -43,11 +43,12 @@ export declare function createTelegramFollowerSelectedCommandBinding<TContext, T
     target: TelegramTarget & {
         threadId: number;
     };
-    recipient: Pick<TelegramBusFollowerCommandOwner<TContext>, "isCurrent" | "assertRecipientCurrent">;
+    recipient: Pick<TelegramBusFollowerCommandOwner<TContext>, "isCurrent" | "assertRecipientCurrent" | "assertRecipientCurrentBounded">;
     command: Pick<ReturnType<typeof Commands.createTelegramCommandHandlerTargetRuntime<Commands.TelegramCommandRuntimeMessage, TContext>>, "prepareHeldCommand" | "canPrepareHeldCommand">;
     menu?: Omit<Menu.TelegramMenuActionRuntimeDeps<TContext, TModel>, "sendTextReply" | "sendInteractiveMessage" | "editInteractiveMessage">;
-    deliver: Parameters<typeof BusApi.createTelegramSelectedMenuTextApi>[0]["deliver"];
-    recordOwnership: NonNullable<Replies.TelegramRenderedMessageDeliveryRuntimeDeps<Menu.TelegramReplyMarkup>["recordOwnership"]>;
+    deliver(effect: TelegramBusSelectedMenuTextEffect, assertAuthority: () => void, assertValidatedRecipient?: TelegramBusFollowerCommandOwner<TContext>["assertRecipientCurrentBounded"]): Promise<TelegramBusSelectedMenuDeliveryObservation>;
+    recordOwnership: (receipt: Parameters<Replies.TelegramReplyOwnershipRecorder["record"]>[0]) => TelegramMessageOwnershipRecord | void;
+    isCurrentMenuOwnership?: TelegramMessageOwnershipStore["isCurrent"];
 }): TelegramBusFollowerCommandOwner<TContext> | undefined;
 type ActivePiModel = NonNullable<Pi.ExtensionContext["model"]>;
 type TelegramRuntimeEventRecorder = (category: string, error: unknown, details?: Record<string, unknown>) => void;
@@ -265,6 +266,7 @@ interface TelegramCommandsAndToolsBindingDeps {
     authorizeOutboundChannel?: (channel: number | string) => OutboundAttachments.TelegramOutboundTargetVerdict;
     setGenerativeAppLiveSurfaceRuntime?: (runtime: GenerativeApps.GenerativeAppLiveSurfaceRuntime<GenerativeApps.TelegramBindLiveHandle> | undefined) => void;
     updateStatus: TelegramBridgeStatusUpdater;
+    isStorageReady?: () => boolean;
     isContextCurrent: (ctx: Pi.ExtensionContext) => boolean;
     getSessionGeneration: () => number;
     connectionIntent: NonNullable<Commands.TelegramBridgeCommandRegistrationDeps["connectionIntent"]>;
@@ -276,7 +278,7 @@ interface TelegramCommandsAndToolsBindingDeps {
     };
     recordRuntimeEvent: TelegramRuntimeEventRecorder;
 }
-export declare function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, groupHistory, }: TelegramCommandsAndToolsBindingDeps): void;
+export declare function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isStorageReady, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, groupHistory, }: TelegramCommandsAndToolsBindingDeps): void;
 interface TelegramLifecycleBindingDeps {
     pi: Pi.ExtensionAPI;
     publicationRuntime: TelegramBridgePublicationRuntime;
@@ -287,7 +289,7 @@ interface TelegramLifecycleBindingDeps {
         onSessionShutdown(): Promise<void>;
     };
     assistantOutputRuntime: Pick<Activity.TelegramAssistantOutputRuntime, "start" | "beginTurn" | "hasAdmittedTelegramIntermediate" | "waitForIdle" | "stop">;
-    sessionLifecycleRuntime: Pick<Lifecycle.TelegramLifecycleRegistrationDeps, "onSessionStart" | "onSessionShutdown" | "onModelSelect">;
+    sessionLifecycleRuntime: Lifecycle.TelegramSessionLifecycleHooks & Pick<Lifecycle.TelegramLifecycleRegistrationDeps, "onModelSelect">;
     configStore: Pick<Config.TelegramConfigStore, "get" | "getOutboundHandlers" | "hasBotToken" | "load">;
     abort: Runtime.TelegramRuntimeAbortPort;
     typing: Runtime.TelegramRuntimeTypingPort;
@@ -331,6 +333,7 @@ interface TelegramLifecycleBindingDeps {
         messageId: number;
         target?: Queue.TelegramQueueTarget;
     }) => void;
+    isStorageReady?: () => boolean;
     canSendAgentActivity: (ctx: Pi.ExtensionContext) => boolean;
     isSessionContextActive: (ctx: Pi.ExtensionContext) => boolean;
     getSessionGeneration?: () => number;
@@ -340,5 +343,5 @@ interface TelegramLifecycleBindingDeps {
     /** Settled-session hint for owners that wait on agent idleness, such as old-tab cleanup after a live rebind. */
     onSessionSettled?: (ctx: Pi.ExtensionContext) => void;
 }
-export declare function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, activityRuntime, activityVerbosityRuntime, diagnostics, assistantOutputRuntime, sessionLifecycleRuntime, configStore, abort, typing, lifecycle, activeTurnRuntime, telegramQueueStore, modelSwitchController, previewRuntime, promptDispatchRuntime, deferredQueueDispatchRuntime, modelContextAvailabilityRuntime, disconnectOnQuit, shutdownGenerativeAppLiveSurfaces, resolveAutomaticThreadCleanupEnabled, buttonActionStore, callMultipart, sendChatAction, sendRecordVoiceAction, sendMarkdownReply, sendTextReply, sendAgentNotice, dispatchNextQueuedTelegramTurn, onSteerTurnEnd, releaseNativeSteerProtection, onPromptHandedOff, answerGuestQuery, editGuestInlineMessage, deleteMessage, sendGuestReply, editGuestReply, stopGuestPlaceholder, stopGroupPlaceholder, deleteGroupPlaceholder, activeToolFence, preparePreviewDelivery, finalizeMarkdownPreview, proactivePushTargetGetter, getAssistantRenderingMode, recordMessageOwnership, canSendAgentActivity, isSessionContextActive, getSessionGeneration, isTurnTransportActive, updateStatus, recordRuntimeEvent, onSessionSettled, }: TelegramLifecycleBindingDeps): void;
+export declare function registerTelegramLifecycleRuntimeHooks({ pi, publicationRuntime, activityRuntime, activityVerbosityRuntime, diagnostics, assistantOutputRuntime, sessionLifecycleRuntime, configStore, abort, typing, lifecycle, activeTurnRuntime, telegramQueueStore, modelSwitchController, previewRuntime, promptDispatchRuntime, deferredQueueDispatchRuntime, modelContextAvailabilityRuntime, disconnectOnQuit, shutdownGenerativeAppLiveSurfaces, resolveAutomaticThreadCleanupEnabled, buttonActionStore, callMultipart, sendChatAction, sendRecordVoiceAction, sendMarkdownReply, sendTextReply, sendAgentNotice, dispatchNextQueuedTelegramTurn, onSteerTurnEnd, releaseNativeSteerProtection, onPromptHandedOff, answerGuestQuery, editGuestInlineMessage, deleteMessage, sendGuestReply, editGuestReply, stopGuestPlaceholder, stopGroupPlaceholder, deleteGroupPlaceholder, activeToolFence, preparePreviewDelivery, finalizeMarkdownPreview, proactivePushTargetGetter, getAssistantRenderingMode, recordMessageOwnership, canSendAgentActivity, isStorageReady, isSessionContextActive, getSessionGeneration, isTurnTransportActive, updateStatus, recordRuntimeEvent, onSessionSettled, }: TelegramLifecycleBindingDeps): void;
 export {};

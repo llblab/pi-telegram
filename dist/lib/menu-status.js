@@ -15,7 +15,9 @@ export async function openTelegramStatusMenu(deps) {
         return;
     state.messageId = messageId;
     state.mode = "status";
-    deps.storeModelMenuState(state);
+    const waiting = deps.storeModelMenuState(state);
+    if (waiting)
+        await waiting;
 }
 export async function handleTelegramStatusMenuCallbackAction(callbackQueryId, data, activeModel, deps) {
     if (data === "menu:model") {

@@ -12,6 +12,7 @@ import {
   isTelegramSessionRecipientMissing,
   type TelegramJournalNamespaceInspection,
   type TelegramUpdateJournalDeadQueueOwnerRecoveryInput,
+  type TelegramUpdateJournalStore,
   type TelegramUpdateJournalDeadQueueOwnerRecoveryResult,
   type TelegramUpdateJournalEntry,
   type TelegramUpdateJournalQueueOwnerIdentity,
@@ -43,6 +44,7 @@ import {
   createTelegramWorkspaceAdmissionOperationId,
   isTelegramWorkspaceRetirementFence,
   runWithTelegramWorkspaceAdmissionsAsync,
+  settleTelegramWorkspaceFence,
   type TelegramWorkspaceAdmissionLedger,
   type TelegramWorkspaceAdmissionScope,
   type TelegramWorkspaceDeletionPermit,
@@ -77,6 +79,7 @@ export function createTelegramWorkspaceOperationGate(): TelegramWorkspaceOperati
 
 export type TelegramWorkspaceOperationRunner = <T>(
   input: {
+    assertCurrent?: () => void;
     operationId: string;
     operationKind: string;
     scopes: readonly TelegramWorkspaceAdmissionScope[];
@@ -90,6 +93,7 @@ export interface TelegramWorkspaceOperationRuntime extends TelegramWorkspaceOper
 
 export function createTelegramWorkspaceOperationRuntime(
   input: {
+    gate?: TelegramWorkspaceOperationGate;
     getWorkspaceAdmission?: () =>
       | Pick<
           TelegramWorkspaceAdmissionLedger,
@@ -99,9 +103,13 @@ export function createTelegramWorkspaceOperationRuntime(
     onReleaseError?: (error: unknown, operationKind: string) => void;
   } = {},
 ): TelegramWorkspaceOperationRuntime {
-  const gate = createTelegramWorkspaceOperationGate();
+  const gate = input.gate ?? createTelegramWorkspaceOperationGate();
   const run: TelegramWorkspaceOperationRunner = (metadata, operation) => {
-    const gated = () => gate.runExclusive(operation);
+    const { assertCurrent } = metadata;
+    const gated = () => gate.runExclusive(() => {
+      assertCurrent?.();
+      return operation();
+    });
     if (!input.getWorkspaceAdmission) return gated();
     const admission = input.getWorkspaceAdmission();
     if (!admission) {
@@ -632,19 +640,19 @@ export async function pruneTelegramWorkspaceJournalEvidence(input: {
   isCurrent?: () => boolean;
   onAdmissionReleaseError?: (error: unknown) => void;
 }): Promise<TelegramWorkspaceJournalPruneResult> {
+  const leaderEpoch = input.getLeaderEpoch();
+  const profileKey = input.getProfileKey();
+  const isCurrent = () =>
+    leaderEpoch !== undefined &&
+    input.getLeaderEpoch() === leaderEpoch &&
+    input.getProfileKey() === profileKey &&
+    input.isCurrent?.() !== false;
+  const assertCurrent = () => {
+    if (!isCurrent())
+      throw new Error("Telegram Workspace journal pruning requires current leader authority.");
+  };
   const operation = async (): Promise<TelegramWorkspaceJournalPruneResult> => {
-    const leaderEpoch = input.getLeaderEpoch();
-    const profileKey = input.getProfileKey();
-    const isCurrent = () =>
-      leaderEpoch !== undefined &&
-      input.getLeaderEpoch() === leaderEpoch &&
-      input.getProfileKey() === profileKey &&
-      input.isCurrent?.() !== false;
-    if (!isCurrent()) {
-      throw new Error(
-        "Telegram Workspace journal pruning requires current leader authority.",
-      );
-    }
+    assertCurrent();
     let capture: TelegramWorkspaceJournalProtectionCapture;
     try {
       capture = input.capture();
@@ -701,8 +709,9 @@ export async function pruneTelegramWorkspaceJournalEvidence(input: {
         : {}),
     };
   };
-  return runWithTelegramWorkspaceAdmissionsAsync({
+  const result = await runWithTelegramWorkspaceAdmissionsAsync({
     ledger: input.admission,
+    assertCurrent,
     operationId: createTelegramWorkspaceAdmissionOperationId(),
     operationKind: "workspace.prune-journal-evidence",
     scopes: [{ kind: "target", target: input.binding.target }],
@@ -711,6 +720,8 @@ export async function pruneTelegramWorkspaceJournalEvidence(input: {
       input.onAdmissionReleaseError?.(error);
     },
   });
+  assertCurrent();
+  return result;
 }
 
 export function captureTelegramWorkspaceExternalProtection(input: {
@@ -1128,11 +1139,7 @@ export function isCurrentTelegramWorkspaceBinding(
 export interface TelegramWorkspaceDeadQueueJournalBinding {
   recoveryKey?: string;
   readForProtection?: () => { entries: readonly TelegramUpdateJournalEntry[] };
-  journal: {
-    recoverDeadQueueOwner: (
-      input: TelegramUpdateJournalDeadQueueOwnerRecoveryInput,
-    ) => TelegramUpdateJournalDeadQueueOwnerRecoveryResult;
-  };
+  journal: Pick<TelegramUpdateJournalStore, "recoverDeadQueueOwner">;
 }
 
 export type TelegramWorkspaceDeadQueueReclamation =
@@ -1373,11 +1380,8 @@ export function createTelegramWorkspaceDeadOwnerQueueReclaimer(deps: {
       }
       let result: TelegramUpdateJournalDeadQueueOwnerRecoveryResult;
       try {
-        result = deps.withJournalReference
-          ? deps.withJournalReference(plan.source, () =>
-              plan.source.journal.recoverDeadQueueOwner(plan.recovery),
-            )
-          : plan.source.journal.recoverDeadQueueOwner(plan.recovery);
+        const recover = () => plan.source.journal.recoverDeadQueueOwner(plan.recovery);
+        result = deps.withJournalReference ? deps.withJournalReference(plan.source, recover) : recover();
       } catch (error) {
         try {
           deps.onMutationError?.(error);
@@ -1600,8 +1604,9 @@ async function cancelRejectedTelegramWorkspaceRetirement(
     return { kind: "retained", reason: "commit-rejected" };
   }
   try {
-    input.admission.completeRejectedRetirementFence(fence);
+    await settleTelegramWorkspaceFence(input.admission, "completeRejectedRetirementFence", fence, isCurrent);
   } catch {
+    if (!isCurrent()) return { kind: "retained", reason: "authority-changed" };
     if (input.admission.read().fence)
       return { kind: "retained", reason: "fence-release-unconfirmed" };
   }
@@ -1624,6 +1629,8 @@ export async function executeTelegramWorkspaceRetirement(input: {
     | "getOwner"
     | "read"
     | "acquireRetirementFence"
+    | "acquireFenceWhenCurrent"
+    | "settlementPhase"
     | "adoptRetirementFence"
     | "issueDeletionPermit"
     | "completeReleasedSlot"
@@ -1646,6 +1653,7 @@ export async function executeTelegramWorkspaceRetirement(input: {
   ) => Promise<unknown>;
   onCleanup?: (outcome: "confirmed" | "rejected" | "unconfirmed", target: TelegramTarget) => void;
 }): Promise<TelegramWorkspaceRetirementExecution> {
+  input = { ...input, intent: structuredClone(input.intent) };
   return input.runExclusive(async () => {
     const isCurrent = () =>
       input.getLeaderEpoch() === input.intent.leaderEpoch &&
@@ -1720,7 +1728,7 @@ export async function executeTelegramWorkspaceRetirement(input: {
         )?.protection === "eligible";
     if (!eligible()) return { kind: "retained", reason: "protection-changed" };
     if (!fence) {
-      const acquired = input.admission.acquireRetirementFence({
+      const request = {
         // A fresh attempt after proven rejection must not revive an old permit.
         operationId: createTelegramWorkspaceAdmissionOperationId(),
         retirementIntentId: input.intent.id,
@@ -1729,7 +1737,11 @@ export async function executeTelegramWorkspaceRetirement(input: {
         target: binding.target,
         leaderEpoch: input.intent.leaderEpoch,
         retirementRequestedAtMs: input.intent.requestedAtMs,
-      });
+      };
+      const acquired = input.admission.acquireFenceWhenCurrent
+        ? await input.admission.acquireFenceWhenCurrent(request, isCurrent)
+        : input.admission.acquireRetirementFence(request);
+      if (!acquired) return { kind: "retained", reason: "authority-changed" };
       if (acquired.kind === "blocked") {
         return {
           kind: "retained",
@@ -1740,10 +1752,17 @@ export async function executeTelegramWorkspaceRetirement(input: {
         };
       }
       fence = acquired.fence;
+      if (!isCurrent()) return { kind: "retained", reason: "authority-changed" };
+      // A fresh lease check cannot certify the binding observed before the State wait.
+      if (!input.store.listWorkspaceRetirementIntents().some(row => isDeepStrictEqual(row, intent)) ||
+          !input.store.listWorkspaceBindings().some(row => isDeepStrictEqual(row, binding))) {
+        await settleTelegramWorkspaceFence(input.admission, "releaseUnissuedRetirementFence", fence, isCurrent);
+        return { kind: "retained", reason: "stale-intent" };
+      }
     }
     if (!isCurrent()) return { kind: "retained", reason: "authority-changed" };
     if (fence.phase === "fenced" && !eligible()) {
-      input.admission.releaseUnissuedRetirementFence(fence);
+      await settleTelegramWorkspaceFence(input.admission, "releaseUnissuedRetirementFence", fence, isCurrent);
       return { kind: "retained", reason: "protection-changed" };
     }
     // Spend the single cleanup permit before publication. A crash on either side of
@@ -1788,9 +1807,10 @@ export async function executeTelegramWorkspaceRetirement(input: {
     }
     if (!isCurrent()) return { kind: "retained", reason: "authority-changed" };
     try {
-      if (fence.phase === "deletion-issued") input.admission.completeReleasedSlot(fence);
-      else input.admission.completeRetirementFence(fence);
+      await settleTelegramWorkspaceFence(input.admission,
+        fence.phase === "deletion-issued" ? "completeReleasedSlot" : "completeRetirementFence", fence, isCurrent);
     } catch {
+      if (!isCurrent()) return { kind: "retained", reason: "authority-changed" };
       if (input.admission.read().fence)
         return { kind: "retained", reason: "fence-release-unconfirmed" };
     }
@@ -2159,8 +2179,9 @@ export async function runTelegramWorkspaceRetirementLifecycle(input: {
             });
       if (fence.slot === null)
         return { kind: "retained", reason: "stale-intent" };
-      if (fence.phase === "deletion-issued") input.admission.completeReleasedSlot(fence);
-      else input.admission.completeRetirementFence(fence);
+      const current = () => input.getLeaderEpoch() === epoch && input.getProfileKey() === fence.profileKey && input.isCurrent?.() !== false;
+      await settleTelegramWorkspaceFence(input.admission,
+        fence.phase === "deletion-issued" ? "completeReleasedSlot" : "completeRetirementFence", fence, current);
       return {
         kind: "retired",
         bindingKey: fence.bindingKey,
@@ -2288,6 +2309,8 @@ export interface TelegramWorkspaceSlotRotationPorts extends TelegramWorkspaceOpe
 /** Retry allocation once, only after the failed operation released all ordinary leases. */
 export function createTelegramWorkspaceSlotRotation(
   input: TelegramWorkspaceSlotRotationPorts & {
+    getSessionGeneration?: () => number;
+    onReleaseError?: (error: unknown, operationKind: string) => void;
     store: TelegramTopicTargetStore;
     getLeaderEpoch: () => number | string | undefined;
     getExternalProtection: TelegramWorkspaceProtectionObserver["capture"];
@@ -2295,14 +2318,23 @@ export function createTelegramWorkspaceSlotRotation(
   },
 ): TelegramWorkspaceCapacityRunner {
   const requests = createTelegramWorkspaceOperationGate();
+  // Recovery takes ordinary admission before the shared gate. Retirement itself uses only its destructive fence.
+  const recovery = createTelegramWorkspaceOperationRuntime({
+    gate: input,
+    getWorkspaceAdmission: input.getAdmission,
+    onReleaseError: input.onReleaseError,
+  });
   return async (operation) => {
     const admission = input.getAdmission();
     const epoch = input.getLeaderEpoch();
     if (!admission || epoch === undefined) return operation();
-    const profileKey = admission.getProfileKey();
+    const profileKey = admission.getProfileKey(), generation = input.getSessionGeneration?.();
     const isCurrent = () =>
-      input.getLeaderEpoch() === epoch &&
+      input.getSessionGeneration?.() === generation && input.getLeaderEpoch() === epoch &&
       input.getAdmission()?.getProfileKey() === profileKey;
+    const assertCurrent = () => {
+      if (!isCurrent()) throw new Error("Telegram Workspace rotation lost leader authority.");
+    };
     return requests.runExclusive(async () => {
       if (!isCurrent())
         throw new Error("Telegram Workspace allocation lost leader authority.");
@@ -2416,7 +2448,10 @@ export function createTelegramWorkspaceSlotRotation(
         if (!(error instanceof TelegramWorkspaceSlotUnavailableError))
           throw error;
         if (input.recoverDamagedJournal && isCurrent()) {
-          const reset = await input.recoverDamagedJournal(isCurrent);
+          const reset = await recovery.run({
+            operationId: createTelegramWorkspaceAdmissionOperationId(),
+            operationKind: "workspace.recover-journal", assertCurrent, scopes: [{ kind: "profile" }],
+          }, input.recoverDamagedJournal.bind(input, isCurrent));
           if (!isCurrent()) throw new Error("Telegram Workspace rotation lost leader authority.");
           if (reset) {
             try {
@@ -2599,10 +2634,11 @@ export function createTelegramWorkspaceSlotRotation(
               }
             }
             if (permitReclaim && input.reclaimDeadOwnerQueuedWork) {
-              const reclaimed = await input.reclaimDeadOwnerQueuedWork(
-                binding,
-                isCurrent,
-              );
+              const reclaimed = await recovery.run({
+                operationId: createTelegramWorkspaceAdmissionOperationId(),
+                operationKind: "workspace.reclaim-dead-owner-queue", assertCurrent,
+                scopes: [{ kind: "target", target: binding.target }],
+              }, input.reclaimDeadOwnerQueuedWork.bind(input, binding, isCurrent));
               if (!isCurrent())
                 throw new Error(
                   "Telegram Workspace reclamation lost leader authority.",

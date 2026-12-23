@@ -45,6 +45,8 @@ export interface TelegramMessageOwnershipStore {
         now?: number;
     }) => TelegramMessageOwnershipRecord;
     get: (chatId: number, messageId: number) => TelegramMessageOwnershipRecord | undefined;
+    /** Read an exact recorded receipt without resolving or replacing its owner. */
+    isCurrent: (record: TelegramMessageOwnershipRecord) => boolean;
     getOriginal: (chatId: number, messageId: number) => TelegramMessageOwnershipOrigin | undefined;
     forget: (chatId: number, messageId: number) => boolean;
     forgetTarget: (target: TelegramTarget) => number;
@@ -63,7 +65,7 @@ export type TelegramOriginalPublicationWriter = ((messageId: number) => void) & 
 };
 export interface TelegramBusMessageOwnershipRuntime {
     store: TelegramMessageOwnershipStore;
-    getForwardOwnership(chatId: number, messageId: number): TelegramBusForwardOwnership | undefined;
+    getForwardOwnership(chatId: number, messageId: number): (TelegramBusForwardOwnership & TelegramMessageOwnershipRecord) | undefined;
     /** Read-only candidate for a retained original receiver. Recheck at RPC issue/ACK; generic generation validation is insufficient. */
     getOriginalForwardOwnership(chatId: number, messageId: number): (TelegramBusForwardOwnership & TelegramMessageOwnershipOrigin["record"]) | undefined;
     /** Captures the exact retained origin; rechecks full foreign identity and row continuity at each local RPC boundary. */

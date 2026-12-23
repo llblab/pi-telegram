@@ -16,6 +16,7 @@ export interface TelegramTopicLifecycleSyncUpdate<TMessage = unknown> {
     message: TMessage;
 }
 export type TelegramSyncWorkspaceOperationRunner = <T>(input: {
+    assertCurrent?: () => void;
     operationId: string;
     operationKind: string;
     scopes: readonly [{
@@ -118,6 +119,9 @@ export interface TelegramThreadDisconnectAssembly {
 }
 export declare function createTelegramThreadDisconnectAssembly<TSyncState extends TelegramSyncState>(deps: Omit<TelegramManualThreadDisconnectDeps<TSyncState>, "stopPolling"> & {
     stopPolling: () => Promise<string>;
+    getSessionGeneration?: () => number;
+    getFollowerGeneration?: () => string | number | undefined;
+    getProfileName?: () => string | undefined;
     captureStopPolling?: () => {
         isCurrent: () => boolean;
         stop: () => Promise<string>;

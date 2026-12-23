@@ -276,13 +276,21 @@ export function createTelegramStatusRuntime(deps) {
                 return;
             ctx.ui.setStatus(statusKey, buildTelegramStatusBarText(theme, deps.getStatusBarState(ctx, error)));
         },
-        getStatusLines: (options) => buildTelegramBridgeStatusLines(deps.getBridgeStatusLineState(), options),
+        getStatusLines(options) {
+            const state = deps.getBridgeStatusLineState();
+            if (!options?.verbose || !deps.getAcceptedThroughUpdateId)
+                return buildTelegramBridgeStatusLines(state, options);
+            return buildTelegramBridgeStatusLines({
+                ...state, lastUpdateId: deps.getAcceptedThroughUpdateId(),
+            }, options);
+        },
         getStatusState: deps.getBridgeStatusLineState,
     };
 }
 export function createTelegramBridgeStatusRuntime(deps) {
     return createTelegramStatusRuntime({
         statusKey: deps.statusKey,
+        getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
         getStatusBarState: (_ctx, error) => {
             const config = deps.getConfig();
             const queuedItems = deps.getQueuedItems();
@@ -350,7 +358,6 @@ export function createTelegramBridgeStatusRuntime(deps) {
                 ...(deps.getInboundWorkerState
                     ? { inboundWorker: deps.getInboundWorkerState() }
                     : {}),
-                lastUpdateId: deps.getAcceptedThroughUpdateId?.(),
                 activeSourceMessageIds: deps.getActiveSourceMessageIds(),
                 hasActiveTurn: deps.hasActiveTurn(),
                 pendingDispatch: deps.hasDispatchPending(),
@@ -454,7 +461,9 @@ export function createTelegramRuntimeProjectionStore(options) {
                 return undefined;
             }
         },
-        async persist(snapshot) {
+        async persist(snapshot, isScheduled) {
+            if (isScheduled?.() === false)
+                return false;
             const path = getPath(), profile = getProfile(), authority = captureAuthority();
             if (!authority)
                 return false;
@@ -478,14 +487,14 @@ export function createTelegramRuntimeProjectionStore(options) {
                 delete volatile.lastSuccessfulResponseAtMs;
                 delete volatile.lastSuccessfulResponseUpdateCount;
             }
-            const isCurrent = () => getPath() === path && getProfile() === profile && authority() === true;
+            const isCurrent = () => isScheduled?.() !== false && getPath() === path && getProfile() === profile && authority() === true;
             const isUnchanged = (current) => {
                 if (!isRuntimeProjection(current))
                     return false;
                 const { writtenAtMs: _writtenAtMs, ...existing } = current;
                 return isDeepStrictEqual(existing, semantic);
             };
-            const publication = publicationQueue.then(() => {
+            const publication = publicationQueue.then(async () => {
                 if (!isCurrent())
                     return false;
                 // Observational state needs no transaction when the published projection already matches.
@@ -496,7 +505,7 @@ export function createTelegramRuntimeProjectionStore(options) {
                 catch {
                     // An unreadable envelope stays with the transactional publisher's fail-closed path.
                 }
-                return (publish({ path, profile }, (current) => {
+                return (await publish({ path, profile }, (current) => {
                     if (isUnchanged(current))
                         return { value: current, changed: false };
                     const writtenAtMs = getNowMs();
@@ -802,8 +811,8 @@ export function buildTelegramBridgeStatusLines(state, options = {}) {
         },
         sync: full && state.syncState ? Object.fromEntries(Object.entries(state.syncState).map(([name, slice]) => [name, { status: slice?.status ?? "unknown", reconcile: slice?.lastReconcileAction, reason: slice?.reason }])) : undefined,
         diagnostics: {
-            state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/state.json",
-            logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/logs.jsonl",
+            state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/runtime/state.json",
+            logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl",
             full: full ? undefined : "/telegram-status full",
         },
         events: full ? eventReport(state.recentRuntimeEvents) : undefined,

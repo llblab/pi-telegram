@@ -6,11 +6,11 @@
 import { createHash } from "node:crypto";
 import { createConnection } from "node:net";
 import { isAbsolute, join, resolve } from "node:path";
-import { resolveTelegramRuntimeDir, resolveTelegramTempDir } from "./paths.js";
+import { resolveTelegramRuntimeDir } from "./paths.js";
 export const TELEGRAM_BUS_MAX_DIRECT_UNIX_ENDPOINT_BYTES = 80;
-function requireConsolidatedUnixEndpoint(path) {
+function requireCanonicalUnixEndpoint(path) {
     if (!isAbsolute(path) || resolve(path) !== path)
-        throw new Error("Consolidated Telegram IPC requires an exact absolute runtime path.");
+        throw new Error("Telegram IPC requires an exact absolute runtime path.");
     // Over-budget logical paths keep their identity; socket resolution applies the bounded private external fallback.
     return path;
 }
@@ -55,11 +55,8 @@ export function getTelegramBusTransportRetryPolicy(input) {
         delayMs: Math.max(0, input.overrides?.delayMs ?? base?.delayMs ?? 0),
     };
 }
-function normalizeTelegramBusEndpointScope(value) {
-    return value.replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 80);
-}
-/** Consolidated endpoints hash their identity so profile/instance names never reach the path. */
-function getConsolidatedTelegramBusEndpoint(input, identity, pipePrefix, socketPrefix) {
+/** Endpoints hash their identity so profile/instance names never reach the path. */
+function getCanonicalTelegramBusEndpoint(input, identity, pipePrefix, socketPrefix) {
     const scope = createHash("sha256")
         .update(JSON.stringify(identity))
         .digest("hex")
@@ -69,42 +66,13 @@ function getConsolidatedTelegramBusEndpoint(input, identity, pipePrefix, socketP
             agentDir: input.agentDir,
             scope: `${pipePrefix}-${scope}`,
         })
-        : requireConsolidatedUnixEndpoint(join(resolveTelegramRuntimeDir(input.agentDir), `${socketPrefix}.${scope}.sock`));
+        : requireCanonicalUnixEndpoint(join(resolveTelegramRuntimeDir(input.agentDir), `${socketPrefix}.${scope}.sock`));
 }
 export function getTelegramBusLeaderEndpoint(input) {
-    if (input.layout !== undefined && input.layout !== "consolidated")
-        throw new Error("Telegram IPC layout is invalid.");
-    if (input.layout === "consolidated") {
-        return getConsolidatedTelegramBusEndpoint(input, [input.profileName ?? "default"], "bus", "bus");
-    }
-    const profileScope = input.profileName
-        ? normalizeTelegramBusEndpointScope(input.profileName)
-        : undefined;
-    return input.platform === "win32"
-        ? getTelegramBusPipePath({
-            agentDir: input.agentDir,
-            scope: profileScope ? `bus-${profileScope}` : "bus",
-        })
-        : join(resolveTelegramTempDir(input.agentDir), profileScope ? `bus.${profileScope}.sock` : "bus.sock");
+    return getCanonicalTelegramBusEndpoint(input, [input.profileName ?? "default"], "bus", "bus");
 }
 export function getTelegramBusFollowerEndpoint(input) {
-    if (input.layout !== undefined && input.layout !== "consolidated")
-        throw new Error("Telegram IPC layout is invalid.");
-    if (input.layout === "consolidated") {
-        return getConsolidatedTelegramBusEndpoint(input, [input.profileName ?? "default", input.instanceId], "follower", "f");
-    }
-    const instanceScope = normalizeTelegramBusEndpointScope(input.instanceId);
-    const profileScope = input.profileName
-        ? normalizeTelegramBusEndpointScope(input.profileName)
-        : undefined;
-    return input.platform === "win32"
-        ? getTelegramBusPipePath({
-            agentDir: input.agentDir,
-            scope: profileScope
-                ? `follower-${profileScope}-${instanceScope}`
-                : `follower-${instanceScope}`,
-        })
-        : join(resolveTelegramTempDir(input.agentDir), "followers", ...(profileScope ? [profileScope] : []), `${instanceScope}.sock`);
+    return getCanonicalTelegramBusEndpoint(input, [input.profileName ?? "default", input.instanceId], "follower", "f");
 }
 export function classifyTelegramBusTransportError(error) {
     const message = error instanceof Error ? error.message : String(error);

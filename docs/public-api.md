@@ -50,7 +50,7 @@ The `/telegram-connect --internal new <token>` form is a runtime-only dispatch, 
 
 ### Telegram commands
 
-- `/name Name` — set the durable manual display name of the current Thread. The routed leader or follower uses the authenticated target-fenced mutation and edits the visible title over the active automatic projection. Bare `/name` immediately opens expiring exact-target input; the next valid name is consumed before agent dispatch. Cancel is always available; **Reset to automatic** appears only when a manual name exists. Entering a bare uppercase slot letter such as `A` is also treated as an explicit reset to the current automatic display projection rather than as a manual name.
+- `/name Name` — set the durable manual display name of the current Thread. The routed leader or follower uses the authenticated target-fenced mutation and edits the visible title over the active automatic projection. Bare `/name` immediately opens expiring exact-target input; the next valid name is consumed before agent dispatch. Cancel is always available; **Reset to automatic** appears only when a manual name exists. A single capital letter such as `T` is a valid manual title; changing the title never changes the Thread's slot. Only the **Reset to automatic** button clears the manual override.
 
 Stable commands inside the paired Telegram DM:
 

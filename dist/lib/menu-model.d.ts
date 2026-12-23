@@ -84,16 +84,21 @@ export interface TelegramMenuMessageRuntimeDeps {
         target?: TelegramTarget;
     } & Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<number | undefined>;
 }
+export interface TelegramMenuPublicationProof {
+    assertAuthority: () => void;
+    isCurrent: () => boolean;
+    observe: () => void | Promise<void>;
+}
 /** Per-open delivery lifetime; never retain this guard in stored callback state. */
 export declare function createTelegramMenuDelivery<TModel extends MenuModel>(target: TelegramTarget, options: Pick<TelegramApiCallOptions, "assertAuthority"> | undefined, deps: Pick<TelegramMenuMessageRuntimeDeps, "sendInteractiveMessage"> & {
     storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
-}): {
+}, publication?: TelegramMenuPublicationProof): {
     assertCurrent: () => void;
     assertAuthority: (() => void) | undefined;
     sendInteractiveMessage: (chatId: number, text: string, mode: "html" | "markdown" | "plain", replyMarkup: TelegramInlineKeyboardMarkup, options?: ({
         target?: TelegramTarget;
     } & Pick<TelegramApiCallOptions, "assertAuthority">) | undefined) => Promise<number | undefined>;
-    storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
+    storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void | Promise<void>;
 };
 export type TelegramModelMenuCallbackDeps<TModel extends MenuModel = MenuModel> = {
     answerCallbackQuery: (callbackQueryId: string, text?: string) => Promise<void>;

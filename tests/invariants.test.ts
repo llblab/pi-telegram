@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, normalize, relative } from "node:path";
 import test from "node:test";
 import ts from "typescript";
+import { parse as parseYaml } from "yaml";
 import { runNodeEval } from "./fixtures/node-eval.ts";
 import { createIntegrationShardSelector, waitForCondition } from "./fixtures/shared.ts";
 
@@ -452,9 +453,13 @@ test("Every Validate shard packs its own built checkout before testing", () => {
   assert.doesNotMatch(validateWorkflowSource, /\brun: npm run build\s*$/mu);
   const typecheck = stepIndex("Run typecheck");
   assert.ok(pack < typecheck && typecheck < stepIndex("Run integration name shard") && typecheck < stepIndex("Run domain tests"));
-  for (const index of [hook, pack, typecheck]) {
-    assert.doesNotMatch(steps[index]!, /^        (if|continue-on-error):/mu, "Prerequisites apply to every shard and failures cannot be suppressed");
+  for (const index of [hook, pack]) {
+    assert.doesNotMatch(steps[index]!, /^        (if|continue-on-error):/mu, "Package prerequisites apply to every shard");
   }
+  assert.match(steps[typecheck]!, /^        if: matrix\.suite == 'domains' && \(matrix\.os != 'macos-26-intel' \|\| matrix\.shard == 0\)$/mu,
+    "Run one full typecheck per OS in a domain job, not in every integration shard");
+  assert.match(steps[typecheck]!, /^        run: npm run typecheck$/mu);
+  assert.doesNotMatch(steps[typecheck]!, /continue-on-error:|if:.*(?:always|success|failure)\(/u);
   assert.match(steps[stepIndex("Preserve recovery integration evidence")]!, /if: always\(\) && matrix\.suite == 'integration'/u);
 });
 
@@ -699,13 +704,85 @@ test("CI build compiler entry cannot certify held body completion or publication
   }
 });
 
+test("Release CI waits only for one exact main attempt and reconfirms it before publication", async () => {
+  const result = await runNodeEval(String.raw`
+    import assert from "node:assert/strict";
+    import { resolveValidation } from "./.github/release-validation.mjs";
+    const repo = "owner/project", sha = "a".repeat(40), start = Date.now();
+    const run = {
+      repository: { full_name: repo }, head_repository: { full_name: repo },
+      path: ".github/workflows/validate.yml", event: "push", head_branch: "main", head_sha: sha,
+      status: "completed", conclusion: "success", id: 17, run_attempt: 2, created_at: new Date(start).toISOString(),
+    };
+    const pending = { ...run, status: "queued", conclusion: null };
+    const running = { ...pending, status: "in_progress" };
+    const offline = new Error("offline");
+    const check = async (replies, expected, elapsed) => {
+      let time = start, reads = 0;
+      const proof = await resolveValidation({
+        repo, sha, mode: expected === undefined ? "select" : "confirm", expected,
+        now: () => time, pause: async ms => { time += ms; },
+        read: () => {
+          assert.ok(reads < 100, "wait must be bounded");
+          const reply = replies[Math.min(reads++, replies.length - 1)];
+          if (reply instanceof Error) throw reply;
+          return JSON.stringify(Array.isArray(reply) ? { total_count: reply.length, workflow_runs: reply } : reply);
+        },
+      });
+      if (elapsed !== undefined) assert.equal(time - start, elapsed);
+      return proof;
+    };
+    assert.equal(await check([[run]], undefined, 0), "17:2");
+    assert.equal(await check([[run]], "17:2", 0), "17:2");
+    assert.equal(await check([[], [pending], offline, [running], [run]], undefined, 150000), "17:2");
+    assert.equal(await check([[]], undefined, 90000), null);
+    const old = { ...run, created_at: new Date(start - 86400000).toISOString(), updated_at: run.created_at };
+    assert.equal(await check([[old]], undefined, 0), null);
+    for (const runs of [[], [old], [running]]) await assert.rejects(check([runs], "17:2"));
+    await assert.rejects(check([[run]], "17:1"), /Mismatched/);
+    await assert.rejects(check([[pending], []]), /disappeared/);
+    await assert.rejects(check([[running]]), /Timed out/);
+    await assert.rejects(check([[running], offline, offline, offline, [run]]), /offline/);
+    await assert.rejects(check([[run, run]]), /Ambiguous/);
+    await assert.rejects(check([{ total_count: 1, workflow_runs: [] }]), /Ambiguous/);
+    for (const change of [
+      { repository: null }, { head_repository: { full_name: "other/project" } }, { event: "pull_request" },
+      { path: ".github/workflows/other.yml" }, { head_branch: "dev" }, { head_sha: "b".repeat(40) },
+      { id: 18 }, { run_attempt: 3 }, { status: "in_progress" }, { conclusion: "failure" },
+      { conclusion: "cancelled" }, { created_at: "invalid" },
+    ]) await assert.rejects(check([[running], [{ ...run, ...change }]]), /Mismatched|did not succeed/);
+  `);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+});
+
+test("Release CI gates publication on confirmed reuse or a successful tag matrix", () => {
+  const { env, jobs: { evidence, validate, publish } } = parseYaml(releaseWorkflowSource);
+  const matrix = parseYaml(validateWorkflowSource);
+  assert.ok("workflow_call" in matrix.on);
+  assert.deepEqual(matrix.on.push.branches, ["main"]);
+  assert.equal(matrix.jobs.validate.if, undefined, "Main success must cover the unconditional matrix");
+  assert.match(env.VALIDATION_RUNS, /workflows\/validate\.yml\/runs\?event=push&branch=main&head_sha=\$\{\{ github.sha \}\}&per_page=2$/u);
+  assert.deepEqual(evidence.permissions, { actions: "read", contents: "read" });
+  assert.ok(evidence["timeout-minutes"] > 60);
+  assert.equal(evidence.steps.at(-1).run, "node .github/release-validation.mjs select");
+  assert.equal(validate.uses, "./.github/workflows/validate.yml");
+  assert.equal(validate.needs, "evidence");
+  assert.equal(validate.if, "needs.evidence.outputs.route == 'matrix'");
+  assert.deepEqual(publish.needs, ["evidence", "validate"]);
+  assert.equal(publish.if.replace(/\s+/gu, " "), "${{ !cancelled() && needs.evidence.result == 'success' && " +
+    "((needs.evidence.outputs.route == 'reuse' && needs.validate.result == 'skipped') || " +
+    "(needs.evidence.outputs.route == 'matrix' && needs.validate.result == 'success')) }}");
+  const steps: { run?: string; if?: string; env?: Record<string, string> }[] = publish.steps;
+  const publishIndex = steps.findIndex(step => step.run?.startsWith("npm publish "));
+  assert.ok(publishIndex > 0);
+  const preflight = steps.slice(0, publishIndex);
+  const confirm = preflight.find(step => step.run?.endsWith("release-validation.mjs confirm"));
+  assert.equal(confirm?.if, "needs.evidence.outputs.route == 'reuse'");
+  assert.equal(confirm?.env?.EXPECTED_PROOF, "${{ needs.evidence.outputs.proof }}");
+  assert.ok(preflight.some(step => step.run === "npm run audit" && !step.if));
+});
+
 test("Release CI validates exact tags and publishes through npm Trusted Publisher", () => {
-  assert.match(validateWorkflowSource, /^  workflow_call:$/m);
-  assert.match(
-    releaseWorkflowSource,
-    /uses: \.\/\.github\/workflows\/validate\.yml/,
-  );
-  assert.match(releaseWorkflowSource, /needs: validate/);
   assert.match(
     releaseWorkflowSource,
     /group: release-\$\{\{ github\.ref_name \}\}/,
@@ -913,7 +990,7 @@ test("Node eval readiness bounds startup separately from execution and actual dr
     timeoutMs: 500, readiness: { stdoutPrefix: "fixture-ready", startupTimeoutMs: 3000 },
   }), /did not exit \(execution\/drain\)/u);
   const integration = readFileSync(join(PROJECT_ROOT, "tests", "integration.test.ts"), "utf8");
-  const start = integration.indexOf('test(`Production follower SDK first-send refuses foreign native carrier before ownership');
+  const start = integration.indexOf('} of followerSdkFirstSendScenarios) for (const rich of richModes)');
   const end = integration.indexOf('test("Source composition root wires Artifact Delivery', start);
   assert.ok(start >= 0 && end > start);
   const follower = integration.slice(start, end);
@@ -1075,9 +1152,9 @@ test("Entrypoint stays free of direct Node runtime imports", () => {
 
 test("Production journal writers remain scoped or lifecycle-owned", () => {
   const source = readFileSync(join(PROJECT_ROOT, "lib/extension.ts"), "utf8");
-  assert.equal((source.match(/binding\.journal\.appendBatch\(/gu) ?? []).length, 1);
-  assert.match(source, /withTelegramResolvedUpdateJournalReference\(\{[\s\S]*?publishJournalCursor[\s\S]*?binding\.journal\.appendBatch/u);
-  assert.match(source, /appendBatch\(updates, acceptedThroughUpdateId, isCurrent\)\s*\{[^{}]*?return followerAdmissionLifecycleRuntime\.appendBatch\(\s*updates,\s*acceptedThroughUpdateId,\s*isCurrent,?\s*\)/u);
+  assert.doesNotMatch(source, /binding\.journal\.append(?:Batch|Admitted)\(/u);
+  assert.match(source, /withTelegramResolvedUpdateJournalReference\(\{[\s\S]*?captureTelegramLegacyCursorTransfer\(\s*binding,/u);
+  assert.match(source, /appendForwarded: followerAdmissionLifecycleRuntime\.appendForwarded/u);
   assert.doesNotMatch(source, /createTelegram(?:Input|Update)JournalStore\(/u);
 });
 
@@ -1086,7 +1163,6 @@ test("Production profile-only storage callbacks cannot reinterpret profile names
   assert.match(source, /getStatePath: Paths\.resolveTelegramStatePath,/u);
   assert.match(source, /path: Paths\.resolveTelegramStatePath,/u);
   assert.match(source, /getLeaderJournalPath: telegramLeaderJournalPath\.resolve,/u);
-  assert.doesNotMatch(source, /getPath: Paths\.resolveTelegramWorkspaceAdmissionPath[,\n]/u);
   assert.doesNotMatch(source, /getLeaderJournalPath: Paths\.resolveTelegramUpdateJournalPath[,\n]/u);
 });
 
@@ -1262,7 +1338,7 @@ test("Production Workspace capacity rotation requires explicit demand", () => {
   assert.match(busLeaderSource, /const demandNewConnection\s*=\s*envelope\.kind === "follower\.register"\s*&&\s*envelope\.demandNewConnection === true;/u);
   assert.match(busLeaderSource, /const liveConnectionEvictionCompatible = \(\) =>\s*supportsTelegramBusLiveConnectionEviction\(\s*deps\.protocolIdentity,\s*envelope\.registration\.protocol,?\s*\)/u);
   assert.match(busLeaderSource, /!restoringWorkspace\s*&&\s*demandNewConnection\s*&&\s*liveConnectionEvictionCompatible\(\)\s*&&\s*deps\.runWithWorkspaceCapacity\s*\?\s*deps\.runWithWorkspaceCapacity\(register\)\s*:\s*register\(\)/u);
-  assert.match(busLeaderSource, /provisionLeaderTarget: \(ctx, automaticStartup, explicitReconnect\) => \{\s*const reconnect = !automaticStartup && explicitReconnect === true;[^{}]*[\s\S]*?return reconnect && runWithWorkspaceCapacity\s*\?\s*runWithWorkspaceCapacity\(provision\)\s*:\s*provision\(\)/u);
+  assert.match(busLeaderSource, /provisionLeaderTarget: \(ctx, automaticStartup, explicitReconnect, isStarting\) => \{\s*const reconnect = !automaticStartup && explicitReconnect === true;[^{}]*[\s\S]*?return reconnect && runWithWorkspaceCapacity\s*\?\s*runWithWorkspaceCapacity\(provision\)\s*:\s*provision\(\)/u);
   assert.equal((busLeaderSource.match(/\brunWithWorkspaceCapacity\s*\(/gu) ?? []).length, 2);
 });
 

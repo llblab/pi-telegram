@@ -107,6 +107,35 @@ for (const revoke of [false, true]) {
     assert.deepEqual([sends, stored], revoke ? [0, 0] : [1, 1]);
   });
 }
+test("Selected status publication waits for the captured proof without replaying the send or adopting a successor", async () => {
+  for (const replace of [false, true]) {
+    const afterSend = Promise.withResolvers<void>(), beforeStore = Promise.withResolvers<void>();
+    let sent = 0, stored = 0, proofs = 0, current = true;
+    const assertAuthority = () => { assert.equal(sent, 0, "No synchronous recipient read after selected issuance"); };
+    const delivery = createTelegramMenuDelivery({ chatId: 7, threadId: 41 }, { assertAuthority }, {
+      async sendInteractiveMessage() { sent++; return 99; },
+      storeModelMenuState() { stored++; },
+    }, {
+      assertAuthority,
+      isCurrent: () => current,
+      observe() { return [afterSend.promise, beforeStore.promise][proofs++]; },
+    });
+    const reply = delivery.sendInteractiveMessage(7, "menu", "html", { inline_keyboard: [] });
+    await Promise.resolve();
+    assert.deepEqual([sent, proofs, stored], [1, 1, 0]);
+    afterSend.resolve();
+    assert.equal(await reply, 99);
+    const publication = delivery.storeModelMenuState(createMenuState(99, { chatId: 7, threadId: 41, mode: "status" }));
+    assert.ok(publication);
+    assert.equal(stored, 0);
+    current = !replace;
+    beforeStore.resolve();
+    if (replace) await assert.rejects(publication, { name: "TelegramApiAuthorityError", requestIssued: true });
+    else await publication;
+    assert.deepEqual([sent, proofs, stored], replace ? [1, 2, 0] : [1, 3, 1]);
+  }
+});
+
 import type { TelegramQueueItem } from "../lib/queue.ts";
 import { createTelegramExtensionSectionRegistry } from "../lib/sections.ts";
 

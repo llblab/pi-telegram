@@ -53,7 +53,7 @@ export interface TelegramStatusMenuOpenDeps<
     thinkingLevel: ThinkingLevel,
     queueItemCount: number,
   ) => Promise<number | undefined>;
-  storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
+  storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void | Promise<void>;
 }
 
 export async function openTelegramStatusMenu<
@@ -70,7 +70,8 @@ export async function openTelegramStatusMenu<
   if (messageId === undefined) return;
   state.messageId = messageId;
   state.mode = "status";
-  deps.storeModelMenuState(state);
+  const waiting = deps.storeModelMenuState(state);
+  if (waiting) await waiting;
 }
 
 export async function handleTelegramStatusMenuCallbackAction(

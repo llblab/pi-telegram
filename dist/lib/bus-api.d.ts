@@ -74,6 +74,8 @@ export declare function createTelegramSelectedMenuTextApi(deps: {
         threadId: number;
     };
     assertAuthority: () => void;
+    /** Optional bounded recipient proof for the validated result only, never for issuance. */
+    assertResultAuthority?: () => void | Promise<void>;
     deliver(effect: TelegramBusSelectedMenuTextEffect, assertAuthority: () => void): Promise<TelegramBusSelectedMenuDeliveryObservation>;
 }): Pick<TelegramBridgeApiRuntime, "sendMessage" | "editMessageText">;
 /** Only an acknowledged message location plus its original local authority may be retired. */

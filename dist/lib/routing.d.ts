@@ -79,6 +79,8 @@ export declare function createTelegramPrivateTextReplyClassifier(ports: Telegram
 export declare function createTelegramLocalTextInputReplyHandler(ports: TelegramPrivateDeliveryReplyPorts, getCurrentInstanceId: () => string | undefined): (message: TelegramRoutedMessage, edited: boolean) => boolean;
 export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRoutedMessage, TCallbackQuery extends TelegramRoutedCallbackQuery, TContext, TModel extends Model.MenuModel> extends ThreadReroute.TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext> {
     privateDeliveryReplies?: TelegramPrivateDeliveryReplyPorts;
+    /** Explicit reset action from the name dialog, never a text command. */
+    resetCurrentThreadName?: Commands.TelegramThreadDisplayNameResetPort;
     notifyRoutingHold?: (ctx: TContext, message: string) => void;
     /** Only a proven unrelated recipient may fall through to unbound routing; missing authority must retry. */
     captureRecreatedFollowerStartRecipient?: (source: Updates.TelegramFollowerStartSource, ctx: TContext) => (() => boolean) | "unchanged" | "unrelated" | "unavailable";

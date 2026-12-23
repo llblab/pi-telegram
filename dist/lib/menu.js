@@ -176,13 +176,13 @@ export async function handleTelegramMenuCallbackRuntime(query, ctx, deps) {
         answerCallbackQuery: deps.answerCallbackQuery,
     });
 }
-export function createTelegramMenuActionRuntime(deps) {
+export function createTelegramMenuActionRuntime(deps, statusPublication) {
     return {
         updateModelMenuMessage: (state, ctx) => updateTelegramModelMenuMessage(state, deps.getActiveModel(ctx), deps),
         updateThinkingMenuMessage: (state, ctx) => updateTelegramThinkingMenuMessage(state, deps.getActiveModel(ctx), deps.getThinkingLevel(), deps),
         updateStatusMessage: (state, ctx) => updateTelegramStatusMessage(state, deps.buildStatusHtml(ctx), deps.getActiveModel(ctx), deps.getThinkingLevel(), deps, deps.getQueueItemCount?.() ?? 0, deps.sectionRegistry, deps.isVoiceReplyActive?.(), deps.getPendingCancellationCount?.() ?? 0),
         sendStatusMessage: (chatId, replyToMessageId, ctx, threadId, options) => {
-            const delivery = createTelegramMenuDelivery({ chatId, threadId }, options, deps);
+            const delivery = createTelegramMenuDelivery({ chatId, threadId }, options, deps, statusPublication);
             return openTelegramStatusMenu({
                 isIdle: () => deps.isIdle(ctx),
                 sendBusyMessage: async () => {

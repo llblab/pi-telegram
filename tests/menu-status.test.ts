@@ -168,7 +168,7 @@ test("Status menu open, send, and update helpers apply status mode", async () =>
       stored.push({ html, thinking, queueCount });
       return 99;
     },
-    storeModelMenuState: (nextState) => stored.push(nextState),
+    storeModelMenuState(nextState) { stored.push(nextState); },
   });
 
   assert.equal(state.messageId, 99);

@@ -732,8 +732,26 @@ test(`Confirmed quit fences actual completion dispatch before SDK calls and uses
 });
 }
 
-test("Queue binding fences follower Thread dispatch with exact Workspace admission", async () => {
-  for (const mode of ["active", "reset", "blocked", "missing", "revoked", "check-error", "send-error", "direct", "classic", "guest"] as const) {
+test("Queue binding fences follower Thread dispatch with exact Workspace admission", async t => {
+  const { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } = await import("../lib/workspace-admission.ts");
+  const { waitForCondition } = await import("./fixtures/shared.ts");
+  const { withTelegramRuntimeStateTransaction } = await import("../lib/locks.ts");
+  const { readTelegramSyncBlockTotals } = await import("../lib/loop-lag.ts");
+  const dir = await mkdtemp(join(tmpdir(), "turn-admission-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const waits = () => readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
+  let hold = false, blocked = false;
+  const admission = createTelegramWorkspaceAdmissionLedger({
+    path: join(dir, "admission-state.json"), stateProfile: "default",
+    profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "default", botToken: "123:test" }),
+    owner: { processId: process.pid, processBirthId: `${process.pid}:turn` }, getProcessLiveness: () => "alive",
+    stateTransaction(path, run, options) {
+      if (!hold) return withTelegramRuntimeStateTransaction(path, run, options);
+      blocked = true;
+      return withTelegramRuntimeStateTransaction(path, () => withTelegramRuntimeStateTransaction(path, run, options));
+    },
+  });
+  for (const mode of ["active", "reset", "busy", "busy-reset", "busy-revoked", "blocked", "missing", "revoked", "check-error", "send-error", "direct", "classic", "guest"] as const) {
     const store = Queue.createTelegramQueueStore<string>();
     const deferredDispatch = Queue.createTelegramDeferredQueueDispatchRuntime<string>();
     deferredDispatch.bind("ctx");
@@ -741,6 +759,8 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
     let pending = false;
     const active = Queue.createTelegramActiveTurnStore();
     const target = mode === "guest" ? undefined : mode === "classic" ? { chatId: 7 } : { chatId: 7, threadId: 42 };
+    const initial = waits();
+    blocked = false;
     const binding = createTelegramQueueBindingRuntime({
       store, deferredDispatch, queue: { allocateItemOrder: () => 1 },
       lifecycle: { isCompactionInProgress: () => false, hasDispatchPending: () => pending },
@@ -754,11 +774,12 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
           if (mode === "missing") return;
           return () => {
             events.push("check");
+            if (mode === "busy-revoked") { hold = true; return false; }
             if (mode === "check-error") throw new Error("Unverifiable publication");
             return mode !== "revoked";
           };
         },
-        getLedger: () => ({
+        getLedger: () => mode.startsWith("busy") ? admission : ({
           acquireActiveTurn(expected) {
             assert.deepEqual(expected, target);
             events.push("acquire");
@@ -782,8 +803,18 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
       content: [{ type: "text", text: "work" }], historyText: "", statusSummary: "work",
     }, "ctx");
     const before = store.getQueuedItems();
+    if (mode === "busy") {
+      withTelegramRuntimeStateTransaction(join(dir, "admission-state.json"), () => binding.dispatchNext("ctx"));
+      assert.equal(waits(), initial);
+      assert.deepEqual(events, ["capture"]);
+      assert.equal(store.getQueuedItems()[0], before[0]);
+      assert.equal(pending, false);
+      assert.deepEqual(admission.read().leases, []);
+      events.length = 0;
+    }
     binding.dispatchNext("ctx");
     assert.deepEqual(events, {
+      busy: ["capture", "check", "submit"], "busy-reset": ["capture", "check", "submit"], "busy-revoked": ["capture", "check"],
       active: ["capture", "acquire", "check", "submit"], reset: ["capture", "acquire", "check", "submit"],
       blocked: ["capture", "acquire"], missing: ["capture"],
       revoked: ["capture", "acquire", "check", "release"], "check-error": ["capture", "acquire", "check", "release"],
@@ -791,7 +822,8 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
       classic: ["submit"], guest: ["submit"],
     }[mode], mode);
     if (!events.includes("submit")) assert.deepEqual(store.getQueuedItems(), before, mode);
-    if (mode === "active" || mode === "reset") {
+    if (mode === "active" || mode === "reset" || mode === "busy" || mode === "busy-reset") {
+      if (mode === "busy") assert.equal(admission.hasActiveTurn({ chatId: 7, threadId: 42 }), true);
       Queue.handleTelegramAgentStartRuntime({
         ...store, queuedItems: store.getQueuedItems(), hasPendingDispatch: pending, hasActiveTurn: false,
         resetToolExecutions() {}, resetPendingModelSwitch() {}, clearDispatchPending() { pending = false; },
@@ -816,11 +848,23 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
       await end({ messages: [] }, "ctx");
       assert.equal(active.has(), false);
       assert.equal(events.at(-1), "submit", "Protection survives active-turn reset and an earlier publication");
-      if (mode === "reset") publication.reset();
+      hold = mode.startsWith("busy");
+      if (mode === "reset" || mode === "busy-reset") publication.reset();
       unblock();
       // Let the old-generation reservation settle even when reset detached its tail.
       await new Promise<void>(resolve => setImmediate(resolve));
-      assert.deepEqual(events.slice(4), mode === "active" ? ["publish", "release"] : ["release"]);
+      if (mode === "busy") assert.deepEqual(events, ["capture", "check", "submit", "publish"]);
+      else if (mode === "busy-reset") assert.deepEqual(events, ["capture", "check", "submit"]);
+      else assert.deepEqual(events.slice(4), mode === "active" ? ["publish", "release"] : ["release"]);
+    }
+    if (mode.startsWith("busy")) {
+      hold = false;
+      assert.ok(blocked);
+      assert.equal(waits(), initial);
+      assert.equal(admission.read().leases.length, 1);
+      const snapshot = [...events];
+      await waitForCondition(() => admission.read().leases.length === 0);
+      assert.deepEqual(events, snapshot);
     }
   }
 });
@@ -1780,7 +1824,7 @@ test("Named profile connect completes old teardown before activating new identit
 });
 
 for (const named of [false, true])
-for (const boundary of ["known", "cancel-before-prep", "cancel-in-prep", "profile-in-prep", "config-in-prep", "token-in-prep", "config-in-stop", "cancel-in-stop", "config-after-activate", "profile-after-activate", "cancel-after-activate", "prepare-error", "reset", "cancel-in-refresh", "config-in-refresh", "refresh-error", "refresh-unavailable"] as const)
+for (const boundary of ["known", "token-wait", "healthy-wait", "cancel-before-prep", "cancel-in-prep", "profile-in-prep", "config-in-prep", "token-in-prep", "config-in-stop", "cancel-in-stop", "config-after-activate", "profile-after-activate", "cancel-after-activate", "prepare-error", "reset", "cancel-in-refresh", "config-in-refresh", "refresh-error", "refresh-unavailable"] as const)
 test(`Connect preparation pins selected profile before old cleanup (${named ? "named" : "default"}/${boundary})`, async () => {
   const harness = createBindingApiHarness(), events: string[] = [];
   const env: NodeJS.ProcessEnv = { SELECTED_CONNECT_TOKEN: "123:selected" };
@@ -1801,6 +1845,10 @@ test(`Connect preparation pins selected profile before old cleanup (${named ? "n
         events.push("prepare");
         assert.equal(store.getActiveProfileName(), "old", "Inspection does not lend old teardown the new identity");
         assert.equal(store.getBotToken(selected), "123:selected");
+        if (boundary === "token-wait" || boundary === "healthy-wait") return Promise.resolve().then(() => {
+          if (boundary === "token-wait") env.SELECTED_CONNECT_TOKEN = "123:replacement";
+          return false;
+        });
         if (boundary === "cancel-in-prep") current = false;
         if (boundary === "profile-in-prep") activate("work");
         if (boundary === "config-in-prep") changeConfig();
@@ -1841,7 +1889,7 @@ test(`Connect preparation pins selected profile before old cleanup (${named ? "n
   } as unknown as Parameters<typeof registerTelegramCommandsAndTools>[0]);
   const connect = harness.commands.get("telegram-connect") as { handler: (args: string, ctx: ExtensionContext) => Promise<void> };
   await connect.handler(named ? "work" : "", { cwd: "/repo", ui: { notify() {} } } as unknown as ExtensionContext);
-  if (boundary === "known") assert.deepEqual(events, ["prepare", "stop", "activate", "start"]);
+  if (boundary === "known" || boundary === "healthy-wait") assert.deepEqual(events, ["prepare", "stop", "activate", "start"]);
   else if (boundary === "reset") assert.deepEqual(events, ["prepare", "stop", "activate", "refresh", "start"]);
   else if (["cancel-in-refresh", "config-in-refresh", "refresh-error"].includes(boundary)) assert.deepEqual(events, ["prepare", "stop", "activate", "refresh"]);
   else if (boundary === "refresh-unavailable") assert.deepEqual(events, ["prepare", "stop", "activate"]);
@@ -2024,7 +2072,7 @@ test("Named setup preserves a display preference changed while the token form wa
   }
 });
 
-test("Lifecycle binding drains diagnostics before quit cleanup and preserves cleanup after failure", async () => {
+test("Lifecycle binding drains diagnostics before quit cleanup and preserves cleanup after failure", async (t) => {
   const events: string[] = [];
   const callbacks = createTelegramButtonActionStore();
   let holdDiagnostics = false, current = true, generation = 1;
@@ -2156,6 +2204,66 @@ test("Lifecycle binding drains diagnostics before quit cleanup and preserves cle
     },
   } as unknown as Parameters<typeof registerTelegramLifecycleRuntimeHooks>[0];
 
+  await t.test("Registered session hooks admit outer surfaces only after storage preparation", async () => {
+    const { createTelegramSessionContextStore, createTelegramSessionGenerationFence } = await import("../lib/lifecycle.ts");
+    const store = createTelegramSessionContextStore<ExtensionContext>();
+    const isolated = createBindingApiHarness(), ctx = {} as ExtensionContext;
+    let pending = Promise.withResolvers<void>();
+    const starts: number[] = [], seals: number[] = [];
+    const runtime = createTelegramSessionGenerationFence(store, deps.sessionLifecycleRuntime, () => pending.promise, {
+      beginHandoffSession(generation) { starts.push(generation); },
+      sealHandoffSession(generation) { seals.push(generation); events.push("seal"); },
+    });
+    registerTelegramLifecycleRuntimeHooks({ ...deps, pi: isolated.api,
+      sessionLifecycleRuntime: { ...deps.sessionLifecycleRuntime, ...runtime },
+      getSessionGeneration: store.getGeneration, isSessionContextActive: store.isCurrent,
+      diagnostics: { ...deps.diagnostics!, onSessionStart() { events.push("diagnostics"); } },
+      assistantOutputRuntime: { ...deps.assistantOutputRuntime, start() { events.push("output"); } },
+      activityRuntime: { ...deps.activityRuntime, onSessionStart() { events.push("activity"); } },
+    });
+    const start = () => Promise.resolve(getRequiredBindingHandler(isolated.handlers, "session_start")({ type: "session_start" }, ctx));
+    const stop = () => getRequiredBindingHandler(isolated.handlers, "session_shutdown")({ type: "session_shutdown", reason: "quit" }, ctx);
+    const cancelled = start();
+    await stop(); pending.resolve(); await cancelled;
+    assert.deepEqual(events, []);
+    pending = Promise.withResolvers<void>();
+    const failed = start(); pending.reject(new Error("unavailable"));
+    await assert.rejects(failed, /unavailable/); await stop();
+    assert.deepEqual(events, []);
+    pending = Promise.withResolvers<void>();
+    const stale = start(), first = pending;
+    pending = Promise.withResolvers<void>();
+    const replacement = start();
+    assert.equal(starts.at(-1), store.getGeneration(), "The previous attachment retires before successor storage waits");
+    first.reject(new Error("obsolete")); await stale;
+    assert.deepEqual(events, []);
+    pending.resolve(); await replacement;
+    assert.deepEqual(events, ["diagnostics", "output", "activity", "session-start"]);
+    const original = store.getGeneration();
+    const buttons = Promise.withResolvers<void>();
+    callbacks.waitForPublicationIdle = () => buttons.promise;
+    holdDiagnostics = true;
+    const stopping = stop();
+    const entering = events.slice(4);
+    releaseDiagnostics!();
+    await waitForTurn();
+    const draining = events.at(-1);
+    holdDiagnostics = false;
+    await start(); // Reuse the same context object during the original button drain.
+    const successor = store.getGeneration();
+    buttons.resolve(); await stopping;
+    assert.deepEqual(entering, ["seal", "diagnostics:suspend", "live-surfaces-shutdown"]);
+    assert.equal(draining, "live-surfaces-shutdown");
+    assert.deepEqual(seals, [original]);
+    assert.equal(store.get(), ctx);
+    assert.doesNotMatch(events.join(","), /composed-shutdown/);
+    events.length = 0;
+    await stop(); await stop();
+    assert.deepEqual(starts.slice(-2), [original, successor]);
+    assert.deepEqual(seals, [original, successor]);
+    assert.deepEqual(events, ["seal", "diagnostics:suspend", "live-surfaces-shutdown", "disconnect-on-quit", "composed-shutdown"]);
+    events.length = 0;
+  });
   registerTelegramLifecycleRuntimeHooks(deps);
   const oldStart = callbacks.register({ text: "Old session", prompt: "Old session" });
   await getRequiredBindingHandler(harness.handlers, "session_start")({ type: "session_start" }, {} as ExtensionContext);

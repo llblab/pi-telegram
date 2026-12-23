@@ -21,6 +21,8 @@ import { createTelegramBusLeaderApiProxy, createTelegramBusLeaderEnvelopeHandler
 import { createTelegramBusProtocolIdentity, createTelegramBusFollowerRegistry, createTelegramBusLocalServer,
   TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY } from "../lib/bus.ts";
 import { assertTelegramApiCallAuthority, callTelegram, createTelegramApiClient, createTelegramBridgeApiRuntime, setTelegramApiHttpsFetchForTesting, TelegramApiAuthorityError, type TelegramApiClient, type TelegramBridgeApiRuntime, type TelegramApiCallOptions } from "../lib/telegram-api.ts";
+import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
+import { createTelegramLockRuntime } from "../lib/locks.ts";
 import { captureTelegramStaleTargetRequestRecovery, type TelegramSyncState } from "../lib/sync.ts";
 import type { TelegramTopicTargetRecord } from "../lib/threads.ts";
 import { createTelegramTypingLoop, createTelegramTypingLoopStarter } from "../lib/runtime.ts";
@@ -87,6 +89,48 @@ test("Native issuance guards never delegate JSON or multipart requests to the fo
   await assert.rejects(api.callMultipart("sendDocument", { chat_id: "7" }, "document", "/unused", "fixture", options),
     { name: "TelegramApiAuthorityError", requestIssued: false });
   assert.deepEqual([followerCalls, guardCalls], [0, 0]);
+});
+
+for (const stage of ["before", "retry", "response"] as const)
+test(`Direct polling pins the original epoch through native issuance (${stage})`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-poll-epoch-")), ctx = { cwd: dir };
+  const lock = createTelegramLockRuntime({ statePath: join(dir, "state.json"), instanceId: "host" });
+  const session = { get: () => ctx, getGeneration: () => 1, isCurrent: () => true };
+  const replace = () => {
+    const epoch = lock.getOwnedLeaderEpoch();
+    lock.release();
+    assert.ok(lock.acquire(ctx).ok);
+    assert.notEqual(lock.getOwnedLeaderEpoch(), epoch);
+  };
+  let requests = 0, replaced = false;
+  const previous = globalThis.fetch;
+  globalThis.fetch = async () => {
+    requests++;
+    if (!replaced && stage === "retry")
+      return new Response(JSON.stringify({ ok: false, error_code: 503, description: "fixture" }), { status: 503 });
+    if (!replaced && stage === "response") { replace(); replaced = true; }
+    return new Response(JSON.stringify({ ok: true, result: [] }));
+  };
+  const restore = setTelegramApiHttpsFetchForTesting(globalThis.fetch);
+  try {
+    assert.ok(lock.acquire(ctx).ok);
+    const client = createTelegramApiClient(() => "123:fixture");
+    const directRuntime = createTelegramBridgeApiRuntime({ client: { ...client, call(method, body, options) {
+      if (!replaced && stage === "before") { replace(); replaced = true; }
+      return client.call(method, body, { ...options, async sleep() { replace(); replaced = true; } });
+    } }, tempDir: dir, maxFileSizeBytes: 1, tempFileMaxAgeMs: 1, recordRuntimeEvent() {} });
+    const api = createTelegramBusAwareApiRuntime({ directRuntime, ownsDirect: () => lock.owns(ctx),
+      callFollowerApi: async () => assert.fail("unexpected follower request") });
+    const poll = () => {
+      const owned = lock.capturePollingOwner(session);
+      return api.getUpdates({ offset: 1 }, undefined, () => { if (!owned()) throw new Error("stale epoch"); });
+    };
+    await assert.rejects(poll(), { name: "TelegramApiAuthorityError", requestIssued: stage !== "before" });
+    assert.ok(replaced && lock.owns(ctx));
+    assert.equal(requests, stage === "before" ? 0 : 1);
+    assert.deepEqual(await poll(), []);
+    assert.equal(requests, stage === "before" ? 1 : 2);
+  } finally { restore(); globalThis.fetch = previous; await rm(dir, { recursive: true, force: true }); }
 });
 
 test("Direct polling cannot retry a native request after its transport authority is lost", async () => {
@@ -1615,16 +1659,20 @@ for (const direct of [true, false]) {
   });
 }
 
-test("Direct bus delivery invalidates only exact still-current stale request targets without replay, excluding diagnostic-only typing activity", async () => {
+test("Direct bus delivery invalidates only exact still-current stale request targets without replay, excluding diagnostic-only typing activity", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-http-wait-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const originalFetch = globalThis.fetch;
   try {
     for (const surface of ["reply", "menu", "activity", "multipart"] as const) {
-      for (const race of ["none", "epoch", "generation", "profile", "binding", "load", "unconfirmed", "permission"] as const) {
+      for (const race of ["none", "epoch", "generation", "profile", "binding", "load", "unconfirmed", "permission", "acquire", "release"] as const) {
+        if (surface !== "reply" && (race === "acquire" || race === "release")) continue;
         let epoch = 1;
         let generation = 1;
         let profile = "default";
         let requests = 0;
         let invalidations = 0;
+        const delayed = delayedWorkspaceAdmission(dir, phase => { if (race === phase) generation++; });
         let recovered = 0;
         let state: TelegramSyncState = {};
         let record: TelegramTopicTargetRecord | undefined = { profileKey: "leader", instanceId: "leader", target: { chatId: 100, threadId: 42 }, status: "active", createdAtMs: 1, updatedAtMs: 1 };
@@ -1644,6 +1692,7 @@ test("Direct bus delivery invalidates only exact still-current stale request tar
           tempDir: "/unused", maxFileSizeBytes: 1, tempFileMaxAgeMs: 1,
           recordRuntimeEvent: () => {},
           captureRequestErrorHandler: (body) => captureTelegramStaleTargetRequestRecovery(body, {
+            getWorkspaceAdmission: () => delayed.admission,
             topicTargetStore: {
               load: async () => { if (race === "load") generation++; },
               list: () => record ? [record] : [],
@@ -1671,9 +1720,13 @@ test("Direct bus delivery invalidates only exact still-current stale request tar
           return runtime.callMultipart("sendDocument", { chat_id: "100", message_thread_id: "42" }, "document", "/unused", "unused");
         });
         assert.equal(requests, 1, `${surface}/${race}: replay`);
-        const expectedInvalidations = surface === "activity" ? 0 : race === "none" ? 1 : 0;
+        const expectedInvalidations = surface === "activity" ? 0 : race === "none" || race === "release" ? 1 : 0;
+        if (race === "acquire" || race === "release") {
+          assert.equal(delayed.attempts(), race === "acquire" ? 2 : 4);
+          assert.deepEqual(delayed.admission.read().leases, []);
+        }
         assert.equal(invalidations, expectedInvalidations, `${surface}/${race}: invalidation`);
-        assert.equal(recovered, invalidations);
+        assert.equal(recovered, race === "release" ? 0 : invalidations);
         if (surface === "activity") assert.deepEqual(state, {});
         else if (race === "none") assert.equal(state["target-bindings"]?.status, "suspect");
       }

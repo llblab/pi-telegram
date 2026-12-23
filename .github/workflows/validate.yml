@@ -171,7 +171,10 @@ jobs:
       # The local dry run invokes prepack before selecting the files. Tests use that same built tree.
       - name: Build and check package contents
         run: npm run pack:check -- --foreground-scripts --ignore-scripts=false
+      # The full project is typechecked once per OS in an existing required test job.
+      # Keep the jobs independent so a failed typecheck does not hide other native results.
       - name: Run typecheck
+        if: matrix.suite == 'domains' && (matrix.os != 'macos-26-intel' || matrix.shard == 0)
         run: npm run typecheck
       - name: Run Windows bus lifecycle probes
         if: matrix.os == 'windows-latest' && matrix.suite == 'domains'

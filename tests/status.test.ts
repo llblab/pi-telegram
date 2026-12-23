@@ -1303,15 +1303,12 @@ test("Bridge status runtime excludes skipped items from queued processing", () =
 
 test("Bridge status runtime builds status state from live ports", () => {
   const events: string[] = [];
+  let cursorReads = 0;
   const runtime = createTelegramBridgeStatusRuntime({
-    getConfig: () => ({
-      botToken: "token",
-      botUsername: "demo_bot",
-      allowedUserId: 7,
-      lastUpdateId: 99,
-    }),
+    getConfig: () => ({ botToken: "token", botUsername: "demo_bot", allowedUserId: 7 }),
     getActiveProfileName: () => undefined,
     isPollingActive: () => true,
+    getAcceptedThroughUpdateId() { cursorReads += 1; return 99; },
     getActiveSourceMessageIds: () => [1, 2],
     hasActiveTurn: () => false,
     hasDispatchPending: () => true,
@@ -1346,6 +1343,11 @@ test("Bridge status runtime builds status state from live ports", () => {
   assert.equal(report.execution.pending_model_switch, true);
   assert.equal(report.queue.lanes.control, 1);
   assert.equal(report.diagnostics.full, "/telegram-status full");
+  assert.equal(report.polling.last_update_id, undefined);
+  assert.equal(runtime.getStatusState().lastUpdateId, undefined);
+  assert.equal(cursorReads, 0, "Passive status must not observe the durable cursor");
+  assert.equal(readStatus(runtime.getStatusLines({ verbose: true })).polling.last_update_id, 99);
+  assert.equal(cursorReads, 1);
 });
 
 test("Bridge status lines retain the named profile with shared diagnostic paths", () => {
@@ -1362,8 +1364,8 @@ test("Bridge status lines retain the named profile with shared diagnostic paths"
   });
   const report = readStatus(lines);
   assert.equal(report.connection.profile, "work");
-  assert.equal(report.diagnostics.state, "~/.pi/agent/tmp/pi-telegram/state.json");
-  assert.equal(report.diagnostics.logs, "~/.pi/agent/tmp/pi-telegram/logs.jsonl");
+  assert.equal(report.diagnostics.state, "~/.pi/agent/tmp/pi-telegram/runtime/state.json");
+  assert.equal(report.diagnostics.logs, "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl");
 });
 
 test("Bridge status lines distinguish unknown bot identity from missing config", () => {

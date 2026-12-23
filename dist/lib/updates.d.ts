@@ -6,7 +6,7 @@
 import { type TelegramExternalReplyInfo, type TelegramTextQuote } from "./media.ts";
 import { type TelegramBusEnvelope, type TelegramBusFollowerView, type TelegramBusForeignUpdateSettlement, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusLeaderQueueHandoffOffer } from "./bus.ts";
 import { type TelegramAccessDecision, type TelegramAuthorizationState, type TelegramProfileAccessConfig, type TelegramUserPairingRuntimeDeps } from "./config.ts";
-import { TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION, TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_VERSION, type TelegramJournalPrivateTextReplyDestination, type TelegramJournaledUpdate, type TelegramRoutingInputExpiryResult, type TelegramRoutingInputJournal, type TelegramUpdateJournalAppendResult, type TelegramUpdateJournalDeadQueueOwnerRecoveryResult, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalStore, type TelegramUpdateJournalInputClaim, type TelegramUpdateJournalOperatorDispositionInput, type TelegramUpdateJournalOperatorDispositionResult, type TelegramUpdateJournalPendingAbandonmentInput, type TelegramUpdateJournalPendingAbandonmentResult, type TelegramUpdateJournalPendingRetentionEvidence, type TelegramUpdateJournalQueueDiscardResult, type TelegramUpdateJournalQueueHandoffAcceptResult, type TelegramUpdateJournalQueueHandoffCancelResult, type TelegramUpdateJournalQueueHandoffInput, type TelegramUpdateJournalQueueHandoffOfferResult, type TelegramUpdateJournalQueueOwner, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUpdateJournalQueuedCompletion, type TelegramUpdateJournalQueuedReceiptEvidence, type TelegramUpdateJournalRoutingChooser, type TelegramUpdateJournalRoutingInput, type TelegramUpdateJournalSourceCompletion } from "./journal.ts";
+import { TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION, TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_VERSION, type TelegramJournalPrivateTextReplyDestination, type TelegramJournaledUpdate, type TelegramRoutingInputExpiryResult, type TelegramRoutingInputJournal, type TelegramUpdateJournalAppendResult, type TelegramUpdateJournalBindingRuntime, type TelegramUpdateJournalRuntimeBinding, type createTelegramUpdateJournalReferenceRegistry, type TelegramPollingAppend, type TelegramUpdateJournalInput, type TelegramUpdateJournalEntry, type TelegramUpdateJournalFailureInput, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalStore, type TelegramUpdateJournalInputClaim, type TelegramUpdateJournalOperatorDispositionInput, type TelegramUpdateJournalOperatorDispositionResult, type TelegramUpdateJournalPendingAbandonmentInput, type TelegramUpdateJournalPendingAbandonmentResult, type TelegramUpdateJournalPendingRetentionEvidence, type TelegramUpdateJournalQueueDiscardResult, type TelegramUpdateJournalQueueHandoffAcceptResult, type TelegramUpdateJournalQueueHandoffCancelResult, type TelegramUpdateJournalQueueHandoffInput, type TelegramUpdateJournalQueueHandoffOfferResult, type TelegramUpdateJournalQueueOwner, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUpdateJournalQueuedCompletion, type TelegramUpdateJournalQueuedReceiptEvidence, type TelegramUpdateJournalRoutingChooser, type TelegramUpdateJournalRoutingInput, type TelegramUpdateJournalSourceCompletion } from "./journal.ts";
 import type { TelegramMessageOwnershipStore } from "./ownership.ts";
 import type { TelegramProcessLiveness } from "./process-identity.ts";
 import { type PendingTelegramControlItem, type TelegramControlQueueHandoffPayload, type TelegramQueueAdmissionReceipt, type TelegramQueueHandoffPayload, type TelegramQueueHandoffStageResult, type TelegramQueueHandoffStagingRuntime, type TelegramQueueItem, type TelegramQueueReactionDisposition } from "./queue.ts";
@@ -447,6 +447,25 @@ export interface TelegramUpdateRuntimeController<TContext = unknown, TUpdate ext
     handleAuthorizedReactionUpdate: (reactionUpdate: NonNullable<TUpdate["message_reaction"]>, ctx: TContext) => Promise<void>;
     handleUpdate: (update: TUpdate, ctx: TContext, execution?: TelegramUpdateExecutionFence) => Promise<void>;
 }
+type TelegramRegisteredTransportRoute = {
+    target: TelegramTarget & {
+        threadId: number;
+    };
+    previousOwner?: TelegramBusForwardOwnership;
+} & ({
+    kind: "message" | "edited-message";
+    message: TelegramUpdateMessage;
+} | {
+    kind: "callback";
+    query: TelegramCallbackQuery;
+} | {
+    kind: "reaction";
+    reactionUpdate: TelegramMessageReactionUpdated;
+});
+/** Select only routes the isolate can prove without invoking session-owned handlers or dispositions. */
+export declare function selectTelegramRegisteredTransportRoute(update: TelegramUpdateFlow, operator: number, getMessageOwnership: (chatId: number, messageId: number) => (TelegramBusForwardOwnership & {
+    target: TelegramTarget;
+}) | undefined): TelegramRegisteredTransportRoute | undefined;
 export declare function executeTelegramUpdate<TUpdate extends TelegramUpdateFlow, TContext = unknown>(update: TUpdate, allowedUserId: number | undefined, deps: TelegramUpdateRuntimeDeps<TContext, NonNullable<TUpdate["message_reaction"]>, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>, access?: TelegramProfileAccessConfig): Promise<void>;
 export type TelegramPairedUpdateRuntimeControllerDeps<TContext = unknown, TUpdate extends TelegramUpdateFlow = TelegramUpdateFlow> = Omit<TelegramUpdateRuntimeControllerDeps<TContext, NonNullable<TUpdate["callback_query"]>, NonNullable<TUpdate["message"] | TUpdate["edited_message"]>>, "pairTelegramUserIfNeeded"> & TelegramUserPairingRuntimeDeps<TContext>;
 export declare function createTelegramPairedUpdateRuntime<TContext = unknown, TUpdate extends TelegramUpdateFlow = TelegramUpdateFlow>(deps: TelegramPairedUpdateRuntimeControllerDeps<TContext, TUpdate>): TelegramUpdateRuntimeController<TContext, TUpdate>;
@@ -722,7 +741,7 @@ export interface TelegramDeferredQueueAdmissionPreparation {
 export interface TelegramUpdateWorkerRuntime<TContext> {
     start: (ctx: TContext) => void;
     /** Reserve absent IDs before recipient append; existing leader deferred sources use their original carrier. */
-    prepareLiveInput?: (ctx: TContext, sourceUpdateIds: readonly number[], isCurrent?: () => boolean) => TelegramLiveInputPreparation | undefined;
+    prepareLiveInput?: (ctx: TContext, sourceUpdateIds: readonly number[], isCurrent?: () => boolean, expectedUpdates?: readonly TelegramUpdateJournalInput[]) => TelegramLiveInputPreparation | undefined;
     prepareDeferredLiveInput?: (input: {
         updateId: number;
         sourceUpdateIds: readonly number[];
@@ -795,6 +814,8 @@ export interface TelegramUpdateWorkerRuntime<TContext> {
     }) => TelegramUpdateJournalPendingAbandonmentResult | undefined;
     isQueueReceiptCommitted: (receipt: TelegramQueueAdmissionReceiptLike) => boolean;
     getQueueReceiptOwner: (receipt: TelegramQueueAdmissionReceiptLike) => TelegramUpdateJournalQueueOwner | undefined;
+    /** Local publication evidence only; safe to recheck inside the journal offer CAS. */
+    canOfferQueueReceipt: (receipt: TelegramQueueAdmissionReceiptLike, expectedOwner: TelegramUpdateJournalQueueOwner) => boolean;
     /** Completion-only owner observation; issued attempts are never dispatch readiness. */
     getQueueReceiptSettlementOwner?: (receipt: TelegramQueueAdmissionReceiptLike, ctx: TContext, reason: TelegramQueueReceiptCompletionReason) => TelegramUpdateJournalQueueOwner | undefined;
     completeQueueReceipts: (input: {
@@ -811,6 +832,8 @@ export interface TelegramUpdateWorkerRuntime<TContext> {
 export interface TelegramLiveStatusConsumption {
     readonly source: TelegramDeferredSourceEvidence;
     assertCurrent(): void;
+    /** Optional observation after native carrier binding, before issuing the command at all. */
+    assertBeforeConsume?(isCurrent: () => boolean): void | Promise<void>;
     bindCarrier(value: unknown): boolean;
     execute(): Promise<boolean>;
 }
@@ -818,6 +841,12 @@ export type TelegramHistoricalReviewVerdict = boolean | "retain" | "revive";
 /** A saved chooser clock that proves an untouched, unexpired choice whose chooser message can be revived. */
 export declare function isRevivableTelegramRoutingInput(entry: Pick<TelegramUpdateJournalEntry, "state" | "routingInput">, nowMs: number): boolean;
 export declare function observeTelegramFileFailure(error: Error, execution: TelegramUpdateExecutionFence): void;
+export declare function classifyTelegramUpdateExecutionFailure(error: unknown, updateId: number, signal: AbortSignal): TelegramUpdateExecutionFailureClassification;
+/** Shared durable retry metadata; a caller must still prove authority and the exact failed source. */
+export declare function createTelegramUpdateRetryFailure(entry: Pick<TelegramUpdateJournalEntry, "updateId" | "failure">, classification: TelegramUpdateExecutionFailureClassification, failedAtMs: number, policy?: TelegramUpdateRetryPolicy): TelegramUpdateJournalFailureInput & {
+    disposition: "retry-wait";
+    nextRetryAtMs: number;
+};
 export declare function createTelegramUpdateWorkerRuntime<TContext>(deps: TelegramUpdateWorkerRuntimeDeps<TContext>): TelegramUpdateWorkerRuntime<TContext>;
 /**
  * Verdict returned by a public Telegram update handler.
@@ -923,13 +952,37 @@ export interface TelegramQueueAdmissionSettlementRuntime<TContext> {
     onControlSettled: (item: TelegramQueueAdmissionItemLike, ctx: TContext) => boolean;
     onItemsDiscarded: (items: readonly TelegramQueueAdmissionItemLike[], ctx: TContext) => boolean;
 }
-export declare function createTelegramQueueAdmissionSettlementMuxRuntime<TContext>(runtimes: readonly TelegramQueueAdmissionSettlementRuntime<TContext>[]): TelegramQueueAdmissionSettlementRuntime<TContext>;
-export declare function createTelegramQueueAdmissionSettlementRuntime<TContext>(worker: TelegramUpdateWorkerRuntime<TContext>): TelegramQueueAdmissionSettlementRuntime<TContext>;
+export declare function createTelegramQueueAdmissionSettlementMuxRuntime<TContext>(members: readonly TelegramQueueAdmissionSettlementRuntime<TContext>[] | (() => readonly TelegramQueueAdmissionSettlementRuntime<TContext>[])): TelegramQueueAdmissionSettlementRuntime<TContext>;
+export declare function createTelegramQueueAdmissionSettlementRuntime<TContext>(worker: Pick<TelegramUpdateWorkerRuntime<TContext>, "isQueueReceiptCommitted" | "getQueueReceiptOwner" | "getQueueReceiptSettlementOwner" | "completeQueueReceipts">): TelegramQueueAdmissionSettlementRuntime<TContext>;
+/** Private ordinary-receipt path. The caller selects the source locally; neither the
+ * wire binding nor an exact duplicate grants a fresh dispatch or settlement handle. */
+export declare function acceptTelegramHandoffForSettlement<TContext>(input: {
+    source: TelegramUpdateJournalRuntimeBinding;
+    registry: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
+    receipt: TelegramQueueAdmissionReceipt;
+    expectedOwner: TelegramUpdateJournalQueueOwner;
+    handoffToken: string;
+    getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
+    isOfferCurrent: () => boolean;
+    isRecipientCurrent: () => boolean;
+    isContextCurrent: (ctx: TContext) => boolean;
+    onClose?: () => void;
+    assertActive: () => void;
+    onReleaseError?: (error: unknown) => void;
+}): Promise<{
+    accepted: TelegramUpdateJournalQueueHandoffAcceptResult;
+    settlement?: TelegramQueueAdmissionSettlementRuntime<TContext> & {
+        close(): void;
+    };
+}>;
 export interface TelegramUpdateAdmissionLifecycleJournalBinding {
     runtimeKey: string;
     recoveryKey: string;
     recipientBindingKey?: string;
     journal: TelegramUpdateWorkerJournalPort & {
+        assertBootstrap?: TelegramUpdateJournalStore["assertBootstrap"];
+        appendAdmitted?: TelegramUpdateJournalStore["appendAdmitted"];
+        offerAdmitted?: TelegramUpdateJournalStore["offerAdmitted"];
         appendBatch: (updates: readonly TelegramJournaledUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean, pollingBatch?: TelegramUpdateJournalEntryDigest[], cutover?: PollingCutover) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
         applyOperatorDisposition?: (input: TelegramUpdateJournalOperatorDispositionInput) => TelegramUpdateJournalOperatorDispositionResult;
         discardQueued?: (input: {
@@ -941,13 +994,7 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
         offerQueuedHandoff?: (input: TelegramUpdateJournalQueueHandoffInput) => TelegramUpdateJournalQueueHandoffOfferResult;
         acceptQueuedHandoff?: (input: TelegramUpdateJournalQueueHandoffInput) => TelegramUpdateJournalQueueHandoffAcceptResult;
         cancelQueuedHandoff?: (input: TelegramUpdateJournalQueueHandoffInput) => TelegramUpdateJournalQueueHandoffCancelResult;
-        recoverDeadQueueOwner?: (input: {
-            queueKind: "prompt" | "control";
-            receiptId: string;
-            sourceUpdateIds: readonly number[];
-            deadOwner: TelegramUpdateJournalQueueOwner;
-            recoveryOwner: TelegramUpdateJournalQueueOwnerIdentity;
-        }) => TelegramUpdateJournalDeadQueueOwnerRecoveryResult;
+        recoverDeadQueueOwner?: TelegramUpdateJournalStore["recoverDeadQueueOwner"];
     };
     hasAuthority?: () => boolean;
 }
@@ -960,18 +1007,20 @@ export declare function createTelegramQueueHandoffControlExecutionFactory<TConte
 export interface TelegramQueueHandoffCoordinatorInput<TContext> {
     item: TelegramQueueItem<TContext>;
     steerSupported?: boolean;
-    /** Captured before staging; consulted by the journal only for a fresh offer. */
+    confirmRecipient?: () => Promise<boolean>;
+    /** Fresh offer publication and delayed remote staging require the original donor grant. */
     isCurrent?: () => boolean;
     expectedOwner: TelegramUpdateJournalQueueOwner;
     recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
     handoffToken: string;
     stageRemote: (input: {
+        assertCurrent: () => void;
         handoffToken: string;
         expectedOwner: TelegramUpdateJournalQueueOwner;
         recipientOwner: TelegramUpdateJournalQueueOwnerIdentity;
         payload: TelegramQueueHandoffPayload;
     }) => Promise<TelegramQueueHandoffStageResult>;
-    lifecycle: Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "offerQueueReceiptHandoff" | "acceptQueueReceiptHandoff" | "cancelQueueReceiptHandoff">;
+    lifecycle: Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "captureAdmittedOffer" | "offerQueueReceiptHandoff" | "acceptQueueReceiptHandoff" | "cancelQueueReceiptHandoff">;
     removeDonorItem: (receipt: TelegramQueueAdmissionReceipt) => boolean;
 }
 export type TelegramQueueHandoffCoordinatorResult = {
@@ -990,6 +1039,15 @@ export interface TelegramQueueHandoffReconciliationBinding<TContext> {
     set: (reconcile: (ctx: TContext) => Promise<void>) => void;
 }
 export declare function createTelegramQueueHandoffReconciliationBinding<TContext>(recordFailure?: (error: unknown) => void): TelegramQueueHandoffReconciliationBinding<TContext>;
+export declare function getTelegramQueueHandoffDonorOwner(offer: TelegramBusLeaderQueueHandoffOffer): TelegramUpdateJournalQueueOwner;
+export declare function createTelegramQueueHandoffSourceVerifier(deps: {
+    getLeaderEpoch: () => number | string | undefined;
+    getLeaderOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
+    getPollingPath: () => string | undefined;
+    getFollowerKey: (follower: TelegramBusFollowerView) => string | undefined;
+    hasPublishedSource: (follower: TelegramBusFollowerView) => boolean;
+    journals: Pick<TelegramUpdateJournalBindingRuntime, "resolveLeader" | "hasQueueHandoffOffer">;
+}): (donor: TelegramBusFollowerView | undefined, recipient: TelegramBusFollowerView, offer: TelegramBusLeaderQueueHandoffOffer) => boolean;
 export interface TelegramQueueHandoffRecipientRuntimeDeps<TContext> {
     staging: TelegramQueueHandoffStagingRuntime;
     /** Capture the current session, transport and exact addressed registration/target synchronously.
@@ -1004,19 +1062,30 @@ export interface TelegramQueueHandoffRecipientRuntimeDeps<TContext> {
 export declare function createTelegramQueueHandoffRecipientRuntime<TContext>(deps: TelegramQueueHandoffRecipientRuntimeDeps<TContext>): (envelope: Extract<TelegramBusEnvelope, {
     kind: "leader.offerQueueHandoff";
 }>, ctx: TContext) => Promise<TelegramQueueHandoffStageResult>;
+type AssertHandoffRoute = (socket: string, auth: string | undefined, sender: string, generation: string) => void;
+type HandoffRecipient = Omit<TelegramBusFollowerView, "connectedAtMs" | "lastHeartbeatMs"> & {
+    routeProof?: string;
+};
 export interface TelegramQueueHandoffReconcilerDeps<TContext> {
     /** Capture the donor's exact session and leader epoch or follower registration once,
      * before reconciliation can await. Undefined refuses fresh offers. The returned guard
      * must not take locks, await, or resolve replacement authority. */
-    captureDonorAuthority?: (ctx: TContext, role: "leader" | "follower") => (() => boolean) | undefined;
-    canHandoffSteerWithRecipient?: (recipient: TelegramBusFollowerView) => boolean;
+    captureDonorAuthority?: (ctx: TContext, role: "leader" | "follower") => ((receiptKey: string) => boolean) | undefined;
+    canHandoffSteerWithRecipient?: (recipient: HandoffRecipient) => boolean;
     hasPendingDispatch?: () => boolean;
     ownsDirect: () => boolean;
     isFollowerRegistered: () => boolean;
     isBusEnabled: () => boolean;
     canHandoffWithLeader?: () => boolean;
-    listFollowers: () => readonly TelegramBusFollowerView[];
-    createRecipientJournalBindingKey: (recipient: TelegramBusFollowerView) => string | undefined;
+    listFollowers: () => readonly HandoffRecipient[];
+    discoverTarget?: (target: TelegramTarget, isCurrent: () => boolean) => Promise<{
+        recipient: HandoffRecipient & {
+            routeProof: string;
+        };
+        assertCurrent: () => void;
+        assertRoute: AssertHandoffRoute;
+    } | undefined>;
+    createRecipientJournalBindingKey: (recipient: HandoffRecipient) => string | undefined;
     getQueuedItems: () => readonly TelegramQueueItem<TContext>[];
     getReceiptOwner: (receipt: TelegramQueueAdmissionReceipt) => TelegramUpdateJournalQueueOwner | undefined;
     getLifecycleForReceipt: (receipt: TelegramQueueAdmissionReceipt) => TelegramUpdateAdmissionLifecycleRuntime<TContext> | undefined;
@@ -1025,24 +1094,26 @@ export interface TelegramQueueHandoffReconcilerDeps<TContext> {
     donorInstanceId: string;
     authSecret?: string;
     stageThroughFollower: (input: {
-        recipient: TelegramBusFollowerView;
+        assertRoute?: AssertHandoffRoute;
+        recipient: HandoffRecipient;
         expectedOwner: TelegramUpdateJournalQueueOwner;
         handoffToken: string;
         payload: TelegramQueueHandoffPayload;
     }) => Promise<TelegramQueueHandoffStageResult>;
-    routeThroughLeader: (input: TelegramBusLeaderQueueHandoffOffer) => Promise<TelegramBusEnvelope>;
+    routeThroughLeader: (input: TelegramBusLeaderQueueHandoffOffer, assertDonor?: () => void) => Promise<TelegramBusEnvelope>;
     removeDonorItem: (receipt: TelegramQueueAdmissionReceipt, ctx: TContext) => boolean;
     recordFailure?: (error: unknown, details: Record<string, unknown>) => void;
 }
 export interface TelegramQueueHandoffReconciliationRuntimeAssemblyDeps<TContext> {
     captureDonorAuthority?: TelegramQueueHandoffReconcilerDeps<TContext>["captureDonorAuthority"];
-    canHandoffSteerWithRecipient?: (recipient: TelegramBusFollowerView) => boolean;
+    canHandoffSteerWithRecipient?: (recipient: HandoffRecipient) => boolean;
     hasPendingDispatch?: () => boolean;
     ownsDirect: () => boolean;
     isFollowerRegistered: () => boolean;
     isBusEnabled: () => boolean;
     canHandoffWithLeader?: () => boolean;
-    listFollowers: () => readonly TelegramBusFollowerView[];
+    listFollowers: () => readonly HandoffRecipient[];
+    discoverTarget?: TelegramQueueHandoffReconcilerDeps<TContext>["discoverTarget"];
     createRecipientJournalResolver: (profileKey: string, sessionId: string) => () => {
         recoveryKey: string;
     } | undefined;
@@ -1055,7 +1126,7 @@ export interface TelegramQueueHandoffReconciliationRuntimeAssemblyDeps<TContext>
     createRequestId: () => string;
     donorInstanceId: string;
     authSecret?: string;
-    stageThroughFollower: (input: TelegramBusFollowerQueueHandoffOffer) => Promise<TelegramQueueHandoffStageResult>;
+    stageThroughFollower: (input: TelegramBusFollowerQueueHandoffOffer, assertRoute?: AssertHandoffRoute) => Promise<TelegramQueueHandoffStageResult>;
     routeThroughLeader: TelegramQueueHandoffReconcilerDeps<TContext>["routeThroughLeader"];
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
@@ -1075,14 +1146,23 @@ export interface TelegramUpdateAdmissionLifecycleRuntimeDeps<TContext> {
     getQueueOwnerIdentity?: (ctx: TContext) => TelegramUpdateJournalQueueOwnerIdentity;
     createWorker: (journal: TelegramUpdateWorkerJournalPort, binding: TelegramUpdateAdmissionLifecycleJournalBinding) => TelegramUpdateWorkerRuntime<TContext>;
     acquireSourceReference?: (binding: TelegramUpdateAdmissionLifecycleJournalBinding) => () => void;
+    capturePreparation?: (ctx: TContext) => () => boolean;
     /** Runs after the previous worker stopped and before the replacement worker exists; throwing refuses binding. */
-    prepareBinding?: (binding: TelegramUpdateAdmissionLifecycleJournalBinding) => void;
+    prepareBinding?: (binding: TelegramUpdateAdmissionLifecycleJournalBinding) => void | Promise<void>;
     recordRuntimeEvent?: TelegramUpdateWorkerRuntimeDeps<TContext>["recordRuntimeEvent"];
 }
 export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends TelegramQueueAdmissionSettlementRuntime<TContext> {
     onSessionStart: (ctx: TContext) => Promise<void>;
     onSessionShutdown: () => Promise<void>;
     onTransportChanged: (ctx?: TContext) => Promise<void>;
+    appendForwarded: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<() => boolean>;
+    appendLiveInput: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<void>;
+    capturePollingAppend: (isCurrent: () => boolean) => {
+        current: () => boolean;
+        assertBootstrap: (cursor: number | undefined) => void;
+        bootstrap: (cursor: number | undefined) => Promise<void>;
+        append: (updates: readonly TelegramUpdateJournalInput[], polling: TelegramPollingAppend) => Promise<void>;
+    };
     appendBatch: (updates: readonly TelegramJournaledUpdate[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean, pollingBatch?: TelegramUpdateJournalEntryDigest[], cutover?: PollingCutover) => Pick<TelegramUpdateJournalAppendResult, "nonExcludedUpdateIds">;
     discardQueueReceipt: (input: {
         queueKind: "prompt" | "control";
@@ -1090,13 +1170,13 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends Teleg
         sourceUpdateIds: readonly number[];
         expectedOwner: TelegramUpdateJournalQueueOwner;
     }) => TelegramUpdateJournalQueueDiscardResult;
-    recoverDeadQueueReceipt: (input: {
-        queueKind: "prompt" | "control";
-        receiptId: string;
-        sourceUpdateIds: readonly number[];
-        deadOwner: TelegramUpdateJournalQueueOwner;
-        recoveryOwner: TelegramUpdateJournalQueueOwnerIdentity;
-    }) => TelegramUpdateJournalDeadQueueOwnerRecoveryResult;
+    canOfferQueueReceipt: TelegramUpdateWorkerRuntime<TContext>["canOfferQueueReceipt"];
+    captureAdmittedOffer?: (input: TelegramUpdateJournalQueueHandoffInput, isCurrent: () => boolean) => {
+        offer: Promise<TelegramUpdateJournalQueueHandoffOfferResult>;
+        current: () => boolean;
+        cancel: () => void;
+        release: () => void;
+    } | undefined;
     offerQueueReceiptHandoff: (input: TelegramUpdateJournalQueueHandoffInput) => TelegramUpdateJournalQueueHandoffOfferResult;
     acceptQueueReceiptHandoff: (input: TelegramUpdateJournalQueueHandoffInput) => TelegramUpdateJournalQueueHandoffAcceptResult;
     cancelQueueReceiptHandoff: (input: TelegramUpdateJournalQueueHandoffInput) => TelegramUpdateJournalQueueHandoffCancelResult;
@@ -1104,7 +1184,7 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends Teleg
         receipt: TelegramQueueAdmissionReceiptLike;
         queueOwner: TelegramUpdateJournalQueueOwner;
         ctx: TContext;
-    }) => Promise<void>;
+    }) => Promise<() => boolean>;
     getQueueReceiptOwner: (receipt: TelegramQueueAdmissionReceiptLike) => TelegramUpdateJournalQueueOwner | undefined;
     getJournalBindingKey: () => string | undefined;
     getJournalPath: () => string | undefined;
@@ -1134,7 +1214,17 @@ export interface TelegramUpdateWorkerOwnerRuntimeDeps<TContext> {
     afterUpdateCompleted?: (updateId: number, ctx: TContext, journalBindingKey?: string) => void;
 }
 export declare function createTelegramUpdateWorkerOwnerRuntime<TContext>(deps: TelegramUpdateWorkerOwnerRuntimeDeps<TContext>): TelegramUpdateWorkerOwnerRuntime<TContext>;
+interface HandoffSettlements<TContext> {
+    receive: ReturnType<typeof createTelegramQueueHandoffRecipientRuntime<TContext>>;
+    seal: () => void;
+    getSettlements: () => readonly TelegramQueueAdmissionSettlementRuntime<TContext>[];
+    close: () => void;
+}
 export interface TelegramUpdateAdmissionRuntimeBinding<TContext> {
+    beginHandoffSession: (generation: number) => void;
+    attachHandoffSession: (create: () => HandoffSettlements<TContext>, generation: number) => boolean;
+    receiveHandoff: (generation: number, ...args: Parameters<HandoffSettlements<TContext>["receive"]>) => Promise<TelegramQueueHandoffStageResult>;
+    sealHandoffSession: (generation: number) => void;
     bind: (input: {
         leader: TelegramUpdateAdmissionLifecycleRuntime<TContext>;
         follower: TelegramUpdateAdmissionLifecycleRuntime<TContext>;
@@ -1145,12 +1235,26 @@ export interface TelegramUpdateAdmissionRuntimeBinding<TContext> {
     getSettlement: () => TelegramQueueAdmissionSettlementRuntime<TContext> | undefined;
     getLifecycleForJournalBinding: (journalBindingKey: string) => TelegramUpdateAdmissionLifecycleRuntime<TContext> | undefined;
     hasPendingQueueMutationForItem: (item: TelegramQueueMutationDependencyItem) => boolean;
-    onSessionShutdown: () => Promise<void>;
+    onSessionShutdown: (generation?: number) => Promise<void>;
 }
 export declare function createTelegramUpdateAdmissionRuntimeBinding<TContext>(deps: {
     isFollowerRegistered: () => boolean;
 }): TelegramUpdateAdmissionRuntimeBinding<TContext>;
 /** Own one worker per active transport identity without assuming queued-owner death. */
+/** Pin the exact append capability without tying polling to a Pi semantic worker. */
+export declare function captureTelegramUpdateAdmissionAppend(deps: {
+    source: TelegramUpdateAdmissionLifecycleJournalBinding;
+    active: () => boolean;
+    current: () => boolean;
+    acquireSourceReference?: (source: TelegramUpdateAdmissionLifecycleJournalBinding) => () => void;
+    releaseReference: (release: (() => void) | undefined) => void;
+    recordRuntimeEvent?: TelegramUpdateAdmissionLifecycleRuntimeDeps<unknown>["recordRuntimeEvent"];
+}): {
+    current: () => boolean;
+    append: (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend, forwarded?: true) => Promise<void>;
+    assertBootstrap(cursor: number | undefined): void;
+    bootstrap: (cursor: number | undefined) => Promise<void>;
+};
 export declare function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(deps: TelegramUpdateAdmissionLifecycleRuntimeDeps<TContext>): TelegramUpdateAdmissionLifecycleRuntime<TContext>;
 export interface TelegramUpdateAdmissionLifecycleAssembly<TContext> {
     leader: TelegramUpdateAdmissionLifecycleRuntime<TContext>;
@@ -1169,10 +1273,14 @@ export interface TelegramUpdateAdmissionLifecycleAssemblyDeps<TUpdate extends Te
         isRegistered: () => boolean;
         getGeneration: () => string | undefined;
         prepareUpdateForExecution: (update: TUpdate) => TUpdate;
+        capturePublicationRegistration?: () => {
+            isCurrent(): boolean;
+        } | undefined;
+        getSessionGeneration?: () => number;
         /** Session succession before worker creation, under the exact generation-fenced binding. */
         prepareBinding?: (binding: TelegramUpdateAdmissionLifecycleJournalBinding & {
             hasAuthority?: () => boolean;
-        }) => void;
+        }) => void | Promise<void>;
     };
     recordRuntimeEvent?: TelegramUpdateWorkerRuntimeDeps<TContext>["recordRuntimeEvent"];
 }

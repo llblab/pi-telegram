@@ -22,6 +22,8 @@ import {
   readTelegramRuntimeState,
   renameTelegramPathWithRetry,
   TelegramRuntimeStateError,
+  runTelegramRuntimeStatePhase,
+  withTelegramRuntimeStateTransaction,
   type TelegramRuntimeStateTransaction,
   withTelegramFileTransaction,
 } from "./locks.ts";
@@ -297,7 +299,7 @@ type TelegramWorkspaceAdmissionPublicationBoundary =
 
 interface TelegramWorkspaceAdmissionLedgerOptions {
   path: string;
-  /** Explicit logical section identity for the consolidated root; absent means the standalone ledger adapter. */
+  /** Exact State section identity. Only direct fixture callers omit it to use a standalone file. */
   stateProfile?: string;
   stateTransaction?: TelegramRuntimeStateTransaction;
   profileKey: string;
@@ -337,7 +339,36 @@ export class TelegramWorkspaceAdmissionError extends Error {
   }
 }
 
+type AdmissionPorts = Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission">;
+const admissionPhase = Symbol("workspace-admission-phase");
+type AdmissionPhase = (run: (ports: AdmissionPorts) => void) => void | Promise<void>;
+
+type FenceSettlement = Pick<TelegramWorkspaceAdmissionLedger,
+  | "confirmThreadCleanupAbsence" | "releaseUnissuedThreadCleanupFence" | "completeThreadCleanupFence"
+  | "releaseUnissuedRetirementFence" | "completeReleasedSlot" | "completeRetirementFence" | "completeRejectedRetirementFence"
+>;
+
+// Only the exact ledger CAS can wait. Neither permit issuance nor external work is a settlement.
+export async function settleTelegramWorkspaceFence<K extends keyof FenceSettlement>(
+  ledger: Pick<TelegramWorkspaceAdmissionLedger, K | "settlementPhase">,
+  method: K,
+  expected: TelegramWorkspaceRetirementFence,
+  isCurrent: () => boolean,
+): Promise<ReturnType<FenceSettlement[K]>> {
+  const fence = cloneFence(expected);
+  let result: ReturnType<FenceSettlement[K]> | undefined;
+  const apply = (ports: Pick<FenceSettlement, K>) => {
+    result = ports[method](fence) as ReturnType<FenceSettlement[K]>;
+  };
+  if (ledger.settlementPhase) await ledger.settlementPhase(isCurrent, apply);
+  else if (isCurrent()) apply(ledger);
+  if (result === undefined || !isCurrent()) authorityChanged("Telegram Workspace fence settlement authority changed.");
+  return result;
+}
+
 export interface TelegramWorkspaceAdmissionLedger {
+  settlementPhase?: (isCurrent: () => boolean, apply: (ports: FenceSettlement) => void) => void | Promise<void>;
+  [admissionPhase]?: AdmissionPhase;
   getProfileKey: () => string;
   getOwner: () => TelegramWorkspaceAdmissionOwner;
   listReservedSlots: () => string[];
@@ -350,7 +381,7 @@ export interface TelegramWorkspaceAdmissionLedger {
   releaseAdmission: (expected: TelegramWorkspaceAdmissionLease) => boolean;
   /** Acquire before dispatch; hold through exact turn settlement. */
   acquireActiveTurn: (target: TelegramTarget & { threadId: number }) =>
-    | { kind: "acquired"; release: () => void }
+    | { kind: "acquired"; release: () => void | Promise<void> }
     | Extract<TelegramWorkspaceAdmissionAcquireResult, { kind: "blocked" }>;
   /** Selector hint only; revocation must still acquire exact-target admission. */
   hasActiveTurn: (target: TelegramTarget & { threadId: number }) => boolean;
@@ -391,6 +422,10 @@ export interface TelegramWorkspaceAdmissionLedger {
     leaderEpoch: number | string;
     cleanupRequestedAtMs: number;
   }) => TelegramWorkspaceRetirementFenceAcquireResult;
+  acquireFenceWhenCurrent?: (
+    input: Parameters<TelegramWorkspaceAdmissionLedger["acquireRetirementFence" | "acquireThreadCleanupFence"]>[0],
+    isCurrent: () => boolean,
+  ) => Promise<TelegramWorkspaceRetirementFenceAcquireResult | undefined>;
   adoptRetirementFence: (
     expected: TelegramWorkspaceRetirementFence,
     replacement: {
@@ -647,6 +682,17 @@ function cloneLease(
   };
 }
 
+const scopedAdmissionIssuer = randomUUID();
+const scopedAdmissionId = /^admission:v2:([a-zA-Z0-9_-]{43}):([a-f0-9-]{36}):([a-f0-9-]{36}):(0|[1-9][0-9]*)$/u;
+
+function assertScopedAdmissionIssuer(operationId: string): RegExpExecArray | null {
+  const member = scopedAdmissionId.exec(operationId);
+  if (operationId.startsWith("admission:") && member?.[2] !== scopedAdmissionIssuer) {
+    authorityChanged("Telegram Workspace scoped admission issuer is not current.");
+  }
+  return member;
+}
+
 /** One pruning pass reuses liveness only for the exact process identity, never across transactions. */
 function pruneDeadLeases(
   leases: TelegramWorkspaceAdmissionLease[],
@@ -660,7 +706,9 @@ function pruneDeadLeases(
   const uniqueOwners: TelegramWorkspaceAdmissionOwner[] = [];
   const ownerIndexByKey = new Map<string, number>();
   const ownerIndexByLease: number[] = [];
-  for (const lease of leases) {
+  for (const [index, lease] of leases.entries()) {
+    // Stopping a process does not resolve a scoped invocation or identify a legacy group.
+    if (lease.operationId.startsWith("admission:")) continue;
     const key = JSON.stringify([
       lease.owner.processId,
       lease.owner.processBirthId,
@@ -671,13 +719,16 @@ function pruneDeadLeases(
       ownerIndexByKey.set(key, ownerIndex);
       uniqueOwners.push(lease.owner);
     }
-    ownerIndexByLease.push(ownerIndex);
+    ownerIndexByLease[index] = ownerIndex;
   }
   const liveness = getProcessLivenessBatch
     ? getProcessLivenessBatch(uniqueOwners)
     : uniqueOwners.map((owner) => getProcessLiveness(owner));
   return leases.filter(
-    (_lease, index) => liveness[ownerIndexByLease[index]!] !== "dead",
+    (_lease, index) => {
+      const ownerIndex = ownerIndexByLease[index];
+      return ownerIndex === undefined || liveness[ownerIndex] !== "dead";
+    },
   );
 }
 
@@ -752,6 +803,43 @@ function isConsolidatedAdmissionKey(value: unknown, profile: string): boolean {
     return false;
   }
 }
+/** An old empty section may be damaged without carrying any authority. */
+function isEmptyAdmissionSection(value: unknown): boolean {
+  return value === undefined || (isRecord(value) && value.version === TELEGRAM_WORKSPACE_ADMISSION_VERSION &&
+    Array.isArray(value.leases) && value.leases.length === 0 &&
+    Object.keys(value).every(key => key === "version" || key === "profileKey" || key === "leases"));
+}
+
+function assertConnectionLeases(leases: readonly TelegramWorkspaceAdmissionLease[]): void {
+  if (leases.some(lease => {
+    if (!lease.operationId.startsWith("admission:")) return false;
+    const member = scopedAdmissionId.exec(lease.operationId);
+    return !member || (lease.owner.processId === process.pid && member[2] !== scopedAdmissionIssuer);
+  })) authorityChanged("Telegram Workspace has unresolved scoped admission; connection left unchanged.");
+  // Another live process may be completing valid work. Its mere presence is not a startup conflict.
+  const owners = new Map(leases.map(({ owner }) => [JSON.stringify([owner.processId, owner.processBirthId]), owner]));
+  if (getTelegramProcessLivenessBatch([...owners.values()]).some(status => status !== "alive"))
+    authorityChanged("Telegram Workspace has unresolved admission from a stopped or unverified process; connection left unchanged.");
+}
+
+export function assertTelegramConnectionAdmission(
+  profiles: ReturnType<typeof readTelegramRuntimeState>["profiles"],
+  affected: { selected: string; outgoing?: string },
+  resetting = false,
+): void {
+  for (const [profile, sections] of Object.entries(profiles)) {
+    if (!resetting && profile !== affected.selected && profile !== affected.outgoing) continue;
+    const admission = sections.admission;
+    if (isEmptyAdmissionSection(admission)) continue;
+    if (resetting) authorityChanged("Telegram runtime reset would discard Workspace admission evidence.");
+    const parsed = normalizeAdmissionState(admission,
+      isRecord(admission) && typeof admission.profileKey === "string" ? admission.profileKey : "", profile);
+    if (parsed.writerProtocolMode)
+      authorityChanged("Telegram Workspace has a retained journal writer mode; connection left unchanged.");
+    assertConnectionLeases(parsed.leases);
+  }
+}
+
 /** Pure damage check for one consolidated admission section under its own stored profile key; throws when invalid. */
 export function assertTelegramConsolidatedAdmissionSection(
   value: unknown,
@@ -1138,21 +1226,18 @@ export function createTelegramWorkspaceAdmissionRuntimeBinding(
   input: {
     getProfileName: () => string | undefined;
     getBotToken: () => string | undefined;
+    getStatePath: () => string;
+    stateTransaction?: TelegramRuntimeStateTransaction;
     owner: TelegramWorkspaceAdmissionOwner;
     getNowMs?: () => number;
     getProcessLiveness?: (
       owner: TelegramWorkspaceAdmissionOwner,
     ) => TelegramProcessLiveness;
-  } & (
-    | { getPath: (profileName?: string) => string; getStatePath?: never; stateTransaction?: never }
-    | { getStatePath: () => string; getPath?: never; stateTransaction?: TelegramRuntimeStateTransaction }
-  ),
+  },
 ): TelegramWorkspaceAdmissionRuntimeBinding {
-  const { getProfileName, getBotToken, getPath, getStatePath } = input;
-  if ((getPath === undefined) === (getStatePath === undefined))
-    invalidInput(
-      "Telegram admission binding must select one storage identity.",
-    );
+  const { getProfileName, getBotToken, getStatePath } = input;
+  if (typeof getStatePath !== "function")
+    invalidInput("Telegram admission binding requires a State path resolver.");
   let current: {
     ledger: TelegramWorkspaceAdmissionLedger;
     options: TelegramWorkspaceAdmissionLedgerOptions;
@@ -1167,16 +1252,12 @@ export function createTelegramWorkspaceAdmissionRuntimeBinding(
           current = undefined;
           return undefined;
         }
-        const configuredProfileName = getProfileName();
-        const profileKey = createTelegramWorkspaceAdmissionProfileKey({
-          profileName: configuredProfileName ?? "default",
-          botToken,
-        });
+        const stateProfile = getProfileName() ?? "default";
+        const profileKey = createTelegramWorkspaceAdmissionProfileKey({ profileName: stateProfile, botToken });
         const options: TelegramWorkspaceAdmissionLedgerOptions = {
-          path: getStatePath ? getStatePath() : getPath!(configuredProfileName),
-          ...(getStatePath
-            ? { stateProfile: configuredProfileName ?? "default", stateTransaction: input.stateTransaction }
-            : {}),
+          path: getStatePath(),
+          stateProfile,
+          stateTransaction: input.stateTransaction,
           profileKey,
           owner: input.owner,
           getNowMs: input.getNowMs,
@@ -1254,6 +1335,15 @@ function normalizeTelegramWorkspaceAdmittedScopes(input: {
 }
 
 /** Appends each lease as it is acquired so a blocked or failed scope leaves earlier leases releasable. */
+// Standalone preservation adapters may lose an ACK after the minting ledger returned.
+// This witness is valid only for the original request, before the business callback.
+type PreservationAcquisitionWitness = {
+  operationId: string;
+  entries: number;
+  release?: () => void;
+};
+const preservationAcquisitionWitnesses = new WeakMap<object, PreservationAcquisitionWitness>();
+
 function acquireTelegramWorkspaceAdmittedScopes(
   input: {
     ledger: Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission">;
@@ -1262,18 +1352,35 @@ function acquireTelegramWorkspaceAdmittedScopes(
   },
   scopes: readonly TelegramWorkspaceAdmissionScope[],
   acquired: TelegramWorkspaceAdmissionLease[],
+  standalone: boolean,
 ): void {
-  for (const scope of scopes) {
-    const scopeOperationId = `admission:${createHash("sha256")
-      .update(input.operationId)
-      .update("\0")
-      .update(getTelegramWorkspaceAdmissionScopeKey(scope))
-      .digest("hex")}`;
-    const result = input.ledger.acquireAdmission({
-      operationId: scopeOperationId,
+  const group = createHash("sha256").update(input.operationId).digest("base64url");
+  const invocation = randomUUID();
+  for (const [index, scope] of scopes.entries()) {
+    const request = {
+      operationId: `admission:v2:${group}:${scopedAdmissionIssuer}:${invocation}:${index}`,
       operationKind: input.operationKind,
       scope,
-    });
+    };
+    const witness: PreservationAcquisitionWitness | undefined =
+      standalone && input.operationKind === "workspace.preserve-dead-follower" && scopes.length === 1 && scope.kind === "profile"
+        ? { operationId: request.operationId, entries: 0 }
+        : undefined;
+    if (witness) preservationAcquisitionWitnesses.set(request, witness);
+    let result: TelegramWorkspaceAdmissionAcquireResult;
+    try {
+      result = input.ledger.acquireAdmission(request);
+    } catch (error) {
+      if (witness?.entries === 1 && witness.release) {
+        try { witness.release(); }
+        catch (cleanup) {
+          throw new AggregateError([error, cleanup], "Telegram Workspace preservation acquisition cleanup failed.");
+        }
+      }
+      throw error;
+    } finally {
+      if (witness) preservationAcquisitionWitnesses.delete(request);
+    }
     if (result.kind === "blocked") {
       throw new TelegramWorkspaceAdmissionError(
         "admission-blocked",
@@ -1284,6 +1391,12 @@ function acquireTelegramWorkspaceAdmittedScopes(
     }
     acquired.push(result.lease);
   }
+}
+
+function releaseExactAdmission(ports: AdmissionPorts, lease: TelegramWorkspaceAdmissionLease): void {
+  if (!ports.releaseAdmission(lease))
+    throw new TelegramWorkspaceAdmissionError("authority-changed",
+      "Telegram Workspace admission lease disappeared before release.");
 }
 
 export function runWithTelegramWorkspaceAdmissions<T>(input: {
@@ -1303,7 +1416,7 @@ export function runWithTelegramWorkspaceAdmissions<T>(input: {
   const acquired: TelegramWorkspaceAdmissionLease[] = [];
   let outcome: { ok: true; value: T } | { ok: false; error: unknown };
   try {
-    acquireTelegramWorkspaceAdmittedScopes(input, scopes, acquired);
+    acquireTelegramWorkspaceAdmittedScopes(input, scopes, acquired, !getTelegramWorkspaceAdmissionPhase(input.ledger));
     outcome = { ok: true, value: input.operation() };
   } catch (error) {
     outcome = { ok: false, error };
@@ -1311,7 +1424,7 @@ export function runWithTelegramWorkspaceAdmissions<T>(input: {
   const releaseErrors: unknown[] = [];
   for (const lease of acquired.reverse()) {
     try {
-      input.ledger.releaseAdmission(lease);
+      releaseExactAdmission(input.ledger, lease);
     } catch (error) {
       releaseErrors.push(error);
     }
@@ -1327,52 +1440,64 @@ export function runWithTelegramWorkspaceAdmissions<T>(input: {
   return outcome.value;
 }
 
+export function getTelegramWorkspaceAdmissionPhase(ledger: AdmissionPorts & { [admissionPhase]?: AdmissionPhase }): AdmissionPhase | undefined {
+  return ledger[admissionPhase];
+}
+
 export async function runWithTelegramWorkspaceAdmissionsAsync<T>(input: {
-  ledger: Pick<
-    TelegramWorkspaceAdmissionLedger,
-    "acquireAdmission" | "releaseAdmission"
-  >;
+  ledger: AdmissionPorts & { [admissionPhase]?: AdmissionPhase; read?: TelegramWorkspaceAdmissionLedger["read"] };
+  /** Opt into delayed acquisition only with an originating request fence. */
+  assertCurrent?: () => void;
   operationId: string;
   operationKind: string;
   scopes: readonly TelegramWorkspaceAdmissionScope[];
-  operation: () => Promise<T>;
+  operation: (assertLeasesCurrent?: () => void) => Promise<T>;
   onReleaseError?: (error: unknown) => void;
 }): Promise<T> {
+  const { operationId, operationKind, ledger, operation, onReleaseError, assertCurrent } = input;
   const scopes = normalizeTelegramWorkspaceAdmittedScopes(input);
-  const releaseActiveOperation = reserveTelegramWorkspaceAdmissionOperationId(
-    input.operationId,
-  );
+  const phase: AdmissionPhase = ledger[admissionPhase] ?? (run => run(ledger));
   const acquired: TelegramWorkspaceAdmissionLease[] = [];
-  const releaseAll = (): void => {
-    for (const lease of acquired.reverse()) {
+  const failures: unknown[] = [];
+  const release = (ports: AdmissionPorts) => {
+    while (acquired.length) {
       try {
-        if (!input.ledger.releaseAdmission(lease)) {
-          throw new TelegramWorkspaceAdmissionError(
-            "authority-changed",
-            "Telegram Workspace admission lease disappeared before release.",
-          );
-        }
-      } catch (error) {
-        try {
-          input.onReleaseError?.(error);
-        } catch {
-          // Diagnostics cannot change the settled admitted operation.
-        }
-      }
+        releaseExactAdmission(ports, acquired.pop()!);
+      } catch (error) { failures.push(error); }
     }
   };
+  const finish = reserveTelegramWorkspaceAdmissionOperationId(operationId);
   try {
-    acquireTelegramWorkspaceAdmittedScopes(input, scopes, acquired);
-  } catch (error) {
-    releaseAll();
-    releaseActiveOperation();
-    throw error;
-  }
-  try {
-    return await input.operation();
+    const acquire = (ports: AdmissionPorts) => {
+      try {
+        acquireTelegramWorkspaceAdmittedScopes({ ledger: ports, operationId, operationKind }, scopes, acquired, !ledger[admissionPhase]);
+      } catch (error) {
+        release(ports);
+        throw error;
+      }
+    };
+    if (assertCurrent && ledger[admissionPhase]) {
+      const waiting = phase(ports => { assertCurrent(); acquire(ports); });
+      if (waiting) await waiting;
+    } else acquire(ledger);
+    assertCurrent?.();
+    const assertLeasesCurrent = ledger.read && (() => {
+      const retained = ledger.read!().leases;
+      if (!acquired.length || acquired.some(lease => !retained.some(value => isDeepStrictEqual(lease, value))))
+        throw new TelegramWorkspaceAdmissionError("authority-changed", "Telegram Workspace admission leases changed before entry.");
+    });
+    return await operation(assertLeasesCurrent);
   } finally {
-    releaseAll();
-    releaseActiveOperation();
+    try {
+      if (acquired.length) {
+        const waiting = phase(release);
+        if (waiting) await waiting;
+      }
+    } catch (error) { failures.push(error); }
+    finally { finish(); }
+    for (const error of failures) {
+      try { onReleaseError?.(error); } catch { /* Diagnostics cannot change the operation outcome. */ }
+    }
   }
 }
 
@@ -1417,11 +1542,29 @@ export function createTelegramWorkspaceAdmissionLedger(
     throw error;
   };
 
+  // One acquisition budget per phase. Only contention before entry can defer;
+  // no transaction or borrowed capability survives into the business operation.
+  const runPhase: AdmissionPhase = run => runTelegramRuntimeStatePhase(
+    options.stateTransaction ?? withTelegramRuntimeStateTransaction,
+    path,
+    loan => run({
+      acquireAdmission: input => acquireAdmission(input, loan),
+      releaseAdmission: lease => releaseAdmission(lease, loan),
+    }),
+    () => {
+      if (!isStorageCurrent()) authorityChanged("Telegram Workspace storage changed during admission.");
+      return true;
+    },
+  );
+
   function transact<T>(
     operation: (state: TelegramWorkspaceAdmissionState) => {
       result: T;
       changed: boolean;
     },
+    stateTransaction = options.stateTransaction,
+    singleAttempt = false,
+    protectDisconnect = false,
   ): T {
     if (stateProfile !== undefined) {
       try {
@@ -1435,7 +1578,8 @@ export function createTelegramWorkspaceAdmissionLedger(
               profileKey,
               stateProfile,
             );
-            const retained = pruneDeadLeases(
+            if (protectDisconnect) assertConnectionLeases(state.leases);
+            const retained = protectDisconnect ? state.leases : pruneDeadLeases(
               state.leases,
               getProcessLiveness,
               getProcessLivenessBatch,
@@ -1453,7 +1597,8 @@ export function createTelegramWorkspaceAdmissionLedger(
           },
           {
             isCurrent: isStorageCurrent,
-            stateTransaction: options.stateTransaction,
+            stateTransaction,
+            transactionOptions: singleAttempt ? { attempts: 1 } : undefined,
             publishRename: publication.publishRename,
             onPublicationBoundary(boundary) {
               if (boundary !== "after-rename")
@@ -1488,6 +1633,7 @@ export function createTelegramWorkspaceAdmissionLedger(
           "Telegram consolidated admission storage authority changed.",
         );
       try {
+        options.stateTransaction?.assertReady?.(path);
         const file = readTelegramRuntimeState(path);
         const value = Object.hasOwn(file.profiles, stateProfile)
           ? file.profiles[stateProfile]?.admission
@@ -1520,7 +1666,7 @@ export function createTelegramWorkspaceAdmissionLedger(
     operationId: string;
     operationKind: string;
     scope: TelegramWorkspaceAdmissionScope;
-  }): TelegramWorkspaceAdmissionAcquireResult {
+  }, loan?: TelegramRuntimeStateTransaction): TelegramWorkspaceAdmissionAcquireResult {
     validateOperationId(input.operationId);
     if (!isBoundedText(input.operationKind)) {
       invalidInput("Telegram Workspace admission operation kind is invalid.");
@@ -1528,7 +1674,22 @@ export function createTelegramWorkspaceAdmissionLedger(
     validateScope(input.scope);
     if (input.operationKind === "turn.active" && input.scope.kind !== "target")
       invalidInput("Telegram Workspace active turn requires exact target scope.");
-    return transact<TelegramWorkspaceAdmissionAcquireResult>((state) => {
+    // Dispatch and uncaptured API/recovery calls cannot defer their original
+    // decision. Captured requests already wait outside this reducer via a loan.
+    const immediate = !loan && (input.operationKind === "turn.active" ||
+      input.operationKind.startsWith("api.") || input.operationKind === "workspace.recover-stale-target");
+    const witness = preservationAcquisitionWitnesses.get(input);
+    if (witness) {
+      witness.entries++;
+      witness.release = undefined;
+    }
+    const member = assertScopedAdmissionIssuer(input.operationId);
+    const result = transact<TelegramWorkspaceAdmissionAcquireResult>((state) => {
+      if (member && state.leases.some((lease) => {
+        if (!lease.operationId.startsWith("admission:")) return false;
+        const peer = scopedAdmissionId.exec(lease.operationId);
+        return !peer || (peer[1] === member[1] && (peer[2] !== member[2] || peer[3] !== member[3]));
+      })) authorityChanged("Telegram Workspace admission has an unresolved scoped invocation.");
       const journalOperation =
         input.operationKind === "journal-write" ||
         input.operationKind.startsWith("journal.");
@@ -1606,13 +1767,24 @@ export function createTelegramWorkspaceAdmissionLedger(
         result: { kind: "acquired", lease: cloneLease(lease), resumed: false },
         changed: true,
       };
-    });
+    }, loan, immediate, input.operationKind === "workspace.disconnect-thread");
+    if (!loan && witness?.entries === 1 && result.kind === "acquired" && !result.resumed &&
+      result.lease.operationId === witness.operationId && result.lease.scope.kind === "profile" &&
+      result.lease.operationKind === "workspace.preserve-dead-follower") {
+      const exact = cloneLease(result.lease);
+      witness.release = () => {
+        if (!releaseAdmission(exact)) authorityChanged("Telegram Workspace preservation acquisition disappeared before cleanup.");
+      };
+    }
+    return result;
   }
 
   function releaseAdmission(
     expected: TelegramWorkspaceAdmissionLease,
+    loan?: TelegramRuntimeStateTransaction,
   ): boolean {
     validateExpectedLease(expected, options.profileKey);
+    assertScopedAdmissionIssuer(expected.operationId);
     if (!areOwnersEqual(expected.owner, options.owner)) {
       authorityChanged(
         "Telegram Workspace admission release requires lease owner authority.",
@@ -1631,7 +1803,7 @@ export function createTelegramWorkspaceAdmissionLedger(
       }
       state.leases.splice(index, 1);
       return { result: true, changed: true };
-    });
+    }, loan);
   }
 
   function acquireJournalWriterClosure(input: {
@@ -1732,6 +1904,7 @@ export function createTelegramWorkspaceAdmissionLedger(
           changed: true,
         };
       },
+      options.stateTransaction, true,
     );
   }
 
@@ -1759,7 +1932,7 @@ export function createTelegramWorkspaceAdmissionLedger(
         );
       delete state.fence;
       return { result: true, changed: true };
-    });
+    }, options.stateTransaction, true);
   }
 
   function installJournalWriterProtocolMode(
@@ -1835,6 +2008,7 @@ export function createTelegramWorkspaceAdmissionLedger(
           changed: true,
         };
       },
+      options.stateTransaction, true,
     );
   }
 
@@ -1915,7 +2089,7 @@ export function createTelegramWorkspaceAdmissionLedger(
         result: { kind: "acquired", lease: cloneLease(lease), resumed: false },
         changed: true,
       };
-    });
+    }, options.stateTransaction, true);
   }
 
   function acquireDestructiveFence(
@@ -1929,6 +2103,7 @@ export function createTelegramWorkspaceAdmissionLedger(
       retirementRequestedAtMs: number;
     },
     destructiveKind?: TelegramWorkspaceDeletionFenceKind,
+    loan?: TelegramRuntimeStateTransaction,
   ): TelegramWorkspaceRetirementFenceAcquireResult {
     validateOperationId(input.operationId);
     const candidate = normalizeFence(
@@ -1998,7 +2173,7 @@ export function createTelegramWorkspaceAdmissionLedger(
         },
         changed: true,
       };
-    });
+    }, loan);
   }
 
   function acquireRetirementFence(
@@ -2013,6 +2188,7 @@ export function createTelegramWorkspaceAdmissionLedger(
     input: Parameters<
       TelegramWorkspaceAdmissionLedger["acquireThreadCleanupFence"]
     >[0],
+    loan?: TelegramRuntimeStateTransaction,
   ): TelegramWorkspaceRetirementFenceAcquireResult {
     return acquireDestructiveFence(
       {
@@ -2024,8 +2200,22 @@ export function createTelegramWorkspaceAdmissionLedger(
         leaderEpoch: input.leaderEpoch,
         retirementRequestedAtMs: input.cleanupRequestedAtMs,
       },
-      "manual-thread-cleanup",
+      "manual-thread-cleanup", loan,
     );
+  }
+
+  async function acquireFenceWhenCurrent(
+    input: Parameters<NonNullable<TelegramWorkspaceAdmissionLedger["acquireFenceWhenCurrent"]>>[0],
+    isCurrent: () => boolean,
+  ) {
+    const request = structuredClone(input);
+    let result: TelegramWorkspaceRetirementFenceAcquireResult | undefined;
+    await runTelegramRuntimeStatePhase(options.stateTransaction ?? withTelegramRuntimeStateTransaction, path, loan => {
+      result = "cleanupWorkSetId" in request
+        ? acquireThreadCleanupFence(request, loan)
+        : acquireDestructiveFence(request, undefined, loan);
+    }, () => isStorageCurrent() && isCurrent());
+    return result;
   }
 
   // Exact profile/kind/owner preflight shared by owner-held fence transitions; the transaction still rechecks state.
@@ -2086,7 +2276,7 @@ export function createTelegramWorkspaceAdmissionLedger(
       }
       state.fence = adopted;
       return { result: cloneFence(adopted), changed: true };
-    });
+    }, options.stateTransaction, true);
   }
 
   function issueDeletionPermit(
@@ -2152,12 +2342,13 @@ export function createTelegramWorkspaceAdmissionLedger(
         },
         changed: true,
       };
-    });
+    }, options.stateTransaction, true);
   }
 
   function confirmRetirementAbsence(
     expected: TelegramWorkspaceRetirementFence,
     expectedKind: TelegramWorkspaceDeletionFenceKind = "pressure-retirement",
+    loan?: TelegramRuntimeStateTransaction,
   ): TelegramWorkspaceRetirementFence {
     assertOwnedFence(
       expected,
@@ -2197,12 +2388,13 @@ export function createTelegramWorkspaceAdmissionLedger(
       };
       state.fence = ready;
       return { result: cloneFence(ready), changed: true };
-    });
+    }, loan);
   }
 
   function releaseUnissuedRetirementFence(
     expected: TelegramWorkspaceRetirementFence,
     expectedKind: TelegramWorkspaceDeletionFenceKind = "pressure-retirement",
+    loan?: TelegramRuntimeStateTransaction,
   ): boolean {
     assertOwnedFence(
       expected,
@@ -2227,13 +2419,14 @@ export function createTelegramWorkspaceAdmissionLedger(
       }
       delete state.fence;
       return { result: true, changed: true };
-    });
+    }, loan);
   }
 
   function completeDestructiveFence(
     expected: TelegramWorkspaceRetirementFence,
     expectedKind: TelegramWorkspaceDeletionFenceKind,
     requiredPhase: "commit-ready" | "deletion-rejected" | "deletion-issued",
+    loan?: TelegramRuntimeStateTransaction,
   ): boolean {
     assertOwnedFence(
       expected,
@@ -2258,7 +2451,7 @@ export function createTelegramWorkspaceAdmissionLedger(
       }
       delete state.fence;
       return { result: true, changed: true };
-    });
+    }, loan);
   }
 
   function confirmRetirementRejection(
@@ -2305,21 +2498,18 @@ export function createTelegramWorkspaceAdmissionLedger(
     });
   }
 
-  function completeRetirementFence(
-    expected: TelegramWorkspaceRetirementFence,
-    expectedKind: TelegramWorkspaceDeletionFenceKind = "pressure-retirement",
-  ) {
-    return completeDestructiveFence(expected, expectedKind, "commit-ready");
-  }
-  function completeRejectedRetirementFence(
-    expected: TelegramWorkspaceRetirementFence,
-  ) {
-    return completeDestructiveFence(
-      expected,
-      "pressure-retirement",
-      "deletion-rejected",
-    );
-  }
+  const settlementPorts = (loan?: TelegramRuntimeStateTransaction): FenceSettlement => ({
+    confirmThreadCleanupAbsence: fence => confirmRetirementAbsence(fence, "manual-thread-cleanup", loan),
+    releaseUnissuedThreadCleanupFence: fence => releaseUnissuedRetirementFence(fence, "manual-thread-cleanup", loan),
+    completeThreadCleanupFence: fence => completeDestructiveFence(fence, "manual-thread-cleanup", "commit-ready", loan),
+    releaseUnissuedRetirementFence: fence => releaseUnissuedRetirementFence(fence, "pressure-retirement", loan),
+    completeReleasedSlot: fence => completeDestructiveFence(fence, "pressure-retirement", "deletion-issued", loan),
+    completeRetirementFence: fence => completeDestructiveFence(fence, "pressure-retirement", "commit-ready", loan),
+    completeRejectedRetirementFence: fence => completeDestructiveFence(fence, "pressure-retirement", "deletion-rejected", loan),
+  });
+  const settlementPhase: NonNullable<TelegramWorkspaceAdmissionLedger["settlementPhase"]> = (isCurrent, apply) =>
+    runTelegramRuntimeStatePhase(options.stateTransaction ?? withTelegramRuntimeStateTransaction, path,
+      loan => apply(settlementPorts(loan)), () => isStorageCurrent() && isCurrent());
 
   function adoptThreadCleanupFence(
     expected: TelegramWorkspaceRetirementFence,
@@ -2335,21 +2525,6 @@ export function createTelegramWorkspaceAdmissionLedger(
   ) {
     return issueDeletionPermit(expected, "manual-thread-cleanup");
   }
-  function confirmThreadCleanupAbsence(
-    expected: TelegramWorkspaceRetirementFence,
-  ) {
-    return confirmRetirementAbsence(expected, "manual-thread-cleanup");
-  }
-  function releaseUnissuedThreadCleanupFence(
-    expected: TelegramWorkspaceRetirementFence,
-  ) {
-    return releaseUnissuedRetirementFence(expected, "manual-thread-cleanup");
-  }
-  function completeThreadCleanupFence(
-    expected: TelegramWorkspaceRetirementFence,
-  ) {
-    return completeRetirementFence(expected, "manual-thread-cleanup");
-  }
 
   return {
     getProfileKey: () =>
@@ -2364,8 +2539,9 @@ export function createTelegramWorkspaceAdmissionLedger(
         : [];
     },
     read,
-    acquireAdmission,
-    releaseAdmission,
+    ...(stateProfile === undefined ? {} : { [admissionPhase]: runPhase }),
+    acquireAdmission: input => acquireAdmission(input),
+    releaseAdmission: lease => releaseAdmission(lease),
     acquireActiveTurn(target) {
       const admission = acquireAdmission({
         operationId: createTelegramWorkspaceAdmissionOperationId(),
@@ -2373,13 +2549,21 @@ export function createTelegramWorkspaceAdmissionLedger(
         scope: { kind: "target", target },
       });
       if (admission.kind === "blocked") return admission;
-      let released = false;
+      // The exact acquired lease outlives registration and publication. Only
+      // pre-entry contention may wait; never reissue an uncertain removal.
+      let issued = false, pending: void | Promise<void>;
       return {
         kind: "acquired",
         release() {
-          if (released) return;
-          releaseAdmission(admission.lease);
-          released = true;
+          if (issued) return pending;
+          if (stateProfile === undefined) {
+            releaseAdmission(admission.lease);
+            issued = true;
+            return;
+          }
+          issued = true;
+          pending = runPhase(ports => releaseExactAdmission(ports, admission.lease));
+          return pending;
         },
       };
     },
@@ -2396,20 +2580,14 @@ export function createTelegramWorkspaceAdmissionLedger(
     installJournalWriterProtocolMode,
     acquireJournalWriterAdmission,
     acquireRetirementFence,
-    acquireThreadCleanupFence,
+    acquireThreadCleanupFence: input => acquireThreadCleanupFence(input),
+    ...(stateProfile === undefined ? {} : { acquireFenceWhenCurrent, settlementPhase }),
     adoptRetirementFence,
     adoptThreadCleanupFence,
     issueDeletionPermit,
     issueThreadCleanupDeletionPermit,
-    confirmRetirementAbsence,
-    confirmThreadCleanupAbsence,
+    confirmRetirementAbsence: expected => confirmRetirementAbsence(expected),
     confirmRetirementRejection,
-    completeRejectedRetirementFence,
-    releaseUnissuedRetirementFence,
-    releaseUnissuedThreadCleanupFence,
-    completeReleasedSlot: expected =>
-      completeDestructiveFence(expected, "pressure-retirement", "deletion-issued"),
-    completeRetirementFence,
-    completeThreadCleanupFence,
+    ...settlementPorts(),
   };
 }

@@ -8,11 +8,31 @@ type ProbeScope = {
     recoveryKey: string;
     current: () => boolean;
     clearanceRevision?: () => number | undefined;
-    completeEmptyProbe?: (stop: TelegramPollingLowCursorStop, revision: number, current: () => boolean) => void;
+    withEmptyProbe?: (run: (journal: EmptyProbeJournal) => Promise<boolean>) => Promise<boolean>;
+};
+type EmptyProbeJournal = {
+    current: () => boolean;
+    readCursorSource: () => PollingSnapshot & {
+        revision?: number;
+        entries: readonly unknown[];
+        sourceCompletions?: readonly unknown[];
+        operatorDispositions?: readonly unknown[];
+    };
+    readLowCursorStop: () => TelegramPollingLowCursorStop | undefined;
+    completeEmptyProbe: (stop: TelegramPollingLowCursorStop, revision: number, current: () => boolean) => void;
 };
 type PollingDigest = {
     updateId: number;
     sourceSha256: string;
+};
+type DisjointCutover = ProbeScope & {
+    revision: number;
+    previous: PollingDigest[];
+    offset: undefined;
+};
+type PollingBootstrap = {
+    assertBootstrap: (cursor: number | undefined) => void;
+    bootstrap: (cursor: number | undefined) => Promise<void>;
 };
 type PollingSnapshot = {
     acceptedThroughUpdateId?: number;
@@ -117,7 +137,7 @@ export interface TelegramPollingAdmissionRuntime<TContext> {
 }
 export declare function createTelegramPollingAdmissionRuntime<TContext>(deps: {
     polling: TelegramPollingController<TContext>;
-    prepareStart?: () => MaybePromise<void>;
+    prepareStart?: (isCurrent: () => boolean, isPending: () => boolean) => MaybePromise<void>;
     canStart?: (ctx: TContext) => boolean;
     validateStart?: () => void;
     worker: {
@@ -134,18 +154,27 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUp
     filterEphemeralUpdates?: (updates: readonly TUpdate[]) => readonly TUpdate[];
     prepareUpdateBatch?: (updates: readonly TUpdate[]) => void;
     journal: {
-        appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, pollingBatch?: PollingDigest[], cutover?: ProbeScope & {
-            revision: number;
-            previous: PollingDigest[];
-            offset: undefined;
-        }) => {
+        appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, pollingBatch?: PollingDigest[], cutover?: DisjointCutover) => {
             nonExcludedUpdateIds: readonly number[];
+        };
+        capturePollingAppend?: (current: () => boolean) => PollingBootstrap & {
+            current: () => boolean;
+            append: (updates: readonly TUpdate[], polling: {
+                expectedCursor: number | undefined;
+                cursor: number;
+                evidence?: PollingDigest[];
+                cutover?: DisjointCutover;
+                preventRetry: () => void;
+                prepare: (result: {
+                    nonExcludedUpdateIds: readonly number[];
+                }) => void;
+            }) => Promise<void>;
         };
         getPollingSnapshot?: () => PollingSnapshot;
         getAcceptedThroughUpdateId: () => number | undefined;
         readLowCursorStop: () => TelegramPollingLowCursorStop | undefined;
         recordLowCursorStop: (input: TelegramPollingLowCursorStopInput) => TelegramPollingLowCursorStop;
-        prepareCursorCutover?: () => MaybePromise<void>;
+        prepareCursorCutover?: (isCurrent: () => boolean, isPending: () => boolean) => MaybePromise<void>;
         getEntryCount: () => number;
         signalWorker: () => void;
         getBootstrapEntryCount: () => number;
@@ -371,7 +400,7 @@ export interface TelegramPollingLowCursorStopInput extends TelegramPollingLowCur
     /** Caller proves the exact current polling owner still holds authority through publication. */
     isCurrent: () => boolean;
 }
-export type TelegramPollingLowCursorStopFailureReason = "existing-stop" | "unreadable-stop-evidence" | "record-failed";
+export type TelegramPollingLowCursorStopFailureReason = "existing-stop" | "unreadable-stop-evidence" | "unconfirmed-reopen" | "record-failed";
 /** Terminal low-cursor stop refusal; the underlying journal or regression error stays available as `cause`. */
 export declare class TelegramPollingLowCursorStopError extends Error {
     readonly reason: TelegramPollingLowCursorStopFailureReason;
@@ -396,7 +425,8 @@ export interface TelegramPollingCursorCutoverDeps {
         }[];
     };
     publishJournalCursor: (acceptedThroughUpdateId: number) => MaybePromise<void>;
-    removeLegacyCursor: () => MaybePromise<void>;
+    removeLegacyCursor: (confirm: () => void) => MaybePromise<void>;
+    assertCurrent?: () => void;
 }
 /** Transfer one legacy config cursor into journal authority before deleting it. */
 export declare function cutOverTelegramPollingCursor(deps: TelegramPollingCursorCutoverDeps): Promise<void>;
@@ -424,14 +454,18 @@ export interface TelegramPollingFirstObservation<TUpdate extends TelegramUpdate>
 /** Bot API, journal and progress ports shared by one poll loop and its restartable runner. */
 export interface TelegramPollLoopTransportPorts<TUpdate extends TelegramUpdate> extends TelegramRuntimeEventRecorderPort {
     deleteWebhook: (signal: AbortSignal) => Promise<unknown>;
-    getUpdates: (body: Record<string, unknown>, signal: AbortSignal) => Promise<TUpdate[]>;
+    getUpdates: (body: Record<string, unknown>, signal: AbortSignal, assertAuthority?: () => void) => Promise<TUpdate[]>;
     getUpdatesRequestBudgetMs?: (body: Record<string, unknown>) => number;
     /** @internal Opt-in, synchronous and fail-closed; runs before response/cursor/phase/append callbacks. No scope may escape. */
     onFirstUpdateBatch?: (scope: Readonly<TelegramPollingFirstObservation<TUpdate>>) => void;
     appendUpdateBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, evidence?: PollingDigest[]) => MaybePromise<unknown>;
+    capturePollingAdmission?: (current: () => boolean) => PollingBootstrap & {
+        current: () => boolean;
+        append: (updates: readonly TUpdate[], cursor: number, expectedCursor: number | undefined, evidence: PollingDigest[] | undefined, preventRetry: () => void, cutover?: DisjointCutover) => Promise<void>;
+    };
     getPollingSnapshot?: () => PollingSnapshot;
     captureProbeScope?: () => ProbeScope | undefined;
-    /** Synchronous exact-owner CAS, unavailable without independent custody clearance. */
+    /** Clearance is revalidated after State admission, before the synchronous journal CAS. */
     admitDisjointProbe?: (input: {
         scope?: ProbeScope;
         updates: readonly TUpdate[];
@@ -439,7 +473,8 @@ export interface TelegramPollLoopTransportPorts<TUpdate extends TelegramUpdate> 
         received: PollingDigest[];
         offset: undefined;
         isCurrent: () => boolean;
-    }) => boolean;
+        publish?: (cutover: DisjointCutover, received: PollingDigest[]) => Promise<void>;
+    }) => MaybePromise<boolean>;
     getAcceptedThroughUpdateId?: () => number | undefined;
     /** Strict write-once stop evidence for this source scope; unreadable evidence stops polling. */
     readLowCursorStop?: () => TelegramPollingLowCursorStop | undefined;

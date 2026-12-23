@@ -288,23 +288,54 @@ export function createTelegramSessionDrainObserver(deps) {
         }
     };
 }
-export function createTelegramSessionGenerationFence(store, hooks) {
-    return {
+export function createTelegramSessionGenerationFence(store, services, prepareStorage, handoff) {
+    let preparing;
+    const fence = (hooks) => ({
         async onSessionStart(event, ctx) {
             const generation = store.set(ctx);
-            await hooks.onSessionStart(event, ctx);
+            handoff?.beginHandoffSession?.(generation);
             if (!store.isCurrent(ctx, generation))
                 return;
+            if (prepareStorage) {
+                preparing = generation;
+                try {
+                    await prepareStorage();
+                }
+                catch (error) {
+                    if (!store.isCurrent(ctx, generation))
+                        return;
+                    store.clear(ctx);
+                    throw error;
+                }
+                finally {
+                    if (preparing === generation)
+                        preparing = undefined;
+                }
+                if (!store.isCurrent(ctx, generation))
+                    return;
+            }
+            await hooks.onSessionStart(event, ctx);
         },
         async onSessionShutdown(event, ctx) {
             const generation = store.getGeneration();
             if (!store.isCurrent(ctx, generation))
                 return;
-            await hooks.onSessionShutdown(event, ctx);
+            // An interrupted preparation has not started any storage-backed services.
+            if (preparing !== generation) {
+                // The Pi surface can await diagnostics and button publication before service teardown.
+                handoff?.sealHandoffSession?.(generation);
+                if (!store.isCurrent(ctx, generation))
+                    return;
+                await hooks.onSessionShutdown(event, ctx);
+            }
             if (store.isCurrent(ctx, generation))
                 store.clear(ctx);
         },
-    };
+    });
+    // Storage-backed bindings must start and stop inside the same generation as the services.
+    return prepareStorage || handoff?.sealHandoffSession
+        ? { ...fence(services), bindSessionSurface: wrap => fence(wrap(services)) }
+        : fence(services);
 }
 export function createTelegramBridgeSessionLifecycleDeps(ports) {
     return {
@@ -312,6 +343,7 @@ export function createTelegramBridgeSessionLifecycleDeps(ports) {
         queue: ports.queue,
         follower: ports.follower,
         services: {
+            prepareStorage: ports.services.prepareStorage,
             resumeGroupedInput(ctx) {
                 ports.services.mediaGroup.resume(ctx);
                 ports.services.textGroup.resume(ctx);
@@ -424,7 +456,7 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
             await queueLifecycle(ctx, generation, { preserveTarget }).onSessionShutdown(event, ctx);
             if (!isCurrent())
                 return;
-            await deps.services.inboundWorker.onSessionShutdown();
+            await deps.services.inboundWorker.onSessionShutdown(generation);
             if (!isCurrent())
                 return;
             try {
@@ -437,7 +469,7 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
             }
         },
     };
-    return createTelegramSessionGenerationFence(deps.contextStore, servicesLifecycle);
+    return createTelegramSessionGenerationFence(deps.contextStore, servicesLifecycle, deps.services.prepareStorage, deps.services.inboundWorker);
 }
 function unrefTelegramLifecycleTimer(timer) {
     if (!timer || typeof timer !== "object")
@@ -683,6 +715,8 @@ export function registerTelegramLifecycleHooks(pi, deps) {
     // preserve ordered system prompt blocks through the same public hook.
     const registerBeforeAgentStart = pi.on.bind(pi);
     registerBeforeAgentStart("before_agent_start", async (event, ctx) => {
+        if (!isActive(ctx))
+            return;
         return deps.onBeforeAgentStart(event, ctx);
     });
     pi.on("model_select", async (event, ctx) => {
