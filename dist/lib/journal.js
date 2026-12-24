@@ -2837,64 +2837,74 @@ const SESSION_DIRECTORY_STATUS_REPORT_LIMIT = 12;
 /** Local status only: inspect directory metadata without opening journals or taking a writer lock. */
 export function inspectTelegramSessionDirectoryPermissions(directory) {
     const uid = process.getuid?.();
-    if (uid === undefined || !isAbsolute(directory) || resolve(directory) !== directory)
+    if (uid === undefined)
         return undefined;
+    if (!isAbsolute(directory) || resolve(directory) !== directory)
+        return undefined;
+    const owner = BigInt(uid);
     const sessions = join(directory, "sessions");
     const directories = [];
+    const unverified = { directories: [], incomplete: true };
     let incomplete = false;
-    const check = (stat, path) => {
-        if (!stat.isDirectory() || stat.uid !== BigInt(uid)) {
+    const recordPermissions = (stat, path) => {
+        if (!stat?.isDirectory() || stat.uid !== owner) {
             incomplete = true;
+            return;
         }
-        else if (!isTelegramOwnerControlled(stat)) {
-            if (directories.length >= SESSION_DIRECTORY_STATUS_REPORT_LIMIT)
-                incomplete = true;
-            else
-                directories.push({ path, mode: `0${(stat.mode & 4095n).toString(8)}` });
+        if (isTelegramOwnerControlled(stat))
+            return;
+        if (directories.length >= SESSION_DIRECTORY_STATUS_REPORT_LIMIT) {
+            incomplete = true;
+            return;
         }
+        directories.push({ path, mode: `0${(stat.mode & 4095n).toString(8)}` });
     };
     try {
         const parent = lstatSync(sessions, { bigint: true, throwIfNoEntry: false });
         if (!parent)
             return undefined;
-        if (!parent.isDirectory() || parent.uid !== BigInt(uid) || realpathSync(sessions) !== sessions)
-            return { directories: [], incomplete: true };
-        check(parent, "sessions");
+        if (!parent.isDirectory() || parent.uid !== owner)
+            return unverified;
+        if (realpathSync(sessions) !== sessions)
+            return unverified;
+        recordPermissions(parent, "sessions");
         const handle = opendirSync(sessions);
         try {
-            for (let scanned = 0; scanned <= SESSION_DIRECTORY_STATUS_SCAN_LIMIT; scanned++) {
+            let scanned = 0;
+            for (; scanned < SESSION_DIRECTORY_STATUS_SCAN_LIMIT; scanned++) {
                 const entry = handle.readSync();
                 if (!entry)
                     break;
-                if (scanned === SESSION_DIRECTORY_STATUS_SCAN_LIMIT) {
-                    incomplete = true;
-                    break;
-                }
                 if (decodeTelegramSessionDirectoryName(entry.name) === undefined) {
                     incomplete = true;
                     continue;
                 }
                 const child = lstatSync(join(sessions, entry.name), { bigint: true, throwIfNoEntry: false });
-                if (child)
-                    check(child, `sessions/${entry.name}`);
-                else
-                    incomplete = true;
+                recordPermissions(child, `sessions/${entry.name}`);
             }
+            // A lookahead distinguishes an exact-size directory from a truncated scan.
+            if (scanned === SESSION_DIRECTORY_STATUS_SCAN_LIMIT && handle.readSync())
+                incomplete = true;
         }
         finally {
             handle.closeSync();
         }
         // Do not display observations from a replaced namespace.
         const current = lstatSync(sessions, { bigint: true });
-        if (current.dev !== parent.dev || current.ino !== parent.ino ||
-            current.ctimeNs !== parent.ctimeNs || realpathSync(sessions) !== sessions)
-            return { directories: [], incomplete: true };
+        if (current.dev !== parent.dev || current.ino !== parent.ino)
+            return unverified;
+        if (current.ctimeNs !== parent.ctimeNs)
+            return unverified;
+        if (realpathSync(sessions) !== sessions)
+            return unverified;
     }
     catch {
-        return { directories: [], incomplete: true };
+        return unverified;
     }
+    if (directories.length === 0 && !incomplete)
+        return undefined;
     directories.sort((a, b) => a.path.localeCompare(b.path));
-    return directories.length || incomplete ? { directories, incomplete } : undefined;
+    return { directories, incomplete };
 }
 function writeJournalFile(path, serialized, onPublicationBoundary, target = path) {
     const staging = dirname(path), destination = dirname(target);

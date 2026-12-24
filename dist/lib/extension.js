@@ -619,7 +619,9 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         getInboundWorkerState() {
             return updateAdmissionRuntimeBinding.getActive()?.getState();
         },
-        inspectJournalDirectoryPermissions: () => Journal.inspectTelegramSessionDirectoryPermissions(Paths.resolveTelegramTempDir()),
+        inspectJournalDirectoryPermissions() {
+            return Journal.inspectTelegramSessionDirectoryPermissions(Paths.resolveTelegramTempDir());
+        },
         getAcceptedThroughUpdateId() {
             try {
                 return Journal.withTelegramResolvedUpdateJournalReference({

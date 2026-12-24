@@ -4,8 +4,13 @@
  * Owns status summaries, redacted diagnostics, projection lifecycle and compact connection-failure copy
  * Excludes canonical state, transport admission and filesystem policy
  */
-import type { inspectTelegramSessionDirectoryPermissions } from "./journal.ts";
-type JournalDirectoryPermissions = ReturnType<typeof inspectTelegramSessionDirectoryPermissions>;
+interface JournalDirectoryPermissions {
+    directories: readonly {
+        path: string;
+        mode: string;
+    }[];
+    incomplete: boolean;
+}
 /** UI copy is allowlisted; raw exception text belongs only in redacted diagnostics. */
 export declare function formatTelegramConnectionFailure(error: unknown): string;
 export type TelegramStatusQueueLane = "control" | "steer" | "priority" | "default";
@@ -302,7 +307,7 @@ export interface TelegramStatusRuntimeDeps<TContext extends TelegramStatusRuntim
     getStatusBarState: (ctx: TContext, error?: string) => TelegramStatusBarState;
     getBridgeStatusLineState: () => TelegramBridgeStatusLineState;
     getAcceptedThroughUpdateId?: () => number | undefined;
-    inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions;
+    inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions | undefined;
 }
 export interface TelegramBridgeStatusConfig {
     botToken?: string;
@@ -338,7 +343,7 @@ export interface TelegramBridgeStatusRuntimeDeps<TQueueItem extends {
     getPollingState?: () => TelegramBridgePollingState;
     getInboundWorkerState?: () => TelegramBridgeInboundWorkerState | undefined;
     getAcceptedThroughUpdateId?: () => number | undefined;
-    inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions;
+    inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions | undefined;
     getActiveSourceMessageIds: () => number[] | undefined;
     hasActiveTurn: () => boolean;
     hasDispatchPending: () => boolean;

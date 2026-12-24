@@ -769,8 +769,9 @@ export default function (
     getInboundWorkerState() {
       return updateAdmissionRuntimeBinding.getActive()?.getState();
     },
-    inspectJournalDirectoryPermissions: () =>
-      Journal.inspectTelegramSessionDirectoryPermissions(Paths.resolveTelegramTempDir()),
+    inspectJournalDirectoryPermissions() {
+      return Journal.inspectTelegramSessionDirectoryPermissions(Paths.resolveTelegramTempDir());
+    },
     getAcceptedThroughUpdateId() {
       try {
         return Journal.withTelegramResolvedUpdateJournalReference({

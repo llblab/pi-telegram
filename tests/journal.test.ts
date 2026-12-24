@@ -17,6 +17,7 @@ import {
   readlink,
   realpath,
   rm,
+  rmdir,
   stat,
   symlink,
   writeFile,
@@ -7975,7 +7976,7 @@ test("Production session namespace preserves recorded low-cursor stop evidence",
   } finally { await rm(agentDir, { recursive: true, force: true }); }
 });
 
-test("Session directory permission inspection reports only owner-matched group/other-writable directories by agent-relative path", async () => {
+test("Session directory permission inspection reports unsafe directories by bridge-relative path", async () => {
   const base = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-dir-perms-")));
   try {
     const sessions = join(base, "sessions");
@@ -7985,6 +7986,10 @@ test("Session directory permission inspection reports only owner-matched group/o
     await chmod(join(sessions, "aaaaaaaa-session"), 0o775);
     await chmod(join(sessions, "bbbbbbbb-session"), 0o700);
     await mkdir(join(sessions, "Zbad"));
+    if (typeof process.getuid !== "function") {
+      assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined);
+      return;
+    }
 
     const report = inspectTelegramSessionDirectoryPermissions(base);
     assert.ok(report, "an unsafe directory must produce a report");
@@ -8008,6 +8013,41 @@ test("Session directory permission inspection reports only owner-matched group/o
   } finally { await rm(base, { recursive: true, force: true }); }
 });
 
+test("Session directory permission inspection bounds the scan and the report separately", async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-dir-perms-limit-")));
+  try {
+    const sessions = join(base, "sessions");
+    await mkdir(sessions, { mode: 0o700 });
+    if (typeof process.getuid !== "function") {
+      assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined);
+      return;
+    }
+
+    for (let index = 0; index < 256; index++) {
+      await mkdir(join(sessions, `session-${index}`), { mode: 0o700 });
+    }
+    assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined, "exactly 256 safe entries is complete");
+    const extra = join(sessions, "session-extra");
+    await mkdir(extra, { mode: 0o700 });
+    assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), { directories: [], incomplete: true });
+    await rmdir(extra);
+
+    await chmod(sessions, 0o775);
+    for (let index = 0; index < 11; index++) await chmod(join(sessions, `session-${index}`), 0o777);
+    const complete = inspectTelegramSessionDirectoryPermissions(base);
+    assert.ok(complete);
+    assert.equal(complete.directories.length, 12);
+    assert.equal(complete.incomplete, false);
+    assert.ok(complete.directories.some(({ path, mode }) => path === "sessions" && mode === "0775"));
+
+    await chmod(join(sessions, "session-11"), 0o777);
+    const limited = inspectTelegramSessionDirectoryPermissions(base);
+    assert.ok(limited);
+    assert.equal(limited.directories.length, 12);
+    assert.equal(limited.incomplete, true);
+  } finally { await rm(base, { recursive: true, force: true }); }
+});
+
 test("Session directory permission inspection skips POSIX mode checks when the OS exposes no user id", async () => {
   const base = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-dir-perms-win-")));
   try {
@@ -8017,6 +8057,10 @@ test("Session directory permission inspection skips POSIX mode checks when the O
     await chmod(join(sessions, "aaaaaaaa-session"), 0o777);
 
     const original = process.getuid;
+    if (!original) {
+      assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined);
+      return;
+    }
     try {
       Object.defineProperty(process, "getuid", { value: undefined, configurable: true });
       assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined,

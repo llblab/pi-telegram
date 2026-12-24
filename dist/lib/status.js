@@ -50,11 +50,12 @@ export function formatTelegramConnectionFailure(error) {
         return "Telegram network unavailable. Retry /telegram-connect.";
     }
     // Follower registration can wrap the leader's refusal in a longer message.
-    const rotationBlock = /\bTelegram Workspace slots A-Z are unavailable; rotation blocked \((protection-changed|protected-capacity)\)\./u.exec(message)?.[1];
-    if (rotationBlock === "protection-changed")
+    if (message.includes("Telegram Workspace slots A-Z are unavailable; rotation blocked (protection-changed).")) {
         return "Telegram slot retirement could not pass protection checks. Check /telegram-status full.";
-    if (rotationBlock === "protected-capacity")
+    }
+    if (message.includes("Telegram Workspace slots A-Z are unavailable; rotation blocked (protected-capacity).")) {
         return "No Telegram slot is eligible for rotation. Check /telegram-status --debug.";
+    }
     if (/Workspace slots?.*(?:unavailable|exhausted)|no free.*slot/i.test(message)) {
         return "No Telegram slot available. Check /telegram-status --debug.";
     }
@@ -289,7 +290,10 @@ export function createTelegramStatusRuntime(deps) {
             const detailed = deps.getAcceptedThroughUpdateId
                 ? { ...state, lastUpdateId: deps.getAcceptedThroughUpdateId() }
                 : state;
-            return buildTelegramBridgeStatusLines(detailed, options, options.localTui ? deps.inspectJournalDirectoryPermissions?.() : undefined);
+            if (!options.localTui)
+                return buildTelegramBridgeStatusLines(detailed, options);
+            const permissions = deps.inspectJournalDirectoryPermissions?.();
+            return buildTelegramBridgeStatusLines(detailed, options, permissions);
         },
         getStatusState: deps.getBridgeStatusLineState,
     };
