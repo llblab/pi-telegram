@@ -4566,6 +4566,57 @@ function observeJournalPublicationDirectory(destination: string): BigIntStats {
   return view;
 }
 
+const SESSION_DIRECTORY_STATUS_SCAN_LIMIT = 256;
+const SESSION_DIRECTORY_STATUS_REPORT_LIMIT = 12;
+
+/** Local status only: inspect directory metadata without opening journals or taking a writer lock. */
+export function inspectTelegramSessionDirectoryPermissions(directory: string): {
+  directories: { path: string; mode: string }[];
+  incomplete: boolean;
+} | undefined {
+  const uid = process.getuid?.();
+  if (uid === undefined || !isAbsolute(directory) || resolve(directory) !== directory) return undefined;
+  const sessions = join(directory, "sessions");
+  const directories: { path: string; mode: string }[] = [];
+  let incomplete = false;
+  const check = (stat: BigIntStats, path: string) => {
+    if (!stat.isDirectory() || stat.uid !== BigInt(uid)) {
+      incomplete = true;
+    } else if (!isTelegramOwnerControlled(stat)) {
+      if (directories.length >= SESSION_DIRECTORY_STATUS_REPORT_LIMIT) incomplete = true;
+      else directories.push({ path, mode: `0${(stat.mode & 0o7777n).toString(8)}` });
+    }
+  };
+  try {
+    const parent = lstatSync(sessions, { bigint: true, throwIfNoEntry: false });
+    if (!parent) return undefined;
+    if (!parent.isDirectory() || parent.uid !== BigInt(uid) || realpathSync(sessions) !== sessions)
+      return { directories: [], incomplete: true };
+    check(parent, "sessions");
+    const handle = opendirSync(sessions);
+    try {
+      for (let scanned = 0; scanned <= SESSION_DIRECTORY_STATUS_SCAN_LIMIT; scanned++) {
+        const entry = handle.readSync();
+        if (!entry) break;
+        if (scanned === SESSION_DIRECTORY_STATUS_SCAN_LIMIT) { incomplete = true; break; }
+        if (decodeTelegramSessionDirectoryName(entry.name) === undefined) { incomplete = true; continue; }
+        const child = lstatSync(join(sessions, entry.name), { bigint: true, throwIfNoEntry: false });
+        if (child) check(child, `sessions/${entry.name}`);
+        else incomplete = true;
+      }
+    } finally { handle.closeSync(); }
+    // Do not display observations from a replaced namespace.
+    const current = lstatSync(sessions, { bigint: true });
+    if (current.dev !== parent.dev || current.ino !== parent.ino ||
+        current.ctimeNs !== parent.ctimeNs || realpathSync(sessions) !== sessions)
+      return { directories: [], incomplete: true };
+  } catch {
+    return { directories: [], incomplete: true };
+  }
+  directories.sort((a, b) => a.path.localeCompare(b.path));
+  return directories.length || incomplete ? { directories, incomplete } : undefined;
+}
+
 function writeJournalFile(
   path: string,
   serialized: string,

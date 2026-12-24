@@ -49,6 +49,12 @@ export function formatTelegramConnectionFailure(error) {
     if (networkCode || /network unavailable|fetch failed/i.test(message)) {
         return "Telegram network unavailable. Retry /telegram-connect.";
     }
+    // Follower registration can wrap the leader's refusal in a longer message.
+    const rotationBlock = /\bTelegram Workspace slots A-Z are unavailable; rotation blocked \((protection-changed|protected-capacity)\)\./u.exec(message)?.[1];
+    if (rotationBlock === "protection-changed")
+        return "Telegram slot retirement could not pass protection checks. Check /telegram-status full.";
+    if (rotationBlock === "protected-capacity")
+        return "No Telegram slot is eligible for rotation. Check /telegram-status --debug.";
     if (/Workspace slots?.*(?:unavailable|exhausted)|no free.*slot/i.test(message)) {
         return "No Telegram slot available. Check /telegram-status --debug.";
     }
@@ -278,11 +284,12 @@ export function createTelegramStatusRuntime(deps) {
         },
         getStatusLines(options) {
             const state = deps.getBridgeStatusLineState();
-            if (!options?.verbose || !deps.getAcceptedThroughUpdateId)
+            if (!options?.verbose)
                 return buildTelegramBridgeStatusLines(state, options);
-            return buildTelegramBridgeStatusLines({
-                ...state, lastUpdateId: deps.getAcceptedThroughUpdateId(),
-            }, options);
+            const detailed = deps.getAcceptedThroughUpdateId
+                ? { ...state, lastUpdateId: deps.getAcceptedThroughUpdateId() }
+                : state;
+            return buildTelegramBridgeStatusLines(detailed, options, options.localTui ? deps.inspectJournalDirectoryPermissions?.() : undefined);
         },
         getStatusState: deps.getBridgeStatusLineState,
     };
@@ -291,6 +298,7 @@ export function createTelegramBridgeStatusRuntime(deps) {
     return createTelegramStatusRuntime({
         statusKey: deps.statusKey,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
+        inspectJournalDirectoryPermissions: deps.inspectJournalDirectoryPermissions,
         getStatusBarState: (_ctx, error) => {
             const config = deps.getConfig();
             const queuedItems = deps.getQueuedItems();
@@ -756,7 +764,7 @@ function threadReport(state, full) {
         }),
     };
 }
-export function buildTelegramBridgeStatusLines(state, options = {}) {
+export function buildTelegramBridgeStatusLines(state, options = {}, journalDirectoryPermissions) {
     const full = !!options.verbose;
     const { polling, inboundWorker, localBus, threadReconciliation: reconciliation } = state;
     const now = state.busNowMs ?? Date.now();
@@ -814,6 +822,13 @@ export function buildTelegramBridgeStatusLines(state, options = {}) {
             state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/runtime/state.json",
             logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl",
             full: full ? undefined : "/telegram-status full",
+            journal_directory_permissions: full && options.localTui && journalDirectoryPermissions ? {
+                unsafe_directories: journalDirectoryPermissions.directories,
+                incomplete: journalDirectoryPermissions.incomplete,
+                action: journalDirectoryPermissions.directories.length
+                    ? "Check directory ownership and access; remove group or other write access before reconnecting."
+                    : "Directory scan incomplete; no permission diagnosis was made.",
+            } : undefined,
         },
         events: full ? eventReport(state.recentRuntimeEvents) : undefined,
     });

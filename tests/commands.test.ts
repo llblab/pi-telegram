@@ -957,7 +957,9 @@ test("Command helpers register pi setup and status commands", async () => {
     promptForConfig: async () => {
       events.push("setup");
     },
-    getStatusLines: options => [options?.verbose ? "view: full" : "view: summary"],
+    getStatusLines: options => [options?.verbose
+      ? options.localTui ? "view: local full" : "view: full"
+      : "view: summary"],
     reloadConfig: async () => {
       events.push("reload");
     },
@@ -1006,7 +1008,7 @@ test("Command helpers register pi setup and status commands", async () => {
   await status.handler("full", { ...ctx, mode: "tui", hasUI: true,
     ui: { ...ctx.ui, theme: { fg: (key: string, value: string) => key + ":" + value } },
   } as typeof ctx);
-  assert.equal(notifications.at(-1), "dim:view: full");
+  assert.equal(notifications.at(-1), "dim:view: local full");
   assert.equal(harness.commands.has("telegram-name"), false);
 });
 

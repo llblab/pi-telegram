@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `Slot diagnostics`: Connect warnings distinguish failed retirement protection checks from capacity with no eligible slot. Full local Pi status flags group- or other-writable legacy session journal directories on POSIX. The check is read-only and does not change rotation or cleanup.
+
 ## 0.72.0: SQLite Runtime Storage
 
 - `Upgrade`: Stop all Pi instances sharing an agent directory, update them together, then restart. First startup moves State and both log generations into `runtime/` without moving journals. Concurrent starters serialize the move and resume verified interruptions. Conflicting layouts refuse startup; do not delete State, journals, or locks to force it.

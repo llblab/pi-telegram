@@ -1112,8 +1112,9 @@ export function registerTelegramBridgeCommands(
       const detail = args.trim();
       if (detail && !/^(?:full|(?:--)?(?:debug|verbose))$/i.test(detail))
         throw new Error("Usage: /telegram-status [full]");
-      const text = deps.getStatusLines({ verbose: !!detail }).join("\n");
-      ctx.ui.notify(ctx.mode === "tui" && ctx.hasUI ? ctx.ui.theme.fg("dim", text) : text, "info");
+      const localTui = ctx.mode === "tui" && ctx.hasUI;
+      const text = deps.getStatusLines({ verbose: !!detail, localTui }).join("\n");
+      ctx.ui.notify(localTui ? ctx.ui.theme.fg("dim", text) : text, "info");
     },
   });
   pi.registerCommand(TELEGRAM_CONNECT_COMMAND_NAME, {

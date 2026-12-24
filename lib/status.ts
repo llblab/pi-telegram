@@ -7,6 +7,9 @@
 
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
+import type { inspectTelegramSessionDirectoryPermissions } from "./journal.ts";
+
+type JournalDirectoryPermissions = ReturnType<typeof inspectTelegramSessionDirectoryPermissions>;
 
 /** UI copy is allowlisted; raw exception text belongs only in redacted diagnostics. */
 export function formatTelegramConnectionFailure(error: unknown): string {
@@ -53,6 +56,12 @@ export function formatTelegramConnectionFailure(error: unknown): string {
   if (networkCode || /network unavailable|fetch failed/i.test(message)) {
     return "Telegram network unavailable. Retry /telegram-connect.";
   }
+  // Follower registration can wrap the leader's refusal in a longer message.
+  const rotationBlock = /\bTelegram Workspace slots A-Z are unavailable; rotation blocked \((protection-changed|protected-capacity)\)\./u.exec(message)?.[1];
+  if (rotationBlock === "protection-changed")
+    return "Telegram slot retirement could not pass protection checks. Check /telegram-status full.";
+  if (rotationBlock === "protected-capacity")
+    return "No Telegram slot is eligible for rotation. Check /telegram-status --debug.";
   if (
     /Workspace slots?.*(?:unavailable|exhausted)|no free.*slot/i.test(message)
   ) {
@@ -400,6 +409,7 @@ export interface TelegramStatusRuntimeDeps<
   getStatusBarState: (ctx: TContext, error?: string) => TelegramStatusBarState;
   getBridgeStatusLineState: () => TelegramBridgeStatusLineState;
   getAcceptedThroughUpdateId?: () => number | undefined;
+  inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions;
 }
 
 export interface TelegramBridgeStatusConfig {
@@ -452,6 +462,7 @@ export interface TelegramBridgeStatusRuntimeDeps<
   getPollingState?: () => TelegramBridgePollingState;
   getInboundWorkerState?: () => TelegramBridgeInboundWorkerState | undefined;
   getAcceptedThroughUpdateId?: () => number | undefined;
+  inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions;
   getActiveSourceMessageIds: () => number[] | undefined;
   hasActiveTurn: () => boolean;
   hasDispatchPending: () => boolean;
@@ -494,6 +505,7 @@ export interface TelegramBridgeStatusRuntimeDeps<
 
 export interface TelegramBridgeStatusLineOptions {
   verbose?: boolean;
+  localTui?: boolean;
 }
 
 export interface TelegramStatusRuntime<
@@ -764,11 +776,12 @@ export function createTelegramStatusRuntime<
     },
     getStatusLines(options) {
       const state = deps.getBridgeStatusLineState();
-      if (!options?.verbose || !deps.getAcceptedThroughUpdateId)
-        return buildTelegramBridgeStatusLines(state, options);
-      return buildTelegramBridgeStatusLines({
-        ...state, lastUpdateId: deps.getAcceptedThroughUpdateId(),
-      }, options);
+      if (!options?.verbose) return buildTelegramBridgeStatusLines(state, options);
+      const detailed = deps.getAcceptedThroughUpdateId
+        ? { ...state, lastUpdateId: deps.getAcceptedThroughUpdateId() }
+        : state;
+      return buildTelegramBridgeStatusLines(detailed, options,
+        options.localTui ? deps.inspectJournalDirectoryPermissions?.() : undefined);
     },
     getStatusState: deps.getBridgeStatusLineState,
   };
@@ -783,6 +796,7 @@ export function createTelegramBridgeStatusRuntime<
   return createTelegramStatusRuntime({
     statusKey: deps.statusKey,
     getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
+    inspectJournalDirectoryPermissions: deps.inspectJournalDirectoryPermissions,
     getStatusBarState: (_ctx, error) => {
       const config = deps.getConfig();
       const queuedItems = deps.getQueuedItems();
@@ -1347,6 +1361,7 @@ function threadReport(state: TelegramBridgeStatusLineState, full: boolean) {
 export function buildTelegramBridgeStatusLines(
   state: TelegramBridgeStatusLineState,
   options: TelegramBridgeStatusLineOptions = {},
+  journalDirectoryPermissions?: JournalDirectoryPermissions,
 ): string[] {
   const full = !!options.verbose;
   const { polling, inboundWorker, localBus, threadReconciliation: reconciliation } = state;
@@ -1405,6 +1420,13 @@ export function buildTelegramBridgeStatusLines(
       state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/runtime/state.json",
       logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl",
       full: full ? undefined : "/telegram-status full",
+      journal_directory_permissions: full && options.localTui && journalDirectoryPermissions ? {
+        unsafe_directories: journalDirectoryPermissions.directories,
+        incomplete: journalDirectoryPermissions.incomplete,
+        action: journalDirectoryPermissions.directories.length
+          ? "Check directory ownership and access; remove group or other write access before reconnecting."
+          : "Directory scan incomplete; no permission diagnosis was made.",
+      } : undefined,
     },
     events: full ? eventReport(state.recentRuntimeEvents) : undefined,
   });

@@ -9,6 +9,7 @@ import { existsSync, readSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -46,6 +47,7 @@ import { createTelegramJournalSourceSerialization,
   inspectTelegramUpdateJournalFamily,
   readTelegramUpdateJournalSource,
   inspectTelegramProfileJournalNamespace,
+  inspectTelegramSessionDirectoryPermissions,
   inspectTelegramSessionJournalNamespace,
   isTelegramThreadCleanupJournalNamespaceClear,
   inspectTelegramUpdateJournalRetention,
@@ -7971,4 +7973,58 @@ test("Production session namespace preserves recorded low-cursor stop evidence",
     assert.equal(await readFile(guardPath, "utf8"), holdBefore);
     assert.deepEqual(await readJournalFixtureTree(agentDir), before, "Namespace inspection preserves original evidence");
   } finally { await rm(agentDir, { recursive: true, force: true }); }
+});
+
+test("Session directory permission inspection reports only owner-matched group/other-writable directories by agent-relative path", async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-dir-perms-")));
+  try {
+    const sessions = join(base, "sessions");
+    await mkdir(sessions, { mode: 0o700 });
+    await chmod(sessions, 0o700);
+    for (const name of ["aaaaaaaa-session", "bbbbbbbb-session"]) await mkdir(join(sessions, name));
+    await chmod(join(sessions, "aaaaaaaa-session"), 0o775);
+    await chmod(join(sessions, "bbbbbbbb-session"), 0o700);
+    await mkdir(join(sessions, "Zbad"));
+
+    const report = inspectTelegramSessionDirectoryPermissions(base);
+    assert.ok(report, "an unsafe directory must produce a report");
+    assert.deepEqual(report.directories, [{ path: "sessions/aaaaaaaa-session", mode: "0775" }]);
+    assert.equal(report.incomplete, true, "a non-session entry leaves the scan incomplete");
+    const serialized = JSON.stringify(report);
+    assert.equal(serialized.includes(base), false, "absolute paths and the home directory are never exposed");
+    assert.doesNotMatch(serialized, /bbbbbbbb-session/u, "owner-controlled directories are never listed");
+
+    await chmod(join(sessions, "aaaaaaaa-session"), 0o700);
+    await rm(join(sessions, "Zbad"), { recursive: true, force: true });
+    assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined,
+      "all-safe canonical scans report nothing");
+
+    assert.equal(inspectTelegramSessionDirectoryPermissions(join(base, "sessions", "..", "sessions")), undefined,
+      "a non-canonical path is refused without a filesystem scan");
+    assert.equal(inspectTelegramSessionDirectoryPermissions("relative/path"), undefined,
+      "a relative path is refused");
+    assert.equal(inspectTelegramSessionDirectoryPermissions(join(base, "absent")), undefined,
+      "a missing sessions root reports nothing");
+  } finally { await rm(base, { recursive: true, force: true }); }
+});
+
+test("Session directory permission inspection skips POSIX mode checks when the OS exposes no user id", async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-dir-perms-win-")));
+  try {
+    const sessions = join(base, "sessions");
+    await mkdir(sessions, { mode: 0o700 });
+    await mkdir(join(sessions, "aaaaaaaa-session"));
+    await chmod(join(sessions, "aaaaaaaa-session"), 0o777);
+
+    const original = process.getuid;
+    try {
+      Object.defineProperty(process, "getuid", { value: undefined, configurable: true });
+      assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined,
+        "without a user id the POSIX mode diagnosis is skipped, matching ACL-protected platforms");
+    } finally {
+      Object.defineProperty(process, "getuid", { value: original, configurable: true });
+    }
+    assert.ok(inspectTelegramSessionDirectoryPermissions(base),
+      "with a user id the same directory is diagnosed");
+  } finally { await rm(base, { recursive: true, force: true }); }
 });

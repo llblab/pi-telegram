@@ -4,6 +4,8 @@
  * Owns status summaries, redacted diagnostics, projection lifecycle and compact connection-failure copy
  * Excludes canonical state, transport admission and filesystem policy
  */
+import type { inspectTelegramSessionDirectoryPermissions } from "./journal.ts";
+type JournalDirectoryPermissions = ReturnType<typeof inspectTelegramSessionDirectoryPermissions>;
 /** UI copy is allowlisted; raw exception text belongs only in redacted diagnostics. */
 export declare function formatTelegramConnectionFailure(error: unknown): string;
 export type TelegramStatusQueueLane = "control" | "steer" | "priority" | "default";
@@ -300,6 +302,7 @@ export interface TelegramStatusRuntimeDeps<TContext extends TelegramStatusRuntim
     getStatusBarState: (ctx: TContext, error?: string) => TelegramStatusBarState;
     getBridgeStatusLineState: () => TelegramBridgeStatusLineState;
     getAcceptedThroughUpdateId?: () => number | undefined;
+    inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions;
 }
 export interface TelegramBridgeStatusConfig {
     botToken?: string;
@@ -335,6 +338,7 @@ export interface TelegramBridgeStatusRuntimeDeps<TQueueItem extends {
     getPollingState?: () => TelegramBridgePollingState;
     getInboundWorkerState?: () => TelegramBridgeInboundWorkerState | undefined;
     getAcceptedThroughUpdateId?: () => number | undefined;
+    inspectJournalDirectoryPermissions?: () => JournalDirectoryPermissions;
     getActiveSourceMessageIds: () => number[] | undefined;
     hasActiveTurn: () => boolean;
     hasDispatchPending: () => boolean;
@@ -370,6 +374,7 @@ export interface TelegramBridgeStatusRuntimeDeps<TQueueItem extends {
 }
 export interface TelegramBridgeStatusLineOptions {
     verbose?: boolean;
+    localTui?: boolean;
 }
 export interface TelegramStatusRuntime<TContext extends TelegramStatusRuntimeContext> {
     updateStatus: (ctx: TContext, error?: string) => void;
@@ -472,5 +477,5 @@ export declare function getTelegramStatusBarProcessingStatus(state: {
     queuedItems: number;
 }): string | undefined;
 export declare function buildTelegramStatusBarText(theme: TelegramStatusBarTheme, state: TelegramStatusBarState): string;
-export declare function buildTelegramBridgeStatusLines(state: TelegramBridgeStatusLineState, options?: TelegramBridgeStatusLineOptions): string[];
+export declare function buildTelegramBridgeStatusLines(state: TelegramBridgeStatusLineState, options?: TelegramBridgeStatusLineOptions, journalDirectoryPermissions?: JournalDirectoryPermissions): string[];
 export {};

@@ -816,6 +816,14 @@ export declare function withTelegramJournalFamilyTransaction<T>(path: string, op
 /** Only the sweeper may retire a session guard. The outer source stays held through close and unlink. */
 export declare function retireTelegramSessionJournalFamily(path: string, remove: () => boolean): void;
 export declare function publishTelegramUpdateJournalSegment(path: string, segment: TelegramUpdateJournalSegment): TelegramUpdateJournalSegmentPublicationResult;
+/** Local status only: inspect directory metadata without opening journals or taking a writer lock. */
+export declare function inspectTelegramSessionDirectoryPermissions(directory: string): {
+    directories: {
+        path: string;
+        mode: string;
+    }[];
+    incomplete: boolean;
+} | undefined;
 /** Stable profile+bot polling source scope; independent of the current polling host path or session folder. */
 export declare function getTelegramUpdateJournalLowCursorStopPath(input: {
     path: string;

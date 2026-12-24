@@ -66,6 +66,29 @@ test("AX status keeps opaque strings, empty-source turns and redaction boundarie
   }
 });
 
+test("Journal directory details are read and shown only for full local TUI status", () => {
+  const state = { pollingActive: false, pendingDispatch: false, compactionInProgress: false,
+    activeToolExecutions: 0, pendingModelSwitch: false, queuedItems: [], recentRuntimeEvents: [] };
+  let scans = 0;
+  const runtime = createTelegramStatusRuntime({
+    getStatusBarState: () => { throw new Error("Status bar is not used by the report"); },
+    getBridgeStatusLineState: () => state,
+    inspectJournalDirectoryPermissions: () => {
+      scans++;
+      return { directories: [{ path: "sessions/example", mode: "0775" }], incomplete: false };
+    },
+  });
+  for (const options of [{ verbose: true }, { localTui: true }, {}]) {
+    assert.equal(readStatus(runtime.getStatusLines(options)).diagnostics.journal_directory_permissions, undefined);
+  }
+  assert.equal(scans, 0);
+  const full = readStatus(runtime.getStatusLines({ verbose: true, localTui: true }));
+  assert.deepEqual(full.diagnostics.journal_directory_permissions.unsafe_directories,
+    [{ path: "sessions/example", mode: "0775" }]);
+  assert.equal(scans, 1);
+  assert.equal(JSON.stringify(runtime.getStatusState()).includes("sessions/example"), false);
+});
+
 function createProjectionFixture() {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-runtime-projection-")), path = join(dir, "state.json");
   const scope = { path, profile: "default", generation: 1, now: 1000, onNow: undefined as (() => void) | undefined,
@@ -286,6 +309,10 @@ test("Connection notices name known causes and one recovery action without raw d
     [Object.assign(new Error("raw denied"), { status: 403 }), "Telegram access denied. Check /telegram-status --debug."],
     [Object.assign(new Error("raw host"), { code: "ENOTFOUND" }), "Telegram network unavailable. Retry /telegram-connect."],
     ["Telegram Workspace slot reservation is unavailable.", "No Telegram slot available. Check /telegram-status --debug."],
+    [new Error("Telegram Workspace slots A-Z are unavailable; rotation blocked (protection-changed)."), "Telegram slot retirement could not pass protection checks. Check /telegram-status full."],
+    ["Follower registration failed (private path secret): Telegram Workspace slots A-Z are unavailable; rotation blocked (protection-changed).", "Telegram slot retirement could not pass protection checks. Check /telegram-status full."],
+    ["Telegram Workspace slots A-Z are unavailable; rotation blocked (protected-capacity).", "No Telegram slot is eligible for rotation. Check /telegram-status --debug."],
+    ["Telegram Workspace slots A-Z are unavailable; rotation blocked (private path secret).", "No Telegram slot available. Check /telegram-status --debug."],
     [{ code: "incompatible-protocol" }, "Telegram instances are incompatible —  update them together."],
     ["Unsupported journal version 42", "Telegram state version unsupported. Use a compatible runtime."],
     ["Telegram bridge is active in another Pi instance (private path); follower registration failed: secret", "Telegram leader is active but unavailable. Check /telegram-status --debug."],
