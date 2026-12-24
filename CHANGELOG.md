@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `Confirm API`: A confirm request may carry a short `closedNote` shown when the producer aborts it before an answer, so producers resolving the same question on another surface report that instead of a generic cancelled line.
+
 ## 0.72.0: SQLite Runtime Storage
 
 - `Upgrade`: Stop all Pi instances sharing an agent directory, update them together, then restart. First startup moves State and both log generations into `runtime/` without moving journals. Concurrent starters serialize the move and resume verified interruptions. Conflicting layouts refuse startup; do not delete State, journals, or locks to force it.

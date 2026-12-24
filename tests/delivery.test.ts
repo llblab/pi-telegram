@@ -1054,6 +1054,37 @@ for (const direct of [true, false]) for (const loss of ["bot", "same-registratio
   });
 }
 
+test("Confirmation abort shows the producer closed note instead of the default cancelled line", async () => {
+  const edited: string[] = [], controller = new AbortController();
+  const { runtime } = confirmationHarness({ async editChunk(_target, _message, chunk) { edited.push(chunk.text); } });
+  try {
+    const opened = await runtime.openConfirmation!({ ...confirmationRequest(controller.signal), closedNote: "Answered in <terminal> & closed" });
+    assert.ok(opened.ok);
+    controller.abort(); assert.deepEqual(await opened.handle.result, { status: "aborted" });
+    await flushConfirmationEffects();
+    assert.deepEqual(edited, ["<b>ℹ️ Answered in &lt;terminal&gt; &amp; closed</b>"]);
+  } finally { runtime.shutdown(); }
+});
+
+test("Confirmation abort without a closed note keeps the default cancelled status line", async () => {
+  const edited: string[] = [], controller = new AbortController();
+  const { runtime } = confirmationHarness({ async editChunk(_target, _message, chunk) { edited.push(chunk.text); } });
+  try {
+    const opened = await runtime.openConfirmation!(confirmationRequest(controller.signal)); assert.ok(opened.ok);
+    controller.abort(); assert.deepEqual(await opened.handle.result, { status: "aborted" });
+    await flushConfirmationEffects();
+    assert.deepEqual(edited, ["<b>❌ Confirmation cancelled.</b>"]);
+  } finally { runtime.shutdown(); }
+});
+
+test("Confirmation rejects an empty or non-string closed note before transport", async () => {
+  const { runtime } = confirmationHarness();
+  try {
+    await assert.rejects(runtime.openConfirmation!({ ...confirmationRequest(), closedNote: "  " }), TypeError);
+    await assert.rejects(runtime.openConfirmation!({ ...confirmationRequest(), closedNote: 7 as unknown as string }), TypeError);
+  } finally { runtime.shutdown(); }
+});
+
 async function flushConfirmationEffects(): Promise<void> {
   await new Promise<void>(resolve => setImmediate(resolve));
 }

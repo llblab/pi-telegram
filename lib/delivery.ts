@@ -250,6 +250,8 @@ export interface TelegramConfirmRequest {
   confirmStyle?: TelegramInlineKeyboardButtonStyle;
   /** Defaults to 24 hours; explicit deadlines are not renewed by UI activity. */
   timeoutMs?: number;
+  /** Status line replacing the default "Confirmation cancelled." when the request is aborted before an answer; escaped and formatted by the bridge. */
+  closedNote?: string;
   signal: AbortSignal;
 }
 
@@ -737,7 +739,7 @@ interface TelegramPendingQuestionBase {
 }
 
 type TelegramPendingQuestion = TelegramPendingQuestionBase & (
-  | { kind: "confirmation"; handle: TelegramConfirmHandle;
+  | { kind: "confirmation"; handle: TelegramConfirmHandle; closedNote?: string;
       owned?: { confirmedData: string; cancelledData: string };
       resolve(decision: TelegramConfirmDecision): void }
   | { kind: "choice"; handle: TelegramChoiceHandle; choices: readonly TelegramChoiceOption[];
@@ -1722,7 +1724,8 @@ export function createTelegramDeliveryRuntime(
     const text = status === "confirmed" || status === "selected" || status === "submitted" ? `✅ ${label} received.`
       : status === "expired" ? `⌛ ${label} expired.`
       : status === "invalidated" ? `⌛ ${label} unavailable.`
-      : status === "replaced" ? `ℹ️ ${label} replaced.` : `❌ ${label} cancelled.`;
+      : status === "replaced" ? `ℹ️ ${label} replaced.`
+      : entry.kind === "confirmation" && entry.closedNote ? `ℹ️ ${escapeHtml(entry.closedNote)}` : `❌ ${label} cancelled.`;
     void runForTarget(entry.handle.target, async () => {
       const assertAuthority = (): void => {
         if (entry.kind !== "attachment") assertQuestionProvider();
@@ -2015,6 +2018,8 @@ export function createTelegramDeliveryRuntime(
       if (typeof spec.request.confirmLabel !== "string" || !spec.request.confirmLabel.trim())
         throw new TypeError("Confirmation owner and text must be nonempty strings.");
       if (!validStyle(spec.request.confirmStyle)) throw new TypeError("Confirmation style is invalid.");
+      if (spec.request.closedNote !== undefined && (typeof spec.request.closedNote !== "string" || !spec.request.closedNote.trim()))
+        throw new TypeError("Confirmation closed note must be a nonempty string when provided.");
     }
     const admittedAt = Date.now(), publishOwned = spec.kind === "confirmation" ? spec.owned?.publish : undefined;
     if (!active) return questionFailure("runtime-unavailable", "Question runtime is inactive.");
@@ -2066,7 +2071,7 @@ export function createTelegramDeliveryRuntime(
     let entry: TelegramPendingQuestion;
     if (spec.kind === "confirmation") {
       const result = Promise.withResolvers<TelegramConfirmDecision>();
-      entry = { ...base, kind: "confirmation", handle: Object.freeze({ ...identity, result: result.promise }), resolve: result.resolve,
+      entry = { ...base, kind: "confirmation", handle: Object.freeze({ ...identity, result: result.promise }), closedNote: spec.request.closedNote, resolve: result.resolve,
         owned: spec.owned ? { confirmedData: spec.owned.confirmedData, cancelledData: spec.owned.cancelledData } : undefined };
     } else if (spec.kind === "choice") {
       const result = Promise.withResolvers<TelegramChoiceDecision>();
