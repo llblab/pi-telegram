@@ -2832,8 +2832,23 @@ function observeJournalPublicationDirectory(destination) {
         throw createJournalError("conflict", destination, "requires a canonical owner-controlled journal directory");
     return view;
 }
-const SESSION_DIRECTORY_STATUS_SCAN_LIMIT = 256;
-const SESSION_DIRECTORY_STATUS_REPORT_LIMIT = 12;
+function scanSessionDirectoryStatusEntries(sessions, visit) {
+    const scanLimit = 256;
+    const handle = opendirSync(sessions);
+    try {
+        for (let scanned = 0; scanned < scanLimit; scanned++) {
+            const entry = handle.readSync();
+            if (!entry)
+                return true;
+            visit(entry.name);
+        }
+        // A lookahead distinguishes an exact-size directory from a truncated scan.
+        return handle.readSync() === null;
+    }
+    finally {
+        handle.closeSync();
+    }
+}
 /** Local status only: inspect directory metadata without opening journals or taking a writer lock. */
 export function inspectTelegramSessionDirectoryPermissions(directory) {
     const uid = process.getuid?.();
@@ -2843,6 +2858,7 @@ export function inspectTelegramSessionDirectoryPermissions(directory) {
         return undefined;
     const owner = BigInt(uid);
     const sessions = join(directory, "sessions");
+    const reportLimit = 12;
     const directories = [];
     const unverified = { directories: [], incomplete: true };
     let incomplete = false;
@@ -2853,11 +2869,19 @@ export function inspectTelegramSessionDirectoryPermissions(directory) {
         }
         if (isTelegramOwnerControlled(stat))
             return;
-        if (directories.length >= SESSION_DIRECTORY_STATUS_REPORT_LIMIT) {
+        if (directories.length >= reportLimit) {
             incomplete = true;
             return;
         }
         directories.push({ path, mode: `0${(stat.mode & 4095n).toString(8)}` });
+    };
+    const recordSession = (name) => {
+        if (decodeTelegramSessionDirectoryName(name) === undefined) {
+            incomplete = true;
+            return;
+        }
+        const child = lstatSync(join(sessions, name), { bigint: true, throwIfNoEntry: false });
+        recordPermissions(child, `sessions/${name}`);
     };
     try {
         const parent = lstatSync(sessions, { bigint: true, throwIfNoEntry: false });
@@ -2868,27 +2892,9 @@ export function inspectTelegramSessionDirectoryPermissions(directory) {
         if (realpathSync(sessions) !== sessions)
             return unverified;
         recordPermissions(parent, "sessions");
-        const handle = opendirSync(sessions);
-        try {
-            let scanned = 0;
-            for (; scanned < SESSION_DIRECTORY_STATUS_SCAN_LIMIT; scanned++) {
-                const entry = handle.readSync();
-                if (!entry)
-                    break;
-                if (decodeTelegramSessionDirectoryName(entry.name) === undefined) {
-                    incomplete = true;
-                    continue;
-                }
-                const child = lstatSync(join(sessions, entry.name), { bigint: true, throwIfNoEntry: false });
-                recordPermissions(child, `sessions/${entry.name}`);
-            }
-            // A lookahead distinguishes an exact-size directory from a truncated scan.
-            if (scanned === SESSION_DIRECTORY_STATUS_SCAN_LIMIT && handle.readSync())
-                incomplete = true;
-        }
-        finally {
-            handle.closeSync();
-        }
+        const scanComplete = scanSessionDirectoryStatusEntries(sessions, recordSession);
+        if (!scanComplete)
+            incomplete = true;
         // Do not display observations from a replaced namespace.
         const current = lstatSync(sessions, { bigint: true });
         if (current.dev !== parent.dev || current.ino !== parent.ino)

@@ -768,6 +768,22 @@ function threadReport(state, full) {
         }),
     };
 }
+function journalDirectoryPermissionsReport(options, permissions) {
+    if (!options.verbose)
+        return undefined;
+    if (!options.localTui)
+        return undefined;
+    if (!permissions)
+        return undefined;
+    const action = permissions.directories.length > 0
+        ? "Check directory ownership and access; remove group or other write access before reconnecting."
+        : "Directory scan incomplete; no permission diagnosis was made.";
+    return {
+        unsafe_directories: permissions.directories,
+        incomplete: permissions.incomplete,
+        action,
+    };
+}
 export function buildTelegramBridgeStatusLines(state, options = {}, journalDirectoryPermissions) {
     const full = !!options.verbose;
     const { polling, inboundWorker, localBus, threadReconciliation: reconciliation } = state;
@@ -826,13 +842,7 @@ export function buildTelegramBridgeStatusLines(state, options = {}, journalDirec
             state: state.diagnosticPaths?.state ?? "~/.pi/agent/tmp/pi-telegram/runtime/state.json",
             logs: state.diagnosticPaths?.logs ?? "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl",
             full: full ? undefined : "/telegram-status full",
-            journal_directory_permissions: full && options.localTui && journalDirectoryPermissions ? {
-                unsafe_directories: journalDirectoryPermissions.directories,
-                incomplete: journalDirectoryPermissions.incomplete,
-                action: journalDirectoryPermissions.directories.length
-                    ? "Check directory ownership and access; remove group or other write access before reconnecting."
-                    : "Directory scan incomplete; no permission diagnosis was made.",
-            } : undefined,
+            journal_directory_permissions: journalDirectoryPermissionsReport(options, journalDirectoryPermissions),
         },
         events: full ? eventReport(state.recentRuntimeEvents) : undefined,
     });

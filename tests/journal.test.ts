@@ -7981,31 +7981,36 @@ test("Session directory permission inspection reports unsafe directories by brid
   try {
     const sessions = join(base, "sessions");
     await mkdir(sessions, { mode: 0o700 });
-    await chmod(sessions, 0o700);
-    for (const name of ["aaaaaaaa-session", "bbbbbbbb-session"]) await mkdir(join(sessions, name));
-    await chmod(join(sessions, "aaaaaaaa-session"), 0o775);
-    await chmod(join(sessions, "bbbbbbbb-session"), 0o700);
-    await mkdir(join(sessions, "Zbad"));
+    for (const name of ["aaaaaaaa-session", "bbbbbbbb-session"]) await mkdir(join(sessions, name), { mode: 0o700 });
     if (typeof process.getuid !== "function") {
       assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined);
       return;
     }
 
-    const report = inspectTelegramSessionDirectoryPermissions(base);
-    assert.ok(report, "an unsafe directory must produce a report");
-    assert.deepEqual(report.directories, [{ path: "sessions/aaaaaaaa-session", mode: "0775" }]);
-    assert.equal(report.incomplete, true, "a non-session entry leaves the scan incomplete");
-    const serialized = JSON.stringify(report);
-    assert.equal(serialized.includes(base), false, "absolute paths and the home directory are never exposed");
-    assert.doesNotMatch(serialized, /bbbbbbbb-session/u, "owner-controlled directories are never listed");
+    const unsafe = join(sessions, "aaaaaaaa-session");
+    await chmod(unsafe, 0o775);
+    const directories = [{ path: "sessions/aaaaaaaa-session", mode: "0775" }];
+    assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), { directories, incomplete: false });
+    assert.equal((await stat(unsafe)).mode & 0o777, 0o775, "inspection does not repair permissions");
 
-    await chmod(join(sessions, "aaaaaaaa-session"), 0o700);
-    await rm(join(sessions, "Zbad"), { recursive: true, force: true });
+    const invalid = join(sessions, "Zbad");
+    await mkdir(invalid);
+    assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), { directories, incomplete: true },
+      "a non-session entry makes the scan incomplete");
+    await rmdir(invalid);
+
+    const linked = join(sessions, "linked-session");
+    await symlink(unsafe, linked, "dir");
+    assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), { directories, incomplete: true },
+      "a canonical-looking symlink is not reported as a second unsafe directory");
+    await rm(linked);
+
+    await chmod(unsafe, 0o700);
     assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined,
       "all-safe canonical scans report nothing");
 
     assert.equal(inspectTelegramSessionDirectoryPermissions(join(base, "sessions", "..", "sessions")), undefined,
-      "a non-canonical path is refused without a filesystem scan");
+      "a non-canonical lexical path is refused");
     assert.equal(inspectTelegramSessionDirectoryPermissions("relative/path"), undefined,
       "a relative path is refused");
     assert.equal(inspectTelegramSessionDirectoryPermissions(join(base, "absent")), undefined,
@@ -8029,16 +8034,47 @@ test("Session directory permission inspection bounds the scan and the report sep
     assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined, "exactly 256 safe entries is complete");
     const extra = join(sessions, "session-extra");
     await mkdir(extra, { mode: 0o700 });
-    assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), { directories: [], incomplete: true });
+    const originalStat = fs.lstatSync;
+    const originalOpen = fs.opendirSync;
+    let inspected = 0;
+    let reads = 0;
+    fs.lstatSync = ((...args: Parameters<typeof fs.lstatSync>) => {
+      if (String(args[0]).startsWith(`${sessions}${sep}`)) inspected++;
+      return Reflect.apply(originalStat, fs, args);
+    }) as typeof fs.lstatSync;
+    fs.opendirSync = (...args) => {
+      const handle = originalOpen(...args);
+      if (args[0] !== sessions) return handle;
+      const read = handle.readSync.bind(handle);
+      handle.readSync = () => {
+        reads++;
+        return read();
+      };
+      return handle;
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), { directories: [], incomplete: true });
+    } finally {
+      fs.lstatSync = originalStat;
+      fs.opendirSync = originalOpen;
+      syncBuiltinESMExports();
+    }
+    assert.equal(inspected, 256, "the lookahead must not inspect another directory");
+    assert.equal(reads, 257, "the scan stops after one lookahead read");
     await rmdir(extra);
 
     await chmod(sessions, 0o775);
     for (let index = 0; index < 11; index++) await chmod(join(sessions, `session-${index}`), 0o777);
     const complete = inspectTelegramSessionDirectoryPermissions(base);
     assert.ok(complete);
-    assert.equal(complete.directories.length, 12);
     assert.equal(complete.incomplete, false);
-    assert.ok(complete.directories.some(({ path, mode }) => path === "sessions" && mode === "0775"));
+    assert.equal(complete.directories.length, 12);
+    const expected = new Map([
+      ["sessions", "0775"],
+      ...Array.from({ length: 11 }, (_, index) => [`sessions/session-${index}`, "0777"] as const),
+    ]);
+    assert.deepEqual(new Map(complete.directories.map(({ path, mode }) => [path, mode])), expected);
 
     await chmod(join(sessions, "session-11"), 0o777);
     const limited = inspectTelegramSessionDirectoryPermissions(base);
@@ -8048,19 +8084,84 @@ test("Session directory permission inspection bounds the scan and the report sep
   } finally { await rm(base, { recursive: true, force: true }); }
 });
 
+for (const fault of ["read", "close", "replace"] as const) {
+  test(`Session directory permission inspection discards partial findings on ${fault}`, async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-dir-perms-fault-")));
+    try {
+      const sessions = join(base, "sessions");
+      await mkdir(sessions, { mode: 0o700 });
+      if (typeof process.getuid !== "function") {
+        assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined);
+        return;
+      }
+
+      const name = "unsafe-session";
+      const child = join(sessions, name);
+      await mkdir(child, { mode: 0o700 });
+      await chmod(child, 0o775);
+      assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), {
+        directories: [{ path: `sessions/${name}`, mode: "0775" }], incomplete: false,
+      });
+      const original = fs.opendirSync;
+      let observedName: string | undefined;
+      let closes = 0;
+      let injected = false;
+      fs.opendirSync = (...args) => {
+        const handle = original(...args);
+        if (args[0] !== sessions) return handle;
+        const read = handle.readSync.bind(handle);
+        const close = handle.closeSync.bind(handle);
+        handle.readSync = () => {
+          const entry = read();
+          if (entry) observedName = entry.name;
+          if (!entry && fault === "read") {
+            injected = true;
+            throw new Error("injected directory read failure");
+          }
+          return entry;
+        };
+        handle.closeSync = () => {
+          close();
+          closes++;
+          if (fault === "close") {
+            injected = true;
+            throw new Error("injected directory close failure");
+          }
+          if (fault !== "replace") return;
+          fs.renameSync(sessions, join(base, "previous-sessions"));
+          fs.mkdirSync(sessions, { mode: 0o700 });
+          injected = true;
+        };
+        return handle;
+      };
+      syncBuiltinESMExports();
+      try {
+        assert.deepEqual(inspectTelegramSessionDirectoryPermissions(base), { directories: [], incomplete: true });
+      } finally {
+        fs.opendirSync = original;
+        syncBuiltinESMExports();
+      }
+      assert.equal(observedName, name, "an unsafe entry was offered before the fault");
+      assert.equal(injected, true, "the requested fault ran");
+      assert.equal(closes, 1, "the opened directory closes exactly once");
+    } finally { await rm(base, { recursive: true, force: true }); }
+  });
+}
+
 test("Session directory permission inspection skips POSIX mode checks when the OS exposes no user id", async () => {
   const base = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-dir-perms-win-")));
   try {
     const sessions = join(base, "sessions");
     await mkdir(sessions, { mode: 0o700 });
-    await mkdir(join(sessions, "aaaaaaaa-session"));
-    await chmod(join(sessions, "aaaaaaaa-session"), 0o777);
+    const child = join(sessions, "aaaaaaaa-session");
+    await mkdir(child, { mode: 0o700 });
 
     const original = process.getuid;
     if (!original) {
       assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined);
       return;
     }
+    await chmod(child, 0o777);
     try {
       Object.defineProperty(process, "getuid", { value: undefined, configurable: true });
       assert.equal(inspectTelegramSessionDirectoryPermissions(base), undefined,

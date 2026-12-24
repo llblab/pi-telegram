@@ -70,23 +70,34 @@ test("Journal directory details are read and shown only for full local TUI statu
   const state = { pollingActive: false, pendingDispatch: false, compactionInProgress: false,
     activeToolExecutions: 0, pendingModelSwitch: false, queuedItems: [], recentRuntimeEvents: [] };
   let scans = 0;
+  let permissions = { directories: [{ path: "sessions/example", mode: "0775" }], incomplete: false };
   const runtime = createTelegramStatusRuntime({
     getStatusBarState: () => { throw new Error("Status bar is not used by the report"); },
     getBridgeStatusLineState: () => state,
     inspectJournalDirectoryPermissions: () => {
       scans++;
-      return { directories: [{ path: "sessions/example", mode: "0775" }], incomplete: false };
+      return permissions;
     },
   });
   for (const options of [{ verbose: true }, { localTui: true }, {}]) {
-    assert.equal(readStatus(runtime.getStatusLines(options)).diagnostics.journal_directory_permissions, undefined);
+    for (const lines of [runtime.getStatusLines(options), buildTelegramBridgeStatusLines(state, options, permissions)]) {
+      assert.equal(readStatus(lines).diagnostics.journal_directory_permissions, undefined);
+      assert.doesNotMatch(lines.join("\n"), /sessions\/example/u);
+    }
   }
   assert.equal(scans, 0);
-  const full = readStatus(runtime.getStatusLines({ verbose: true, localTui: true }));
+  const localFull = { verbose: true, localTui: true };
+  const full = readStatus(runtime.getStatusLines(localFull));
   assert.deepEqual(full.diagnostics.journal_directory_permissions.unsafe_directories,
     [{ path: "sessions/example", mode: "0775" }]);
   assert.equal(scans, 1);
   assert.equal(JSON.stringify(runtime.getStatusState()).includes("sessions/example"), false);
+
+  permissions = { directories: [], incomplete: true };
+  const incomplete = readStatus(runtime.getStatusLines(localFull)).diagnostics.journal_directory_permissions;
+  assert.equal(incomplete.incomplete, true);
+  assert.deepEqual(incomplete.unsafe_directories, []);
+  assert.match(incomplete.action, /no permission diagnosis/i);
 });
 
 function createProjectionFixture() {
