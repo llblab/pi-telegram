@@ -1,6 +1,6 @@
 {
   "name": "@llblab/pi-telegram",
-  "version": "0.73.0",
+  "version": "0.74.0",
   "private": false,
   "publishConfig": {
     "access": "public"

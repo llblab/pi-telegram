@@ -4,7 +4,12 @@
 
 ## Unreleased
 
+## 0.74.0: Interactive Question Outcomes
+
 - `Interactive questions`: Confirm and Choice accept an optional `abortNote` for requests withdrawn by the producer, for example after an answer in another interface. A neutral closure (ℹ️) is distinct from explicit user cancellation (⛔️). Thanks to @ethaizone for #442.
+
+- `Status indicators`: ⏰ marks expired questions and routing choices, 🚫 marks unavailable questions, and hourglasses remain reserved for waiting or idle states.
+- `Validation`: Main can reuse fresh native test results from a matching dev PR per shard. Mismatches rerun tests; package, security and publication checks remain independent. Integration steps now have 30 minutes within a 45-minute job.
 
 ## 0.73.0: Demand-Driven Slot Rotation
 
