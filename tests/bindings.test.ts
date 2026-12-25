@@ -732,6 +732,45 @@ test(`Confirmed quit fences actual completion dispatch before SDK calls and uses
 });
 }
 
+async function prepareRotationDispatch(dir: string) {
+  const { execFileSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { createTelegramWorkspaceBindingIdentity, createTelegramTopicTargetStore } = await import("../lib/threads.ts");
+  const { createTelegramBusFollowerRegistrationState, createTelegramBusQueueJournalAuthority } = await import("../lib/bus-follower.ts");
+  const { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } = await import("../lib/workspace-admission.ts");
+  const path = join(dir, "state.json"), telegramProfile = "work", instanceId = "runtime";
+  const profileKey = createTelegramWorkspaceAdmissionProfileKey({ profileName: telegramProfile, botToken: "123:test" });
+  const ledger = createTelegramWorkspaceAdmissionLedger({ path, stateProfile: telegramProfile, profileKey,
+    owner: { processId: process.pid, processBirthId: `${process.pid}:turn` }, getProcessLiveness: () => "alive" });
+  const target = { chatId: 7, threadId: 42 }, sessionId = "session", slot = "A", cwd = "/repo";
+  const binding = { ...createTelegramWorkspaceBindingIdentity(cwd, 0, sessionId)!, target, slot, updatedAtMs: 1 };
+  const owner = { owner: { kind: "manual-follower", instanceId: "stable-owner", telegramProfile },
+    instanceId, target, slot, status: "active", createdAtMs: 1, updatedAtMs: 1 };
+  const workspace = { version: 1, source: "snapshot", writtenAtMs: 1,
+    bot: { threadMode: "enabled" }, threads: [owner], workspaceBindings: [binding] };
+  await writeFile(path, JSON.stringify({ version: 2, profiles: { [telegramProfile]: { workspace } } }), { mode: 0o600 });
+  const reader = createTelegramTopicTargetStore({ path, telegramProfile, consolidated: {
+    captureAuthority: () => undefined, publishIfOwned: () => assert.fail("Follower cannot publish"),
+  } });
+  const registrationState = createTelegramBusFollowerRegistrationState();
+  registrationState.setRegistered(true, target, { generation: "cached", sessionId, slot });
+  const authority = createTelegramBusQueueJournalAuthority({ instanceId, registrationState,
+    session: { getGeneration: () => 1, isCurrent: () => true }, transport: { getStamp: () => 1, isActive: () => true },
+    getSessionId: () => sessionId, getWorkspaceCwd: () => cwd, getFollowerProfileKey: () => "profile:work:manual:stable-owner",
+    getAdmissionProfileKey: () => profileKey, getCurrentLeaderEpoch: () => undefined, getDonorJournalKey: () => undefined,
+    hasPublishedFollowerBinding: reader.hasPublishedFollowerBinding,
+  });
+  const capture = (expected: import("../lib/target.ts").TelegramTarget) =>
+    authority.captureRegistrationAuthority("ctx", registrationState.getGeneration()!, expected);
+  return { ledger, capture, rotate() {
+    assert.equal(capture(target)?.(), true);
+    execFileSync(process.execPath, ["--experimental-strip-types", fileURLToPath(new URL("./fixtures/rotation-dispatch.ts", import.meta.url)),
+      path, telegramProfile, profileKey], { timeout: 15000 });
+    assert.equal(registrationState.getGeneration(), "cached");
+    assert.equal(capture(target)?.(), false);
+  } };
+}
+
 test("Queue binding fences follower Thread dispatch with exact Workspace admission", async t => {
   const { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } = await import("../lib/workspace-admission.ts");
   const { waitForCondition } = await import("./fixtures/shared.ts");
@@ -751,7 +790,7 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
       return withTelegramRuntimeStateTransaction(path, () => withTelegramRuntimeStateTransaction(path, run, options));
     },
   });
-  for (const mode of ["active", "reset", "busy", "busy-reset", "busy-revoked", "blocked", "missing", "revoked", "check-error", "send-error", "direct", "classic", "guest"] as const) {
+  for (const mode of ["active", "reset", "busy", "busy-reset", "busy-revoked", "blocked", "missing", "revoked", "check-error", "send-error", "direct", "classic", "guest", "released", "released-before-submit"] as const) {
     const store = Queue.createTelegramQueueStore<string>();
     const deferredDispatch = Queue.createTelegramDeferredQueueDispatchRuntime<string>();
     deferredDispatch.bind("ctx");
@@ -759,6 +798,7 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
     let pending = false;
     const active = Queue.createTelegramActiveTurnStore();
     const target = mode === "guest" ? undefined : mode === "classic" ? { chatId: 7 } : { chatId: 7, threadId: 42 };
+    const released = mode.startsWith("released") ? await prepareRotationDispatch(await mkdtemp(join(dir, "rotation-"))) : undefined;
     const initial = waits();
     blocked = false;
     const binding = createTelegramQueueBindingRuntime({
@@ -772,6 +812,11 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
           assert.deepEqual(expected, target);
           events.push("capture");
           if (mode === "missing") return;
+          if (released) {
+            const check = released.capture(expected);
+            assert.ok(check);
+            return () => { events.push("check"); return check(); };
+          }
           return () => {
             events.push("check");
             if (mode === "busy-revoked") { hold = true; return false; }
@@ -779,7 +824,7 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
             return mode !== "revoked";
           };
         },
-        getLedger: () => mode.startsWith("busy") ? admission : ({
+        getLedger: () => released?.ledger ?? (mode.startsWith("busy") ? admission : ({
           acquireActiveTurn(expected) {
             assert.deepEqual(expected, target);
             events.push("acquire");
@@ -787,9 +832,12 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
               ? { kind: "blocked", reason: "retirement-fenced" }
               : { kind: "acquired", release: () => { events.push("release"); } };
           },
-        }),
+        })),
       },
-      promptDispatch: { startTypingLoop() {}, onPromptDispatchStart() { pending = true; }, onPromptDispatchFailure() { pending = false; } },
+      promptDispatch: { startTypingLoop() {}, onPromptDispatchStart() {
+        pending = true;
+        if (mode === "released-before-submit") released!.rotate();
+      }, onPromptDispatchFailure() { pending = false; } },
       isIdle: () => true, hasPendingMessages: () => false, updateStatus() {}, sendTextReply: async () => {},
       sendUserMessage() {
         events.push("submit");
@@ -803,6 +851,10 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
       content: [{ type: "text", text: "work" }], historyText: "", statusSummary: "work",
     }, "ctx");
     const before = store.getQueuedItems();
+    if (released && mode === "released") {
+      assert.equal(before.length, 1);
+      released.rotate();
+    }
     if (mode === "busy") {
       withTelegramRuntimeStateTransaction(join(dir, "admission-state.json"), () => binding.dispatchNext("ctx"));
       assert.equal(waits(), initial);
@@ -814,11 +866,12 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
     }
     binding.dispatchNext("ctx");
     assert.deepEqual(events, {
-      busy: ["capture", "check", "submit"], "busy-reset": ["capture", "check", "submit"], "busy-revoked": ["capture", "check"],
-      active: ["capture", "acquire", "check", "submit"], reset: ["capture", "acquire", "check", "submit"],
+      released: ["capture", "check"], "released-before-submit": ["capture", "check", "check"],
+      busy: ["capture", "check", "check", "submit"], "busy-reset": ["capture", "check", "check", "submit"], "busy-revoked": ["capture", "check"],
+      active: ["capture", "acquire", "check", "check", "submit"], reset: ["capture", "acquire", "check", "check", "submit"],
       blocked: ["capture", "acquire"], missing: ["capture"],
       revoked: ["capture", "acquire", "check", "release"], "check-error": ["capture", "acquire", "check", "release"],
-      "send-error": ["capture", "acquire", "check", "submit", "release"], direct: ["submit"],
+      "send-error": ["capture", "acquire", "check", "check", "submit", "release"], direct: ["submit"],
       classic: ["submit"], guest: ["submit"],
     }[mode], mode);
     if (!events.includes("submit")) assert.deepEqual(store.getQueuedItems(), before, mode);
@@ -853,9 +906,9 @@ test("Queue binding fences follower Thread dispatch with exact Workspace admissi
       unblock();
       // Let the old-generation reservation settle even when reset detached its tail.
       await new Promise<void>(resolve => setImmediate(resolve));
-      if (mode === "busy") assert.deepEqual(events, ["capture", "check", "submit", "publish"]);
-      else if (mode === "busy-reset") assert.deepEqual(events, ["capture", "check", "submit"]);
-      else assert.deepEqual(events.slice(4), mode === "active" ? ["publish", "release"] : ["release"]);
+      if (mode === "busy") assert.deepEqual(events, ["capture", "check", "check", "submit", "publish"]);
+      else if (mode === "busy-reset") assert.deepEqual(events, ["capture", "check", "check", "submit"]);
+      else assert.deepEqual(events.slice(5), mode === "active" ? ["publish", "release"] : ["release"]);
     }
     if (mode.startsWith("busy")) {
       hold = false;

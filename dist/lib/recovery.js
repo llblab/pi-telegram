@@ -5,7 +5,7 @@
  */
 import { lstatSync, readdirSync, rmdirSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { captureTelegramJournalSweepCheck, getTelegramSessionGuardSnapshotName, retireTelegramSessionJournalFamily } from "./journal.js";
+import { captureTelegramJournalSweepCheck, createTelegramUpdateJournalBotIdentity, discardRetiredTelegramSessionJournal, getTelegramSessionGuardSnapshotName, retireTelegramSessionJournalFamily } from "./journal.js";
 import { TelegramFileTransactionBusyError } from "./locks.js";
 import { decodeTelegramSessionDirectoryName, getTelegramProfilePathSuffix, } from "./paths.js";
 /**
@@ -41,6 +41,49 @@ export function removeTelegramLegacyRecoveryStorage(runtimeDir) {
     for (const session of sessions)
         remove(join(runtimeDir, "sessions", session, "recovery"));
     return removed;
+}
+export function createTelegramRetiredJournalCleanup(deps) {
+    let cursor = 0, lastSweep = 0;
+    const settle = (isCurrent) => deps.runExclusive(async () => {
+        if (!isCurrent())
+            return;
+        const profileKey = deps.getProfileKey(), token = deps.getBotToken(), botId = deps.getBotId();
+        if (!profileKey || !token)
+            return;
+        const current = () => isCurrent() && deps.getBotToken() === token && deps.getBotId() === botId && deps.getProfileKey() === profileKey;
+        const sources = deps.store.listRetiredWorkspaceJournalSources(profileKey);
+        if (!sources.length)
+            return;
+        const start = cursor % sources.length;
+        const batch = Array.from({ length: Math.min(16, sources.length) }, (_, index) => sources[(start + index) % sources.length]);
+        cursor = start + batch.length;
+        await deps.store.load();
+        if (!current())
+            return;
+        const directory = deps.getDirectory(), profile = deps.getProfileName();
+        const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: token, botId });
+        const cleared = batch.filter(source => current() && discardRetiredTelegramSessionJournal({
+            directory, path: deps.resolveJournalPath(source, profile), botIdentity, serialize: deps.serialize,
+            stillRetired: () => current() && deps.store.isRetiredWorkspaceJournalSource(source, profileKey),
+        }));
+        if (cleared.length)
+            await deps.store.acknowledgeRetiredWorkspaceJournalSources(cleared, profileKey, current);
+    });
+    return {
+        settle,
+        afterFollowerPrune() {
+            const epoch = deps.getLeaderEpoch(), generation = deps.getGeneration(), now = Date.now();
+            if (epoch === undefined || now - lastSweep < 60_000)
+                return;
+            lastSweep = now;
+            void settle(() => deps.getLeaderEpoch() === epoch && deps.getGeneration() === generation).catch(() => {
+                try {
+                    deps.onError();
+                }
+                catch { /* Diagnostics cannot change a released assignment. */ }
+            });
+        },
+    };
 }
 const TELEGRAM_SESSION_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 /**

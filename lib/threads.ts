@@ -54,6 +54,7 @@ import {
   TELEGRAM_STRICT_READ_FLAGS,
   createTelegramRuntimeStateReadCache,
   readTelegramRuntimeState,
+  TelegramRuntimeStateError,
   withTelegramFileTransaction,
   TELEGRAM_TRY_FILE_TRANSACTION,
   withTelegramRuntimeStateTransaction,
@@ -620,7 +621,7 @@ export interface TelegramSessionReplacementIntent {
   sourceInstanceId?: string;
 }
 
-/** Negative admission evidence only: no target, slot, or journal authority. */
+/** Negative admission evidence. The retained sources are denied, not authority to execute work. */
 interface RetiredWorkspaceEviction {
   cwd: string;
   sessionId?: string;
@@ -628,6 +629,11 @@ interface RetiredWorkspaceEviction {
   instanceSlot: string;
   bindingKey: string;
   retirementId: string;
+  pendingJournalCleanup?: {
+    profileKey: string;
+    sources: TelegramWorkspaceJournalSource[];
+    complete: boolean;
+  };
 }
 
 export interface TelegramTopicTargetFile {
@@ -771,7 +777,7 @@ export interface TelegramTopicTargetStore {
   ) => void;
   /** Current live-origin ownership veto; effect callers still require Workspace admission. False is not work/recipient/deletion authority. */
   /** Codec requirements from one canonical snapshot; neither execution readiness nor permission to mutate it. */
-  getWorkspaceReaderRequirements: () => { preDispatchRebind: boolean; cancelledOrphanIntent: boolean; cancelledOrphanCleanup: boolean; bindingEviction: boolean };
+  getWorkspaceReaderRequirements: () => { preDispatchRebind: boolean; cancelledOrphanIntent: boolean; cancelledOrphanCleanup: boolean; bindingEviction: boolean; slotJournalRetirement?: true };
   listProtectedLiveRebindTargets: () => TelegramTarget[];
   isWorkspaceLiveRebindCleanupTargetProtected: (
     expected: TelegramWorkspaceLiveRebindIntent,
@@ -880,6 +886,21 @@ export interface TelegramTopicTargetStore {
     issuedAtMs?: number,
   ) => Promise<boolean>;
   isRetiredWorkspaceTarget: (target: TelegramTarget, issuedAtMs?: number) => boolean;
+  /** Commit the exact old assignment's release; the caller owns the profile gate and liveness proof. */
+  releaseWorkspaceSlot: (
+    expected: TelegramWorkspaceThreadBinding,
+    owner: TelegramTopicTargetRecord | undefined,
+    operationId: string,
+    profileKey: string,
+    isCurrent: () => boolean,
+  ) => Promise<boolean>;
+  /** Deny replay/adoption even if physical cleanup could not finish. */
+  canReplayWorkspaceJournalSource: (source: TelegramWorkspaceJournalSource) => boolean;
+  listRetiredWorkspaceJournalSources: (profileKey: string) => TelegramWorkspaceJournalSource[];
+  isRetiredWorkspaceJournalSource: (source: TelegramWorkspaceJournalSource, profileKey: string) => boolean;
+  acknowledgeRetiredWorkspaceJournalSources: (
+    sources: readonly TelegramWorkspaceJournalSource[], profileKey: string, isCurrent: () => boolean,
+  ) => Promise<boolean>;
   commitInactiveWorkspaceCleanup: (
     expected:
       | TelegramWorkspaceThreadBinding
@@ -2013,7 +2034,7 @@ function parseRetiredWorkspaceEvictions(value: unknown): RetiredWorkspaceEvictio
   const keys = new Set<string>();
   return value.map((entry) => {
     if (!restoreObject(entry) ||
-      Object.keys(entry).some(key => !["cwd", "sessionId", "workspaceKey", "instanceSlot", "bindingKey", "retirementId"].includes(key)) ||
+      Object.keys(entry).some(key => !["cwd", "sessionId", "workspaceKey", "instanceSlot", "bindingKey", "retirementId", "pendingJournalCleanup"].includes(key)) ||
       typeof entry.cwd !== "string" || !entry.cwd || normalizeTelegramWorkspacePath(entry.cwd) !== entry.cwd ||
       (entry.sessionId !== undefined && (typeof entry.sessionId !== "string" || !entry.sessionId || normalizeTelegramSessionId(entry.sessionId) !== entry.sessionId)) ||
       typeof entry.workspaceKey !== "string" || !entry.workspaceKey ||
@@ -2024,11 +2045,22 @@ function parseRetiredWorkspaceEvictions(value: unknown): RetiredWorkspaceEvictio
     const sessionKey = entry.sessionId ? createTelegramSessionKey(entry.sessionId) : undefined;
     if (entry.bindingKey !== getExpectedWorkspaceBindingKey(entry.workspaceKey, entry.instanceSlot, sessionKey))
       throw new Error("Invalid retired Workspace eviction identity.");
+    let pendingJournalCleanup: RetiredWorkspaceEviction["pendingJournalCleanup"];
+    if (entry.pendingJournalCleanup !== undefined) {
+      const cleanup = entry.pendingJournalCleanup;
+      if (!restoreObject(cleanup) || Object.keys(cleanup).some(key => key !== "sources" && key !== "complete" && key !== "profileKey") ||
+          typeof cleanup.complete !== "boolean" || typeof cleanup.profileKey !== "string" || !cleanup.profileKey || cleanup.profileKey.length > 512)
+        throw new Error("Invalid retired Workspace journal cleanup evidence.");
+      const sources = normalizeWorkspaceJournalSources(cleanup.sources);
+      if (!sources) throw new Error("Invalid retired Workspace journal sources.");
+      pendingJournalCleanup = { sources, complete: cleanup.complete, profileKey: cleanup.profileKey };
+    }
     keys.add(entry.bindingKey);
     return {
       cwd: entry.cwd, ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
       workspaceKey: entry.workspaceKey, instanceSlot: entry.instanceSlot,
       bindingKey: entry.bindingKey, retirementId: entry.retirementId,
+      ...(pendingJournalCleanup ? { pendingJournalCleanup } : {}),
     };
   });
 }
@@ -5055,6 +5087,21 @@ export function createTelegramTopicTargetStore(
     const file = workspaceIO?.read();
     return file && scopeMatches(path, profile) ? file : undefined;
   };
+  const readJournalWorkspace = () => {
+    if (!workspaceIO) return readWorkspaceReadOnlyProjection();
+    const path = getPath(), profile = activeProfile();
+    // Concurrent registration publishes State by rename. Retry only an interrupted
+    // observation, never a decoded retirement, a missing section or a scope change.
+    for (let attempt = 0; attempt < 3 && scopeMatches(path, profile); attempt++) {
+      try { return readPublishedWorkspace(); }
+      catch (error) {
+        if (!(error instanceof TelegramRuntimeStateError) || !error.readCondition) throw error;
+      }
+    }
+    return undefined;
+  };
+  const matchesJournalSource = (a: TelegramWorkspaceJournalSource, b: TelegramWorkspaceJournalSource) =>
+    a.sessionId === b.sessionId && a.recipientBindingKey === b.recipientBindingKey;
   const runtimeProjection = consolidated
     ? createTelegramRuntimeProjectionStore({
         getPath,
@@ -6726,6 +6773,7 @@ export function createTelegramTopicTargetStore(
         cancelledOrphanIntent: file.workspaceRestore?.temporaryThreads?.some(value => value.phase === "orphan-cancelled") === true,
         cancelledOrphanCleanup: file.workspaceRestore?.temporaryThreads?.some(value => value.phase === "orphan-cancelled" && value.cleanupIssued) === true,
         bindingEviction: !!file.retiredWorkspaceEvictions?.length || file.workspaceBindings?.some(value => value.eviction !== undefined) === true,
+        ...(file.retiredWorkspaceEvictions?.some(value => value.pendingJournalCleanup !== undefined) ? { slotJournalRetirement: true as const } : {}),
       };
     },
     listProtectedLiveRebindTargets() {
@@ -7180,8 +7228,9 @@ export function createTelegramTopicTargetStore(
     },
     listWorkspaceSessionIdsForSweep(adoption) {
       if (!workspaceIO) throw new Error("Session sweep requires consolidated Workspace storage.");
-      const published = workspaceIO.read()?.workspaceBindings ?? [];
-      return [...workspaceBindings.values(), ...published].map(binding => {
+      const published = workspaceIO.read();
+      const bindings = [...workspaceBindings.values(), ...(published?.workspaceBindings ?? [])];
+      const kept = bindings.map(binding => {
         if (adoption && binding.sessionId) {
           // A re-key may already be durable when final registration refuses. Defer
           // one sweep interval for exact same-key succession, never for history alone.
@@ -7195,6 +7244,13 @@ export function createTelegramTopicTargetStore(
         }
         return binding.sessionId;
       });
+      for (const entry of [...retiredWorkspaceEvictions, ...(published?.retiredWorkspaceEvictions ?? [])]) {
+        if (!entry.pendingJournalCleanup) continue;
+        // Only exact retirement cleanup may settle these families. The generic
+        // sweeper cannot interpret retained receipts or cross-journal custody.
+        kept.push(entry.sessionId, ...entry.pendingJournalCleanup.sources.map(source => source.sessionId));
+      }
+      return kept;
     },
     getWorkspaceBindingByTarget(target, sessionId) {
       const binding = Array.from(workspaceBindings.values()).find(
@@ -7518,6 +7574,115 @@ export function createTelegramTopicTargetStore(
     isRetiredWorkspaceTarget(target, issuedAtMs) {
       return isReleasedTarget(syncObservations, target, issuedAtMs);
     },
+    async releaseWorkspaceSlot(expected, owner, operationId, profileKey, isCurrent) {
+      if (workspaceRetirementCommitInFlight || !isCurrent() || !expected.slot || !operationId || !profileKey ||
+          expected.target.threadId === undefined) return false;
+      const key = getWorkspaceBindingMapKey(expected);
+      if (!isDeepStrictEqual(workspaceBindings.get(key), expected) ||
+          Array.from(workspaceBindings.values()).filter(binding =>
+            binding.slot === expected.slot || targetMatches(binding.target, expected.target)).length !== 1)
+        return false;
+      const matching = Array.from(records.entries()).filter(([, record]) =>
+        ThreadReconciler.isCurrentThreadRecord(record) &&
+        (record.slot === expected.slot || targetMatches(record.target, expected.target)));
+      const old = matching[0];
+      if (owner ? matching.length !== 1 || !old || !isDeepStrictEqual(old[1], owner) ||
+          owner.slot !== expected.slot || !targetMatches(owner.target, expected.target) : matching.length !== 0)
+        return false;
+      const nowMs = getNowMs();
+      if (old) records.delete(old[0]);
+      if (isWorkspaceBindingLocallyProtected(expected, nowMs)) {
+        if (old) records.set(...old);
+        return false;
+      }
+      const retained = retiredWorkspaceEvictions;
+      const observations = syncObservations;
+      const sources = [...(expected.journalSources ?? [])];
+      if (expected.sessionId && owner?.owner?.kind === "manual-follower") {
+        const source = { sessionId: expected.sessionId, recipientBindingKey: owner.profileKey };
+        if (!sources.some(existing => matchesJournalSource(existing, source))) sources.push(source);
+      }
+      const hasSharedSource = (source: TelegramWorkspaceJournalSource) => Array.from(workspaceBindings.values()).some(
+        binding => binding.bindingKey !== expected.bindingKey && binding.journalSources?.some(value => matchesJournalSource(value, source)),
+      );
+      const exclusiveSources = sources.filter(source => !hasSharedSource(source));
+      // Shared families remain under their surviving binding, not an unknown retired source.
+      const complete = expected.journalBindingsComplete === true;
+      const retirement: RetiredWorkspaceEviction = {
+        cwd: expected.cwd, ...(expected.sessionId ? { sessionId: expected.sessionId } : {}), workspaceKey: expected.workspaceKey,
+        instanceSlot: expected.instanceSlot, bindingKey: expected.bindingKey, retirementId: operationId,
+        ...(!complete || exclusiveSources.length ? { pendingJournalCleanup: { sources: exclusiveSources, complete, profileKey } } : {}),
+      };
+      workspaceRetirementCommitInFlight = true;
+      workspaceBindings.delete(key);
+      retiredWorkspaceEvictions = [...retained.filter(entry => entry.bindingKey !== expected.bindingKey), retirement];
+      syncObservations = [...observations.filter(entry => !targetMatches(entry.target, expected.target)), {
+        target: { ...expected.target }, observedAtMs: nowMs, syncStatus: "unknown", lastReconcileAction: PRESSURE_RELEASE,
+      }];
+      markDirty();
+      const restore = () => {
+        if (old) records.set(...old);
+        workspaceBindings.set(key, expected);
+        retiredWorkspaceEvictions = retained;
+        syncObservations = observations;
+        markDirty();
+      };
+      try {
+        if (await persistSnapshot(undefined, isCurrent)) return true;
+        restore();
+        return false;
+      } catch (error) {
+        // A lost publication acknowledgment must not resurrect the old writer.
+        try { await loadFromDisk(); } catch { restore(); throw error; }
+        if (retiredWorkspaceEvictions.some(entry => isDeepStrictEqual(entry, retirement)) && !workspaceBindings.has(key)) return true;
+        throw error;
+      } finally {
+        workspaceRetirementCommitInFlight = false;
+      }
+    },
+    canReplayWorkspaceJournalSource(source) {
+      try {
+        const file = readJournalWorkspace();
+        return !!file && !file.retiredWorkspaceEvictions?.some(entry => entry.pendingJournalCleanup &&
+          (entry.pendingJournalCleanup.sources.some(value => matchesJournalSource(value, source)) ||
+           (!entry.pendingJournalCleanup.complete && entry.sessionId === source.sessionId)));
+      } catch { return false; }
+    },
+    listRetiredWorkspaceJournalSources(profileKey) {
+      const file = readJournalWorkspace();
+      return file?.retiredWorkspaceEvictions?.flatMap(entry => entry.pendingJournalCleanup?.profileKey === profileKey
+        ? entry.pendingJournalCleanup.sources : []) ?? [];
+    },
+    isRetiredWorkspaceJournalSource(source, profileKey) {
+      const file = readJournalWorkspace();
+      return !!file?.retiredWorkspaceEvictions?.some(entry => entry.pendingJournalCleanup?.profileKey === profileKey &&
+        entry.pendingJournalCleanup.sources.some(value => matchesJournalSource(value, source))) &&
+        !file.workspaceBindings?.some(binding => binding.journalSources?.some(value => matchesJournalSource(value, source)));
+    },
+    async acknowledgeRetiredWorkspaceJournalSources(sources, profileKey, isCurrent) {
+      if (!isCurrent() || workspaceRetirementCommitInFlight) return false;
+      const previous = retiredWorkspaceEvictions;
+      let changed = false;
+      retiredWorkspaceEvictions = previous.map(entry => {
+        const cleanup = entry.pendingJournalCleanup;
+        if (cleanup?.profileKey !== profileKey || !cleanup.sources.some(value => sources.some(source => matchesJournalSource(value, source)))) return entry;
+        changed = true;
+        const next = { ...entry };
+        const remaining = cleanup.sources.filter(value => !sources.some(source => matchesJournalSource(value, source)));
+        if (cleanup.complete && !remaining.length) delete next.pendingJournalCleanup;
+        else next.pendingJournalCleanup = { ...cleanup, sources: remaining };
+        return next;
+      });
+      if (!changed) return true;
+      markDirty();
+      try {
+        if (await persistSnapshot(undefined, isCurrent)) return true;
+      } finally {
+        // Read durable evidence instead of reviving an already-acknowledged cleanup.
+        await loadFromDisk();
+      }
+      return false;
+    },
     async commitWorkspaceRetirement(expected, isCurrent, issuedAtMs) {
       if (workspaceRetirementCommitInFlight || !isCurrent()) return false;
       const normalized = normalizeWorkspaceRetirementIntent(expected);
@@ -7832,6 +7997,7 @@ export function createTelegramTopicTargetStore(
           binding.sessionId === normalizedSessionId &&
           binding.eviction !== undefined,
       );
+      if (retiredEviction?.pendingJournalCleanup) return undefined;
       if (
         (evictedBinding || retiredEviction) &&
         !(

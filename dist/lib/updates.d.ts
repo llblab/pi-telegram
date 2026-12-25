@@ -115,7 +115,9 @@ export declare function getAuthorizedTelegramEditedMessage(update: TelegramUpdat
 export declare function getAuthorizedTelegramGuestMessage(update: TelegramUpdateRouting): TelegramGuestMessage | undefined;
 /** Evaluates sender access for an inbound message, guest query, or callback against profile access lists. */
 export declare function evaluateTelegramUpdateAccess(update: TelegramUpdateRouting, allowedUserId?: number, access?: TelegramProfileAccessConfig): TelegramAccessDecision | undefined;
-export type TelegramMessageOwnershipView = TelegramBusForwardOwnership;
+export type TelegramMessageOwnershipView = TelegramBusForwardOwnership & {
+    target?: TelegramTarget;
+};
 export type TelegramMessageOwnershipLookup = (chatId: number, messageId: number) => TelegramMessageOwnershipView | undefined;
 export type TelegramTargetOwnershipView = TelegramBusForwardOwnership;
 export type TelegramTargetOwnershipLookup = (target: TelegramTarget) => TelegramTargetOwnershipView | undefined;
@@ -406,6 +408,11 @@ export interface TelegramUpdateHandlerPorts<TContext, TCallbackQuery extends Tel
     answerGuestQuery: (guestQueryId: string, text?: string, options?: Pick<TelegramUnauthorizedReplyOptions, "parseMode">) => Promise<void>;
     handleAuthorizedTelegramCallbackQuery: (query: TCallbackQuery, ctx: TContext) => Promise<void>;
     sendTextReply: (chatId: number, replyToMessageId: number, text: string, options?: TelegramUnauthorizedReplyOptions) => Promise<number | undefined>;
+    /** Retired Workspace targets cannot resurrect polling input or cached forwarding ownership. */
+    isRetiredWorkspaceTarget?: (target: {
+        chatId: number;
+        threadId?: number;
+    }) => Promise<boolean>;
     /** Private Delivery replies run after sender admission and before any ordinary ownership/routing/input lane. */
     handleAuthorizedTelegramDeliveryReply?: (message: TMessage, ctx: TContext, edited: boolean) => Promise<boolean>;
     handleAuthorizedTelegramMessage: (message: TMessage, ctx: TContext) => Promise<void>;
@@ -1276,6 +1283,8 @@ export interface TelegramUpdateAdmissionLifecycleAssemblyDeps<TUpdate extends Te
         capturePublicationRegistration?: () => {
             isCurrent(): boolean;
         } | undefined;
+        /** Durable binding may have been retired before this process observes a lost heartbeat. */
+        isPublishedBindingCurrent?: (generation: string) => boolean;
         getSessionGeneration?: () => number;
         /** Session succession before worker creation, under the exact generation-fenced binding. */
         prepareBinding?: (binding: TelegramUpdateAdmissionLifecycleJournalBinding & {
@@ -1287,6 +1296,7 @@ export interface TelegramUpdateAdmissionLifecycleAssemblyDeps<TUpdate extends Te
 export type TelegramUpdateAdmissionWorkerRuntimeDeps<TUpdate extends TelegramJournaledUpdate & TelegramUpdateFlow, TContext> = Omit<TelegramUpdateWorkerRuntimeDeps<TContext>, "executeUpdate"> & {
     defaultHandle: (update: TUpdate, ctx: TContext, execution?: TelegramUpdateExecutionFence) => Promise<void>;
     prepareUpdateForExecution?: (update: TUpdate) => TUpdate;
+    assertExecutionPublished?: () => void;
     registry?: TelegramUpdateHandlerRegistry;
 };
 /** Compose source-bound routing and late grouped settlement under one worker. */

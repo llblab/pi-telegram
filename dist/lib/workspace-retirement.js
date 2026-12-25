@@ -1571,6 +1571,76 @@ export function createTelegramWorkspaceSlotRotation(input) {
             catch (error) {
                 if (!(error instanceof TelegramWorkspaceSlotUnavailableError))
                     throw error;
+                if (input.releaseInactiveAssignment) {
+                    const retired = await input.releaseInactiveAssignment(isCurrent);
+                    if (!retired)
+                        throw new Error("All 26 Telegram Workspace slots are in use. No inactive slot is available.");
+                    if (retired === "free") {
+                        assertCurrent();
+                        return operation();
+                    }
+                    try {
+                        assertCurrent();
+                        return await operation();
+                    }
+                    finally {
+                        if (isCurrent() && input.settleReleasedJournalSources) {
+                            void input.settleReleasedJournalSources(isCurrent).catch(() => {
+                                try {
+                                    input.recordEvent("Retired Workspace journal cleanup deferred.", { phase: "pressure-journal-cleanup" });
+                                }
+                                catch { /* Cleanup cannot change reassignment. */ }
+                            });
+                        }
+                        const { chatId, threadId } = retired;
+                        if (threadId !== undefined && isCurrent() && input.shouldDeleteReleasedThread) {
+                            void Promise.resolve().then(async () => {
+                                if (!isCurrent() || !await input.shouldDeleteReleasedThread())
+                                    return;
+                                // A released letter is never fenced again. Exclude competing operations
+                                // on the old target only until the single transport attempt is issued.
+                                const cleanup = await runWithTelegramWorkspaceAdmissionsAsync({
+                                    ledger: admission, operationId: createTelegramWorkspaceAdmissionOperationId(),
+                                    operationKind: "workspace.delete-released-thread", assertCurrent,
+                                    scopes: [{ kind: "target", target: { chatId, threadId } }],
+                                    operation: assertLease => input.runExclusive(async () => {
+                                        assertCurrent();
+                                        await input.store.load();
+                                        assertCurrent();
+                                        let spent = false;
+                                        const response = input.deleteThread(() => {
+                                            assertLease?.();
+                                            if (spent || !isCurrent() || !input.store.isRetiredWorkspaceTarget(retired) ||
+                                                input.store.listWorkspaceBindings().some(row => sameTarget(row.target, retired)) ||
+                                                input.store.list().some(row => sameTarget(row.target, retired)) ||
+                                                input.store.listPendingProvisions().some(row => row.target && sameTarget(row.target, retired)))
+                                                throw new Error("Released Workspace Thread cleanup lost its exact target.");
+                                            spent = true;
+                                            return { chatId, threadId };
+                                        });
+                                        // Observe rejection even if asynchronous lease release fails.
+                                        void response.catch(() => { });
+                                        return { response };
+                                    }),
+                                });
+                                await cleanup.response;
+                            }).catch(() => {
+                                try {
+                                    input.recordEvent("Released Workspace Thread cleanup unconfirmed.", { phase: "pressure-cleanup" });
+                                }
+                                catch { /* No retry after an ambiguous delete. */ }
+                            });
+                        }
+                    }
+                }
+                const assertLiveCapacity = input.assertLiveCapacityAllowsRotation;
+                if (assertLiveCapacity)
+                    await input.runExclusive(async () => {
+                        assertCurrent();
+                        await input.store.load();
+                        assertCurrent();
+                        assertLiveCapacity();
+                    });
                 if (input.recoverDamagedJournal && isCurrent()) {
                     const reset = await recovery.run({
                         operationId: createTelegramWorkspaceAdmissionOperationId(),

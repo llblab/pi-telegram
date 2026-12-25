@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## 0.73.0: Demand-Driven Slot Rotation
+
+- `Slot rotation`: At full A–Z capacity, an explicit new connection can reuse the oldest assignment silent for more than 24 seconds without waiting on its queue, journal or Thread cleanup. The old assignment cannot replay pending work, and its Thread is only deleted if automatic cleanup is enabled. Free-capacity connects and ordinary Restore keep their existing behavior. Update all instances sharing the bot together.
+
 ## 0.72.0: SQLite Runtime Storage
 
 - `Upgrade`: Stop all Pi instances sharing an agent directory, update them together, then restart. First startup moves State and both log generations into `runtime/` without moving journals. Concurrent starters serialize the move and resume verified interruptions. Conflicting layouts refuse startup; do not delete State, journals, or locks to force it.

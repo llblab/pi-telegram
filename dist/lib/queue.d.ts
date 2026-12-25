@@ -221,7 +221,9 @@ export declare function createTelegramQueueAdmissionReceipt(options: {
 export declare function getTelegramQueueLaneContract(lane: TelegramQueueLane): TelegramQueueLaneContract;
 export declare function isTelegramQueueItemAdmissionValid(item: Pick<TelegramQueueItem, "kind" | "queueLane">): boolean;
 export declare function assertTelegramQueueItemAdmissionValid(item: Pick<TelegramQueueItem, "kind" | "queueLane" | "admissionReceipts">): void;
-type TelegramTurnProtectionRelease = () => void;
+type TelegramTurnProtectionRelease = (() => void) & {
+    assertCurrent?: () => void;
+};
 /** Return undefined only where protection does not apply; a refused acquisition must throw. */
 export type TelegramAcquireActiveTurnProtection = (target: TelegramQueueTarget) => TelegramTurnProtectionRelease | undefined;
 export declare function createTelegramQueueStore<TContext = unknown>(initialItems?: TelegramQueueItem<TContext>[]): TelegramQueueStateStore<TContext>;

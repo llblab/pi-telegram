@@ -2923,6 +2923,10 @@ export function createTelegramInboundRouteRuntime<
     answerGuestQuery: deps.answerGuestQuery,
     handleAuthorizedTelegramCallbackQuery: callbackHandler,
     sendTextReply: deps.sendTextReply,
+    isRetiredWorkspaceTarget: deps.threadStore ? async (target) => {
+      await deps.threadStore!.load();
+      return deps.threadStore!.isRetiredWorkspaceTarget(target);
+    } : undefined,
     handleAuthorizedTelegramDeliveryReply: privateTextReply ? async (message, _ctx, edited) => {
       // Private Delivery input lanes are private-chat only: group traffic always belongs to group routing.
       if (message.chat?.type !== "private") return false;
@@ -3322,6 +3326,10 @@ export function createTelegramInboundRouteRuntime<
         }
         await deps.threadStore.load();
         assertRoutingCurrent();
+        const target = Updates.getTelegramMessageTarget(message);
+        // A lost forward ACK can leave the original in polling. A retired target
+        // must never re-enter routing review or acquire the replacement letter.
+        if (target?.threadId !== undefined && deps.threadStore.isRetiredWorkspaceTarget(target)) return;
         if (
           Updates.isTelegramHistoricalInput(
             message,
@@ -3339,14 +3347,10 @@ export function createTelegramInboundRouteRuntime<
           await textDispatch.handleMessage(message as TMessage, ctx);
           return;
         }
-        const target = Updates.getTelegramMessageTarget(message);
         if (!target?.threadId) {
           await textDispatch.handleMessage(message as TMessage, ctx);
           return;
         }
-        // A tab may outlive pressure retirement. Never reclaim it or issue a second cleanup.
-        if (deps.threadStore.isRetiredWorkspaceTarget(target))
-          throw new Error("Telegram routing is unavailable for a retired Workspace Thread.");
         const instanceId = deps.getCurrentInstanceId?.();
         const leaderProfileKey = ThreadReroute.getLeaderTopicProfileKey(ctx, instanceId);
         const unboundTarget = {

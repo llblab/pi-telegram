@@ -593,7 +593,7 @@ function isPendingTelegramTurn<TContext = unknown>(
   return item.kind === "prompt";
 }
 
-type TelegramTurnProtectionRelease = () => void;
+type TelegramTurnProtectionRelease = (() => void) & { assertCurrent?: () => void };
 /** Return undefined only where protection does not apply; a refused acquisition must throw. */
 export type TelegramAcquireActiveTurnProtection = (
   target: TelegramQueueTarget,
@@ -4272,10 +4272,12 @@ export function createTelegramQueueDispatchController<TContext = unknown>(
       const executePlan = (): void => {
         const prompt = dispatchPlan.kind === "prompt" || dispatchPlan.kind === "steer" ? dispatchPlan.item : undefined;
         let protection: TelegramTurnProtection | undefined;
+        let assertSubmissionCurrent: (() => void) | undefined;
         if (prompt && deps.acquireActiveTurnProtection) {
           if (pendingTurnProtections.has(prompt)) return;
           try {
             const release = deps.acquireActiveTurnProtection({ ...(prompt.target ?? { chatId: prompt.chatId }) });
+            assertSubmissionCurrent = release?.assertCurrent;
             if (release) protection = createTurnProtection(() => {
               try { release(); } catch (error) {
                 try { deps.recordRuntimeEvent?.("dispatch", error, { phase: "active-turn-protection-release" }); }
@@ -4294,6 +4296,8 @@ export function createTelegramQueueDispatchController<TContext = unknown>(
           pendingTurnProtections.set(prompt, protection);
           handedOff = true;
           try {
+            // Prompt hooks and durable receipt settlement may have outlived the assignment.
+            assertSubmissionCurrent?.();
             deps.sendUserMessage(...args);
           } catch (error) {
             // A synchronous agent_start, if already observed, owns the handle now.

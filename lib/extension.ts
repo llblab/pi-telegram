@@ -82,6 +82,7 @@ const telegramBusProtocolIdentity =
     Bus.TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER,
     Bus.TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER,
     Bus.TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
+    Bus.TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT,
     Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION,
     ...Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES,
     Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET,
@@ -264,6 +265,9 @@ export default function (
         );
       },
       getActiveFollowerBindingKey: getTelegramManualFollowerProfileKey,
+      canReplayFollowerSource(source) {
+        return threadStore.canReplayWorkspaceJournalSource(source);
+      },
       getActiveFollowerSessionId() {
         return telegramBusFollowerRegistrationState.getSessionId(
           Pi.getExtensionContextSessionId(telegramSessionContextStore.get()),
@@ -590,55 +594,6 @@ export default function (
     });
   const captureWorkspaceExternalProtection =
     workspaceProtectionObserver.capture;
-  const pruneWorkspaceJournalEvidence =
-    WorkspaceRetirement.createTelegramWorkspaceJournalEvidencePruner({
-      store: threadStore,
-      getAdmission: workspaceAdmissionRuntime.resolve,
-      getLeaderEpoch: getCurrentLeaderEpoch,
-      runExclusive: telegramWorkspaceOperationRuntime.runExclusive,
-      protection: workspaceProtectionObserver,
-    });
-  const reclaimTelegramWorkspaceDeadOwnerQueue =
-    WorkspaceRetirement.createTelegramWorkspaceDeadOwnerQueueReclaimer({
-      getExternalProtection: captureWorkspaceExternalProtection,
-      ...workspaceRetirementJournalPorts,
-      withJournalReference(binding, operation) {
-        if (!binding.recoveryKey)
-          throw new Error(
-            "Telegram workspace journal reference identity is unavailable.",
-          );
-        return telegramJournalReferenceRegistry.withReference(
-          {
-            referenceClass: "workspace-retirement",
-            recoveryKey: binding.recoveryKey,
-          },
-          operation,
-        );
-      },
-      getRecoveryOwner() {
-        return {
-          instanceId: telegramInstanceId,
-          processId: telegramProcessId,
-          processBirthId: telegramQueueProcessBirthId,
-          sessionGeneration: telegramSessionContextStore.getGeneration(),
-        };
-      },
-      getQueueOwnerLiveness: ProcessIdentity.getTelegramProcessLiveness,
-      onMutationError(error) {
-        recordRuntimeEvent(
-          "Telegram dead-owner queue reclamation was refused.",
-          {
-            error: error instanceof Error ? error.message : String(error),
-          },
-        );
-      },
-      isBindingCurrent(binding) {
-        return WorkspaceRetirement.isCurrentTelegramWorkspaceBinding(
-          threadStore,
-          binding,
-        );
-      },
-    });
   const inactiveThreadCleanupRuntime =
     ThreadCleanupManager.createTelegramInactiveThreadCleanupRuntime({
       store: threadStore,
@@ -1929,6 +1884,12 @@ export default function (
       isRegistered: telegramBusFollowerRegistrationState.isRegistered,
       getGeneration: telegramBusFollowerRegistrationState.getGeneration,
       capturePublicationRegistration: telegramBusFollowerRegistrationState.capturePublicationRegistration,
+      isPublishedBindingCurrent(generation) {
+        const target = telegramBusFollowerRegistrationState.getTarget();
+        if (target?.threadId === undefined) return true;
+        const ctx = telegramSessionContextStore.get();
+        return !!ctx && captureAppendAuthority(ctx, generation)?.() === true;
+      },
       async prepareBinding(binding) {
         await telegramJournalBindingRuntime.prepareActiveFollowerSuccession(
           function () {
@@ -2532,6 +2493,22 @@ export default function (
         ];
       },
     });
+  const retiredJournalCleanup = Recovery.createTelegramRetiredJournalCleanup({
+    store: threadStore,
+    runExclusive: telegramWorkspaceOperationRuntime.runExclusive,
+    serialize: withTelegramJournalSourceSerialization,
+    getDirectory: Paths.resolveTelegramTempDir,
+    resolveJournalPath(source, profile) {
+      return Paths.resolveTelegramSessionJournalPath(source.sessionId, source.recipientBindingKey, undefined, profile);
+    },
+    getProfileName: configStore.getActiveProfileName,
+    getProfileKey() { return workspaceAdmissionRuntime.resolve()?.getProfileKey(); },
+    getBotToken: configStore.getBotToken,
+    getBotId: getTelegramBotId,
+    getLeaderEpoch: getCurrentLeaderEpoch,
+    getGeneration: telegramSessionContextStore.getGeneration,
+    onError() { recordRuntimeEvent("Retired Workspace journal cleanup deferred.", { phase: "pressure-journal-cleanup" }); },
+  });
   const telegramBusLeaderRuntime =
     BusLeader.createTelegramBusLeaderRuntimeAssembly<Pi.ExtensionContext>({
       runtime: {
@@ -2576,6 +2553,7 @@ export default function (
         isFollowerProcessAlive: ProcessIdentity.isProcessAlive,
         afterFollowerPrune() {
           telegramSessionFolderSweeper.sweep();
+          retiredJournalCleanup.afterFollowerPrune();
         },
         shouldCleanupConfirmedDeadFollower:
           configControls.resolveAutomaticThreadCleanupEnabled,
@@ -2612,16 +2590,11 @@ export default function (
       runWorkspaceOperation: telegramWorkspaceOperationRuntime.run,
       captureWorkspaceExternalProtection,
       workspaceRotation: {
-        recoverDamagedJournal(isCurrent) {
-          return workspaceJournals.recover(isCurrent,
-            WorkspaceRetirement.canResetPressureJournal.bind(undefined,
-              threadStore.listWorkspaceBindings, telegramBusFollowerRegistry.list, configStore.getActiveProfileName));
-        },
+        settleReleasedJournalSources: retiredJournalCleanup.settle,
+        shouldDeleteReleasedThread: configControls.resolveAutomaticThreadCleanupEnabled,
         getAdmission: workspaceAdmissionRuntime.resolve,
         runExclusive: telegramWorkspaceOperationRuntime.runExclusive,
         deleteThread: directTelegramApiRuntime.deleteWorkspaceThread,
-        pruneJournalEvidence: pruneWorkspaceJournalEvidence,
-        reclaimDeadOwnerQueuedWork: reclaimTelegramWorkspaceDeadOwnerQueue,
       },
       callApi(method, body, options) {
         return directTelegramApiRuntime.call(method, body, options);

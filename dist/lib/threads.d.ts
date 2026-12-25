@@ -461,7 +461,7 @@ export interface TelegramSessionReplacementIntent {
      */
     sourceInstanceId?: string;
 }
-/** Negative admission evidence only: no target, slot, or journal authority. */
+/** Negative admission evidence. The retained sources are denied, not authority to execute work. */
 interface RetiredWorkspaceEviction {
     cwd: string;
     sessionId?: string;
@@ -469,6 +469,11 @@ interface RetiredWorkspaceEviction {
     instanceSlot: string;
     bindingKey: string;
     retirementId: string;
+    pendingJournalCleanup?: {
+        profileKey: string;
+        sources: TelegramWorkspaceJournalSource[];
+        complete: boolean;
+    };
 }
 export interface TelegramTopicTargetFile {
     version: 1;
@@ -529,6 +534,7 @@ export interface TelegramTopicTargetStore {
         cancelledOrphanIntent: boolean;
         cancelledOrphanCleanup: boolean;
         bindingEviction: boolean;
+        slotJournalRetirement?: true;
     };
     listProtectedLiveRebindTargets: () => TelegramTarget[];
     isWorkspaceLiveRebindCleanupTargetProtected: (expected: TelegramWorkspaceLiveRebindIntent) => boolean;
@@ -598,6 +604,13 @@ export interface TelegramTopicTargetStore {
     replaceWorkspaceRetirementIntent: (expected: TelegramWorkspaceRetirementIntent, replacement: TelegramWorkspaceRetirementIntent, isCurrent: () => boolean) => Promise<boolean>;
     commitWorkspaceRetirement: (expected: TelegramWorkspaceRetirementIntent, isCurrent: () => boolean, issuedAtMs?: number) => Promise<boolean>;
     isRetiredWorkspaceTarget: (target: TelegramTarget, issuedAtMs?: number) => boolean;
+    /** Commit the exact old assignment's release; the caller owns the profile gate and liveness proof. */
+    releaseWorkspaceSlot: (expected: TelegramWorkspaceThreadBinding, owner: TelegramTopicTargetRecord | undefined, operationId: string, profileKey: string, isCurrent: () => boolean) => Promise<boolean>;
+    /** Deny replay/adoption even if physical cleanup could not finish. */
+    canReplayWorkspaceJournalSource: (source: TelegramWorkspaceJournalSource) => boolean;
+    listRetiredWorkspaceJournalSources: (profileKey: string) => TelegramWorkspaceJournalSource[];
+    isRetiredWorkspaceJournalSource: (source: TelegramWorkspaceJournalSource, profileKey: string) => boolean;
+    acknowledgeRetiredWorkspaceJournalSources: (sources: readonly TelegramWorkspaceJournalSource[], profileKey: string, isCurrent: () => boolean) => Promise<boolean>;
     commitInactiveWorkspaceCleanup: (expected: TelegramWorkspaceThreadBinding | {
         cwd: string;
         workspaceKey: string;

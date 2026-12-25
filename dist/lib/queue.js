@@ -2724,11 +2724,13 @@ export function createTelegramQueueDispatchController(deps) {
             const executePlan = () => {
                 const prompt = dispatchPlan.kind === "prompt" || dispatchPlan.kind === "steer" ? dispatchPlan.item : undefined;
                 let protection;
+                let assertSubmissionCurrent;
                 if (prompt && deps.acquireActiveTurnProtection) {
                     if (pendingTurnProtections.has(prompt))
                         return;
                     try {
                         const release = deps.acquireActiveTurnProtection({ ...(prompt.target ?? { chatId: prompt.chatId }) });
+                        assertSubmissionCurrent = release?.assertCurrent;
                         if (release)
                             protection = createTurnProtection(() => {
                                 try {
@@ -2755,6 +2757,8 @@ export function createTelegramQueueDispatchController(deps) {
                     pendingTurnProtections.set(prompt, protection);
                     handedOff = true;
                     try {
+                        // Prompt hooks and durable receipt settlement may have outlived the assignment.
+                        assertSubmissionCurrent?.();
                         deps.sendUserMessage(...args);
                     }
                     catch (error) {

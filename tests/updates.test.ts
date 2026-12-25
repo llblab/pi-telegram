@@ -5624,6 +5624,7 @@ test("Admission runtime binding owns late leader and follower selection", async 
 test("Admission runtime assembly owns queue identity and leader/follower workers", async () => {
   const leaderStorage = createTestUpdateWorkerJournal([1]);
   const followerStorage = createTestUpdateWorkerJournal([2]);
+  const unpublished = createTestUpdateWorkerJournal([3]);
   let followerRegistered = false;
   let followerGeneration: string | undefined = "generation-1";
   const runtimeBinding = createTelegramUpdateAdmissionRuntimeBinding<string>({
@@ -5670,12 +5671,13 @@ test("Admission runtime assembly owns queue identity and leader/follower workers
         runtimeKey: "follower-runtime",
         recoveryKey: "follower-binding",
         journal: {
-          ...followerStorage.journal,
+          ...(followerGeneration === "generation-2" ? unpublished : followerStorage).journal,
           appendBatch: () => ({ nonExcludedUpdateIds: [] }),
         },
       }),
       isRegistered: () => followerRegistered,
       getGeneration: () => followerGeneration,
+      isPublishedBindingCurrent: generation => generation === "generation-1",
       prepareUpdateForExecution: (update) => ({
         ...update,
         prepared: true,
@@ -5707,7 +5709,10 @@ test("Admission runtime assembly owns queue identity and leader/follower workers
 
   followerGeneration = "generation-2";
   await assembly.follower.onTransportChanged("follower-context");
+  await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(assembly.follower.getJournalBindingKey(), "follower-binding");
+  assert.deepEqual(handled.map(row => row.updateId), [1, 2], "Unpublished registration retains custody without execution");
+  assert.deepEqual(unpublished.getUpdateIds(), [3]);
   await runtimeBinding.onSessionShutdown();
 });
 

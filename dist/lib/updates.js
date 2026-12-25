@@ -12,7 +12,7 @@ import { createTelegramUserPairingRuntime, evaluateTelegramSenderAccess, getTele
 import { TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_VERSION, areTelegramUpdateJournalQueueOwnersEqual, createTelegramUpdateJournalEntryDigest, doesTelegramJournalUpdateNameThread, isTelegramJournalLoneCallbackUpdate, getTelegramUpdateJournalBindingPath, isTelegramUpdateJournalLegacyFamilyVersion, isTelegramUpdateJournalQueueOwnerProcess, parseTelegramUpdateJournalQueueOwner, } from "./journal.js";
 import { isPiStaleContextError } from "./pi.js";
 import { areTelegramQueueAdmissionReceiptsEqual, createTelegramQueueHandoff, createTelegramQueueHandoffPayload, removeTelegramQueueItemByReceipt, } from "./queue.js";
-import { createTelegramPrivateTarget, createTelegramThreadTarget, matchesTelegramGroupChat, parseTelegramGroupTarget, } from "./target.js";
+import { areTelegramTargetsEqual, createTelegramPrivateTarget, createTelegramThreadTarget, matchesTelegramGroupChat, parseTelegramGroupTarget, } from "./target.js";
 import { isWireRecord as isTelegramUpdateAdmissionRecord, isNonEmptyWireString as isTelegramUpdateAdmissionString, } from "./wire.js";
 export const TELEGRAM_PRIORITY_REACTIONS = [
     { id: 10, name: "like", emoji: "👍" },
@@ -815,6 +815,7 @@ export function createTelegramPairedUpdateRuntime(deps) {
         answerGuestQuery: deps.answerGuestQuery,
         handleAuthorizedTelegramCallbackQuery: deps.handleAuthorizedTelegramCallbackQuery,
         sendTextReply: deps.sendTextReply,
+        isRetiredWorkspaceTarget: deps.isRetiredWorkspaceTarget,
         handleAuthorizedTelegramDeliveryReply: deps.handleAuthorizedTelegramDeliveryReply,
         handleAuthorizedTelegramMessage: deps.handleAuthorizedTelegramMessage,
         handleAuthorizedTelegramEditedMessage: deps.handleAuthorizedTelegramEditedMessage,
@@ -855,6 +856,7 @@ export function createTelegramUpdateRuntime(deps) {
             answerGuestQuery: deps.answerGuestQuery,
             handleAuthorizedTelegramCallbackQuery: deps.handleAuthorizedTelegramCallbackQuery,
             sendTextReply: deps.sendTextReply,
+            isRetiredWorkspaceTarget: deps.isRetiredWorkspaceTarget,
             handleAuthorizedTelegramDeliveryReply: deps.handleAuthorizedTelegramDeliveryReply,
             handleAuthorizedTelegramMessage: deps.handleAuthorizedTelegramMessage,
             handleAuthorizedTelegramEditedMessage: deps.handleAuthorizedTelegramEditedMessage,
@@ -1024,6 +1026,13 @@ export async function executeTelegramUpdatePlan(plan, deps) {
             await deps.sendTextReply(replyTarget.chatId, replyTarget.messageId, "Telegram bridge paired with this account.", { target: replyTarget });
             assertExecutionCurrent();
         }
+        const messageTarget = getTelegramMessageTarget(plan.message);
+        if (plan.message.chat.type === "private" && messageTarget?.threadId !== undefined && deps.isRetiredWorkspaceTarget) {
+            const retired = await deps.isRetiredWorkspaceTarget(messageTarget);
+            assertExecutionCurrent();
+            if (retired)
+                return;
+        }
         if (deps.handleAuthorizedTelegramDeliveryReply) {
             assertExecutionCurrent();
             const handled = await deps.handleAuthorizedTelegramDeliveryReply(plan.message, deps.ctx, plan.kind === "edited-message");
@@ -1035,6 +1044,14 @@ export async function executeTelegramUpdatePlan(plan, deps) {
         }
         const foreignMessageOwnership = getForeignTelegramMessageOwnership(replyTarget, deps);
         if (foreignMessageOwnership) {
+            const priorTarget = foreignMessageOwnership.target;
+            if (plan.message.chat.type === "private" && priorTarget?.threadId !== undefined &&
+                (!messageTarget || !areTelegramTargetsEqual(priorTarget, messageTarget)) && deps.isRetiredWorkspaceTarget) {
+                const retired = await deps.isRetiredWorkspaceTarget(priorTarget);
+                assertExecutionCurrent();
+                if (retired)
+                    return;
+            }
             assertExecutionCurrent();
             const settlement = plan.kind === "edited-message"
                 ? await deps.foreignOwnedUpdateForwarder?.forwardEditedMessage?.({
@@ -1053,7 +1070,6 @@ export async function executeTelegramUpdatePlan(plan, deps) {
             assertExecutionCurrent();
             return;
         }
-        const messageTarget = getTelegramMessageTarget(plan.message);
         const foreignTargetOwnership = getForeignTelegramTargetOwnership(messageTarget, deps);
         if (foreignTargetOwnership) {
             if (typeof plan.message.message_id === "number") {
@@ -6047,6 +6063,7 @@ export function createTelegramUpdateAdmissionWorkerRuntime(deps) {
         ...deps,
         admitPreparedLiveInput,
         async executeUpdate(update, ctx, signal, target, freshGroupReply, previousFailure) {
+            deps.assertExecutionPublished?.();
             const typedUpdate = update;
             // Preparation may project or mutate the handler's update. It cannot choose a reply address.
             const groupReply = freshGroupReply && !target ? captureTelegramGroupReplyAddress(typedUpdate) : undefined;
@@ -6131,12 +6148,19 @@ export function createTelegramUpdateAdmissionLifecycleAssembly(deps) {
             };
         },
         createWorker(journal, binding) {
+            // Live rebind deliberately changes the published target while retaining
+            // the saved carrier. Check ordinary execution, not carrier custody.
+            const generation = deps.follower.getGeneration();
             return createTelegramUpdateAdmissionWorkerRuntime({
                 ...deps.worker,
                 journal,
                 getJournalBindingKey: () => binding.recoveryKey,
                 getRecipientBindingKey: () => binding.recipientBindingKey,
                 hasAuthority: () => binding.hasAuthority?.() ?? false,
+                assertExecutionPublished() {
+                    if (!generation || deps.follower.isPublishedBindingCurrent?.(generation) === false)
+                        throw new Error("Telegram follower assignment is no longer published.");
+                },
                 // Recipient custody is not an orphaned direct-bot source.
                 shouldReviewHistoricalInput: undefined,
                 shouldHoldPendingInput: undefined,

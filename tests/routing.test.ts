@@ -6140,6 +6140,64 @@ test("Routing runtime binds the first unbound thread to the leader without visib
   });
 });
 
+test("A polling retry for a retired Thread settles a lost forward ACK without using the reused letter", async () => {
+  await withTopicStore(async (threadStore, statePath) => {
+    const old = Threads.createTelegramWorkspaceBindingIdentity("/old", 0, "old-session")!;
+    const next = Threads.createTelegramWorkspaceBindingIdentity("/new", 0, "new-session")!;
+    const updatedAtMs = Date.now();
+    const target = { chatId: 100, threadId: 42 };
+    assert.ok(threadStore.upsertWorkspaceBinding({ ...old, slot: "A", target, threadName: "Old", updatedAtMs }));
+    await threadStore.persist();
+    const calls: string[] = [];
+    const update = unboundTopicUpdate("reply to the previous owner");
+    update.message!.reply_to_message = { ...update.message!, message_id: 10, from: { id: 8, is_bot: true } };
+    const ownership = { instanceId: "retired-owner", target };
+    const { routeRuntime, telegramQueueStore } = createRouteHarness({ threadStore,
+      getMessageOwnership: (chatId, messageId) => chatId === target.chatId && messageId === 11 ? ownership : undefined,
+      foreignOwnedUpdateForwarder: { async forwardMessage() {
+        calls.push("forward");
+        return { status: "retryable", failureClass: "acknowledgement-missing", message: "Fixture: ACK lost" };
+      } },
+      async callApi(method) { calls.push(method); return {} as never; },
+    });
+    const path = join(dirname(statePath), "polling.json");
+    const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:fixture" });
+    const open = () => Journal.createTelegramUpdateJournalStore({ path, botIdentity });
+    const runWorker = async (now = Date.now()) => {
+      const journal = open();
+      const ctx = { cwd: "/new" };
+      const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
+        journal, getNowMs: () => now, getJournalBindingKey: () => Journal.createTelegramUpdateJournalBindingKey({ path, botIdentity }),
+        getQueueOwnerIdentity: () => ({ instanceId: "leader", processId: process.pid, processBirthId: `${process.pid}:fixture`, sessionGeneration: 1 }),
+        hasAuthority: () => true, isContextCurrent: value => value === ctx,
+        async defaultHandle(value) { await routeRuntime.handleUpdate(value, ctx); },
+      });
+      try { worker.start(ctx); await worker.waitForDrain(); }
+      finally { await worker.stop(); }
+    };
+    open().appendBatch([{ ...update, update_id: 17 }], 17);
+    await runWorker();
+    assert.deepEqual(calls, ["forward"]);
+    const pending = open().read().entries[0];
+    assert.equal(pending?.state, "retry-wait");
+    assert.equal(pending?.failure?.failureClass, "acknowledgement-missing");
+
+    assert.equal(await threadStore.releaseWorkspaceSlot(threadStore.getWorkspaceBinding("/old", "a", "old-session")!,
+      undefined, "fixture-retirement", "fixture-profile", () => true), true);
+    assert.ok(threadStore.upsertWorkspaceBinding({ ...next, slot: "A", target: { chatId: 100, threadId: 43 }, threadName: "New", updatedAtMs }));
+    await threadStore.persist();
+    assert.ok(pending.nextRetryAtMs);
+    await runWorker(pending.nextRetryAtMs);
+    assert.deepEqual(open().read().entries, [], "The restarted donor settles its persisted retry");
+    const withoutThread = structuredClone(update);
+    delete withoutThread.message!.message_thread_id;
+    await routeRuntime.handleUpdate(withoutThread, { cwd: "/new" });
+    assert.deepEqual(calls, ["forward"], "Retry never calls transport or provisions a target");
+    assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
+    assert.equal(threadStore.getWorkspaceBinding("/new", "a", "new-session")?.slot, "A");
+  });
+});
+
 test("Routing runtime fails closed when retained Workspaces occupy every global slot", async () => {
   await withTopicStore(async (threadStore) => {
     for (const [index, slot] of Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ").entries()) {
@@ -6319,8 +6377,7 @@ test("A pressure-retired tab cannot be reclaimed or turned into a second cleanup
     const { routeRuntime, telegramQueueStore } = createRouteHarness({
       threadStore, callApi: async () => { effects++; return {} as never; },
     });
-    await assert.rejects(routeRuntime.handleUpdate(unboundTopicUpdate("late"), { cwd: "/repo" }),
-      /routing.*unavailable/i);
+    await routeRuntime.handleUpdate(unboundTopicUpdate("late"), { cwd: "/repo" });
     assert.equal(effects, 0);
     assert.deepEqual(threadStore.list(), []);
     assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
