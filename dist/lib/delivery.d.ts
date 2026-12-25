@@ -190,6 +190,8 @@ export interface TelegramConfirmRequest {
     confirmStyle?: TelegramInlineKeyboardButtonStyle;
     /** Defaults to 24 hours; explicit deadlines are not renewed by UI activity. */
     timeoutMs?: number;
+    /** Status line replacing the default "Confirmation cancelled." when the request is aborted before an answer; escaped and formatted by the bridge. */
+    closedNote?: string;
     signal: AbortSignal;
 }
 export interface TelegramChoiceOption {

@@ -444,6 +444,7 @@ Parameters:
 - `question`: Plain text, escaped and formatted by the bridge; the dialog must fit one message without chunking.
 - `confirmLabel`, `cancelLabel`, `confirmStyle`: Two buttons configured within the existing [UI standard](../.agents/skills/telegram-ui/references/interaction-style.md#confirmation-dialogs).
 - `timeoutMs`: Optional integer lifetime from 1 to 2,147,483,647 milliseconds, defaulting to 86,400,000 (24 hours); validated before sending, with delivery wait counting toward it.
+- `closedNote`: Optional plain-text status line shown when the request is aborted before an answer; escaped and formatted by the bridge, replacing the default `❌ Confirmation cancelled.` line. Intended for producers that resolve the same question on another surface, so the withdrawn dialog reports the cross-surface answer instead of a generic cancellation.
 - `signal`: Producer cancellation. The producer must abort outstanding requests on unload/dispose or when the intended operation changes.
 
 A successful open returns a handle with one decision promise:
@@ -457,7 +458,7 @@ type TelegramConfirmDecision =
   | { status: "invalidated" };
 ```
 
-The read-only handle contains `id`, exact `target`, Delivery `generation`, and `result`. `cancelled` means the user selected the negative choice; `aborted` means the producer cancelled. Opening failures are structured: unavailable runtime/target, unauthorized target, abort/expiry, transport rejection, or `commit-unknown`. An unknown send outcome is never automatically replayed and cannot leave a usable confirmation nonce behind. Settled-dialog cleanup failures do not change the decision. At most 256 answers may be pending in one runtime; further opens return `capacity-exceeded`. Malformed requests throw `TypeError` before transport.
+The read-only handle contains `id`, exact `target`, Delivery `generation`, and `result`. `cancelled` means the user selected the negative choice; `aborted` means the producer cancelled, with an optional `closedNote` replacing the default status line so the dialog can say where the question was actually resolved. Opening failures are structured: unavailable runtime/target, unauthorized target, abort/expiry, transport rejection, or `commit-unknown`. An unknown send outcome is never automatically replayed and cannot leave a usable confirmation nonce behind. Settled-dialog cleanup failures do not change the decision. At most 256 answers may be pending in one runtime; further opens return `capacity-exceeded`. Malformed requests throw `TypeError` before transport.
 
 `confirmed` means only that the user confirmed the displayed request, **not that an operation completed or gained execution authority**. The producer must recheck operation validity, target, and authorization after waiting. One-shot answer acceptance in the live runtime is not exactly-once business execution across process failure. The API does not expose captured Pi contexts, a generic `execute()` callback, forms, arbitrary choice sets, or restoration of pending confirmations after reload.
 

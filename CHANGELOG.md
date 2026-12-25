@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `Confirm API`: A confirm request may carry a short `closedNote` shown when the producer aborts it before an answer, so producers resolving the same question on another surface report that instead of a generic cancelled line.
+
 ## 0.73.0: Demand-Driven Slot Rotation
 
 - `Slot rotation`: At full A–Z capacity, an explicit new connection can reuse the oldest assignment silent for more than 24 seconds without waiting on its queue, journal or Thread cleanup. The old assignment cannot replay pending work, and its Thread is only deleted if automatic cleanup is enabled. Free-capacity connects and ordinary Restore keep their existing behavior. Update all instances sharing the bot together.
