@@ -252,7 +252,7 @@ export declare function createTelegramBusInitialWorkspaceDisplayTitleResolver(in
     getMode: () => TelegramThreadDisplayMode;
     captureLiveBindingKeys: (bindings: readonly Threads.TelegramWorkspaceThreadBinding[]) => ReadonlySet<string>;
 }): NonNullable<TelegramBusFollowerTargetProvisionerDeps["resolveInitialWorkspaceDisplayTitle"]>;
-export declare function createTelegramBusWorkspaceReaderCapabilityResolver(store: Pick<Threads.TelegramTopicTargetStore, "getWorkspaceReaderRequirements">): () => ("workspace-binding-eviction-reader-v1" | "live-rebind-pre-dispatch-reader-v2" | "workspace-orphan-intent-reader-v1" | "workspace-orphan-intent-reader-v2")[];
+export declare function createTelegramBusWorkspaceReaderCapabilityResolver(store: Pick<Threads.TelegramTopicTargetStore, "getWorkspaceReaderRequirements">): () => ("workspace-binding-eviction-reader-v1" | "workspace-slot-journal-retirement-v1" | "live-rebind-pre-dispatch-reader-v2" | "workspace-orphan-intent-reader-v1" | "workspace-orphan-intent-reader-v2")[];
 /** Shared registration owner: durable admission, target provisioning and publication before the registry ACK. */
 export declare function createTelegramBusWorkspaceRegistrationPorts(deps: TelegramBusFollowerTargetProvisionerDeps & {
     getWorkspaceAdmission?: TelegramBusLeaderRuntimeAssemblyDeps<unknown>["getWorkspaceAdmission"];

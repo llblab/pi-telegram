@@ -5,11 +5,29 @@
  */
 import { type TelegramUpdateJournalBotIdentity, type createTelegramJournalSourceSerialization } from "./journal.ts";
 import { type TelegramLockContext, type TelegramLockRuntime } from "./locks.ts";
+import type { TelegramTopicTargetStore, TelegramWorkspaceJournalSource } from "./threads.ts";
 /**
  * Remove recovery folders written by earlier releases (runtime root and session folders).
  * Current releases delete damaged files instead of quarantining them; nothing reads these copies.
  */
 export declare function removeTelegramLegacyRecoveryStorage(runtimeDir: string): string[];
+export declare function createTelegramRetiredJournalCleanup(deps: {
+    store: Pick<TelegramTopicTargetStore, "load" | "listRetiredWorkspaceJournalSources" | "isRetiredWorkspaceJournalSource" | "acknowledgeRetiredWorkspaceJournalSources">;
+    runExclusive: <T>(run: () => Promise<T>) => Promise<T>;
+    serialize: ReturnType<typeof createTelegramJournalSourceSerialization>;
+    getDirectory: () => string;
+    resolveJournalPath: (source: TelegramWorkspaceJournalSource, profile: string | undefined) => string;
+    getProfileName: () => string | undefined;
+    getProfileKey: () => string | undefined;
+    getBotToken: () => string | undefined;
+    getBotId: () => number | undefined;
+    getLeaderEpoch: () => string | number | undefined;
+    getGeneration: () => number;
+    onError: () => void;
+}): {
+    settle: (isCurrent: () => boolean) => Promise<void>;
+    afterFollowerPrune(): void;
+};
 export interface TelegramSessionFolderSweeperDeps {
     withOwnedTransport: TelegramLockRuntime<TelegramLockContext>["withOwnedTransport"];
     serialize: ReturnType<typeof createTelegramJournalSourceSerialization>;

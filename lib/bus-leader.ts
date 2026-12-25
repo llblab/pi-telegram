@@ -47,6 +47,7 @@ import {
   TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER,
   TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER,
   TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER,
+  TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT,
   type TelegramBusEnvelope,
   type TelegramBusLeaderQueueHandoffOffer,
   type TelegramBusFollowerRegistry,
@@ -109,6 +110,7 @@ import {
   type TelegramWorkspaceProtectionObserver,
 } from "./workspace-retirement.ts";
 import {
+  compareTelegramWorkspaceEligibleVictims,
   selectTelegramWorkspaceMixedSlot,
   TELEGRAM_WORKSPACE_INACTIVITY_MS,
   TELEGRAM_WORKSPACE_SLOTS,
@@ -880,10 +882,6 @@ function createTelegramBusPrunedWriterSelector(input: {
     const ordinaryWorkClear = (captured: Threads.TelegramWorkspaceExternalProtectionEvidence | undefined) =>
       captured?.acceptedWork === "clear" && captured.deliveryAuthority === "clear";
     assertCurrent();
-    const occupied = new Set([store.getActiveByInstanceId(leaderInstanceId)?.slot,
-      ...registry.list().map(row => row.slot)].filter(slot => /^[A-Z]$/.test(slot ?? "")));
-    if (occupied.size === 26)
-      throw new Error("All 26 Telegram Workspace slots are in use. Close an unused Pi instance and retry later.");
     // Cold owner rows confer no live registration. Detach only with exact clear
     // protection, independently of process identity; keep pruned registrations
     // on the separate revocation path so their writer fences are not bypassed.
@@ -1088,12 +1086,88 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
       getWorkspaceAdmission: deps.getWorkspaceAdmission,
       onReleaseError,
     }).run;
+  const rotation = deps.workspaceRotation;
+  const releaseInactiveAssignment = rotation?.settleReleasedJournalSources &&
+    ((rotationCurrent: () => boolean): Promise<TelegramTarget | "free" | undefined> => {
+      const admission = rotation.getAdmission();
+      if (!admission || !rotationCurrent()) return Promise.resolve(undefined);
+      const operationId = createTelegramWorkspaceAdmissionOperationId();
+      return runWithTelegramWorkspaceAdmissionsAsync({
+        ledger: admission, operationId, operationKind: "workspace.release-inactive-slot",
+        assertCurrent() {
+          if (!rotationCurrent()) throw new Error("Telegram Workspace slot release lost leader authority.");
+        },
+        scopes: [{ kind: "profile" }], onReleaseError: error => onReleaseError(error, "workspace.release-inactive-slot"),
+        operation: () => rotation.runExclusive(() => releaseUnderAdmission(rotationCurrent, admission, operationId)),
+      });
+    });
+  async function releaseUnderAdmission(
+    rotationCurrent: () => boolean,
+    admission: TelegramWorkspaceAdmissionLedger,
+    operationId: string,
+  ): Promise<TelegramTarget | "free" | undefined> {
+      const { topicTargetStore: store, instanceId } = deps;
+      const { followerRegistry: registry, protocolIdentity: protocol, getNowMs = Date.now } = deps.runtime;
+      const allReadersCurrent = () => hasTelegramBusCapability(protocol, TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT) &&
+        registry.list().every(row => hasTelegramBusCapability(row.protocol, TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT));
+      if (!rotationCurrent() || !allReadersCurrent()) return;
+      await store.load();
+      if (!rotationCurrent() || !allReadersCurrent()) return;
+      const snapshot = store.captureWorkspaceSlotOccupancy(() => ({
+        liveOwner: "unknown", acceptedWork: "unknown", deliveryAuthority: "unknown",
+      }));
+      const occupied = new Set([...snapshot.bindings.map(row => row.slot), ...snapshot.reservedSlots]);
+      if ([...occupied].some(slot => !TELEGRAM_WORKSPACE_SLOTS.includes(slot) || slot.length !== 1) ||
+          new Set(snapshot.bindings.map(row => row.slot)).size !== snapshot.bindings.length) return;
+      if (occupied.size < TELEGRAM_WORKSPACE_SLOTS.length) return "free";
+      const active = store.list().filter(row => ThreadReconciler.isCurrentThreadRecord(row));
+      const now = getNowMs();
+      const candidates = store.listWorkspaceBindings().flatMap(binding => {
+        if (!binding.slot || binding.target.threadId === undefined) return [];
+        const owners = active.filter(row => row.slot === binding.slot || areTelegramTargetsEqual(row.target, binding.target));
+        const owner = owners[0];
+        if (owners.length > 1 || owner?.instanceId === instanceId || owner &&
+            (owner.slot !== binding.slot || !areTelegramTargetsEqual(owner.target, binding.target))) return [];
+        const roster = () => registry.list().filter(row => row.slot === binding.slot ||
+          (owner?.instanceId !== undefined && owner.instanceId === row.instanceId) ||
+          (row.target && areTelegramTargetsEqual(row.target, binding.target)));
+        const followers = roster();
+        const follower = followers[0];
+        if (followers.length > 1 || follower && (!owner || !matchesTelegramBusFollowerBinding(follower, owner, binding))) return [];
+        const pruned: TelegramBusPrunedFollowerObservation | undefined = !follower && owner?.instanceId
+          ? runtime.getPrunedFollower(owner.instanceId) : undefined;
+        if (owner && !follower && !pruned && !runtime.canDetachColdOwners()) return [];
+        if (pruned && (!owner || !matchesTelegramBusFollowerBinding(pruned.follower, owner, binding) ||
+            !hasTelegramBusCapability(pruned.follower.protocol, TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT))) return [];
+        const signal = Math.max(binding.lastMeaningfulUseAtMs ?? binding.inactiveSinceMs ?? -1,
+          follower?.lastHeartbeatMs ?? pruned?.follower.lastHeartbeatMs ?? -1);
+        if (!Number.isSafeInteger(signal) || signal < 0 || now - signal <= TELEGRAM_WORKSPACE_INACTIVITY_MS) return [];
+        const remainsInactive = () => isDeepStrictEqual(roster(), followers) && (!pruned || pruned.isCurrent());
+        return [{ binding, owner, follower, pruned, remainsInactive, bindingKey: binding.bindingKey, inactiveSinceMs: signal }];
+      }).sort(compareTelegramWorkspaceEligibleVictims);
+      const victim = candidates[0];
+      if (!victim) return;
+      const current = () => rotationCurrent() && allReadersCurrent() && victim.remainsInactive();
+      if (!(await store.releaseWorkspaceSlot(victim.binding, victim.owner, operationId, admission.getProfileKey(), current))) return;
+      if (victim.follower && victim.remainsInactive()) registry.remove(victim.follower.instanceId);
+      victim.pruned?.release();
+      try { deps.recordRuntimeEvent("bus", "Inactive Workspace slot reassigned.", { slot: victim.binding.slot }); }
+      catch { /* Diagnostics do not control the released letter. */ }
+      return victim.binding.target;
+  }
   const runWithWorkspaceCapacity =
     deps.workspaceRotation &&
     deps.captureWorkspaceExternalProtection &&
     deps.getCurrentLeaderEpoch
       ? createTelegramWorkspaceSlotRotation({
           ...deps.workspaceRotation,
+          ...(releaseInactiveAssignment ? { releaseInactiveAssignment } : {}),
+          assertLiveCapacityAllowsRotation() {
+            const occupied = new Set([deps.topicTargetStore.getActiveByInstanceId(deps.instanceId)?.slot,
+              ...deps.runtime.followerRegistry.list().map(row => row.slot)].filter(slot => /^[A-Z]$/.test(slot ?? "")));
+            if (occupied.size === 26)
+              throw new Error("All 26 Telegram Workspace slots are in use. Close an unused Pi instance and retry later.");
+          },
           onReleaseError,
           getSessionGeneration: deps.getSessionGeneration,
           store: deps.topicTargetStore,
@@ -2009,6 +2083,7 @@ export function createTelegramBusWorkspaceReaderCapabilityResolver(store: Pick<T
       ...(requirements.cancelledOrphanIntent ? [TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER] : []),
       ...(requirements.cancelledOrphanCleanup ? [TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER] : []),
       ...(requirements.bindingEviction ? [TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER] : []),
+      ...(requirements.slotJournalRetirement ? [TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT] : []),
     ];
   };
 }
@@ -4726,7 +4801,9 @@ export function createTelegramBusLeaderEnvelopeHandler(
             envelope.registration.sessionId === undefined) ||
           (restoringWorkspace && !supportsWorkspaceAutoConnect) ||
           (recoverConnection && !supportsConnectionRecovery) ||
-          (demandNewConnection && !liveConnectionEvictionCompatible())
+          (demandNewConnection && (!liveConnectionEvictionCompatible() ||
+            (hasTelegramBusCapability(deps.protocolIdentity, TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT) &&
+             !hasTelegramBusCapability(envelope.registration.protocol, TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT))))
         ) {
           return {
             kind: "bus.ack" as const,

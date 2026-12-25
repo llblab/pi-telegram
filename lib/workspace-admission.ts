@@ -1020,7 +1020,10 @@ function admissionScopesOverlap(
   return left.kind === "profile" || right.kind === "profile" || left.chatId === right.chatId;
 }
 
-function isLiveFollowerRevocationConflict(left: string, right: string): boolean {
+function isWorkspaceAdmissionConflict(left: string, right: string): boolean {
+  // Only issuance is exclusive. A protocol-mode lease is not an in-flight writer.
+  if (left === "workspace.delete-released-thread" || right === "workspace.delete-released-thread")
+    return left !== "journal-write:custody-v3" && right !== "journal-write:custody-v3";
   const writer = left === "workspace.revoke-live-follower" ? right :
     right === "workspace.revoke-live-follower" ? left : undefined;
   return writer === "journal.append" || writer === "queue.handoff" || writer === "turn.active";
@@ -1741,7 +1744,7 @@ export function createTelegramWorkspaceAdmissionLedger(
       }
       // Check the durable leases in the acquisition transaction, even for the same owner.
       if (state.leases.some((lease) =>
-        isLiveFollowerRevocationConflict(input.operationKind, lease.operationKind) &&
+        isWorkspaceAdmissionConflict(input.operationKind, lease.operationKind) &&
         admissionScopesOverlap(input.scope, lease.scope)
       )) {
         return {

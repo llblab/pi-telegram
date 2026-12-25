@@ -327,6 +327,9 @@ export type TelegramWorkspaceCapacityRunner = <T>(operation: () => Promise<T>) =
 export interface TelegramWorkspaceSlotRotationPorts extends TelegramWorkspaceOperationGate {
     getAdmission: () => TelegramWorkspaceAdmissionLedger | undefined;
     deleteThread: TelegramWorkspaceThreadDeletionTransport;
+    /** Best effort after durable release; cannot block admission of its replacement. */
+    settleReleasedJournalSources?: (isCurrent: () => boolean) => Promise<void>;
+    shouldDeleteReleasedThread?: () => Promise<boolean> | boolean;
     recoverDamagedJournal?: (isCurrent: () => boolean) => Promise<boolean>;
     /** Returns the exact revoked victim; undefined leaves ordinary detached rotation in charge. */
     selectAndRevokePrunedWriter?: (isCurrent: () => boolean) => Promise<TelegramWorkspaceRetirementExpectedVictim | undefined>;
@@ -339,6 +342,9 @@ export declare function createTelegramWorkspaceSlotRotation(input: TelegramWorks
     onReleaseError?: (error: unknown, operationKind: string) => void;
     store: TelegramTopicTargetStore;
     getLeaderEpoch: () => number | string | undefined;
+    /** Live occupancy may refuse a fresh rotation before any journal recovery. */
+    assertLiveCapacityAllowsRotation?: () => void;
+    releaseInactiveAssignment?: (isCurrent: () => boolean) => Promise<TelegramTarget | "free" | undefined>;
     getExternalProtection: TelegramWorkspaceProtectionObserver["capture"];
     recordEvent: (message: string, details: Record<string, unknown>) => void;
 }): TelegramWorkspaceCapacityRunner;

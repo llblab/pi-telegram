@@ -58,6 +58,7 @@ export const TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY = "explicit-connect-recove
 export const TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION = "live-connection-eviction-v1";
 /** Shared Workspace readers understand the retained non-destructive binding-eviction marker; no write or live eviction grant. */
 export const TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER = "workspace-binding-eviction-reader-v1";
+export const TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT = "workspace-slot-journal-retirement-v1";
 export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME = "workspace-thread-rename-v1";
 export const TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE = "thread-display-mode-v1";
 export const TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT = "directory-display-format-v1";

@@ -32,7 +32,7 @@ import { createTelegramConfigStore } from "../lib/config.ts";
 import { withTelegramFileTransaction, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction } from "../lib/locks.ts";
 import { sweepFromPeer } from "./fixtures/workspace.ts";
 import { resolveTelegramFollowerJournalPath, resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
-import { createTelegramJournalSourceSerialization,
+import { createTelegramJournalSourceSerialization, discardRetiredTelegramSessionJournal,
   TELEGRAM_ROUTING_INPUT_TTL_MS,
   createTelegramUpdateJournalBindingKey,
   createTelegramUpdateJournalEntryDigest,
@@ -3516,6 +3516,31 @@ test("Session succession adopts only unclaimed predecessor pending input, commit
     assert.deepEqual(await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
       successorSessionId: "session-c", isCurrent: () => current }), { adoptedUpdateIds: [], retainedUpdateIds: [] });
     assert.deepEqual(third.journal.read().entries, [], "A later successor cannot re-adopt committed inputs");
+  });
+});
+
+test("Retired journal data cannot replay on same-session reconnect or be adopted by a successor", async () => {
+  await withJournalTempDir(async ({ dir }) => {
+    const serialize = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
+    const key = "manual:retired-follower";
+    let sessionId = "session-a", retired = false;
+    const compose = () => createTelegramUpdateJournalBindingRuntime({
+      base: { getProfileName: () => "work", getBotToken: () => "retired-session-fixture", getBotId: () => 7, withSourceSerialization: serialize },
+      getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
+      getFollowerJournalPath: (bindingKey, profile, sid) => resolveTelegramSessionJournalPath(sid!, bindingKey, dir, profile),
+      getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => sessionId, isFollowerRegistered: () => true,
+      canReplayFollowerSource: (source) => !(retired && source.sessionId === "session-a"),
+    });
+    const original = compose();
+    original.resolveFollower()!.journal.appendBatch([{ update_id: 7 }]);
+    await original.prepareActiveFollowerSuccession(() => true);
+    retired = true;
+    assert.equal(compose().resolveFollower(), undefined);
+    sessionId = "session-b";
+    assert.deepEqual(await original.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [], retainedUpdateIds: [] });
+    assert.deepEqual(original.resolveFollower()!.journal.read().entries, []);
+    assert.equal(original.createRecipientResolver(key, "session-a")()!.journal.read().entries[0]?.updateId, 7,
+      "Retirement gates execution even while the old file remains available for exact cleanup");
   });
 });
 
@@ -7493,6 +7518,82 @@ test("Independent writers pin their root and cannot stage guards in malformed se
     assert.throws(() => store.appendBatch([], 2), { code: "conflict" });
     assert.throws(() => store.read(), { code: "conflict" });
     assert.deepEqual(await readdir(root), []);
+  });
+});
+
+test("Retired recipient cleanup never unlinks a retained original or its disposition", async () => {
+  await withJournalTempDir(async ({ dir }) => {
+    const path = join(dir, "sessions", "host", "journal.0123456789abcdef.work.json");
+    const serialize = createTelegramJournalSourceSerialization(() => getTelegramJournalSourceMutexPath(join(dir, "runtime")));
+    const journal = createStore(path);
+    journal.appendBatch([{ update_id: 1, message: { message_id: 11, message_thread_id: 99,
+      chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "original" } }], 1);
+    const entry = journal.read().entries[0]!;
+    const request = { journalBindingKey: createTelegramUpdateJournalBindingKey({ path, profileName: "work", botIdentity: identity }),
+      entry, operatorAuthorityId: "owner:7", isCurrent: () => true };
+    const result = journal.abandonPending(request);
+    const bytes = await readFile(result.retainedPath);
+    assert.equal(discardRetiredTelegramSessionJournal({ directory: dir, path, botIdentity: identity, serialize,
+      stillRetired: () => true }), false);
+    assert.deepEqual(await readFile(result.retainedPath), bytes);
+    assert.deepEqual(createStore(path).read().operatorDispositions, [result.disposition]);
+  });
+});
+
+test("Retired recipient cleanup requires fresh authority and discards only its exact family", async () => {
+  await withJournalTempDir(async ({ dir }) => {
+    const folder = join(dir, "sessions", "host");
+    const path = join(folder, "journal.0123456789abcdef.work.json");
+    const sibling = join(folder, "journal.aaaaaaaaaaaaaaaa.work.json");
+    const otherProfile = join(folder, "journal.0123456789abcdef.json");
+    const inbox = join(folder, "inbox.work.json");
+    const source = getTelegramJournalSourceMutexPath(join(dir, "runtime"));
+    const serialize = createTelegramJournalSourceSerialization(() => source);
+    for (const recipient of [path, sibling, inbox]) createStore(recipient).appendBatch([{ update_id: 1 }], 1);
+    createStore(path).appendBatch([{ update_id: 2 }], 2);
+    createStore(path).markQueued({ queueKind: "prompt", receiptId: "discard", sourceUpdateIds: [1], owner: queueOwnerIdentity });
+    createStore(sibling).markQueued({ queueKind: "prompt", receiptId: "keep", sourceUpdateIds: [1], owner: queueOwnerIdentity });
+    createTelegramUpdateJournalStore({ path: otherProfile, botIdentity: identity }).appendBatch([{ update_id: 1 }], 1);
+    const guard = getTelegramJournalFamilyMutexPath(path);
+    const discard = (stillRetired: () => boolean, target = path, botIdentity = identity) =>
+      discardRetiredTelegramSessionJournal({ directory: dir, path: target, botIdentity, serialize, stillRetired });
+    const before = (await readdir(folder)).sort();
+    assert.equal(discard(() => false), false);
+    assert.equal(discard(() => true, path, createTelegramUpdateJournalBotIdentity({ botToken: "different-bot" })), false);
+    assert.equal(discard(() => true, inbox), false);
+    assert.equal(discard(() => false, sibling), false);
+    assert.equal(createStore(sibling).read().entries[0]?.state, "queued");
+    let busyProofs = 0;
+    for (const busy of [source, guard]) {
+      assert.deepEqual(tryTelegramSqliteTransaction(busy, () => discard(() => {
+        busyProofs++;
+        return true;
+      })), { acquired: true, result: false });
+    }
+    assert.equal(busyProofs, 0);
+    assert.deepEqual((await readdir(folder)).sort(), before);
+
+    const segmentDir = `${path}.segments`;
+    const segment = join(segmentDir, (await readdir(segmentDir))[0]!);
+    const link = join(dir, "linked.json");
+    await fs.promises.link(segment, link);
+    assert.equal(discard(() => true), false);
+    assert.ok(existsSync(link) && existsSync(segment) && existsSync(guard));
+    await fs.promises.unlink(link);
+    const valid = await fs.promises.readFile(segment);
+    await fs.promises.writeFile(segment, "{");
+    assert.equal(discard(() => true), false);
+    assert.ok(existsSync(path) && existsSync(segment) && existsSync(guard));
+    await fs.promises.writeFile(segment, valid);
+
+    let proved = false;
+    assert.equal(discard(() => {
+      proved = isJournalMutexHeld(source) && isJournalMutexHeld(guard);
+      return proved;
+    }), true);
+    assert.ok(proved);
+    assert.equal(discard(() => true), true);
+    assert.deepEqual((await readdir(folder)).sort(), before.filter(name => !name.startsWith("journal.0123456789abcdef.work.json")));
   });
 });
 

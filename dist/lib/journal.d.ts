@@ -813,8 +813,16 @@ export declare function getTelegramSessionGuardSnapshotName(name: string): strin
 export declare function getTelegramJournalFamilyMutexPath(path: string): string;
 /** Standalone publications and stores open and close the guard inside source exclusion. */
 export declare function withTelegramJournalFamilyTransaction<T>(path: string, operation: () => T): T;
-/** Only the sweeper may retire a session guard. The outer source stays held through close and unlink. */
-export declare function retireTelegramSessionJournalFamily(path: string, remove: () => boolean): void;
+/** The outer source stays held through guard close and unlink. */
+export declare function retireTelegramSessionJournalFamily(path: string, remove: () => boolean): boolean;
+/** Best-effort cleanup; only the caller's fresh State proof grants retirement authority. */
+export declare function discardRetiredTelegramSessionJournal(input: {
+    directory: string;
+    path: string;
+    botIdentity: TelegramUpdateJournalBotIdentity;
+    serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
+    stillRetired: () => boolean;
+}): boolean;
 export declare function publishTelegramUpdateJournalSegment(path: string, segment: TelegramUpdateJournalSegment): TelegramUpdateJournalSegmentPublicationResult;
 /** Stable profile+bot polling source scope; independent of the current polling host path or session folder. */
 export declare function getTelegramUpdateJournalLowCursorStopPath(input: {
@@ -950,6 +958,11 @@ export declare function createTelegramUpdateJournalBindingRuntime(deps: {
     getActiveFollowerBindingKey: () => string;
     getActiveFollowerSessionId?: () => string | undefined;
     isFollowerRegistered: () => boolean;
+    /** Historical inspection remains available; this only gates active replay and succession. */
+    canReplayFollowerSource?: (source: {
+        sessionId: string;
+        recipientBindingKey: string;
+    }) => boolean;
 }): TelegramUpdateJournalBindingRuntime;
 type SourceSerializer = NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
 export declare function getTelegramJournalSourceMutexPath(runtimeDir: string): string;

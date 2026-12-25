@@ -99,6 +99,7 @@ import {
   type TelegramQueueReactionDisposition,
 } from "./queue.ts";
 import {
+  areTelegramTargetsEqual,
   createTelegramPrivateTarget,
   createTelegramThreadTarget,
   matchesTelegramGroupChat,
@@ -425,7 +426,7 @@ export function evaluateTelegramUpdateAccess(
 
 // --- Flow ---
 
-export type TelegramMessageOwnershipView = TelegramBusForwardOwnership;
+export type TelegramMessageOwnershipView = TelegramBusForwardOwnership & { target?: TelegramTarget };
 
 export type TelegramMessageOwnershipLookup = (
   chatId: number,
@@ -1523,6 +1524,8 @@ export interface TelegramUpdateHandlerPorts<
     text: string,
     options?: TelegramUnauthorizedReplyOptions,
   ) => Promise<number | undefined>;
+  /** Retired Workspace targets cannot resurrect polling input or cached forwarding ownership. */
+  isRetiredWorkspaceTarget?: (target: { chatId: number; threadId?: number }) => Promise<boolean>;
   /** Private Delivery replies run after sender admission and before any ordinary ownership/routing/input lane. */
   handleAuthorizedTelegramDeliveryReply?: (
     message: TMessage,
@@ -1853,6 +1856,7 @@ export function createTelegramPairedUpdateRuntime<
     handleAuthorizedTelegramCallbackQuery:
       deps.handleAuthorizedTelegramCallbackQuery,
     sendTextReply: deps.sendTextReply,
+    isRetiredWorkspaceTarget: deps.isRetiredWorkspaceTarget,
     handleAuthorizedTelegramDeliveryReply: deps.handleAuthorizedTelegramDeliveryReply,
     handleAuthorizedTelegramMessage: deps.handleAuthorizedTelegramMessage,
     handleAuthorizedTelegramEditedMessage:
@@ -1917,6 +1921,7 @@ export function createTelegramUpdateRuntime<
           handleAuthorizedTelegramCallbackQuery:
             deps.handleAuthorizedTelegramCallbackQuery,
           sendTextReply: deps.sendTextReply,
+          isRetiredWorkspaceTarget: deps.isRetiredWorkspaceTarget,
           handleAuthorizedTelegramDeliveryReply: deps.handleAuthorizedTelegramDeliveryReply,
           handleAuthorizedTelegramMessage: deps.handleAuthorizedTelegramMessage,
           handleAuthorizedTelegramEditedMessage:
@@ -2187,6 +2192,12 @@ export async function executeTelegramUpdatePlan<
       );
       assertExecutionCurrent();
     }
+    const messageTarget = getTelegramMessageTarget(plan.message);
+    if (plan.message.chat.type === "private" && messageTarget?.threadId !== undefined && deps.isRetiredWorkspaceTarget) {
+      const retired = await deps.isRetiredWorkspaceTarget(messageTarget);
+      assertExecutionCurrent();
+      if (retired) return;
+    }
     if (deps.handleAuthorizedTelegramDeliveryReply) {
       assertExecutionCurrent();
       const handled = await deps.handleAuthorizedTelegramDeliveryReply(plan.message, deps.ctx, plan.kind === "edited-message");
@@ -2199,6 +2210,13 @@ export async function executeTelegramUpdatePlan<
       deps,
     );
     if (foreignMessageOwnership) {
+      const priorTarget = foreignMessageOwnership.target;
+      if (plan.message.chat.type === "private" && priorTarget?.threadId !== undefined &&
+          (!messageTarget || !areTelegramTargetsEqual(priorTarget, messageTarget)) && deps.isRetiredWorkspaceTarget) {
+        const retired = await deps.isRetiredWorkspaceTarget(priorTarget);
+        assertExecutionCurrent();
+        if (retired) return;
+      }
       assertExecutionCurrent();
       const settlement =
         plan.kind === "edited-message"
@@ -2222,7 +2240,6 @@ export async function executeTelegramUpdatePlan<
       assertExecutionCurrent();
       return;
     }
-    const messageTarget = getTelegramMessageTarget(plan.message);
     const foreignTargetOwnership = getForeignTelegramTargetOwnership(
       messageTarget,
       deps,
@@ -9497,6 +9514,8 @@ export interface TelegramUpdateAdmissionLifecycleAssemblyDeps<
     getGeneration: () => string | undefined;
     prepareUpdateForExecution: (update: TUpdate) => TUpdate;
     capturePublicationRegistration?: () => { isCurrent(): boolean } | undefined;
+    /** Durable binding may have been retired before this process observes a lost heartbeat. */
+    isPublishedBindingCurrent?: (generation: string) => boolean;
     getSessionGeneration?: () => number;
     /** Session succession before worker creation, under the exact generation-fenced binding. */
     prepareBinding?: (
@@ -9521,6 +9540,7 @@ export type TelegramUpdateAdmissionWorkerRuntimeDeps<
     execution?: TelegramUpdateExecutionFence,
   ) => Promise<void>;
   prepareUpdateForExecution?: (update: TUpdate) => TUpdate;
+  assertExecutionPublished?: () => void;
   registry?: TelegramUpdateHandlerRegistry;
 };
 
@@ -9599,6 +9619,7 @@ export function createTelegramUpdateAdmissionWorkerRuntime<
     ...deps,
     admitPreparedLiveInput,
     async executeUpdate(update, ctx, signal, target, freshGroupReply, previousFailure) {
+      deps.assertExecutionPublished?.();
       const typedUpdate = update as TUpdate;
       // Preparation may project or mutate the handler's update. It cannot choose a reply address.
       const groupReply = freshGroupReply && !target ? captureTelegramGroupReplyAddress(typedUpdate) : undefined;
@@ -9696,12 +9717,19 @@ export function createTelegramUpdateAdmissionLifecycleAssembly<
       };
     },
     createWorker(journal, binding) {
+      // Live rebind deliberately changes the published target while retaining
+      // the saved carrier. Check ordinary execution, not carrier custody.
+      const generation = deps.follower.getGeneration();
       return createTelegramUpdateAdmissionWorkerRuntime({
         ...deps.worker,
         journal,
         getJournalBindingKey: () => binding.recoveryKey,
         getRecipientBindingKey: () => binding.recipientBindingKey,
         hasAuthority: () => binding.hasAuthority?.() ?? false,
+        assertExecutionPublished() {
+          if (!generation || deps.follower.isPublishedBindingCurrent?.(generation) === false)
+            throw new Error("Telegram follower assignment is no longer published.");
+        },
         // Recipient custody is not an orphaned direct-bot source.
         shouldReviewHistoricalInput: undefined,
         shouldHoldPendingInput: undefined,

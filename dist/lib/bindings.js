@@ -206,16 +206,19 @@ export function createTelegramQueueBindingRuntime(deps) {
                 reportRelease(error);
             }
         };
-        try {
+        const assertCurrent = () => {
             if (!isRegistrationCurrent()) {
                 throw new Error("Telegram follower registration is no longer published for the active turn.");
             }
+        };
+        try {
+            assertCurrent();
         }
         catch (error) {
             release();
             throw error;
         }
-        return release;
+        return Object.assign(release, { assertCurrent });
     };
     const dispatch = Queue.createTelegramQueueDispatchRuntime({
         ...deps.store,

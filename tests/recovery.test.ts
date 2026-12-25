@@ -26,6 +26,7 @@ import { readTelegramSyncBlockTotals } from "../lib/loop-lag.ts";
 
 import {
   removeTelegramLegacyRecoveryStorage,
+  createTelegramRetiredJournalCleanup,
   createTelegramSessionFolderSweeper,
 } from "../lib/recovery.ts";
 import {
@@ -37,6 +38,7 @@ import {
   decodeTelegramTextInputSourceJournalCandidate,
   discoverTelegramSessionJournalPaths,
 } from "../lib/journal.ts";
+import { createTelegramTopicTargetStore, createTelegramWorkspaceBindingIdentity } from "../lib/threads.ts";
 
 const getBotIdentity = () => createTelegramUpdateJournalBotIdentity({ botToken: "123:fixture" });
 
@@ -417,6 +419,128 @@ test("Session sweep reclaims guard-only residue without accumulating service loc
     assert.deepEqual(readdirSync(sessions), []);
     assert.deepEqual(readdirSync(runtime), ["journals.mutex.sqlite"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Releasing a shared journal leaves the surviving binding replayable after restart", async () => {
+  const { dir } = createRuntimePaths();
+  try {
+    const path = join(dir, "topics.json");
+    const store = createTelegramTopicTargetStore({ path });
+    const source = { sessionId: "shared", recipientBindingKey: "shared-recipient" };
+    for (const [index, cwd] of ["/old", "/survivor"].entries()) {
+      assert.ok(store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity(cwd, 0, "shared")!,
+        slot: index ? "B" : "A", target: { chatId: 7, threadId: 10 + index },
+        updatedAtMs: 1, journalSources: [source], journalBindingsComplete: true }));
+    }
+    await store.persist();
+    assert.equal(await store.releaseWorkspaceSlot(store.getWorkspaceBinding("/old", "a", "shared")!,
+      undefined, "retired", "fixture-profile", () => true), true);
+    const reopened = createTelegramTopicTargetStore({ path });
+    await reopened.load();
+    assert.deepEqual(reopened.listRetiredWorkspaceJournalSources("fixture-profile"), []);
+    assert.equal(reopened.canReplayWorkspaceJournalSource(source), true);
+    assert.equal(reopened.getWorkspaceBinding("/survivor", "a", "shared")?.slot, "B");
+    assert.ok(reopened.claimWorkspaceIdentity("/old", "fresh", undefined, { sessionId: "shared", explicitReconnect: true }));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const withCompletion of [false, true])
+test(withCompletion ? "Session sweeper cannot erase completion evidence declined by exact slot retirement cleanup"
+  : "A successor cleans a retired journal before the same session reconnects to a fresh Thread", async () => {
+  const { dir } = createRuntimePaths();
+  try {
+    const sessions = join(dir, "sessions"), sessionId = "retired";
+    const path = join(sessions, sessionId, "journal.0123456789abcdef.work.json");
+    const unrelated = join(sessions, "unrelated", "journal.0123456789abcdef.work.json");
+    const ports = sweepPorts(dir);
+    const botIdentity = getBotIdentity();
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const journal = createTelegramUpdateJournalStore({ path, botIdentity, profileName: "work",
+      withSourceSerialization: ports.serialize, sourceAccess: { directory: dir,
+        limits: { maxFiles: 16, maxBytes: 1024 * 1024, maxEntries: 16, maxWork: 256 } },
+    });
+    journal.appendBatch([{ update_id: 1 }], 1);
+    const digest = createTelegramUpdateJournalEntryDigest(journal.read().entries[0]!);
+    const completion = { ...digest, completionSha256: "a".repeat(64) };
+    if (withCompletion) journal.removeCompletedExact([1], [digest], [completion]);
+    unboundFamily(unrelated).appendBatch([{ update_id: 1 }], 1);
+
+    const statePath = join(dir, "state.json");
+    const createOwner = (instanceId: string) => createTelegramLockRuntime({ statePath, key: () => "work", instanceId });
+    const open = (owner: ReturnType<typeof createOwner>) => createTelegramTopicTargetStore({ path: statePath, telegramProfile: "work", consolidated: {
+      captureAuthority() {
+        const epoch = owner.getOwnedLeaderEpoch();
+        return epoch === undefined ? undefined : () => owner.owns() && owner.getOwnedLeaderEpoch() === epoch;
+      },
+      publishIfOwned: owner.publishStateSectionIfOwned!,
+    } });
+    const owner = createOwner("leader");
+    owner.acquire({ cwd: "/leader" });
+    const store = open(owner);
+    const source = { sessionId, recipientBindingKey: "old-recipient" };
+    const identity = createTelegramWorkspaceBindingIdentity("/retired", 0, sessionId)!;
+    assert.ok(store.upsertWorkspaceBinding({ ...identity, slot: "A", target: { chatId: 7, threadId: 9 },
+      threadName: "Old", updatedAtMs: 1, journalSources: [source], journalBindingsComplete: true }));
+    await store.persist();
+    assert.equal(await store.releaseWorkspaceSlot(store.getWorkspaceBinding("/retired", "a", sessionId)!,
+      undefined, "fixture-retirement", "fixture-profile", () => true), true);
+
+    assert.ok(store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/replacement", 0, "replacement")!,
+      slot: "A", target: { chatId: 7, threadId: 10 }, threadName: "Replacement", updatedAtMs: 2 }));
+    await store.persist();
+    owner.release();
+    const nextOwner = createOwner("next-leader");
+    nextOwner.acquire({ cwd: "/next-leader" });
+    assert.equal(nextOwner.owns(), true);
+    const successor = open(nextOwner);
+    await successor.load();
+    const requestReconnect = () => successor.claimWorkspaceIdentity("/retired", "new-process", undefined,
+      { sessionId, explicitReconnect: true });
+    assert.equal(successor.canReplayWorkspaceJournalSource(source), false);
+    assert.equal(successor.isRetiredWorkspaceJournalSource(source, "fixture-profile"), true);
+    assert.equal(requestReconnect(), undefined);
+
+    const cleanup = createTelegramRetiredJournalCleanup({
+      store: successor, runExclusive: operation => operation(), serialize: ports.serialize,
+      getDirectory: () => dir, resolveJournalPath: value => { assert.deepEqual(value, source); return path; },
+      getProfileName: () => "work", getProfileKey: () => "fixture-profile",
+      getBotToken: () => "123:fixture", getBotId: () => undefined,
+      getLeaderEpoch: nextOwner.getOwnedLeaderEpoch, getGeneration: () => 1,
+      onError: () => assert.fail("Unexpected cleanup error"),
+    });
+    const before = retainedTree(dirname(path));
+    await cleanup.settle(nextOwner.owns);
+    assert.ok(existsSync(unrelated), "Exact cleanup leaves sibling sessions alone");
+    if (withCompletion) {
+      assert.equal(successor.canReplayWorkspaceJournalSource(source), false);
+      assert.equal(requestReconnect(), undefined);
+      const sweep = createTelegramSessionFolderSweeper({ ...ports, getSessionsDir: () => sessions, getProfileName: () => "work",
+        getKeptSessionIds: () => successor.listWorkspaceSessionIdsForSweep(), intervalMs: 0 });
+      assert.ok(sweep.sweep().includes(unrelated), "The sweep ran and removed an unrelated unbound journal");
+      assert.deepEqual(retainedTree(dirname(path)), before);
+      assert.deepEqual(journal.inspectSourceCompletion(completion), completion);
+    } else {
+      assert.equal(existsSync(path), false);
+      assert.equal(successor.canReplayWorkspaceJournalSource(source), true);
+      const fresh = requestReconnect();
+      assert.equal(fresh?.slot, "B");
+      const freshTarget = { chatId: 7, threadId: 11 };
+      assert.ok(successor.upsertWorkspaceBinding({ ...fresh!, target: freshTarget, updatedAtMs: 3 }, "new-process"));
+      assert.equal(successor.markWorkspaceBindingActiveByTarget(freshTarget, { explicitReconnect: true }), true);
+      await successor.persist();
+      const reopened = open(nextOwner);
+      await reopened.load();
+      assert.deepEqual(reopened.getWorkspaceBinding("/retired", "a", sessionId)?.target, freshTarget);
+      assert.equal(reopened.isRetiredWorkspaceTarget({ chatId: 7, threadId: 9 }), true);
+      assert.equal(reopened.canReplayWorkspaceJournalSource(source), true);
+      const freshJournal = unboundFamily(path);
+      assert.deepEqual(freshJournal.read().entries, []);
+      freshJournal.appendBatch([{ update_id: 2 }], 2);
+      assert.deepEqual(freshJournal.read().entries.map(row => row.updateId), [2]);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("Session sweeper removes unbound current-profile journals and empty folders only", () => {

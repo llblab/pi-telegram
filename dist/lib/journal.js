@@ -1471,7 +1471,7 @@ export function readTelegramUpdateJournalSource(input) {
 // consume the diagnosis under source serialization and the ordinary v1 writer lock.
 class DamagedRecipientTail extends TelegramUpdateJournalError {
 }
-function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectRetention = false, recountedAncestors = false) {
+function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectRetention = false, recountedAncestors = false, retired = false) {
     if (selectedVersion === 5)
         inspectRetention = true;
     const { path, limits } = input;
@@ -1541,7 +1541,8 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
             fail("has a missing path component");
         if (value &&
             (value.isSymbolicLink() ||
-                !(directory ? value.isDirectory() : value.isFile())))
+                !(directory ? value.isDirectory() : value.isFile()) ||
+                (retired && (!isTelegramOwnerControlled(value) || (!directory && value.nlink !== 1n)))))
             fail("has a linked or unexpected file type");
         observed.set(target, value);
         return value;
@@ -1738,7 +1739,7 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
             if (!file || file.version !== 1)
                 fail("private retention requires its exact v1 journal snapshot");
             const current = file;
-            const bindingKeys = new Set([expected, current.botIdentity].map((botIdentity) => createTelegramUpdateJournalBindingKey({
+            const bindingKeys = new Set([expected ?? current.botIdentity, current.botIdentity].map((botIdentity) => createTelegramUpdateJournalBindingKey({
                 path,
                 profileName: input.profile,
                 botIdentity,
@@ -2655,22 +2656,76 @@ export function withTelegramJournalFamilyTransaction(path, operation) {
         : inspectSessionRecipientGuard(path) ?? `${path}.${randomUUID()}${JOURNAL_MUTEX_SUFFIX}`;
     return withJournalMutex(mutex, operation);
 }
-/** Only the sweeper may retire a session guard. The outer source stays held through close and unlink. */
+/** The outer source stays held through guard close and unlink. */
 export function retireTelegramSessionJournalFamily(path, remove) {
     if (!isSessionJournal(path) || !basename(path).startsWith("journal."))
         throw createJournalError("conflict", path, "is not a sweepable journal family");
     assertJournalSourceHeld(path);
     const mutex = inspectSessionRecipientGuard(path);
-    if (!mutex) {
-        remove();
-        return;
-    }
+    if (!mutex)
+        return remove();
     if (!withJournalMutex(mutex, remove))
-        return;
+        return false;
     // SQLite can leave a cold rollback sidecar after abrupt death. Acquisition has resolved
     // any hot transaction, and the source guard still excludes all new opens.
     rmSync(`${mutex}-journal`, { force: true });
     unlinkSync(mutex);
+    return true;
+}
+/** Best-effort cleanup; only the caller's fresh State proof grants retirement authority. */
+export function discardRetiredTelegramSessionJournal(input) {
+    const { directory, path, botIdentity, serialize, stillRetired } = input;
+    const attempt = rootedSourceAttempts.get(serialize);
+    const match = /^journal\.[a-f0-9]{16}(?:\.(?!default\.)([a-z0-9]{1,32}))?\.json$/u.exec(basename(path));
+    if (!attempt || !match || !isSessionJournal(path))
+        return false;
+    try {
+        if (getTelegramUpdateJournalRoot(path) !== directory)
+            return false;
+        serialize.assertRoot(directory, dirname(path));
+        const result = attempt(() => {
+            const parent = dirname(path);
+            serialize.assertRoot(directory, parent);
+            if (!lstatSync(parent, { throwIfNoEntry: false }))
+                return stillRetired() === true;
+            observeJournalPublicationDirectory(parent);
+            const snapshot = basename(path), segmentsDir = `${path}.segments`, retainedDir = `${path}.retained`;
+            const allowed = new Set([snapshot, basename(segmentsDir), basename(retainedDir)]);
+            for (const name of readdirSync(parent)) {
+                const folded = name.toLowerCase();
+                if ((folded === snapshot || folded.startsWith(`${snapshot}.`)) && !allowed.has(name) &&
+                    getTelegramSessionGuardSnapshotName(name) !== snapshot)
+                    return false;
+            }
+            return retireTelegramSessionJournalFamily(path, () => {
+                const inspected = acquireTelegramUpdateJournalFamily({ directory, path, botIdentity, profile: match[1] ?? TELEGRAM_DEFAULT_PROFILE_NAME,
+                    limits: { maxFiles: 1024, maxBytes: TELEGRAM_UPDATE_JOURNAL_MAX_BYTES * 2,
+                        maxEntries: TELEGRAM_UPDATE_JOURNAL_MAX_ENTRIES, maxWork: TELEGRAM_UPDATE_JOURNAL_MAX_ENTRIES * 1024 },
+                }, undefined, true, true, true);
+                if (inspected.retainedInputs?.length || (inspected.evidence.kind === "present" && (inspected.evidence.file.operatorDispositions?.length || inspected.evidence.file.sourceCompletions?.length ||
+                    inspected.evidence.file.entries.some(entry => entry.inputClaim || entry.inputProvenance || entry.privateTextReply ||
+                        entry.queueHandoff || entry.queueOwner?.handoffId))))
+                    return false;
+                if (stillRetired() !== true)
+                    return false;
+                serialize.assertRoot(directory, parent);
+                inspected.assertCurrent();
+                for (const segment of inspected.segments.slice().reverse())
+                    unlinkSync(join(segmentsDir, segment.name));
+                for (const folder of [segmentsDir, retainedDir]) {
+                    if (lstatSync(folder, { throwIfNoEntry: false }))
+                        rmdirSync(folder);
+                }
+                if (inspected.evidence.kind === "present")
+                    unlinkSync(path);
+                return true;
+            });
+        });
+        return result.acquired && result.result;
+    }
+    catch {
+        return false;
+    }
 }
 export function publishTelegramUpdateJournalSegment(path, segment) {
     if (segment.version !== TELEGRAM_UPDATE_JOURNAL_VERSION ||
@@ -3507,7 +3562,11 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
             },
         });
     };
-    const resolveFollower = () => createFollowerResolver(deps.getActiveFollowerBindingKey(), true, deps.getActiveFollowerSessionId?.())();
+    const canReplay = (recipientBindingKey, sessionId) => sessionId === undefined || deps.canReplayFollowerSource?.({ sessionId, recipientBindingKey }) !== false;
+    const resolveFollower = () => {
+        const key = deps.getActiveFollowerBindingKey(), sessionId = deps.getActiveFollowerSessionId?.();
+        return canReplay(key, sessionId) ? createFollowerResolver(key, true, sessionId)() : undefined;
+    };
     const resolveActive = () => deps.isFollowerRegistered() ? resolveFollower() : resolveLeader();
     const inspectHistoricalSource = (journalBindingKey, operation) => {
         const path = getTelegramUpdateJournalBindingPath(journalBindingKey);
@@ -3671,8 +3730,12 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
                 typeof isCurrent !== "function") {
                 throw new Error("Telegram session adoption requires distinct exact session identities.");
             }
+            if (!canReplay(recipientBindingKey, predecessorSessionId))
+                return { adoptedUpdateIds: [], retainedUpdateIds: [] };
+            const sourcesCurrent = () => isCurrent() && canReplay(recipientBindingKey, predecessorSessionId) &&
+                canReplay(recipientBindingKey, successorSessionId);
             const assertCurrent = () => {
-                if (!isCurrent())
+                if (!sourcesCurrent())
                     throw new Error("Telegram session adoption lost successor authority.");
             };
             assertCurrent();
@@ -3699,7 +3762,7 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
                     journalBindingKey: predecessor.recoveryKey,
                     entry,
                     operatorAuthorityId: `${TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX}${successorSessionId}`,
-                    isCurrent,
+                    isCurrent: sourcesCurrent,
                 });
                 if (committed.duplicate) {
                     result.retainedUpdateIds.push(entry.updateId);
@@ -3710,12 +3773,12 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
                     // A release failure cannot undo publication, but must stop this sequence
                     // before another predecessor entry is committed away.
                     let releaseFailure;
-                    await successor.journal.appendAdmitted([entry.update], isCurrent, assertCurrent, error => { releaseFailure = { error }; });
+                    await successor.journal.appendAdmitted([entry.update], sourcesCurrent, assertCurrent, error => { releaseFailure = { error }; });
                     if (releaseFailure)
                         throw releaseFailure.error;
                 }
                 else {
-                    successor.journal.appendBatch([entry.update], undefined, isCurrent);
+                    successor.journal.appendBatch([entry.update], undefined, sourcesCurrent);
                 }
                 assertCurrent();
                 const saved = successor.readForProtection().entries.find(candidate => candidate.updateId === entry.updateId);

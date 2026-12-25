@@ -81,6 +81,27 @@ function createLedger(input: {
   });
 }
 
+test("Released Thread deletion excludes competing target operations in both orders without blocking another Thread", () => {
+  const { dir, path } = createTempPath();
+  try {
+    const ledger = createStateLedger({ path });
+    const exact = { kind: "target", target } as const;
+    const deletion = { operationId: "delete", operationKind: "workspace.delete-released-thread", scope: exact };
+    for (const operationKind of ["turn.active", "journal.append", "workspace.restore", "api.sendMessage"]) {
+      const writer = { operationId: "writer", operationKind, scope: exact };
+      for (const [first, second] of [[deletion, writer], [writer, deletion]] as const) {
+        const held = ledger.acquireAdmission(first);
+        assert.equal(held.kind, "acquired");
+        assert.equal(ledger.acquireAdmission(second).kind, "blocked");
+        const other = ledger.acquireAdmission({ ...second, scope: { kind: "target", target: { ...target, threadId: target.threadId + 1 } } });
+        assert.equal(other.kind, "acquired");
+        assert.equal(ledger.releaseAdmission(other.lease), true);
+        assert.equal(ledger.releaseAdmission(held.lease), true);
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("live follower revocation excludes overlapping writers in either admission order", () => {
   const exact: TelegramWorkspaceAdmissionScope = { kind: "target", target };
   const otherThread: TelegramWorkspaceAdmissionScope = {
