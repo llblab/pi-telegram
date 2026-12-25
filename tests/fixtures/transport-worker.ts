@@ -798,13 +798,18 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
     return read();
   }, phase);
   const readMarker = (name: string) => existsSync(marker(dir, name)) ? JSON.parse(readFileSync(marker(dir, name), "utf8")) : undefined;
-  const retainedBinding = () => {
+  const retainedBinding = async () => {
     const { path, profile } = current.boot;
-    // Registration and notice writers can still replace State after native readiness.
-    return Locks.withTelegramRuntimeStateTransaction(path, () => Threads.parseTelegramWorkspaceStateSection(
+    // A registration ACK can precede the last notice write. Wait only for
+    // transaction entry; never retry a decoded mismatch or a failed assertion.
+    const read = () => Threads.parseTelegramWorkspaceStateSection(
       Locks.readTelegramRuntimeState(path).profiles[profile]?.workspace,
       profile,
-    )?.workspaceBindings?.find(binding => binding.sessionId === "peer"), { recoverAbandoned: false });
+    )?.workspaceBindings?.find(binding => binding.sessionId === "peer");
+    let binding: ReturnType<typeof read>;
+    await Locks.runTelegramRuntimeStatePhase(Locks.withTelegramRuntimeStateTransaction, path,
+      () => { binding = read(); }, () => true, { recoverAbandoned: false });
+    return binding;
   };
   const readOriginals = () => source.read().entries.map(row => row.update);
   const startWorker = () => {
@@ -909,7 +914,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
     const old = await startPeer(1);
     if (preparedReplacement)
       await sample(() => existsSync(marker(dir, "replacement-ready-to-register")) || undefined, "replacement receiver ready before old request");
-    const originalBinding = retainedBinding();
+    const originalBinding = await retainedBinding();
     assert.ok(originalBinding);
     assert.deepEqual(originalBinding.target, targets.peer);
     let predecessorSnapshot: ReturnType<typeof inbox.read> | undefined;
@@ -937,7 +942,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       assert.equal(source.read().entries[0]?.state, "pending", "the original attempt must still be outstanding");
     }
     assert.deepEqual(readOriginals(), originals);
-    assert.equal(retainedBinding()?.bindingKey, originalBinding.bindingKey);
+    assert.equal((await retainedBinding())?.bindingKey, originalBinding.bindingKey);
 
     if (host) {
       const before = source.read();
@@ -985,7 +990,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       assert.ok(existsSync(marker(dir, "stop-relay-closed")), "The sealed outer relay closes without acknowledging custody");
       assert.deepEqual(source.read(), before, "Late ACK did not settle or reclassify the polling original");
       assert.deepEqual(inbox.read(), predecessorSnapshot, "Already accepted recipient custody is unchanged");
-      assert.deepEqual(retainedBinding(), originalBinding);
+      assert.deepEqual(await retainedBinding(), originalBinding);
       assert.deepEqual(admission(first.m, first.boot).read().leases, []);
       assert.deepEqual(offsets, [102, cursor + 1]);
       await stopPeer(1);
@@ -1000,7 +1005,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
     assert.notEqual(replacement.birth, old.birth);
     assert.notEqual(replacement.registration, old.registration);
     assert.equal(replacement.slot, old.slot);
-    assert.equal(retainedBinding()?.bindingKey, originalBinding.bindingKey);
+    assert.equal((await retainedBinding())?.bindingKey, originalBinding.bindingKey);
     assert.equal(provisions, 1, "fresh process reuses the retained Thread");
     if (mode === "late-ack") {
       assert.notEqual(replacement.endpoint, old.endpoint);
