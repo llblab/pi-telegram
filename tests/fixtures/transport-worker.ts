@@ -74,8 +74,8 @@ function protocol({ Bus }: Modules) {
     Bus.TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
   ]);
 }
-async function until<T>(check: () => T | undefined, phase: string | (() => string)): Promise<T> {
-  const deadline = now() + 6000;
+async function until<T>(check: () => T | undefined, phase: string | (() => string), budgetMs = 6000): Promise<T> {
+  const deadline = now() + budgetMs;
   for (;;) {
     const result = check();
     if (result !== undefined) return result;
@@ -437,7 +437,10 @@ async function runPeer(boot: Boot) {
   const address = api.address();
   assert.ok(address && typeof address === "object");
   publish(boot.dir, "url", `http://127.0.0.1:${address.port}`);
-  await until(() => existsSync(marker(boot.dir, "stall")) || undefined, "host stall");
+  // The host may spend two separate 6 s budgets proving Worker readiness
+  // and duplicate refusal. Neither is peer latency. Keep the synchronous
+  // barrier: an IPC flush could itself require the stalled host event loop.
+  await until(() => existsSync(marker(boot.dir, "stall")) || undefined, "host setup before stall", 20_000);
   const peer = await connect(m, boot, "peer");
   try {
     writeFileSync(marker(boot.dir, "peer-ready"), "ready");
@@ -481,8 +484,12 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
   if (profileName) source.appendBatch([], 101);
   const fixture = new URL(import.meta.url);
   const args = ["--experimental-strip-types"];
-  const peer = spawn(process.execPath, [...args, fileURLToPath(fixture), "peer", JSON.stringify(boot)], { timeout: 20000, stdio: ["ignore", "ignore", "inherit"] });
+  const peer = spawn(process.execPath, [...args, fileURLToPath(fixture), "peer", JSON.stringify(boot)], { timeout: 30_000, stdio: ["ignore", "ignore", "inherit"] });
   const peerExit = once(peer, "close");
+  let peerFailure: Error | undefined;
+  void peerExit.then(([code, signal]) => {
+    peerFailure ??= new Error(`Transport peer exited before admission (code=${code}, signal=${signal})`);
+  }, error => { peerFailure = error; });
   let worker: Worker | undefined, duplicate: Worker | undefined, host: Awaited<ReturnType<typeof connect>> | undefined;
   let failure: unknown;
   try {
@@ -520,8 +527,11 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
     writeFileSync(marker(dir, "stall"), "go");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2400);
     const resumedAt = now();
-    const peerAdmission = await until(() => existsSync(marker(dir, "peer-admitted"))
-      ? JSON.parse(readFileSync(marker(dir, "peer-admitted"), "utf8")) : undefined, "peer durable append");
+    const peerAdmission = await until(() => {
+      if (failure) throw failure;
+      if (peerFailure) throw peerFailure;
+      if (existsSync(marker(dir, "peer-admitted"))) return JSON.parse(readFileSync(marker(dir, "peer-admitted"), "utf8"));
+    }, () => `peer durable append (registered=${existsSync(marker(dir, "peer-ready"))}, cursor=${source.readPollingCursor()})`);
     assert.deepEqual(peerAdmission.ids, [102, 103]);
     assert.ok(peerAdmission.at >= stalledAt && peerAdmission.at < resumedAt, "peer admission must commit during the real host stall");
     assert.equal(host.inbox.read().entries.length, 0, "peer admission cannot touch the host journal");
@@ -788,13 +798,18 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
     return read();
   }, phase);
   const readMarker = (name: string) => existsSync(marker(dir, name)) ? JSON.parse(readFileSync(marker(dir, name), "utf8")) : undefined;
-  const retainedBinding = () => {
+  const retainedBinding = async () => {
     const { path, profile } = current.boot;
-    // Registration and notice writers can still replace State after native readiness.
-    return Locks.withTelegramRuntimeStateTransaction(path, () => Threads.parseTelegramWorkspaceStateSection(
+    // A registration ACK can precede the last notice write. Wait only for
+    // transaction entry; never retry a decoded mismatch or a failed assertion.
+    const read = () => Threads.parseTelegramWorkspaceStateSection(
       Locks.readTelegramRuntimeState(path).profiles[profile]?.workspace,
       profile,
-    )?.workspaceBindings?.find(binding => binding.sessionId === "peer"), { recoverAbandoned: false });
+    )?.workspaceBindings?.find(binding => binding.sessionId === "peer");
+    let binding: ReturnType<typeof read>;
+    await Locks.runTelegramRuntimeStatePhase(Locks.withTelegramRuntimeStateTransaction, path,
+      () => { binding = read(); }, () => true, { recoverAbandoned: false });
+    return binding;
   };
   const readOriginals = () => source.read().entries.map(row => row.update);
   const startWorker = () => {
@@ -899,7 +914,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
     const old = await startPeer(1);
     if (preparedReplacement)
       await sample(() => existsSync(marker(dir, "replacement-ready-to-register")) || undefined, "replacement receiver ready before old request");
-    const originalBinding = retainedBinding();
+    const originalBinding = await retainedBinding();
     assert.ok(originalBinding);
     assert.deepEqual(originalBinding.target, targets.peer);
     let predecessorSnapshot: ReturnType<typeof inbox.read> | undefined;
@@ -927,7 +942,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       assert.equal(source.read().entries[0]?.state, "pending", "the original attempt must still be outstanding");
     }
     assert.deepEqual(readOriginals(), originals);
-    assert.equal(retainedBinding()?.bindingKey, originalBinding.bindingKey);
+    assert.equal((await retainedBinding())?.bindingKey, originalBinding.bindingKey);
 
     if (host) {
       const before = source.read();
@@ -975,7 +990,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       assert.ok(existsSync(marker(dir, "stop-relay-closed")), "The sealed outer relay closes without acknowledging custody");
       assert.deepEqual(source.read(), before, "Late ACK did not settle or reclassify the polling original");
       assert.deepEqual(inbox.read(), predecessorSnapshot, "Already accepted recipient custody is unchanged");
-      assert.deepEqual(retainedBinding(), originalBinding);
+      assert.deepEqual(await retainedBinding(), originalBinding);
       assert.deepEqual(admission(first.m, first.boot).read().leases, []);
       assert.deepEqual(offsets, [102, cursor + 1]);
       await stopPeer(1);
@@ -990,7 +1005,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
     assert.notEqual(replacement.birth, old.birth);
     assert.notEqual(replacement.registration, old.registration);
     assert.equal(replacement.slot, old.slot);
-    assert.equal(retainedBinding()?.bindingKey, originalBinding.bindingKey);
+    assert.equal((await retainedBinding())?.bindingKey, originalBinding.bindingKey);
     assert.equal(provisions, 1, "fresh process reuses the retained Thread");
     if (mode === "late-ack") {
       assert.notEqual(replacement.endpoint, old.endpoint);
