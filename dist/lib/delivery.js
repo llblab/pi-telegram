@@ -69,7 +69,7 @@ function isValidTextInputAnswer(text, maxLength, multiline) {
         (multiline || !/[\r\n\u2028\u2029]/u.test(text));
 }
 function snapshotAttachmentQuestion(raw) {
-    const { owner, question, cancelLabel, timeoutMs, signal } = raw;
+    const { owner, question, cancelLabel, timeoutMs, signal, abortNote } = raw;
     if ([owner, question, cancelLabel].some((value, i) => typeof value !== "string" || !value.trim() ||
         !value.isWellFormed() || value.length > [256, 1024, 64][i] || hasTextControlCharacter(value)) ||
         !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647 || !(signal instanceof AbortSignal))
@@ -82,7 +82,7 @@ function snapshotAttachmentQuestion(raw) {
     });
     const scope = raw.scope?.kind === "target" ? Object.freeze({ kind: "target", target: Object.freeze(cloneTarget(raw.scope.target)) })
         : Object.freeze({ kind: raw.scope?.kind });
-    return Object.freeze({ owner, question, cancelLabel, timeoutMs, signal, scope, accept, maxFiles, maxBytes });
+    return Object.freeze({ owner, question, cancelLabel, timeoutMs, signal, scope, accept, maxFiles, maxBytes, abortNote });
 }
 /** @internal Exact SDK control shape; a publication hint, never a receiver or action grant. */
 export function getTelegramTextInputControlId(replyMarkup) {
@@ -975,7 +975,8 @@ export function createTelegramDeliveryRuntime(deps) {
             : status === "expired" ? `⌛ ${label} expired.`
                 : status === "invalidated" ? `⌛ ${label} unavailable.`
                     : status === "replaced" ? `ℹ️ ${label} replaced.`
-                        : entry.kind === "confirmation" && entry.closedNote ? `ℹ️ ${escapeHtml(entry.closedNote)}` : `❌ ${label} cancelled.`;
+                        : status === "aborted" ? `ℹ️ ${escapeHtml(entry.abortNote ?? `${label} closed.`)}`
+                            : `⛔️ ${label} cancelled.`;
         void runForTarget(entry.handle.target, async () => {
             const assertAuthority = () => {
                 if (entry.kind !== "attachment")
@@ -1390,6 +1391,9 @@ export function createTelegramDeliveryRuntime(deps) {
         }
     };
     async function openQuestion(spec) {
+        const { abortNote } = spec.request;
+        if (abortNote !== undefined && (typeof abortNote !== "string" || !isValidTextInputAnswer(abortNote, 256, false)))
+            throw new TypeError("Question abortNote must be nonblank single-line text up to 256 UTF-16 units.");
         const request = spec.request, label = spec.kind === "choice" ? "Choice" : spec.kind === "text" ? "Text input" : spec.kind === "attachment" ? "Attachment request" : "Confirmation";
         const suppliedTimeoutMs = request.timeoutMs;
         const timeoutMs = suppliedTimeoutMs === undefined && spec.kind !== "attachment" ? TELEGRAM_QUESTION_HEAD_MS : suppliedTimeoutMs;
@@ -1431,8 +1435,6 @@ export function createTelegramDeliveryRuntime(deps) {
                 throw new TypeError("Confirmation owner and text must be nonempty strings.");
             if (!validStyle(spec.request.confirmStyle))
                 throw new TypeError("Confirmation style is invalid.");
-            if (spec.request.closedNote !== undefined && (typeof spec.request.closedNote !== "string" || !spec.request.closedNote.trim()))
-                throw new TypeError("Confirmation closed note must be a nonempty string when provided.");
         }
         const admittedAt = Date.now(), publishOwned = spec.kind === "confirmation" ? spec.owned?.publish : undefined;
         if (!active)
@@ -1491,13 +1493,14 @@ export function createTelegramDeliveryRuntime(deps) {
             return questionFailure("invalid-view", "A question must fit one message.");
         const identity = { id, target: Object.freeze(cloneTarget(resolved.value)), generation: deps.generation };
         const base = {
+            abortNote,
             owner, authority: { ...authority }, deadline: admittedAt + (questionHeadTail && spec.kind !== "attachment" ? Math.min(timeoutMs, TELEGRAM_QUESTION_HEAD_MS) : timeoutMs),
             phase: "opening", dispose() { }, notifyDrain: captureTelegramDrainObserver(deps.captureDrain),
         };
         let entry;
         if (spec.kind === "confirmation") {
             const result = Promise.withResolvers();
-            entry = { ...base, kind: "confirmation", handle: Object.freeze({ ...identity, result: result.promise }), closedNote: spec.request.closedNote, resolve: result.resolve,
+            entry = { ...base, kind: "confirmation", handle: Object.freeze({ ...identity, result: result.promise }), resolve: result.resolve,
                 owned: spec.owned ? { confirmedData: spec.owned.confirmedData, cancelledData: spec.owned.cancelledData } : undefined };
         }
         else if (spec.kind === "choice") {

@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-- `Confirm API`: A confirm request may carry a short `closedNote` shown when the producer aborts it before an answer, so producers resolving the same question on another surface report that instead of a generic cancelled line.
+- `Interactive questions`: Confirm and Choice accept an optional `abortNote` for requests withdrawn by the producer, for example after an answer in another interface. A neutral closure (ℹ️) is distinct from explicit user cancellation (⛔️). Thanks to @ethaizone for #442.
 
 ## 0.73.0: Demand-Driven Slot Rotation
 

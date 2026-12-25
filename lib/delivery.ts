@@ -241,7 +241,12 @@ function snapshotTaskViewRequest(value: TelegramTaskViewRequest): TelegramTaskVi
     scope: scope.kind === "target" ? { kind: "target", target: Object.freeze(cloneTarget(scope.target)) } : { kind: scope.kind } };
 }
 
-export interface TelegramConfirmRequest {
+interface TelegramQuestionCompletion {
+  /** Plain status line only for producer aborts. At most 256 UTF-16 units; escaped by the bridge. */
+  abortNote?: string;
+}
+
+export interface TelegramConfirmRequest extends TelegramQuestionCompletion {
   owner: string;
   scope: Exclude<TelegramDeliveryScope, { kind: "aggregate" }>;
   question: string;
@@ -250,8 +255,6 @@ export interface TelegramConfirmRequest {
   confirmStyle?: TelegramInlineKeyboardButtonStyle;
   /** Defaults to 24 hours; explicit deadlines are not renewed by UI activity. */
   timeoutMs?: number;
-  /** Status line replacing the default "Confirmation cancelled." when the request is aborted before an answer; escaped and formatted by the bridge. */
-  closedNote?: string;
   signal: AbortSignal;
 }
 
@@ -262,7 +265,7 @@ export interface TelegramChoiceOption {
   readonly disabled?: boolean;
 }
 
-export interface TelegramChoiceRequest {
+export interface TelegramChoiceRequest extends TelegramQuestionCompletion {
   owner: string;
   scope: Exclude<TelegramDeliveryScope, { kind: "aggregate" }>;
   question: string;
@@ -302,7 +305,7 @@ export type TelegramDeliveryChoiceAcceptance =
   | { handled: true; accepted: true; handle: TelegramChoiceHandle; decision: TelegramChoiceDecision; assertCurrent: () => void };
 
 /** Internal foundation only: public exposure waits for inbound custody and stale-reply routing. */
-export interface TelegramTextInputRequest {
+export interface TelegramTextInputRequest extends TelegramQuestionCompletion {
   owner: string;
   scope: Exclude<TelegramDeliveryScope, { kind: "aggregate" }>;
   question: string;
@@ -389,7 +392,7 @@ function isValidTextInputAnswer(text: string, maxLength: number, multiline: bool
 }
 
 function snapshotAttachmentQuestion(raw: TelegramAttachmentQuestionRequest): Readonly<TelegramAttachmentQuestionRequest> {
-  const { owner, question, cancelLabel, timeoutMs, signal } = raw;
+  const { owner, question, cancelLabel, timeoutMs, signal, abortNote } = raw;
   if ([owner, question, cancelLabel].some((value, i) => typeof value !== "string" || !value.trim() ||
     !value.isWellFormed() || value.length > [256, 1024, 64][i]! || hasTextControlCharacter(value)) ||
     !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647 || !(signal instanceof AbortSignal))
@@ -400,7 +403,7 @@ function snapshotAttachmentQuestion(raw: TelegramAttachmentQuestionRequest): Rea
     accept: raw.accept === undefined ? ["*/*"] : raw.accept, maxBytes: raw.maxBytes === undefined ? 10_485_760 : raw.maxBytes });
   const scope = raw.scope?.kind === "target" ? Object.freeze({ kind: "target" as const, target: Object.freeze(cloneTarget(raw.scope.target)) })
     : Object.freeze({ kind: raw.scope?.kind });
-  return Object.freeze({ owner, question, cancelLabel, timeoutMs, signal, scope, accept, maxFiles, maxBytes });
+  return Object.freeze({ owner, question, cancelLabel, timeoutMs, signal, scope, accept, maxFiles, maxBytes, abortNote });
 }
 
 export type TelegramTextInputDecision =
@@ -723,7 +726,7 @@ function transitionTelegramQuestion(
   return event.status;
 }
 
-interface TelegramPendingQuestionBase {
+interface TelegramPendingQuestionBase extends TelegramQuestionCompletion {
   owner: string;
   authority: { profile: string; operatorId: number };
   deadline: number;
@@ -739,7 +742,7 @@ interface TelegramPendingQuestionBase {
 }
 
 type TelegramPendingQuestion = TelegramPendingQuestionBase & (
-  | { kind: "confirmation"; handle: TelegramConfirmHandle; closedNote?: string;
+  | { kind: "confirmation"; handle: TelegramConfirmHandle;
       owned?: { confirmedData: string; cancelledData: string };
       resolve(decision: TelegramConfirmDecision): void }
   | { kind: "choice"; handle: TelegramChoiceHandle; choices: readonly TelegramChoiceOption[];
@@ -1725,7 +1728,8 @@ export function createTelegramDeliveryRuntime(
       : status === "expired" ? `⌛ ${label} expired.`
       : status === "invalidated" ? `⌛ ${label} unavailable.`
       : status === "replaced" ? `ℹ️ ${label} replaced.`
-      : entry.kind === "confirmation" && entry.closedNote ? `ℹ️ ${escapeHtml(entry.closedNote)}` : `❌ ${label} cancelled.`;
+      : status === "aborted" ? `ℹ️ ${escapeHtml(entry.abortNote ?? `${label} closed.`)}`
+      : `⛔️ ${label} cancelled.`;
     void runForTarget(entry.handle.target, async () => {
       const assertAuthority = (): void => {
         if (entry.kind !== "attachment") assertQuestionProvider();
@@ -1980,6 +1984,9 @@ export function createTelegramDeliveryRuntime(
   function openQuestion(spec: Extract<TelegramQuestionSpec, { kind: "text" }>): Promise<TelegramTextInputOpenResult>;
   function openQuestion(spec: Extract<TelegramQuestionSpec, { kind: "attachment" }>): Promise<TelegramAttachmentQuestionOpenResult>;
   async function openQuestion(spec: TelegramQuestionSpec): Promise<TelegramConfirmOpenResult | TelegramChoiceOpenResult | TelegramTextInputOpenResult | TelegramAttachmentQuestionOpenResult> {
+    const { abortNote } = spec.request;
+    if (abortNote !== undefined && (typeof abortNote !== "string" || !isValidTextInputAnswer(abortNote, 256, false)))
+      throw new TypeError("Question abortNote must be nonblank single-line text up to 256 UTF-16 units.");
     const request = spec.request, label = spec.kind === "choice" ? "Choice" : spec.kind === "text" ? "Text input" : spec.kind === "attachment" ? "Attachment request" : "Confirmation";
     const suppliedTimeoutMs = request.timeoutMs;
     const timeoutMs = suppliedTimeoutMs === undefined && spec.kind !== "attachment" ? TELEGRAM_QUESTION_HEAD_MS : suppliedTimeoutMs;
@@ -2018,8 +2025,6 @@ export function createTelegramDeliveryRuntime(
       if (typeof spec.request.confirmLabel !== "string" || !spec.request.confirmLabel.trim())
         throw new TypeError("Confirmation owner and text must be nonempty strings.");
       if (!validStyle(spec.request.confirmStyle)) throw new TypeError("Confirmation style is invalid.");
-      if (spec.request.closedNote !== undefined && (typeof spec.request.closedNote !== "string" || !spec.request.closedNote.trim()))
-        throw new TypeError("Confirmation closed note must be a nonempty string when provided.");
     }
     const admittedAt = Date.now(), publishOwned = spec.kind === "confirmation" ? spec.owned?.publish : undefined;
     if (!active) return questionFailure("runtime-unavailable", "Question runtime is inactive.");
@@ -2065,13 +2070,14 @@ export function createTelegramDeliveryRuntime(
     if (rendered.value.length !== 1) return questionFailure("invalid-view", "A question must fit one message.");
     const identity = { id, target: Object.freeze(cloneTarget(resolved.value)), generation: deps.generation };
     const base: TelegramPendingQuestionBase = {
+      abortNote,
       owner, authority: { ...authority }, deadline: admittedAt + (questionHeadTail && spec.kind !== "attachment" ? Math.min(timeoutMs, TELEGRAM_QUESTION_HEAD_MS) : timeoutMs),
       phase: "opening", dispose() {}, notifyDrain: captureTelegramDrainObserver(deps.captureDrain),
     };
     let entry: TelegramPendingQuestion;
     if (spec.kind === "confirmation") {
       const result = Promise.withResolvers<TelegramConfirmDecision>();
-      entry = { ...base, kind: "confirmation", handle: Object.freeze({ ...identity, result: result.promise }), closedNote: spec.request.closedNote, resolve: result.resolve,
+      entry = { ...base, kind: "confirmation", handle: Object.freeze({ ...identity, result: result.promise }), resolve: result.resolve,
         owned: spec.owned ? { confirmedData: spec.owned.confirmedData, cancelledData: spec.owned.cancelledData } : undefined };
     } else if (spec.kind === "choice") {
       const result = Promise.withResolvers<TelegramChoiceDecision>();
