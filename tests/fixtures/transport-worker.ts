@@ -74,8 +74,8 @@ function protocol({ Bus }: Modules) {
     Bus.TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
   ]);
 }
-async function until<T>(check: () => T | undefined, phase: string | (() => string)): Promise<T> {
-  const deadline = now() + 6000;
+async function until<T>(check: () => T | undefined, phase: string | (() => string), budgetMs = 6000): Promise<T> {
+  const deadline = now() + budgetMs;
   for (;;) {
     const result = check();
     if (result !== undefined) return result;
@@ -437,7 +437,10 @@ async function runPeer(boot: Boot) {
   const address = api.address();
   assert.ok(address && typeof address === "object");
   publish(boot.dir, "url", `http://127.0.0.1:${address.port}`);
-  await until(() => existsSync(marker(boot.dir, "stall")) || undefined, "host stall");
+  // The host may spend two separate 6 s budgets proving Worker readiness
+  // and duplicate refusal. Neither is peer latency. Keep the synchronous
+  // barrier: an IPC flush could itself require the stalled host event loop.
+  await until(() => existsSync(marker(boot.dir, "stall")) || undefined, "host setup before stall", 20_000);
   const peer = await connect(m, boot, "peer");
   try {
     writeFileSync(marker(boot.dir, "peer-ready"), "ready");
@@ -481,8 +484,12 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
   if (profileName) source.appendBatch([], 101);
   const fixture = new URL(import.meta.url);
   const args = ["--experimental-strip-types"];
-  const peer = spawn(process.execPath, [...args, fileURLToPath(fixture), "peer", JSON.stringify(boot)], { timeout: 20000, stdio: ["ignore", "ignore", "inherit"] });
+  const peer = spawn(process.execPath, [...args, fileURLToPath(fixture), "peer", JSON.stringify(boot)], { timeout: 30_000, stdio: ["ignore", "ignore", "inherit"] });
   const peerExit = once(peer, "close");
+  let peerFailure: Error | undefined;
+  void peerExit.then(([code, signal]) => {
+    peerFailure ??= new Error(`Transport peer exited before admission (code=${code}, signal=${signal})`);
+  }, error => { peerFailure = error; });
   let worker: Worker | undefined, duplicate: Worker | undefined, host: Awaited<ReturnType<typeof connect>> | undefined;
   let failure: unknown;
   try {
@@ -520,8 +527,11 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
     writeFileSync(marker(dir, "stall"), "go");
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2400);
     const resumedAt = now();
-    const peerAdmission = await until(() => existsSync(marker(dir, "peer-admitted"))
-      ? JSON.parse(readFileSync(marker(dir, "peer-admitted"), "utf8")) : undefined, "peer durable append");
+    const peerAdmission = await until(() => {
+      if (failure) throw failure;
+      if (peerFailure) throw peerFailure;
+      if (existsSync(marker(dir, "peer-admitted"))) return JSON.parse(readFileSync(marker(dir, "peer-admitted"), "utf8"));
+    }, () => `peer durable append (registered=${existsSync(marker(dir, "peer-ready"))}, cursor=${source.readPollingCursor()})`);
     assert.deepEqual(peerAdmission.ids, [102, 103]);
     assert.ok(peerAdmission.at >= stalledAt && peerAdmission.at < resumedAt, "peer admission must commit during the real host stall");
     assert.equal(host.inbox.read().entries.length, 0, "peer admission cannot touch the host journal");
