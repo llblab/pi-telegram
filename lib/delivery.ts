@@ -1725,8 +1725,8 @@ export function createTelegramDeliveryRuntime(
     entry.cleanupStarted = true;
     const delivery = entry.delivery, label = entry.kind === "choice" ? "Choice" : entry.kind === "text" ? "Text input" : entry.kind === "attachment" ? "Attachment request" : "Confirmation";
     const text = status === "confirmed" || status === "selected" || status === "submitted" ? `✅ ${label} received.`
-      : status === "expired" ? `⌛ ${label} expired.`
-      : status === "invalidated" ? `⌛ ${label} unavailable.`
+      : status === "expired" ? `⏰ ${label} expired.`
+      : status === "invalidated" ? `🚫 ${label} unavailable.`
       : status === "replaced" ? `ℹ️ ${label} replaced.`
       : status === "aborted" ? `ℹ️ ${escapeHtml(entry.abortNote ?? `${label} closed.`)}`
       : `⛔️ ${label} cancelled.`;

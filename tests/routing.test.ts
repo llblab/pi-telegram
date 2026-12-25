@@ -9662,7 +9662,7 @@ for (const scenario of ["expiry", "half-hour", "restore-menu", "cancel", "group-
         }
         assert.equal(harness.telegramQueueStore.getQueuedItems().length, 0);
         assert.equal(completed.includes(123), false, "Expiry is not task completion");
-        if (scenario === "expiry") assert.deepEqual(edits.filter(text => text.includes("\u231b")), ["<b>\u231b Routing expired; input was not delivered.</b>"]);
+        if (scenario === "expiry") assert.deepEqual(edits.filter(text => text.includes("Routing expired;")), ["<b>⏰ Routing expired; input was not delivered.</b>"]);
         assert.equal(apiCalls, initialApiCalls, "TTL never probes or deletes an unowned tab");
         if (scenario === "expiry") {
           assert.equal(Updates.getTelegramUpdateExecutionFence(carrier)?.isCurrent(), false);
