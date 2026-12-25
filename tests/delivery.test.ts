@@ -1054,6 +1054,77 @@ for (const direct of [true, false]) for (const loss of ["bot", "same-registratio
   });
 }
 
+test("Confirmation abort shows the producer abort note instead of the default closure", async () => {
+  const edited: string[] = [], controller = new AbortController();
+  const { runtime } = confirmationHarness({ async editChunk(_target, _message, chunk) { edited.push(chunk.text); } });
+  try {
+    const opened = await runtime.openConfirmation!({ ...confirmationRequest(controller.signal), abortNote: "Answered in <terminal> & closed" });
+    assert.ok(opened.ok);
+    controller.abort(); assert.deepEqual(await opened.handle.result, { status: "aborted" });
+    await flushConfirmationEffects();
+    assert.deepEqual(edited, ["<b>ℹ️ Answered in &lt;terminal&gt; &amp; closed</b>"]);
+  } finally { runtime.shutdown(); }
+});
+
+test("Confirmation abort without an abort note shows a neutral closure", async () => {
+  const edited: string[] = [], controller = new AbortController();
+  const { runtime } = confirmationHarness({ async editChunk(_target, _message, chunk) { edited.push(chunk.text); } });
+  try {
+    const opened = await runtime.openConfirmation!(confirmationRequest(controller.signal)); assert.ok(opened.ok);
+    controller.abort(); assert.deepEqual(await opened.handle.result, { status: "aborted" });
+    await flushConfirmationEffects();
+    assert.deepEqual(edited, ["<b>ℹ️ Confirmation closed.</b>"]);
+  } finally { runtime.shutdown(); }
+});
+
+test("Confirmation rejects an empty or non-string abort note before transport", async () => {
+  const { runtime } = confirmationHarness();
+  try {
+    await assert.rejects(runtime.openConfirmation!({ ...confirmationRequest(), abortNote: "  " }), TypeError);
+    await assert.rejects(runtime.openConfirmation!({ ...confirmationRequest(), abortNote: 7 as unknown as string }), TypeError);
+  } finally { runtime.shutdown(); }
+});
+
+test("Explicit No never displays a producer abort note", async () => {
+  const edited: string[] = [];
+  const { runtime } = confirmationHarness({ async editChunk(_target, _message, chunk) { edited.push(chunk.text); } });
+  try {
+    const opened = await runtime.openConfirmation!({ ...confirmationRequest(), abortNote: "Answered elsewhere" });
+    assert.ok(opened.ok);
+    runtime.acceptConfirmation!(confirmationCallback(opened.handle.id, "no"));
+    assert.deepEqual(await opened.handle.result, { status: "cancelled" });
+    await flushConfirmationEffects();
+    assert.deepEqual(edited, ["<b>⛔️ Confirmation cancelled.</b>"]);
+  } finally { runtime.shutdown(); }
+});
+
+for (const kind of ["choice", "text", "attachment"] as const)
+test(`Question abort note is captured and escaped for ${kind}`, async () => {
+  const edited: string[] = [], controller = new AbortController();
+  const { runtime } = attachmentHarness({ getTextInputReceiverBotId: () => 99,
+    async editChunk(_target, _message, chunk) { edited.push(chunk.text); } });
+  try {
+    const abortNote = "Answered in <terminal>";
+    const opened = await (kind === "choice" ? runtime.openChoice!({ ...choiceRequest(controller.signal), abortNote })
+      : kind === "text" ? runtime.openTextInput!({ ...textRequest(controller.signal), abortNote })
+      : runtime.openAttachmentQuestion!({ ...attachmentQuestion(controller.signal), abortNote }));
+    assert.ok(opened.ok);
+    controller.abort();
+    assert.equal((await opened.handle.result).status, "aborted");
+    await flushConfirmationEffects();
+    assert.deepEqual(edited, ["<b>ℹ️ Answered in &lt;terminal&gt;</b>"]);
+  } finally { runtime.shutdown(); }
+});
+
+test("Choice rejects oversized, malformed or multiline abort notes before publication", async () => {
+  const { runtime, events } = confirmationHarness();
+  try {
+    for (const abortNote of ["x".repeat(257), "a\nb", "\ud800", "a\0b"])
+      await assert.rejects(runtime.openChoice!({ ...choiceRequest(), abortNote }), TypeError);
+    assert.equal(events.length, 0);
+  } finally { runtime.shutdown(); }
+});
+
 async function flushConfirmationEffects(): Promise<void> {
   await new Promise<void>(resolve => setImmediate(resolve));
 }

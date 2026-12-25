@@ -400,7 +400,7 @@ test("CI integration failures retain native details before a later test drains",
   assert.equal(observation.code, 0, observation.stdout + observation.stderr);
 });
 
-test("CI shards cover every domain file exactly once without widening deadlines", () => {
+test("CI shards cover every domain file exactly once with bounded deadlines", () => {
   const runner = join(PROJECT_ROOT, "scripts", "run-ci-tests.mjs");
   const inventory = readdirSync(join(PROJECT_ROOT, "tests"))
     .filter((name) => name.endsWith(".test.ts")).map((name) => `tests/${name}`).sort();
@@ -702,6 +702,53 @@ test("CI build compiler entry cannot certify held body completion or publication
     await completion.catch(() => {});
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Only a fresh matching dev PR can cover native tests on a main merge", async () => {
+  const job = parseYaml(validateWorkflowSource).jobs.validate;
+  assert.equal(job["timeout-minutes"], 45);
+  const guarded = job.steps.filter((step: { if?: string }) => step.if?.includes("outputs.reuse"));
+  assert.equal(guarded.length, 4);
+  for (const step of guarded) {
+    assert.match(step.run, /^node scripts\/run-ci-tests\.mjs /);
+    assert.ok(step.if.startsWith("steps.evidence.outputs.reuse != 'true' && "));
+  }
+  assert.equal(guarded.at(-1)["timeout-minutes"], 30);
+  const result = await runNodeEval(String.raw`
+    import assert from "node:assert/strict";
+    import { fingerprint, findProof } from "./.github/shard-evidence.mjs";
+    const repo = "owner/project", sha = "a".repeat(40), now = Date.now();
+    const parents = ["b".repeat(40), "c".repeat(40)], [base, head] = parents;
+    const env = { tree: "d".repeat(40), parents, matrix: { os: "ubuntu-latest", suite: "domains", shardName: ", domains" },
+      image: "ubuntu24", version: "1", os: "Linux", arch: "X64", node: "22", npm: "10", installed: "lock" };
+    const key = fingerprint(env);
+    for (const field of ["image","version","os","arch","node","npm","installed"])
+      assert.notEqual(fingerprint({...env,[field]:"changed"}), key);
+    assert.throws(() => fingerprint({...env,version:""}));
+    assert.notEqual(fingerprint({...env,tree:head}), key);
+    assert.notEqual(fingerprint({...env,parents:[head,base]}), key);
+    assert.notEqual(fingerprint({...env,matrix:{...env.matrix, shard:1}}), key);
+    const repository = { full_name: repo }, time = new Date(now).toISOString();
+    const pr = { number: 5, merged_at: time, merge_commit_sha:sha, base:{ref:"main",repo:repository},
+      head:{ref:"dev",sha:head,repo:repository} };
+    const run = { id:7, run_attempt:1, head_sha:head, head_branch:"dev", repository, head_repository:repository,
+      path:".github/workflows/validate.yml", event:"pull_request", status:"completed", conclusion:"success",
+      created_at:time, updated_at:time };
+    const receipt = { name:"checked-5-"+base+"-"+key, expired:false, workflow_run:{id:7,head_sha:head} };
+    function check({p=pr,r=run,a=receipt,count=1,age=0}={}) {
+      const replies = [[p],{total_count:count,workflow_runs:[r]},{total_count:1,artifacts:[a]}];
+      return findProof({repo,sha,parents,key,now:now+age,api:()=>replies.shift()});
+    }
+    assert.equal(check(),"7:1");
+    for (const change of [{event:"push"},{head_sha:sha},{head_branch:"topic"},{head_repository:null},
+      {run_attempt:2},{conclusion:"failure"},{status:"in_progress"},{path:"other.yml"},{created_at:"invalid"}])
+      assert.equal(check({r:{...run,...change}}), undefined);
+    for (const change of [{count:2},{age:21600000},{p:{...pr,merge_commit_sha:head}},
+      {p:{...pr,head:{...pr.head,repo:{full_name:"fork/project"}}}},{a:{...receipt,name:"wrong"}},
+      {a:{...receipt,expired:true}},{a:{...receipt,workflow_run:{id:8,head_sha:head}}}])
+      assert.equal(check(change), undefined);
+  `);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
 });
 
 test("Release CI waits only for one exact main attempt and reconfirms it before publication", async () => {

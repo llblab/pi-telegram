@@ -1721,8 +1721,8 @@ function createTelegramHistoricalRoutingInput<
           removePendingReroute(id);
         }
         const notice = unissued
-          ? "<b>⌛ Routing expired; input was not delivered.</b>"
-          : "<b>⌛ Routing expired; delivery is unconfirmed.</b>\nPreviously accepted work may continue.";
+          ? "<b>⏰ Routing expired; input was not delivered.</b>"
+          : "<b>⏰ Routing expired; delivery is unconfirmed.</b>\nPreviously accepted work may continue.";
         const noticeKey = `${source.journalBindingKey}:${source.original.routingInput?.expiresAtMs}:${chooser ? `${chooser.chatId}:${chooser.messageId}` : source.original.updateId}`;
         if (runtimeCurrent() && !expiredRoutingViews.has(noticeKey)) {
           if (expiredRoutingViews.size >= 100) expiredRoutingViews.delete(expiredRoutingViews.values().next().value!);

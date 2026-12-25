@@ -41,6 +41,8 @@ jobs:
     if: needs.evidence.outputs.route == 'matrix'
     permissions:
       contents: read
+      actions: read
+      pull-requests: read
     uses: ./.github/workflows/validate.yml
 
   publish:

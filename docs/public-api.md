@@ -444,6 +444,7 @@ Parameters:
 - `question`: Plain text, escaped and formatted by the bridge; the dialog must fit one message without chunking.
 - `confirmLabel`, `cancelLabel`, `confirmStyle`: Two buttons configured within the existing [UI standard](../.agents/skills/telegram-ui/references/interaction-style.md#confirmation-dialogs).
 - `timeoutMs`: Optional integer lifetime from 1 to 2,147,483,647 milliseconds, defaulting to 86,400,000 (24 hours); validated before sending, with delivery wait counting toward it.
+- `abortNote` (Confirm and Choice): Optional nonblank, single-line plain text up to 256 UTF-16 units. The bridge escapes it and prefixes ℹ️ only for `aborted` (default: ℹ️ Confirmation closed. or ℹ️ Choice closed.). Use it only when the explanation is valid for every abort of that request. Explicit user cancellation always retains ⛔️, never this note. Expiry, replacement, invalidation and successful answers keep their own status.
 - `signal`: Producer cancellation. The producer must abort outstanding requests on unload/dispose or when the intended operation changes.
 
 A successful open returns a handle with one decision promise:
@@ -457,7 +458,7 @@ type TelegramConfirmDecision =
   | { status: "invalidated" };
 ```
 
-The read-only handle contains `id`, exact `target`, Delivery `generation`, and `result`. `cancelled` means the user selected the negative choice; `aborted` means the producer cancelled. Opening failures are structured: unavailable runtime/target, unauthorized target, abort/expiry, transport rejection, or `commit-unknown`. An unknown send outcome is never automatically replayed and cannot leave a usable confirmation nonce behind. Settled-dialog cleanup failures do not change the decision. At most 256 answers may be pending in one runtime; further opens return `capacity-exceeded`. Malformed requests throw `TypeError` before transport.
+The read-only handle contains `id`, exact `target`, Delivery `generation`, and `result`. `cancelled` means the user selected the negative choice; `aborted` means the producer cancelled, with an optional `abortNote` replacing the default status line so the dialog can say where the question was actually resolved. Opening failures are structured: unavailable runtime/target, unauthorized target, abort/expiry, transport rejection, or `commit-unknown`. An unknown send outcome is never automatically replayed and cannot leave a usable confirmation nonce behind. Settled-dialog cleanup failures do not change the decision. At most 256 answers may be pending in one runtime; further opens return `capacity-exceeded`. Malformed requests throw `TypeError` before transport.
 
 `confirmed` means only that the user confirmed the displayed request, **not that an operation completed or gained execution authority**. The producer must recheck operation validity, target, and authorization after waiting. One-shot answer acceptance in the live runtime is not exactly-once business execution across process failure. The API does not expose captured Pi contexts, a generic `execute()` callback, forms, arbitrary choice sets, or restoration of pending confirmations after reload.
 
@@ -554,6 +555,8 @@ The frozen handle has `id`, exact frozen `target`, `generation`, `cancellation`,
 Opening and update failures include `effect: "not-issued" | "unknown"`. This is deliberately conservative: `not-issued` means no corresponding transport adapter invocation occurred; after invocation, absence of a current positive acknowledgement is treated as `unknown`, even when diagnostics may describe a rejection. It is not HTTP issuance provenance or a retry grant. Unknown initial publication returns no usable handle/nonce. An uncertain edit retires the projection without automatic retry or a compensating edit; it also blocks close/abort/expiry cleanup already queued behind that edit. Logical abort settles pending/in-flight update callers promptly, preserving this distinction while actual I/O drains. Task Views share the existing 256 pending-interaction limit with Confirm, Choice and private Text requests. Reload discards their process-local lifetimes, not the producer's business task.
 
 ### Choice API (Unreleased)
+
+Choice accepts the same optional `abortNote` as Confirm. It never replaces a user selection or cancellation.
 
 Import `openTelegramChoice` and its request/option/handle/decision/open-result types from the existing `@llblab/pi-telegram/delivery` entrypoint:
 

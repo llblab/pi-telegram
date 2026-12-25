@@ -179,7 +179,11 @@ export interface TelegramDeliveryTaskViewPort {
         assertCurrent(): void;
     };
 }
-export interface TelegramConfirmRequest {
+interface TelegramQuestionCompletion {
+    /** Plain status line only for producer aborts. At most 256 UTF-16 units; escaped by the bridge. */
+    abortNote?: string;
+}
+export interface TelegramConfirmRequest extends TelegramQuestionCompletion {
     owner: string;
     scope: Exclude<TelegramDeliveryScope, {
         kind: "aggregate";
@@ -198,7 +202,7 @@ export interface TelegramChoiceOption {
     readonly style?: TelegramInlineKeyboardButtonStyle;
     readonly disabled?: boolean;
 }
-export interface TelegramChoiceRequest {
+export interface TelegramChoiceRequest extends TelegramQuestionCompletion {
     owner: string;
     scope: Exclude<TelegramDeliveryScope, {
         kind: "aggregate";
@@ -250,7 +254,7 @@ export type TelegramDeliveryChoiceAcceptance = {
     assertCurrent: () => void;
 };
 /** Internal foundation only: public exposure waits for inbound custody and stale-reply routing. */
-export interface TelegramTextInputRequest {
+export interface TelegramTextInputRequest extends TelegramQuestionCompletion {
     owner: string;
     scope: Exclude<TelegramDeliveryScope, {
         kind: "aggregate";

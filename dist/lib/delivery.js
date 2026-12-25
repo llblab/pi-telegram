@@ -69,7 +69,7 @@ function isValidTextInputAnswer(text, maxLength, multiline) {
         (multiline || !/[\r\n\u2028\u2029]/u.test(text));
 }
 function snapshotAttachmentQuestion(raw) {
-    const { owner, question, cancelLabel, timeoutMs, signal } = raw;
+    const { owner, question, cancelLabel, timeoutMs, signal, abortNote } = raw;
     if ([owner, question, cancelLabel].some((value, i) => typeof value !== "string" || !value.trim() ||
         !value.isWellFormed() || value.length > [256, 1024, 64][i] || hasTextControlCharacter(value)) ||
         !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647 || !(signal instanceof AbortSignal))
@@ -82,7 +82,7 @@ function snapshotAttachmentQuestion(raw) {
     });
     const scope = raw.scope?.kind === "target" ? Object.freeze({ kind: "target", target: Object.freeze(cloneTarget(raw.scope.target)) })
         : Object.freeze({ kind: raw.scope?.kind });
-    return Object.freeze({ owner, question, cancelLabel, timeoutMs, signal, scope, accept, maxFiles, maxBytes });
+    return Object.freeze({ owner, question, cancelLabel, timeoutMs, signal, scope, accept, maxFiles, maxBytes, abortNote });
 }
 /** @internal Exact SDK control shape; a publication hint, never a receiver or action grant. */
 export function getTelegramTextInputControlId(replyMarkup) {
@@ -972,9 +972,11 @@ export function createTelegramDeliveryRuntime(deps) {
         entry.cleanupStarted = true;
         const delivery = entry.delivery, label = entry.kind === "choice" ? "Choice" : entry.kind === "text" ? "Text input" : entry.kind === "attachment" ? "Attachment request" : "Confirmation";
         const text = status === "confirmed" || status === "selected" || status === "submitted" ? `✅ ${label} received.`
-            : status === "expired" ? `⌛ ${label} expired.`
-                : status === "invalidated" ? `⌛ ${label} unavailable.`
-                    : status === "replaced" ? `ℹ️ ${label} replaced.` : `❌ ${label} cancelled.`;
+            : status === "expired" ? `⏰ ${label} expired.`
+                : status === "invalidated" ? `🚫 ${label} unavailable.`
+                    : status === "replaced" ? `ℹ️ ${label} replaced.`
+                        : status === "aborted" ? `ℹ️ ${escapeHtml(entry.abortNote ?? `${label} closed.`)}`
+                            : `⛔️ ${label} cancelled.`;
         void runForTarget(entry.handle.target, async () => {
             const assertAuthority = () => {
                 if (entry.kind !== "attachment")
@@ -1389,6 +1391,9 @@ export function createTelegramDeliveryRuntime(deps) {
         }
     };
     async function openQuestion(spec) {
+        const { abortNote } = spec.request;
+        if (abortNote !== undefined && (typeof abortNote !== "string" || !isValidTextInputAnswer(abortNote, 256, false)))
+            throw new TypeError("Question abortNote must be nonblank single-line text up to 256 UTF-16 units.");
         const request = spec.request, label = spec.kind === "choice" ? "Choice" : spec.kind === "text" ? "Text input" : spec.kind === "attachment" ? "Attachment request" : "Confirmation";
         const suppliedTimeoutMs = request.timeoutMs;
         const timeoutMs = suppliedTimeoutMs === undefined && spec.kind !== "attachment" ? TELEGRAM_QUESTION_HEAD_MS : suppliedTimeoutMs;
@@ -1488,6 +1493,7 @@ export function createTelegramDeliveryRuntime(deps) {
             return questionFailure("invalid-view", "A question must fit one message.");
         const identity = { id, target: Object.freeze(cloneTarget(resolved.value)), generation: deps.generation };
         const base = {
+            abortNote,
             owner, authority: { ...authority }, deadline: admittedAt + (questionHeadTail && spec.kind !== "attachment" ? Math.min(timeoutMs, TELEGRAM_QUESTION_HEAD_MS) : timeoutMs),
             phase: "opening", dispose() { }, notifyDrain: captureTelegramDrainObserver(deps.captureDrain),
         };

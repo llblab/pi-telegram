@@ -398,6 +398,8 @@ Full validation:
 npm run validate
 ```
 
+CI runs the same native test matrix on pull requests and on `main`. On a two-parent merge from this repository's `dev`, each main job can reuse its own successful PR tests for up to six hours. The checked-out tree (including workflows and lockfile), ordered parents, matrix entry, runner image and architecture, Node, npm and installed dependency lock must match. Only a single successful first-attempt Validate run with a matching receipt qualifies. Missing, stale, ambiguous or unreadable evidence runs the tests again; no PR artifact is downloaded. Checkout, install, pack, type checks, Windows probes and audit still run on their designated jobs. A full tag matrix never uses PR receipts. Integration steps have 30 minutes inside a 45-minute job budget, leaving room for setup and diagnostics.
+
 Run `npm run audit` for shipped dependencies or `npm run audit:host` to include the installed Pi host.
 
 Project context:
