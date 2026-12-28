@@ -140,6 +140,7 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     setMyCommands: Commands.TelegramBotCommandRegistrationDeps["setMyCommands"];
     validateThreadName?: (threadName: string) => string | undefined;
     getCommands: () => Parameters<typeof PromptTemplates.getTelegramPromptTemplateCommands>[0];
+    getPromptTemplateMenuEntries: ReturnType<typeof PromptTemplates.createTelegramPromptTemplateMenuGetter>;
     downloadFile: Media.DownloadTelegramMessageFilesDeps["downloadFile"];
     captureFollowerRegistrationAuthority?: () => (() => void) | undefined;
     getRegisteredFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;

@@ -678,29 +678,21 @@ export function createTelegramQueueMenuRuntime<
   updateStatus: (ctx: Context) => void;
   dismissGuestPlaceholder?: (inlineMessageId: string) => Promise<void>;
 }): TelegramQueueMenuRuntime<Context> {
-  const sendQueueMenuMessage = createQueueMenuSendMessageAdapter(
-    deps.sendInteractiveMessage,
-  );
   const editQueueMenuMessage = createQueueMenuEditMessageAdapter(
     deps.editInteractiveMessage,
   );
   return {
-    openQueueMenu: (chatId, replyToMessageId, ctx, threadId, options) => {
-      const delivery = createTelegramMenuDelivery(
-        { chatId, threadId },
-        options,
-        deps,
+    async openQueueMenu(chatId, _replyToMessageId, ctx, threadId, options) {
+      const delivery = createTelegramMenuDelivery({ chatId, threadId }, options, deps);
+      const state = await deps.getModelMenuState(chatId, ctx, threadId);
+      const items = toTelegramQueueMenuItems(deps.telegramQueueStore.getQueuedItems(), deps.hasPendingDispatch?.());
+      const messageId = await delivery.sendInteractiveMessage(
+        chatId, getTelegramQueueMenuListText(items), "html", buildTelegramQueueMenuReplyMarkup(items),
       );
-      return createOpenQueueMenu<Context, TModel>({
-        getQueuedItems: deps.telegramQueueStore.getQueuedItems,
-        hasPendingDispatch: deps.hasPendingDispatch,
-        getModelMenuState: (chat, context) =>
-          deps.getModelMenuState(chat, context, threadId),
-        storeModelMenuState: delivery.storeModelMenuState,
-        sendInteractiveMessage: delivery.assertAuthority
-          ? createQueueMenuSendMessageAdapter(delivery.sendInteractiveMessage)
-          : sendQueueMenuMessage,
-      })(chatId, replyToMessageId, ctx);
+      if (messageId === undefined) return;
+      state.messageId = messageId;
+      state.mode = "queue";
+      await delivery.storeModelMenuState(state);
     },
     handleCallbackQuery: createQueueMenuCallbackHandler<Context, TModel>({
       hasPendingDispatch: deps.hasPendingDispatch,
@@ -713,45 +705,6 @@ export function createTelegramQueueMenuRuntime<
       updateStatus: deps.updateStatus,
       dismissGuestPlaceholder: deps.dismissGuestPlaceholder,
     }),
-  };
-}
-
-function createOpenQueueMenu<
-  Context,
-  TModel extends MenuModel = MenuModel,
->(deps: {
-  getQueuedItems: () => Queue.TelegramQueueItem<Context>[];
-  hasPendingDispatch?: () => boolean;
-  getModelMenuState: (
-    chatId: number,
-    ctx: Context,
-  ) => Promise<TelegramModelMenuState<TModel>>;
-  storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
-  sendInteractiveMessage: (
-    chatId: number,
-    replyToMessageId: number,
-    text: string,
-    replyMarkup: TelegramQueueMenuReplyMarkup,
-  ) => Promise<number | undefined>;
-}) {
-  return async (
-    chatId: number,
-    replyToMessageId: number,
-    ctx: Context,
-  ): Promise<void> => {
-    const state = await deps.getModelMenuState(chatId, ctx);
-    const menuItems = toTelegramQueueMenuItems(deps.getQueuedItems(), deps.hasPendingDispatch?.());
-    const text = getTelegramQueueMenuListText(menuItems);
-    const messageId = await deps.sendInteractiveMessage(
-      chatId,
-      replyToMessageId,
-      text,
-      buildTelegramQueueMenuReplyMarkup(menuItems),
-    );
-    if (messageId === undefined) return;
-    state.messageId = messageId;
-    state.mode = "queue";
-    deps.storeModelMenuState(state);
   };
 }
 
@@ -925,24 +878,6 @@ function applyQueuedTelegramPromptMenuFlags<Context>(
   return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx, { chatId }) ||
     ((flags.lane === undefined || flags.lane === item.queueLane) &&
       (flags.skipped === undefined || flags.skipped === (item.reactionSuppressionEmoji !== undefined)));
-}
-
-function createQueueMenuSendMessageAdapter(
-  sendInteractiveMessage: (
-    chatId: number,
-    text: string,
-    mode: "html",
-    replyMarkup: TelegramQueueMenuReplyMarkup,
-  ) => Promise<number | undefined>,
-) {
-  return (
-    chatId: number,
-    _replyToMessageId: number,
-    text: string,
-    replyMarkup: TelegramQueueMenuReplyMarkup,
-  ): Promise<number | undefined> => {
-    return sendInteractiveMessage(chatId, text, "html", replyMarkup);
-  };
 }
 
 function createQueueMenuEditMessageAdapter(

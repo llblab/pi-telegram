@@ -2769,6 +2769,9 @@ test("Queue admission validates every grouped source before publishing reports",
       ]),
     /update 71 requires one exact queue receipt/u,
   );
+  assert.throws(() => reportTelegramQueueAdmission([first.message], [{
+    queueKind: "prompt", receiptId: "missing-carrier", sourceUpdateIds: [71, 72],
+  }]), /72/);
   assert.deepEqual(reports, []);
 });
 
@@ -6433,15 +6436,16 @@ test(`Donor reconciliation pins queue and source through State waits (${fault})`
     const sibling = replacement.read();
     const cancelled = !["accepted", "cancel-lost", "corrupt"].includes(fault);
     const reconcile = createTelegramQueueHandoffReconciler<string>({
-      donorInstanceId: owner.instanceId, ownsDirect: () => true, isFollowerRegistered: () => false,
+      donorInstanceId: owner.instanceId, isFollowerRegistered: () => true,
       isBusEnabled: () => true, captureDonorAuthority: () => key => key === recoveryKey,
       hasPendingDispatch: () => pending, getQueuedItems: store.getQueuedItems,
-      listFollowers: () => [{ instanceId: "peer", pid: 42, processBirthId: "42:peer", sessionGeneration: 1,
-        target, registrationGeneration: "reg", connectedAtMs: 1, lastHeartbeatMs: 1 }],
+      discoverTarget: async () => ({ recipient: { instanceId: "peer", pid: 42, processBirthId: "42:peer", sessionGeneration: 1,
+        target, registrationGeneration: "reg", routeProof: "a".repeat(64), protocol: createTelegramBusProtocolIdentity({
+          runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF] }) }, assertCurrent() {}, assertRoute() {} }),
       createRecipientJournalBindingKey: () => "destination", getReceiptOwner: lifecycle.getQueueReceiptOwner,
-      getLifecycleForReceipt: () => lifecycle, createHandoffToken: () => "x".repeat(32), createRequestId: () => "attempt",
-      stageThroughFollower: async () => assert.fail("Leader expected"), removeDonorItem: () => assert.fail("No ACK"),
-      async routeThroughLeader() {
+      getLifecycleForReceipt: () => lifecycle, createHandoffToken: () => "x".repeat(32),
+      removeDonorItem: () => assert.fail("No ACK"),
+      async stageThroughFollower() {
         stages++;
         assert.equal(refs.list().length, 2);
         if (remote) {
@@ -6487,8 +6491,8 @@ test(`Donor reconciliation pins queue and source through State waits (${fault})`
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-for (const role of ["leader", "follower", "leader-shutdown", "leader-successor"] as const)
-test(`Leader verifies the exact local ${role} offer without following the payload path`, async () => {
+for (const role of ["host", "peer", "host-shutdown", "host-successor"] as const)
+test(`Worker verifies the exact registered ${role} handoff without following the payload path`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "handoff-proof-"));
   try {
     const root = resolveTelegramTempDir(dir), inbox = resolveTelegramSessionPollingJournalPath("host", dir);
@@ -6498,7 +6502,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
       getRuntimeDir: () => root, getLeaderJournalPath: () => inbox,
       getFollowerJournalPath: (key, profile, session) => resolveTelegramSessionJournalPath(session!, key, dir, profile),
       getActiveFollowerBindingKey: () => "manual:donor", getActiveFollowerSessionId: () => "donor",
-      isFollowerRegistered: () => role === "follower",
+      isFollowerRegistered: () => true,
     });
     const donor = { instanceId: "donor", pid: 101, processBirthId: "101:birth", sessionGeneration: 1,
       profileKey: "manual:donor", sessionId: "donor", connectedAtMs: 1, lastHeartbeatMs: 1 };
@@ -6506,9 +6510,9 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
       profileKey: "manual:recipient", sessionId: "recipient" };
     const owner = { instanceId: donor.instanceId, processId: donor.pid, processBirthId: donor.processBirthId, sessionGeneration: 1 };
     const recipientOwner = { ...owner, instanceId: recipient.instanceId, processId: recipient.pid, processBirthId: recipient.processBirthId };
-    let pointer = inbox, published = true;
+    let published = true;
     const verify = createTelegramQueueHandoffSourceVerifier({ journals, getLeaderEpoch: () => 1,
-      getLeaderOwner: () => owner, getPollingPath: () => pointer, hasPublishedSource: () => published,
+      hasPublishedSource: () => published,
       getFollowerKey: peer => journals.createRecipientResolver(peer.profileKey!, peer.sessionId)()?.recoveryKey });
     let source = journals.resolveActive()!.journal;
     source.appendBatch([{ update_id: 1 }, { update_id: 2 }], 2);
@@ -6522,19 +6526,19 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
       donorAcquiredAtMs: expectedOwner.acquiredAtMs, handoffToken, payload: { kind: "prompt", chatId: 7, replyToMessageId: 1,
         queueOrder: 1, queueLane: "default", laneOrder: 1, statusSummary: "test", admissionReceipts: [receipt],
         sourceMessageIds: [1], queuedAttachments: [], content: [{ type: "text", text: "test" }], historyText: "test" } };
-    const peer = role === "follower" ? donor : undefined;
-    const check = () => verify(peer, recipient, offer);
+    const peer = role === "peer";
+    const check = () => verify(donor, recipient, offer);
     assert.equal(check(), false);
     source.offerQueuedHandoff(input);
     assert.equal(check(), true);
     for (const change of [{ handoffToken: "b".repeat(32) }, { donorAcquisitionId: "other" }, { donorSessionGeneration: 2 }])
-      assert.equal(verify(peer, recipient, { ...offer, ...change }), false);
-    assert.equal(verify(peer, { ...recipient, sessionGeneration: 2 }, offer), false);
+      assert.equal(verify(donor, recipient, { ...offer, ...change }), false);
+    assert.equal(verify(donor, { ...recipient, sessionGeneration: 2 }, offer), false);
     for (const change of [{ sourceUpdateIds: [1] }, { journalBindingKey: journals.resolveActive()!.recoveryKey }])
-      assert.equal(verify(peer, recipient, { ...offer, payload: { ...offer.payload, admissionReceipts: [{ ...receipt, ...change }] } }), false);
-    published = false; pointer = join(root, "inbox.json");
+      assert.equal(verify(donor, recipient, { ...offer, payload: { ...offer.payload, admissionReceipts: [{ ...receipt, ...change }] } }), false);
+    published = false;
     assert.equal(check(), false);
-    published = true; pointer = inbox;
+    published = true;
     assert.equal(check(), true);
     let admission = delayedWorkspaceAdmission(dir, () => {}, "default", "123:proof", () => false).admission;
     const local = createTelegramUpdateJournalBindingRuntime({
@@ -6559,7 +6563,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     const registered = { ...recipient, cwd: "/recipient", target: frame.payload.target, slot: "B" };
     const publish = async (sessionId = donor.sessionId, recipientSession = recipient.sessionId) => {
       const rows = [{ ...registered, sessionId: recipientSession }];
-      if (peer) rows.push({ ...donor, cwd: "/donor", sessionId, target: { chatId: 7, threadId: 11 }, slot: "A" });
+      rows.push({ ...donor, cwd: "/donor", sessionId, target: { chatId: 7, threadId: 11 }, slot: "A" });
       const workspace = { version: 1, source: "snapshot", writtenAtMs: 1, bot: { threadMode: "enabled" },
         threads: rows.map(({ instanceId, target, slot }) => ({ owner: { kind: "manual-follower", instanceId },
           instanceId, target, slot, status: "active", createdAtMs: 1, updatedAtMs: 1 })),
@@ -6595,12 +6599,10 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     active = selected.receipt.journalBindingKey;
     assert.equal(select(), undefined);
     active = receipt.journalBindingKey;
-    if (peer) await publish("other");
-    else lock.journalPath = join(root, "inbox.json");
+    await publish("other");
     assert.equal(select(), undefined);
     assert.equal(selected.isOfferCurrent(), false);
-    if (peer) await publish();
-    lock.journalPath = inbox;
+    await publish();
     assert.equal(selected.isOfferCurrent(), false, "Restored names do not renew revoked source authority");
     await publish(donor.sessionId, "successor");
     assert.equal(select(), undefined, "A still-published donor cannot authorize a replaced recipient");
@@ -6646,7 +6648,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     await ordinary.onSessionStart("peer"); await worker.waitForDrain();
     const store = createTelegramQueueStore<string>();
     const events: string[] = [];
-    let loseReply = !!peer, closeOnPublish = false, currentContext = true;
+    let loseReply = peer, closeOnPublish = false, currentContext = true;
     const staging = createTelegramQueueHandoffStagingRuntime<string>({
       liveStore: { getQueuedItems: store.getQueuedItems, setQueuedItems(items) {
         assert.ok(admissionBinding.getSettlement()!.isItemReady(items.at(-1)!), "Settlement must precede visibility");
@@ -6796,7 +6798,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     await rm(path); live = false; lock.leaderEpoch++;
     assert.equal(grant.isOfferCurrent(), false);
     assert.ok(settlement.isItemReady(item), "Transport loss must not revoke accepted recipient custody");
-    if (role === "leader-shutdown" || role === "leader-successor") {
+    if (role === "host-shutdown" || role === "host-successor") {
       admissionBinding.sealHandoffSession(1);
       assert.equal(admissionBinding.attachHandoffSession(() => assert.fail("Already sealed"), 1), false);
       assert.equal(admissionBinding.getSettlement(), settlement);
@@ -6817,7 +6819,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
       assert.deepEqual(source.read(), committed);
       assert.ok(settlement.isItemReady(item));
       assert.deepEqual(registry.list(), heldReference);
-      if (role === "leader-successor") {
+      if (role === "host-successor") {
         admissionBinding.beginHandoffSession(1);
         assert.deepEqual(registry.list(), heldReference, "Same-generation refresh cannot abandon a refused discard");
         admissionBinding.beginHandoffSession(2);
@@ -6888,12 +6890,12 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     assert.ok(settlement.isItemReady({ admissionReceipts: [sibling] }));
     assert.ok(settlement.onItemsDiscarded([{ admissionReceipts: [sibling] }], "peer"));
     const removed = sweep();
-    const originalPath = peer ? resolveTelegramSessionJournalPath(donor.sessionId, donor.profileKey, dir) : inbox;
-    assert.equal(removed.includes(originalPath), !!peer);
+    const originalPath = resolveTelegramSessionJournalPath(donor.sessionId, donor.profileKey, dir);
+    assert.ok(removed.includes(originalPath));
 
     register("a"); live = true; await publish();
     // The re-registered donor gets a new handle; it cannot reopen the swept generation.
-    if (peer) source = journals.resolveActive()!.journal;
+    source = journals.resolveActive()!.journal;
     for (const [index, reason] of (["release-close", "release-seal", "session", "profile", "close"] as const).entries()) {
       const id = index + 3;
       source.appendBatch([{ update_id: id }], id);
@@ -7334,7 +7336,7 @@ test("Queue handoff coordinator surfaces post-acceptance donor removal failure",
 });
 
 test("Follower discovery pins the eligible item and confirms the same recipient before staging", async () => {
-  for (const mode of ["scope", "edit", "replace", "pending", "retarget", "peer", "lifetime", "late-edit", "lost", "same", "receipt", "expired"]) {
+  for (const mode of ["local", "continue", "scope", "edit", "replace", "pending", "retarget", "peer", "lifetime", "late-edit", "lost", "same", "receipt", "expired"]) {
     const receipt = Queue.createTelegramQueueAdmissionReceipt({ queueKind: "prompt", sourceUpdateIds: [1],
       scope: JSON.stringify({ version: 1, path: "/donor-journal", receiptScope: "donor" }) })!;
     const owner = { instanceId: "donor", processId: 10, processBirthId: "10:start", sessionGeneration: 1,
@@ -7347,19 +7349,22 @@ test("Follower discovery pins the eligible item and confirms the same recipient 
       target, registrationGeneration: "reg", routeProof: "a".repeat(64), protocol: createTelegramBusProtocolIdentity({ runtimeBuild: "test",
         capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF] }) };
     const events: string[] = [];
+    if (mode === "continue") item.queueLane = "control";
     let queued = item, pending = false, generation = 1;
     const overlap = mode === "receipt" || mode === "expired";
     const lifecycle = { canOfferQueueReceipt: () => mode !== "scope",
       offerQueueReceiptHandoff(input: TelegramUpdateJournalQueueHandoffInput) { events.push("offer"); return fixtureOffer(input); },
       cancelQueueReceiptHandoff() { events.push("cancel"); } };
     const reconcile = createTelegramQueueHandoffReconciler<string>({
-      donorInstanceId: "donor", ownsDirect: () => false, isFollowerRegistered: () => true, isBusEnabled: () => true,
+      donorInstanceId: "donor", isFollowerRegistered: () => true, isBusEnabled: () => true,
       captureDonorAuthority: () => {
         const original = generation;
         return () => original === generation;
       }, hasPendingDispatch: () => pending, getQueuedItems: () => [queued],
-      getReceiptOwner: () => owner, getLifecycleForReceipt: () => lifecycle as never,
-      listFollowers: () => assert.fail("No local roster"), createRecipientJournalBindingKey: () => "destination",
+      getRegisteredTarget: () => mode === "local" ? { ...target } : { chatId: 7, threadId: 19 },
+      getReceiptOwner: () => mode === "local" || mode === "continue" ? assert.fail(`Inspected ${mode} custody`) : owner,
+      getLifecycleForReceipt: () => lifecycle as never,
+      createRecipientJournalBindingKey: () => "destination",
       async discoverTarget(address, current) {
         assert.deepEqual(address, target); assert.ok(current());
         const late = events.includes("offer"); events.push("lookup");
@@ -7374,8 +7379,8 @@ test("Follower discovery pins the eligible item and confirms the same recipient 
         if (late && mode === "lost") return undefined;
         return { recipient: peer, assertCurrent() {}, assertRoute() {} };
       },
-      createHandoffToken: () => "x".repeat(32), createRequestId: () => "request",
-      routeThroughLeader: () => assert.fail("Not a leader"), removeDonorItem: () => assert.fail("No ACK"),
+      createHandoffToken: () => "x".repeat(32),
+      removeDonorItem: () => assert.fail("No ACK"),
       stageThroughFollower: async () => { events.push("stage"); throw new Error("refused"); },
       recordFailure(error) { throw error; },
     });
@@ -7400,7 +7405,7 @@ test("Follower discovery pins the eligible item and confirms the same recipient 
       assert.deepEqual(events, ["lookup", "offer", "lookup", ...(mode === "same" ? ["stage"] : []), "cancel"], mode);
     } else {
       await reconcile("ctx");
-      assert.deepEqual(events, mode === "scope" ? [] : ["lookup"], mode);
+      assert.deepEqual(events, ["scope", "local", "continue"].includes(mode) ? [] : ["lookup"], mode);
     }
   }
 });
@@ -7419,35 +7424,40 @@ test("Steer handoff reconciler gates custody before offer and rechecks negotiati
     const recipient = { instanceId: "recipient", pid: 20, processBirthId: "20:start:recipient", sessionGeneration: 2,
       profileKey: "recipient", registrationGeneration: "registration", target: item.target, connectedAtMs: 1, lastHeartbeatMs: 1 };
     const events: string[] = []; let capReads = 0;
-    const reconcile = createTelegramQueueHandoffReconciler<string>({
-      captureDonorAuthority: () => {
-        const source = receipt.journalBindingKey;
-        return key => mode !== "foreign-source" && key === source;
-      },
-      ownsDirect: () => true, isFollowerRegistered: () => false, isBusEnabled: () => true,
-      canHandoffSteerWithRecipient: () => { capReads += 1; return mode !== "legacy" && (mode !== "capability-lost" || capReads === 1); },
-      hasPendingDispatch: () => mode === "pending", listFollowers: () => [recipient],
-      getQueuedItems: () => [item], createRecipientJournalBindingKey: () => "recipient-journal",
-      getReceiptOwner: () => {
-        assert.ok(!["legacy", "frozen", "pending", "foreign-source"].includes(mode), "Unsupported/protected items never inspect or mutate custody");
-        return mode === "offered" ? undefined : owner;
-      },
-      getLifecycleForReceipt: () => ({ canOfferQueueReceipt: () => mode !== "scoped", offerQueueReceiptHandoff(input: TelegramUpdateJournalQueueHandoffInput) {
+    const lifecycle = {
+      canOfferQueueReceipt: () => mode !== "scoped",
+      offerQueueReceiptHandoff(input: TelegramUpdateJournalQueueHandoffInput) {
         if (mode === "retargeted") recipient.target!.threadId = 21;
         if (mode === "source-changed") receipt.journalBindingKey = "another-source";
         if (!input.isCurrent?.()) throw new Error("stale handoff authority");
         events.push("offer");
         return fixtureOffer(input);
       },
-        cancelQueueReceiptHandoff: () => { events.push("cancel"); } }) as never,
-      createHandoffToken: () => "x".repeat(32), createRequestId: () => "handoff", donorInstanceId: "donor",
-      stageThroughFollower: () => assert.fail("Direct donor uses leader routing"),
-      routeThroughLeader: async input => {
+      cancelQueueReceiptHandoff: () => { events.push("cancel"); },
+    };
+    const reconcile = createTelegramQueueHandoffReconciler<string>({
+      captureDonorAuthority: () => {
+        const source = receipt.journalBindingKey;
+        return key => mode !== "foreign-source" && key === source;
+      },
+      isFollowerRegistered: () => true, isBusEnabled: () => true,
+      canHandoffSteerWithRecipient: () => { capReads += 1; return mode !== "legacy" && (mode !== "capability-lost" || capReads === 1); },
+      hasPendingDispatch: () => mode === "pending",
+      discoverTarget: async () => ({ recipient: { ...recipient, routeProof: "a".repeat(64), protocol: createTelegramBusProtocolIdentity({
+        runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF] }) }, assertCurrent() {}, assertRoute() {} }),
+      getQueuedItems: () => [item], createRecipientJournalBindingKey: () => "recipient-journal",
+      getReceiptOwner: () => {
+        assert.ok(!["frozen", "pending", "foreign-source"].includes(mode), "Protected items never inspect or mutate custody");
+        return mode === "offered" ? undefined : owner;
+      },
+      getLifecycleForReceipt: () => lifecycle as never,
+      createHandoffToken: () => "x".repeat(32), donorInstanceId: "donor",
+      stageThroughFollower: async input => {
         events.push("stage"); assert.equal(input.payload.queueLane, "steer");
         assert.deepEqual(input.payload.admissionReceipts[0]!.sourceUpdateIds, [1, 2]);
-        return { kind: "bus.ack", requestId: input.requestId, ok: true, result: { status: "staged", receiptId: receipt.receiptId,
+        return { status: "staged", receiptId: receipt.receiptId,
           sourceUpdateIds: [1, 2], queueOwner: { ...owner, instanceId: "recipient", processId: 20,
-            processBirthId: "20:start:recipient", sessionGeneration: 2, acquisitionId: "new", handoffId: "handoff-id" } } };
+            processBirthId: "20:start:recipient", sessionGeneration: 2, acquisitionId: "new", handoffId: "handoff-id" } };
       },
       removeDonorItem: exact => { assert.deepEqual(exact.sourceUpdateIds, [1, 2]); events.push("remove"); return true; },
     });
@@ -7457,109 +7467,6 @@ test("Steer handoff reconciler gates custody before offer and rechecks negotiati
       mode === "capability-lost" ? ["offer", "cancel"] : []);
     assert.equal(item.queueLane, "steer"); assert.equal(item.queueOrder, 1);
   }
-});
-
-test("Queue handoff reconciler routes only exact target owners and removes accepted donor work", async () => {
-  const receipt = {
-    queueKind: "prompt" as const,
-    receiptId: "handoff-receipt",
-    sourceUpdateIds: [1],
-    journalBindingKey: JSON.stringify({
-      version: 1,
-      path: "/donor-journal",
-      receiptScope: "donor",
-    }),
-  };
-  const expectedOwner = {
-    instanceId: "donor",
-    processId: 10,
-    processBirthId: "10:start:donor",
-    sessionGeneration: 1,
-    acquisitionId: "donor-acquisition",
-    acquiredAtMs: 100,
-  };
-  const events: string[] = [];
-  const lifecycle = {
-    canOfferQueueReceipt: () => true,
-    getQueueReceiptOwner: () => expectedOwner,
-    offerQueueReceiptHandoff: (input: TelegramUpdateJournalQueueHandoffInput) => {
-      events.push("offer");
-      return fixtureOffer(input);
-    },
-    acceptQueueReceiptHandoff: () =>
-      assert.fail("recipient acknowledgement already carries acceptance"),
-    cancelQueueReceiptHandoff: () => assert.fail("must not cancel"),
-  };
-  const reconcile = createTelegramQueueHandoffReconciler<string>({
-    ownsDirect: () => true,
-    isFollowerRegistered: () => false,
-    isBusEnabled: () => true,
-    listFollowers: () => [{
-      instanceId: "recipient",
-      profileKey: "manual:recipient",
-      target: { chatId: 7, threadId: 20 },
-      registrationGeneration: "recipient-generation",
-      pid: 20,
-      processBirthId: "20:start:recipient",
-      sessionGeneration: 2,
-      connectedAtMs: 1,
-      lastHeartbeatMs: 1,
-    }],
-    createRecipientJournalBindingKey: () => "recipient-journal",
-    getQueuedItems: () => [{
-      kind: "prompt",
-      chatId: 7,
-      target: { chatId: 7, threadId: 20 },
-      replyToMessageId: 10,
-      queueOrder: 1,
-      queueLane: "default",
-      laneOrder: 1,
-      statusSummary: "handoff",
-      admissionReceipts: [receipt],
-      sourceMessageIds: [10],
-      queuedAttachments: [],
-      content: [{ type: "text", text: "handoff" }],
-      historyText: "handoff",
-    }],
-    getReceiptOwner: () => expectedOwner,
-    getLifecycleForReceipt: () => lifecycle as never,
-    createHandoffToken: () => "x".repeat(32),
-    createRequestId: () => "handoff:1",
-    donorInstanceId: "donor",
-    stageThroughFollower: () => assert.fail("leader path expected"),
-    async routeThroughLeader(input) {
-      events.push(`route:${input.recipientInstanceId}`);
-      assert.equal(
-        input.payload.admissionReceipts[0]?.journalBindingKey,
-        "recipient-journal",
-      );
-      return {
-        kind: "bus.ack",
-        requestId: input.requestId,
-        ok: true,
-        result: {
-          status: "staged",
-          receiptId: receipt.receiptId,
-          sourceUpdateIds: [1],
-          queueOwner: {
-            instanceId: "recipient",
-            processId: 20,
-            processBirthId: "20:start:recipient",
-            sessionGeneration: 2,
-            handoffId: "handoff-id",
-            acquisitionId: "recipient-acquisition",
-            acquiredAtMs: 200,
-          },
-        },
-      };
-    },
-    removeDonorItem: (_receipt, ctx) => {
-      events.push(`remove:${ctx}`);
-      return true;
-    },
-  });
-  await reconcile("ctx");
-  assert.deepEqual(events, ["offer", "route:recipient", "remove:ctx"]);
 });
 
 for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queue handoff requires a compatible recipient and exact session (${mode})`, async () => {
@@ -7608,15 +7515,14 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
     cancelQueueReceiptHandoff: () => assert.fail("must not cancel"),
   };
   const reconcile = createTelegramQueueHandoffReconciliationRuntimeAssembly({
-    captureDonorAuthority(ctx, role) {
+    captureDonorAuthority(ctx) {
       assert.equal(ctx, "ctx");
-      assert.equal(role, "follower");
       return () => true;
     },
-    ownsDirect: () => false,
     isFollowerRegistered: () => true,
     isBusEnabled: () => true,
-    listFollowers: () => [{
+    discoverTarget: async () => ({ assertCurrent() {}, assertRoute() {}, recipient: {
+      routeProof: "a".repeat(64),
       instanceId: "recipient",
       profileKey: "manual:recipient",
       sessionId: mode === "missing-session" ? undefined : "recipient-session",
@@ -7629,9 +7535,7 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
       pid: 20,
       processBirthId: "20:start:recipient",
       sessionGeneration: 2,
-      connectedAtMs: 1,
-      lastHeartbeatMs: 1,
-    }],
+    } }),
     createRecipientJournalResolver: (profileKey, recipientSessionId) => () => {
       assert.equal(recipientSessionId, "recipient-session");
       events.push(`binding:${profileKey}`);
@@ -7645,7 +7549,6 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
       getLifecycleForJournalBinding: () => lifecycle as never,
     },
     createHandoffToken: () => "x".repeat(32),
-    createRequestId: () => "handoff:1",
     donorInstanceId: "donor",
     stageThroughFollower: async (input) => {
       events.push(
@@ -7670,7 +7573,6 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
         },
       };
     },
-    routeThroughLeader: async () => assert.fail("follower path expected"),
   });
 
   await reconcile("ctx");
@@ -9470,21 +9372,23 @@ for (const scenario of ["positive", "lost", "before-write", "no-result", "readba
 }
 
 for (const scenario of ["hold", "publisher-fails", "authority", "context", "binding", "identity", "receipt-after",
-  "reader-missing", "reader-throws", "detached", "capability-snapshot", "cold", "grouped", "observer-fails"] as const) {
+  "reader-missing", "reader-throws", "detached", "capability-snapshot", "cold", "grouped", "grouped-stop", "observer-fails"] as const) {
   test(`Queue readiness waits for prepared acceptance and exact post-await receipt authority (${scenario})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-queue-publication-"));
     const journal = createTelegramUpdateJournalStore({ path: join(dir, "inbox.json"), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) });
-    const ids = scenario === "grouped" ? [1, 2] : [1];
+    const ids = scenario.startsWith("grouped") ? [1, 2] : [1];
     journal.appendBatch(ids.map(id => ({ update_id: id, message: { message_id: id, chat: { id: 7, type: "private" }, text: "fixture" } })));
     const identity = { instanceId: "queue-fixture", processId: 42, processBirthId: "fixture-birth", sessionGeneration: 1 };
     let binding = "fixture-binding", authoritative = true, contextCurrent = true, receiptCurrent = true;
     const carriers: unknown[] = [], observations: unknown[] = [], events: string[] = [];
-    let release!: () => void, entered!: () => void, publications = 0, inspections = 0;
+    let release!: () => void, entered!: () => void, publications = 0, inspections = 0, acquisitions = 0;
     const held = new Promise<void>(resolve => { release = resolve; });
     const reached = new Promise<void>(resolve => { entered = resolve; });
     const receipt = { receiptId: "fixture-queue", queueKind: "prompt" as const, sourceUpdateIds: ids, journalBindingKey: "fixture-binding" };
     if (scenario === "cold") journal.markQueued({ ...receipt, owner: identity });
-    const source = { ...journal, isQueueReceiptCurrent: scenario === "reader-missing" ? undefined :
+    const source = { ...journal,
+      markQueued(input: Parameters<typeof journal.markQueued>[0]) { acquisitions++; return journal.markQueued(input); },
+      isQueueReceiptCurrent: scenario === "reader-missing" ? undefined :
       (expected: Parameters<NonNullable<TelegramUpdateWorkerJournalPort["isQueueReceiptCurrent"]>>[0],
         owner: TelegramUpdateJournalQueueOwner) => {
         inspections++;
@@ -9520,7 +9424,8 @@ for (const scenario of ["hold", "publisher-fails", "authority", "context", "bind
         assert.equal(worker.isQueueReceiptCommitted(receipt), false);
         assert.equal(worker.getQueueReceiptOwner(receipt), undefined);
         assert.deepEqual(observations, []);
-        worker.signal();
+        if (scenario === "grouped-stop") await worker.stop();
+        else worker.signal();
         if (scenario === "authority") authoritative = false;
         if (scenario === "context") contextCurrent = false;
         if (scenario === "binding") binding = "another-binding";
@@ -9529,6 +9434,8 @@ for (const scenario of ["hold", "publisher-fails", "authority", "context", "bind
         if (scenario === "capability-snapshot") source.isQueueReceiptCurrent = () => { throw new Error("Replacement reader must not inherit publication"); };
         release(); await new Promise<void>(resolve => setImmediate(resolve)); await worker.waitForDrain();
         assert.equal(publications, 1, "grouped reports and snapshot refresh share one pending publication");
+        if (ids.length > 1) assert.equal(acquisitions, 1, "Sibling reports join the same journal acquisition");
+        if (scenario === "grouped-stop") assert.equal(worker.getState().phase, "stopped");
       }
       const positive = ["hold", "detached", "capability-snapshot", "cold", "grouped", "observer-fails"].includes(scenario);
       assert.deepEqual(events, positive ? ["acceptance", "ready"] : publications ? ["acceptance"] : []);
@@ -9676,70 +9583,60 @@ test("Explicit discard commits an exact grouped replay boundary", async () => {
   await replacement.stop();
 });
 
-test("Admission worker commits late grouped receipts once under the owner generation", async () => {
-  const storage = createTestUpdateWorkerJournal([1, 2]);
-  const boundMessages: unknown[] = [];
-  const committedReceipts: string[] = [];
-  const journal: TelegramUpdateWorkerJournalPort = {
-    ...storage.journal,
-    read() {
-      const snapshot = storage.journal.read();
-      return {
-        ...snapshot,
-        entries: snapshot.entries.map((entry) => ({
-          ...entry,
-          update: {
-            ...entry.update,
-            message: {
-              message_id: entry.updateId,
-              chat: { id: 5, type: "private" },
-              from: { id: 7, is_bot: false },
-            },
-          },
-        })),
-      };
-    },
-  };
+for (const timing of ["in handler", "returning", "after drain", "stopped"] as const)
+test(`Admission worker publishes a grouped receipt once under the original generation (${timing})`, async () => {
+  const storage = createTestUpdateWorkerJournal([1, 2].map(id => ({
+    update_id: id, message: { message_id: id, chat: { id: 5, type: "private" }, from: { id: 7, is_bot: false } },
+  })));
+  const boundMessages: unknown[] = [], committed: string[] = [];
+  const receipt = { queueKind: "prompt" as const, receiptId: "group-1", sourceUpdateIds: [1, 2] };
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const report = () => reportTelegramQueueAdmission(boundMessages, [receipt]);
   const worker = createTelegramUpdateAdmissionWorkerRuntime({
-    journal,
-    registry: {
-      version: 1,
-      add: () => () => {},
-      dispatch: async () => "pass",
-    },
+    journal: storage.journal,
     hasAuthority: () => true,
-    defaultHandle: async (update) => {
+    async defaultHandle(update) {
       boundMessages.push(update.message);
       reportTelegramUpdateDeferred(update.message);
+      if (update.update_id !== 2 || timing === "after drain") return;
+      if (timing === "returning") {
+        // Both bindings report late, but the drain has not installed the second claim yet.
+        queueMicrotask(() => queueMicrotask(report));
+        return;
+      }
+      report();
+      entered.resolve();
+      await finish.promise;
     },
-    onQueueReceiptCommitted(receipt) {
-      committedReceipts.push(receipt.receiptId);
-    },
+    onQueueReceiptCommitted(value) { committed.push(value.receiptId); },
   });
-  const receipt = {
-    queueKind: "prompt" as const,
-    receiptId: "group-1",
-    sourceUpdateIds: [1, 2],
-  };
-
   worker.start(TEST_CONTEXT);
-  await worker.waitForDrain();
-  assert.equal(worker.isQueueReceiptCommitted(receipt), false);
-  reportTelegramQueueAdmission(boundMessages, [receipt]);
-  await waitForUpdateWorkerCondition(
-    () => worker.isQueueReceiptCommitted(receipt),
-    "late grouped receipt did not commit",
-  );
-  assert.deepEqual(storage.getQueueReceipts(), [receipt]);
-  assert.deepEqual(committedReceipts, ["group-1"]);
-  assert.equal(worker.getState().queuedClaimCount, 2);
-
-  await worker.stop();
-  assert.equal(worker.isQueueReceiptCommitted(receipt), false);
-  reportTelegramQueueAdmission(boundMessages, [receipt]);
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.deepEqual(storage.getQueueReceipts(), [receipt]);
+  try {
+    if (timing === "after drain") {
+      await worker.waitForDrain();
+      assert.equal(worker.isQueueReceiptCommitted(receipt), false);
+      report();
+    } else if (timing !== "returning") {
+      await entered.promise;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(storage.getQueueReceipts(), [], "A running handler is not a deferred claim");
+      assert.equal(worker.getState().blockedReason, undefined);
+      if (timing === "stopped") await worker.stop();
+      finish.resolve();
+    }
+    await worker.waitForDrain();
+    if (timing !== "stopped") {
+      assert.equal(worker.getState().blockedReason, undefined);
+      await waitForUpdateWorkerCondition(() => worker.isQueueReceiptCommitted(receipt), "group receipt not committed");
+      assert.equal(worker.getState().queuedClaimCount, 2);
+    }
+    await worker.stop();
+    assert.equal(worker.isQueueReceiptCommitted(receipt), false);
+    report();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(storage.getQueueReceipts(), timing === "stopped" ? [] : [receipt]);
+    assert.deepEqual(committed, timing === "stopped" ? [] : [receipt.receiptId]);
+  } finally { finish.resolve(); await worker.stop(); }
 });
 
 test("Late queue settlement keeps dispatch gated when durable commit fails", async () => {
@@ -10762,6 +10659,11 @@ test("Only an untouched, unexpired chooser clock with a recorded chooser is revi
   const chooser = { chatId: 7, threadId: 55, messageId: 501 };
   const waiting = { operatorUserId: 7, publishedAtMs: 1_000, expiresAtMs: 3_601_000, phase: "waiting" as const, chooser };
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending", routingInput: waiting }, 2_000), true);
+  assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending",
+    routingInput: { ...waiting, chooser: { ...chooser, allText: true } } }, 2_000), false, "A marker alone grants expiry only");
+  assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending",
+    routingInput: { ...waiting, chooser: { ...chooser, allText: { copyId: 500, proofSha256: "b".repeat(64) } } } },
+    2_000), false, "A Worker text proof does not authorize generic revival");
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending", routingInput: { ...waiting, phase: "selected" } }, 2_000), false,
     "a saved selection may already have effects");
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending", routingInput: waiting }, 3_601_000), false, "the deadline is final");
@@ -10810,6 +10712,33 @@ test("evaluateTelegramUpdateAccess classifies private, group, guest, and callbac
     ),
     { kind: "allow", role: "owner" },
   );
+});
+
+test("Only a paired Classic confirmation can reach Delivery without a publication record", () => {
+  const message = { chat: { id: 77, type: "private" }, message_id: 14 };
+  const query = { id: "tap", from: { id: 77, is_bot: false }, message, data: "tgconfirm:stale:yes" };
+  const route = (patch: Partial<Updates.TelegramCallbackQuery>, mode: "classic" | "threaded" = "classic") =>
+    Updates.selectTelegramRegisteredTransportRoute({ callback_query: { ...query, ...patch } }, 77, () => undefined, mode, () => false);
+  assert.deepEqual(route({}), { kind: "callback", query, target: { chatId: 77 } });
+  assert.equal(route({}, "threaded"), undefined);
+  for (const patch of [{ data: "foreign" }, { data: "tgbtn:other" }, { id: "" }, { from: { id: 88, is_bot: false } },
+    { from: { id: 77, is_bot: true } }, { message: { ...message, message_thread_id: 42 } },
+    { message: { ...message, business_connection_id: "other" } }, { message: { ...message, chat: { ...message.chat, id: 88 } } }])
+    assert.equal(route(patch), undefined);
+});
+
+test("Worker message retries honor retired ownership without spending unrelated or unauthorized input", () => {
+  const target = { chatId: 77, threadId: 42 };
+  const message: Updates.TelegramUpdateMessage = { chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, message_id: 1 };
+  const select = (patch: Partial<Updates.TelegramUpdateMessage>, retired: boolean) =>
+    Updates.selectTelegramRegisteredTransportRoute({ edited_message: { ...message, ...patch } }, 77,
+      () => ({ instanceId: "old", target }), "threaded", value => retired && value.threadId === 42);
+  for (const patch of [{}, { message_thread_id: 43 }]) {
+    assert.deepEqual(select(patch, true), { kind: "retired", target });
+    assert.equal(select(patch, false), undefined);
+  }
+  assert.equal(select({ from: { id: 88, is_bot: false }, message_thread_id: 42 }, true), undefined);
+  assert.equal(select({ message_thread_id: 42 }, false)?.kind, "edited-message");
 });
 
 test("buildTelegramUpdateExecutionPlanFromUpdate enforces profile access across guest, group, and private surfaces", () => {
@@ -10887,4 +10816,339 @@ test("buildTelegramUpdateExecutionPlanFromUpdate enforces profile access across 
   );
   assert.equal(privateDenied.kind, "message");
   assert.equal(privateDenied.shouldDeny, true);
+});
+
+test("Shared-host selection admits addressed group messages and edits without creating Workspace targets", () => {
+  const bot = { botId: 999, botUsername: "Actual_Bot" };
+  const access = {
+    allowUsers: [
+      { userId: 42, scope: "all" as const, addedAtMs: 1 },
+      { userId: 43, scope: "groups" as const, addedAtMs: 1 },
+      { userId: 44, scope: "guest" as const, addedAtMs: 1 },
+      { userId: 99, scope: "all" as const, addedAtMs: 1 },
+    ],
+    denyUsers: [{ userId: 99, addedAtMs: 2 }],
+    groups: [
+      { chatId: -1001, enabled: true, members: "allowlist" as const },
+      { chatId: -1002, enabled: false, members: "all-except-denied" as const },
+      { chatId: -1003, enabled: true, members: "all-except-denied" as const },
+      { chatId: -1004, enabled: true, members: "allowlist" as const },
+    ],
+  };
+  const base: Updates.TelegramUpdateMessage = {
+    message_id: 1,
+    chat: { id: -1001, type: "supergroup" },
+    from: { id: 42, is_bot: false },
+    text: "@actual_bot hello",
+  };
+  const group = (
+    key: "message" | "edited_message",
+    patch: Partial<Updates.TelegramUpdateMessage> = {},
+  ): Updates.TelegramUpdateFlow =>
+    key === "message"
+      ? { message: { ...base, ...patch } }
+      : { edited_message: { ...base, ...patch } };
+
+  const positives: Array<[
+    string,
+    "message" | "edited_message",
+    Partial<Updates.TelegramUpdateMessage>,
+    { chatId: number; threadId?: number },
+  ]> = [
+    ["owner", "message", { from: { id: 7, is_bot: false } }, { chatId: -1001 }],
+    ["allowed user", "message", { from: { id: 42, is_bot: false } }, { chatId: -1001 }],
+    ["groups-scope user", "message", { from: { id: 43, is_bot: false } }, { chatId: -1001 }],
+    [
+      "open-group requester",
+      "message",
+      { chat: { id: -1003, type: "supergroup" }, from: { id: 55, is_bot: false } },
+      { chatId: -1003 },
+    ],
+    [
+      "reply to actual bot id",
+      "message",
+      { text: "reply", reply_to_message: { message_id: 8, from: { id: 999, is_bot: true } } },
+      { chatId: -1001 },
+    ],
+    [
+      "reply to actual bot username",
+      "message",
+      {
+        text: "reply",
+        reply_to_message: { message_id: 8, from: { id: 555, is_bot: true, username: "actual_bot" } },
+      },
+      { chatId: -1001 },
+    ],
+    [
+      "mention entity",
+      "message",
+      {
+        text: "hi @ACTUAL_BOT!",
+        entities: [{ type: "mention", offset: 3, length: "@ACTUAL_BOT".length }],
+      },
+      { chatId: -1001 },
+    ],
+    [
+      "edited mention",
+      "edited_message",
+      {
+        text: "hi @ACTUAL_BOT!",
+        entities: [{ type: "mention", offset: 3, length: "@ACTUAL_BOT".length }],
+      },
+      { chatId: -1001 },
+    ],
+    [
+      "forum group",
+      "message",
+      { chat: { id: -1004, type: "supergroup", is_forum: true }, message_thread_id: 12 },
+      { chatId: -1004, threadId: 12 },
+    ],
+    [
+      "group caption mention entity",
+      "message",
+      {
+        chat: { id: -1001, type: "group" },
+        text: undefined,
+        caption: "@ACTUAL_BOT see photo",
+        caption_entities: [{ type: "mention", offset: 0, length: "@ACTUAL_BOT".length }],
+      },
+      { chatId: -1001 },
+    ],
+  ];
+  for (const [label, updateKind, patch, target] of positives) {
+    const route = Updates.selectTelegramSharedHostRoute(
+      group(updateKind, patch),
+      7,
+      access,
+      bot,
+    );
+    assert.equal(route?.kind, "shared-host", label);
+    assert.equal(route?.surface, "group", label);
+    if (route?.kind === "shared-host" && route.surface === "group") {
+      assert.equal(
+        route.updateKind,
+        updateKind === "edited_message" ? "edited-message" : "message",
+        label,
+      );
+      assert.deepEqual(route.target, target, label);
+    }
+  }
+
+  const negatives: Array<[
+    string,
+    Updates.TelegramUpdateFlow,
+    number | undefined,
+  ]> = [
+    ["unaddressed background chatter", group("message", { text: "background" }), 7],
+    ["other bot mention", group("message", { text: "@other_bot hello" }), 7],
+    [
+      "other bot reply",
+      group("message", {
+        text: "reply",
+        reply_to_message: {
+          message_id: 8,
+          from: { id: 555, is_bot: true, username: "other_bot" },
+        },
+      }),
+      7,
+    ],
+    [
+      "human reply",
+      group("message", {
+        text: "reply",
+        reply_to_message: { message_id: 8, from: { id: 42, is_bot: false } },
+      }),
+      7,
+    ],
+    ["denied user", group("message", { from: { id: 99, is_bot: false } }), 7],
+    ["guest-only scope in group", group("message", { from: { id: 44, is_bot: false } }), 7],
+    ["group nonmember", group("message", { from: { id: 55, is_bot: false } }), 7],
+    ["disabled group", group("message", { chat: { id: -1002, type: "supergroup" } }), 7],
+    ["unpaired group", group("message", { from: { id: 7, is_bot: false } }), undefined],
+    [
+      "business namespace",
+      group("message", { business_connection_id: "business" }),
+      7,
+    ],
+    [
+      "direct namespace",
+      group("message", { direct_messages_topic: { topic_id: 1 } }),
+      7,
+    ],
+    [
+      "malformed forum shape",
+      group("message", {
+        chat: { id: -1004, type: "supergroup" },
+        message_thread_id: 12,
+      }),
+      7,
+    ],
+    [
+      "guest namespace on group message",
+      { message: Object.assign({}, base, { guest_query_id: "gq-1" }) },
+      7,
+    ],
+    [
+      "private owner message",
+      {
+        message: {
+          ...base,
+          chat: { id: 7, type: "private" },
+          from: { id: 7, is_bot: false },
+        },
+      },
+      7,
+    ],
+    ["edited unaddressed", group("edited_message", { text: "background" }), 7],
+  ];
+  for (const [label, update, operator] of negatives)
+    assert.equal(
+      Updates.selectTelegramSharedHostRoute(update, operator, access, bot),
+      undefined,
+      label,
+    );
+
+  // Bot identity is the actual configured identity, not merely any bot-authored reply.
+  const mismatchedBot = Updates.selectTelegramSharedHostRoute(
+    group("message"),
+    7,
+    access,
+    { botId: 1000, botUsername: "other_bot" },
+  );
+  assert.equal(mismatchedBot, undefined);
+});
+
+test("Shared-host selection admits authorized guest queries and rejects bypass vectors", () => {
+  const bot = { botId: 999, botUsername: "Actual_Bot" };
+  const access = {
+    allowUsers: [
+      { userId: 42, scope: "all" as const, addedAtMs: 1 },
+      { userId: 43, scope: "groups" as const, addedAtMs: 1 },
+      { userId: 44, scope: "guest" as const, addedAtMs: 1 },
+      { userId: 99, scope: "all" as const, addedAtMs: 1 },
+    ],
+    denyUsers: [{ userId: 99, addedAtMs: 2 }],
+  };
+  const guest = (
+    patch: Partial<Updates.TelegramGuestMessage> = {},
+  ): Updates.TelegramUpdateFlow =>
+    ({
+      guest_message: {
+        guest_query_id: "gq-1",
+        chat: { id: -500, type: "supergroup" },
+        from: { id: 42, is_bot: false },
+        text: "hi",
+        ...patch,
+      },
+    }) as unknown as Updates.TelegramUpdateFlow;
+
+  const positives: Array<[
+    string,
+    Partial<Updates.TelegramGuestMessage>,
+    number,
+  ]> = [
+    ["owner", { from: { id: 7, is_bot: false } }, 7],
+    [
+      "owner in private chat with opaque id",
+      {
+        guest_query_id: " opaque gq / 1 ",
+        chat: { id: 7, type: "private" },
+        from: { id: 7, is_bot: false },
+      },
+      7,
+    ],
+    ["all scope", { from: { id: 42, is_bot: false } }, 7],
+    ["guest scope", { from: { id: 44, is_bot: false } }, 7],
+  ];
+  for (const [label, patch, operator] of positives) {
+    const route = Updates.selectTelegramSharedHostRoute(
+      guest(patch),
+      operator,
+      access,
+      bot,
+    );
+    assert.equal(route?.kind, "shared-host", label);
+    assert.equal(route?.surface, "guest", label);
+    if (route?.kind === "shared-host" && route.surface === "guest")
+      assert.equal(
+        route.guestMessage.guest_query_id,
+        patch.guest_query_id ?? "gq-1",
+        label,
+      );
+  }
+
+  const negatives: Array<[
+    string,
+    Updates.TelegramUpdateFlow,
+    number | undefined,
+  ]> = [
+    ["denied user", guest({ from: { id: 99, is_bot: false } }), 7],
+    ["groups-scope user in guest mode", guest({ from: { id: 43, is_bot: false } }), 7],
+    ["non-allowlisted requester", guest({ from: { id: 55, is_bot: false } }), 7],
+    ["unpaired guest query", guest(), undefined],
+    ["bot sender", guest({ from: { id: 42, is_bot: true } }), 7],
+    ["business namespace", guest({ business_connection_id: "business" }), 7],
+    ["direct namespace", guest({ direct_messages_topic: { topic_id: 1 } }), 7],
+    ["empty guest query id", guest({ guest_query_id: "" }), 7],
+    ["whitespace guest query id", guest({ guest_query_id: " \t " }), 7],
+    ["non-string guest query id", guest({ guest_query_id: 123 as unknown as string }), 7],
+    [
+      "missing guest query id",
+      {
+        guest_message: {
+          chat: { id: -500, type: "supergroup" },
+          from: { id: 42, is_bot: false },
+          text: "hi",
+        },
+      } as unknown as Updates.TelegramUpdateFlow,
+      7,
+    ],
+  ];
+  for (const [label, update, operator] of negatives)
+    assert.equal(
+      Updates.selectTelegramSharedHostRoute(update, operator, access, bot),
+      undefined,
+      label,
+    );
+});
+
+test("Shared-host selection leaves private registered routes unchanged in both modes", () => {
+  const bot = { botId: 999, botUsername: "Actual_Bot" };
+  const message: Updates.TelegramUpdateMessage = {
+    message_id: 1,
+    chat: { id: 77, type: "private" },
+    from: { id: 77, is_bot: false },
+    text: "hello",
+  };
+  for (const mode of ["classic", "threaded"] as const) {
+    const update = {
+      message:
+        mode === "threaded"
+          ? { ...message, message_thread_id: 42 }
+          : message,
+    };
+    assert.equal(
+      Updates.selectTelegramRegisteredTransportRoute(
+        update,
+        77,
+        () => undefined,
+        mode,
+        () => false,
+      )?.kind,
+      "message",
+    );
+    assert.equal(
+      Updates.selectTelegramSharedHostRoute(update, 77, undefined, bot),
+      undefined,
+    );
+  }
+  assert.equal(
+    Updates.selectTelegramSharedHostRoute(
+      { message: { ...message, from: { id: 77, is_bot: false }, chat: { id: 7, type: "private" } } },
+      undefined,
+      undefined,
+      bot,
+    ),
+    undefined,
+  );
 });

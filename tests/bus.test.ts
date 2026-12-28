@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   lstatSync,
+  symlinkSync,
   readlinkSync,
   linkSync,
   unlinkSync,
@@ -134,6 +135,24 @@ test("Download failure evidence is restricted to well-formed negative acknowledg
   ].map(value => ({ error: { ...ack.error, download: value } }))]) assert.equal(parse({ ...ack, ...change }), undefined);
 });
 
+test("Registration HTTP failure classification is finite and negative-ack only", () => {
+  const parse = (input: unknown) => parseTelegramBusEnvelope(JSON.stringify(input));
+  const rejection = { kind: "bus.ack", requestId: "register:1", ok: false, message: "Provisioning refused" };
+  for (const status of [401, 403] as const) {
+    const ack = { ...rejection, error: { status } };
+    assert.deepEqual(parse(ack), ack);
+  }
+  for (const error of [
+    { status: 500 }, { status: 400 }, { status: "401" }, { status: null },
+    { status: 401, extra: true }, { status: 401, code: "commit-unknown" },
+  ]) assert.equal(parse({ ...rejection, error }), undefined);
+  for (const contradiction of [{ ok: true }, { result: null }])
+    assert.equal(parse({ ...rejection, ...contradiction, error: { status: 401 } }), undefined);
+  const ordinary = parse(rejection);
+  assert.equal(ordinary?.kind, "bus.ack");
+  assert.equal(ordinary?.error, undefined);
+});
+
 test("The retired Attachment wire field refuses instead of downgrading an API call", () => {
   const envelope = { kind: "follower.callApi", requestId: "publication", instanceId: "follower", registrationGeneration: "g1",
     apiRegistrationIncarnation: "b".repeat(48), method: "call", args: ["sendMessage", {}], sentAtMs: 1 };
@@ -162,7 +181,6 @@ import {
   createTelegramBusForeignOwnedUpdateForwarder,
   createTelegramFollowerApiCallAuthorizer,
   createTelegramBusLocalServer,
-  createTelegramBusProcessRuntime,
   createTelegramBusRequestId,
   createTelegramBusRequestIdFactory,
   encodeTelegramBusEnvelope,
@@ -183,6 +201,7 @@ import {
   resolveTelegramBusSocketPath,
   stripTelegramBusApiMetadata,
   sendTelegramBusLocalEnvelope,
+  waitForTelegramBusListenerClose,
   TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
   TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
   TELEGRAM_BUS_CAPABILITY_QUEUE_STEER,
@@ -203,14 +222,24 @@ function selectedCommandInputWire(kind: "leader.prepareLiveRebind" | "leader.app
   return { kind, requestId: "status", auth: "secret", recipientInstanceId: "follower", recipientRegistrationGeneration: "registration",
     recipientSessionId: "session", recipientBindingKey: "journal", operationId: "live", sentAtMs: 1000,
     selectedCommand: { name, target: { chatId: 7, threadId: 42 } },
+    ...(kind === "leader.settleLiveRebind" ? { registrationIncarnation: "a".repeat(48) } : {}),
     ...(kind === "leader.prepareLiveRebind" ? { updates: [{ update_id: 100, message: { text: `/${name}` } }] } : { sourceUpdateIds: [100], mode: kind === "leader.applyLiveRebind" ? "apply" : "release",
       preparedSource: { journalBindingKey: "journal", updateId: 100, sourceSha256: "a".repeat(64) } }) };
 }
+
+test("Only Live Rebind release can publish the replacement registration incarnation", () => {
+  const release = selectedCommandInputWire("leader.settleLiveRebind");
+  assert.deepEqual(parseTelegramBusEnvelope(JSON.stringify(release)), release);
+  for (const change of [{ registrationIncarnation: undefined }, { registrationIncarnation: "invalid" }, { mode: "discard" },
+    { mode: "observe-held", oldTarget: { chatId: 7, threadId: 41 } }, { kind: "leader.applyLiveRebind", mode: "apply" }])
+    assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...release, ...change })), undefined);
+});
 
 for (const fault of ["current", "missing-old", "foreign-old", "source", "unknown-mode"] as const) {
   test(`Pre-dispatch work observation is an exact read-only wire branch (${fault})`, () => {
     const wire: Record<string, unknown> = { ...selectedCommandInputWire("leader.settleLiveRebind"),
       mode: fault === "unknown-mode" ? "observe-hold" : "observe-held", oldTarget: { chatId: 7, threadId: 11 } };
+    delete wire.registrationIncarnation;
     if (fault === "missing-old") delete wire.oldTarget;
     if (fault === "foreign-old") wire.oldTarget = { chatId: 7, threadId: 0 };
     if (fault === "source") wire.sourceUpdateIds = [101];
@@ -276,6 +305,7 @@ for (const kind of ["leader.applyLiveRebind", "leader.settleLiveRebind"] as cons
 for (const mode of ["current", "generic", "legacy-mode", "without-branch", "old-target", "proof-missing"] as const) {
   test(`Status completion observation wire has no generic release/work fallback (${mode})`, () => {
     const wire: Record<string, unknown> = { ...selectedCommandInputWire("leader.settleLiveRebind"), mode: "observe-command" };
+    delete wire.registrationIncarnation;
     if (mode === "generic") wire.mode = "observe";
     if (mode === "legacy-mode") wire.mode = "status-result";
     if (mode === "without-branch") { delete wire.selectedCommand; delete wire.preparedSource; }
@@ -289,7 +319,7 @@ for (const mode of ["completed", "unknown", "not-issued", "no-ack", "released", 
   test(`Status completion controller observes exact expected source without issuing work (${mode})`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "pi-status-observe-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "observe");
     const preparedSource = { journalBindingKey: "journal", updateId: 100, sourceSha256: "a".repeat(64) }, selectedCommand = { name: "start" as const, target: { chatId: 7, threadId: 42 } };
-    const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
+    const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
     let calls = 0;
     const server = createTelegramBusLocalServer({ socketPath, handleEnvelope(envelope) {
       calls++; assert.equal(envelope.kind, "leader.settleLiveRebind"); assert.equal(Reflect.get(envelope, "mode"), "observe-command");
@@ -321,10 +351,10 @@ for (const phase of ["save", "apply", "release"] as const) {
   for (const mode of ["current", "generic-ack", "wrong-target", "wrong-name", "extra-ack", "lost-ack", "missing-local", "missing-peer", "legacy-local", "legacy-peer", "delivery-missing", "target-mismatch", "late-protocol", "mutated-input", "missing-source", "source-key", "source-id", "source-hash", "source-extra", "input-source-bad"] as const) {
     test(`Selected status controller binds exact singleton branch across one IPC attempt (${phase}/${mode})`, async () => {
       const dir = mkdtempSync(join(tmpdir(), "pi-status-input-wire-")), socketPath = getTelegramBusSocketPath(dir, process.platform, "status");
-      const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-thread-rebind-command-set-v1"];
+      const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-thread-rebind-command-set-v1"];
       const local = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: mode === "missing-local" ? caps.slice(0, -1) : mode === "legacy-local" ? caps.map(cap => cap === "live-thread-rebind-command-set-v1" ? "live-thread-rebind-status-v1" : cap) : caps });
       const follower = { instanceId: "follower", sessionId: "session", slot: "A", cwd: dir, pid: process.pid, processBirthId: `${process.pid}:status-wire`, sessionGeneration: 1,
-        registrationGeneration: "registration", busSocketPath: socketPath, connectedAtMs: 1, lastHeartbeatMs: 1, target: { chatId: 7, threadId: 10 }, protocol: createTelegramBusProtocolIdentity({ runtimeBuild: "fixture",
+        registrationGeneration: "registration", registrationIncarnation: "a".repeat(48), busSocketPath: socketPath, connectedAtMs: 1, lastHeartbeatMs: 1, target: { chatId: 7, threadId: phase === "release" ? 42 : 10 }, protocol: createTelegramBusProtocolIdentity({ runtimeBuild: "fixture",
           capabilities: mode === "missing-peer" ? caps.slice(0, -1) : mode === "legacy-peer" ? caps.map(cap => cap === "live-thread-rebind-command-set-v1" ? "live-thread-rebind-held-command-v1" : cap) : mode === "delivery-missing" ? caps.filter(cap => cap !== "selected-menu-delivery-v1") : caps }) };
       let calls = 0;
       const preparedSource = { journalBindingKey: "journal", updateId: 100, sourceSha256: "a".repeat(64) };
@@ -615,7 +645,7 @@ test("Bus protocol compatibility ignores build skew and enforces capabilities", 
   assert.deepEqual(
     getTelegramBusProtocolCompatibility({
       local,
-      remote: createTelegramBusProtocolIdentity({ runtimeBuild: "0.28.2" }),
+      remote: createTelegramBusProtocolIdentity({ runtimeBuild: "0.28.2", capabilities: ["durable-follower-admission-v2"] }),
     }),
     {
       compatible: false,
@@ -646,12 +676,24 @@ test("Current bus process runtime owns process identity defaults", () => {
     getActiveProfileName: () => undefined,
     pid: 42,
     parentPid: 7,
-    createdAtMs: 1000,
   });
-  assert.equal(runtime.instanceId, "42:1000");
+  assert.match(runtime.instanceId, /^42:[0-9]+$/u);
   assert.equal(runtime.processId, 42);
   assert.match(runtime.processBirthId, /^42:/u);
   assert.match(runtime.manualFollowerOwnerId, /^7:/u);
+});
+
+test("Same-tick runtimes keep the recipient parent but have independent receivers and request sequences", t => {
+  const stamp = Date.now();
+  t.mock.method(Date, "now", () => stamp);
+  const create = () => createCurrentTelegramBusProcessRuntime({
+    getActiveProfileName: () => undefined, parentPid: 2_147_483_647,
+  });
+  const first = create(), next = create();
+  assert.match(first.manualFollowerOwnerId, /^2147483647:generation:/u);
+  assert.equal(next.manualFollowerOwnerId, first.manualFollowerOwnerId);
+  assert.notEqual(next.getFollowerSocketPath(), first.getFollowerSocketPath());
+  assert.notEqual(createTelegramBusRequestIdFactory(next.instanceId)(), createTelegramBusRequestIdFactory(first.instanceId)());
 });
 
 test("Wrapped follower owner keys expose their raw process-birth identity", () => {
@@ -670,27 +712,25 @@ test("Wrapped follower owner keys expose their raw process-birth identity", () =
 
 test("Bus process runtime retains its owner and resolves endpoints through its original profile selector", () => {
   let profile: string | undefined;
-  const input = { getActiveProfileName: () => profile, pid: 42, parentPid: 7, parentProcessIdentity: "7:start:test", createdAtMs: 1000 };
-  const runtime = createTelegramBusProcessRuntime(input);
-  assert.equal(runtime.instanceId, "42:1000");
-  assert.equal(runtime.manualFollowerOwnerId, "7:start:test");
+  const input = { getActiveProfileName: () => profile, pid: 42, parentPid: 7 };
+  const runtime = createCurrentTelegramBusProcessRuntime(input);
+  const owner = runtime.manualFollowerOwnerId;
   input.getActiveProfileName = () => "replacement";
   for (const next of [undefined, "work", "other"]) {
     profile = next;
+    assert.equal(runtime.manualFollowerOwnerId, owner);
     assert.equal(runtime.getLeaderSocketPath(), getTelegramBusSocketPath(undefined, undefined, next));
     assert.equal(runtime.getFollowerSocketPath(), getTelegramBusFollowerSocketPath(runtime.instanceId, undefined, undefined, next));
   }
 });
 
 test("Bus process runtime falls back to pid without a parent pid", () => {
-  const runtime = createTelegramBusProcessRuntime({
+  const runtime = createCurrentTelegramBusProcessRuntime({
     getActiveProfileName: () => undefined,
     pid: 42,
     parentPid: 0,
-    parentProcessIdentity: "42:start:test",
-    createdAtMs: 1000,
   });
-  assert.equal(runtime.manualFollowerOwnerId, "42:start:test");
+  assert.match(runtime.manualFollowerOwnerId, /^42:/u);
 });
 
 test("Explicit IPC endpoints retain their platform transport resolution", () => {
@@ -1229,6 +1269,171 @@ test("Bus contract rejects forwarded updates without durable identity", () => {
   }
 });
 
+const forwardProofSource = (updateId: number, index = 0, journalBindingKey = "journal-a") =>
+  ({ journalBindingKey, updateId, sourceSha256: String(index + 1).padStart(64, "0") });
+const producerForwardProof = (
+  journalBindingKey: string,
+  digests: readonly { updateId: number; sourceSha256: string }[],
+) => digests.map(({ updateId, sourceSha256 }) => ({ journalBindingKey, updateId, sourceSha256 }));
+const forwardEnvelopeBase = (
+  kind: "leader.forwardCallback" | "leader.forwardReaction" | "leader.forwardMessage" | "leader.forwardEditedMessage",
+  sourceUpdateId: number,
+  carrier: Record<string, unknown> | readonly Record<string, unknown>[],
+  albumSourceUpdateIds?: number[],
+) => {
+  const delivery = createTelegramBusFollowerDeliveryIdentity({
+    kind, recipientBindingKey: "manual:owner-b", sourceUpdateId,
+    ...(albumSourceUpdateIds ? { albumSourceUpdateIds } : {}),
+  });
+  const carrierKey = kind === "leader.forwardCallback" ? "query"
+    : kind === "leader.forwardReaction" ? "reactionUpdate" : "message";
+  return {
+    kind, requestId: "forward:1", recipientInstanceId: "inst-b",
+    recipientRegistrationGeneration: "g1", delivery, sentAtMs: 10,
+    [carrierKey]: carrier,
+  };
+};
+
+test("Bus forward source proof round-trips ordered donor journal sources", () => {
+  const scalars = [
+    forwardEnvelopeBase("leader.forwardCallback", 100, { id: "cb", pi_telegram_source_update_id: 100 }),
+    forwardEnvelopeBase("leader.forwardReaction", 101, { pi_telegram_source_update_id: 101 }),
+    forwardEnvelopeBase("leader.forwardMessage", 102, { message_id: 7, pi_telegram_source_update_id: 102 }),
+    forwardEnvelopeBase("leader.forwardEditedMessage", 103, { message_id: 8, pi_telegram_source_update_id: 103 }),
+  ];
+  for (const envelope of scalars) {
+    const proof = producerForwardProof("journal-a", [
+      { updateId: envelope.delivery.sourceUpdateId, sourceSha256: "a".repeat(64) },
+    ]);
+    const withProof = { ...envelope, preparedSources: proof };
+    const parsed = parseTelegramBusEnvelope(JSON.stringify(withProof));
+    assert.deepEqual(parsed, withProof);
+    const carrierKey = envelope.kind === "leader.forwardCallback" ? "query"
+      : envelope.kind === "leader.forwardReaction" ? "reactionUpdate" : "message";
+    assert.deepEqual(Reflect.get(parsed!, carrierKey), Reflect.get(envelope, carrierKey), "donor proof never contaminates the forwarded payload");
+    const absent = parseTelegramBusEnvelope(JSON.stringify(envelope));
+    assert.ok(absent && !Object.hasOwn(absent, "preparedSources"), "absent proof remains distinct for non-Worker callers");
+  }
+  const album = forwardEnvelopeBase("leader.forwardMessage", 104, [
+    { message_id: 7, pi_telegram_source_update_id: 104 },
+    { message_id: 8, pi_telegram_source_update_id: 105 },
+  ], [104, 105]);
+  const albumProof = producerForwardProof("journal-a", [
+    { updateId: 104, sourceSha256: "a".repeat(64) },
+    { updateId: 105, sourceSha256: "b".repeat(64) },
+  ]);
+  const withAlbumProof = { ...album, preparedSources: albumProof };
+  const parsedAlbum = parseTelegramBusEnvelope(JSON.stringify(withAlbumProof));
+  assert.deepEqual(parsedAlbum, withAlbumProof);
+  assert.deepEqual(Reflect.get(parsedAlbum!, "message"), Reflect.get(album, "message"), "donor proof never contaminates the forwarded album");
+});
+
+test("Bus rejects malformed or mismatched forward source proofs without fallback", () => {
+  const scalar = forwardEnvelopeBase("leader.forwardMessage", 102, { message_id: 7, pi_telegram_source_update_id: 102 });
+  const album = forwardEnvelopeBase("leader.forwardMessage", 104, [
+    { message_id: 7, pi_telegram_source_update_id: 104 },
+    { message_id: 8, pi_telegram_source_update_id: 105 },
+  ], [104, 105]);
+  const callback = forwardEnvelopeBase("leader.forwardCallback", 100, { id: "cb", pi_telegram_source_update_id: 100 });
+  const albumProof = [forwardProofSource(104, 0), forwardProofSource(105, 1)];
+  const cases: unknown[] = [
+    { ...scalar, preparedSources: {} },
+    { ...scalar, preparedSources: [] },
+    { ...scalar, preparedSources: [forwardProofSource(102), forwardProofSource(103)] },
+    { ...scalar, preparedSources: [{ ...forwardProofSource(102), completionSha256: "b".repeat(64) }] },
+    { ...scalar, preparedSources: [{ ...forwardProofSource(102), sourceSha256: "bad" }] },
+    { ...scalar, preparedSources: [{ ...forwardProofSource(102), updateId: -1 }] },
+    { ...scalar, preparedSources: [forwardProofSource(999)] },
+    { ...scalar, preparedSources: [{ ...forwardProofSource(102), journalBindingKey: "" }] },
+    { ...scalar, preparedSources: [{ ...forwardProofSource(102), extra: true }] },
+    { ...album, preparedSources: albumProof.slice(0, 1) },
+    { ...album, preparedSources: [...albumProof, forwardProofSource(106, 2)] },
+    { ...album, preparedSources: [forwardProofSource(104, 0), forwardProofSource(104, 1)] },
+    { ...album, preparedSources: [forwardProofSource(105, 0), forwardProofSource(104, 1)] },
+    { ...album, preparedSources: [forwardProofSource(104, 0), forwardProofSource(106, 1)] },
+    { ...album, preparedSources: [forwardProofSource(104, 0), forwardProofSource(105, 1, "journal-b")] },
+    { ...album, preparedSources: [forwardProofSource(103, 0), forwardProofSource(104, 1)] },
+    { ...forwardEnvelopeBase("leader.forwardMessage", 105, [
+        { message_id: 7, pi_telegram_source_update_id: 104 },
+        { message_id: 8, pi_telegram_source_update_id: 105 },
+      ], [104, 105]), preparedSources: albumProof },
+    { ...forwardEnvelopeBase("leader.forwardCallback", 100, { id: "cb" }), preparedSources: [forwardProofSource(100)] },
+    { ...callback, preparedSources: [{ ...forwardProofSource(100), updateId: 101 }] },
+  ];
+  for (const envelope of cases)
+    assert.equal(parseTelegramBusEnvelope(JSON.stringify(envelope)), undefined);
+});
+
+test("Forwarder carries exact donor source proof without payload metadata and rejects malformed proof", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-forward-proof-"));
+  const socketPath = getTelegramBusFollowerSocketPath("proof", dir);
+  const received: Record<string, unknown>[] = [];
+  const server = createTelegramBusLocalServer({ socketPath, handleEnvelope: (envelope) => {
+    received.push(envelope as unknown as Record<string, unknown>);
+    return { kind: "bus.ack", requestId: envelope.requestId, ok: true,
+      ...("delivery" in envelope && envelope.delivery
+        ? { result: { deliveryId: envelope.delivery.deliveryId, sourceUpdateId: envelope.delivery.sourceUpdateId } } : {}) };
+  } });
+  let sequence = 0;
+  const forwarder = createTelegramBusForeignOwnedUpdateForwarder({
+    socketPath, createRequestId: () => `leader:${++sequence}`, getNowMs: () => 9000,
+  });
+  const ownership = { instanceId: "inst-b", ownerGeneration: "g1", recipientBindingKey: "manual:owner-b" };
+  const messages = [
+    { message_id: 7, pi_telegram_source_update_id: 43 },
+    { message_id: 8, pi_telegram_source_update_id: 44 },
+  ];
+  const proof = [forwardProofSource(43, 0), forwardProofSource(44, 1)];
+  try {
+    await server.start();
+    assert.deepEqual(await forwarder.forwardMessage({
+      message: messages, ownership, ctx: undefined, preparedSources: proof,
+    }), { status: "accepted", delivery: createTelegramBusFollowerDeliveryIdentity({
+      kind: "leader.forwardMessage", recipientBindingKey: "manual:owner-b", sourceUpdateId: 43, albumSourceUpdateIds: [43, 44],
+    }) });
+    assert.deepEqual(received, [{
+      kind: "leader.forwardMessage", requestId: "leader:1", recipientInstanceId: "inst-b",
+      recipientRegistrationGeneration: "g1",
+      delivery: createTelegramBusFollowerDeliveryIdentity({
+        kind: "leader.forwardMessage", recipientBindingKey: "manual:owner-b", sourceUpdateId: 43, albumSourceUpdateIds: [43, 44],
+      }),
+      preparedSources: proof, message: messages, sentAtMs: 9000,
+    }]);
+    const scalarMessage = { message_id: 9, pi_telegram_source_update_id: 45 };
+    const scalarProof = [forwardProofSource(45, 0)];
+    assert.deepEqual(await forwarder.forwardMessage({
+      message: scalarMessage, ownership, ctx: undefined, preparedSources: scalarProof,
+    }), { status: "accepted", delivery: createTelegramBusFollowerDeliveryIdentity({
+      kind: "leader.forwardMessage", recipientBindingKey: "manual:owner-b", sourceUpdateId: 45,
+    }) });
+    assert.deepEqual(received[1], {
+      kind: "leader.forwardMessage", requestId: "leader:2", recipientInstanceId: "inst-b",
+      recipientRegistrationGeneration: "g1",
+      delivery: createTelegramBusFollowerDeliveryIdentity({
+        kind: "leader.forwardMessage", recipientBindingKey: "manual:owner-b", sourceUpdateId: 45,
+      }),
+      preparedSources: scalarProof, message: scalarMessage, sentAtMs: 9000,
+    });
+    for (const bad of [
+      [forwardProofSource(43, 0)],
+      [forwardProofSource(43, 0), forwardProofSource(44, 1, "journal-b")],
+      [forwardProofSource(44, 0), forwardProofSource(43, 1)],
+      [{ ...forwardProofSource(43, 0), extra: true }, forwardProofSource(44, 1)],
+    ]) assert.deepEqual(await forwarder.forwardMessage({ message: messages, ownership, ctx: undefined, preparedSources: bad }), {
+      status: "terminal-rejected", failureClass: "source-proof-invalid",
+      message: "Forwarded Telegram update source proof does not match its durable sources.",
+      delivery: createTelegramBusFollowerDeliveryIdentity({
+        kind: "leader.forwardMessage", recipientBindingKey: "manual:owner-b", sourceUpdateId: 43, albumSourceUpdateIds: [43, 44],
+      }),
+      sourceUpdateId: 43,
+    });
+    assert.equal(received.length, 2, "malformed proof never falls back to an unproved request");
+  } finally {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Bus contract rejects malformed envelopes", () => {
   assert.equal(parseTelegramBusEnvelope("not-json"), undefined);
   assert.equal(
@@ -1760,6 +1965,43 @@ test("Bus follower API allowlist permits scoped own-topic cleanup only", () => {
   }
 });
 
+for (const drainRequestsOnStop of [false, true])
+  test(`Bus stop closes the caller before ${drainRequestsOnStop ? "joining Worker" : "detaching ordinary"} handlers`, { timeout: 5000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pt-drain-"));
+    const socketPath = join(dir, "bus.sock");
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let completed = false;
+    const server = createTelegramBusLocalServer({ socketPath, drainRequestsOnStop,
+      async handleEnvelope(request) {
+        entered.resolve();
+        await release.promise;
+        completed = true;
+        return { kind: "bus.ack", requestId: request.requestId, ok: true };
+      },
+    });
+    try {
+      await server.start();
+      const response = sendTelegramBusLocalEnvelope({ socketPath, timeoutMs: 2000,
+        envelope: { kind: "bus.probe", requestId: "held" } }).catch(() => undefined);
+      await entered.promise;
+      let stopped = 0;
+      const stop = server.stop().then(() => stopped++), concurrent = server.stop().then(() => stopped++);
+      assert.equal(await response, undefined);
+      if (drainRequestsOnStop) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(stopped, 0, "Neither stop can acknowledge drain while the handler is held");
+      } else await Promise.all([stop, concurrent]);
+      assert.equal(completed, false);
+      release.resolve();
+      await Promise.all([stop, concurrent]);
+      assert.equal(completed, true);
+    } finally {
+      release.resolve();
+      await server.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 test("Bus transport probe reports reachable and unreachable endpoints", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-bus-probe-"));
   const socketPath = join(dir, "bus.sock");
@@ -1821,7 +2063,7 @@ test("Leader probe classifies responsive, silent, refused and missing endpoints"
     assert.equal(await probe("older.sock"), "responsive");
     assert.equal(await probe("silent.sock"), "silent");
     assert.equal(await probe("refused.sock"), "unreachable");
-    assert.equal(await probe("missing.sock"), "unknown", "A live classic leader has no endpoint at all");
+    assert.equal(await probe("missing.sock"), "unknown", "A missing endpoint during Worker startup is not takeover proof");
   } finally {
     await leader.stop();
     for (const socket of accepted) socket.destroy();
@@ -2112,6 +2354,28 @@ test(`Bus startup waits for occupied native endpoint (${artifact}/${outcome})`, 
     }
     if (outcome === "busy") assert.equal((await probeTelegramBusEndpoint({ endpoint, timeoutMs: 50 })).reachable, true, "Refusal cannot remove the original listener");
   } finally { current = false; await server.stop(); await pending; await replacement.stop(); await retireOriginal(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("A fresh election still waits for the previous listener after a cancelled takeover", { timeout: 5000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pt-election-"));
+  const endpoint = resolveTelegramBusSocketPath(join(dir, "bus.sock"));
+  const listener = process.platform === "win32" ? endpoint : join(dir, "generation.sock");
+  let probes = 0;
+  const server = createServer(socket => {
+    socket.end();
+    if (++probes === 2) server.close();
+  });
+  try {
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(listener, resolve); });
+    if (endpoint !== listener) symlinkSync(basename(listener), endpoint);
+    await assert.rejects(waitForTelegramBusListenerClose(endpoint, () => {
+      if (probes) throw new Error("superseded");
+    }, "election"), /superseded/);
+    assert.ok(server.listening);
+    await waitForTelegramBusListenerClose(endpoint, () => {}, "election");
+    assert.equal(server.listening, false);
+    assert.equal(probes, 2);
+  } finally { if (server.listening) server.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("Stale bus server cannot publish over a replacement endpoint generation", async () => {
@@ -3514,4 +3778,46 @@ test("Bus follower registration identity ignores liveness and target but not pro
 test("Bus rejection acknowledgements carry only the request and diagnostic", () => {
   assert.deepEqual(rejectTelegramBusRequest("request", "Refused."),
     { kind: "bus.ack", requestId: "request", ok: false, message: "Refused." });
+});
+
+
+test("Channel operation envelopes are strictly typed and bounded", () => {
+  const base = { kind: "follower.channelOperation", requestId: "channel:1", auth: "secret",
+    instanceId: "host", registrationGeneration: "g1", registrationIncarnation: "a".repeat(48), sentAtMs: 1 };
+  for (const operation of [
+    { kind: "getChat", channel: "@public_channel" },
+    { kind: "getChat", channel: -100123 },
+    { kind: "sendText", channel: -100123, channelId: -100123, markdown: "Post", replyMarkup: { inline_keyboard: [] } },
+    { kind: "sendMedia", channel: "@public_channel", channelId: -100123, mediaKind: "video", fileName: "clip.mp4",
+      mediaPath: "/tmp/clip.mp4", caption: "Clip" },
+    { kind: "editText", operationId: "post", mutationId: "mutation", channelId: -100123, messageId: 91, text: "<b>Post</b>" },
+    { kind: "editCaption", operationId: "post", mutationId: "mutation", channelId: -100123, messageId: 92, caption: "Cover" },
+    { kind: "delete", operationId: "post", mutationId: "mutation", channelId: -100123, messageId: 91 },
+  ]) assert.ok(parseTelegramBusEnvelope(JSON.stringify({ ...base, operation })), JSON.stringify(operation));
+  for (const change of [
+    { operation: { kind: "sendText", channel: 100123, markdown: "Post" } },
+    { operation: { kind: "sendText", channel: "-100123", markdown: "Post" } },
+    { operation: { kind: "sendText", channel: -100123, channelId: -100123, markdown: "Post", extra: true } },
+    { operation: { kind: "sendText", channel: -100123, markdown: "Post" } },
+    { operation: { kind: "sendText", channel: -100123, channelId: 100123, markdown: "Post" } },
+    { operation: { kind: "sendText", channel: -100123, channelId: 0, markdown: "Post" } },
+    { operation: { kind: "sendMedia", channel: -100123, mediaKind: "document", fileName: "a.pdf",
+      mediaPath: "/tmp/a.pdf", caption: "x" } },
+    { operation: { kind: "sendMedia", channel: -100123, channelId: -100123, mediaKind: "document", fileName: "a.pdf",
+      mediaPath: "/tmp/a.pdf", caption: "x" } },
+    { operation: { kind: "sendMedia", channel: -100123, channelId: -100123, mediaKind: "photo", fileName: "../a.jpg",
+      mediaPath: "/tmp/a.jpg", caption: "x" } },
+    { operation: { kind: "sendMedia", channel: -100123, channelId: 100123, mediaKind: "photo", fileName: "a.jpg",
+      mediaPath: "/tmp/a.jpg", caption: "x" } },
+    { operation: { kind: "editText", operationId: "post", mutationId: "mutation", channelId: 100123, messageId: 91, text: "x" } },
+    { operation: { kind: "editText", operationId: "", mutationId: "mutation", channelId: -100123, messageId: 91, text: "x" } },
+    { operation: { kind: "editText", operationId: "post", mutationId: "", channelId: -100123, messageId: 91, text: "x" } },
+    { operation: { kind: "editText", operationId: "x".repeat(257), mutationId: "mutation", channelId: -100123, messageId: 91, text: "x" } },
+    { operation: { kind: "editText", channel: "@public_channel", operationId: "post", mutationId: "mutation", channelId: -100123, messageId: 91, text: "x" } },
+    { operation: { kind: "editCaption", operationId: "post", mutationId: "mutation", channel: -100123, channelId: -100123, messageId: 92, caption: "x" } },
+    { operation: { kind: "delete", operationId: "post", mutationId: "mutation", channelId: -100123, messageId: 0 } },
+    { operation: { kind: "getChat", channel: -100123 }, registrationIncarnation: undefined },
+    { operation: { kind: "getChat", channel: -100123 }, registrationIncarnation: "short" },
+    { operation: { kind: "getChat", channel: -100123 }, extra: true },
+  ]) assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...base, ...change })), undefined, JSON.stringify(change));
 });

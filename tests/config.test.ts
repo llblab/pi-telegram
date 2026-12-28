@@ -395,7 +395,7 @@ test("Cross-process pairing observation serializes before an owner-fenced grant"
     assert.equal(before, true);
     assert.deepEqual(JSON.parse((await grant).stdout), { allowed: true, userId: 42 });
     assert.equal(store.getAllowedUserId(), undefined, "The observing process still has its original cache");
-    assert.equal(store.withPairingAdmission("default", tokenSha256, (excluded) => excluded), false);
+    assert.deepEqual(store.withPairingAdmission("default", tokenSha256, (excluded, owner) => [excluded, owner]), [false, 42]);
     assert.equal(fs.existsSync(`${configPath}.transaction`), false);
     assert.equal(fs.existsSync(`${locksPath}.transaction`), false);
   } finally {
@@ -1543,7 +1543,7 @@ test("Pairing compares the disk owner atomically and preserves unrelated local e
 });
 
 test("Pairing rejects stale execution, switched profiles, and changed disk bot identity before publication", async () => {
-  for (const scenario of ["stale-entry", "stale-commit", "profile-switch", "token-rebind"] as const) {
+  for (const scenario of ["stale-entry", "stale-commit", "profile-switch", "profile-cycle", "token-rebind"] as const) {
     const dir = await mkdtemp(join(tmpdir(), "telegram-pair-fence-"));
     const configPath = join(dir, "telegram.json");
     try {
@@ -1558,12 +1558,14 @@ test("Pairing rejects stale execution, switched profiles, and changed disk bot i
           throw new Error("stale execution");
         }
       });
-      if (scenario === "profile-switch") store.activateProfile("work");
+      if (scenario === "profile-switch" || scenario === "profile-cycle") store.activateProfile("work");
+      if (scenario === "profile-cycle") store.activateProfile(undefined);
       if (scenario === "token-rebind") {
         initial.profiles.default.botToken = "fixture-replacement";
         fs.writeFileSync(configPath, JSON.stringify(initial));
       }
-      await assert.rejects(pending, /stale execution|profile authority|profile is unavailable or changed/);
+      await assert.rejects(pending, scenario.startsWith("stale") ? /stale execution/ :
+        scenario === "token-rebind" ? /pairing admission authority is unavailable or changed/ : /pairing lost its originating profile authority/);
       assert.equal(store.getAllowedUserId(), undefined);
       assert.deepEqual(JSON.parse(await readFile(configPath, "utf8")), initial);
     } finally {
@@ -2387,6 +2389,107 @@ test("Outbound delivery config normalizes fail-closed and stays profile-scoped",
   );
   assert.equal(normalizeTelegramProfileDeliveryConfig({ chatIds: [], channels: [] }), undefined);
   assert.equal(normalizeTelegramProfileDeliveryConfig("nope"), undefined);
+});
+
+test("Current channel authorization reads the exact persisted grant without repair or cache adoption", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "telegram-current-channel-"));
+  const configPath = join(dir, "telegram.json");
+  const tokenSha256 = createHash("sha256").update("fixture-token").digest("hex");
+  const write = (value: unknown) =>
+    writeFile(configPath, JSON.stringify(value, null, 2) + "\n", "utf8");
+  const authorize = (
+    store: ReturnType<typeof createTelegramConfigStore>,
+    overrides: Partial<Parameters<ReturnType<typeof createTelegramConfigStore>["authorizeCurrentChannelDelivery"]>[0]> = {},
+  ) => store.authorizeCurrentChannelDelivery({
+    profileName: "default",
+    tokenSha256,
+    operatorUserId: 42,
+    requestedChannel: "@public_channel",
+    ...overrides,
+  });
+  try {
+    await write({ profiles: { default: { botToken: "fixture-token", allowedUserId: 42,
+      delivery: { channels: ["@Public_Channel", -100555] } } } });
+    const store = createTelegramConfigStore({ agentDir: dir, configPath });
+    await store.load();
+    const cached = structuredClone(store.getStoredConfig());
+    assert.equal(authorize(store), true);
+    assert.equal(authorize(store, { requestedChannel: "@PUBLIC_CHANNEL" }), true);
+    assert.equal(authorize(store, { requestedChannel: -100555 }), true);
+    assert.equal(authorize(store, { requestedChannel: "@other_channel" }), false);
+    assert.equal(authorize(store, { requestedChannel: -100556 }), false);
+    assert.equal(authorize(store, { requestedChannel: "@other_channel", confirmedChannelId: -100556 }), false,
+      "An unlisted journal-confirmed destination is not a mutation grant");
+    assert.equal(authorize(store, { operatorUserId: 43 }), false);
+    assert.equal(authorize(store, { operatorUserId: 0 }), false);
+
+    const numericOnly = { profiles: { default: { botToken: "fixture-token", allowedUserId: 42,
+      delivery: { channels: [-100555] } } } };
+    await write(numericOnly);
+    const numericBytes = await readFile(configPath, "utf8");
+    assert.equal(authorize(store), false, "A numeric journal confirmation is not an observation grant");
+    assert.equal(authorize(store, { requestedChannel: "@public_channel", confirmedChannelId: -100555 }), true,
+      "The same historical username is allowed only by a matching journal-confirmed numeric grant");
+    assert.equal(authorize(store, { requestedChannel: "@other_channel", confirmedChannelId: -100556 }), false,
+      "An unlisted journal-confirmed destination is not a mutation grant");
+    assert.equal(authorize(store, { requestedChannel: "@other_channel", confirmedChannelId: -100555 }), true,
+      "A journal-confirmed numeric destination authorizes only a mutation");
+    assert.equal(authorize(store, { requestedChannel: -100555, confirmedChannelId: -100555 }), true);
+    assert.deepEqual(store.getStoredConfig(), cached, "Live authorization must not observe disk into memory");
+    assert.equal(await readFile(configPath, "utf8"), numericBytes, "Live authorization must not normalize or rewrite");
+
+    const denied = [
+      ["revoked", { profiles: { default: { botToken: "fixture-token", allowedUserId: 42,
+        delivery: { channels: [] } } } }],
+      ["unpaired", { profiles: { default: { botToken: "fixture-token",
+        delivery: { channels: [-100555] } } } }],
+      ["changed-token", { profiles: { default: { botToken: "fixture-rebound", allowedUserId: 42,
+        delivery: { channels: [-100555] } } } }],
+      ["changed-owner", { profiles: { default: { botToken: "fixture-token", allowedUserId: 43,
+        delivery: { channels: [-100555] } } } }],
+      ["malformed-owner", { profiles: { default: { botToken: "fixture-token", allowedUserId: "42",
+        delivery: { channels: [-100555] } } } }],
+      ["missing-profile", { profiles: { work: { botToken: "fixture-token", allowedUserId: 42,
+        delivery: { channels: [-100555] } } } }],
+    ] as const;
+    for (const [name, config] of denied) {
+      await write(config);
+      const bytes = await readFile(configPath, "utf8");
+      assert.equal(authorize(store, { requestedChannel: -100555 }), false, name);
+      assert.equal(authorize(store, { requestedChannel: -100555, confirmedChannelId: -100555 }), false, name);
+      assert.equal(await readFile(configPath, "utf8"), bytes, `${name} must not be repaired`);
+      assert.deepEqual(store.getStoredConfig(), cached, `${name} must not update cache`);
+    }
+    await writeFile(configPath, "{broken", "utf8");
+    assert.equal(authorize(store, { requestedChannel: -100555 }), false);
+    assert.equal(await readFile(configPath, "utf8"), "{broken", "Corrupt config must not be repaired");
+    assert.deepEqual(store.getStoredConfig(), cached);
+    await rm(configPath);
+    assert.equal(authorize(store, { requestedChannel: -100555 }), false);
+    assert.equal(fs.existsSync(configPath), false, "Missing config must not be created by authorization");
+
+    const named = { profiles: {
+      default: { botToken: "fixture-token", allowedUserId: 42, delivery: { channels: [-100555] } },
+      work: { botToken: "fixture-work", allowedUserId: 43, delivery: { channels: [-100555] } },
+    } };
+    await write(named);
+    const workHash = createHash("sha256").update("fixture-work").digest("hex");
+    const namedStore = createTelegramConfigStore({ agentDir: dir, configPath });
+    await namedStore.load();
+    assert.equal(authorize(namedStore, { profileName: "work", tokenSha256: workHash,
+      operatorUserId: 43, requestedChannel: -100555 }), false, "Loaded default active profile cannot authorize a named profile");
+    namedStore.activateProfile("work");
+    assert.equal(authorize(namedStore, { requestedChannel: -100555 }), false,
+      "Switched active profile cannot authorize the previous profile");
+    assert.equal(authorize(namedStore, { profileName: "work", tokenSha256: workHash,
+      operatorUserId: 43, requestedChannel: -100555 }), true);
+    const unloaded = createTelegramConfigStore({ agentDir: dir, configPath });
+    assert.equal(authorize(unloaded, { profileName: "work", tokenSha256: workHash,
+      operatorUserId: 43, requestedChannel: -100555 }), true,
+      "Worker reads the exact persisted profile without load or activation");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("resolveTelegramAllowedUserActiveTools enforces safe read-only defaults and group-only history tool", () => {

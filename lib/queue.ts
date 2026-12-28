@@ -920,6 +920,9 @@ export function createTelegramQueueHandoffPayload<TContext>(
   options: { steerSupported?: boolean } = {},
 ): TelegramQueueHandoffPayload {
   assertTelegramQueueItemAdmissionValid(item);
+  if (item.kind === "prompt" && item.queueLane === "control") {
+    throw new Error("Telegram continuations must remain in their original session.");
+  }
   if (item.kind === "prompt" && (item.surface === "group" || item.surface === "guest")) {
     throw new Error("Shared Telegram requests must remain with their original reply owner.");
   }
@@ -1580,7 +1583,9 @@ function projectTelegramSteerPacketTurn(packet: readonly PendingTelegramTurn[]):
   return projected;
 }
 
-function isSameTelegramPromptNamespace(left: PendingTelegramTurn, right: PendingTelegramTurn): boolean {
+function isSameTelegramPromptNamespace(
+  left: Pick<PendingTelegramTurn, "chatId" | "target" | "transportStamp">, right: PendingTelegramTurn,
+): boolean {
   return left.chatId === right.chatId &&
     left.target?.chatId === right.target?.chatId &&
     left.target?.threadId === right.target?.threadId &&
@@ -1665,13 +1670,26 @@ export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteer
             !blocked() && deps.getActiveTurn() === active;
           if (!canCommit()) return;
           const first = packet[0]!;
-          const target = first.target ?? { chatId: first.chatId };
+          const namespace = { chatId: first.chatId, target: first.target && { ...first.target },
+            transportStamp: first.transportStamp && { ...first.transportStamp } };
+          const target = namespace.target ?? { chatId: namespace.chatId };
           const protectionKey = JSON.stringify([target.chatId, target.threadId,
-            first.transportStamp?.profile, first.transportStamp?.generation]);
-          if (!active && deps.acquireActiveTurnProtection && !nativeProtections.get(generation)?.has(protectionKey)) {
+            namespace.transportStamp?.profile, namespace.transportStamp?.generation]);
+          let protections = active ? undefined : nativeProtections.get(generation);
+          const retained = protections?.get(protectionKey);
+          if (!active && !retained && deps.acquireActiveTurnProtection) {
+            // Settlement can close this run even before its first packet publishes a lease.
+            if (!protections) nativeProtections.set(generation, protections = new Map());
             releaseUnpublished = deps.acquireActiveTurnProtection({ ...target });
             if (!canCommit()) return;
           }
+          const assertProtection = () => {
+            (retained ?? releaseUnpublished)?.assertCurrent?.();
+            if ((protections && (nativeProtections.get(generation) !== protections || protections.get(protectionKey) !== retained)) ||
+                packet.some(item => !isSameTelegramPromptNamespace(namespace, item)))
+              throw new Error("Steer packet protection or destination changed before publication.");
+          };
+          assertProtection();
           // Keep the same Queue objects/receipts: a refused prefix cannot become a new attempt.
           for (const item of packet) item.steerAttempted = true;
           if (!deps.commitPacket(packet, ctx)) {
@@ -1683,6 +1701,7 @@ export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteer
             report(new Error("Steer packet authority changed before publication."), "steer-publication-refused", ctx);
             return;
           }
+          assertProtection();
           const selected = new Set<TelegramQueueItem<TContext>>(packet);
           deps.setQueuedItems(deps.getQueuedItems().filter(item => !selected.has(item)));
           updateStatus(ctx);
@@ -1690,9 +1709,8 @@ export function createTelegramSteerBoundaryRuntime<TContext>(deps: TelegramSteer
             report(new Error("Steer publication was refused after source disposition."), "steer-publication-refused", ctx);
             return;
           }
-          if (releaseUnpublished) {
-            let protections = nativeProtections.get(generation);
-            if (!protections) nativeProtections.set(generation, protections = new Map());
+          assertProtection();
+          if (releaseUnpublished && protections) {
             protections.set(protectionKey, releaseUnpublished);
             releaseUnpublished = undefined;
           }

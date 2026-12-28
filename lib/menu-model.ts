@@ -201,15 +201,13 @@ export function createTelegramMenuDelivery<TModel extends MenuModel>(
       >
     ) => {
       assertCurrent();
-      const [chatId, text, mode, replyMarkup, sendOptions] = args;
+      const [, text, mode, replyMarkup, sendOptions] = args;
       const messageId = await sendInteractiveMessage(
-        assertAuthority ? capturedTarget.chatId : chatId,
+        capturedTarget.chatId,
         text,
         mode,
         replyMarkup,
-        assertAuthority
-          ? { ...sendOptions, target: { ...capturedTarget }, assertAuthority }
-          : sendOptions,
+        { ...sendOptions, target: { ...capturedTarget }, ...(assertAuthority ? { assertAuthority } : {}) },
       );
       requestIssued = true;
       const waiting = observePublished();

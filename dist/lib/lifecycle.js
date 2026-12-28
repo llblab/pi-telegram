@@ -6,6 +6,7 @@
  */
 import { randomUUID } from "node:crypto";
 import * as BusFollower from "./bus-follower.js";
+import { getExtensionContextSessionId } from "./pi.js";
 import * as Machine from "./machine.js";
 import * as Queue from "./queue.js";
 import { formatTelegramConnectionFailure } from "./status.js";
@@ -367,6 +368,7 @@ export function createTelegramBridgeSessionLifecycleDeps(ports) {
 export function createTelegramBridgeSessionLifecycleAssembly(deps) {
     const suspendForReplacement = BusFollower.createTelegramBusFollowerSessionReplacementSuspender({
         registrationState: deps.follower.registrationState,
+        captureRecipient: deps.follower.captureRecipient,
         instanceId: deps.follower.instanceId,
         getActiveProfileName: deps.follower.getActiveProfileName,
         suspendPolling: deps.follower.suspendPolling,
@@ -417,6 +419,7 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
             deps.services.capabilityMonitor.start(ctx);
             deps.services.queueWatchdog.start(ctx);
             await BusFollower.createTelegramBusFollowerSessionRefreshHook({
+                instanceId: deps.follower.instanceId,
                 registrationState: deps.follower.registrationState,
                 registrationRuntime: deps.follower.registrationRuntime,
                 getLeaderState: deps.follower.getLeaderState,
@@ -424,7 +427,7 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
                 isSessionActive: isCurrent,
                 updateStatus: deps.follower.updateStatus,
                 recordRuntimeEvent: deps.follower.recordRuntimeEvent,
-            })(event, ctx);
+            })(ctx, event.reason === "reload" ? getExtensionContextSessionId(ctx) : undefined);
             if (isCurrent())
                 deps.services.settleSessionReplacement?.(ctx);
         },

@@ -206,9 +206,7 @@ export function resolveTelegramInitialWorkspaceDisplayName(input) {
 }
 export async function applyTelegramThreadDisplaySetting(mode, deps) {
     const profile = deps.getProfileKey();
-    const setter = deps.ownsLeader()
-        ? deps.getLeaderSetter()
-        : deps.getFollowerSetter();
+    const setter = deps.getRegisteredSetter();
     if (!setter)
         throw new Error("Thread display settings require a connected compatible instance.");
     await setter(mode);
@@ -242,11 +240,13 @@ export function createTelegramThreadDisplaySettingsRuntime(deps) {
 /** Caller owns triggering and reporting; no timer or background retry is created. */
 export function createTelegramThreadDisplayReconciler(deps) {
     let tail = Promise.resolve();
+    // A positive ACK awaiting storage can retry metadata only. An unknown
+    // Telegram outcome still requires an edit under its original owner.
     const unconfirmed = new Map();
     let repairGeneration = 0;
     const pruneUnconfirmed = () => {
-        for (const [key, isCurrent] of unconfirmed)
-            if (!isCurrent())
+        for (const [key, pending] of unconfirmed)
+            if (!pending.isCurrent())
                 unconfirmed.delete(key);
     };
     // An issued edit can outlive its policy; a cached title no longer proves convergence.
@@ -262,7 +262,7 @@ export function createTelegramThreadDisplayReconciler(deps) {
             pruneUnconfirmed();
             if (!isCurrent())
                 return false;
-            unconfirmed.set(binding.bindingKey, isCurrent);
+            unconfirmed.set(binding.bindingKey, { isCurrent });
             return true;
         };
     };
@@ -283,7 +283,7 @@ export function createTelegramThreadDisplayReconciler(deps) {
         const bindings = deps.store.listWorkspaceBindings();
         const liveBindingKeys = deps.captureLiveBindingKeys(bindings);
         const titles = resolveTelegramWorkspaceDisplayNames(bindings, mode, liveBindingKeys);
-        let changed = 0;
+        let changed = 0, persisted = false;
         for (const binding of bindings) {
             if (bindingKey !== undefined && binding.bindingKey !== bindingKey)
                 continue;
@@ -304,35 +304,43 @@ export function createTelegramThreadDisplayReconciler(deps) {
                     throw new Error("Telegram Thread display binding changed.");
                 }
             };
-            const unconfirmedTitle = unconfirmed.get(binding.bindingKey);
+            const pending = unconfirmed.get(binding.bindingKey);
             const assertEdit = () => {
                 assertBinding(binding);
-                if (unconfirmedTitle && !unconfirmedTitle())
+                if (pending && !pending.isCurrent())
                     throw new Error("Telegram Thread title repair lost its original binding.");
             };
             assertEdit();
-            if (!unconfirmedTitle && (binding.displayTitle ?? binding.threadName) === title)
+            if (!pending && (binding.displayTitle ?? binding.threadName) === title)
                 continue;
-            const acknowledged = await deps.callApi("editForumTopic", {
-                chat_id: binding.target.chatId,
-                message_thread_id: binding.target.threadId,
-                name: title,
-            }, { maxAttempts: 1, ...(unconfirmedTitle ? { assertAuthority: assertEdit, retrySafety: "non-idempotent" } : {}) });
-            assertEdit();
-            if (acknowledged !== true)
-                throw new Error("Telegram Thread display update was not acknowledged.");
-            if (!deps.store.setWorkspaceDisplayTitle(binding, title)) {
-                throw new Error("Telegram Thread display binding changed before title commit.");
+            if (pending?.acknowledgedTitle !== title) {
+                const acknowledged = await deps.callApi("editForumTopic", {
+                    chat_id: binding.target.chatId,
+                    message_thread_id: binding.target.threadId,
+                    name: title,
+                }, { maxAttempts: 1, ...(pending ? { assertAuthority: assertEdit, retrySafety: "non-idempotent" } : {}) });
+                assertEdit();
+                if (acknowledged !== true)
+                    throw new Error("Telegram Thread display update was not acknowledged.");
+                const generation = repairGeneration;
+                unconfirmed.set(binding.bindingKey, { acknowledgedTitle: title, isCurrent: () => generation === repairGeneration && epoch === deps.getLeaderEpoch() && profile === deps.getProfileKey() &&
+                        mode === deps.getMode() && isBindingCurrent() && deps.store.listWorkspaceBindings().some(row => isDeepStrictEqual(row, binding)) });
+                changed++;
             }
-            await deps.store.persist();
+            // The HTTP wait can outlive a canonical Workspace write.
+            await deps.store.load();
+            assertEdit();
+            if (!await deps.store.commitWorkspaceDisplayTitle(binding, title, () => {
+                assertEdit();
+                return true;
+            }))
+                throw new Error("Telegram Thread display binding changed before title commit.");
             assertBinding({ ...binding, displayTitle: title });
-            if (unconfirmed.get(binding.bindingKey) === unconfirmedTitle)
-                unconfirmed.delete(binding.bindingKey);
-            changed++;
+            unconfirmed.delete(binding.bindingKey);
+            persisted = true;
         }
-        // A prior acknowledged edit may still have dirty metadata after a failed persist.
         assertAuthority();
-        if (changed === 0)
+        if (!persisted)
             await deps.store.persist();
         assertAuthority();
         return { changed };

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { extractTelegramMessageText } from "../lib/media.ts";
+import { bindTelegramReroutedFile, extractTelegramMessageText } from "../lib/media.ts";
 import * as TextGroups from "../lib/text-groups.ts";
 
 type TestMessage = TextGroups.TelegramTextGroupMessage;
@@ -49,6 +49,17 @@ function createSplitRecovery(options: {
     });
   return { controller, queue };
 }
+
+test("A selected file caption cannot clear an adjacent text group", async () => {
+  const dispatched: number[][] = [];
+  const { queue, controller } = createSplitRecovery({ timers: [],
+    dispatchMessages: messages => dispatched.push(messages.map(message => message.message_id)) });
+  assert.equal(queue(createMessage(1, "long-enough")), true);
+  assert.equal(queue(bindTelegramReroutedFile({ message_id: 2, chat: { id: 99 },
+    from: { id: 77, is_bot: false }, caption: "/stop" })), false);
+  assert.equal(await controller.flushMessage(1), true);
+  assert.deepEqual(dispatched, [[1]]);
+});
 
 test("Text group helper delays likely split messages and appends quick continuations", () => {
   const timers: Array<() => void> = [];

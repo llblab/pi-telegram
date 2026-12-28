@@ -327,6 +327,8 @@ export interface TelegramWorkspaceRestoreExecutor {
   leaderEpoch: string;
 }
 export interface TelegramWorkspaceRestoreAuthority {
+  /** Synchronous State entry only; never captured across Telegram I/O. */
+  stateLoan?: TelegramRuntimeStateTransaction;
   executor: TelegramWorkspaceRestoreExecutor;
   operatorUserId: number;
   /** Exact profile, transport, session, source and Workspace-admission authority. */
@@ -469,7 +471,7 @@ export interface TelegramWorkspaceRestore {
   listTemporaryThreads(): TelegramTemporaryThreadEntry[];
   /** Caller holds admission for effectful use. Fresh exact read grants no adoption, routing, disposition or deletion. */
   inspectTemporaryThreadTarget(
-    expected: TelegramTemporaryThreadEntry,
+    expected: TelegramTemporaryThreadEntry | { unboundThreadId: number },
     authority: TelegramWorkspaceRestoreAuthority,
   ): TelegramTemporaryThreadTargetObservation | undefined;
   /** Read-only veto for an already-granted in-flight attempt; never another grant, disposable classification or deletion ACK. */
@@ -712,6 +714,11 @@ function getNextMonotonicSlot(
   return undefined;
 }
 
+/** Per-forward observation, never a cached binding grant. */
+export interface TelegramForwardedBindingCheck {
+  refusal?: "binding-missing" | "binding-mismatch" | "state-interrupted" | "state-invalid" | "state-unavailable";
+}
+
 export interface TelegramTopicTargetStore {
   load: () => Promise<void>;
   /** Discard process-local projections and reload owner-published state. */
@@ -725,6 +732,7 @@ export interface TelegramTopicTargetStore {
   isClassicPollingWorkspaceClear: (restore: TelegramWorkspaceRestore) => boolean;
   /** Optional caller fence supplements, never replaces, captured publication authority. */
   persist: (isCurrent?: () => boolean) => Promise<void>;
+  commitWorkspaceDisplayTitle: (binding: TelegramWorkspaceThreadBinding, title: string, isCurrent: () => boolean) => Promise<boolean>;
   invalidateTarget: (
     target: TelegramTarget,
     isCurrent: () => boolean,
@@ -740,19 +748,20 @@ export interface TelegramTopicTargetStore {
   workspaceRestore: (
     options: TelegramWorkspaceRestoreOptions,
   ) => TelegramWorkspaceRestore;
-  /** Read-only precondition under caller-owned admission; not registration or transport authority. */
+  /** Read-only under caller admission. A pending-registration fence permits bounded State entry only. */
   assertWorkspaceRestoreRegistration: (candidate: {
     target: TelegramTarget;
     bindingKey?: string;
     slot?: string;
-  }) => void;
+  }, assertPending?: () => void) => void | Promise<void>;
   /** Runs synchronous live publication under the same evidence transaction; caller retains authentication/admission. */
   commitWorkspaceRestoreRegistration: (
     candidate: Parameters<
       TelegramTopicTargetStore["assertWorkspaceRestoreRegistration"]
     >[0],
     publish: () => void,
-  ) => void;
+    assertPending?: () => void,
+  ) => void | Promise<void>;
   /** Read-only canonical observation; the callback must finish synchronously under the snapshot transaction. */
   withWorkspaceRestoreSnapshot: (
     expected: TelegramWorkspaceLiveRebindIntent,
@@ -923,9 +932,8 @@ export interface TelegramTopicTargetStore {
     getExternalProtection: TelegramWorkspaceExternalProtectionCapture,
     options?: { expectedRetirement?: TelegramWorkspaceRetirementIntent },
   ) => TelegramWorkspaceSlotOccupancySnapshot;
-  resolvePublishedHandoffSource: (instanceId: string, leaderId: string) =>
-    { kind: "polling" } | ({ kind: "follower" } & TelegramWorkspaceJournalSource) | undefined;
-  /** Read-only follower admission proof; call inside the journal lease, not as a cached readiness check. */
+  resolvePublishedHandoffSource: (instanceId: string) => TelegramWorkspaceJournalSource | undefined;
+  /** Fresh registered binding evidence. Journal admission must check inside its own lease. */
   hasPublishedFollowerBinding: (expected: {
     instanceId: string;
     profileKey: string;
@@ -933,7 +941,7 @@ export interface TelegramTopicTargetStore {
     cwd: string;
     target: TelegramTarget;
     slot: string;
-  }, requireJournalSource?: boolean) => boolean;
+  }, requireJournalSource?: boolean, observation?: TelegramForwardedBindingCheck | "publication") => boolean;
   hasWorkspaceBinding: (cwd: string, sessionId?: string) => boolean;
   setWorkspaceDisplayTitle: (
     expected: TelegramWorkspaceThreadBinding,
@@ -3449,6 +3457,7 @@ type TelegramTopicTargetSnapshotTransition = {
   isCurrent: () => boolean;
 } & (
   | { kind: "invalidate"; lastSyncError: string }
+  | { kind: "display-title"; binding: TelegramWorkspaceThreadBinding; title: string }
   | {
       kind: "meaningful-use";
       binding: TelegramWorkspaceThreadBinding;
@@ -3630,12 +3639,11 @@ function createTelegramWorkspaceRestoreView(
     if (host.loadedScopeMatches(path)) host.observeWorkspaceRestore(state);
     return { file, state: structuredClone(state ?? empty) };
   };
-  const inspectTemporaryOwnership = (
+  const inspectRoutingOwnership = (
     before: ReturnType<typeof read>,
-    entry: TelegramTemporaryThreadEntry,
+    target: TelegramTarget & { threadId: number },
+    created: boolean,
   ): TelegramTemporaryThreadTargetObservation => {
-    if (!["created", "orphan-cancelled"].includes(entry.phase) || !entry.target)
-      return { kind: "unknown" };
     const file = parseTopicTargetFile(before.file);
     // Normalization omissions never prove an unbound target.
     for (const key of [
@@ -3645,6 +3653,7 @@ function createTelegramWorkspaceRestoreView(
       "pendingProvisions",
       "pendingCleanups",
       "workspaceRetirements",
+      "syncObservations",
     ] as const) {
       const raw = before.file[key];
       if (
@@ -3655,7 +3664,6 @@ function createTelegramWorkspaceRestoreView(
         throw new Error("Invalid temporary Thread target evidence.");
     }
     assertWorkspaceRestoreBindingProtection(file);
-    const target = entry.target;
     if (isReleasedTarget(file.syncObservations, target)) return { kind: "unknown" };
     const bindings = (file.workspaceBindings ?? []).filter((value) =>
       targetMatches(value.target, target),
@@ -3672,7 +3680,7 @@ function createTelegramWorkspaceRestoreView(
       // implicit creation). An unlocated Workspace create is not its owner; keep that intent unresolved,
       // but veto a concrete target collision. Generic unknown-target/Restore cleanup keeps its own guards.
       file.pendingProvisions?.some(
-        (value) => value.target ? targetMatches(value.target, target) : entry.phase === "orphan-cancelled",
+        (value) => value.target ? targetMatches(value.target, target) : !created,
       ) ||
       file.pendingCleanups?.some((value) =>
         targetMatches(value.target, target),
@@ -3682,7 +3690,7 @@ function createTelegramWorkspaceRestoreView(
       )
     )
       return { kind: "unknown" };
-    if (entry.phase === "orphan-cancelled") {
+    if (!created) {
       if ([...host.workspaceBindings.values(), ...host.records.values(), ...host.reservations, ...host.pendingCleanups].some(value =>
         targetMatches(value.target, target)) || host.pendingProvisions.some(value => !value.target || targetMatches(value.target, target)) ||
         host.workspaceRetirements.some(value => targetMatches(value.binding.target, target))) return { kind: "unknown" };
@@ -3697,6 +3705,13 @@ function createTelegramWorkspaceRestoreView(
     }
     return { kind: "temporary" };
   };
+  const inspectTemporaryOwnership = (
+    before: ReturnType<typeof read>,
+    entry: TelegramTemporaryThreadEntry,
+  ): TelegramTemporaryThreadTargetObservation =>
+    entry.target && (entry.phase === "created" || entry.phase === "orphan-cancelled")
+      ? inspectRoutingOwnership(before, entry.target, entry.phase === "created")
+      : { kind: "unknown" };
   const classifyTemporaryTarget = (
     before: ReturnType<typeof read>,
     entry: TelegramTemporaryThreadEntry,
@@ -3776,6 +3791,7 @@ function createTelegramWorkspaceRestoreView(
       expectedInput: TelegramWorkspaceRestoreSnapshot,
       nextInput: TelegramWorkspaceRestoreSnapshot,
       isCurrent: () => boolean,
+      stateLoan?: TelegramRuntimeStateTransaction,
     ) {
       const expected = structuredClone(expectedInput),
         next = structuredClone(nextInput);
@@ -3908,6 +3924,7 @@ function createTelegramWorkspaceRestoreView(
         },
         {
           isCurrent: () => currentScope() && isCurrent(),
+          stateLoan,
           onPublicationBoundary: (boundary) => {
             if (boundary !== "before-write")
               onPublicationBoundary?.(boundary);
@@ -3969,7 +3986,7 @@ function createTelegramWorkspaceRestoreView(
     if (file.revision === Number.MAX_SAFE_INTEGER)
       throw new Error("Workspace Restore revision exhausted.");
     file.revision += 1;
-    return storage.update(before, file, current)
+    return storage.update(before, file, current, authority.stateLoan)
       ? structuredClone(operation)
       : undefined;
   };
@@ -4145,15 +4162,21 @@ function createTelegramWorkspaceRestoreView(
         return undefined;
       return host.withStoreTransaction(path, () => {
         if (!current()) return undefined;
-        const before = read(),
-          entry = before.state.temporaryThreads?.find((value) =>
-            isDeepStrictEqual(value, expected),
-          );
+        const before = read();
+        if ("unboundThreadId" in expected) {
+          // A chooser in an existing tab needs positive absence of ownership, never a fabricated creation.
+          const target = { chatId: operator, threadId: expected.unboundThreadId };
+          if (!Number.isSafeInteger(target.threadId) || target.threadId <= 0 ||
+              before.state.temporaryThreads?.some(tab => !tab.target || targetMatches(tab.target, target))) return undefined;
+          const result = inspectRoutingOwnership(before, target, false);
+          return current() ? result : undefined;
+        }
+        const entry = before.state.temporaryThreads?.find((value) => isDeepStrictEqual(value, expected));
         if (!entry || entry.operatorUserId !== operator || !current())
           return undefined;
         const result = classifyTemporaryTarget(before, entry);
         return current() ? result : undefined;
-      });
+      }, { stateLoan: authority.stateLoan, isCurrent: current });
     },
     isTemporaryThreadCleanupCurrent(expected, authority) {
       const executor = structuredClone(authority.executor),
@@ -5087,15 +5110,17 @@ export function createTelegramTopicTargetStore(
     const file = workspaceIO?.read();
     return file && scopeMatches(path, profile) ? file : undefined;
   };
-  const readJournalWorkspace = () => {
-    if (!workspaceIO) return readWorkspaceReadOnlyProjection();
+  const readJournalWorkspace = (bindingProof = false) => {
+    if (!workspaceIO) return bindingProof ? undefined : readWorkspaceReadOnlyProjection();
     const path = getPath(), profile = activeProfile();
     // Concurrent registration publishes State by rename. Retry only an interrupted
     // observation, never a decoded retirement, a missing section or a scope change.
     for (let attempt = 0; attempt < 3 && scopeMatches(path, profile); attempt++) {
       try { return readPublishedWorkspace(); }
       catch (error) {
-        if (!(error instanceof TelegramRuntimeStateError) || !error.readCondition) throw error;
+        if (!(error instanceof TelegramRuntimeStateError) || !error.readCondition || error.readCondition === "initial-unlinked") throw error;
+        // Forwarding and publication may reobserve only a proven same-device replacement.
+        if (bindingProof && (attempt === 2 || !error.observedReplacement)) throw error;
       }
     }
     return undefined;
@@ -5369,26 +5394,38 @@ export function createTelegramTopicTargetStore(
       TelegramTopicTargetStore["assertWorkspaceRestoreRegistration"]
     >[0],
     publish?: () => void,
-  ): void => {
+    assertPending?: () => void,
+  ): void | Promise<void> => {
     const path = getPath();
-    withStoreTransaction(path, () => {
+    const { bindingKey, slot } = candidate, target = { ...candidate.target };
+    const validate = () => {
       const file = parseTopicTargetFile(readStoreSnapshot(path, false));
       observeWorkspaceRestore(file.workspaceRestore);
-      if (publish && candidate.bindingKey !== undefined) {
+      if (publish && bindingKey !== undefined) {
         const bindings = (file.workspaceBindings ?? []).filter(
-          (binding) => binding.bindingKey === candidate.bindingKey,
+          (binding) => binding.bindingKey === bindingKey,
         );
         if (
           bindings.length !== 1 ||
-          bindings[0]?.slot !== candidate.slot ||
-          !targetMatches(bindings[0].target, candidate.target)
+          bindings[0]?.slot !== slot ||
+          !targetMatches(bindings[0].target, target)
         )
           throw new Error(
             "Workspace registration binding changed before publication.",
           );
       }
       publish?.();
-    });
+    };
+    if (!workspaceIO || !assertPending) return withStoreTransaction(path, validate);
+    // Only the pending registration may wait for State entry. Publication itself
+    // changes the registry incarnation, so its predecessor fence ends at entry.
+    const captured = captureStoreTransaction(path);
+    return runTelegramRuntimeStatePhase(consolidated?.stateTransaction ?? withTelegramRuntimeStateTransaction, path,
+      stateLoan => captured.run(validate, { stateLoan }), () => {
+        assertPending();
+        if (!captured.isCurrent()) throw new Error("Workspace publication authority changed.");
+        return true;
+      });
   };
   const loadFromDisk = async (generation = consolidated?.getSessionGeneration?.()) => {
     if (generation !== consolidated?.getSessionGeneration?.())
@@ -5567,8 +5604,8 @@ export function createTelegramTopicTargetStore(
         return false;
       }
       if (isCurrentPublication?.() === false) return false;
-      // A staged name transition validates its captured projection at commit; do not refresh it away.
-      if (!loaded || (!dirty && transition?.kind !== "manual-name"))
+      // Name transitions validate their captured projection at commit; do not refresh it away.
+      if (!loaded || (!dirty && transition?.kind !== "manual-name" && transition?.kind !== "display-title"))
         await loadFromDisk();
       if (
         workspaceIO &&
@@ -5608,13 +5645,13 @@ export function createTelegramTopicTargetStore(
           isDeepStrictEqual(bindings, transition.bindings)
         );
       };
-      const meaningfulUseMatches = (
+      const exactBindingMatches = (
         snapshot: Pick<
           TelegramTopicTargetFile,
           "workspaceBindings" | "workspaceRetirements"
         >,
       ) => {
-        if (transition?.kind !== "meaningful-use") return true;
+        if (transition?.kind !== "meaningful-use" && transition?.kind !== "display-title") return true;
         const expected = transition.binding;
         const bindings = (snapshot.workspaceBindings ?? []).filter(
           (binding) =>
@@ -5686,7 +5723,7 @@ export function createTelegramTopicTargetStore(
           threads: currentRecords,
           workspaceBindings: Array.from(workspaceBindings.values()),
         }) ||
-        !meaningfulUseMatches({
+        !exactBindingMatches({
           workspaceBindings: Array.from(workspaceBindings.values()),
           workspaceRetirements,
         }) ||
@@ -5834,6 +5871,8 @@ export function createTelegramTopicTargetStore(
           throw new Error(
             "Workspace manual-name candidate changed before publication.",
           );
+        if (transition?.kind === "display-title" && !exactBindingMatches(disk))
+          throw new Error("Workspace display binding changed before publication.");
         assertWorkspaceRestoreBindingProtection(disk);
         return disk;
       };
@@ -5887,7 +5926,7 @@ export function createTelegramTopicTargetStore(
           return serialized;
         }),
       };
-      if (transition?.kind === "meaningful-use") {
+      if (transition?.kind === "display-title" || transition?.kind === "meaningful-use") {
         const expected = transition.binding;
         const binding = file.workspaceBindings.find(
           (candidate) =>
@@ -5895,11 +5934,13 @@ export function createTelegramTopicTargetStore(
             getWorkspaceBindingMapKey(expected),
         );
         if (!binding || !isDeepStrictEqual(binding, expected)) return false;
-        binding.lastMeaningfulUseAtMs = Math.max(
-          binding.lastMeaningfulUseAtMs ?? 0,
-          transition.admittedAtMs ?? nowMs,
-        );
-        binding.updatedAtMs = Math.max(binding.updatedAtMs, nowMs);
+        if (transition.kind === "display-title") {
+          // Only the private candidate carries the ACK until publication succeeds.
+          binding.displayTitle = transition.title;
+        } else {
+          binding.lastMeaningfulUseAtMs = Math.max(binding.lastMeaningfulUseAtMs ?? 0, transition.admittedAtMs ?? nowMs);
+          binding.updatedAtMs = Math.max(binding.updatedAtMs, nowMs);
+        }
       } else if (transition) {
         const record = file.threads.find((record) =>
           targetMatches(record.target, transition.target),
@@ -6026,7 +6067,7 @@ export function createTelegramTopicTargetStore(
         throw new Error("Retired Workspace Thread cannot regain a binding.");
       assertWorkspaceRestoreBindingProtection(file);
       if (publishWorkspace) {
-        const wire = JSON.parse(JSON.stringify(file));
+        let wire = JSON.parse(JSON.stringify(file));
         const baseline = observedWorkspaceSemantic;
         const version = readScopeVersion;
         const currentFrame = () => version === readScopeVersion && mutationRevision === persistedRevision &&
@@ -6041,10 +6082,29 @@ export function createTelegramTopicTargetStore(
             )
               return { value: current, result: false };
             const semanticCurrent = getTelegramStateSemanticSnapshot(current);
-            if (!isDeepStrictEqual(semanticCurrent, baseline))
-              throw new Error(
-                "Workspace canonical snapshot changed before publication.",
-              );
+            if (!isDeepStrictEqual(semanticCurrent, baseline)) {
+              // Only an isolated acknowledged title may cross an unrelated binding
+              // write. Compare both deltas under this one State loan, never retry a CAS.
+              const before = baseline?.workspaceBindings;
+              const latest = semanticCurrent?.workspaceBindings;
+              if (transition?.kind !== "display-title" || !Array.isArray(before) || !Array.isArray(latest) ||
+                  !isDeepStrictEqual({ ...semanticCurrent, workspaceBindings: before }, baseline))
+                throw new Error("Workspace canonical snapshot changed before publication.");
+              const expected = transition.binding;
+              const key = getWorkspaceBindingMapKey(expected);
+              const overlaps = (row: TelegramWorkspaceThreadBinding) => row.bindingKey === expected.bindingKey ||
+                getWorkspaceBindingMapKey(row) === key ||
+                targetMatches(row.target, expected.target) || (!!expected.slot && row.slot === expected.slot);
+              const project = (rows: TelegramWorkspaceThreadBinding[]) => rows.map(row =>
+                row.bindingKey === expected.bindingKey ? { ...row, displayTitle: transition.title } : row);
+              if (!isDeepStrictEqual(before.filter(overlaps), [expected]) ||
+                  !isDeepStrictEqual(latest.filter(overlaps), [expected]) ||
+                  new Set(latest.map(getWorkspaceBindingMapKey)).size !== latest.length ||
+                  !isDeepStrictEqual(getTelegramStateSemanticSnapshot(wire), { ...baseline, workspaceBindings: project(before) }))
+                throw new Error("Workspace display binding changed before publication.");
+              file.workspaceBindings = project(latest);
+              wire = { ...semanticCurrent, writtenAtMs: nowMs, workspaceBindings: file.workspaceBindings };
+            }
             // A late whole-Workspace replacement cannot erase a concurrent canonical mutation.
             if (
               workspaceRestore &&
@@ -6217,7 +6277,7 @@ export function createTelegramTopicTargetStore(
                 ),
               )!;
               records.set(getRecordOwnerKey(renamed), cloneRecord(renamed));
-            } else if (transition.kind !== "meaningful-use") {
+            } else if (transition.kind !== "meaningful-use" && transition.kind !== "display-title") {
               records = new Map(
                 Array.from(records).filter(
                   ([, record]) =>
@@ -6612,6 +6672,11 @@ export function createTelegramTopicTargetStore(
           "Workspace snapshot lost captured publication authority.",
         );
     },
+    async commitWorkspaceDisplayTitle(expected, title, isCurrent) {
+      if (!title.trim() || title.length > 128 || !isCurrent() || hasWorkspaceRetirementConflict(expected)) return false;
+      const binding = cloneWorkspaceBinding(expected);
+      return persistSnapshot({ kind: "display-title", binding, target: binding.target, title, isCurrent });
+    },
     async recordWorkspaceBindingMeaningfulUse(expected, isCurrent, admittedAtMs) {
       const normalized = normalizeWorkspaceBindingRecord(expected);
       if (
@@ -6674,8 +6739,8 @@ export function createTelegramTopicTargetStore(
         ...(eviction ? { eviction } : {}),
       });
     },
-    assertWorkspaceRestoreRegistration(candidate) {
-      withRestoreRegistration(candidate);
+    assertWorkspaceRestoreRegistration(candidate, assertPending) {
+      return withRestoreRegistration(candidate, undefined, assertPending);
     },
     commitWorkspaceRestoreRegistration: withRestoreRegistration,
     listTemporaryThreadTargets() {
@@ -6728,29 +6793,29 @@ export function createTelegramTopicTargetStore(
         if (freshRead) workspaceFreshReadDepth -= 1;
       }
     },
-    hasPublishedFollowerBinding(expected, requireJournalSource) {
+    hasPublishedFollowerBinding(expected, requireJournalSource, observation) {
+      const forwarding = observation === "publication" ? undefined : observation;
       try {
-        const file = readPublishedWorkspace();
-        return !!file && matchesPublishedFollower(file, expected, requireJournalSource);
-      } catch {
-        return false;
+        const file = observation && !requireJournalSource ? readJournalWorkspace(true) : readPublishedWorkspace();
+        if (file && matchesPublishedFollower(file, expected, requireJournalSource)) return true;
+        if (forwarding) forwarding.refusal = file ? "binding-mismatch" : "binding-missing";
+      } catch (error) {
+        if (forwarding) forwarding.refusal = !(error instanceof TelegramRuntimeStateError) ? "state-unavailable"
+          : error.observedReplacement ? "state-interrupted" : "state-invalid";
       }
+      return false;
     },
-    resolvePublishedHandoffSource(instanceId, leaderId) {
+    resolvePublishedHandoffSource(instanceId) {
       try {
         const file = readPublishedWorkspace();
-        if (!file || !instanceId || !leaderId) return undefined;
+        if (!file || !instanceId) return undefined;
         const rows = file.threads.filter(row => row.instanceId === instanceId);
-        if (instanceId === leaderId) {
-          if (rows.length > 1 || (rows.length && rows[0]!.owner?.kind !== "leader")) return undefined;
-          return { kind: "polling" };
-        }
         const row = rows[0];
         if (rows.length !== 1 || !row?.slot) return undefined;
         const binding = file.workspaceBindings?.find(candidate => candidate.slot === row.slot);
         if (!binding?.sessionId || !matchesPublishedFollower(file, { instanceId, profileKey: row.profileKey,
           sessionId: binding.sessionId, cwd: binding.cwd, target: row.target, slot: row.slot }, true)) return undefined;
-        return { kind: "follower", sessionId: binding.sessionId, recipientBindingKey: row.profileKey };
+        return { sessionId: binding.sessionId, recipientBindingKey: row.profileKey };
       } catch {
         return undefined;
       }
@@ -7572,6 +7637,13 @@ export function createTelegramTopicTargetStore(
       }
     },
     isRetiredWorkspaceTarget(target, issuedAtMs) {
+      // Slot release stages its observation in memory before publication. A polling
+      // retry must not spend an original on a release that can still roll back.
+      if (workspaceRetirementCommitInFlight && workspaceIO) {
+        const published = readJournalWorkspace();
+        if (!published) throw new Error("Telegram Workspace retirement publication is unavailable.");
+        return isReleasedTarget(published.syncObservations, target, issuedAtMs);
+      }
       return isReleasedTarget(syncObservations, target, issuedAtMs);
     },
     async releaseWorkspaceSlot(expected, owner, operationId, profileKey, isCurrent) {
@@ -8976,110 +9048,6 @@ function parseStoredThreadTarget(
     Number.isInteger(threadId)
     ? { chatId, threadId }
     : undefined;
-}
-
-export interface TelegramPromoteFollowerBindingToLeaderDeps {
-  store: TelegramTopicTargetStore;
-  instanceId: string;
-  cwd?: string;
-  sessionId?: string;
-  telegramProfile?: string;
-  target?: TelegramTarget;
-  slot?: string;
-  threadName?: string;
-  nowMs?: number;
-}
-
-export async function promoteTelegramFollowerBindingToLeader(
-  deps: TelegramPromoteFollowerBindingToLeaderDeps,
-): Promise<TelegramTopicTargetRecord | undefined> {
-  const target = deps.target;
-  if (typeof target?.threadId !== "number") return undefined;
-  await deps.store.load();
-  const nowMs = deps.nowMs ?? Date.now();
-  const existing = deps.store
-    .list()
-    .find(
-      (record) =>
-        record.target.chatId === target.chatId &&
-        record.target.threadId === target.threadId,
-    );
-  const workspaceIdentity = deps.cwd
-    ? deps.store.claimWorkspaceIdentity(
-        deps.cwd,
-        deps.instanceId,
-        existing?.instanceId,
-        {
-          existingBindingOnly: true,
-          sessionId: deps.sessionId,
-        },
-      )
-    : undefined;
-  const workspaceBinding = workspaceIdentity
-    ? deps.store.getWorkspaceBinding(
-        workspaceIdentity.cwd,
-        workspaceIdentity.instanceSlot,
-        workspaceIdentity.sessionId,
-      )
-    : undefined;
-  const exactWorkspaceBinding =
-    workspaceBinding && targetMatches(workspaceBinding.target, target)
-      ? workspaceBinding
-      : undefined;
-  const slot = existing
-    ? deps.store.allocateSlot(existing.profileKey)
-    : exactWorkspaceBinding
-      ? workspaceIdentity?.slot
-      : undefined;
-  if (!slot || (deps.slot && deps.slot !== slot)) {
-    deps.store.releaseWorkspaceClaim(deps.instanceId);
-    return undefined;
-  }
-  if (exactWorkspaceBinding && exactWorkspaceBinding.slot !== slot) {
-    const committed = deps.store.upsertWorkspaceBinding(
-      {
-        ...exactWorkspaceBinding,
-        slot,
-        updatedAtMs: nowMs,
-      },
-      deps.instanceId,
-    );
-    if (!committed) {
-      deps.store.releaseWorkspaceClaim(deps.instanceId);
-      return undefined;
-    }
-    await deps.store.persist();
-  }
-  const owner: TelegramThreadOwner = {
-    kind: "leader",
-    cwd: deps.cwd,
-    instanceId: deps.instanceId,
-    ...(deps.telegramProfile ? { telegramProfile: deps.telegramProfile } : {}),
-  };
-  const record = deps.store.upsert({
-    profileKey: getTelegramThreadOwnerKey(owner),
-    owner,
-    target: { chatId: target.chatId, threadId: target.threadId },
-    status: "active",
-    createdAtMs: existing?.createdAtMs ?? nowMs,
-    updatedAtMs: nowMs,
-    ...((existing?.threadName ?? deps.threadName)
-      ? { threadName: existing?.threadName ?? deps.threadName }
-      : {}),
-    instanceId: deps.instanceId,
-    slot,
-    ...(existing?.syncStatus ? { syncStatus: existing.syncStatus } : {}),
-    ...(existing?.lastSyncObservedAtMs !== undefined
-      ? { lastSyncObservedAtMs: existing.lastSyncObservedAtMs }
-      : {}),
-    lastReconcileAction: "follower-promoted-to-leader",
-    ...(existing?.rerouteConfirmedAtMs !== undefined
-      ? { rerouteConfirmedAtMs: existing.rerouteConfirmedAtMs }
-      : {}),
-  });
-  await deps.store.persist();
-  deps.store.releaseWorkspaceClaim(deps.instanceId);
-  return record;
 }
 
 export interface TelegramOwnTopicProvisionDeps {

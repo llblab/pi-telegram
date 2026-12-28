@@ -6,7 +6,8 @@
  */
 import * as Bus from "./bus.ts";
 import * as Commands from "./commands.ts";
-import type { TelegramForwardedTabJournalScope, TelegramUpdateJournalAbandonedPendingEvidence } from "./journal.ts";
+import type { TelegramForwardedTabJournalScope, TelegramUpdateJournalRoutingChooser, TelegramUpdateJournalRoutingInput, TelegramUpdateJournalAbandonedPendingEvidence } from "./journal.ts";
+import * as Media from "./media.ts";
 import * as Menu from "./menu.ts";
 import * as PromptTemplates from "./prompt-templates.ts";
 import * as Queue from "./queue.ts";
@@ -33,8 +34,11 @@ export declare function getTelegramRoutableThreadRecords(records: readonly Threa
 export declare const TELEGRAM_THREADED_ROUTING_UNAVAILABLE_ERROR = "All is input-only in Threaded Mode; a routing Thread could not be prepared.";
 export declare function formatTelegramTargetKey(target: Queue.TelegramQueueTarget): string;
 export declare const TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS: number;
+export declare const TELEGRAM_ROUTING_CHOOSER_LIMIT = 100;
 /** The toast for expired or previous-process routing controls; the chooser notice is written separately. */
 export declare const TELEGRAM_ROUTING_CHOICE_EXPIRED = "Routing choice expired";
+/** A mobile client's native tab creation precedes the All input it is named after by about a second. */
+export declare const TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC = 10;
 interface TelegramTemporaryThreadSourceScope {
     target: Queue.TelegramQueueTarget & {
         threadId: number;
@@ -85,11 +89,7 @@ export interface TelegramThreadRerouteRuntimeDeps<TMessage extends TelegramRoute
     answerCallbackQuery: (callbackQueryId: string, text?: string, options?: TelegramApi.TelegramApiUiAuthorityOptions) => Promise<void>;
     editInteractiveMessage?: (chatId: number, messageId: number, text: string, mode: "markdown" | "html" | "plain", replyMarkup: Menu.TelegramReplyMarkup, options?: Replies.TelegramUiReplyTargetOptions) => Promise<void>;
     deleteMessage?: (chatId: number, messageId: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
-    sendTextReply: (chatId: number, replyToMessageId: number | undefined, text: string, options?: {
-        parseMode?: "HTML";
-        target?: Queue.TelegramQueueTarget;
-        assertAuthority?: TelegramApiCallOptions["assertAuthority"];
-    }) => Promise<number | undefined>;
+    sendTextReply: (chatId: number, replyToMessageId: number | undefined, text: string, options?: Replies.TelegramTextReplyOptions) => Promise<number | undefined>;
 }
 export interface TelegramThreadRerouteRuntimePorts<TMessage extends TelegramRoutedMessage, TContext> {
     readonly commandHandler: ThreadLiveRebind.TelegramLiveRebindRuntimePorts<TMessage, TContext>["commandHandler"];
@@ -107,26 +107,218 @@ export interface TelegramThreadRerouteRuntimePorts<TMessage extends TelegramRout
     }) => void;
 }
 type RecoverySource = Updates.TelegramDeferredAbandonmentRecoveryPage["sources"][number];
+export declare function matchesTelegramRoutingSource(entry: RecoverySource["original"], message: Partial<TelegramRoutedMessage> | undefined, operator: number): boolean;
+/** Reconcile only the known group. Neither expiry nor executor adoption grants deletion. */
+export declare function reconcileTelegramTemporaryExpiry(initial: Threads.TelegramTemporaryThreadEntry, cap: Pick<TemporaryThreadAuthority, "store" | "authority" | "operatorUserId" | "journalBindingKey" | "isCurrent" | "adopt">, inspectGroup: (input: Threads.TelegramTemporaryThreadInput) => readonly Threads.TelegramTemporaryThreadCancellationEvidence[] | undefined): Threads.TelegramTemporaryThreadEntry | undefined;
+type RoutingStatePhase = <T>(operation: (authority: Threads.TelegramWorkspaceRestoreAuthority) => T) => Promise<T>;
+export interface TelegramImplicitCreation {
+    updateId: number;
+    name: string;
+    createdAtSec: number;
+    target: {
+        chatId: number;
+        threadId: number;
+    };
+}
+/** Mobile may name the tab after the input; generic names need an immediately following update. */
+export declare function findTelegramImplicitCreation<K, V extends TelegramImplicitCreation>(observations: Map<K, V>, message: {
+    text?: string;
+    caption?: string;
+    date?: number;
+    message_thread_id?: number;
+}, updateId: number, current: (value: V) => boolean, onAdopt?: (value: V, token: string) => void): {
+    target: {
+        chatId: number;
+        threadId: number;
+    };
+    addressed: boolean;
+    current: () => boolean;
+    consume(token: string): void;
+} | undefined;
+type NativeTab = ReturnType<typeof findTelegramImplicitCreation>;
+declare function copyTelegramAllInput(target: {
+    chatId: number;
+    threadId: number;
+}, messageIds: number[], isCurrent: () => boolean, callApi: NonNullable<ThreadLiveRebind.TelegramLiveRebindRuntimeDeps<unknown>["callApi"]>, record?: ThreadLiveRebind.TelegramLiveRebindRuntimeDeps<unknown>["recordRuntimeEvent"]): Promise<number[] | undefined>;
+/** A donor tombstone permits no UI in a bound or unidentifiable former routing tab. */
+export declare function getTelegramAllInputExpiryView(store: Threads.TelegramWorkspaceRestore | undefined, phase: RoutingStatePhase, journalBindingKey: string, entry: RecoverySource["original"]): Promise<{
+    chat_id: number;
+    message_id: number;
+    parse_mode: string;
+    text: string;
+    reply_markup: {
+        inline_keyboard: never[];
+    };
+} | undefined>;
+/** Consume a verified journal disposition while its source is still locked. Warm callers cannot adopt a replacement. */
+export declare function recordTelegramRoutingCancellation(store: Threads.TelegramWorkspaceRestore, grant: Threads.TelegramWorkspaceRestoreAuthority, proof: Threads.TelegramTemporaryThreadCancellationEvidence & {
+    chatId: number;
+    threadId: number;
+}, expected?: Threads.TelegramTemporaryThreadEntry): Threads.TelegramTemporaryThreadEntry | undefined;
+/** A successful edit of a non-inline chooser returns its Message. Never infer a new grant from the request. */
+export declare function editTelegramAllInputChooser(callApi: NonNullable<ThreadLiveRebind.TelegramLiveRebindRuntimeDeps<unknown>["callApi"]>, chooser: TelegramUpdateJournalRoutingChooser, view: {
+    chooserText: string;
+    replyMarkup: Menu.TelegramReplyMarkup;
+}, options: Pick<TelegramApiCallOptions, "signal"> & {
+    assertAuthority(): void;
+}): Promise<void>;
+/** Publish an All chooser without transferring its polling custody to a Pi client. */
+export declare function publishTelegramAllInputChooser(input: {
+    kind: "start" | "help" | "name" | "text" | "attachment" | NonNullable<ReturnType<typeof Commands.getTelegramSelectedMenuName>>;
+    phase: RoutingStatePhase;
+    store: Threads.TelegramWorkspaceRestore;
+    authority: Threads.TelegramWorkspaceRestoreAuthority;
+    group: Threads.TelegramTemporaryThreadInput;
+    records: readonly Threads.TelegramTopicTargetRecord[];
+    messageId: number;
+    albumIds?: number[];
+    native?: NativeTab;
+    sibling?: Threads.TelegramTemporaryThreadEntry;
+    unboundThreadId?: number;
+    sourceSha256: string;
+    recorded?: TelegramUpdateJournalRoutingInput;
+    canCancel?: boolean;
+    canRestore?: boolean;
+    callApi: NonNullable<ThreadLiveRebind.TelegramLiveRebindRuntimeDeps<unknown>["callApi"]>;
+    record: NonNullable<ThreadLiveRebind.TelegramLiveRebindRuntimeDeps<unknown>["recordRuntimeEvent"]>;
+}): Promise<{
+    entry: Threads.TelegramTemporaryThreadEntry;
+    choices: {
+        initialRoot: {
+            canRestore: boolean;
+            canCancel: boolean;
+            cancelId: string | undefined;
+        };
+        parse(data: string): {
+            cancel: boolean;
+            menu?: undefined;
+            choice?: undefined;
+            incarnation?: undefined;
+        } | {
+            menu: {
+                rerouteId: string;
+                restore: boolean;
+                root: boolean;
+            };
+            cancel?: undefined;
+            choice?: undefined;
+            incarnation?: undefined;
+        } | {
+            choice: {
+                rerouteId: string;
+                threadId: number;
+                useNewSlot: boolean;
+            };
+            incarnation: string | undefined;
+            cancel?: undefined;
+            menu?: undefined;
+        } | undefined;
+        prepare(menu: NonNullable<ReturnType<typeof parseTelegramUnboundRerouteRestoreMenuCallbackData>>, records: readonly Threads.TelegramTopicTargetRecord[], registry: Pick<Bus.TelegramBusFollowerRegistry, "getByTarget">, getDisplayTitle: Threads.TelegramCurrentThreadAssembly["getDisplayTitle"]): {
+            acknowledge(): void;
+            chooserText: string;
+            replyMarkup: import("./keyboard.ts").TelegramInlineKeyboardMarkup | {
+                inline_keyboard: {
+                    text: string;
+                    callback_data: string;
+                }[][];
+            };
+        };
+    };
+    publishedAtMs: number;
+    chooser: TelegramUpdateJournalRoutingChooser;
+    copyId: number | undefined;
+    albumCopies?: undefined;
+    afterArm?: undefined;
+} | {
+    entry: Threads.TelegramTemporaryThreadEntry | undefined;
+    choices: {
+        initialRoot: {
+            canRestore: boolean;
+            canCancel: boolean;
+            cancelId: string | undefined;
+        };
+        parse(data: string): {
+            cancel: boolean;
+            menu?: undefined;
+            choice?: undefined;
+            incarnation?: undefined;
+        } | {
+            menu: {
+                rerouteId: string;
+                restore: boolean;
+                root: boolean;
+            };
+            cancel?: undefined;
+            choice?: undefined;
+            incarnation?: undefined;
+        } | {
+            choice: {
+                rerouteId: string;
+                threadId: number;
+                useNewSlot: boolean;
+            };
+            incarnation: string | undefined;
+            cancel?: undefined;
+            menu?: undefined;
+        } | undefined;
+        prepare(menu: NonNullable<ReturnType<typeof parseTelegramUnboundRerouteRestoreMenuCallbackData>>, records: readonly Threads.TelegramTopicTargetRecord[], registry: Pick<Bus.TelegramBusFollowerRegistry, "getByTarget">, getDisplayTitle: Threads.TelegramCurrentThreadAssembly["getDisplayTitle"]): {
+            acknowledge(): void;
+            chooserText: string;
+            replyMarkup: import("./keyboard.ts").TelegramInlineKeyboardMarkup | {
+                inline_keyboard: {
+                    text: string;
+                    callback_data: string;
+                }[][];
+            };
+        };
+    };
+    copyId: number | undefined;
+    albumCopies: number[] | undefined;
+    chooser: TelegramUpdateJournalRoutingChooser;
+    publishedAtMs: number;
+    afterArm(): Promise<void>;
+} | undefined>;
+/** A selected destination receives a copy, never the temporary tab's message or reply context. */
+export declare function publishTelegramReroutedAllInput(originals: TelegramApi.TelegramMessage[], copyIds: number[] | undefined, target: {
+    chatId: number;
+    threadId: number;
+}, current: () => boolean, callApi: Parameters<typeof copyTelegramAllInput>[3], record: Parameters<typeof copyTelegramAllInput>[4]): Promise<{
+    pi_telegram_rerouted_file?: boolean | undefined;
+    message_id: number;
+    message_thread_id: number;
+    is_topic_message?: true;
+    date?: number;
+    chat: TelegramApi.TelegramChat;
+    from?: TelegramApi.TelegramUser;
+    forward_origin?: Media.TelegramMessageForwardOrigin;
+    text?: string;
+    caption?: string;
+    rich_message?: TelegramApi.TelegramRichMessage;
+    reply_to_message?: TelegramApi.TelegramMessage;
+    external_reply?: Media.TelegramExternalReplyInfo;
+    quote?: Media.TelegramTextQuote;
+    media_group_id?: string;
+    photo?: TelegramApi.TelegramPhotoSize[];
+    document?: TelegramApi.TelegramDocument;
+    video?: TelegramApi.TelegramVideo;
+    audio?: TelegramApi.TelegramAudio;
+    voice?: TelegramApi.TelegramVoice;
+    animation?: TelegramApi.TelegramAnimation;
+    sticker?: TelegramApi.TelegramSticker;
+}[]>;
 export declare function createTelegramThreadRerouteRuntime<TContext, TMessage extends TelegramRoutedMessage, TCallbackQuery extends TelegramRoutedCallbackQuery>(deps: TelegramThreadRerouteRuntimeDeps<TMessage, TCallbackQuery, TContext>, links: TelegramThreadRerouteRuntimePorts<TMessage, TContext>): {
     handleCancellationReview: (query: TCallbackQuery, ctx: TContext) => Promise<boolean>;
     handleUnboundRerouteCancelCallback: (query: TCallbackQuery, ctx: TContext) => Promise<boolean>;
     withPendingRerouteSelection: (rerouteId: string, query: TCallbackQuery, operation: () => Promise<boolean>) => Promise<boolean>;
     executeUnboundRerouteRestoreMenuCallback: (query: TCallbackQuery, _ctx: TContext) => Promise<boolean>;
     handleUnboundRerouteCallback: (query: TCallbackQuery, ctx: TContext) => Promise<boolean>;
-    implicitThreadCreations: Map<string, {
+    implicitThreadCreations: Map<string, TelegramImplicitCreation & {
         ctx: TContext;
-        updateId: number;
         operatorUserId: number;
         journalBindingKey: string;
         executor: Threads.TelegramWorkspaceRestoreExecutor;
         generation: number | undefined;
         scope: string | undefined;
-        target: {
-            chatId: number;
-            threadId: number;
-        };
-        name: string;
-        createdAtSec: number;
     }>;
     captureTemporaryThreadAuthority: (ctx: TContext, extra?: (() => boolean) | undefined) => TemporaryThreadAuthority | undefined;
     getKnownTelegramAllTabCommand: (messages: readonly TelegramRoutedMessage[]) => Commands.ParsedTelegramCommand | undefined;

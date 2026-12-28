@@ -142,6 +142,9 @@ export interface TelegramRichMessage {
 
 export interface TelegramMessage {
   message_id: number;
+  message_thread_id?: number;
+  is_topic_message?: true;
+  date?: number;
   chat: TelegramChat;
   from?: TelegramUser;
   forward_origin?: TelegramMessageForwardOrigin;
@@ -424,6 +427,8 @@ export interface TelegramApiCallOptions {
   signal?: AbortSignal;
   /** Origin-local synchronous guard around request issuance only, not the response lifetime. */
   withRequestIssuance?: (issue: () => Promise<Response>) => Promise<Response>;
+  /** Worker-only: finalize a one-shot permit under the elected State loan at native issuance. */
+  issueTemporaryDelete?: (loan: import("./locks.ts").TelegramRuntimeStateTransaction, issue: () => void) => void;
   /** Origin-local observation at the actual HTTP boundary; never transported as authority. */
   onRequestIssued?: () => void;
   /** Private origin-local positive identity observation before late authority checks. */
@@ -457,6 +462,7 @@ export function assertTelegramApiCallAuthority(
   try {
     assertAuthority?.();
   } catch {
+    // Only an observed API failure is a cause; an expired caller is not a transport outcome.
     throw new TelegramApiAuthorityError(requestIssued, errorOptions);
   }
 }
@@ -466,7 +472,11 @@ interface TelegramGetFileResult {
   file_size?: number;
 }
 
-type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">>;
+/** Only the elected transport may lend State through synchronous native issuance. */
+type TelegramStateIssuance = (issue: (loan?: import("./locks.ts").TelegramRuntimeStateTransaction) => void, signal?: AbortSignal) => void | Promise<void>;
+type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">> & {
+  runStateIssuance?: TelegramStateIssuance;
+};
 
 export interface TelegramFileDownloadOptions extends Pick<TelegramApiCallOptions, "signal" | "assertAuthority" | "withRequestIssuance"> {
   maxFileSizeBytes?: number;
@@ -1802,14 +1812,17 @@ function withTelegramTransportDiagnostics(
   return transport ? { ...details, transport } : details;
 }
 
-function createTelegramApiRequestIssuer(options: TelegramApiCallOptions | undefined) {
+function createTelegramApiRequestIssuer(
+  options: TelegramApiCallOptions | undefined, statePhase?: TelegramStateIssuance,
+) {
   const assertAuthority = options?.assertAuthority;
   const withRequestIssuance = options?.withRequestIssuance;
+  if (statePhase && (!withRequestIssuance || !assertAuthority)) throw new TelegramApiAuthorityError(false);
   let issuedRequest = false;
   const assertCurrent = (cause?: unknown) => assertTelegramApiCallAuthority(
     assertAuthority, issuedRequest, cause === undefined ? undefined : { cause },
   );
-  const issueRequest = (issue: () => Promise<Response>): Promise<Response> => {
+  const issueRequest = async (issue: () => Promise<Response>): Promise<Response> => {
     assertCurrent();
     const issueNow = () => {
       issuedRequest = true;
@@ -1818,12 +1831,27 @@ function createTelegramApiRequestIssuer(options: TelegramApiCallOptions | undefi
     };
     if (!withRequestIssuance) return issueNow();
     let open = true, entered = false, issued: Promise<Response> | undefined;
+    const enter = () => {
+      if (!open || entered) throw new TelegramApiAuthorityError(issuedRequest);
+      entered = true;
+      if (statePhase) {
+        // Recheck the original cursor and signal after waiting, immediately before native issuance.
+        options?.signal?.throwIfAborted();
+        assertCurrent();
+      }
+      return issued = issueNow();
+    };
     try {
-      const returned = withRequestIssuance(() => {
-        if (!open || entered) throw new TelegramApiAuthorityError(issuedRequest);
-        entered = true;
-        return issued = issueNow();
-      });
+      if (statePhase) {
+        const waiting = statePhase(loan => {
+          if (!options?.issueTemporaryDelete) enter();
+          else if (loan) options.issueTemporaryDelete(loan, () => { enter(); });
+        }, options?.signal);
+        if (waiting) await waiting;
+        if (!issued) throw new TelegramApiAuthorityError(issuedRequest);
+        return issued;
+      }
+      const returned = withRequestIssuance(enter);
       if (!issued || returned !== issued) {
         void Promise.resolve(returned).catch(() => {});
         throw new TelegramApiAuthorityError(issuedRequest);
@@ -1844,8 +1872,12 @@ async function callTelegramWithRetry<TResponse>(
     issueRequest: (issue: () => Promise<Response>) => Promise<Response>,
   ) => Promise<Response>,
   options: TelegramApiCallOptions | undefined,
+  statePhase?: TelegramStateIssuance,
 ): Promise<TResponse> {
-  const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options);
+  if (options?.issueTemporaryDelete && (method !== "deleteForumTopic" || !statePhase || options.maxAttempts !== 1))
+    throw new TelegramApiAuthorityError(false);
+  const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options,
+    method === "getUpdates" || options?.issueTemporaryDelete ? statePhase : undefined);
   const retrySafe =
     options?.retrySafety === "safe" ||
     (options?.retrySafety !== "non-idempotent" &&
@@ -1984,6 +2016,7 @@ export async function callTelegram<TResponse>(
   method: string,
   body: Record<string, unknown>,
   options?: TelegramApiCallOptions,
+  statePhase?: TelegramStateIssuance,
 ): Promise<TResponse> {
   const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
   try {
@@ -2002,7 +2035,7 @@ export async function callTelegram<TResponse>(
           family,
         ));
       },
-      options,
+      options, statePhase,
     );
   } catch (error) {
     attachTelegramApiRequestTarget(error, body);
@@ -2958,7 +2991,7 @@ export function createTelegramApiClient(
         return await callTelegram<TResponse>(token, method, body, {
           ...(isDraft ? { ...options, maxAttempts: 1 } : options),
           ...retryWaitOptions,
-        });
+        }, transport?.runStateIssuance);
       } catch (error) {
         if (draftKey && isRetryableTelegramApiError(error)) {
           draftRetryNotBeforeByTarget.set(

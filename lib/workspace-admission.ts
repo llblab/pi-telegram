@@ -339,6 +339,21 @@ export class TelegramWorkspaceAdmissionError extends Error {
   }
 }
 
+// Only allocation preflight can resample a replaced inode before entering registration.
+// A decoded fence, a second interruption or any mutation outcome is final.
+export function readTelegramWorkspaceAllocationFence(
+  ledger: Pick<TelegramWorkspaceAdmissionLedger, "read">,
+  assertCurrent: () => void,
+): TelegramWorkspaceDestructiveFence | undefined {
+  try { return ledger.read().fence; }
+  catch (error) {
+    if (!(error instanceof TelegramWorkspaceAdmissionError && error.code === "invalid-state" &&
+        error.cause instanceof TelegramRuntimeStateError && error.cause.observedReplacement)) throw error;
+    assertCurrent();
+    return ledger.read().fence;
+  }
+}
+
 type AdmissionPorts = Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission">;
 const admissionPhase = Symbol("workspace-admission-phase");
 type AdmissionPhase = (run: (ports: AdmissionPorts) => void) => void | Promise<void>;
@@ -682,8 +697,19 @@ function cloneLease(
   };
 }
 
-const scopedAdmissionIssuer = randomUUID();
+let scopedAdmissionIssuer: string = randomUUID();
+const scopedAdmissionIssuerPattern = /^[a-f0-9-]{36}$/u;
 const scopedAdmissionId = /^admission:v2:([a-zA-Z0-9_-]{43}):([a-f0-9-]{36}):([a-f0-9-]{36}):(0|[1-9][0-9]*)$/u;
+
+/** The elected transport Worker shares its hosting module's issuer so same-generation leases stay process-local. */
+export function getTelegramWorkspaceAdmissionIssuer(): string {
+  return scopedAdmissionIssuer;
+}
+export function adoptTelegramWorkspaceAdmissionIssuer(issuer: unknown): void {
+  if (typeof issuer !== "string" || !scopedAdmissionIssuerPattern.test(issuer))
+    throw new Error("Telegram Workspace admission issuer is invalid.");
+  scopedAdmissionIssuer = issuer;
+}
 
 function assertScopedAdmissionIssuer(operationId: string): RegExpExecArray | null {
   const member = scopedAdmissionId.exec(operationId);

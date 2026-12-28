@@ -6,14 +6,48 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { stripCrossTabTelegramReplyContext, } from "./media.js";
+import { isTelegramGroupMessageAddressedToBot, } from "./group-history.js";
 import { withoutTelegramTurnReplyAnchor } from "./turns.js";
 import { hasTelegramBusCapability, isSameTelegramBusFollowerRegistration, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, } from "./bus.js";
 import { createTelegramUserPairingRuntime, evaluateTelegramSenderAccess, getTelegramAuthorizationState, } from "./config.js";
-import { TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_VERSION, areTelegramUpdateJournalQueueOwnersEqual, createTelegramUpdateJournalEntryDigest, doesTelegramJournalUpdateNameThread, isTelegramJournalLoneCallbackUpdate, getTelegramUpdateJournalBindingPath, isTelegramUpdateJournalLegacyFamilyVersion, isTelegramUpdateJournalQueueOwnerProcess, parseTelegramUpdateJournalQueueOwner, } from "./journal.js";
+import { TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH, TELEGRAM_UPDATE_JOURNAL_VERSION, areTelegramUpdateJournalQueueOwnersEqual, captureTelegramLegacyCursorTransfer, createTelegramUpdateJournalEntryDigest, doesTelegramJournalUpdateNameThread, isTelegramJournalLoneCallbackUpdate, getTelegramUpdateJournalBindingPath, isTelegramUpdateJournalLegacyFamilyVersion, isTelegramUpdateJournalQueueOwnerProcess, parseTelegramUpdateJournalQueueOwner, withTelegramResolvedUpdateJournalReference, } from "./journal.js";
 import { isPiStaleContextError } from "./pi.js";
+import { cutOverTelegramPollingCursor } from "./polling.js";
 import { areTelegramQueueAdmissionReceiptsEqual, createTelegramQueueHandoff, createTelegramQueueHandoffPayload, removeTelegramQueueItemByReceipt, } from "./queue.js";
 import { areTelegramTargetsEqual, createTelegramPrivateTarget, createTelegramThreadTarget, matchesTelegramGroupChat, parseTelegramGroupTarget, } from "./target.js";
 import { isWireRecord as isTelegramUpdateAdmissionRecord, isNonEmptyWireString as isTelegramUpdateAdmissionString, } from "./wire.js";
+/** Config owns the legacy pointer; the exact polling journal must publish before Config can remove it. */
+export function createTelegramPollingCursorPreparation(deps) {
+    return async (isCurrent, isPending, electedPath) => {
+        const { config, references } = deps;
+        const legacy = config.getLegacyPollingCursor();
+        if (legacy === undefined)
+            return;
+        const resolveBinding = () => {
+            const binding = deps.resolveBinding();
+            return electedPath === undefined || getTelegramUpdateJournalBindingPath(binding?.recoveryKey ?? "") === electedPath
+                ? binding : undefined;
+        };
+        const cursor = config.captureLegacyPollingCursor(legacy);
+        const profile = config.captureConnectionScope(), owned = deps.capturePollingOwner();
+        const operation = withTelegramResolvedUpdateJournalReference({
+            registry: references, resolveBinding, referenceClass: "polling-cursor",
+            operation(binding) {
+                return cutOverTelegramPollingCursor({
+                    getLegacyCursor: config.getLegacyPollingCursor,
+                    ...captureTelegramLegacyCursorTransfer(binding, resolveBinding, () => isCurrent() && owned() && profile() && config.getLegacyPollingCursor() === legacy, () => isPending() && profile(), cursor.withCursor, deps.onReleaseError),
+                    async removeLegacyCursor(confirm) {
+                        await cursor.remove(confirm);
+                        deps.onConfigChange();
+                    },
+                });
+            },
+        });
+        if (!operation)
+            throw new Error("Telegram update journal binding is unavailable.");
+        await operation;
+    };
+}
 export const TELEGRAM_PRIORITY_REACTIONS = [
     { id: 10, name: "like", emoji: "👍" },
 ];
@@ -348,6 +382,50 @@ export function subscribeTelegramDeferredSourceCompletion(value, notify) {
             notify();
     });
 }
+/** A selected polling original can only transfer to a registered Pi, never execute in the Worker. */
+export function bindTelegramPollingRebindPrompt(input) {
+    const { entry, execution, journalBindingKey } = input;
+    if (!journalBindingKey || entry.state !== "pending" || entry.routingInput?.phase !== "selected" || entry.queueOwner ||
+        entry.preApprovalExcluded || entry.updateId !== execution.updateId || entry.update.message !== input.message || !execution.isCurrent())
+        throw new Error("Selected polling original is unavailable.");
+    const digest = createTelegramUpdateJournalEntryDigest(entry);
+    const source = { journalBindingKey, ...digest };
+    let prepared = false, spent = false;
+    const current = () => !spent && execution.isCurrent();
+    const exact = () => current() && isDeepStrictEqual(input.read(), entry) && current();
+    const message = bindTelegramUpdateAdmissionCarrier(input.message, {
+        sourceUpdateId: entry.updateId, journalBindingKey,
+        report() { throw new Error("Polling Restore requires a recipient release receipt."); },
+        inspectSource: () => exact() ? { ...source } : undefined,
+        inspectSourceSnapshot: () => exact() ? { source: { ...source }, update: structuredClone(entry.update) } : undefined,
+        isSourceUnsettled: current,
+        prepareLiveInput(ids, isCurrent, transferred) {
+            if (prepared || ids.length !== 1 || ids[0] !== entry.updateId || !isCurrent() || !exact())
+                return;
+            prepared = true;
+            const available = () => current() && isCurrent();
+            return {
+                sourceUpdateIds: [entry.updateId], isOwnerCurrent: execution.isCurrent, isCurrent: available,
+                confirmSaved: () => available() && exact(), beginRelease: () => false, cancel: () => false,
+                settleTransferred(canSettle) {
+                    if (!available() || !exact())
+                        return "protected";
+                    const authorize = () => {
+                        if (!available() || !canSettle("state-held"))
+                            return false;
+                        spent = true;
+                        return true;
+                    };
+                    if (!input.remove(digest, () => execution.isCurrent() && isCurrent(), authorize) || !spent)
+                        return "unknown";
+                    transferred?.();
+                    return "settled";
+                },
+            };
+        },
+    });
+    return bindTelegramUpdateExecutionFenceCarrier(message, execution);
+}
 /** Reuse only live bound deferred originals; raw IDs or cold/adopted input cannot mint this carrier. */
 export function prepareTelegramLiveDeferredInput(values, isCurrent) {
     const carriers = [...values], first = carriers[0], execution = getTelegramUpdateExecutionFence(first);
@@ -378,7 +456,7 @@ export function prepareTelegramLiveDeferredInput(values, isCurrent) {
         confirmSaved: () => unsettled() && prepared.confirmSaved(),
         beginRelease: (canRelease) => unsettled() && prepared.beginRelease(() => unsettled() && canRelease()),
         settleTransferred: (canSettle) => unsettled()
-            ? prepared.settleTransferred(() => (transferred || unsettled()) && canSettle())
+            ? prepared.settleTransferred(scope => (transferred || unsettled()) && canSettle(scope))
             : "protected",
         cancel: () => unsettled() && prepared.cancel(),
     });
@@ -535,7 +613,12 @@ export function reportTelegramQueueAdmission(values, receipts) {
         return false;
     const receiptsByUpdateId = new Map();
     for (const receipt of receipts) {
+        // Folded history has its own receipts. A receipt touching this group needs every carrier.
+        if (!receipt.sourceUpdateIds.some(id => bindings.has(id)))
+            continue;
         for (const sourceUpdateId of new Set(receipt.sourceUpdateIds)) {
+            if (!bindings.has(sourceUpdateId))
+                throw new TelegramUpdateAdmissionOutcomeError(`Telegram update ${sourceUpdateId} has no carrier for this queue receipt.`);
             const existing = receiptsByUpdateId.get(sourceUpdateId);
             if (existing)
                 existing.count += 1;
@@ -672,6 +755,7 @@ export function buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId
 const TELEGRAM_UNAUTHORIZED_DENIAL_TOAST = "Access denied";
 /** A forwarded tap still unsettled after this long gets a neutral answer so the client spinner stops. */
 const TELEGRAM_FOREIGN_CALLBACK_RELEASE_MS = 1_500;
+export const TELEGRAM_PAIRED_NOTICE = "Telegram bridge paired with this account.";
 const TELEGRAM_UNAUTHORIZED_DENIAL_NOTICE = "<b>🚫 Access denied.</b>";
 function getTelegramCallbackQueryId(query) {
     return typeof query.id === "string" ? query.id : undefined;
@@ -742,8 +826,62 @@ function getForeignTelegramTargetOwnership(target, deps) {
         ? ownership
         : undefined;
 }
+/**
+ * Select only addressed group input and authorized guest queries for the shared host.
+ * Private chats, pairing and Workspace targets remain exclusively with the private selector.
+ */
+export function selectTelegramSharedHostRoute(update, allowedUserId, access, botIdentity) {
+    const plan = buildTelegramUpdateExecutionPlanFromUpdate(update, allowedUserId, access);
+    if (plan.kind === "guest") {
+        const { guestMessage } = plan;
+        if (plan.shouldDeny ||
+            typeof guestMessage.guest_query_id !== "string" ||
+            guestMessage.guest_query_id.trim() === "" ||
+            "business_connection_id" in guestMessage ||
+            "direct_messages_topic" in guestMessage)
+            return undefined;
+        return {
+            kind: "shared-host",
+            surface: "guest",
+            guestMessage,
+        };
+    }
+    if ((plan.kind !== "message" && plan.kind !== "edited-message") ||
+        plan.shouldPair ||
+        plan.shouldDeny ||
+        (plan.message.chat.type !== "group" &&
+            plan.message.chat.type !== "supergroup") ||
+        "business_connection_id" in plan.message ||
+        "direct_messages_topic" in plan.message ||
+        "sender_chat" in plan.message ||
+        "guest_query_id" in plan.message ||
+        "ephemeral_message_id" in plan.message)
+        return undefined;
+    const { message } = plan;
+    if (typeof message.message_id !== "number" ||
+        !Number.isSafeInteger(message.message_id) ||
+        message.message_id <= 0)
+        return undefined;
+    // Exact group reply address, not a private Threaded Mode/Workspace target.
+    const target = parseTelegramGroupTarget({
+        chatId: message.chat.id,
+        threadId: message.message_thread_id,
+    });
+    if (!target || !matchesTelegramGroupChat(message.chat, target))
+        return undefined;
+    if (!isTelegramGroupMessageAddressedToBot(message, botIdentity).addressed)
+        return undefined;
+    return {
+        kind: "shared-host",
+        surface: "group",
+        updateKind: plan.kind,
+        message,
+        target,
+    };
+}
 /** Select only routes the isolate can prove without invoking session-owned handlers or dispositions. */
-export function selectTelegramRegisteredTransportRoute(update, operator, getMessageOwnership) {
+export function selectTelegramRegisteredTransportRoute(update, operator, getMessageOwnership, mode, isRetired) {
+    const matchesRoute = (target) => target?.chatId === operator && (target.threadId === undefined) === (mode === "classic");
     const plan = buildTelegramUpdateExecutionPlanFromUpdate(update, operator);
     if (plan.kind === "reaction") {
         const { reactionUpdate } = plan;
@@ -751,39 +889,51 @@ export function selectTelegramRegisteredTransportRoute(update, operator, getMess
             return undefined;
         const previousOwner = getMessageOwnership(operator, reactionUpdate.message_id);
         const target = previousOwner?.target;
-        if (target?.chatId !== operator || target.threadId === undefined)
+        if (!matchesRoute(target))
             return undefined;
-        return { kind: "reaction", reactionUpdate, target: { ...target, threadId: target.threadId }, previousOwner };
+        return { kind: "reaction", reactionUpdate, target, previousOwner };
     }
     if (plan.kind === "callback") {
         const { query } = plan;
         const message = query.message;
         if (plan.shouldPair || plan.shouldDeny || message?.chat.type !== "private" || message.chat.id !== operator ||
-            typeof message.message_id !== "number" || "business_connection_id" in message)
+            typeof message.message_id !== "number" || "business_connection_id" in message || "direct_messages_topic" in message)
             return undefined;
         const previousOwner = getMessageOwnership(operator, message.message_id);
+        // A Classic confirmation can outlive its publisher. Only the sole registered DM
+        // client may check the exact live question or answer expired; the nonce grants no action.
+        if (!previousOwner && mode === "classic" && message.message_thread_id === undefined &&
+            Number.isSafeInteger(message.message_id) && message.message_id > 0 && query.from.is_bot === false &&
+            getTelegramCallbackQueryId(query) && typeof query.data === "string" && query.data.startsWith("tgconfirm:"))
+            return { kind: "callback", query, target: createTelegramPrivateTarget(operator) };
         const target = previousOwner?.target;
         // Without a known publication the target alone cannot distinguish a held chooser from a client callback.
-        if (target?.chatId !== operator || target.threadId === undefined ||
+        if (!matchesRoute(target) ||
             (message.message_thread_id !== undefined && message.message_thread_id !== target.threadId))
             return undefined;
-        return { kind: "callback", query, target: { ...target, threadId: target.threadId }, previousOwner };
+        return { kind: "callback", query, target, previousOwner };
     }
     if (plan.kind !== "message" && plan.kind !== "edited-message")
         return undefined;
     const { message } = plan;
     if (plan.shouldPair || plan.shouldDeny || message.chat.type !== "private" || message.chat.id !== operator ||
         !Number.isSafeInteger(message.message_id) || message.message_id <= 0 ||
-        "business_connection_id" in message || "direct_messages_topic" in message || "reply_to_message" in message ||
-        "external_reply" in message || "quote" in message)
+        "business_connection_id" in message || "direct_messages_topic" in message)
         return undefined;
     const target = getTelegramMessageTarget(message);
-    if (target?.threadId === undefined)
+    if (mode === "threaded" && target?.threadId !== undefined && isRetired(target))
+        return { kind: "retired", target };
+    if (mode === "classic" && message.message_thread_id !== undefined)
         return undefined;
     const previousOwner = getMessageOwnership(operator, message.message_id);
+    if (mode === "threaded" && previousOwner?.target.chatId === operator && previousOwner.target.threadId !== undefined &&
+        previousOwner.target.threadId !== target?.threadId && isRetired(previousOwner.target))
+        return { kind: "retired", target: previousOwner.target };
+    if (!matchesRoute(target))
+        return undefined;
     if (previousOwner && (previousOwner.target.chatId !== target.chatId || previousOwner.target.threadId !== target.threadId))
         return undefined;
-    return { kind: plan.kind, message, target: { ...target, threadId: target.threadId }, previousOwner };
+    return { kind: plan.kind, message, target, previousOwner };
 }
 export async function executeTelegramUpdate(update, allowedUserId, deps, access) {
     const runtimeDeps = update[TELEGRAM_INTERNAL_AGENT_MESSAGE]
@@ -1023,7 +1173,7 @@ export async function executeTelegramUpdatePlan(plan, deps) {
             plan.shouldNotifyPaired &&
             replyTarget) {
             assertExecutionCurrent();
-            await deps.sendTextReply(replyTarget.chatId, replyTarget.messageId, "Telegram bridge paired with this account.", { target: replyTarget });
+            await deps.sendTextReply(replyTarget.chatId, replyTarget.messageId, TELEGRAM_PAIRED_NOTICE, { target: replyTarget });
             assertExecutionCurrent();
         }
         const messageTarget = getTelegramMessageTarget(plan.message);
@@ -1208,13 +1358,17 @@ function findExactQueuedPromptEntry(snapshot, receiptId, updateId, queueOwner, u
         ? entry
         : undefined;
 }
-/** A saved chooser clock that proves an untouched, unexpired choice whose chooser message can be revived. */
-export function isRevivableTelegramRoutingInput(entry, nowMs) {
+/** A waiting clock is necessary but does not confer any kind-specific redraw authority. */
+export function isWaitingTelegramRoutingInput(entry, nowMs) {
     const lifetime = entry.routingInput;
     return (entry.state === "pending" &&
         lifetime?.phase === "waiting" &&
         lifetime.chooser !== undefined &&
         nowMs < lifetime.expiresAtMs);
+}
+/** Only the Worker can verify the captured copy and temporary frame of a route-only All input. */
+export function isRevivableTelegramRoutingInput(entry, nowMs) {
+    return !entry.routingInput?.chooser?.allText && isWaitingTelegramRoutingInput(entry, nowMs);
 }
 function getTelegramUpdateWorkerStateSnapshot(state) {
     return { ...state };
@@ -1314,19 +1468,24 @@ function normalizeTelegramUpdateFailureSummary(value) {
         .slice(0, TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH);
     return normalized || "Telegram update execution failed.";
 }
-// Only routing can correlate a failed file request with the exact current message.
-// A plugin exception with the same Error.name cannot consume this retry budget.
-const observedFileFailures = new WeakMap();
-export function observeTelegramFileFailure(error, execution) {
+// Only routing can correlate an API outcome with the exact executing message.
+const unknownNameDialog = Object.freeze({
+    disposition: "terminal", failureClass: "name-dialog:commit-unknown",
+    summary: "Thread name dialog publication is unconfirmed.",
+});
+const observedFailures = new WeakMap();
+export function observeTelegramExecutionFailure(error, execution, kind) {
     execution.assertCurrent();
-    observedFileFailures.set(error, execution);
+    observedFailures.set(error, { execution, kind });
 }
 export function classifyTelegramUpdateExecutionFailure(error, updateId, signal) {
-    const observed = error instanceof Error ? observedFileFailures.get(error) : undefined;
+    const observed = error instanceof Error ? observedFailures.get(error) : undefined;
     if (observed && error instanceof Error)
-        observedFileFailures.delete(error);
-    if (observed?.updateId === updateId && observed.signal === signal && !signal.aborted) {
-        return { disposition: "retryable", failureClass: observed.priorFileFailureAttempts ? "file-http:repeated" : "file-http:first",
+        observedFailures.delete(error);
+    if (observed?.execution.updateId === updateId && observed.execution.signal === signal && !signal.aborted) {
+        if (observed.kind === "name-dialog")
+            return unknownNameDialog;
+        return { disposition: "retryable", failureClass: observed.execution.priorFileFailureAttempts ? "file-http:repeated" : "file-http:first",
             summary: "Telegram attachment download failed." };
     }
     if (error instanceof TelegramForeignUpdateSettlementError) {
@@ -2076,16 +2235,20 @@ export function createTelegramUpdateWorkerRuntime(deps) {
     };
     const commitQueuedOutcome = (expectedOwner, currentUpdateId, outcome) => {
         const normalized = normalizeQueueReceipt(outcome);
-        const existing = committedQueueReceipts.get(normalized.receiptId);
+        // A sibling may report between the journal CAS and the asynchronous readiness proof.
+        const pending = pendingQueuePublications.get(normalized.receiptId);
+        const existing = pending ?? committedQueueReceipts.get(normalized.receiptId);
         if (existing) {
-            if (!areTelegramQueueAdmissionReceiptsEqual(existing.receipt, normalized) ||
+            if ((pending && pending.owner !== expectedOwner) ||
+                !areTelegramQueueAdmissionReceiptsEqual(existing.receipt, bindQueueReceiptToJournal(normalized)) ||
                 !isTelegramUpdateJournalQueueOwnerProcess(existing.queueOwner, expectedOwner.queueOwnerIdentity)) {
                 return blockWithFailure("invalid-outcome", "queue-receipt-conflict", new TelegramUpdateAdmissionOutcomeError(`Telegram queue receipt ${normalized.receiptId} conflicts with committed authority.`), currentUpdateId, {
                     receiptId: normalized.receiptId,
                     sourceUpdateIds: normalized.sourceUpdateIds,
                 });
             }
-            return "duplicate";
+            // The publisher owns failure recording; joining it must not republish or grant readiness.
+            return pending ? pending.task.then(() => "duplicate", () => "blocked") : "duplicate";
         }
         const commitAuthority = checkAuthority(expectedOwner, currentUpdateId);
         if (commitAuthority)
@@ -2115,7 +2278,9 @@ export function createTelegramUpdateWorkerRuntime(deps) {
         for (const sourceUpdateId of normalized.sourceUpdateIds) {
             claims.set(sourceUpdateId, "queued");
         }
-        return publishCommittedQueueReceipt(normalized, queueOwner, expectedOwner).then(() => "committed", (error) => blockWithFailure("invalid-outcome", "queue-receipt-publish", error, currentUpdateId));
+        return publishCommittedQueueReceipt(normalized, queueOwner, expectedOwner).then(() => "committed", (error) => owner !== expectedOwner || expectedOwner.controller.signal.aborted
+            ? "aborted"
+            : blockWithFailure("invalid-outcome", "queue-receipt-publish", error, currentUpdateId));
     };
     const persistExecutionFailure = (expectedOwner, entry, error) => {
         const authorityResult = checkAuthority(expectedOwner, entry.updateId);
@@ -2136,7 +2301,12 @@ export function createTelegramUpdateWorkerRuntime(deps) {
         catch (classificationError) {
             return blockWithFailure("execution", "failure-classification", classificationError, entry.updateId);
         }
-        const failure = createTelegramUpdateRetryFailure(entry, rawClassification, getNowMs(), retryPolicy);
+        // An issued dialog can exist despite a lost ACK. A generic terminal verdict or matching error name is not that proof.
+        const failure = rawClassification === unknownNameDialog
+            ? { ...unknownNameDialog, updateId: entry.updateId, expectedAttemptCount: entry.failure?.attemptCount ?? 0,
+                expectedSourceSha256: createTelegramUpdateJournalEntryDigest(entry).sourceSha256, failedAtMs: getNowMs(),
+                disposition: "failed", terminalReason: unknownNameDialog.failureClass }
+            : createTelegramUpdateRetryFailure(entry, rawClassification, getNowMs(), retryPolicy);
         const { expectedAttemptCount, failureClass, failedAtMs, disposition, nextRetryAtMs } = failure;
         try {
             const result = deps.journal.markExecutionFailure(failure);
@@ -2668,7 +2838,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
                 }
                 clearRetryTimer();
                 transition("executing", entry.updateId);
-                const execution = await executeWithinOwner(expectedOwner, entry.update, status
+                const pending = executeWithinOwner(expectedOwner, entry.update, status
                     ? async (update, ctx, signal) => {
                         const admitted = await status.admit(update, ctx, signal);
                         status.carrier = admitted.carrier;
@@ -2683,6 +2853,14 @@ export function createTelegramUpdateWorkerRuntime(deps) {
                     }
                     : undefined, prepared?.target, !prepared && entry.state === "pending" && !entry.failure &&
                     !expectedOwner.startupUpdateIds.has(entry.updateId) ? true : undefined, entry.failure);
+                expectedOwner.admitting = { updateId: entry.updateId, execution: pending };
+                let execution;
+                try {
+                    execution = await pending;
+                }
+                finally {
+                    expectedOwner.admitting = undefined;
+                }
                 if (execution === TELEGRAM_UPDATE_WORKER_EXECUTION_RECHECK) {
                     snapshotInvalidated = true;
                     break;
@@ -3801,6 +3979,15 @@ export function createTelegramUpdateWorkerRuntime(deps) {
                 input.signal.aborted) {
                 return;
             }
+            // A grouped receipt can reach a deferred sibling while the last handler is returning.
+            // The drain awaits this execution first and installs its claim synchronously before yielding.
+            const admitting = expectedOwner.admitting;
+            if (admitting && input.outcome.kind === "queued" && Array.isArray(input.outcome.sourceUpdateIds) &&
+                input.outcome.sourceUpdateIds.includes(admitting.updateId)) {
+                await admitting.execution;
+                if (owner !== expectedOwner || input.signal.aborted)
+                    return;
+            }
             const authorityResult = checkAuthority(expectedOwner, input.updateId);
             if (authorityResult) {
                 if (authorityResult === "blocked") {
@@ -3892,6 +4079,8 @@ export function createTelegramUpdateWorkerRuntime(deps) {
             }
             const publication = commitQueuedOutcome(expectedOwner, input.updateId, outcome);
             const result = typeof publication === "string" ? publication : await publication;
+            if (owner !== expectedOwner || input.signal.aborted)
+                return;
             if (result === "blocked") {
                 releaseDeferredClaims(outcome.sourceUpdateIds);
                 return;
@@ -5056,21 +5245,9 @@ export function createTelegramQueueHandoffSourceVerifier(deps) {
                 deps.getFollowerKey(recipient) !== receipt.journalBindingKey)
                 return false;
             // The wire binding addresses the destination. It must never select the source file.
-            let key;
-            if (donor) {
-                if (!deps.hasPublishedSource(donor))
-                    return false;
-                key = deps.getFollowerKey(donor);
-            }
-            else {
-                const owner = deps.getLeaderOwner(), pointer = deps.getPollingPath();
-                if (!pointer || owner.instanceId !== offer.donorInstanceId || owner.processId !== offer.donorProcessId ||
-                    owner.processBirthId !== offer.donorProcessBirthId || owner.sessionGeneration !== offer.donorSessionGeneration)
-                    return false;
-                key = deps.journals.resolveLeader()?.recoveryKey;
-                if (!key || getTelegramUpdateJournalBindingPath(key) !== pointer)
-                    return false;
-            }
+            if (!deps.hasPublishedSource(donor))
+                return false;
+            const key = deps.getFollowerKey(donor);
             return !!key && deps.journals.hasQueueHandoffOffer(key, {
                 queueKind: receipt.queueKind, receiptId: receipt.receiptId, sourceUpdateIds: receipt.sourceUpdateIds,
                 handoffToken: offer.handoffToken,
@@ -5151,12 +5328,11 @@ export function createTelegramQueueHandoffReconciliationRuntimeAssembly(deps) {
         captureDonorAuthority: deps.captureDonorAuthority,
         canHandoffSteerWithRecipient: deps.canHandoffSteerWithRecipient,
         hasPendingDispatch: deps.hasPendingDispatch,
-        ownsDirect: deps.ownsDirect,
         isFollowerRegistered: deps.isFollowerRegistered,
         isBusEnabled: deps.isBusEnabled,
         canHandoffWithLeader: deps.canHandoffWithLeader,
+        getRegisteredTarget: deps.getRegisteredTarget,
         discoverTarget: deps.discoverTarget,
-        listFollowers: () => deps.listFollowers().filter(follower => hasTelegramBusCapability(follower.protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF)),
         createRecipientJournalBindingKey(recipient) {
             if (!recipient.profileKey || !recipient.sessionId)
                 return undefined;
@@ -5173,9 +5349,7 @@ export function createTelegramQueueHandoffReconciliationRuntimeAssembly(deps) {
                 : undefined;
         },
         createHandoffToken: deps.createHandoffToken,
-        createRequestId: deps.createRequestId,
         donorInstanceId: deps.donorInstanceId,
-        authSecret: deps.authSecret,
         stageThroughFollower(input) {
             const registrationGeneration = input.recipient.registrationGeneration;
             if (!registrationGeneration) {
@@ -5194,7 +5368,6 @@ export function createTelegramQueueHandoffReconciliationRuntimeAssembly(deps) {
                 payload: input.payload,
             }, input.assertRoute);
         },
-        routeThroughLeader: deps.routeThroughLeader,
         removeDonorItem(receipt) {
             return removeTelegramQueueItemByReceipt({
                 receipt,
@@ -5208,22 +5381,11 @@ export function createTelegramQueueHandoffReconciliationRuntimeAssembly(deps) {
 }
 export function createTelegramQueueHandoffReconciler(deps) {
     let running = false, pending;
-    const eligible = (follower) => deps.isBusEnabled() &&
-        (follower ? deps.canHandoffWithLeader?.() !== false : deps.ownsDirect());
-    const reconcile = async ({ ctx, followerRegistered, donorIsCurrent }, deferred) => {
-        if (deferred && (deps.isFollowerRegistered() !== followerRegistered || !eligible(followerRegistered)))
+    const eligible = () => deps.isFollowerRegistered() && deps.isBusEnabled() && deps.canHandoffWithLeader?.() !== false;
+    const reconcile = async ({ ctx, donorIsCurrent }, deferred) => {
+        if (deferred && !eligible())
             return;
-        const discover = followerRegistered ? deps.discoverTarget : undefined;
-        const followers = discover ? [] : deps
-            .listFollowers()
-            .filter((follower) => follower.instanceId !== deps.donorInstanceId)
-            .map((follower) => ({
-            ...follower,
-            target: follower.target && { ...follower.target },
-            protocol: follower.protocol && structuredClone(follower.protocol),
-        }));
-        if (!discover && followers.length === 0)
-            return;
+        const localTarget = deps.getRegisteredTarget?.();
         const items = [...deps.getQueuedItems()];
         if (!items.length)
             return;
@@ -5236,43 +5398,40 @@ export function createTelegramQueueHandoffReconciler(deps) {
             if (!target || !receipt || item.admissionReceipts?.length !== 1 || !receipt.journalBindingKey ||
                 !getTelegramUpdateJournalBindingPath(receipt.journalBindingKey))
                 continue;
+            // Ordinary work already belongs here. Skip journal inspection and IPC for the common case.
+            if (localTarget && areTelegramTargetsEqual(target, localTarget))
+                continue;
             const sourceKey = receipt.journalBindingKey;
             const matchesTarget = (peer) => peer.target?.chatId === target.chatId &&
                 peer.target.threadId === target.threadId && peer.instanceId !== deps.donorInstanceId;
-            const itemCurrent = () => receipt.journalBindingKey === sourceKey && donorIsCurrent?.(sourceKey) === true &&
+            const itemCurrent = () => receipt.journalBindingKey === sourceKey && donorIsCurrent(sourceKey) &&
                 deps.getQueuedItems().includes(item) && !(deps.hasPendingDispatch?.() && deps.getQueuedItems()[0] === item) &&
                 item.target?.chatId === target.chatId && item.target.threadId === target.threadId;
-            const local = followers.find(matchesTarget);
-            if (!discover && !local)
+            // Continuations are session-local prompts, not transferable status/model control receipts.
+            if (!target.threadId || (item.kind === "prompt" &&
+                (item.queueLane === "control" || item.surface === "group" || item.surface === "guest")) ||
+                !donorIsCurrent(sourceKey))
                 continue;
             const steer = item.queueLane === "steer";
-            if (steer && (!deps.canHandoffSteerWithRecipient || (local && !deps.canHandoffSteerWithRecipient(local))))
-                continue;
-            if (deps.captureDonorAuthority && !donorIsCurrent?.(sourceKey))
+            if (steer && !deps.canHandoffSteerWithRecipient)
                 continue;
             const expectedOwner = deps.getReceiptOwner(receipt);
             const lifecycle = deps.getLifecycleForReceipt(receipt);
-            if (!expectedOwner || !lifecycle || !lifecycle.canOfferQueueReceipt(receipt, expectedOwner))
+            if (!expectedOwner || !lifecycle || !lifecycle.canOfferQueueReceipt(receipt, expectedOwner) || !itemCurrent())
                 continue;
-            let discovery;
-            if (discover) {
-                if (!target.threadId || !itemCurrent() || (item.kind === "prompt" &&
-                    (item.surface === "group" || item.surface === "guest")))
-                    continue;
-                const snapshot = createTelegramQueueHandoffPayload(item, { steerSupported: steer });
-                discovery = await discover(target, itemCurrent);
-                if (!discovery?.recipient.routeProof || !itemCurrent() || !matchesTarget(discovery.recipient) ||
-                    !hasTelegramBusCapability(discovery.recipient.protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF) ||
-                    item.queueLane !== snapshot.queueLane || !isDeepStrictEqual(snapshot, createTelegramQueueHandoffPayload(item, { steerSupported: steer })) ||
-                    deps.getLifecycleForReceipt(receipt) !== lifecycle ||
-                    !lifecycle.canOfferQueueReceipt(receipt, expectedOwner))
-                    continue;
-                discovery.assertCurrent();
-            }
-            const recipient = discovery ? structuredClone(discovery.recipient) : local;
-            if (!recipient?.registrationGeneration || !recipient.pid || !recipient.processBirthId || !recipient.sessionGeneration)
+            const snapshot = createTelegramQueueHandoffPayload(item, { steerSupported: steer });
+            const discovery = await deps.discoverTarget(target, itemCurrent);
+            if (!discovery?.recipient.routeProof || !itemCurrent() || !matchesTarget(discovery.recipient) ||
+                !hasTelegramBusCapability(discovery.recipient.protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF) ||
+                item.queueLane !== snapshot.queueLane || !isDeepStrictEqual(snapshot, createTelegramQueueHandoffPayload(item, { steerSupported: steer })) ||
+                deps.getLifecycleForReceipt(receipt) !== lifecycle ||
+                !lifecycle.canOfferQueueReceipt(receipt, expectedOwner))
                 continue;
-            if (steer && discovery && !deps.canHandoffSteerWithRecipient?.(recipient))
+            discovery.assertCurrent();
+            const recipient = structuredClone(discovery.recipient);
+            if (!recipient.registrationGeneration || !recipient.pid || !recipient.processBirthId || !recipient.sessionGeneration)
+                continue;
+            if (steer && !deps.canHandoffSteerWithRecipient?.(recipient))
                 continue;
             const recipientJournalBindingKey = deps.createRecipientJournalBindingKey(recipient);
             if (!recipientJournalBindingKey)
@@ -5287,16 +5446,14 @@ export function createTelegramQueueHandoffReconciler(deps) {
                 isCurrent: () => {
                     if (!itemCurrent())
                         return false;
-                    if (!discovery)
-                        return deps.listFollowers().some(matchesRecipient);
                     discovery.assertCurrent();
                     return true;
                 },
-                confirmRecipient: discover ? async () => {
-                    const fresh = await discover(target, itemCurrent);
+                confirmRecipient: async () => {
+                    const fresh = await deps.discoverTarget(target, itemCurrent);
                     fresh?.assertCurrent();
                     return !!fresh && matchesRecipient(fresh.recipient);
-                } : undefined,
+                },
                 expectedOwner,
                 recipientOwner: {
                     instanceId: recipient.instanceId,
@@ -5319,51 +5476,13 @@ export function createTelegramQueueHandoffReconciler(deps) {
                             },
                         ],
                     };
-                    if (followerRegistered) {
-                        return deps.stageThroughFollower({
-                            assertRoute: discovery && ((...args) => {
-                                assertCurrent();
-                                discovery.assertRoute(...args);
-                            }),
-                            recipient,
-                            expectedOwner,
-                            handoffToken,
-                            payload,
-                        });
-                    }
-                    const response = await deps.routeThroughLeader({
-                        requestId: deps.createRequestId(),
-                        auth: deps.authSecret,
-                        recipientInstanceId: recipient.instanceId,
-                        recipientRegistrationGeneration: recipient.registrationGeneration,
-                        donorInstanceId: deps.donorInstanceId,
-                        donorProcessId: expectedOwner.processId,
-                        donorProcessBirthId: expectedOwner.processBirthId,
-                        donorSessionGeneration: expectedOwner.sessionGeneration,
-                        donorAcquisitionId: expectedOwner.acquisitionId,
-                        donorAcquiredAtMs: expectedOwner.acquiredAtMs,
-                        handoffToken,
-                        payload,
-                        sentAtMs: Date.now(),
-                    }, assertCurrent);
-                    const queueOwner = response.kind === "bus.ack" &&
-                        response.result &&
-                        typeof response.result === "object"
-                        ? parseTelegramUpdateJournalQueueOwner(response.result.queueOwner)
-                        : undefined;
-                    if (response.kind !== "bus.ack" ||
-                        !response.ok ||
-                        !response.result ||
-                        typeof response.result !== "object" ||
-                        !queueOwner) {
-                        throw new Error(response.kind === "bus.ack"
-                            ? (response.message ?? "Telegram queue handoff was rejected.")
-                            : "Telegram queue handoff returned no acknowledgement.");
-                    }
-                    return {
-                        ...response.result,
-                        queueOwner,
-                    };
+                    return deps.stageThroughFollower({
+                        assertRoute(...args) {
+                            assertCurrent();
+                            discovery.assertRoute(...args);
+                        },
+                        recipient, expectedOwner, handoffToken, payload,
+                    });
                 },
                 removeDonorItem: (exactReceipt) => deps.removeDonorItem(exactReceipt, ctx),
             });
@@ -5398,13 +5517,12 @@ export function createTelegramQueueHandoffReconciler(deps) {
     };
     return (ctx) => {
         try {
-            const followerRegistered = deps.isFollowerRegistered();
-            if (!deps.getQueuedItems().length || !eligible(followerRegistered))
+            if (!deps.getQueuedItems().length || !eligible())
                 return Promise.resolve();
-            const donorIsCurrent = deps.captureDonorAuthority?.(ctx, followerRegistered ? "follower" : "leader");
-            if (deps.captureDonorAuthority && !donorIsCurrent)
+            const donorIsCurrent = deps.captureDonorAuthority(ctx);
+            if (!donorIsCurrent)
                 return Promise.resolve();
-            const request = { ctx, followerRegistered, donorIsCurrent };
+            const request = { ctx, donorIsCurrent };
             if (pending) {
                 pending.request = request;
                 return pending.done.promise;
@@ -5695,7 +5813,7 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
             releaseSourceReference = deps.acquireSourceReference(binding);
         if (binding.journal.applyOperatorDisposition) {
             for (const entry of binding.journal.read().entries) {
-                if (entry.state !== "failed" || !entry.terminalFailureId)
+                if (entry.state !== "failed" || !entry.terminalFailureId || entry.terminalReason === unknownNameDialog.failureClass)
                     continue;
                 const result = binding.journal.applyOperatorDisposition({
                     action: "retry",
@@ -5782,6 +5900,16 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
             throw error;
         }
     };
+    const normalizedForward = (update) => {
+        const copy = structuredClone(update);
+        delete copy.pi_telegram_follower_start_source;
+        delete copy.pi_telegram_forward_comment_batch_position;
+        for (const carrier of [copy.message, copy.edited_message]) {
+            if (carrier && typeof carrier === "object" && !Array.isArray(carrier))
+                delete carrier.pi_telegram_source_update_id;
+        }
+        return copy;
+    };
     const captureActiveSource = (isCurrent) => {
         const source = sourceReferenceBinding, original = worker, reference = releaseSourceReference;
         if (!source || !original || (deps.acquireSourceReference && !reference))
@@ -5835,9 +5963,29 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
                 source.journal.appendBatch(updates, undefined, isCurrent);
             }
         },
+        needsForwardedWake(update, isCurrent) {
+            const { current } = captureActiveSource(isCurrent);
+            const entry = readObservedJournal().entries.find(row => row.updateId === update.update_id);
+            if (!current())
+                throw new Error("Telegram follower append authority changed.");
+            if (!entry)
+                return false; // Another wake already drained the committed delivery.
+            if (!isDeepStrictEqual(normalizedForward(entry.update), normalizedForward(update)))
+                throw new Error("Telegram follower replay source changed.");
+            return entry.state === "pending" || entry.state === "retry-wait";
+        },
         async appendForwarded(updates, isCurrent) {
             const captured = captureAppend(isCurrent);
-            await captured.append(updates, undefined, true);
+            const existing = new Map(readObservedJournal().entries.map(entry => [entry.updateId, entry.update]));
+            const replay = updates.length > 0 && updates.every(update => {
+                const id = update.update_id;
+                if (typeof id !== "number")
+                    return false;
+                const prior = existing.get(id);
+                return prior !== undefined && isDeepStrictEqual(normalizedForward(prior), normalizedForward(update));
+            });
+            if (!replay)
+                await captured.append(updates, undefined, true);
             return captured.current;
         },
         appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover) {

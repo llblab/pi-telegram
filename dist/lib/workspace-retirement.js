@@ -11,7 +11,7 @@ import { areTelegramTargetsEqual as sameTarget, } from "./target.js";
 import { getTelegramApiErrorRequestTarget, isTelegramApiRequestRejected, } from "./telegram-api.js";
 import { isTelegramTopicDeletionConfirmed, } from "./thread-reconciler.js";
 import { getTelegramThreadOwnerFromProfileKey, getTelegramThreadOwnerKey, } from "./threads.js";
-import { createTelegramWorkspaceAdmissionOperationId, isTelegramWorkspaceRetirementFence, runWithTelegramWorkspaceAdmissionsAsync, settleTelegramWorkspaceFence, } from "./workspace-admission.js";
+import { createTelegramWorkspaceAdmissionOperationId, isTelegramWorkspaceRetirementFence, readTelegramWorkspaceAllocationFence, runWithTelegramWorkspaceAdmissionsAsync, settleTelegramWorkspaceFence, } from "./workspace-admission.js";
 import { compareTelegramWorkspaceEligibleVictims, TELEGRAM_WORKSPACE_INACTIVITY_MS, planTelegramWorkspaceSlotAllocation, TelegramWorkspaceSlotUnavailableError, } from "./workspace-slots.js";
 export function createTelegramWorkspaceOperationGate() {
     let tail = Promise.resolve();
@@ -1555,7 +1555,7 @@ export function createTelegramWorkspaceSlotRotation(input) {
                     throw new Error("Telegram Workspace allocation lost leader authority.");
                 return input.store.listWorkspaceRetirementIntents().length > 0;
             });
-            const fence = admission.read().fence;
+            const fence = readTelegramWorkspaceAllocationFence(admission, assertCurrent);
             if (pending ||
                 (fence &&
                     isTelegramWorkspaceRetirementFence(fence) &&

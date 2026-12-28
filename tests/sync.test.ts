@@ -27,6 +27,7 @@ import {
   settleStaleTelegramTopicExecutionFailure,
   createTelegramStaleTopicApiErrorRecoveryRuntime,
 } from "../lib/sync.ts";
+import { createTelegramBusFollowerDisconnectHandler } from "../lib/bus-leader.ts";
 import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
 import { TelegramApiStaleTargetError, TelegramApiCommitUnknownError } from "../lib/telegram-api.ts";
 import {
@@ -1868,20 +1869,7 @@ test("Thread disconnect assembly distinguishes manual stop from restart suspensi
   let epoch: number | undefined = 1;
   let delayed = delayedWorkspaceAdmission(dir, () => {});
   const assembly = createTelegramThreadDisconnectAssembly({
-    instanceId: "runtime:1",
-    getCurrentThreadRecord: () => undefined,
-    topicTargetStore: {
-      list: () => [],
-      markStaleByTarget: () => false,
-      persist: async () => {},
-      upsertPendingCleanup: () => {},
-      removePendingCleanup: () => false,
-    },
-    callApi: async () => {
-      throw new Error("Unexpected Telegram API call.");
-    },
-    getLeaderTarget: () => undefined,
-    clearLeaderTarget: () => {},
+    getRegisteredTarget: () => undefined,
     getSyncState: createUnknownTelegramSyncState,
     setSyncState: () => {},
     stopPolling: async () => {
@@ -1966,44 +1954,15 @@ test("Thread disconnect and restart cleanup stop before mutation behind every re
         const mutations: string[] = [];
         const operationKinds: string[] = [];
         const assembly = createTelegramThreadDisconnectAssembly({
-          instanceId: "leader-runtime:1",
-          getCurrentThreadRecord: () => {
-            mutations.push("read-current-record");
-            return {
-              owner: { kind: "leader" },
-              instanceId: "leader-runtime:1",
-              target: { chatId: 7, threadId: 42 },
-            };
+          getRegisteredTarget() {
+            mutations.push("read-target");
+            return { chatId: 7, threadId: 42 };
           },
-          topicTargetStore: {
-            list: () => {
-              mutations.push("list");
-              return [];
-            },
-            markStaleByTarget: () => {
-              mutations.push("mark-stale");
-              return true;
-            },
-            upsertPendingCleanup: () => {
-              mutations.push("upsert-cleanup");
-            },
-            removePendingCleanup: () => {
-              mutations.push("remove-cleanup");
-              return true;
-            },
-            persist: async () => {
-              mutations.push("persist");
-            },
-          },
-          callApi: async <TResponse>() => {
-            mutations.push("api");
-            return { ok: true } as TResponse;
+          async disconnectFollowerThread() {
+            mutations.push("disconnect");
+            return true;
           },
           getCurrentLeaderEpoch: () => 1,
-          getLeaderTarget: () => ({ chatId: 7, threadId: 42 }),
-          clearLeaderTarget: () => {
-            mutations.push("clear-leader-target");
-          },
           getSyncState: createUnknownTelegramSyncState,
           setSyncState: () => {
             mutations.push("set-sync-state");
@@ -2050,25 +2009,8 @@ test("Thread disconnect and restart cleanup stop before mutation behind every re
 test("Manual disconnect stops the transport when Workspace admission reports corruption", async () => {
   const events: string[] = [];
   const assembly = createTelegramThreadDisconnectAssembly({
-    instanceId: "leader-runtime:1",
-    getCurrentThreadRecord: () => ({
-      owner: { kind: "leader" },
-      instanceId: "leader-runtime:1",
-      target: { chatId: 7, threadId: 42 },
-    }),
-    topicTargetStore: {
-      list: () => [],
-      markStaleByTarget: () => false,
-      persist: async () => {},
-      upsertPendingCleanup: () => {},
-      removePendingCleanup: () => false,
-    },
-    callApi: async <TResponse>() => ({ ok: true }) as TResponse,
+    getRegisteredTarget: () => assert.fail("No target access without admission"),
     getCurrentLeaderEpoch: () => 1,
-    getLeaderTarget: () => undefined,
-    clearLeaderTarget: () => {
-      events.push("clear-leader-target");
-    },
     getSyncState: createUnknownTelegramSyncState,
     setSyncState: () => {
       events.push("set-sync-state");
@@ -2101,16 +2043,13 @@ test("Manual disconnect stops the transport when Workspace admission reports cor
 });
 
 test("Manual disconnect fences cleanup and fallback stop across connection replacement", async () => {
-  // Forum chat id: its close step before delete is the race window this test injects into.
-  for (const replaceAt of ["admission", "intent-persist", "api-reply"] as const) {
+  for (const replaceAt of ["admission", "cleanup-reply"] as const) {
     let generation = 1;
     let captures = 0;
     let stops = 0;
     let reads = 0;
-    const apiCalls: string[] = [];
     const mutations: string[] = [];
     const assembly = createTelegramThreadDisconnectAssembly({
-      instanceId: "leader-runtime:1",
       captureStopPolling() {
         captures++;
         const expected = generation;
@@ -2123,25 +2062,16 @@ test("Manual disconnect fences cleanup and fallback stop across connection repla
           },
         };
       },
-      getCurrentThreadRecord() {
+      getRegisteredTarget() {
         reads++;
-        return { owner: { kind: "leader" }, instanceId: "leader-runtime:1", target: { chatId: -1007, threadId: 42 } };
+        return { chatId: 7, threadId: 42 };
       },
-      topicTargetStore: {
-        list: () => [],
-        upsertPendingCleanup: () => { mutations.push("intent"); },
-        persist: async () => { if (replaceAt === "intent-persist") generation++; },
-        markStaleByTarget: () => { mutations.push("mark-stale"); return false; },
-        removePendingCleanup: () => { mutations.push("remove-intent"); return false; },
-      },
-      async callApi<TResponse>(method: string) {
-        apiCalls.push(method);
-        if (replaceAt === "api-reply") generation++;
-        return { ok: true } as TResponse;
+      async disconnectFollowerThread() {
+        mutations.push("disconnect");
+        generation++;
+        return true;
       },
       getCurrentLeaderEpoch: () => 1,
-      getLeaderTarget: () => ({ chatId: -1007, threadId: 42 }),
-      clearLeaderTarget: () => { mutations.push("clear-target"); },
       getSyncState: createUnknownTelegramSyncState,
       setSyncState: () => { mutations.push("sync"); },
       stopPolling: async () => { assert.fail("Uncaptured stop must not touch the replacement"); },
@@ -2155,8 +2085,7 @@ test("Manual disconnect fences cleanup and fallback stop across connection repla
     await assert.rejects(assembly.disconnect(), /superseded by a new connection/);
     assert.equal(captures, 1);
     assert.equal(stops, 0);
-    assert.deepEqual(apiCalls, replaceAt === "api-reply" ? ["closeForumTopic"] : []);
-    assert.deepEqual(mutations, replaceAt === "admission" ? [] : ["intent"]);
+    assert.deepEqual(mutations, replaceAt === "admission" ? [] : ["disconnect"]);
     assert.equal(reads, replaceAt === "admission" ? 0 : 1);
   }
 });
@@ -2167,29 +2096,12 @@ test("Manual disconnect does not retry failed stop or claim uncertain cleanup wa
     const apiCalls: string[] = [];
     const diagnostics: string[] = [];
     const assembly = createTelegramThreadDisconnectAssembly({
-      instanceId: "leader-runtime:1",
-      getCurrentThreadRecord: () => failureAt === "stop" ? undefined : {
-        owner: { kind: failureAt === "follower-reply" ? "manual-follower" : "leader" },
-        instanceId: "leader-runtime:1", target: { chatId: 7, threadId: 42 },
-      },
+      getRegisteredTarget: () => failureAt === "stop" ? undefined : { chatId: 7, threadId: 42 },
       async disconnectFollowerThread() {
         apiCalls.push("follower.disconnect");
         throw new Error("Follower deletion reply unknown: private details");
       },
-      topicTargetStore: {
-        list: () => [],
-        upsertPendingCleanup: () => {},
-        persist: async () => {},
-        markStaleByTarget: () => false,
-        removePendingCleanup: () => false,
-      },
-      async callApi<TResponse>(method: string) {
-        apiCalls.push(method);
-        return { ok: true } as TResponse;
-      },
-      getCurrentLeaderEpoch: () => failureAt === "follower-reply" ? undefined : 1,
-      getLeaderTarget: () => undefined,
-      clearLeaderTarget: () => {},
+      getCurrentLeaderEpoch: () => 1,
       getSyncState: createUnknownTelegramSyncState,
       setSyncState: () => {},
       async stopPolling() {
@@ -2217,94 +2129,22 @@ test("Manual disconnect does not retry failed stop or claim uncertain cleanup wa
   }
 });
 
-test("Manual follower disconnect delegates thread deletion to its live leader", async () => {
-  const calls: unknown[] = [];
-  let followerDisconnects = 0;
-  let persisted = 0;
-  let syncState = createUnknownTelegramSyncState();
-  const disconnect = createTelegramManualThreadDisconnectHandler({
-    instanceId: "follower-runtime:1",
-    getCurrentThreadRecord: () => ({
-      owner: { kind: "manual-follower" },
-      instanceId: "follower-runtime:1",
-      target: { chatId: 7, threadId: 42 },
-    }),
-    topicTargetStore: {
-      list: () => [],
-      markStaleByTarget: () => false,
-      upsertPendingCleanup: () => undefined,
-      removePendingCleanup: () => false,
-      persist: async () => {
-        persisted += 1;
-      },
-    },
-    callApi: async <TResponse>(method: string, body: Record<string, unknown>) => {
-      calls.push({ method, body });
-      return { ok: true } as TResponse;
-    },
-    getLeaderTarget: () => undefined,
-    clearLeaderTarget: () => undefined,
-    disconnectFollowerThread: async () => {
-      followerDisconnects += 1;
-      return true;
-    },
-    getSyncState: () => syncState,
-    setSyncState: (state) => {
-      syncState = state;
-    },
-    stopPolling: async () => "stopped",
-    recordRuntimeEvent: () => undefined,
-    runWorkspaceOperation,
-    getNowMs: () => 2000,
-  });
-
-  assert.equal(await disconnect(), "stopped");
-  assert.deepEqual(calls, []);
-  assert.equal(followerDisconnects, 1);
-  assert.equal(persisted, 0);
-});
-
-test("Manual follower disconnect without a live leader stops locally and keeps the Thread", async () => {
-  const calls: unknown[] = [];
-  let stops = 0;
-  let syncState = createUnknownTelegramSyncState();
-  const disconnect = createTelegramManualThreadDisconnectHandler({
-    instanceId: "follower-runtime:1",
-    getCurrentThreadRecord: () => ({
-      owner: { kind: "manual-follower" },
-      instanceId: "follower-runtime:1",
-      target: { chatId: 7, threadId: 42 },
-    }),
-    topicTargetStore: {
-      list: () => [],
-      markStaleByTarget: () => false,
-      upsertPendingCleanup: () => undefined,
-      removePendingCleanup: () => false,
-      persist: async () => undefined,
-    },
-    callApi: async <TResponse>(method: string, body: Record<string, unknown>) => {
-      calls.push({ method, body });
-      return { ok: true } as TResponse;
-    },
-    getLeaderTarget: () => undefined,
-    clearLeaderTarget: () => undefined,
-    disconnectFollowerThread: async () => false,
-    getSyncState: () => syncState,
-    setSyncState: (state) => {
-      syncState = state;
-    },
-    stopPolling: async () => {
-      stops += 1;
-      return "stopped";
-    },
-    recordRuntimeEvent: () => undefined,
-    runWorkspaceOperation,
-    getNowMs: () => 2000,
-  });
-
-  assert.equal(await disconnect(), "Telegram bridge disconnected. Thread kept: no live leader could delete it.");
-  assert.equal(stops, 1, "The operator can always stop a follower whose leader is gone or in classic mode");
-  assert.deepEqual(calls, [], "No direct Bot API deletion is attempted");
+test("Thread disconnect delegates to the Worker even on the elected host", async () => {
+  for (const epoch of [undefined, 1]) for (const acknowledged of [true, false]) {
+    const trace: string[] = [];
+    const disconnect = createTelegramManualThreadDisconnectHandler({
+      getRegisteredTarget: () => ({ chatId: 7, threadId: 42 }),
+      getCurrentLeaderEpoch: () => epoch,
+      async disconnectFollowerThread() { trace.push("disconnect"); return acknowledged; },
+      getSyncState: createUnknownTelegramSyncState,
+      setSyncState() {},
+      async stopPolling() { trace.push("stop"); return "stopped"; },
+      recordRuntimeEvent() {},
+      runWorkspaceOperation,
+    });
+    assert.equal(await disconnect(), acknowledged ? "stopped" : "Telegram bridge disconnected. Thread kept: no live leader could delete it.");
+    assert.deepEqual(trace, ["disconnect", "stop"]);
+  }
 });
 
 test("Confirmed leader disconnect and restart cleanup preserve pressure-reclaimable slots across restart", async () => {
@@ -2331,18 +2171,27 @@ test("Confirmed leader disconnect and restart cleanup preserve pressure-reclaima
         ...createTelegramWorkspaceBindingIdentity(cwd, 0, `session-${index}`)!,
         target, slot, updatedAtMs: 1, journalBindingKeys: [], journalBindingsComplete: true,
       });
-      const record = { profileKey: `cwd:${cwd}`, owner: { kind: "leader" as const, cwd, instanceId },
-        instanceId, target, slot, status: "active" as const, createdAtMs: 1, updatedAtMs: 1 };
-      store.upsert(record);
+      const profileKey = `manual:${instanceId}`;
+      store.upsert({ profileKey, owner: { kind: "manual-follower", instanceId },
+        instanceId, target, slot, status: "active", createdAtMs: 1, updatedAtMs: 1 });
       await store.persist();
-      const cleanup = createTelegramThreadDisconnectAssembly({
-        instanceId, getCurrentThreadRecord: () => record, topicTargetStore: store,
+      const workerDisconnect = createTelegramBusFollowerDisconnectHandler({
+        topicTargetStore: store,
         async callApi<TResponse>(method: string) {
           if (method === "deleteForumTopic") deletions++;
           return true as TResponse;
         },
-        getCurrentLeaderEpoch: () => 1, getLeaderTarget: () => target, clearLeaderTarget() {},
-        getSyncState: () => syncState, setSyncState(state) { syncState = state; },
+        getCurrentLeaderEpoch: () => 1, getSyncState: () => syncState, setSyncState(state) { syncState = state; },
+        recordRuntimeEvent() {}, getNowMs: () => nowMs,
+      });
+      const cleanup = createTelegramThreadDisconnectAssembly({
+        getRegisteredTarget: () => target,
+        async disconnectFollowerThread() {
+          await workerDisconnect({ instanceId, target, slot, profileKey, registrationGeneration: `generation-${index}`,
+            connectedAtMs: 1, lastHeartbeatMs: nowMs });
+          return true;
+        },
+        getCurrentLeaderEpoch: () => 1, getSyncState: () => syncState, setSyncState(state) { syncState = state; },
         async stopPolling() { return "stopped"; }, async suspendPolling() {}, recordRuntimeEvent() {},
         runWorkspaceOperation: operations.run, getNowMs: () => nowMs,
       });
@@ -2379,208 +2228,4 @@ test("Confirmed leader disconnect and restart cleanup preserve pressure-reclaima
     assert.equal(admission.read().fence, undefined);
     assert.deepEqual(admission.read().leases, []);
   } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test("Manual leader disconnect releases transport after cleanup loses epoch", async () => {
-  // Forum chat id: its close step before delete is the race window this test injects into.
-  const trace: string[] = [];
-  let currentEpoch: number | undefined = 1;
-  let syncState = createUnknownTelegramSyncState();
-  const disconnect = createTelegramManualThreadDisconnectHandler({
-    instanceId: "leader-runtime:1",
-    getCurrentThreadRecord: () => ({
-      owner: { kind: "leader" },
-      instanceId: "leader-runtime:1",
-      target: { chatId: -1007, threadId: 42 },
-    }),
-    topicTargetStore: {
-      markStaleByTarget: () => {
-        trace.push("mark-stale");
-        return true;
-      },
-      upsertPendingCleanup: () => {
-        trace.push("upsert-intent");
-      },
-      removePendingCleanup: () => {
-        trace.push("remove-intent");
-        return true;
-      },
-      persist: async () => {
-        trace.push("persist");
-      },
-      list: () => [],
-    },
-    callApi: async <TResponse>(method: string) => {
-      trace.push(method);
-      currentEpoch = undefined;
-      return { ok: true } as TResponse;
-    },
-    getCurrentLeaderEpoch: () => currentEpoch,
-    getLeaderTarget: () => {
-      trace.push("get-leader-target");
-      return { chatId: -1007, threadId: 42 };
-    },
-    clearLeaderTarget: () => {
-      trace.push("clear-leader-target");
-    },
-    getSyncState: () => syncState,
-    setSyncState: (state) => {
-      trace.push("set-sync-state");
-      syncState = state;
-    },
-    stopPolling: async () => {
-      trace.push("stop-polling");
-      return "stopped";
-    },
-    recordRuntimeEvent: () => undefined,
-    runWorkspaceOperation,
-  });
-
-  assert.equal(
-    await disconnect(),
-    "stopped Telegram thread cleanup remains pending for the next leader.",
-  );
-  assert.deepEqual(trace, [
-    "upsert-intent",
-    "persist",
-    "closeForumTopic",
-    "get-leader-target",
-    "clear-leader-target",
-    "set-sync-state",
-    "stop-polling",
-  ]);
-});
-
-test("Promoted leader deletes its inherited follower thread under owned epoch", async () => {
-  const trace: string[] = [];
-  let currentEpoch: number | undefined = 1;
-  let syncState = createUnknownTelegramSyncState();
-  const disconnect = createTelegramManualThreadDisconnectHandler({
-    instanceId: "leader-runtime:1",
-    getCurrentThreadRecord: () => ({
-      owner: { kind: "manual-follower" },
-      instanceId: "leader-runtime:1",
-      target: { chatId: 7, threadId: 42 },
-    }),
-    topicTargetStore: {
-      markStaleByTarget: () => {
-        trace.push("mark-stale");
-        return true;
-      },
-      upsertPendingCleanup: () => {
-        trace.push("upsert-intent");
-      },
-      removePendingCleanup: () => {
-        trace.push("remove-intent");
-        return true;
-      },
-      persist: async () => {
-        trace.push("persist");
-      },
-      list: () => [],
-    },
-    callApi: async <TResponse>(method: string) => {
-      trace.push(method);
-      return { ok: true } as TResponse;
-    },
-    getCurrentLeaderEpoch: () => currentEpoch,
-    getLeaderTarget: () => {
-      trace.push("get-leader-target");
-      return { chatId: 7, threadId: 42 };
-    },
-    clearLeaderTarget: () => {
-      trace.push("clear-leader-target");
-    },
-    getSyncState: () => syncState,
-    setSyncState: (state) => {
-      trace.push("set-sync-state");
-      syncState = state;
-    },
-    stopPolling: async () => {
-      trace.push("stop-polling");
-      return "stopped";
-    },
-    recordRuntimeEvent: () => undefined,
-    runWorkspaceOperation,
-  });
-
-  assert.equal(await disconnect(), "stopped");
-  assert.deepEqual(trace, [
-    "upsert-intent",
-    "persist",
-    "deleteForumTopic",
-    "mark-stale",
-    "remove-intent",
-    "persist",
-    "get-leader-target",
-    "clear-leader-target",
-    "set-sync-state",
-    "stop-polling",
-  ]);
-});
-
-test("Promoted leader disconnect releases leadership when deletion is unconfirmed", async () => {
-  const trace: string[] = [];
-  let syncState = createUnknownTelegramSyncState();
-  const disconnect = createTelegramManualThreadDisconnectHandler({
-    instanceId: "leader-runtime:1",
-    getCurrentThreadRecord: () => ({
-      owner: { kind: "manual-follower" },
-      instanceId: "leader-runtime:1",
-      target: { chatId: 7, threadId: 42 },
-    }),
-    topicTargetStore: {
-      markStaleByTarget: () => {
-        trace.push("mark-stale");
-        return true;
-      },
-      upsertPendingCleanup: () => {
-        trace.push("upsert-intent");
-      },
-      removePendingCleanup: () => {
-        trace.push("remove-intent");
-        return true;
-      },
-      persist: async () => {
-        trace.push("persist");
-      },
-      list: () => [],
-    },
-    callApi: async <TResponse>(method: string) => {
-      trace.push(method);
-      if (method === "deleteForumTopic") {
-        throw new Error("temporary Bot API failure");
-      }
-      return { ok: true } as TResponse;
-    },
-    getCurrentLeaderEpoch: () => 1,
-    getLeaderTarget: () => ({ chatId: 7, threadId: 42 }),
-    clearLeaderTarget: () => {
-      trace.push("clear-leader-target");
-    },
-    getSyncState: () => syncState,
-    setSyncState: (state) => {
-      trace.push("set-sync-state");
-      syncState = state;
-    },
-    stopPolling: async () => {
-      trace.push("stop-polling");
-      return "stopped";
-    },
-    recordRuntimeEvent: () => undefined,
-    runWorkspaceOperation,
-  });
-
-  assert.equal(
-    await disconnect(),
-    "stopped Telegram thread cleanup remains pending for the next leader.",
-  );
-  assert.deepEqual(trace, [
-    "upsert-intent",
-    "persist",
-    "deleteForumTopic",
-    "clear-leader-target",
-    "set-sync-state",
-    "stop-polling",
-  ]);
 });

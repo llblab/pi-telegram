@@ -5,8 +5,7 @@
  */
 
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
-import { createRequire } from "node:module";
-import type { PiSlashCommandInfo } from "./pi.ts";
+import { parsePromptFrontmatter, type PiSlashCommandInfo } from "./pi.ts";
 
 export interface TelegramPromptTemplateCommand {
   command: string;
@@ -20,7 +19,10 @@ const TELEGRAM_BOT_COMMAND_NAME_PATTERN = /^[a-z0-9_]{1,32}$/;
 
 // Pi may synthesize a description from private prompt text. Only explicit
 // frontmatter is displayable. Inspect a bounded prefix only on menu requests.
-export function telegramPromptTemplateMenuEntry({ command, path }: TelegramPromptTemplateCommand) {
+export function telegramPromptTemplateMenuEntry(
+  { command, path }: TelegramPromptTemplateCommand,
+  parseFrontmatter = parsePromptFrontmatter,
+) {
   try {
     const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
     const buffer = Buffer.alloc(16384);
@@ -34,8 +36,17 @@ export function telegramPromptTemplateMenuEntry({ command, path }: TelegramPromp
     const prefix = buffer.toString("utf8", 0, length);
     const match = templateHeader(prefix);
     if (!match || (length === buffer.length && match[0].length === prefix.length)) return { command };
-    const { parse } = createRequire(import.meta.url)("yaml") as typeof import("yaml");
-    const fields = parse(match[1]!, { schema: "core", maxAliasCount: 0, logLevel: "error" });
+    // Pi treats any column-zero "---" prefix as a delimiter. Indent a mapping
+    // containing e.g. "---custom:" so it still reads the complete bounded header.
+    const yaml = match[1]!;
+    const header = /^---/m.test(yaml) ? `---\n${yaml.replace(/^(?=.)/gm, " ")}---` : match[0];
+    // The host parser has no alias or warning options. Probe with disjoint
+    // anchor/reference names and reject custom tags before they can log the
+    // header. Literal punctuation in strings and block scalars stays literal.
+    const probe = header.replace(/!!str(?=\s)|[&*!]/g, token =>
+      token === "&" ? "&a" : token === "!!str" ? token : "*b");
+    if (probe !== header) parseFrontmatter(probe);
+    const { frontmatter: fields } = parseFrontmatter(header);
     const emoji = typeof fields?.emoji === "string" ? fields.emoji.trim() : "";
     const description = typeof fields?.description === "string"
       ? fields.description.replace(/[\s\p{Cc}]+/gu, " ").trim() : "";
@@ -125,6 +136,7 @@ export function mapPiPromptTemplateNameToTelegramCommandName(
 
 export interface TelegramPromptTemplateCommandGetterDeps {
   getCommands: () => readonly PiSlashCommandInfo[];
+  parseFrontmatter?: typeof parsePromptFrontmatter;
   reservedCommandNames?: readonly string[];
   getReservedCommandNames?: () => readonly string[];
 }
@@ -165,7 +177,7 @@ export function createTelegramPromptTemplateMenuGetter(
         ...(deps.reservedCommandNames ?? []),
         ...(deps.getReservedCommandNames?.() ?? []),
       ]),
-    ).map(telegramPromptTemplateMenuEntry);
+    ).map(template => telegramPromptTemplateMenuEntry(template, deps.parseFrontmatter));
   };
 }
 

@@ -260,7 +260,10 @@ export interface TelegramConfigStore {
     get: () => TelegramConfig;
     getStoredConfig: () => TelegramConfig;
     /** Read-only original config/profile/token lifetime; never pairing or transport authority. */
-    captureConnectionScope: (expectedProfile?: string) => () => boolean;
+    captureConnectionScope: (expectedProfile?: string, options?: {
+        allowCursorCutover?: true;
+        allowPairedOwnerObservation?: true;
+    }) => () => boolean;
     set: (config: TelegramConfig) => void;
     setProfile: (profileName: string, profile: TelegramBotProfile) => void;
     update: (mutate: (config: TelegramConfig) => void) => void;
@@ -282,8 +285,12 @@ export interface TelegramConfigStore {
     setAllowedUserId: (userId: number) => void;
     /** Publish an unpaired profile owner atomically; true only for the resulting exact owner. */
     persistAllowedUserId: (userId: number, assertExecutionCurrent?: () => void, commitIfOwned?: (commit: () => void) => boolean) => Promise<boolean>;
+    /** Worker publication under the exact election. The synchronous source scope encloses the grant. */
+    publishPairing: (profileName: string, tokenSha256: string, userId: number, withSource: (publish: () => void) => void, assertPublication: () => void) => boolean;
     /** Trusted synchronous publication only; caller acquires Workspace admission before this config transaction. */
-    withPairingAdmission: <T>(profileName: string, tokenSha256: string, publish: (preApprovalExcluded: boolean) => T) => T;
+    withPairingAdmission: <T>(profileName: string, tokenSha256: string, publish: (preApprovalExcluded: boolean, owner: number | undefined) => T) => T;
+    /** Adopt the elected Worker's persisted grant after rechecking the captured host attempt. */
+    observePairedOwner: (profileName: string, tokenSha256: string, assertCurrent: () => void) => number | undefined;
     /** Observe an existing exact owner and refresh an unpaired cache; never create an owner. Callback must be synchronous. */
     withPairedUserAdmission: <T>(profileName: string, tokenSha256: string, userId: number, publish: () => T, assertExecutionCurrent?: () => void) => {
         admitted: false;
@@ -291,6 +298,15 @@ export interface TelegramConfigStore {
         admitted: true;
         value: T;
     };
+    /** Strict read-only current channel grant under the shared config transaction; never loads or repairs. */
+    authorizeCurrentChannelDelivery: (input: {
+        profileName: string;
+        tokenSha256: string;
+        operatorUserId: number;
+        requestedChannel: number | string;
+        /** Journal-confirmed numeric destination, accepted only for already-published mutations. */
+        confirmedChannelId?: number;
+    }) => boolean;
     /** Atomically mutate `profiles.<active>.access` inside the shared config file transaction. */
     mutateProfileAccess: <T>(mutate: (current: TelegramProfileAccessConfig, profile: TelegramBotProfile) => {
         next: TelegramProfileAccessConfig | undefined;

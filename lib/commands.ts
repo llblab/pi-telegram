@@ -10,11 +10,9 @@ import { isDeepStrictEqual, types } from "node:util";
 
 import type { TelegramActivityPublicationWork } from "./activity.ts";
 import {
-  pairTelegramUserIfNeeded,
   TELEGRAM_DEFAULT_PROFILE_NAME,
   type TelegramAccessGroupMembersPolicy,
   type TelegramAccessUserScope,
-  type TelegramConfigStore,
   type TelegramProfileAccessControls,
 } from "./config.ts";
 import type * as Delivery from "./delivery.ts";
@@ -22,6 +20,7 @@ import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
 import {
   extractFirstTelegramMessageText,
   isTelegramForwardedMessage,
+  isTelegramReroutedMedia,
   stripCrossTabTelegramReplyContext,
   type TelegramMediaMessage,
 } from "./media.ts";
@@ -1378,6 +1377,12 @@ export type TelegramCommandAction =
   | { [K in DirectCommandName]: { kind: K; executionMode: "immediate" } }[DirectCommandName]
   | { kind: "help"; commandName: "help" | "start"; executionMode: "immediate" };
 
+export function getTelegramSelectedMenuName(action: TelegramCommandAction) {
+  switch (action.kind) {
+    case "model": case "thinking": case "queue": case "settings": return action.kind;
+  }
+}
+
 export interface TelegramCommandActionDeps<TMessage, TContext> {
   handleStop: (message: TMessage, ctx: TContext) => Promise<void>;
   handleName: (message: TMessage, ctx: TContext, name: string) => Promise<void>;
@@ -1550,7 +1555,7 @@ export interface TelegramCommandMessageTarget {
   replyToMessageId: number;
 }
 
-function canPairTelegramUserFromCommandMessage(
+function isPrivateTelegramCommandMessage(
   message: TelegramCommandRuntimeMessage,
 ): boolean {
   return message.chat.type === undefined || message.chat.type === "private";
@@ -1980,7 +1985,6 @@ export interface TelegramCommandRuntimeDeps<
     },
   ) => Promise<void | { assertPublished(): void }>;
   getAllowedUserId: () => number | undefined;
-  persistAllowedUserId: TelegramConfigStore["persistAllowedUserId"];
   registerBotCommands: (
     options?: Pick<TelegramApiCallOptions, "assertAuthority">,
   ) => Promise<void>;
@@ -2098,11 +2102,12 @@ function formatTelegramCompactionFailure(error: unknown): string {
   return `Compaction failed! ${sentence}`;
 }
 
-// Forwarded text belongs to the prompt, not to the operator's command surface.
+// Forwarded text and captions selected through a file chooser belong to the prompt.
 export function getTelegramOperatorCommandText(
   messages: readonly TelegramMediaMessage[],
 ): string {
-  return messages.some(isTelegramForwardedMessage) ? "" : extractFirstTelegramMessageText(messages);
+  return messages.some(message => isTelegramForwardedMessage(message) || isTelegramReroutedMedia(message))
+    ? "" : extractFirstTelegramMessageText(messages);
 }
 
 export function parseTelegramOperatorCommand(
@@ -3207,7 +3212,6 @@ export function createTelegramCommandHandlerTargetRuntime<
     getBotUsername: deps.getBotUsername,
     handleForumBootstrap: deps.handleForumBootstrap,
     getAllowedUserId: deps.getAllowedUserId,
-    persistAllowedUserId: deps.persistAllowedUserId,
     registerBotCommands: createTelegramBotCommandRegistrar({
       setMyCommands: deps.setMyCommands,
     }),
@@ -4068,7 +4072,7 @@ export function createTelegramCommandHandler<
         command.name !== name ||
         messages.length !== 1 ||
         !original ||
-        !canPairTelegramUserFromCommandMessage(original) ||
+        !isPrivateTelegramCommandMessage(original) ||
         original.from?.id === undefined ||
         original.from.is_bot
       )
@@ -4100,14 +4104,7 @@ export function createTelegramCommandHandler<
           name,
           message,
           ctx,
-          {
-            ...captured,
-            persistAllowedUserId: async () => {
-              throw new Error(
-                `Selected ${name} cannot acquire pairing authority.`,
-              );
-            },
-          },
+          captured,
           { assertSemanticCurrent, assertRecipientCurrent, reportCompleted, beforeEffects },
         ),
       );
@@ -4531,9 +4528,7 @@ export function createTelegramCommandHandler<
       if (
         messages.length !== 1 ||
         !messages[0] ||
-        !["model", "thinking", "queue", "settings"].includes(
-          action.kind,
-        ) ||
+        !getTelegramSelectedMenuName(action) ||
         (action.kind === "settings" && !deps.openSettingsMenu)
       )
         return undefined;
@@ -4722,8 +4717,6 @@ async function handleTelegramHelpCommand<
     TelegramCommandRuntimeDeps<TMessage, TContext>,
     | "assertExecutionCurrent"
     | "getAllowedUserId"
-    | "persistAllowedUserId"
-    | "updateStatus"
     | "isContextActive"
     | "handleForumBootstrap"
     | "sendTextReply"
@@ -4742,22 +4735,12 @@ async function handleTelegramHelpCommand<
   const assertSemanticCurrent =
     admission?.assertSemanticCurrent ??
     (() => deps.assertExecutionCurrent?.(message));
-  admission?.assertSemanticCurrent();
-  if (
-    message.from?.id !== undefined &&
-    canPairTelegramUserFromCommandMessage(message)
-  ) {
-    const allowed = await pairTelegramUserIfNeeded(message.from.id, {
-      allowedUserId: deps.getAllowedUserId(),
-      ctx: undefined,
-      persistAllowedUserId: deps.persistAllowedUserId,
-      updateStatus: () => deps.updateStatus(ctx),
-      assertExecutionCurrent: assertSemanticCurrent,
-    });
-    if (!allowed) return false;
-  }
+  assertSemanticCurrent();
+  // Sender admission owns pairing; a menu command can only use an existing grant.
+  if (isPrivateTelegramCommandMessage(message) &&
+      (message.from?.id === undefined || message.from.is_bot || deps.getAllowedUserId() !== message.from.id))
+    return false;
   if (admission) {
-    assertSemanticCurrent();
     if (!admission.reportCompleted()) return false;
     if (admission.beforeEffects) await admission.beforeEffects();
     admission.assertRecipientCurrent();

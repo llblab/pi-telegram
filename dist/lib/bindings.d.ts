@@ -82,7 +82,6 @@ export declare function createTelegramQueueBindingRuntime<TContext>(deps: {
     deferredDispatch: Pick<Queue.TelegramDeferredQueueDispatchRuntime<TContext>, "isBound" | "getGeneration" | "isGenerationActive">;
     promptDispatch: Runtime.TelegramPromptDispatchRuntime<TContext>;
     followerTurnProtection?: {
-        ownsDirect: () => boolean;
         captureRegistrationAuthority: (target: TelegramTarget) => (() => boolean) | undefined;
         getLedger: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireActiveTurn"> | undefined;
     };

@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  bindTelegramForwardedAlbum,
   buildTelegramReplyContextBlock,
   collectTelegramFileInfos,
   collectTelegramMessageIds,
@@ -707,6 +708,34 @@ test("Media helpers replace debounce timers and dispatch grouped messages", asyn
   assert.equal(dispatched[0]?.[1]?.marker, "rebound", "A duplicate id replaces the message in place");
   await Promise.resolve();
   assert.equal(await controller.flushMessage(1), false, "A dispatched group is gone");
+});
+
+test("A forwarded album waits for its exact copies across reaction flush, suspension and out-of-order retry", async () => {
+  const timers: (() => void)[] = [], dispatched: number[][] = [];
+  const controller = createTelegramMediaGroupController({
+    setTimer: callback => createTestTimer(timers.push(callback)),
+    clearTimer: () => {},
+  });
+  const queue = (id: number, ids?: number[]) => {
+    const message = { message_id: id, chat: { id: 7 }, message_thread_id: 42, media_group_id: "same" };
+    controller.queueMessage({
+      message: ids ? bindTelegramForwardedAlbum(message, ids) : message,
+      dispatchMessages: batch => dispatched.push(batch.map(row => row.message_id)),
+    });
+  };
+  for (const invalid of [[3], [3, 3], [3, 1], [1, 2]]) assert.throws(() => queue(3, invalid));
+  queue(3, [1, 3]);
+  queue(3, [1, 3]);
+  controller.suspend();
+  controller.resume("successor");
+  await assert.rejects(controller.flushMessage(3), /not ready/);
+  assert.equal(timers.length, 0);
+  queue(2);
+  await controller.flushMessage(2);
+  assert.deepEqual(dispatched, [[2]]);
+  queue(1, [1, 3]);
+  await controller.flushMessage(3);
+  assert.deepEqual(dispatched, [[2], [1, 3]]);
 });
 
 test("Media group keeps messages until asynchronous dispatch succeeds", async () => {

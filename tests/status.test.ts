@@ -66,6 +66,19 @@ test("AX status keeps opaque strings, empty-source turns and redaction boundarie
   }
 });
 
+test("AX event keys and scalar values survive both YAML resolvers without injecting fields", () => {
+  const opaque = ["", "no", "ON", "y", "null", "012345", "-.inf", "1.20", "1:30", "2026-01-02", "~", "?", "<<",
+    "label: value", "note # comment", " leading", "trailing ", "a\r\n---\nnext: true\n", "a\u0085b\u2028c\u2029", "x".repeat(1025)];
+  const details = { ...Object.fromEntries(opaque.map(s => [s, s])), zero: 0, enabled: false, missing: null };
+  const lines = buildTelegramRuntimeEventLines([{ category: "review-0", at: 0, message: "done", details }]);
+  assert.ok(lines.includes("  review-0: 1") && lines.includes("    message: done"));
+  for (const version of ["1.1", "1.2"] as const) {
+    const report = parse(lines.join("\n"), { version, mapAsMap: true });
+    assert.deepEqual(report.get("recent")[0].get("details"), new Map(Object.entries(details)));
+  }
+  assert.deepEqual(readStatus(buildTelegramRuntimeEventLines([])), { summary: {}, recent: [] });
+});
+
 function createProjectionFixture() {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-runtime-projection-")), path = join(dir, "state.json");
   const scope = { path, profile: "default", generation: 1, now: 1000, onNow: undefined as (() => void) | undefined,
@@ -349,13 +362,13 @@ test("Connection Restore causes survive incidental context while explicit transp
 });
 
 for (const artifact of ["source", "compiled"] as const)
-for (const readCondition of ["device-mismatch", "inode-mismatch", "opened-links", "opened-type", "opened-mode",
+for (const readCondition of ["initial-unlinked", "initial-replaced", "device-mismatch", "inode-mismatch", "opened-links", "opened-type", "opened-mode",
   "post-read-device-mismatch", "post-read-inode-mismatch", "post-read-size-mismatch", "post-read-mtime-mismatch", "post-read-ctime-mismatch"] as const)
 test(`Runtime read condition is finite producer evidence, not recovery authority (${readCondition}/${artifact})`, async () => {
   const Kernel = await import(new URL(artifact === "source" ? "../lib/locks.ts" : "../dist/lib/locks.js", import.meta.url).href);
   const Status = await import(new URL(artifact === "source" ? "../lib/status.ts" : "../dist/lib/status.js", import.meta.url).href);
   const cause = new Error("private-source-body-123:secret");
-  const message = readCondition.startsWith("post-read-") ? "Telegram runtime state changed during observation." : "Telegram runtime state identity changed before reading.";
+  const message = readCondition.startsWith("post-read-") || readCondition.startsWith("initial-") ? "Telegram runtime state changed during observation." : "Telegram runtime state identity changed before reading.";
   const original = new Kernel.TelegramRuntimeStateError("invalid", message, { readCondition, cause });
   const recorder = Status.createTelegramRuntimeEventRecorder({ getBotToken: () => "123:secret" });
   recorder.record("bus", original, { phase: "follower-readiness-refresh-refused", errorCode: "forged", stateReadCondition: "forged" });
@@ -633,6 +646,7 @@ for (const name of ["Telegram", "TeLeGrAm", "LeAdEr", "FoLlOwEr", "CuStOm"] as c
       { state: { busRole: "follower", followerRegistered: false }, suffix: "<warning>reconnecting</warning><warning> +2</warning>" },
       { state: { error: "transport failure" }, suffix: "<error>error</error><warning> +2</warning>" },
       { state: { pollingStopReason: "persistent-conflict" }, suffix: "<error>error</error>" },
+      { state: { pollingActive: false, pollingStopReason: "low-cursor-stop" }, suffix: "<error>error</error>" },
       { state: { paired: false }, suffix: "<warning>awaiting pairing</warning><warning> +2</warning>" },
       { state: { hasBotToken: false }, suffix: "<muted>not configured</muted><warning> +2</warning>" },
     ];
@@ -1658,7 +1672,7 @@ test("Bridge status lines include local bus diagnostics", () => {
         leaderProtocol: {
           protocolVersion: 1,
           runtimeBuild: "0.28.0",
-          capabilities: ["durable-follower-admission-v1"],
+          capabilities: ["durable-follower-admission-v3"],
         },
       },
       recentRuntimeEvents: [],
@@ -1669,7 +1683,7 @@ test("Bridge status lines include local bus diagnostics", () => {
   assert.equal(bus.registered, true);
   assert.equal(bus.name, "Boreal");
   assert.deepEqual(bus.target, { chat_id: 42, thread_id: 9 });
-  assert.deepEqual(bus.leader_protocol.capabilities, ["durable-follower-admission-v1"]);
+  assert.deepEqual(bus.leader_protocol.capabilities, ["durable-follower-admission-v3"]);
   assert.equal(bus.leader_endpoint, String.raw`\\.\pipe\pi-telegram-demo-bus`);
   assert.equal(bus.follower_endpoint, String.raw`\\.\pipe\pi-telegram-demo-follower`);
 });

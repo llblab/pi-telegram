@@ -2385,7 +2385,7 @@ test("Command helpers open compact confirmation and handle callbacks", async t =
     updateStatus() {}, dispatchNextQueuedTelegramTurn() {}, compact() {}, enqueueContinueTurn: async () => {},
     enqueueControlItem() {}, showStatus: async () => {}, openModelMenu: async () => {},
     openThinkingMenu: async () => {}, openQueueMenu: async () => {}, getAllowedUserId: () => 42,
-    persistAllowedUserId: async () => true, registerBotCommands: async () => {}, sendTextReply: async () => {},
+    registerBotCommands: async () => {}, sendTextReply: async () => {},
     confirmations: fixture.confirmations,
     sendInteractiveMessage: async (chatId, text, mode, markup, options) => {
       events.push(`${chatId}:${mode}:${text}`, JSON.stringify(markup.inline_keyboard), JSON.stringify(options));
@@ -2764,14 +2764,13 @@ test("Command handler target runtime binds command targets into command handling
       calls.push("name-dialog");
     },
     getAllowedUserId: () => 7,
-    persistAllowedUserId: async () => true,
     setMyCommands: async () => {},
     sendTextReply: async (_chatId, _replyToMessageId, text) => {
       calls.push(`reply:${text}`);
     },
   });
   assert.equal(
-    await handleCommand("start", { chat: { id: 7 }, message_id: 11 }, "ctx"),
+    await handleCommand("start", { chat: { id: 7, type: "private" }, message_id: 11, from: { id: 7 } }, "ctx"),
     true,
   );
   assert.equal(
@@ -3103,7 +3102,6 @@ function createFencedCommandTargetFixture() {
     openThinkingMenu: async () => { effects.push("thinking"); },
     openQueueMenu: async () => { effects.push("queue"); },
     getAllowedUserId: () => 7,
-    persistAllowedUserId: async () => assert.fail("An already paired command cannot pair again"),
     setMyCommands: async () => { effects.push("bot-sync"); },
     sendTextReply: async (chat, reply, _text, options) => {
       assert.deepEqual([chat, reply, options?.target?.threadId], [7, 11, 41]);
@@ -3392,7 +3390,7 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
     await withWorkspaceRestoreFixture(async w => {
       w.request.source.updateIds = [100];
       const f = createFencedCommandTargetFixture(), registration = createTelegramBusFollowerRegistrationState();
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
       registration.setRegistered(true, w.request.binding.target, { slot: "A", generation: "registration", leaderProtocol: protocol });
       const options = { path: `${w.path}.recipient.json`, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) }, journal = createTelegramUpdateJournalStore(options), key = createTelegramUpdateJournalBindingKey(options);
       let defaults = 0, prepares = 0, getters = 0, appends = 0, removals = 0, menus = 0, applications = 0, available = true, recipientAvailable = true, observingQuery = false;
@@ -3733,7 +3731,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
       };
       if (!heldMode) await releaseBinding();
       let initial = readFileSync(workspace.path, "utf8");
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: rootMode ? ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, "held-menu-aliases-v1"] : [TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] });
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: rootMode ? ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "live-thread-rebind-command-set-v1", TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, "held-menu-aliases-v1"] : [TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] });
       const registry = createTelegramBusFollowerRegistry();
       const registration = registry.register({ instanceId: "old", registrationGeneration: "registration", sessionId: "session", sessionGeneration: 1, pid: process.pid, processBirthId: `${process.pid}:follower`,
         profileKey: workspace.request.owner.profileKey, cwd: "/repo", slot: "A", target: workspace.request.target, protocol, connectedAtMs: Date.now() });
@@ -4798,7 +4796,7 @@ for (const mode of ["plain", "bootstrap-notice", "bootstrap-empty", "captured"] 
   });
 }
 
-for (const mode of ["source-before", "recipient-before", "owner-changed", "source-after-pair", "owner-after-pair", "report-refused", "report-lost",
+for (const mode of ["source-before", "recipient-before", "owner-changed", "report-refused", "report-lost",
   "report-recipient-loss", "context-replaced", "bootstrap-loss", "bootstrap-failed", "reply-loss", "sync-loss"] as const) {
   test(`Selected start fences semantic and detached uncertainty without warm replay (${mode})`, async () => {
     const f = createFencedCommandTargetFixture(), held = Promise.withResolvers<string | undefined>();
@@ -4828,10 +4826,8 @@ for (const mode of ["source-before", "recipient-before", "owner-changed", "sourc
     const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedStartCommand({ name: "start", args: "" }, [f.message], f.ctx, admission)!;
     if (mode === "owner-changed") owner = 8;
     const result = dispatch();
-    if (mode === "source-after-pair") sourceCurrent = false;
-    if (mode === "owner-after-pair") owner = 8;
     if (mode === "context-replaced") f.replaceContext();
-    if (["source-before", "recipient-before", "owner-changed", "source-after-pair", "owner-after-pair", "report-lost", "report-recipient-loss"].includes(mode))
+    if (["source-before", "recipient-before", "owner-changed", "report-lost", "report-recipient-loss"].includes(mode))
       await assert.rejects(result, /revoked|unavailable|lost/);
     else assert.equal(await result, mode !== "report-refused");
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -4841,7 +4837,7 @@ for (const mode of ["source-before", "recipient-before", "owner-changed", "sourc
     const effects = mode.startsWith("bootstrap") ? ["bootstrap", "bot-sync"] : mode === "reply-loss" ? ["bootstrap", "bot-sync", "reply"]
       : mode === "sync-loss" ? ["status", "bot-sync"] : [];
     assert.deepEqual(f.effects, effects);
-    assert.equal(reports, ["source-before", "recipient-before", "owner-changed", "source-after-pair", "owner-after-pair"].includes(mode) ? 0 : 1);
+    assert.equal(reports, ["source-before", "recipient-before", "owner-changed"].includes(mode) ? 0 : 1);
     if (!["source-before", "recipient-before", "owner-changed"].includes(mode)) assert.equal(await dispatch(), false);
     assert.equal(f.diagnostics.length, ["bootstrap-loss", "bootstrap-failed", "reply-loss", "sync-loss"].includes(mode) ? 1 : 0);
   });
@@ -4861,7 +4857,7 @@ test("Selected help refuses other command leaves, groups and unauthenticated pri
   assert.deepEqual(f.effects, []);
 });
 
-for (const mode of ["current", "captured", "source-before", "recipient-before", "owner-before", "source-after-pair", "owner-after-pair",
+for (const mode of ["current", "captured", "source-before", "recipient-before", "owner-before",
   "report-refused", "report-lost", "report-recipient-loss", "context-replaced"] as const) {
   test(`Selected help completes only authenticated semantics and never runs start bootstrap (${mode})`, async () => {
     const f = createFencedCommandTargetFixture();
@@ -4892,32 +4888,16 @@ for (const mode of ["current", "captured", "source-before", "recipient-before", 
       admission.reportCompleted = () => assert.fail("No replaced completion");
     }
     const result = dispatch();
-    if (mode === "source-after-pair") sourceCurrent = false;
-    if (mode === "owner-after-pair") owner = undefined;
     if (mode === "context-replaced") f.replaceContext();
-    if (["source-before", "recipient-before", "owner-before", "source-after-pair", "owner-after-pair", "report-lost", "report-recipient-loss"].includes(mode))
+    if (["source-before", "recipient-before", "owner-before", "report-lost", "report-recipient-loss"].includes(mode))
       await assert.rejects(result, /revoked|unavailable|lost/);
     else assert.equal(await result, mode !== "report-refused");
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(reports, ["source-before", "recipient-before", "owner-before", "source-after-pair", "owner-after-pair"].includes(mode) ? 0 : 1);
+    assert.equal(reports, ["source-before", "recipient-before", "owner-before"].includes(mode) ? 0 : 1);
     assert.deepEqual(f.effects, mode === "current" || mode === "captured" ? ["status", "bot-sync"] : []);
     if (!["source-before", "recipient-before", "owner-before"].includes(mode)) assert.equal(await dispatch(), false);
     assert.deepEqual(f.diagnostics, []);
   });
-}
-
-for (const command of ["start", "help"] as const) {
-test(`Selected ${command} cannot turn a drifting authenticated owner into cold pairing`, async () => {
-  const f = createFencedCommandTargetFixture();
-  let reads = 0, reports = 0;
-  f.deps.getAllowedUserId = () => ++reads === 4 ? undefined : 7;
-  const handler = createTelegramCommandHandlerTargetRuntime(f.deps);
-  const dispatch = handler[command === "start" ? "prepareSelectedStartCommand" : "prepareSelectedHelpCommand"]({ name: command, args: "" }, [f.message], f.ctx, {
-    assertSourceCurrent() {}, assertRecipientCurrent() {}, reportCompleted() { reports++; return true; },
-  })!;
-  await assert.rejects(dispatch(), /cannot acquire pairing authority/);
-  assert.equal(await dispatch(), false); assert.equal(reports, 0); assert.deepEqual(f.effects, []);
-});
 }
 
 for (const command of ["start", "help"] as const) {
@@ -5459,7 +5439,6 @@ test("Command runtime routes commands through runtime ports", async () => {
     message_thread_id: 123,
     from: { id: 7 },
   };
-  let allowedUserId: number | undefined;
   let contextActive = true;
   const deps = {
     hasAbortHandler: () => true,
@@ -5532,12 +5511,7 @@ test("Command runtime routes commands through runtime ports", async () => {
     openQueueMenu: async (nextMessage: typeof message) => {
       events.push(`queue:${nextMessage.chat.id}`);
     },
-    getAllowedUserId: () => allowedUserId,
-    persistAllowedUserId: async (userId: number) => {
-      events.push(`pair:${userId}`, "persist");
-      allowedUserId = userId;
-      return true;
-    },
+    getAllowedUserId: () => 7,
     registerBotCommands: async () => {
       events.push("register");
     },
@@ -5545,17 +5519,10 @@ test("Command runtime routes commands through runtime ports", async () => {
       events.push(`reply:${nextMessage.message_id}:${text}`);
     },
   };
-  for (const failedPublication of [true, false]) {
-    const blocked = createTelegramCommandHandler({ ...deps,
-      persistAllowedUserId: async () => {
-        if (failedPublication) throw new Error("pairing publication failed");
-        return false;
-      },
-    });
-    if (failedPublication) await assert.rejects(blocked("start", message, { idle: true }), /pairing publication failed/);
-    else assert.equal(await blocked("start", message, { idle: true }), true);
-    assert.deepEqual(events, [], "Rejected pairing must not schedule menu, status, or command synchronization");
-    assert.equal(allowedUserId, undefined);
+  for (const owner of [undefined, 8]) {
+    const blocked = createTelegramCommandHandler({ ...deps, getAllowedUserId: () => owner });
+    for (const name of ["start", "help"]) await blocked(name, message, { idle: true });
+    assert.deepEqual(events, [], "Private menus require the currently authorized sender");
   }
   const handleCommand = createTelegramCommandHandler(deps);
   assert.equal(await handleCommand("model", message, { idle: true }), true);
@@ -5573,13 +5540,9 @@ test("Command runtime routes commands through runtime ports", async () => {
   assert.equal(await handleCommand("model", message, { idle: true }), true);
   await Promise.resolve();
   assert.equal(events.length, eventCountBeforeStaleCommand);
-  assert.equal(allowedUserId, 7);
   assert.deepEqual(events, [
     "model:42",
     "thinking:42",
-    "pair:7",
-    "persist",
-    "status",
     "show:42",
     "register",
     "show:42",
@@ -5599,7 +5562,6 @@ test("Command runtime routes commands through runtime ports", async () => {
 test("Command admission advances polling while start-menu effects remain unsettled", async () => {
   const events: string[] = [];
   const persistedOffsets: number[] = [];
-  let allowedUserId: number | undefined;
   let finishMenu: (() => void) | undefined;
   let failRegistration: ((error: Error) => void) | undefined;
   const message = {
@@ -5637,12 +5599,7 @@ test("Command admission advances polling while start-menu effects remain unsettl
     openModelMenu: async () => {},
     openThinkingMenu: async () => {},
     openQueueMenu: async () => {},
-    getAllowedUserId: () => allowedUserId,
-    persistAllowedUserId: async (userId: number) => {
-      events.push(`pair:${userId}`, "persist");
-      allowedUserId = userId;
-      return true;
-    },
+    getAllowedUserId: () => undefined,
     registerBotCommands: async () => {
       events.push("register");
       await new Promise<void>((_resolve, reject) => {
@@ -5690,7 +5647,6 @@ test("Command admission advances polling while start-menu effects remain unsettl
     sleep: async () => {},
   });
 
-  assert.equal(allowedUserId, undefined);
   assert.equal(getUpdatesCalls, 2);
   assert.equal(config.lastUpdateId, 999);
   assert.equal(acceptedThroughUpdateId, 1);

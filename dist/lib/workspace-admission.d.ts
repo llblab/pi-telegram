@@ -165,6 +165,7 @@ export declare class TelegramWorkspaceAdmissionError extends Error {
     readonly code: "invalid-input" | "invalid-state" | "state-unavailable" | "authority-changed" | "admission-blocked" | "publication-unknown";
     constructor(code: TelegramWorkspaceAdmissionError["code"], message: string, options?: ErrorOptions);
 }
+export declare function readTelegramWorkspaceAllocationFence(ledger: Pick<TelegramWorkspaceAdmissionLedger, "read">, assertCurrent: () => void): TelegramWorkspaceDestructiveFence | undefined;
 type AdmissionPorts = Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission">;
 declare const admissionPhase: unique symbol;
 type AdmissionPhase = (run: (ports: AdmissionPorts) => void) => void | Promise<void>;
@@ -256,6 +257,9 @@ export interface TelegramWorkspaceAdmissionLedger {
     completeRetirementFence: (expected: TelegramWorkspaceRetirementFence) => boolean;
     completeThreadCleanupFence: TelegramWorkspaceAdmissionLedger["completeRetirementFence"];
 }
+/** The elected transport Worker shares its hosting module's issuer so same-generation leases stay process-local. */
+export declare function getTelegramWorkspaceAdmissionIssuer(): string;
+export declare function adoptTelegramWorkspaceAdmissionIssuer(issuer: unknown): void;
 export declare function resolveTelegramWorkspaceDestructiveFenceKind(fence: {
     destructiveKind?: TelegramWorkspaceDestructiveFenceKind;
 }): TelegramWorkspaceDestructiveFenceKind;

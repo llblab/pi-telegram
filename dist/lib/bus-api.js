@@ -573,8 +573,10 @@ export function createTelegramBusAwareApiRuntime(deps) {
                 return deps.directRuntime.setMyCommands(commands, options);
             if (options?.assertAuthority)
                 return Promise.reject(new TelegramApiAuthorityError(false));
+            const target = deps.getFollowerTarget?.();
+            const scope = target && target.threadId === undefined ? { type: "chat", chat_id: target.chatId } : undefined;
             return deps
-                .callFollowerApi("call", ["setMyCommands", { commands }])
+                .callFollowerApi("call", ["setMyCommands", { commands, ...(scope ? { scope } : {}) }])
                 .then(asBoolean);
         },
         sendChatAction(chatId, action, options) {

@@ -25,6 +25,10 @@ type PollingDigest = {
     updateId: number;
     sourceSha256: string;
 };
+type PollingAdmissionReceipt = {
+    nonExcludedUpdateIds: readonly number[];
+    addedUpdateIds?: readonly number[];
+};
 type DisjointCutover = ProbeScope & {
     revision: number;
     previous: PollingDigest[];
@@ -39,6 +43,7 @@ type PollingSnapshot = {
     pollingBatch?: PollingDigest[];
     emptyProbeStop?: TelegramPollingLowCursorStop;
 };
+export declare function pollingDigest(update: TelegramUpdate): PollingDigest;
 type MaybePromise<T> = T | Promise<T>;
 /**
  * Structural port for run-collapsing diagnostics: a repeated identical failure extends its run instead of logging
@@ -152,11 +157,10 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUp
     canStart?: (ctx: TContext) => boolean;
     /** Optional ephemeral pre-journal filter (e.g. RAM-only group background chatter); monotonic cursor still advances. */
     filterEphemeralUpdates?: (updates: readonly TUpdate[]) => readonly TUpdate[];
-    prepareUpdateBatch?: (updates: readonly TUpdate[]) => void;
+    /** A duplicate can be prepared for grouping, but cannot confer fresh first-contact authority. */
+    prepareUpdateBatch?: (updates: readonly TUpdate[], addedUpdateIds?: readonly number[]) => void;
     journal: {
-        appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, pollingBatch?: PollingDigest[], cutover?: DisjointCutover) => {
-            nonExcludedUpdateIds: readonly number[];
-        };
+        appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, pollingBatch?: PollingDigest[], cutover?: DisjointCutover) => PollingAdmissionReceipt;
         capturePollingAppend?: (current: () => boolean) => PollingBootstrap & {
             current: () => boolean;
             append: (updates: readonly TUpdate[], polling: {
@@ -165,9 +169,7 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUp
                 evidence?: PollingDigest[];
                 cutover?: DisjointCutover;
                 preventRetry: () => void;
-                prepare: (result: {
-                    nonExcludedUpdateIds: readonly number[];
-                }) => void;
+                prepare: (result: PollingAdmissionReceipt) => void;
             }) => Promise<void>;
         };
         getPollingSnapshot?: () => PollingSnapshot;
@@ -301,6 +303,10 @@ export interface TelegramFollowerRegistrationOptions {
 export declare class TelegramFollowerRegistrationCancelledError extends Error {
     constructor();
 }
+/** A compatible Classic Worker refused the demand probe before registration. */
+export declare class TelegramClassicOnlyError extends Error {
+    constructor();
+}
 /** A native pre-issuance deadline is not membership failure or takeover proof. */
 export declare class TelegramFollowerReadinessExpiredError extends Error {
     constructor();
@@ -362,6 +368,9 @@ export interface TelegramThreadCapabilityOrchestration<TContext, TOwner> {
 }
 export declare function createTelegramThreadCapabilityStateRuntime(): TelegramThreadCapabilityStateRuntime;
 export declare function createTelegramThreadCapabilityOrchestration<TContext, TOwner>(deps: TelegramThreadCapabilityOrchestrationDeps<TContext, TOwner>): TelegramThreadCapabilityOrchestration<TContext, TOwner>;
+export declare function getTelegramPrivateThreadCapability(bot: {
+    has_topics_enabled?: unknown;
+}): boolean | undefined;
 export declare function applyTelegramThreadCapability<TContext>(ctx: TContext, threadModeEnabled: boolean, phase: string, deps: TelegramThreadCapabilityRuntimeDeps<TContext>, isCurrent?: () => boolean): Promise<void>;
 export declare function createTelegramThreadAwarePollingPorts<TContext, TOwner>(deps: TelegramThreadAwarePollingDeps<TContext, TOwner>): TelegramThreadAwarePollingPorts<TContext, TOwner>;
 export declare function canProbeTelegramThreadCapability<TContext>(ctx: TContext, deps: Pick<TelegramThreadCapabilityRuntimeDeps<TContext>, "ownsLock" | "isFollowerRegistered">): boolean;

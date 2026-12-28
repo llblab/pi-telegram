@@ -223,6 +223,8 @@ export interface TelegramWorkspaceRestoreExecutor {
     leaderEpoch: string;
 }
 export interface TelegramWorkspaceRestoreAuthority {
+    /** Synchronous State entry only; never captured across Telegram I/O. */
+    stateLoan?: TelegramRuntimeStateTransaction;
     executor: TelegramWorkspaceRestoreExecutor;
     operatorUserId: number;
     /** Exact profile, transport, session, source and Workspace-admission authority. */
@@ -354,7 +356,9 @@ export interface TelegramWorkspaceRestore {
     }>["cleanup"], authority: TelegramWorkspaceRestoreAuthority): TelegramWorkspaceLiveRebindIntent | undefined;
     listTemporaryThreads(): TelegramTemporaryThreadEntry[];
     /** Caller holds admission for effectful use. Fresh exact read grants no adoption, routing, disposition or deletion. */
-    inspectTemporaryThreadTarget(expected: TelegramTemporaryThreadEntry, authority: TelegramWorkspaceRestoreAuthority): TelegramTemporaryThreadTargetObservation | undefined;
+    inspectTemporaryThreadTarget(expected: TelegramTemporaryThreadEntry | {
+        unboundThreadId: number;
+    }, authority: TelegramWorkspaceRestoreAuthority): TelegramTemporaryThreadTargetObservation | undefined;
     /** Read-only veto for an already-granted in-flight attempt; never another grant, disposable classification or deletion ACK. */
     isTemporaryThreadCleanupCurrent(expected: TelegramTemporaryThreadEntry, authority: TelegramWorkspaceRestoreAuthority & {
         sessionGeneration?: number;
@@ -492,6 +496,10 @@ export interface TelegramTopicTargetFile {
     pendingCleanups?: TelegramThreadCleanupIntent[];
     syncObservations?: TelegramTopicSyncObservation[];
 }
+/** Per-forward observation, never a cached binding grant. */
+export interface TelegramForwardedBindingCheck {
+    refusal?: "binding-missing" | "binding-mismatch" | "state-interrupted" | "state-invalid" | "state-unavailable";
+}
 export interface TelegramTopicTargetStore {
     load: () => Promise<void>;
     /** Discard process-local projections and reload owner-published state. */
@@ -508,19 +516,20 @@ export interface TelegramTopicTargetStore {
     isClassicPollingWorkspaceClear: (restore: TelegramWorkspaceRestore) => boolean;
     /** Optional caller fence supplements, never replaces, captured publication authority. */
     persist: (isCurrent?: () => boolean) => Promise<void>;
+    commitWorkspaceDisplayTitle: (binding: TelegramWorkspaceThreadBinding, title: string, isCurrent: () => boolean) => Promise<boolean>;
     invalidateTarget: (target: TelegramTarget, isCurrent: () => boolean, lastSyncError: string) => Promise<boolean>;
     /** Caller proves owner detachment; this does not assert Telegram Thread absence. */
     detachTargetOwner: (expected: TelegramTopicTargetRecord, isCurrent: () => boolean, options?: TelegramWorkspaceOwnerDetachOptions) => Promise<boolean>;
     /** Caller holds Workspace admission; publication uses this store's exact transport-owner fence. */
     workspaceRestore: (options: TelegramWorkspaceRestoreOptions) => TelegramWorkspaceRestore;
-    /** Read-only precondition under caller-owned admission; not registration or transport authority. */
+    /** Read-only under caller admission. A pending-registration fence permits bounded State entry only. */
     assertWorkspaceRestoreRegistration: (candidate: {
         target: TelegramTarget;
         bindingKey?: string;
         slot?: string;
-    }) => void;
+    }, assertPending?: () => void) => void | Promise<void>;
     /** Runs synchronous live publication under the same evidence transaction; caller retains authentication/admission. */
-    commitWorkspaceRestoreRegistration: (candidate: Parameters<TelegramTopicTargetStore["assertWorkspaceRestoreRegistration"]>[0], publish: () => void) => void;
+    commitWorkspaceRestoreRegistration: (candidate: Parameters<TelegramTopicTargetStore["assertWorkspaceRestoreRegistration"]>[0], publish: () => void, assertPending?: () => void) => void | Promise<void>;
     /** Read-only canonical observation; the callback must finish synchronously under the snapshot transaction. */
     withWorkspaceRestoreSnapshot: (expected: TelegramWorkspaceLiveRebindIntent, observe: (snapshot: Readonly<Pick<TelegramTopicTargetFile, "threads" | "workspaceBindings">>) => undefined) => void;
     /** The same Restore observation, yielding only on pre-entry contention for the captured State scope and owner. */
@@ -630,12 +639,8 @@ export interface TelegramTopicTargetStore {
     captureWorkspaceSlotOccupancy: (getExternalProtection: TelegramWorkspaceExternalProtectionCapture, options?: {
         expectedRetirement?: TelegramWorkspaceRetirementIntent;
     }) => TelegramWorkspaceSlotOccupancySnapshot;
-    resolvePublishedHandoffSource: (instanceId: string, leaderId: string) => {
-        kind: "polling";
-    } | ({
-        kind: "follower";
-    } & TelegramWorkspaceJournalSource) | undefined;
-    /** Read-only follower admission proof; call inside the journal lease, not as a cached readiness check. */
+    resolvePublishedHandoffSource: (instanceId: string) => TelegramWorkspaceJournalSource | undefined;
+    /** Fresh registered binding evidence. Journal admission must check inside its own lease. */
     hasPublishedFollowerBinding: (expected: {
         instanceId: string;
         profileKey: string;
@@ -643,7 +648,7 @@ export interface TelegramTopicTargetStore {
         cwd: string;
         target: TelegramTarget;
         slot: string;
-    }, requireJournalSource?: boolean) => boolean;
+    }, requireJournalSource?: boolean, observation?: TelegramForwardedBindingCheck | "publication") => boolean;
     hasWorkspaceBinding: (cwd: string, sessionId?: string) => boolean;
     setWorkspaceDisplayTitle: (expected: TelegramWorkspaceThreadBinding, title: string) => boolean;
     markWorkspaceBindingInactiveByTarget: (target: TelegramTarget, inactiveSinceMs?: number) => boolean;
@@ -823,18 +828,6 @@ export declare function createTelegramWorkspaceRestoreResolver(deps: {
     agentDir?: string;
 }): () => TelegramWorkspaceRestore | undefined;
 export declare function createTelegramTopicTargetStore(options: TelegramTopicTargetStoreOptions): TelegramTopicTargetStore;
-export interface TelegramPromoteFollowerBindingToLeaderDeps {
-    store: TelegramTopicTargetStore;
-    instanceId: string;
-    cwd?: string;
-    sessionId?: string;
-    telegramProfile?: string;
-    target?: TelegramTarget;
-    slot?: string;
-    threadName?: string;
-    nowMs?: number;
-}
-export declare function promoteTelegramFollowerBindingToLeader(deps: TelegramPromoteFollowerBindingToLeaderDeps): Promise<TelegramTopicTargetRecord | undefined>;
 export interface TelegramOwnTopicProvisionDeps {
     getAllowedUserId: () => number | undefined;
     instanceId: string;

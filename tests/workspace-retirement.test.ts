@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import fs, { writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, mkdir, realpath, rm, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
@@ -47,9 +48,9 @@ import {
   TelegramWorkspaceSlotUnavailableError,
 } from "../lib/workspace-slots.ts";
 import { resolveTelegramSessionJournalPath, resolveTelegramFollowerJournalPath, resolveTelegramSessionPollingJournalPath, resolveTelegramTempDir } from "../lib/paths.ts";
-import { createTelegramWorkspaceAdmissionLedger } from "../lib/workspace-admission.ts";
+import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey, TelegramWorkspaceAdmissionError } from "../lib/workspace-admission.ts";
 import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
-import { tryTelegramSqliteTransaction, TelegramFileTransactionBusyError } from "../lib/locks.ts";
+import { mutateTelegramRuntimeStateSection, tryTelegramSqliteTransaction, TelegramFileTransactionBusyError, TelegramRuntimeStateError } from "../lib/locks.ts";
 import {
   createTelegramUpdateJournalBotIdentity,
   createTelegramUpdateJournalBindingKey,
@@ -2063,6 +2064,59 @@ test("Slot release does not depend on Telegram cleanup or permit a second attemp
         await rm(dir, { recursive: true, force: true });
       }
     });
+  }
+});
+
+test("Slot preflight can finish one interrupted State observation, never replay allocation", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-slot-state-")), path = join(dir, "state.json");
+  const admission = createTelegramWorkspaceAdmissionLedger({ path, stateProfile: "work",
+    profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
+    owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` } });
+  let epoch = 1, publications = 0, allocations = 0;
+  const publish = () => mutateTelegramRuntimeStateSection(path, "work", "runtime",
+    () => ({ value: { revision: ++publications }, result: undefined }), { isCurrent: () => true });
+  const rotate = createTelegramWorkspaceSlotRotation({
+    store: createTelegramTopicTargetStore({ path: join(dir, "workspace.json") }), getAdmission: () => admission,
+    runExclusive: createTelegramWorkspaceOperationGate().runExclusive, getLeaderEpoch: () => epoch,
+    getExternalProtection: clearExternalProtection, recordEvent() {}, async deleteThread() { assert.fail(); },
+  });
+  const stat = fs.lstatSync;
+  let remaining = 0, replacing = false, loseOwner = false;
+  const lookup = t.mock.method(fs, "lstatSync", (file: fs.PathLike, options?: fs.StatOptions) => {
+    const result = stat(file, options);
+    if (file === path && !replacing && remaining > 0) {
+      remaining--; replacing = true;
+      try { publish(); if (loseOwner) epoch++; } finally { replacing = false; }
+    }
+    return result;
+  });
+  try {
+    publish();
+    syncBuiltinESMExports();
+    const interrupted = (error: unknown) => error instanceof TelegramWorkspaceAdmissionError &&
+      error.cause instanceof TelegramRuntimeStateError && error.cause.readCondition === "inode-mismatch";
+    remaining = 1;
+    assert.throws(admission.read, interrupted, "Ordinary reads stay strict");
+    remaining = 1;
+    assert.equal(await rotate(async () => ++allocations), 1);
+    assert.equal(remaining, 0);
+    remaining = 2;
+    await assert.rejects(rotate(async () => ++allocations), interrupted);
+    assert.equal(remaining, 0);
+    remaining = 1;
+    loseOwner = true;
+    await assert.rejects(rotate(async () => ++allocations), /lost leader authority/);
+    assert.equal(allocations, 1);
+    loseOwner = false;
+    await assert.rejects(rotate(async () => {
+      allocations++;
+      remaining = 1;
+      return admission.read();
+    }), interrupted);
+    assert.equal(allocations, 2, "An interruption inside the operation cannot authorize another attempt");
+  } finally {
+    lookup.mock.restore(); syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

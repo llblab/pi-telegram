@@ -63,6 +63,7 @@ export function assertTelegramApiCallAuthority(assertAuthority, requestIssued, e
         assertAuthority?.();
     }
     catch {
+        // Only an observed API failure is a cause; an expired caller is not a transport outcome.
         throw new TelegramApiAuthorityError(requestIssued, errorOptions);
     }
 }
@@ -870,12 +871,14 @@ function withTelegramTransportDiagnostics(error, details) {
     const transport = describeTelegramTransportError(error);
     return transport ? { ...details, transport } : details;
 }
-function createTelegramApiRequestIssuer(options) {
+function createTelegramApiRequestIssuer(options, statePhase) {
     const assertAuthority = options?.assertAuthority;
     const withRequestIssuance = options?.withRequestIssuance;
+    if (statePhase && (!withRequestIssuance || !assertAuthority))
+        throw new TelegramApiAuthorityError(false);
     let issuedRequest = false;
     const assertCurrent = (cause) => assertTelegramApiCallAuthority(assertAuthority, issuedRequest, cause === undefined ? undefined : { cause });
-    const issueRequest = (issue) => {
+    const issueRequest = async (issue) => {
         assertCurrent();
         const issueNow = () => {
             issuedRequest = true;
@@ -885,13 +888,32 @@ function createTelegramApiRequestIssuer(options) {
         if (!withRequestIssuance)
             return issueNow();
         let open = true, entered = false, issued;
+        const enter = () => {
+            if (!open || entered)
+                throw new TelegramApiAuthorityError(issuedRequest);
+            entered = true;
+            if (statePhase) {
+                // Recheck the original cursor and signal after waiting, immediately before native issuance.
+                options?.signal?.throwIfAborted();
+                assertCurrent();
+            }
+            return issued = issueNow();
+        };
         try {
-            const returned = withRequestIssuance(() => {
-                if (!open || entered)
+            if (statePhase) {
+                const waiting = statePhase(loan => {
+                    if (!options?.issueTemporaryDelete)
+                        enter();
+                    else if (loan)
+                        options.issueTemporaryDelete(loan, () => { enter(); });
+                }, options?.signal);
+                if (waiting)
+                    await waiting;
+                if (!issued)
                     throw new TelegramApiAuthorityError(issuedRequest);
-                entered = true;
-                return issued = issueNow();
-            });
+                return issued;
+            }
+            const returned = withRequestIssuance(enter);
             if (!issued || returned !== issued) {
                 void Promise.resolve(returned).catch(() => { });
                 throw new TelegramApiAuthorityError(issuedRequest);
@@ -908,8 +930,10 @@ function createTelegramApiRequestIssuer(options) {
     };
     return { issueRequest, assertCurrent };
 }
-async function callTelegramWithRetry(method, request, options) {
-    const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options);
+async function callTelegramWithRetry(method, request, options, statePhase) {
+    if (options?.issueTemporaryDelete && (method !== "deleteForumTopic" || !statePhase || options.maxAttempts !== 1))
+        throw new TelegramApiAuthorityError(false);
+    const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options, method === "getUpdates" || options?.issueTemporaryDelete ? statePhase : undefined);
     const retrySafe = options?.retrySafety === "safe" ||
         (options?.retrySafety !== "non-idempotent" &&
             isTelegramApiMethodRetrySafe(method));
@@ -1019,7 +1043,7 @@ function assertTelegramBotTokenConfigured(botToken) {
         throw new Error("Telegram bot token is not configured");
     return botToken;
 }
-export async function callTelegram(botToken, method, body, options) {
+export async function callTelegram(botToken, method, body, options, statePhase) {
     const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
     try {
         return await callTelegramWithRetry(method, async (family, issueRequest) => {
@@ -1030,7 +1054,7 @@ export async function callTelegram(botToken, method, body, options) {
                 body: encodedBody,
                 signal: options?.signal,
             }, family));
-        }, options);
+        }, options, statePhase);
     }
     catch (error) {
         attachTelegramApiRequestTarget(error, body);
@@ -1715,7 +1739,7 @@ export function createTelegramApiClient(getBotToken, options = {}) {
                 return await callTelegram(token, method, body, {
                     ...(isDraft ? { ...options, maxAttempts: 1 } : options),
                     ...retryWaitOptions,
-                });
+                }, transport?.runStateIssuance);
             }
             catch (error) {
                 if (draftKey && isRetryableTelegramApiError(error)) {

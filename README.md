@@ -59,7 +59,7 @@ Paste the bot token or accept the saved one. If you set a [token environment var
 /telegram-connect
 ```
 
-Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
+Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. Confirming takeover in a second Pi moves the connection there. The first Pi keeps its queued work but can no longer send Telegram replies. If delivery to the first Pi went unacknowledged, [takeover can repeat that input](./docs/multi-instance-bus.md#leader-hosted-transport-worker-planned). In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
 
 Resume with `pi -c` to return to a remembered Thread. In a connected instance, `/resume` switches to the destination session’s Thread. `/new`, `/fork` and `/reload` keep the active profile for file-backed sessions. For an unrelated new session, connect explicitly.
 
@@ -148,7 +148,7 @@ Enable the optional capabilities the bridge needs in the [@BotFather](https://t.
 | Callback routing | Route known callbacks to the owner extension and unknown callbacks back into Pi. | Companion extensions can build UI without polling Telegram themselves. |
 | Threaded Mode | Run one leader plus visible follower Pi instances through named private-chat threads. | One bot can host a local multi-instance Pi organism without hidden process spawning. |
 | Group & Guest Access | Opt in specific groups and allowlist users per profile with owner reply commands, working placeholders, UI Kit tap protection, dynamic safe-tool narrowing, and ephemeral RAM history. | Share one Pi session safely in group chats or Guest Mode without granting DM, shell, or admin authority. |
-| Reroute and restore | Send text, voice, files or albums from `All` or an unfamiliar Thread and choose a live session. | Reroute forwards the prompt to that session’s Thread. Restore brings the session to the current tab instead. |
+| Reroute and restore | Send text, voice, files or albums from `All` and choose a live session. | Reroute forwards the prompt to that session’s Thread. Restore brings the session to the current tab instead. |
 | Extension sections | Add menu sections, commands, status rows, settings, callbacks, and delivery helpers from companion extensions. | `pi-telegram` becomes a platform surface for other Pi extensions. |
 | Runtime diagnostics | Use `/telegram-status` to check the connection, polling and queue. | See which instance owns the work and whether it is running, waiting or retrying. |
 | Safety and ownership | Pair one owner, lock transport, scope targets, and reject fake terminal behavior. | Remote access remains explicit, bounded, and understandable. |
@@ -249,7 +249,7 @@ Answers use Telegram-native Rich Markdown, with clickable commands and links. In
 
 Ask Pi to send a generated report, patch or image back to Telegram. For example: “Export the results as a CSV and send me the file.” The agent uses `telegram_attach` for files and `telegram_message` for a separate message. In a Telegram turn, attachments go back to the chat or Thread where you asked.
 
-Send a file with a caption to tell Pi what to do with it. Telegram’s cloud download limit is 20 MB, even if you raise the local limit (50 MiB by default). Pi can still receive your message and the other files if one is too large, has an invalid ID or repeatedly fails to download. The attachment list tells Pi what went wrong, even without a caption. In Threaded Mode, update both the leader and followers for the same behavior.
+Send a file with a caption to tell Pi what to do with it. When you reroute a file or album from All, a caption such as `/queue` goes to Pi with the attachment instead of opening the queue menu. Telegram’s cloud download limit is 20 MB, even if you raise the local limit (50 MiB by default). Pi can still receive your message and the other files if one is too large, has an invalid ID or repeatedly fails to download. The attachment list tells Pi what went wrong, even without a caption. In Threaded Mode, update both the leader and followers for the same behavior.
 
 ### Voice And Media
 
@@ -283,7 +283,7 @@ Classic private DM mode is the base product mode. When Telegram private-chat Thr
 - Each connected instance gets a Telegram thread target.
 - Queued work for a live follower transfers through authenticated exact-journal handoff rather than replaying under the transport owner.
 - Reopening, resuming, or replacing the process for the same Pi session can restore a retained Thread; distinct sessions in one directory keep independent bindings and letter slots.
-- In an unfamiliar Thread, choose where to send the message or cancel it. Pending choices and accepted work protect routing tabs.
+- In an unfamiliar Thread, choose a live session even at first contact. Send plain text, a file or an album (one prompt), or use `/help`, `/model`, `/thinking`, `/queue`, `/settings` or `/name` without arguments. The menu or name dialog opens in the selected session’s Thread. Only plain text offers Cancel routing. The original stays in place. Routing never binds, renames or deletes the source Thread.
 - The bridge manages 26 `A`–`Z` slots per profile. An explicit new connection takes a free letter first. Only when all letters are occupied or reserved can it replace the oldest eligible nonleader assignment silent for **more than 24 seconds**. At exactly 24 seconds the assignment is still protected. Restore, automatic recovery and silence alone never trigger rotation. The new connection gets a fresh Thread, not the old queue. Pending prompts for the previous assignment are forfeited; already-running Pi work is not cancelled. Automatic Thread cleanup is optional and does not delay reuse. Update all instances sharing the bot together.
 - At capacity, reconnecting can reset a damaged session journal. Pending or retrying messages in that journal may be lost.
 - Eviction releases the slot locally and **can delete the old Telegram Thread and all its messages**. The new connection does not wait for Telegram to confirm cleanup. If the old tab remains, it is no longer connected and the bridge will not retry its deletion. Pi keeps running, with session history and project files intact. Reconnect explicitly for a fresh Thread. See [Demand-Driven Slot Rotation](./docs/multi-instance-bus.md#demand-driven-slot-rotation).

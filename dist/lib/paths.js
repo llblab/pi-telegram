@@ -48,8 +48,8 @@ export function requireTelegramStoragePathReference(path, expectedPath) {
     return path;
 }
 /** Telegram bridge configuration file (<agentDir>/telegram.json). */
-export function resolveTelegramConfigPath() {
-    return join(resolveAgentDir(), "telegram.json");
+export function resolveTelegramConfigPath(agentDir = resolveAgentDir()) {
+    return join(agentDir, "telegram.json");
 }
 /**
  * Resolve symlinks in the longest existing prefix of `path` and keep the missing suffix. Strict journal reads require

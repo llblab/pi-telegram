@@ -15,6 +15,7 @@ import {
   type TelegramBusSelectedMenuDeliveryObservation,
   type TelegramBusSelectedMenuTextEffect,
 } from "./bus.ts";
+import type { TelegramTarget } from "./target.ts";
 import type { TelegramAttachmentSource } from "./media.ts";
 import type { TelegramButtonPublicationObserver, TelegramButtonPublicationEditor } from "./outbound-buttons.ts";
 import type {
@@ -59,7 +60,8 @@ export interface TelegramBusAwareApiRuntimeDeps {
   getQuestionBotId?: () => number | undefined;
   ownsDirect: () => boolean;
   callFollowerApi: TelegramBusApiCall;
-  getDefaultTarget?: () => { chatId: number; threadId?: number } | undefined;
+  getDefaultTarget?: () => TelegramTarget | undefined;
+  getFollowerTarget?: () => TelegramTarget | undefined;
   captureDirectArtifactAuthority?: () => (() => boolean) | undefined;
   captureFollowerArtifactRegistration?: () => { incarnation: string; isCurrent: () => boolean } | undefined;
   getFollowerProtocol?: () => TelegramBusProtocolIdentity | undefined;
@@ -657,8 +659,10 @@ export function createTelegramBusAwareApiRuntime(
         return deps.directRuntime.setMyCommands(commands, options);
       if (options?.assertAuthority)
         return Promise.reject(new TelegramApiAuthorityError(false));
+      const target = deps.getFollowerTarget?.();
+      const scope = target && target.threadId === undefined ? { type: "chat", chat_id: target.chatId } : undefined;
       return deps
-        .callFollowerApi("call", ["setMyCommands", { commands }])
+        .callFollowerApi("call", ["setMyCommands", { commands, ...(scope ? { scope } : {}) }])
         .then(asBoolean);
     },
     sendChatAction(chatId, action, options) {

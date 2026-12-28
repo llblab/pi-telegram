@@ -77,20 +77,8 @@ export interface TelegramLeaderHealthRuntime {
     stop: () => void;
 }
 export interface TelegramManualThreadDisconnectDeps<TSyncState> {
-    instanceId: string;
-    getCurrentThreadRecord: () => {
-        target: TelegramTarget;
-        instanceId?: string;
-        profileKey?: string;
-        owner?: {
-            kind?: string;
-        };
-    } | undefined;
-    topicTargetStore: Pick<TelegramTopicTargetStore, "list" | "markStaleByTarget" | "persist" | "upsertPendingCleanup" | "removePendingCleanup">;
-    callApi: <TResponse>(method: string, body: Record<string, unknown>) => Promise<TResponse>;
-    getLeaderTarget: () => TelegramTarget | undefined;
+    getRegisteredTarget: () => TelegramTarget | undefined;
     getCurrentLeaderEpoch?: () => number | string | undefined;
-    clearLeaderTarget: () => void;
     disconnectFollowerThread?: () => Promise<boolean>;
     getSyncState: () => TSyncState;
     setSyncState: (state: TSyncState) => void;

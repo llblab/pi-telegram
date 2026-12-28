@@ -149,16 +149,20 @@ export function createTelegramLiveRebindCoordinator(input) {
             ? intent
             : undefined;
     };
-    const checkCanonical = (expected, waitForEntry = false) => {
+    const checkCanonical = (expected, entry = "immediate") => {
+        const waitForEntry = entry === "bounded";
         const { threadStore, restoreStore } = input;
         const bounded = threadStore.withBoundedWorkspaceRestoreSnapshot, read = restoreStore.listLiveRebindings;
         const proofCurrent = waitForEntry ? () => current() &&
             input.threadStore === threadStore && threadStore.withBoundedWorkspaceRestoreSnapshot === bounded &&
             input.restoreStore === restoreStore && restoreStore.listLiveRebindings === read : current;
-        if (!proofCurrent() || !isDeepStrictEqual(retained(), expected))
+        if (!proofCurrent())
             return false;
         let confirmed = false;
         const observe = snapshot => {
+            // Read the exact intent and its binding from the same State frame, not across a concurrent rename.
+            if (!isDeepStrictEqual(retained(), expected))
+                return;
             const owner = findRelocatedBindingOwner(snapshot, request)?.owner;
             confirmed =
                 proofCurrent() &&
@@ -167,7 +171,9 @@ export function createTelegramLiveRebindCoordinator(input) {
         };
         const waiting = waitForEntry
             ? bounded.call(threadStore, expected, observe, proofCurrent)
-            : threadStore.withWorkspaceRestoreSnapshot(expected, observe);
+            : entry === "state-held"
+                ? threadStore.withWorkspaceLiveRebindSnapshot(expected, observe)
+                : threadStore.withWorkspaceRestoreSnapshot(expected, observe);
         const finish = () => confirmed && proofCurrent();
         return waiting
             ? waiting.then(() => finish() && isDeepStrictEqual(retained(), expected) && proofCurrent())
@@ -233,7 +239,8 @@ export function createTelegramLiveRebindCoordinator(input) {
         catch {
             accepted = retained();
         }
-        return accepted?.inputRelease === "accepted" && canonical(accepted) ? accepted : undefined;
+        // A follower's final proof can wait for State entry; local continuation is synchronous.
+        return accepted?.inputRelease === "accepted" && (recipient.kind === "follower" || canonical(accepted)) ? accepted : undefined;
     };
     const releaseFollower = async (intent) => {
         if (!held || !peerReleaseIssued) {
@@ -244,7 +251,7 @@ export function createTelegramLiveRebindCoordinator(input) {
                 !("action" in observation) ||
                 observation.action !== "release")
                 return "unknown";
-            const proof = checkCanonical(intent, !!held);
+            const proof = checkCanonical(intent, "bounded");
             if (!(proof instanceof Promise ? await proof : proof))
                 return "unknown";
         }
@@ -258,16 +265,18 @@ export function createTelegramLiveRebindCoordinator(input) {
                 !isDeepStrictEqual(observation.sourceAck, preparedSource))
                 return "unknown";
             // The exact ACK is already validated. Only State entry may wait; neither the RPC nor donor settlement is repeated.
-            const proof = checkCanonical(intent, true);
+            const proof = checkCanonical(intent, "bounded");
             if (!(proof instanceof Promise ? await proof : proof))
                 return "unknown";
         }
         const accepted = acceptInput(intent);
         if (!accepted)
             return "unknown";
-        intent = accepted;
         donorSettlementAttempted = true;
-        if (preparation?.settleTransferred(() => canonical(intent)) !== "settled")
+        if (accepted.inputRelease === "accepted" && !await checkCanonical(accepted, "bounded"))
+            return "unknown";
+        // The polling donor verifies the exact intent inside its own State → journal transaction.
+        if (preparation?.settleTransferred(scope => checkCanonical(accepted, scope) === true) !== "settled")
             return "unknown";
         released = true;
         return "released";
@@ -425,7 +434,7 @@ export function createTelegramLiveRebindCoordinator(input) {
                         !("target" in observation) ||
                         !isDeepStrictEqual(observation.target, request.target) ||
                         observation.slot !== request.binding.slot ||
-                        !canonical(intent))
+                        !await checkCanonical(intent, "bounded"))
                         return "unknown";
                 }
                 if (!sourceSaved() || (preparation && !preparation.confirmSaved()))
@@ -440,7 +449,7 @@ export function createTelegramLiveRebindCoordinator(input) {
                             phase: "live-rebind-title",
                         });
                     }
-                    if (!current() || !canonical(intent))
+                    if (!current() || !await checkCanonical(intent, "bounded"))
                         return "unknown";
                 }
                 if (intent.phase === "rebound") {
@@ -594,6 +603,7 @@ function createTelegramLiveRebindRecipientInspection(context) {
                 (followerMode
                     ? request.owner.owner?.kind !== "manual-follower" ||
                         !follower?.registrationGeneration ||
+                        !follower.registrationIncarnation ||
                         !follower.profileKey ||
                         follower.profileKey !== request.owner.profileKey ||
                         follower.sessionId !== recipient.sessionId ||
@@ -621,6 +631,7 @@ function createTelegramLiveRebindRecipientInspection(context) {
                     peer?.run === peerRun &&
                     peer?.getJournalBindingKey === peerJournal &&
                     !!live &&
+                    live.registrationIncarnation === follower.registrationIncarnation &&
                     Bus.isSameTelegramBusFollowerRegistration(live, follower) &&
                     Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES.every((cap) => Bus.hasTelegramBusCapability(live.protocol, cap)) &&
                     !!live.target &&
@@ -817,7 +828,7 @@ function createTelegramLiveRebindRecipientInspection(context) {
             }, async () => sample());
             assertCanonical();
             // Admission release is an await too. Recollect for refusal only; the returned candidate retains no lease or issuance authority.
-            return cleanupMode && observation ? sample() : observation;
+            return cleanupMode && observation ? await sample() : observation;
         }
         catch (error) {
             try {
@@ -840,7 +851,12 @@ function createTelegramLiveRebindRecipientInspection(context) {
     };
 }
 function createTelegramLiveRebindSelectionPreparation(context) {
-    const { deps, classifyLocalLiveRebindCommand, links, continueLiveRebindInput, inspectLiveRebindRecipient, } = context;
+    const { deps, classifyLocalLiveRebindCommand, links, inspectLiveRebindRecipient, } = context;
+    const local = () => {
+        if (!("commandHandler" in links) || !deps.telegramQueueStore)
+            throw new Error("Local Pi rebind ports unavailable.");
+        return { ...links, queue: deps.telegramQueueStore };
+    };
     const prepareLiveSelection = async (selection, selectedTarget, ctx) => {
         const target = { ...selectedTarget };
         const ports = deps.workspaceRestoreRecipient, threads = deps.threadStore, store = deps.getWorkspaceRestoreStore?.();
@@ -876,6 +892,10 @@ function createTelegramLiveRebindSelectionPreparation(context) {
         const follower = selectedFollower && structuredClone(selectedFollower);
         const liveFollower = ports.liveFollower, followerRun = liveFollower?.run, followerJournal = liveFollower?.getJournalBindingKey;
         const { choice } = selection;
+        if (!("commandHandler" in links) && (isLeader || choice.kind !== "prompt" || !follower || !deps.canUsePreDispatchRebind?.({
+            kind: "follower", instanceId: follower.instanceId, sessionId: binding.sessionId, generation: follower.registrationGeneration,
+        })))
+            return undefined;
         const heldSelected = !isLeader && choice.kind !== "prompt"
             ? { name: choice.command.name, target: { ...target } }
             : undefined;
@@ -983,6 +1003,7 @@ function createTelegramLiveRebindSelectionPreparation(context) {
                     return false;
             }
             return (!!live &&
+                live.registrationIncarnation === follower.registrationIncarnation &&
                 Bus.isSameTelegramBusFollowerRegistration(live, follower) &&
                 [
                     ...Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES,
@@ -1112,8 +1133,8 @@ function createTelegramLiveRebindSelectionPreparation(context) {
             }
         };
         const prepareName = (command) => (command.args.trim()
-            ? links.commandHandler.prepareSelectedNameCommand
-            : links.commandHandler.prepareSelectedNameDialogCommand)(command, retargetedOriginal(), ctx, {
+            ? local().commandHandler.prepareSelectedNameCommand
+            : local().commandHandler.prepareSelectedNameDialogCommand)(command, retargetedOriginal(), ctx, {
             assertSourceCurrent() {
                 // Owner awaits may outlive chooser admission, but never the exact held original or its worker fence.
                 if (!releaseSelectedSource ||
@@ -1133,8 +1154,8 @@ function createTelegramLiveRebindSelectionPreparation(context) {
         const captureConfirmationRecipient = deps.captureThreadNameRecipientAuthority;
         let confirmationRecipient;
         const prepareConfirmation = (command) => (command.name === "new"
-            ? links.commandHandler.prepareSelectedNewCommand
-            : links.commandHandler.prepareSelectedCompactCommand)(command, retargetedOriginal(), ctx, {
+            ? local().commandHandler.prepareSelectedNewCommand
+            : local().commandHandler.prepareSelectedCompactCommand)(command, retargetedOriginal(), ctx, {
             assertSourceCurrent() {
                 if (!releaseSelectedSource ||
                     !recipientLifetime() ||
@@ -1156,13 +1177,13 @@ function createTelegramLiveRebindSelectionPreparation(context) {
                 return undefined;
             switch (choice.kind) {
                 case "menu":
-                    return links.commandHandler.prepareSelectedMenuCommand(choice.command, retargetedOriginal(), ctx, selectedPorts("menu"));
+                    return local().commandHandler.prepareSelectedMenuCommand(choice.command, retargetedOriginal(), ctx, selectedPorts("menu"));
                 case "abort":
                 case "next":
                 case "stop":
-                    return links.commandHandler.prepareSelectedCommand(choice.command, retargetedOriginal(), ctx, selectedPorts(choice.kind));
+                    return local().commandHandler.prepareSelectedCommand(choice.command, retargetedOriginal(), ctx, selectedPorts(choice.kind));
                 case "help": {
-                    const prepare = choice.command.name === "start" ? links.commandHandler.prepareSelectedStartCommand : links.commandHandler.prepareSelectedHelpCommand;
+                    const prepare = choice.command.name === "start" ? local().commandHandler.prepareSelectedStartCommand : local().commandHandler.prepareSelectedHelpCommand;
                     return prepare(choice.command, retargetedOriginal(), ctx, selectedPorts("help/start"));
                 }
                 case "name": return prepareName(choice.command);
@@ -1210,7 +1231,7 @@ function createTelegramLiveRebindSelectionPreparation(context) {
             extensionRegistrationCurrent = prepared.assertRegistrationCurrent;
             selection.extensionKind = prepared.plan.kind;
             if (prepared.plan.kind === "command-only") {
-                completeCommand = links.commandHandler.prepareSelectedExtensionCommand(prepared, retargetedOriginal(), ctx, {
+                completeCommand = local().commandHandler.prepareSelectedExtensionCommand(prepared, retargetedOriginal(), ctx, {
                     assertSourceCurrent: assertExtensionSource,
                     assertRecipientCurrent: assertExtensionRecipient,
                     reportCompleted: reportSelectedCompleted,
@@ -1224,7 +1245,7 @@ function createTelegramLiveRebindSelectionPreparation(context) {
                 let admittedTurn;
                 generated = {
                     async continue(messages, isCurrent) {
-                        await continueLiveRebindInput(messages, ctx, target, isCurrent, {
+                        await local().continueLiveRebindInput(messages, ctx, target, isCurrent, {
                             prompt: plan.prompt,
                             assertRegistrationCurrent: prepared.assertRegistrationCurrent,
                             onQueued(turn) {
@@ -1240,7 +1261,7 @@ function createTelegramLiveRebindSelectionPreparation(context) {
                             prepared.assertRegistrationCurrent();
                             assertRecipientCurrent();
                             const receipt = admittedTurn.admissionReceipts?.[0];
-                            const matches = deps.telegramQueueStore
+                            const matches = local().queue
                                 .getQueuedItems()
                                 .filter((item) => item.kind === "prompt" &&
                                 item.admissionReceipts?.some((value) => isDeepStrictEqual(value, receipt)));
@@ -1382,18 +1403,17 @@ function createTelegramLiveRebindSelectionPreparation(context) {
                                     sessionId: recipient.sessionId,
                                     generation: recipient.generation,
                                 }))
-                                threads.withWorkspaceRestoreSnapshot(intent, (snapshot) => {
+                                await threads.withBoundedWorkspaceRestoreSnapshot(intent, (snapshot) => {
                                     if (!action.isCurrent() || !getRecipient(snapshot))
                                         return;
                                     const row = snapshot.workspaceBindings?.find((value) => value.bindingKey === binding.bindingKey);
                                     const live = ports.followerRegistry.get(recipient.instanceId);
-                                    if (live && row && isDeepStrictEqual(row.target, target))
-                                        ports.followerRegistry.register({
-                                            ...live,
-                                            target: { ...target },
-                                            connectedAtMs: live.connectedAtMs,
-                                        });
-                                });
+                                    if (live && row && isDeepStrictEqual(row.target, target) && !isDeepStrictEqual(live.target, target)) {
+                                        // Only this operation's own canonical publication may replace its captured registration.
+                                        const applied = ports.followerRegistry.register({ ...live, target: { ...target } }, live.lastHeartbeatMs);
+                                        follower.registrationIncarnation = applied.registrationIncarnation;
+                                    }
+                                }, action.isCurrent);
                         }
                         return observation;
                     },
@@ -1488,7 +1508,7 @@ function createTelegramLiveRebindSelectionPreparation(context) {
                                     },
                                 }
                                 : {
-                                    continue: (messages, isCurrent) => continueLiveRebindInput(messages, ctx, target, isCurrent),
+                                    continue: (messages, isCurrent) => local().continueLiveRebindInput(messages, ctx, target, isCurrent),
                                 }),
                 }
                 : undefined,
@@ -1518,7 +1538,7 @@ function createTelegramLiveRebindSelectionPreparation(context) {
                         return "protected";
                     source = selected[0].source;
                     if (isLeader && queuedCommand) {
-                        selectedQueue = links.commandHandler.prepareSelectedQueueCommand(queuedCommand, selection.messages, ctx, {
+                        selectedQueue = local().commandHandler.prepareSelectedQueueCommand(queuedCommand, selection.messages, ctx, {
                             target,
                             assertSourceCurrent() {
                                 if (!queueCurrent?.() || !current())
@@ -1540,15 +1560,14 @@ function createTelegramLiveRebindSelectionPreparation(context) {
     };
 }
 export function createTelegramLiveRebindRuntime(deps, links) {
-    const { continueLiveRebindInput, expandPromptTemplateCommand, pendingUnboundReroutes, restoreSettlementTasks, } = links;
+    const { pendingUnboundReroutes, restoreSettlementTasks, } = links;
     const classifyStagedMenu = (action) => {
-        switch (action.kind) {
-            case "model":
-            case "thinking":
-            case "queue": return "menu";
-            case "settings": return deps.openSettingsMenu ? "menu" : undefined;
-            case "help": return "help";
-        }
+        if (action.kind === "help")
+            return "help";
+        if (action.kind === "settings" && !deps.openSettingsMenu)
+            return;
+        if (Commands.getTelegramSelectedMenuName(action))
+            return "menu";
     };
     const classifyLocalLiveRebindCommand = (command) => {
         if (!command)
@@ -1578,7 +1597,9 @@ export function createTelegramLiveRebindRuntime(deps, links) {
                 if (extension)
                     return extension.selected ? { kind: "extension", command } : undefined;
                 try {
-                    const expanded = expandPromptTemplateCommand(command.name, command.args);
+                    if (!("expandPromptTemplateCommand" in links))
+                        return undefined;
+                    const expanded = links.expandPromptTemplateCommand(command.name, command.args);
                     return expanded === undefined ? undefined
                         : { kind: "template", command, expandedSha256: createHash("sha256").update(expanded).digest("hex") };
                 }
@@ -1619,7 +1640,6 @@ export function createTelegramLiveRebindRuntime(deps, links) {
         deps,
         classifyLocalLiveRebindCommand,
         links,
-        continueLiveRebindInput,
         inspectLiveRebindRecipient,
     });
     const observeLiveRebindLeaderWork = (intent, ctx) => inspectLiveRebindRecipient(intent, ctx, "work");

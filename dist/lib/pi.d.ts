@@ -69,6 +69,10 @@ export interface PiExtensionApiRuntimePorts {
     captureCommandProvider?(): Readonly<PiCommandProviderCapture>;
 }
 export declare function createExtensionApiRuntimePorts(api: Pick<ExtensionAPI, "sendUserMessage" | "exec" | "getCommands" | "getThinkingLevel" | "setThinkingLevel" | "getActiveTools" | "setActiveTools" | "setModel" | "registerCommand">, commandProvider?: true): PiExtensionApiRuntimePorts;
+export declare function parsePromptFrontmatter(source: string): {
+    frontmatter: Record<string, unknown>;
+    body: string;
+};
 type PiSettingsManagerFactory = {
     create: (cwd: string) => unknown | PromiseLike<unknown>;
 };

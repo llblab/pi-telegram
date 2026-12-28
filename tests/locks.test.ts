@@ -199,6 +199,10 @@ test(`Runtime opened-file refusal retains its first finite condition (${artifact
       const { default: defaultFs, ...namedFs } = fs;
       mock.module("node:fs", { defaultExport: { ...defaultFs }, namedExports: { ...namedFs,
         lstatSync(...args) {
+          if (args[0] === path && fault === "missing-path") {
+            fault = undefined;
+            throw Object.assign(new Error("Path gone"), { code: "ENOENT" });
+          }
           const actual = fs.lstatSync(...args);
           if (args[0] === path && fault === "native-rename") {
             fault = undefined; publishing = true;
@@ -208,6 +212,11 @@ test(`Runtime opened-file refusal retains its first finite condition (${artifact
           return actual;
         },
         fstatSync(...args) {
+          if (fault === "detached") {
+            fault = undefined; publishing = true;
+            try { Kernel.mutateTelegramRuntimeStateSection(path, "default", "runtime", () => ({ value: { boundary: "detached" }, result: true }), { isCurrent: () => true }); }
+            finally { publishing = false; }
+          }
           lastFd = args[0];
           const actual = fs.fstatSync(...args), selected = fault;
           if (!selected) return actual;
@@ -216,7 +225,8 @@ test(`Runtime opened-file refusal retains its first finite condition (${artifact
             if (selected === "first" && key !== "dev") throw new Error("Later checks ran after the first refusal");
             if ((selected === "device" || selected === "first") && key === "dev") return target.dev === 0 ? 1 : 0;
             if (selected === "inode" && key === "ino") return target.ino === 0 ? 1 : 0;
-            if (selected === "links" && key === "nlink") return 0;
+            if (selected === "links" && key === "nlink") return 2;
+            if (selected === "detached-unproven" && key === "nlink") { fault = "missing-path"; return 0; }
             if (selected === "type" && key === "isFile") return () => false;
             if (selected === "mode" && key === "mode") return target.mode | 0o040;
             return Reflect.get(target, key);
@@ -231,9 +241,10 @@ test(`Runtime opened-file refusal retains its first finite condition (${artifact
       Kernel.mutateTelegramRuntimeStateSection(path, "default", "workspace", () => ({ value: { retained: true }, result: true }), { isCurrent: () => true });
       const cases = [
         ["device", "device-mismatch"], ["inode", "inode-mismatch"],
-        ["links", "opened-links"], ["type", "opened-type"],
+        ["links", "opened-links"], ["detached-unproven", "opened-links"], ["type", "opened-type"],
         ["mode", process.platform === "win32" ? undefined : "opened-mode"],
-        ["first", "device-mismatch"], ["native-rename", "inode-mismatch"],
+        ["first", "device-mismatch"], ...(process.platform === "win32" ? [] : [["detached", "opened-links"]]),
+        ["native-rename", "inode-mismatch"],
       ];
       for (const [selected, expected] of cases) {
         fault = selected; contentReads = 0; lastFd = undefined;
@@ -246,6 +257,7 @@ test(`Runtime opened-file refusal retains its first finite condition (${artifact
           assert.equal(original.code, "invalid");
           assert.equal(original.message, "Telegram runtime state identity changed before reading.");
           assert.equal(original.readCondition, expected);
+          if (expected === "opened-links") assert.equal(original.observedReplacement, selected === "detached");
           assert.equal(original.cause, undefined);
         }
         assert.equal(contentReads, expected === undefined ? 1 : 0, "The original reader never parses a rejected descriptor; publisher reads are separate");
@@ -861,6 +873,159 @@ test("Owned State publication only borrows a live transaction from its exact sto
     runTelegramRuntimeStatePhase((_path, run) => run(), path,
       loan => assert.throws(() => publish(loan), /loan/), () => true);
     assert.equal(calls, 1);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Worker refusal preserves only its terminal State observation across teardown", async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json");
+  try {
+    const result = await runNodeEval(`
+      import assert from "node:assert/strict";
+      import * as fs from "node:fs";
+      import { mock } from "node:test";
+      const path = ${JSON.stringify(path)}, profile = "default";
+      const { default: defaultFs, ...namedFs } = fs;
+      let fault, reads;
+      mock.module("node:fs", { defaultExport: { ...defaultFs }, namedExports: { ...namedFs,
+        lstatSync(file, ...args) {
+          if (file === path && fault === "io") throw new Error("private diagnostic");
+          const stat = fs.lstatSync(file, ...args);
+          if (file !== path || !fault?.startsWith("initial-") || args[0]?.bigint) return stat;
+          const mode = fault;
+          fault = undefined;
+          reads++;
+          if (mode === "initial-multiple") { stat.nlink = 2; return stat; }
+          if (mode !== "initial-same") {
+            // Return the detached inode as if lookup won the race but getattr followed rename.
+            const next = path + ".next";
+            let bytes = fs.readFileSync(path, "utf8");
+            if (mode === "initial-epoch") {
+              const state = JSON.parse(bytes);
+              state.profiles.default.transport.leaderEpoch = "successor";
+              bytes = JSON.stringify(state);
+            }
+            fs.writeFileSync(next, mode === "initial-damaged" ? "{" : bytes, { mode: 0o600 });
+            fs.renameSync(next, path);
+            if (mode === "initial-device") stat.dev = stat.dev ? 0 : 1;
+            if (mode === "initial-repeat") fault = mode;
+          }
+          stat.nlink = 0;
+          return stat;
+        },
+        fstatSync(...args) {
+          const stat = fs.fstatSync(...args);
+          if (fault === "interrupt" || fault === "once") {
+            if (fault === "once") fault = undefined;
+            reads++;
+            stat.ino = stat.ino ? 0 : 1;
+          }
+          return stat;
+        },
+      } });
+      const Kernel = await import(${JSON.stringify(new URL("../lib/locks.ts", import.meta.url).href)});
+      const owner = { pid: process.pid, instanceId: "owner", leaderEpoch: "epoch", runtimeGeneration: 1,
+        busSecret: "private secret", journalPath: ${JSON.stringify(join(temp.dir, "inbox.json"))} };
+      const publish = value => Kernel.mutateTelegramRuntimeStateSection(path, profile, "transport",
+        () => ({ value, result: true }), { isCurrent: () => true });
+      for (const [mode, reason, observations = 1, stateReadCondition] of [["stop"], ["once"], ["io", "state-unavailable"], ["invalid", "state-invalid"],
+        ["initial-once"], ["initial-epoch", "owner-mismatch", 2], ["initial-damaged", "state-invalid", 2], ["initial-repeat", "state-interrupted", 3, "initial-replaced"],
+        ["initial-multiple", "state-invalid"], ["initial-same", "state-interrupted", 1, "initial-unlinked"],
+        ["initial-device", "state-interrupted", 1, "initial-unlinked"], ["interrupt", "state-interrupted", 3, "inode-mismatch"],
+        ["endpoint", "transport-mismatch"], ["epoch", "owner-mismatch"], ["release", "owner-absent"],
+        ["replacement", "owner-replaced"], ["same-instance", "owner-mismatch"], ["other-journal", "owner-mismatch"]]) {
+        publish(owner);
+        let current = true;
+        const grant = await Kernel.claimTelegramElectedWorkerTransport({ path, profile, owner, endpoint: "private endpoint", isBootCurrent: () => current });
+        const saved = fs.readFileSync(path);
+        if (mode === "invalid") fs.writeFileSync(path, "{");
+        if (mode === "endpoint") publish({ ...owner, busSocketPath: "replacement" });
+        if (mode === "epoch") publish({ ...owner, leaderEpoch: "new", busSocketPath: "private endpoint" });
+        if (["replacement", "same-instance", "other-journal"].includes(mode)) publish({ ...owner, leaderEpoch: "new",
+          instanceId: mode === "same-instance" ? owner.instanceId : "successor",
+          journalPath: mode === "other-journal" ? owner.journalPath + ".other" : owner.journalPath });
+        if (mode === "release") publish(undefined);
+        current = mode !== "stop";
+        fault = mode; reads = 0;
+        assert.equal(grant.isCurrent(), mode === "once" || mode === "initial-once", mode);
+        if (mode === "stop") assert.throws(grant.assertCurrent, Kernel.TelegramElectedWorkerStopError);
+        if (mode.startsWith("initial-") || mode === "interrupt") assert.equal(reads, mode === "initial-repeat" || mode === "interrupt" ? 3 : 1, mode);
+        fault = undefined;
+        fs.writeFileSync(path, saved);
+        if (reason) assert.throws(() => grant.withOwnedTransport(() => assert.fail("sealed authority entered")), /authority changed/);
+        current = false;
+        assert.deepEqual(grant.seal(), !reason ? undefined : { reason, observations, ...(stateReadCondition && { stateReadCondition }) }, mode);
+      }
+      publish(owner);
+      for (const [mode, condition] of [["initial-once", "initial-replaced"], ["initial-same", "initial-unlinked"]]) {
+        const before = fs.readFileSync(path);
+        fault = mode;
+        assert.throws(() => Kernel.resetDamagedTelegramRuntimeState(path),
+          error => error instanceof Kernel.TelegramRuntimeStateError && error.readCondition === condition);
+        assert.ok(fs.readFileSync(path).equals(before), "An interrupted lookup cannot authorize damaged-State reset");
+      }
+    `, { nodeArgs: ["--experimental-test-module-mocks"] });
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+  } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+});
+
+test("Worker refresh preserves the endpoint; Workspace writes and post-drain renewal require exact transport identity", async () => {
+  const temp = createTempLockPath(), path = join(temp.dir, "state.json"), endpoint = join(temp.dir, "bus.sock");
+  const identity = { busSecret: "fixture", journalPath: join(temp.dir, "inbox.json") };
+  const owner = createTelegramLockRuntime({ statePath: path, instanceId: "owner",
+    busSecret: identity.busSecret, createJournalPath: () => identity.journalPath });
+  const publish = (patch: Record<string, unknown>) =>
+    mutateTelegramRuntimeStateSection(path, "default", "transport", current => ({
+      value: { ...(current as Record<string, unknown>), ...identity, busSocketPath: endpoint, ...patch }, result: true,
+    }), { isCurrent: () => true });
+  const drift = [{ journalPath: join(temp.dir, "other.json") }, { busSecret: "changed" },
+    { busSocketPath: join(temp.dir, "other.sock") }, { busSocketPath: undefined }];
+  try {
+    const election = owner.acquire({ cwd: "/repo" });
+    assert.ok(election.ok);
+    for (const patch of drift) {
+      publish({ busSocketPath: undefined });
+      const early = owner.captureFollowerRegistrationScope(election.lock, endpoint);
+      assert.equal(early(), true);
+      publish(patch);
+      assert.equal(owner.adoptOwnedEndpoint!(endpoint), false);
+      if (Object.hasOwn(patch, "busSocketPath") && patch.busSocketPath === undefined) {
+        assert.equal(early(), true);
+        publish({});
+        assert.equal(early(), true, "The original Worker may publish its exact endpoint");
+        publish(patch);
+      }
+      assert.equal(early(), false);
+      publish({});
+      assert.equal(early(), false, "Restoring the claim cannot revive a lost registration scope");
+    }
+    assert.equal(owner.publishStateSectionIfOwned!("workspace", () => ({ value: { hit: true }, result: true }), { isCurrent: () => true }).committed, false);
+    assert.equal(owner.adoptOwnedEndpoint!(endpoint), true);
+    assert.equal(owner.publishStateSectionIfOwned!("workspace", () => ({ value: { hit: true }, result: true }), { isCurrent: () => true }).committed, true);
+    assert.equal(owner.refresh({ cwd: "/repo" }), true);
+    assert.equal((readTelegramRuntimeState(path).profiles.default?.transport as { busSocketPath?: string } | undefined)?.busSocketPath, endpoint);
+    assert.equal(owner.publishStateSectionIfOwned!("workspace", () => ({ value: { hit: 2 }, result: true }), { isCurrent: () => true }).committed, true);
+    const claimed = owner.getState();
+    assert.equal(claimed.kind, "active-here");
+    const renew = owner.captureWorkerElectionRenewal?.();
+    assert.ok(renew);
+    for (const patch of drift) {
+      publish(patch);
+      if (patch.busSocketPath) assert.equal(owner.adoptOwnedEndpoint!(patch.busSocketPath), false);
+      assert.equal(owner.refresh({ cwd: "/repo" }), true);
+      assert.equal(owner.publishStateSectionIfOwned!("workspace", () => assert.fail("lost Worker endpoint"), { isCurrent: () => true }).committed, false);
+      const before = readTelegramRuntimeState(path);
+      assert.equal(await renew({ cwd: "/repo" }, claimed.lock, () => true), undefined);
+      assert.deepEqual(readTelegramRuntimeState(path), before);
+    }
+    publish({});
+    assert.equal(await renew({ cwd: "/repo" }, claimed.lock, () => false), undefined);
+    assert.equal(owner.getOwnedLeaderEpoch(), claimed.lock.leaderEpoch);
+    const fresh = await renew({ cwd: "/repo" }, claimed.lock, () => true);
+    assert.ok(fresh);
+    assert.notEqual(fresh.leaderEpoch, claimed.lock.leaderEpoch);
+    assert.equal(fresh.journalPath, claimed.lock.journalPath);
+    assert.equal(fresh.busSocketPath, undefined);
+    assert.equal(await renew({ cwd: "/repo" }, claimed.lock, () => true), undefined, "The old drain cannot spend a replacement's election");
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
@@ -3618,7 +3783,7 @@ test("Original readiness deadline is born before an existing transport drain", a
   const runtime = createTelegramLockedPollingRuntime({
     lock: createTelegramLockRuntime({ statePath, instanceId: "local", pid: 10, isProcessAlive: () => true }),
     hasBotToken: config.hasBotToken, captureConfigScope: config.captureConnectionScope, captureStorageScope: store.captureReadScope,
-    getSessionId: () => "session", readinessClock: () => now, ownershipCheckMs: 1, ownershipRefreshMs: 1,
+    getSessionId: () => "session", getLeaderEndpoint: () => "original.sock", readinessClock: () => now, ownershipCheckMs: 1, ownershipRefreshMs: 1,
     startPolling: async () => {}, stopPolling: async () => { if (hold) { draining = true; await gate; } }, updateStatus() {},
     registerFollowerWithOwner: async (_ctx, _owner, options) => { calls++; assert.ok(options?.readiness); assert.equal(options.readiness.remainingMs(), 0); return "readiness-expired" as const; },
   });
@@ -3627,10 +3792,13 @@ test("Original readiness deadline is born before an existing transport drain", a
     assert.equal((await runtime.start({ cwd: "/local" })).ok, true);
     hold = true;
     mutateTelegramRuntimeStateSection(statePath, "default", "transport", () => ({ value: {
-      pid: 99, cwd: "/leader", instanceId: "leader", leaderEpoch: "epoch", busSecret: "fixture", busSocketPath: "original.sock", runtimeGeneration: 1,
+      pid: 99, cwd: "/leader", instanceId: "leader", leaderEpoch: "epoch", busSecret: "fixture", journalPath: join(temp.dir, "inbox.json"), runtimeGeneration: 1,
     }, result: undefined }), { isCurrent: () => true });
     await waitForCondition(() => draining);
     pending = runtime.start({ cwd: "/recipient" }, { assertAuthority() {} });
+    mutateTelegramRuntimeStateSection(statePath, "default", "transport", current => ({
+      value: { ...(current as object), busSocketPath: "original.sock" }, result: undefined,
+    }), { isCurrent: () => true });
     now = 8100; release();
     const result = await pending;
     assert.equal(result.ok, false); assert.equal(result.canTakeover, false); assert.equal(calls, 1);
@@ -3824,7 +3992,8 @@ for (const proven of [false, true]) test(`Locked polling runtime takes over an u
         proofs.push(owner);
         return proven;
       },
-      startPolling: async () => {
+      startPolling: async (_ctx, _options, replacedUnresponsive) => {
+        assert.equal(replacedUnresponsive, true, "Only the proven owner can leave an occupied generation behind");
         starts += 1;
       },
       stopPolling: async () => undefined,
@@ -3925,7 +4094,8 @@ test("Locked polling runtime can force takeover of live polling owners", async (
     const runtime = createTelegramLockedPollingRuntime({
       lock,
       hasBotToken: () => true,
-      startPolling: async () => {
+      startPolling: async (_ctx, _options, replacedUnresponsive) => {
+        assert.equal(replacedUnresponsive, false, "Manual confirmation is not evidence of an unresponsive listener");
         events.push("start");
       },
       stopPolling: async () => {
@@ -5665,7 +5835,9 @@ test("Private file helpers publish owner-only contents and refuse unsafe or over
     assert.equal(readTelegramPrivateFile(path, 64), "{\"ok\":true}\n");
     const failure = (fn: () => unknown, expected: string) => assert.throws(fn, error => error instanceof TelegramPrivateFileError && error.failure === expected);
     failure(() => readTelegramPrivateFile(path, 4), "capacity");
-    rmSync(path); writeFileSync(path, "{}", { mode: 0o644 });
+    // A restrictive umask can turn a requested 0644 creation mode into a safe 0600 file.
+    chmodSync(path, 0o644);
+    assert.equal(statSync(path).mode & 0o777, 0o644);
     failure(() => readTelegramPrivateFile(path, 64), "unsafe");
     rmSync(path); symlinkSync(join(dir, "elsewhere"), path);
     failure(() => readTelegramPrivateFile(path, 64), "unsafe");

@@ -43,6 +43,7 @@ import {
 import {
   createTelegramWorkspaceAdmissionOperationId,
   isTelegramWorkspaceRetirementFence,
+  readTelegramWorkspaceAllocationFence,
   runWithTelegramWorkspaceAdmissionsAsync,
   settleTelegramWorkspaceFence,
   type TelegramWorkspaceAdmissionLedger,
@@ -2437,7 +2438,7 @@ export function createTelegramWorkspaceSlotRotation(
           );
         return input.store.listWorkspaceRetirementIntents().length > 0;
       });
-      const fence = admission.read().fence;
+      const fence = readTelegramWorkspaceAllocationFence(admission, assertCurrent);
       if (
         pending ||
         (fence &&

@@ -26,7 +26,7 @@ export declare function resolveAgentDir(input?: TelegramAgentDirResolutionInput)
  */
 export declare function requireTelegramStoragePathReference(path: string, expectedPath: string): string;
 /** Telegram bridge configuration file (<agentDir>/telegram.json). */
-export declare function resolveTelegramConfigPath(): string;
+export declare function resolveTelegramConfigPath(agentDir?: string): string;
 /** Telegram bridge temporary directory (<agentDir>/tmp/pi-telegram); releases before 0.52.0 used `tmp/telegram`. */
 export declare function resolveTelegramTempDir(agentDir?: string): string;
 /** Consolidated-root service artifacts (transaction guards, staging and IPC), never session custody. */

@@ -311,20 +311,18 @@ async function handleTelegramQueueMenuSkipSet(callbackQueryId, replyChatId, repl
     await deps.answerCallbackQuery(callbackQueryId);
 }
 export function createTelegramQueueMenuRuntime(deps) {
-    const sendQueueMenuMessage = createQueueMenuSendMessageAdapter(deps.sendInteractiveMessage);
     const editQueueMenuMessage = createQueueMenuEditMessageAdapter(deps.editInteractiveMessage);
     return {
-        openQueueMenu: (chatId, replyToMessageId, ctx, threadId, options) => {
+        async openQueueMenu(chatId, _replyToMessageId, ctx, threadId, options) {
             const delivery = createTelegramMenuDelivery({ chatId, threadId }, options, deps);
-            return createOpenQueueMenu({
-                getQueuedItems: deps.telegramQueueStore.getQueuedItems,
-                hasPendingDispatch: deps.hasPendingDispatch,
-                getModelMenuState: (chat, context) => deps.getModelMenuState(chat, context, threadId),
-                storeModelMenuState: delivery.storeModelMenuState,
-                sendInteractiveMessage: delivery.assertAuthority
-                    ? createQueueMenuSendMessageAdapter(delivery.sendInteractiveMessage)
-                    : sendQueueMenuMessage,
-            })(chatId, replyToMessageId, ctx);
+            const state = await deps.getModelMenuState(chatId, ctx, threadId);
+            const items = toTelegramQueueMenuItems(deps.telegramQueueStore.getQueuedItems(), deps.hasPendingDispatch?.());
+            const messageId = await delivery.sendInteractiveMessage(chatId, getTelegramQueueMenuListText(items), "html", buildTelegramQueueMenuReplyMarkup(items));
+            if (messageId === undefined)
+                return;
+            state.messageId = messageId;
+            state.mode = "queue";
+            await delivery.storeModelMenuState(state);
         },
         handleCallbackQuery: createQueueMenuCallbackHandler({
             hasPendingDispatch: deps.hasPendingDispatch,
@@ -337,19 +335,6 @@ export function createTelegramQueueMenuRuntime(deps) {
             updateStatus: deps.updateStatus,
             dismissGuestPlaceholder: deps.dismissGuestPlaceholder,
         }),
-    };
-}
-function createOpenQueueMenu(deps) {
-    return async (chatId, replyToMessageId, ctx) => {
-        const state = await deps.getModelMenuState(chatId, ctx);
-        const menuItems = toTelegramQueueMenuItems(deps.getQueuedItems(), deps.hasPendingDispatch?.());
-        const text = getTelegramQueueMenuListText(menuItems);
-        const messageId = await deps.sendInteractiveMessage(chatId, replyToMessageId, text, buildTelegramQueueMenuReplyMarkup(menuItems));
-        if (messageId === undefined)
-            return;
-        state.messageId = messageId;
-        state.mode = "queue";
-        deps.storeModelMenuState(state);
     };
 }
 function createQueueMenuCallbackHandler(deps) {
@@ -447,11 +432,6 @@ function applyQueuedTelegramPromptMenuFlags(chatId, replyToMessageId, ctx, deps,
     return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx, { chatId }) ||
         ((flags.lane === undefined || flags.lane === item.queueLane) &&
             (flags.skipped === undefined || flags.skipped === (item.reactionSuppressionEmoji !== undefined)));
-}
-function createQueueMenuSendMessageAdapter(sendInteractiveMessage) {
-    return (chatId, _replyToMessageId, text, replyMarkup) => {
-        return sendInteractiveMessage(chatId, text, "html", replyMarkup);
-    };
 }
 function createQueueMenuEditMessageAdapter(editInteractiveMessage) {
     return (chatId, messageId, text, replyMarkup) => {

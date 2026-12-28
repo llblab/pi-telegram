@@ -6,8 +6,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { isDeepStrictEqual, types } from "node:util";
-import { pairTelegramUserIfNeeded, TELEGRAM_DEFAULT_PROFILE_NAME, } from "./config.js";
-import { extractFirstTelegramMessageText, isTelegramForwardedMessage, stripCrossTabTelegramReplyContext, } from "./media.js";
+import { TELEGRAM_DEFAULT_PROFILE_NAME, } from "./config.js";
+import { extractFirstTelegramMessageText, isTelegramForwardedMessage, isTelegramReroutedMedia, stripCrossTabTelegramReplyContext, } from "./media.js";
 import { getExtensionContextSessionId, isPiStaleContextError } from "./pi.js";
 import { createTelegramControlItemBuilder, createTelegramControlQueueController, createTelegramQueueAdmissionReceipt, } from "./queue.js";
 import { escapeHtml } from "./rendering.js";
@@ -936,6 +936,14 @@ export function isTelegramReservedCommandName(commandName) {
     return (commandName === RETIRED_STATUS_COMMAND ||
         (commandName !== undefined && builtinActions.has(commandName)));
 }
+export function getTelegramSelectedMenuName(action) {
+    switch (action.kind) {
+        case "model":
+        case "thinking":
+        case "queue":
+        case "settings": return action.kind;
+    }
+}
 function isTelegramSessionBusy(ports) {
     return (!ports.isIdle() ||
         ports.hasPendingMessages() ||
@@ -944,7 +952,7 @@ function isTelegramSessionBusy(ports) {
         ports.hasQueuedTelegramItems() ||
         ports.isCompactionInProgress());
 }
-function canPairTelegramUserFromCommandMessage(message) {
+function isPrivateTelegramCommandMessage(message) {
     return message.chat.type === undefined || message.chat.type === "private";
 }
 export function getTelegramCommandMessageTarget(message) {
@@ -1129,9 +1137,10 @@ function formatTelegramCompactionFailure(error) {
     const sentence = /[.!?]$/u.test(message) ? message : `${message}.`;
     return `Compaction failed! ${sentence}`;
 }
-// Forwarded text belongs to the prompt, not to the operator's command surface.
+// Forwarded text and captions selected through a file chooser belong to the prompt.
 export function getTelegramOperatorCommandText(messages) {
-    return messages.some(isTelegramForwardedMessage) ? "" : extractFirstTelegramMessageText(messages);
+    return messages.some(message => isTelegramForwardedMessage(message) || isTelegramReroutedMedia(message))
+        ? "" : extractFirstTelegramMessageText(messages);
 }
 export function parseTelegramOperatorCommand(messages) {
     return parseTelegramCommand(getTelegramOperatorCommandText(messages));
@@ -1844,7 +1853,6 @@ export function createTelegramCommandHandlerTargetRuntime(deps) {
         getBotUsername: deps.getBotUsername,
         handleForumBootstrap: deps.handleForumBootstrap,
         getAllowedUserId: deps.getAllowedUserId,
-        persistAllowedUserId: deps.persistAllowedUserId,
         registerBotCommands: createTelegramBotCommandRegistrar({
             setMyCommands: deps.setMyCommands,
         }),
@@ -2447,7 +2455,7 @@ export function createTelegramCommandHandler(deps) {
         if (command.name !== name ||
             messages.length !== 1 ||
             !original ||
-            !canPairTelegramUserFromCommandMessage(original) ||
+            !isPrivateTelegramCommandMessage(original) ||
             original.from?.id === undefined ||
             original.from.is_bot)
             return undefined;
@@ -2465,12 +2473,7 @@ export function createTelegramCommandHandler(deps) {
             if (captured.getAllowedUserId() !== userId)
                 throw new Error(`Selected ${name} operator authority is unavailable.`);
         };
-        return issueSelectedOnce(assertSemanticCurrent, () => handleTelegramHelpCommand(name, message, ctx, {
-            ...captured,
-            persistAllowedUserId: async () => {
-                throw new Error(`Selected ${name} cannot acquire pairing authority.`);
-            },
-        }, { assertSemanticCurrent, assertRecipientCurrent, reportCompleted, beforeEffects }));
+        return issueSelectedOnce(assertSemanticCurrent, () => handleTelegramHelpCommand(name, message, ctx, captured, { assertSemanticCurrent, assertRecipientCurrent, reportCompleted, beforeEffects }));
     };
     const prepareSelectedConfirmation = (name) => (command, messages, ctx, admission) => {
         const original = messages[0], captured = { ...deps };
@@ -2762,7 +2765,7 @@ export function createTelegramCommandHandler(deps) {
             const action = buildTelegramCommandAction(command.name);
             if (messages.length !== 1 ||
                 !messages[0] ||
-                !["model", "thinking", "queue", "settings"].includes(action.kind) ||
+                !getTelegramSelectedMenuName(action) ||
                 (action.kind === "settings" && !deps.openSettingsMenu))
                 return undefined;
             const original = messages[0], name = command.name, args = command.args;
@@ -2903,21 +2906,12 @@ function scheduleTelegramCommandEffect(ctx, command, phase, deps, effect, assert
 async function handleTelegramHelpCommand(commandName, message, ctx, deps, admission) {
     const assertSemanticCurrent = admission?.assertSemanticCurrent ??
         (() => deps.assertExecutionCurrent?.(message));
-    admission?.assertSemanticCurrent();
-    if (message.from?.id !== undefined &&
-        canPairTelegramUserFromCommandMessage(message)) {
-        const allowed = await pairTelegramUserIfNeeded(message.from.id, {
-            allowedUserId: deps.getAllowedUserId(),
-            ctx: undefined,
-            persistAllowedUserId: deps.persistAllowedUserId,
-            updateStatus: () => deps.updateStatus(ctx),
-            assertExecutionCurrent: assertSemanticCurrent,
-        });
-        if (!allowed)
-            return false;
-    }
+    assertSemanticCurrent();
+    // Sender admission owns pairing; a menu command can only use an existing grant.
+    if (isPrivateTelegramCommandMessage(message) &&
+        (message.from?.id === undefined || message.from.is_bot || deps.getAllowedUserId() !== message.from.id))
+        return false;
     if (admission) {
-        assertSemanticCurrent();
         if (!admission.reportCompleted())
             return false;
         if (admission.beforeEffects)

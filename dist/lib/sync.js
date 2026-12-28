@@ -165,84 +165,14 @@ export function createTelegramManualThreadDisconnectHandler(deps) {
     };
     const operation = async () => {
         assertCurrent();
-        const currentRecord = deps.getCurrentThreadRecord();
-        let cleanupPending = false;
+        const target = deps.getRegisteredTarget();
         let followerThreadKept = false;
-        if (currentRecord?.target.threadId) {
-            const isManualFollower = currentRecord.owner?.kind === "manual-follower";
-            const leaderEpoch = deps.getCurrentLeaderEpoch?.();
-            const ownsLeader = deps.getCurrentLeaderEpoch
-                ? leaderEpoch !== undefined
-                : !isManualFollower;
-            if (isManualFollower && !ownsLeader) {
-                if (deps.disconnectFollowerThread) {
-                    const disconnected = await deps.disconnectFollowerThread();
-                    assertCurrent();
-                    // Without a live leader the Thread cannot be deleted; still stop locally and never claim deletion.
-                    followerThreadKept = !disconnected;
-                }
-            }
-            else {
-                const target = currentRecord.target;
-                const runtimeGeneration = currentRecord.instanceId ?? deps.instanceId;
-                const intent = {
-                    id: `cleanup:${deps.instanceId}:${runtimeGeneration}:${target.chatId}:${target.threadId}`,
-                    owner: isManualFollower ? "manual-follower" : "leader",
-                    instanceId: deps.instanceId,
-                    runtimeGeneration,
-                    ...(currentRecord.profileKey
-                        ? { profileKey: currentRecord.profileKey }
-                        : {}),
-                    target,
-                    requestedAtMs: (deps.getNowMs ?? Date.now)(),
-                };
-                const departingRecord = deps.topicTargetStore
-                    .list()
-                    .find((record) => record.instanceId === currentRecord.instanceId &&
-                    record.target.chatId === target.chatId &&
-                    record.target.threadId === target.threadId);
-                const isCleanupTargetProtected = createTelegramCleanupTargetProtection(deps.topicTargetStore, departingRecord);
-                deps.topicTargetStore.upsertPendingCleanup(intent);
-                await deps.topicTargetStore.persist();
-                assertCurrent();
-                const cleanupPlan = ThreadReconciler.planThreadReconciliation({
-                    nowMs: (deps.getNowMs ?? Date.now)(),
-                    currentLeaderEpoch: leaderEpoch,
-                    records: [],
-                    pendingCleanups: [intent],
-                });
-                const cleanup = await ThreadReconciler.applyThreadReconciliationPlan(cleanupPlan, {
-                    isCleanupTargetProtected,
-                    callApi(method, body) {
-                        assertCurrent();
-                        return deps.callApi(method, body);
-                    },
-                    markStaleByTarget(targetToMark, syncStatus, lastSyncError) {
-                        assertCurrent();
-                        return deps.topicTargetStore.markStaleByTarget(targetToMark, syncStatus, lastSyncError);
-                    },
-                    removeCleanupIntentById(id) {
-                        assertCurrent();
-                        return deps.topicTargetStore.removePendingCleanup(id);
-                    },
-                    persist() {
-                        assertCurrent();
-                        return deps.topicTargetStore.persist();
-                    },
-                    getCurrentLeaderEpoch: deps.getCurrentLeaderEpoch,
-                    recordRuntimeEvent: deps.recordRuntimeEvent,
-                });
-                assertCurrent();
-                if (cleanupPlan.actions.some((action) => isCleanupTargetProtected(action.target, action))) {
-                    return "Thread disconnect superseded by a new binding.";
-                }
-                cleanupPending = Boolean(cleanup.incompleteActions?.length);
-            }
-            const leaderTarget = deps.getLeaderTarget();
-            if (leaderTarget?.chatId === currentRecord.target.chatId &&
-                leaderTarget.threadId === currentRecord.target.threadId) {
-                deps.clearLeaderTarget();
-            }
+        if (target?.threadId) {
+            // The elected host is also a registered client. Only the Worker can reconcile
+            // its current Workspace without overwriting registrations made since connect.
+            assertCurrent();
+            followerThreadKept = !(await deps.disconnectFollowerThread?.());
+            assertCurrent();
             deps.setSyncState(markTelegramSyncSliceFresh(deps.getSyncState(), "target-bindings", {
                 nowMs: (deps.getNowMs ?? Date.now)(),
                 action: "manual-disconnect",
@@ -252,9 +182,7 @@ export function createTelegramManualThreadDisconnectHandler(deps) {
         const stopped = await deps.stopPolling();
         if (followerThreadKept)
             return "Telegram bridge disconnected. Thread kept: no live leader could delete it.";
-        return cleanupPending
-            ? `${stopped} Telegram thread cleanup remains pending for the next leader.`
-            : stopped;
+        return stopped;
     };
     return () => deps.runWorkspaceOperation({
         operationId: createTelegramWorkspaceAdmissionOperationId(),

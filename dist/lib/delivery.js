@@ -1713,10 +1713,17 @@ export function createTelegramDeliveryRuntime(deps) {
         return Promise.race([publish, terminated]);
     }
     const canAnswer = (entry, query, assertAuthority) => {
-        if (entry.phase !== "waiting" || query.from?.id !== entry.authority.operatorId ||
+        if (query.from?.id !== entry.authority.operatorId ||
             query.message?.chat?.id !== entry.handle.target.chatId ||
-            query.message?.message_thread_id !== entry.handle.target.threadId ||
-            query.message?.message_id !== entry.messageId || !questionCurrent(entry))
+            query.message?.message_thread_id !== entry.handle.target.threadId)
+            return false;
+        // Classic can receive a reserved tap before the send ACK. Keep the durable
+        // update retryable until we can compare the actual published message ID.
+        const messageId = query.message?.message_id;
+        if (entry.kind === "confirmation" && entry.phase === "opening" && entry.handle.target.threadId === undefined &&
+            messageId !== undefined && Number.isSafeInteger(messageId) && messageId > 0 && questionCurrent(entry))
+            throw new Error("Telegram confirmation publication is still pending.");
+        if (entry.phase !== "waiting" || messageId !== entry.messageId || !questionCurrent(entry))
             return false;
         assertAuthority?.();
         return entry.kind === "attachment" || !captureQuestionAuthority || questionCurrent(entry);

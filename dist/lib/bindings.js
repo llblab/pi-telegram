@@ -181,7 +181,7 @@ export function createTelegramQueueBindingRuntime(deps) {
     });
     const acquireActiveTurnProtection = (target) => {
         const ports = deps.followerTurnProtection;
-        if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target) || ports.ownsDirect())
+        if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target))
             return;
         const isRegistrationCurrent = ports.captureRegistrationAuthority(target);
         const ledger = ports.getLedger();

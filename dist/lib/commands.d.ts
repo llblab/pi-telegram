@@ -4,7 +4,7 @@
  * Owns Telegram slash-command normalization, bot command metadata, pi-side command registration, and command-initiated session replacement orchestration behind runtime ports
  */
 import type { TelegramActivityPublicationWork } from "./activity.ts";
-import { type TelegramConfigStore, type TelegramProfileAccessControls } from "./config.ts";
+import { type TelegramProfileAccessControls } from "./config.ts";
 import type * as Delivery from "./delivery.ts";
 import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
 import { type TelegramMediaMessage } from "./media.ts";
@@ -391,6 +391,7 @@ export type TelegramCommandAction = {
     commandName: "help" | "start";
     executionMode: "immediate";
 };
+export declare function getTelegramSelectedMenuName(action: TelegramCommandAction): "model" | "thinking" | "queue" | "settings" | undefined;
 export interface TelegramCommandActionDeps<TMessage, TContext> {
     handleStop: (message: TMessage, ctx: TContext) => Promise<void>;
     handleName: (message: TMessage, ctx: TContext, name: string) => Promise<void>;
@@ -622,7 +623,6 @@ export interface TelegramCommandRuntimeDeps<TMessage extends TelegramCommandRunt
         assertPublished(): void;
     }>;
     getAllowedUserId: () => number | undefined;
-    persistAllowedUserId: TelegramConfigStore["persistAllowedUserId"];
     registerBotCommands: (options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     getPromptTemplateCommands?: () => readonly TelegramPromptTemplateMenuCommand[];
     sendTextReply: (message: TMessage, text: string, options?: {

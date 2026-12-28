@@ -41,10 +41,8 @@ export function createTelegramMenuDelivery(target, options, deps, publication) {
         assertAuthority,
         sendInteractiveMessage: async (...args) => {
             assertCurrent();
-            const [chatId, text, mode, replyMarkup, sendOptions] = args;
-            const messageId = await sendInteractiveMessage(assertAuthority ? capturedTarget.chatId : chatId, text, mode, replyMarkup, assertAuthority
-                ? { ...sendOptions, target: { ...capturedTarget }, assertAuthority }
-                : sendOptions);
+            const [, text, mode, replyMarkup, sendOptions] = args;
+            const messageId = await sendInteractiveMessage(capturedTarget.chatId, text, mode, replyMarkup, { ...sendOptions, target: { ...capturedTarget }, ...(assertAuthority ? { assertAuthority } : {}) });
             requestIssued = true;
             const waiting = observePublished();
             if (waiting)

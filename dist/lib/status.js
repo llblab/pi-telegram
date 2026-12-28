@@ -4,7 +4,6 @@
  * Owns status summaries, redacted diagnostics, projection lifecycle and compact connection-failure copy
  * Excludes canonical state, transport admission and filesystem policy
  */
-import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
 /** UI copy is allowlisted; raw exception text belongs only in redacted diagnostics. */
 export function formatTelegramConnectionFailure(error) {
@@ -143,7 +142,7 @@ function getTelegramRecoveryErrorDetails(error) {
     }
     if (error instanceof Error && error.name === "TelegramRuntimeStateError" && "code" in error && error.code === "invalid" &&
         "readCondition" in error && typeof error.readCondition === "string" &&
-        ["device-mismatch", "inode-mismatch", "opened-links", "opened-type", "opened-mode",
+        ["initial-unlinked", "initial-replaced", "device-mismatch", "inode-mismatch", "opened-links", "opened-type", "opened-mode",
             "post-read-device-mismatch", "post-read-inode-mismatch", "post-read-size-mismatch", "post-read-mtime-mismatch", "post-read-ctime-mismatch"].includes(error.readCondition)) {
         details.errorCode = "invalid";
         details.stateReadCondition = error.readCondition;
@@ -231,13 +230,45 @@ function formatTelegramRuntimeEventCategory(event) {
         ? `${event.category}:${method}`
         : event.category;
 }
-// AX: this document contains only runtime metadata, not an authored body.
-// Load the YAML encoder on inspection, not on the bridge's cold startup path.
+// AX status has a closed shape: projected records, lists and scalar facts. Keep
+// ordinary labels plain, but never let a YAML 1.1 or 1.2 reader retype a string.
+function statusScalar(value) {
+    if (typeof value === "number" && !Number.isFinite(value))
+        return Number.isNaN(value) ? ".nan" : value < 0 ? "-.inf" : ".inf";
+    if (typeof value !== "string")
+        return String(value ?? null);
+    if (/^\d+\.\d+\.\d+$/u.test(value))
+        return value;
+    if (/^[\p{L}_/~]/u.test(value) && !/^(?:~|null|true|false|yes|no|y|n|on|off)$/i.test(value) &&
+        !/[\p{Cc}\p{Cs}\u2028\u2029\ufeff\ufffe\uffff]|\s#|:(?:\s|$)|\s$/u.test(value))
+        return value;
+    // JSON double quotes are valid YAML; additionally escape non-JSON line breaks and controls.
+    return JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029\ufeff\ufffe\uffff]/gu, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+}
 function statusYaml(document) {
-    const { stringify } = createRequire(import.meta.url)("yaml");
-    return stringify(document, {
-        compat: "yaml-1.1", aliasDuplicateObjects: false, blockQuote: false, lineWidth: 0,
-    }).trimEnd().split("\n");
+    const list = Array.isArray(document), lines = [];
+    for (const [key, value] of Object.entries(document)) {
+        if (value === undefined && !list)
+            continue;
+        // A diagnostic key may exceed YAML's 1024-character implicit-key limit.
+        const field = list ? "" : statusScalar(key), explicit = field.length > 1024;
+        if (explicit)
+            lines.push(`? ${field}`);
+        const label = list ? "-" : explicit ? ":" : `${field}:`;
+        if (value === null || typeof value !== "object") {
+            lines.push(`${label} ${statusScalar(value)}`);
+            continue;
+        }
+        const children = statusYaml(value);
+        if (!children.length)
+            lines.push(`${label} ${Array.isArray(value) ? "[]" : "{}"}`);
+        else {
+            if (!list)
+                lines.push(label);
+            children.forEach((line, i) => lines.push((list && i === 0 ? "- " : "  ") + line));
+        }
+    }
+    return lines;
 }
 function eventReport(events) {
     const counts = new Map();
@@ -304,9 +335,10 @@ export function createTelegramBridgeStatusRuntime(deps) {
             const activeToolExecutions = deps.getActiveToolExecutions();
             const compactionInProgress = deps.isCompactionInProgress();
             const localBus = deps.getLocalBus?.();
+            const polling = deps.getPollingState?.();
             return {
                 hasBotToken: config.botHasToken ?? Boolean(config.botToken),
-                pollingActive: deps.isPollingActive(),
+                pollingActive: deps.isPollingActive(polling),
                 paired: !!config.allowedUserId,
                 busRole: deps.getBusRole?.(),
                 followerRegistered: localBus?.followerRegistered,
@@ -327,11 +359,12 @@ export function createTelegramBridgeStatusRuntime(deps) {
                     queuedItems: queuedItemCount,
                 }),
                 queuedStatus: queuedItemCount > 0 ? ` +${queuedItemCount}` : "",
-                pollingStopReason: deps.getPollingState?.().stopReason,
+                pollingStopReason: polling?.stopReason,
                 error,
             };
         },
         getBridgeStatusLineState: () => {
+            const polling = deps.getPollingState?.();
             const config = deps.getConfig();
             const botThreadMode = deps.getBotThreadMode?.();
             const activeProfileName = deps.getActiveProfileName
@@ -353,8 +386,8 @@ export function createTelegramBridgeStatusRuntime(deps) {
                 instanceSlot: deps.getInstanceSlot?.(),
                 instanceThreadName: deps.getInstanceThreadName?.(),
                 lockState: deps.getRuntimeLockState?.(),
-                pollingActive: deps.isPollingActive(),
-                ...(deps.getPollingState ? { polling: deps.getPollingState() } : {}),
+                pollingActive: deps.isPollingActive(polling),
+                ...(polling ? { polling } : {}),
                 ...(deps.getInboundWorkerState
                     ? { inboundWorker: deps.getInboundWorkerState() }
                     : {}),
@@ -653,7 +686,7 @@ export function buildTelegramStatusBarText(theme, state) {
     const queued = state.queuedStatus ? theme.fg("warning", state.queuedStatus) : "";
     if (!state.hasBotToken)
         return `${label} ${theme.fg("muted", "not configured")}${queued}`;
-    if (state.pollingStopReason === "persistent-conflict" &&
+    if ((state.pollingStopReason === "persistent-conflict" || state.pollingStopReason === "low-cursor-stop") &&
         state.busRole !== "follower")
         return `${label} ${theme.fg("error", "error")}`;
     if (!state.paired)

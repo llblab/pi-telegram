@@ -416,7 +416,7 @@ test("Pi settings first use retains the installed SDK and source/compiled persis
   assert.match(result.stdout, /pi-native-settings-persistence-pass/);
 });
 
-test("Managed compiled entrypoint supplies loader-mapped settings without local host peers", { timeout: 30000 }, async () => {
+test("Managed compiled entrypoint supplies settings and prompt metadata without local dependencies", { timeout: 30000 }, async () => {
   const result = await runNodeEval(`
     import assert from "node:assert/strict";
     import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -435,7 +435,7 @@ test("Managed compiled entrypoint supplies loader-mapped settings without local 
       const adapter = await import(pathToFileURL(join(root, "lib/pi.js")).href);
       await assert.rejects(adapter.createSettingsManager(dir), { code: "ERR_MODULE_NOT_FOUND" });
       // Isolate the bootstrap port, not a second runtime: actual entrypoint, SDK boundary and adapter stay intact.
-      await writeFile(join(root, "lib/extension.js"), "export default (pi, settings) => { pi.settings = settings; };\\n");
+      await writeFile(join(root, "lib/extension.js"), "export default (pi, settings, parseFrontmatter) => Object.assign(pi, { settings, parseFrontmatter });\\n");
       const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
         "@earendil-works/pi-coding-agent": fileURLToPath(host),
         "@sinclair/typebox": fileURLToPath(import.meta.resolve("@sinclair/typebox")),
@@ -445,6 +445,15 @@ test("Managed compiled entrypoint supplies loader-mapped settings without local 
       extension(ports);
       assert.equal(typeof ports.settings, "function", "The installed entrypoint must supply the host factory");
       console.log("pi-managed-settings-ready");
+      assert.equal(typeof ports.parseFrontmatter, "function");
+      const { createTelegramPromptTemplateMenuGetter } = await import(pathToFileURL(join(root, "lib/prompt-templates.js")).href);
+      const path = join(dir, "check.md");
+      await writeFile(path, "---\\nemoji: 🔍\\ndescription: Check\\n---\\nPrivate");
+      const menu = createTelegramPromptTemplateMenuGetter({ parseFrontmatter: ports.parseFrontmatter,
+        getCommands: () => [{ name: "check", source: "prompt", sourceInfo: { path } }] });
+      assert.deepEqual(menu(), [{ command: "check", emoji: "🔍", description: "Check" }]);
+      const { buildTelegramRuntimeEventLines } = await import(pathToFileURL(join(root, "lib/status.js")).href);
+      assert.deepEqual(buildTelegramRuntimeEventLines([]), ["summary: {}", "recent: []"]);
       const first = await ports.settings(dir);
       first.setEnabledModels(["openai/managed-settings-probe"]);
       await first.flush();

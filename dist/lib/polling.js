@@ -4,7 +4,7 @@
  * Owns polling request builders, stop conditions, and the long-poll loop runtime for Telegram updates
  */
 import { createHash } from "node:crypto";
-function pollingDigest(update) {
+export function pollingDigest(update) {
     // Telegram may reorder JSON object keys on redelivery; array order remains material.
     const wire = JSON.stringify(update, (_, value) => value && typeof value === "object" && !Array.isArray(value)
         ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
@@ -170,12 +170,12 @@ export function createTelegramDurablePollingRuntimeAssembly(deps) {
                 if (included.has(update.update_id))
                     batch.push(update);
                 else if (batch.length > 0) {
-                    deps.prepareUpdateBatch(batch);
+                    deps.prepareUpdateBatch(batch, result.addedUpdateIds);
                     batch = [];
                 }
             }
             if (batch.length > 0)
-                deps.prepareUpdateBatch(batch);
+                deps.prepareUpdateBatch(batch, result.addedUpdateIds);
         }
         catch (error) {
             try {
@@ -489,6 +489,10 @@ export function createTelegramThreadTargetObservationBinding() {
 export class TelegramFollowerRegistrationCancelledError extends Error {
     constructor() { super("Telegram follower registration was cancelled or superseded."); this.name = "TelegramFollowerRegistrationCancelledError"; }
 }
+/** A compatible Classic Worker refused the demand probe before registration. */
+export class TelegramClassicOnlyError extends Error {
+    constructor() { super("Telegram Classic mode accepts only its elected host."); }
+}
 /** A native pre-issuance deadline is not membership failure or takeover proof. */
 export class TelegramFollowerReadinessExpiredError extends Error {
     constructor() { super("Telegram original connection readiness expired."); this.name = "TelegramFollowerReadinessExpiredError"; }
@@ -583,50 +587,35 @@ export function createTelegramThreadCapabilityOrchestration(deps) {
         }),
     };
 }
+export function getTelegramPrivateThreadCapability(bot) {
+    return typeof bot.has_topics_enabled === "boolean" ? bot.has_topics_enabled : undefined;
+}
 async function readTelegramThreadCapability(deps, isCurrent) {
     const bot = await deps.callApi("getMe", {});
     if (isCurrent())
         deps.observeGroupVisibility?.(bot.can_read_all_group_messages === true);
-    if (bot.has_topics_enabled === true)
-        return true;
-    if (bot.has_topics_enabled === false)
-        return false;
-    return undefined;
+    return getTelegramPrivateThreadCapability(bot);
 }
 async function probeTelegramStartupThreadCapability(deps, isCurrent = () => true) {
     if (!isCurrent())
         return;
     const threadModeEnabled = await readTelegramThreadCapability(deps, isCurrent);
+    if (!isCurrent() || threadModeEnabled === undefined)
+        return;
+    const mode = threadModeEnabled ? "enabled" : "disabled";
+    const phase = `startup-bot-topics-${mode}`;
+    deps.topicTargetStore.setBotState({
+        ...(threadModeEnabled ? deps.topicTargetStore.getBotState() : {}),
+        threadMode: mode,
+        updatedAtMs: (deps.getNowMs ?? Date.now)(),
+        lastReconcileAction: phase,
+    });
+    await deps.topicTargetStore.persist();
     if (!isCurrent())
         return;
-    const nowMs = (deps.getNowMs ?? Date.now)();
-    if (threadModeEnabled === false) {
-        deps.topicTargetStore.setBotState({
-            threadMode: "disabled",
-            updatedAtMs: nowMs,
-            lastReconcileAction: "startup-bot-topics-disabled",
-        });
-        await deps.topicTargetStore.persist();
-        if (!isCurrent())
-            return;
-        deps.recordEvent("bus", "Telegram Threaded Mode unavailable on startup", {
-            phase: "startup-bot-topics-disabled",
-        });
-        deps.setTopicModeUnavailable(true);
-        return threadModeEnabled;
-    }
-    if (threadModeEnabled === true) {
-        deps.topicTargetStore.setBotState({
-            ...deps.topicTargetStore.getBotState(),
-            threadMode: "enabled",
-            updatedAtMs: nowMs,
-            lastReconcileAction: "startup-bot-topics-enabled",
-        });
-        await deps.topicTargetStore.persist();
-        if (!isCurrent())
-            return;
-        deps.setTopicModeUnavailable(false);
-    }
+    if (!threadModeEnabled)
+        deps.recordEvent("bus", "Telegram Threaded Mode unavailable on startup", { phase });
+    deps.setTopicModeUnavailable(!threadModeEnabled);
     return threadModeEnabled;
 }
 function hasTelegramClassicRestoreFailure(state) {

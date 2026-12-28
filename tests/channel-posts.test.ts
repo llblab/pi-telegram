@@ -23,6 +23,7 @@ import {
   resolveTelegramChannelPostMediaKind,
   TelegramChannelPostJournalError,
   TelegramChannelPostValidationError,
+  verifyTelegramChannelPostMutation,
 } from "../lib/channel-posts.ts";
 import type { ExtensionAPI } from "../lib/pi.ts";
 import { resolveTelegramServiceJournalStorage, resolveTelegramTempDir } from "../lib/paths.ts";
@@ -140,7 +141,10 @@ test("Replacement publication helper does not resend after lost success or outco
     const successInput = {
       store, operationId: "success", channel: -1001 as const, markdown: "Post",
       async observeChannel() { return { id: -1001, type: "channel", title: "Channel" }; },
-      async send() { successfulSends += 1; return { messageId: 7, chat: { id: -1001, type: "channel" } }; },
+      async send(_channel: number | `@${string}`, _markdown: string, channelId: number) {
+        assert.equal(channelId, -1001);
+        successfulSends += 1; return { messageId: 7, chat: { id: -1001, type: "channel" } };
+      },
     };
     await publishTelegramChannelPost(successInput); // Caller loses this successful acknowledgement.
     const replacement = createTelegramChannelPostJournalStore({ path, profileName: "work", tokenSha256 });
@@ -225,6 +229,55 @@ test("Channel post journal fences exact edit and delete mutations", async () => 
     assert.equal(store.confirmDeleted({ operationId: "post", mutationId: "delete-1" }).confirmed, true);
     assert.equal(store.confirmDeleted({ operationId: "post", mutationId: "delete-1" }).confirmed, false);
     assert.equal(store.list()[0]?.state, "deleted");
+  });
+});
+
+test("Journal-confirmed channel mutations verify exact numeric target and retained content", async () => {
+  await withStore(async ({ store, now }) => {
+    store.prepare({ operationId: "post", channel: "@old_channel", markdown: "Old" });
+    now(110); store.beginPublication("post");
+    now(120); store.confirmPublished({ operationId: "post", channelId: -1001, messageId: 7 });
+    now(130); store.beginEdit({ operationId: "post", mutationId: "edit-1", markdown: "Edited **post**" });
+    const editRecord = store.get("post");
+    const edit = { kind: "editText" as const, operationId: "post", mutationId: "edit-1",
+      channelId: -1001, messageId: 7, text: "Edited <b>post</b>" };
+    assert.deepEqual(verifyTelegramChannelPostMutation(editRecord, edit),
+      { requestedChannel: "@old_channel", channelId: -1001, messageId: 7, text: "Edited <b>post</b>" });
+    assert.throws(() => verifyTelegramChannelPostMutation(editRecord, { ...edit, mutationId: "stale" }));
+    assert.throws(() => verifyTelegramChannelPostMutation(editRecord, { ...edit, channelId: -1002 }));
+    assert.throws(() => verifyTelegramChannelPostMutation(editRecord, { ...edit, messageId: 8 }));
+    assert.throws(() => verifyTelegramChannelPostMutation(editRecord, { ...edit, text: "Edited <b>other</b>" }));
+    assert.throws(() => verifyTelegramChannelPostMutation(editRecord,
+      { kind: "editCaption", operationId: "post", mutationId: "edit-1", channelId: -1001, messageId: 7, caption: "Edited <b>post</b>" }));
+    assert.throws(() => verifyTelegramChannelPostMutation(editRecord,
+      { kind: "delete", operationId: "post", mutationId: "edit-1", channelId: -1001, messageId: 7 }));
+
+    store.prepare({ operationId: "media", channel: -1001, markdown: "Old caption",
+      media: { kind: "photo", fileName: "cover.jpg", sizeBytes: 4, sha256: "b".repeat(64) } });
+    now(140); store.beginPublication("media");
+    now(150); store.confirmPublished({ operationId: "media", channelId: -1001, messageId: 8 });
+    now(160); store.beginEdit({ operationId: "media", mutationId: "caption-1", markdown: "New **caption**" });
+    const mediaRecord = store.get("media");
+    const caption = { kind: "editCaption" as const, operationId: "media", mutationId: "caption-1",
+      channelId: -1001, messageId: 8, caption: "New <b>caption</b>" };
+    assert.deepEqual(verifyTelegramChannelPostMutation(mediaRecord, caption),
+      { requestedChannel: -1001, channelId: -1001, messageId: 8, caption: "New <b>caption</b>" });
+    assert.throws(() => verifyTelegramChannelPostMutation(mediaRecord,
+      { kind: "editText", operationId: "media", mutationId: "caption-1", channelId: -1001, messageId: 8, text: "New <b>caption</b>" }));
+    assert.throws(() => verifyTelegramChannelPostMutation(mediaRecord, { ...caption, caption: "New <b>other</b>" }));
+
+    store.prepare({ operationId: "delete-post", channel: -1001, markdown: "Delete me" });
+    now(170); store.beginPublication("delete-post");
+    now(180); store.confirmPublished({ operationId: "delete-post", channelId: -1001, messageId: 9 });
+    now(190); store.beginDelete({ operationId: "delete-post", mutationId: "delete-1" });
+    const deleteRecord = store.get("delete-post");
+    const remove = { kind: "delete" as const, operationId: "delete-post", mutationId: "delete-1", channelId: -1001, messageId: 9 };
+    assert.deepEqual(verifyTelegramChannelPostMutation(deleteRecord, remove),
+      { requestedChannel: -1001, channelId: -1001, messageId: 9 });
+    assert.throws(() => verifyTelegramChannelPostMutation(deleteRecord, { ...remove, mutationId: "stale" }));
+    assert.throws(() => verifyTelegramChannelPostMutation(deleteRecord, { ...remove, messageId: 10 }));
+    assert.throws(() => verifyTelegramChannelPostMutation(deleteRecord,
+      { kind: "editText", operationId: "delete-post", mutationId: "delete-1", channelId: -1001, messageId: 9, text: "x" }));
   });
 });
 
@@ -342,6 +395,23 @@ test("Channel post journal binds one exact media intent to publication and retai
   });
 });
 
+test("Channel publication pins the observed numeric id instead of the requested @username", async () => {
+  await withStore(async ({ store }) => {
+    let pinned: number | undefined;
+    const record = await publishTelegramChannelPost({
+      store, operationId: "pinned", channel: "@public_channel", markdown: "Post",
+      async observeChannel() { return { id: -100123, type: "channel", username: "public_channel" }; },
+      async send(channel, _markdown, channelId) {
+        assert.equal(channel, "@public_channel");
+        pinned = channelId;
+        return { messageId: 9, chat: { id: -100123, type: "channel" } };
+      },
+    });
+    assert.equal(pinned, -100123);
+    assert.equal(record.state, "published");
+  });
+});
+
 test("Channel media inspection resolves supported kinds and binds content identity", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-channel-media-"));
   try {
@@ -406,7 +476,10 @@ test("Channel media publication does not resend after lost success or ambiguous 
     const successInput = {
       store, operationId: "media-success", channel: -1001 as const, markdown: "Cover", media,
       async observeChannel() { return { id: -1001, type: "channel" }; },
-      async send() { sends += 1; return { messageId: 8, chat: { id: -1001, type: "channel" } }; },
+      async send(_channel: number | `@${string}`, _markdown: string, channelId: number) {
+        assert.equal(channelId, -1001);
+        sends += 1; return { messageId: 8, chat: { id: -1001, type: "channel" } };
+      },
     };
     await publishTelegramChannelPost(successInput);
     const replacement = createTelegramChannelPostJournalStore({ path, profileName: "work", tokenSha256 });

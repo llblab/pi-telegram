@@ -1812,6 +1812,70 @@ for (const mode of ["synchronous", "deferred", "duplicate"] as const) {
   });
 }
 
+test("A polling phase alone is not transport authority", async () => {
+  let calls = 0;
+  const restore = setTestFetch(async () => { calls++; return createApiJsonResponse([]); });
+  try {
+    await assert.rejects(callTelegram("123:synthetic", "getUpdates", { offset: -1 }, undefined, issue => issue()),
+      { name: "TelegramApiAuthorityError", requestIssued: false });
+    assert.equal(calls, 0);
+  } finally { restore(); }
+});
+
+for (const mode of ["release", "cancel", "cursor", "duplicate", "after-entry", "no-entry"] as const)
+test(`Polling State entry holds only native issuance and cannot replay getUpdates (${mode})`, async () => {
+  const pending = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  let current = true, inside = false, calls = 0, entries = 0, ordinary = 0;
+  let late: (() => void) | undefined;
+  const api = createDefaultTelegramBridgeApiRuntime({
+    getBotToken: () => "123:synthetic", recordRuntimeEvent() {},
+    requestAuthority: {
+      assertAuthority() {},
+      withRequestIssuance(issue) { ordinary++; return issue(); },
+      async runStateIssuance(issue, signal) {
+        entries++;
+        late = issue;
+        pending.resolve();
+        await release.promise;
+        assert.strictEqual(signal, abort.signal);
+        if (mode === "no-entry") return;
+        inside = true;
+        try {
+          issue();
+          if (mode === "duplicate") issue();
+          if (mode === "after-entry") throw new Error("Unconfirmed State release");
+        } finally { inside = false; }
+      },
+    },
+  });
+  const restore = setTestFetch(async input => {
+    if (new URL(String(input)).pathname.endsWith("/deleteWebhook")) return createApiJsonResponse(true);
+    calls++;
+    assert.ok(inside);
+    await Promise.resolve();
+    assert.ok(!inside);
+    return createApiJsonResponse([]);
+  });
+  try {
+    await api.deleteWebhook();
+    const request = api.getUpdates({ offset: -1 }, abort.signal, () => { if (!current) throw new Error("Cursor changed"); });
+    await pending.promise;
+    assert.equal(calls, 0);
+    if (mode === "cancel") abort.abort();
+    if (mode === "cursor") current = false;
+    release.resolve();
+    const issued = mode === "release" || mode === "duplicate" || mode === "after-entry";
+    if (mode === "release") assert.deepEqual(await request, []);
+    else await assert.rejects(request, { name: "TelegramApiAuthorityError", requestIssued: issued });
+    current = true;
+    assert.throws(late!);
+    assert.equal(calls, issued ? 1 : 0);
+    assert.equal(entries, 1);
+    assert.equal(ordinary, 1, "Only deleteWebhook uses the ordinary synchronous guard");
+  } finally { release.resolve(); restore(); }
+});
+
 for (const loss of ["none", "before-content", "after-content"] as const) {
   test(`Transport issuance fences both file requests (${loss})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "pt-api-file-epoch-"));

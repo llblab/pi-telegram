@@ -5,13 +5,15 @@
  * bounded atomic publication, durable queue-receipt/failure state, and compaction.
  * It does not own polling, update execution, queue admission, or follower routing.
  */
-import { type TelegramLockRuntime } from "./locks.ts";
+import { TelegramFileTransactionBusyError, type TelegramLockRuntime } from "./locks.ts";
 import { type TelegramProcessLiveness } from "./process-identity.ts";
 import { type TelegramWorkspaceAdmissionLedger, type TelegramWorkspaceAdmissionScope } from "./workspace-admission.ts";
 export declare const TELEGRAM_UPDATE_JOURNAL_VERSION: 1;
 export declare const TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION: 2;
 export declare const TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION: 3;
 declare const TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION: 4;
+/** Explicit unified-input candidate release-label version; recognizing it never enables store execution. */
+export declare const TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION: "0.75.0";
 export declare const TELEGRAM_UPDATE_JOURNAL_QUEUE_OWNER_ID_MAX_LENGTH = 256;
 export declare const TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH = 128;
 export declare const TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH = 512;
@@ -127,6 +129,13 @@ export interface TelegramUpdateJournalRoutingChooser {
     chatId: number;
     threadId?: number;
     messageId: number;
+    /** Worker All /start only. Null keeps the original; a confirmed temporary copy survives original deletion. */
+    allStartCopyId?: number | null;
+    /** True alone grants expiry only. A route-only redraw also needs the exact source and temporary copy. */
+    allText?: true | {
+        copyId: number;
+        proofSha256: string;
+    };
 }
 export interface TelegramUpdateJournalRoutingInput {
     operatorUserId: number;
@@ -247,6 +256,12 @@ export interface TelegramUpdateJournalFile {
     operatorDispositions?: TelegramUpdateJournalOperatorDisposition[];
     sourceCompletions?: TelegramUpdateJournalSourceCompletion[];
 }
+export type TelegramUpdateJournalCodecVersion = TelegramUpdateJournalFile["version"] | typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+export type TelegramUpdateJournalCodecFile<V extends TelegramUpdateJournalCodecVersion = TelegramUpdateJournalCodecVersion> = Omit<TelegramUpdateJournalFile, "version"> & {
+    version: V;
+};
+/** Unified candidate data codec; no store, writer or recovery path accepts it. */
+export type TelegramUnifiedInputJournalCandidate = TelegramUpdateJournalCodecFile<typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION>;
 export interface TelegramUpdateJournalSnapshot<V extends TelegramUpdateJournalFile["version"] = 1 | 2 | 3> extends Omit<TelegramUpdateJournalFile, "version"> {
     version: V;
     exists: boolean;
@@ -418,6 +433,8 @@ export interface TelegramUpdateJournalPendingAbandonmentInput {
     journalBindingKey: string;
     entry: TelegramUpdateJournalEntry;
     operatorAuthorityId: string;
+    /** A warm chooser action must still own its exact callback in the same journal transaction. */
+    expectedCallback?: TelegramUpdateJournalEntry;
     /** Caller proves owner authorization and excludes live chooser/worker dispatch through publication. */
     isCurrent: () => boolean;
 }
@@ -464,6 +481,11 @@ export interface TelegramRoutingInputAuthority {
 /** Expiry drops a donor attempt without retaining its body or claiming recipient execution/cancellation. */
 export type TelegramRoutingInputExpiryResult = Omit<TelegramUpdateJournalPendingAbandonmentResult, "retainedPath">;
 export type TelegramRoutingInputExpiryEvidence = Omit<TelegramUpdateJournalAbandonedPendingEvidence, "retainedPath" | "originalTarget">;
+declare function projectWaitingRoutingText(entry: TelegramUpdateJournalEntry, operatorAuthorityId: string, authorizedAtMs: number): {
+    chatId: number;
+    threadId: number;
+    operatorAuthorityId: string;
+} | undefined;
 /** Package-private v1 capability; raw input custody does not expose it. */
 export interface TelegramRoutingInputJournal {
     arm(input: TelegramRoutingInputAuthority & {
@@ -501,7 +523,7 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
     /** Publish the stop once, fenced by the exact current owner and current saved cursor; never releases or replaces it. */
     recordLowCursorStop(input: TelegramUpdateJournalLowCursorStopInput): TelegramUpdateJournalLowCursorStop;
     /** Read-only protection evidence for this snapshot entry, never commit/execution authority. */
-    inspectPendingRetention(entry: TelegramUpdateJournalEntry): TelegramUpdateJournalPendingRetentionEvidence | undefined;
+    inspectPendingRetention(entry: TelegramUpdateJournalEntry, scope?: "current"): TelegramUpdateJournalPendingRetentionEvidence | undefined;
     readCursorSource?(): TelegramUpdateJournalFile;
     assertBootstrap?(cursor: number | undefined): void;
     appendAdmitted?(updates: readonly TelegramUpdateJournalInput[], isCurrent: () => boolean, assertActive: () => void, onReleaseError: (error: unknown) => void, polling?: TelegramPollingAppend, forwarded?: true): Promise<void>;
@@ -592,6 +614,9 @@ export interface TelegramInputJournalSourceReference {
     tokenSha256: string;
     updateId: number;
 }
+export type TelegramUpdateJournalCodecSegment<V extends TelegramUpdateJournalCodecVersion = TelegramUpdateJournalCodecVersion> = Omit<TelegramUpdateJournalSegment, "version"> & {
+    version: V;
+};
 export interface TelegramUpdateJournalSegment {
     version: TelegramUpdateJournalFile["version"];
     revision: number;
@@ -641,6 +666,132 @@ export interface TelegramTextSourceUseInput {
 }
 /** Peek is immutable data only. Consume is one spent-before-probes native source barrier, never an SDK result. */
 export declare function readTelegramNativeTextSourceUse(value: unknown, consume?: boolean): Readonly<TelegramTextSourceUseInput>;
+export type TelegramUpdateJournalInputAcquisitionRefusal = "invalid-input" | "unsupported-version" | "missing-source" | "stale-source" | "excluded" | "not-eligible" | "other-custody" | "conflict";
+export interface TelegramUpdateJournalInputAcquisitionInput {
+    /** Strict-decoded unified candidate authority; never re-read, repaired, or mutated. */
+    authority: TelegramUnifiedInputJournalCandidate;
+    /** Exact digest of the original entry before any input acquisition. */
+    expectedSource: TelegramUpdateJournalEntryDigest;
+    /** Caller identity; the journal mints acquisitionId and acquiredAtMs. */
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    recipientBindingKey: string;
+    /** Absent keeps the original update; present preserves one exact routed projection. */
+    executionUpdate?: TelegramJournaledUpdate;
+    /** Bounded caller clock for retry-wait eligibility and acquisition time. */
+    nowMs: number;
+}
+export type TelegramUpdateJournalInputAcquisitionResult = {
+    /** Uncommitted transition plan; caller must publish it transactionally. */
+    kind: "acquired";
+    entry: TelegramUpdateJournalEntry;
+    claim: TelegramUpdateJournalInputClaim;
+} | {
+    kind: "duplicate";
+    entry: TelegramUpdateJournalEntry;
+    claim: TelegramUpdateJournalInputClaim;
+} | {
+    kind: "refused";
+    reason: TelegramUpdateJournalInputAcquisitionRefusal;
+};
+/**
+ * Pure single-source acquisition transition for an upcoming journal transaction.
+ * Returns a claim plan, an exact duplicate observation, or an explicit refusal;
+ * it is never persistence, an ACK, or completion authority.
+ */
+export declare function transitionTelegramUpdateJournalInputAcquisition(input: TelegramUpdateJournalInputAcquisitionInput): TelegramUpdateJournalInputAcquisitionResult;
+export type TelegramUpdateJournalInputBeginRefusal = "invalid-input" | "unsupported-version" | "missing-source" | "stale-source" | "stale-claim" | "handoff" | "excluded" | "waiting-chooser" | "already-running" | "other-custody" | "conflict";
+export interface TelegramUpdateJournalInputBeginInput {
+    /** Strict-decoded unified candidate authority; never re-read, repaired, or mutated. */
+    authority: TelegramUnifiedInputJournalCandidate;
+    /** Exact canonical pending source digest from createTelegramUpdateJournalInputSourceDigest. */
+    expectedSource: TelegramUpdateJournalEntryDigest;
+    /** Exact current ready claim; an existing running claim never grants execution again. */
+    expectedClaim: TelegramUpdateJournalInputClaim;
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    recipientBindingKey: string;
+    executionUpdate?: TelegramJournaledUpdate;
+}
+export type TelegramUpdateJournalInputBeginResult = {
+    /** Uncommitted ready-to-running transition; caller must publish it transactionally. */
+    kind: "begun";
+    entry: TelegramUpdateJournalEntry;
+    claim: TelegramUpdateJournalInputClaim;
+    source: TelegramUpdateJournalEntryDigest;
+} | {
+    kind: "refused";
+    reason: TelegramUpdateJournalInputBeginRefusal;
+};
+/**
+ * Pure ready-to-running CAS for one exact acquired input. A due retry-wait
+ * acquisition normalizes to pending without retry-only metadata; repeated
+ * begin of an existing running claim is refused rather than re-granted.
+ */
+export declare function transitionTelegramUpdateJournalInputBegin(input: TelegramUpdateJournalInputBeginInput): TelegramUpdateJournalInputBeginResult;
+export type TelegramUpdateJournalInputCompletionRefusal = "invalid-input" | "unsupported-version" | "missing-source" | "stale-source" | "stale-claim" | "handoff" | "excluded" | "waiting-chooser" | "other-custody" | "conflict";
+export interface TelegramUpdateJournalInputCompletionInput {
+    /** Strict-decoded unified candidate authority; never re-read, repaired, or mutated. */
+    authority: TelegramUnifiedInputJournalCandidate;
+    /** Exact canonical pending source digest from createTelegramUpdateJournalInputSourceDigest. */
+    expectedSource: TelegramUpdateJournalEntryDigest;
+    /** Exact persisted running claim for the one raw acquisition being completed. */
+    expectedClaim: TelegramUpdateJournalInputClaim;
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    recipientBindingKey: string;
+    executionUpdate?: TelegramJournaledUpdate;
+}
+export type TelegramUpdateJournalInputCompletionResult = {
+    /** Uncommitted removal plan; caller must publish it transactionally. */
+    kind: "completed";
+    entry: TelegramUpdateJournalEntry;
+    source: TelegramUpdateJournalEntryDigest;
+} | {
+    kind: "refused";
+    reason: TelegramUpdateJournalInputCompletionRefusal;
+};
+/**
+ * Pure completion transition for one exact running raw acquisition. It removes
+ * only that source and preserves all unrelated custody, cursor and receipt state.
+ * Source absence never becomes a completion acknowledgement.
+ */
+export declare function transitionTelegramUpdateJournalInputCompletion(input: TelegramUpdateJournalInputCompletionInput): TelegramUpdateJournalInputCompletionResult;
+export type TelegramUpdateJournalInputQueueGroupRefusal = "invalid-input" | "unsupported-version" | "missing-source" | "stale-source" | "stale-claim" | "mixed-phase" | "handoff" | "excluded" | "waiting-chooser" | "other-custody" | "conflict";
+export interface TelegramUpdateJournalInputQueueGroupSource {
+    expectedSource: TelegramUpdateJournalEntryDigest;
+    expectedClaim: TelegramUpdateJournalInputClaim;
+}
+export interface TelegramUpdateJournalInputQueueGroupInput extends TelegramUpdateJournalQueueReceipt {
+    /** Strict-decoded unified candidate authority; never re-read, repaired, or mutated. */
+    authority: TelegramUnifiedInputJournalCandidate;
+    /** One exact expected running claim/digest for every receipt source. */
+    sources: readonly TelegramUpdateJournalInputQueueGroupSource[];
+    recipientBindingKey: string;
+    nowMs: number;
+}
+export type TelegramUpdateJournalInputQueueGroupResult = {
+    /** Uncommitted whole-receipt plan; caller must publish it transactionally. */
+    kind: "queued";
+    entries: TelegramUpdateJournalEntry[];
+    queueOwner: TelegramUpdateJournalQueueOwner;
+} | {
+    kind: "duplicate";
+    entries: TelegramUpdateJournalEntry[];
+    queueOwner: TelegramUpdateJournalQueueOwner;
+} | {
+    kind: "refused";
+    reason: TelegramUpdateJournalInputQueueGroupRefusal;
+};
+/**
+ * Exported canonical pending source digest consumed by begin and queue-group
+ * transitions. Retry-only and custody metadata are intentionally excluded.
+ */
+export declare function createTelegramUpdateJournalInputSourceDigest(entry: TelegramUpdateJournalEntry): TelegramUpdateJournalEntryDigest;
+/**
+ * Pure whole-group running-input to queued-receipt transition plan for an upcoming
+ * journal transaction. Every source must already own one exact running claim; the
+ * group receives one shared queue owner and preserves per-source immutable provenance.
+ * It is never persistence, settlement, an ACK, or completion authority.
+ */
+export declare function transitionTelegramUpdateJournalInputQueueGroup(input: TelegramUpdateJournalInputQueueGroupInput): TelegramUpdateJournalInputQueueGroupResult;
 export declare function inspectTelegramUpdateJournalFamily(input: {
     directory: string;
     path: string;
@@ -676,6 +827,8 @@ export interface TelegramUpdateJournalRetentionInspection {
         updateId: number;
         state: "committed" | "uncommitted";
         originalTarget?: TelegramUpdateJournalAbandonedPendingEvidence["originalTarget"];
+        /** Exact committed Worker cancellation, not a Forward receipt or deletion permit. */
+        cancelledRoutingText?: ReturnType<typeof projectWaitingRoutingText>;
         /** Archive-time address only: never a commit, execution, or deletion acknowledgement. */
         waitingTextAddress?: {
             chatId: number;
@@ -696,6 +849,20 @@ export declare function inspectTelegramUpdateJournalRetention(input: Parameters<
  * Files and the segment directory retain full inspection checks and bounded census.
  * Identity is never enriched; accounting is physical inspection work, not store capacity.
  */
+export declare function readTelegramUpdateJournalSource(input: Parameters<typeof inspectTelegramUpdateJournalFamily>[0] & {
+    version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+}): {
+    kind: "absent";
+} | {
+    kind: "present";
+    file: TelegramUnifiedInputJournalCandidate;
+    knownBotId?: number;
+    accounting: {
+        files: number;
+        bytes: number;
+        work: number;
+    };
+};
 export declare function readTelegramUpdateJournalSource(input: Parameters<typeof inspectTelegramUpdateJournalFamily>[0] & {
     version: TelegramUpdateJournalFile["version"];
 }): ReturnType<typeof inspectTelegramUpdateJournalFamily>;
@@ -780,6 +947,8 @@ export interface TelegramForwardedTabJournalScope {
 export declare function withTelegramThreadCleanupIssuance<T>(owned: TelegramLockRuntime<{
     cwd: string;
 }>["withOwnedTransport"], serialize: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>, clear: () => boolean, issue: () => T): T | "blocked" | undefined;
+/** The Worker and Pi use the same bounded namespace and per-family reference lifetime. */
+export declare function prepareTelegramThreadCleanupInspection(scope: Omit<Parameters<typeof isTelegramThreadCleanupJournalNamespaceClear>[0], "limits" | "withSourceReference">, references: Pick<ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>, "withReference">): Parameters<typeof isTelegramThreadCleanupJournalNamespaceClear>[0];
 /** Complete-empty protection only; caller holds source serialization through consumption. Never deletion authority. */
 export declare function isTelegramThreadCleanupJournalNamespaceClear(input: TelegramJournalNamespaceInspectionInput & {
     requiredJournalBindingKeys: readonly string[];
@@ -824,6 +993,12 @@ export declare function discardRetiredTelegramSessionJournal(input: {
     stillRetired: () => boolean;
 }): boolean;
 export declare function publishTelegramUpdateJournalSegment(path: string, segment: TelegramUpdateJournalSegment): TelegramUpdateJournalSegmentPublicationResult;
+/** Shape only. Album membership requires whole-group admission by the transport. */
+export declare function isTelegramUnquotedAllAttachment(entry: TelegramUpdateJournalEntry, operator: number): boolean;
+/** Shape only: neither a fresh polling receipt nor a grant to route a historical entry. */
+export declare function isTelegramUnquotedAllText(entry: TelegramUpdateJournalEntry, operator: number): boolean;
+/** Presentation eligibility only. The clock, callback and original must still match at disposition. */
+export declare function canRetainTelegramRoutingText(entry: TelegramUpdateJournalEntry, operator: number, nowMs?: number): boolean;
 /** Stable profile+bot polling source scope; independent of the current polling host path or session folder. */
 export declare function getTelegramUpdateJournalLowCursorStopPath(input: {
     path: string;
@@ -862,6 +1037,12 @@ export interface TelegramUpdateJournalRuntimeBinding {
     readForProtection?: () => {
         entries: readonly TelegramUpdateJournalEntry[];
     };
+    /** Strict observation under the caller's source exclusion. Never opens a repairing store. */
+    inspectGroupExpiryForProtection?: (updateIds: readonly number[]) => TelegramRoutingInputExpiryEvidence[] | undefined;
+    inspectRoutingCancellations?: () => Array<NonNullable<ReturnType<typeof projectWaitingRoutingText>> & {
+        journalBindingKey: string;
+        updateId: number;
+    }>;
 }
 export interface TelegramUpdateJournalRuntimeBindingResolverDeps {
     getProfileName: () => string | undefined;
@@ -932,10 +1113,6 @@ export interface TelegramUpdateJournalBindingRuntime {
     inspectQueuedReceipt: (journalBindingKey: string, expected: TelegramUpdateJournalQueuedCompletion) => TelegramUpdateJournalQueuedReceiptEvidence | undefined;
     /** Process-bound recipient view of an exact published source, never a wire path resolver. */
     resolveHandoffSource: (source: {
-        kind: "polling";
-        pointer: string;
-    } | {
-        kind: "follower";
         sessionId: string;
         recipientBindingKey: string;
     }) => TelegramUpdateJournalRuntimeBinding | undefined;
@@ -949,6 +1126,15 @@ export interface TelegramUpdateJournalBindingRuntime {
     createLegacyRecipientResolver: (recipientBindingKey: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;
     createPathResolver: (path: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;
 }
+/** Strict historical evidence only. A transport broker never opens a Pi recipient lifecycle. */
+export declare function createTelegramJournalSourceInspector(deps: {
+    base: Pick<TelegramUpdateJournalRuntimeBindingResolverDeps, "getProfileName" | "getBotToken" | "getBotId" | "withSourceSerialization">;
+    getRuntimeDir?: () => string;
+    getLeaderJournalPath: (profileName?: string) => string;
+}): {
+    inspectHistoricalSource: <T>(journalBindingKey: string, operation: (file: TelegramUpdateJournalFile, originals: TelegramUpdateJournalRetentionInspection["retainedInputs"], path: string) => T | undefined) => T | undefined;
+    hasQueueHandoffOffer: (localKey: string, input: TelegramUpdateJournalQueueHandoffInput) => boolean;
+};
 export declare function createTelegramUpdateJournalBindingRuntime(deps: {
     base: Omit<TelegramUpdateJournalRuntimeBindingResolverDeps, "getJournalPath">;
     getLeaderJournalPath: (profileName?: string) => string;
@@ -964,6 +1150,9 @@ export declare function createTelegramUpdateJournalBindingRuntime(deps: {
         recipientBindingKey: string;
     }) => boolean;
 }): TelegramUpdateJournalBindingRuntime;
+/** Only a refused source acquisition, never an exception from inside the source loan. */
+export declare class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyError {
+}
 type SourceSerializer = NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
 export declare function getTelegramJournalSourceMutexPath(runtimeDir: string): string;
 /**
@@ -974,5 +1163,121 @@ export declare function getTelegramJournalSourceMutexPath(runtimeDir: string): s
  * synchronous prefix.
  */
 export declare function createTelegramJournalSourceSerialization(getTransactionPath?: () => string): SourceSerializer;
+export declare function telegramJournalSourceAccess(path: string): {
+    directory: string;
+    limits: {
+        maxFiles: number;
+        maxBytes: number;
+        maxEntries: number;
+        maxWork: number;
+    };
+};
+export interface TelegramUnifiedInputJournalViewOptions {
+    /** Trusted polling classifier only. Omission of the port retains the entire fresh packet. */
+    filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
+    version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    path: string;
+    profileName?: string;
+    botIdentity: TelegramUpdateJournalBotIdentity;
+    sourceAccess: NonNullable<TelegramUpdateJournalStoreOptions["sourceAccess"]>;
+    withSourceSerialization: NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
+    withWriterAdmission: NonNullable<TelegramUpdateJournalStoreOptions["withWriterAdmission"]>;
+    maxEntries?: number;
+    maxBytes?: number;
+    onPublicationBoundary?: TelegramUpdateJournalStoreOptions["onPublicationBoundary"];
+}
+export interface TelegramUnifiedInputJournalAcquisitionInput {
+    expectedSource: TelegramUpdateJournalEntryDigest;
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    recipientBindingKey: string;
+    executionUpdate?: TelegramJournaledUpdate;
+    nowMs: number;
+    isCurrent?: () => boolean;
+}
+export type TelegramUnifiedInputJournalBeginInput = Omit<TelegramUpdateJournalInputBeginInput, "authority"> & {
+    isCurrent?: () => boolean;
+};
+export type TelegramUnifiedInputJournalQueueGroupInput = Omit<TelegramUpdateJournalInputQueueGroupInput, "authority"> & {
+    isCurrent?: () => boolean;
+};
+export type TelegramUnifiedInputJournalCompletionInput = Omit<TelegramUpdateJournalInputCompletionInput, "authority"> & {
+    isCurrent?: () => boolean;
+};
+type ForwardedInputAcquisition = {
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    recipientBindingKey: string;
+    sources: readonly (TelegramUpdateJournalEntryDigest & {
+        journalBindingKey: string;
+    })[];
+    updates: readonly TelegramJournaledUpdate[];
+    nowMs: number;
+    isCurrent: () => boolean;
+};
+type ForwardedInputResult = Extract<TelegramUpdateJournalInputAcquisitionResult, {
+    kind: "refused";
+}> | {
+    kind: "acquired" | "duplicate";
+    entries: TelegramUpdateJournalEntry[];
+};
+type ForwardedInputBeginResult = Extract<TelegramUpdateJournalInputBeginResult, {
+    kind: "refused";
+}> | {
+    kind: "begun";
+    entries: TelegramUpdateJournalEntry[];
+    sources: TelegramUpdateJournalInputQueueGroupSource[];
+};
+type ForwardingDisposition = {
+    kind: "refused";
+    reason: "unsupported-version" | "missing-source" | "conflict";
+} | {
+    kind: "owned" | "absent";
+} | {
+    kind: "retry-wait";
+    entry: TelegramUpdateJournalEntry;
+};
+type QueuedInputDisposition = {
+    kind: "refused";
+    reason: "unsupported-version" | "missing-source" | "conflict";
+} | {
+    kind: "ready";
+} | {
+    kind: "completed";
+    removedUpdateIds: number[];
+};
+export interface TelegramUnifiedInputJournalView {
+    readonly journalBindingKey: string;
+    appendPollingBatch(input: {
+        updates: readonly TelegramUpdateJournalInput[];
+        expectedCursor: number;
+        cursor: number;
+        evidence: readonly TelegramUpdateJournalEntryDigest[];
+        isCurrent: () => boolean;
+        withPairingAdmission: NonNullable<TelegramUpdateJournalStoreOptions["withPairingAdmission"]>;
+    }): TelegramUpdateJournalAppendResult;
+    settleQueuedInput(input: {
+        operation: "verify" | "complete";
+        journalBindingKey: string;
+        receipt: TelegramUpdateJournalQueuedCompletion;
+        owner: TelegramUpdateJournalQueueOwnerIdentity;
+        isCurrent: () => boolean;
+    }): QueuedInputDisposition;
+    reconcileForwarding(input: {
+        source: TelegramUpdateJournalEntryDigest & {
+            journalBindingKey: string;
+        };
+        isCurrent: () => boolean;
+        failure?: TelegramUpdateJournalFailureInput;
+    }): ForwardingDisposition;
+    acquireForwarded(input: ForwardedInputAcquisition): ForwardedInputResult;
+    beginForwarded(input: Pick<ForwardedInputAcquisition, "owner" | "recipientBindingKey" | "isCurrent"> & {
+        ready: readonly TelegramUpdateJournalEntry[];
+    }): ForwardedInputBeginResult;
+    acquireInput(input: TelegramUnifiedInputJournalAcquisitionInput): TelegramUpdateJournalInputAcquisitionResult;
+    beginInput(input: TelegramUnifiedInputJournalBeginInput): TelegramUpdateJournalInputBeginResult;
+    queueInputGroup(input: TelegramUnifiedInputJournalQueueGroupInput): TelegramUpdateJournalInputQueueGroupResult;
+    completeInput(input: TelegramUnifiedInputJournalCompletionInput): TelegramUpdateJournalInputCompletionResult;
+}
+/** Explicit 0.75.0 unified input view; strict pre-existing family only, no raw mutation surface. */
+export declare function createTelegramUnifiedInputJournalView(options: TelegramUnifiedInputJournalViewOptions): TelegramUnifiedInputJournalView;
 export declare function createTelegramUpdateJournalStore(options: TelegramUpdateJournalStoreOptions): TelegramUpdateJournalStore;
 export {};

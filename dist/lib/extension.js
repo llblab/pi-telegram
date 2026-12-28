@@ -8,7 +8,6 @@ import * as AgentMessages from "./agent-messages.js";
 import * as Bindings from "./bindings.js";
 import * as BusApi from "./bus-api.js";
 import * as BusFollower from "./bus-follower.js";
-import * as BusLeader from "./bus-leader.js";
 import * as BusTransport from "./bus-transport.js";
 import * as Bus from "./bus.js";
 import * as ChannelPosts from "./channel-posts.js";
@@ -57,6 +56,7 @@ import * as ThreadNaming from "./thread-naming.js";
 import * as ThreadReconciler from "./thread-reconciler.js";
 import * as Threads from "./threads.js";
 import * as TimeInjection from "./time-injection.js";
+import * as TransportWorker from "./transport-worker.js";
 import * as Updates from "./updates.js";
 import * as Voice from "./voice.js";
 import * as WorkspaceAdmission from "./workspace-admission.js";
@@ -64,6 +64,7 @@ import * as WorkspaceRetirement from "./workspace-retirement.js";
 const telegramBusProtocolIdentity = Bus.createTelegramCurrentBusProtocolIdentity([
     Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
     Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
+    Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
     Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_STEER,
     Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY,
     Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES,
@@ -85,9 +86,10 @@ const telegramBusProtocolIdentity = Bus.createTelegramCurrentBusProtocolIdentity
     Bus.TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT,
     Bus.TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
     Bus.TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
+    Bus.TELEGRAM_BUS_CAPABILITY_CHANNEL_AUTHORING,
 ]);
 // --- Extension Runtime ---
-export default function (pi, createSettingsManager = Pi.createSettingsManager) {
+export default function (pi, createSettingsManager = Pi.createSettingsManager, parseFrontmatter = Pi.parsePromptFrontmatter) {
     Skills.registerTelegramSkillDiscovery(pi);
     const piRuntime = Pi.createExtensionApiRuntimePorts(pi);
     const { getActiveTools, getCommands, getThinkingLevel, sendUserMessage, setActiveTools, setModel, setThinkingLevel, } = piRuntime;
@@ -133,12 +135,15 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
     const getTelegramManualFollowerProfileKey = BusFollower.createTelegramManualFollowerProfileKeyResolver({
         getActiveProfileName: configStore.getActiveProfileName,
         manualFollowerOwnerId: telegramManualFollowerOwnerId,
+        instanceId: telegramInstanceId,
+        getSessionId() { return Pi.getExtensionContextSessionId(telegramSessionContextStore.get()); }
     });
     const telegramBusAuthSecret = Bus.createTelegramBusAuthSecret();
     const telegramBusFollowerControlState = BusFollower.createTelegramBusFollowerControlState();
     const telegramBusFollowerRegistry = Bus.createTelegramBusFollowerRegistry();
     const modelContextAvailabilityBinding = Prompts.createTelegramModelContextAvailabilityBinding();
     const telegramBusFollowerRegistrationState = BusFollower.createTelegramBusFollowerRegistrationState({
+        localProtocol: telegramBusProtocolIdentity,
         onAvailabilityChanged: modelContextAvailabilityBinding.reconcile,
         onRegistrationChanged() {
             deliveryLifecycleRuntime.requestTransportRefresh();
@@ -334,18 +339,12 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         getOperatorId: configStore.getAllowedUserId,
         scheduleAfterUpdate: sessionActionsRuntime.scheduleAfterUpdate,
     });
-    const lockOwnershipGuard = Locks.createTelegramLockOwnershipGuard(lockRuntime);
     const getCurrentLeaderEpoch = lockRuntime.getOwnedLeaderEpoch;
-    const ownsTelegramDirectDelivery = Locks.createTelegramDirectDeliveryOwnershipChecker({
-        lock: lockRuntime,
-        contextStore: telegramSessionContextStore,
-    });
     const modelContextAvailabilityRuntime = Prompts.createTelegramModelContextAvailabilityRuntime({
         getActiveTools,
         setActiveTools,
         isAvailable() {
-            return (ownsTelegramDirectDelivery() ||
-                telegramBusFollowerRegistrationState.isRegistered());
+            return telegramBusFollowerRegistrationState.isRegistered();
         },
         canReconcile() {
             const ctx = telegramSessionContextStore.get();
@@ -387,7 +386,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         getTransportStamp: telegramTransportStampRuntime.getStamp,
         isTransportStampActive: telegramTransportStampRuntime.isActive,
         getAllowedUserId: configStore.getAllowedUserId,
-        ownsDirect: ownsTelegramDirectDelivery,
+        ownsDirect() { return false; },
         getLeaderEpoch: lockRuntime.getOwnedLeaderEpoch,
         getFollowerGeneration: telegramBusFollowerRegistrationState.getGeneration,
         isFollowerRegistered: telegramBusFollowerRegistrationState.isRegistered,
@@ -464,7 +463,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             const owner = Threads.getTelegramThreadOwnerFromProfileKey(journalBindingKey);
             if (owner.kind !== "manual-follower")
                 return "unknown";
-            const liveness = ProcessIdentity.getTelegramProcessBirthIdentityLiveness(owner.instanceId);
+            const liveness = ProcessIdentity.getTelegramProcessBirthIdentityLiveness(BusFollower.getTelegramManualFollowerProcessIdentity(owner.instanceId));
             return liveness === "alive"
                 ? "protected"
                 : liveness === "dead"
@@ -532,7 +531,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
     const deferredQueueDispatchRuntime = Queue.createTelegramDeferredQueueDispatchRuntime({
         recordRuntimeEvent,
     });
-    const pollingControllerState = Polling.createTelegramPollingControllerState();
     const telegramSyncStateRuntime = Sync.createTelegramSyncStateRuntime();
     const threadReconciliationRuntime = ThreadReconciler.createThreadReconciliationRuntime({
         recordRuntimeEvent,
@@ -582,8 +580,10 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         getConfig: Status.createTelegramBridgeStatusConfigGetter(configStore),
         getActiveProfileName: configStore.getActiveProfileName,
         getDiagnosticPaths: Paths.getTelegramDiagnosticsDisplayPaths,
-        isPollingActive: Polling.createTelegramPollingActivityReader(pollingControllerState),
-        getPollingState: Polling.createTelegramPollingStateReader(pollingControllerState),
+        isPollingActive(polling) {
+            return !!polling && polling.phase !== "stopped" && polling.phase !== "unavailable";
+        },
+        getPollingState() { return telegramWorkerConnectionRuntime.readPolling(); },
         getInboundWorkerState() {
             return updateAdmissionRuntimeBinding.getActive()?.getState();
         },
@@ -725,10 +725,9 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         captureFollowerApiRegistration() { return telegramBusFollowerClients.captureApiAuthority("registration"); },
         getQuestionBotId: questionAuthorityPorts.getBotId,
         directRuntime: directTelegramApiRuntime,
-        ownsDirect() {
-            return lockRuntime.owns();
-        },
+        ownsDirect: questionAuthorityPorts.ownsDirect,
         getDefaultTarget: proactivePushTargetGetter,
+        getFollowerTarget: telegramBusFollowerRegistrationState.getTarget,
         callFollowerApi: telegramBusFollowerClients.callApi,
         artifactProtocol: telegramBusProtocolIdentity,
         getFollowerProtocol: telegramBusFollowerRegistrationState.getLeaderProtocol,
@@ -736,7 +735,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         captureDirectArtifactAuthority: captureArtifactTransportAuthority,
     });
     buttonActionStore.bindPublicationEditor?.(BusApi.createTelegramButtonPublicationEditor(telegramApiRuntime));
-    const { call: callTelegramApi, callMultipart, deleteWebhook, getUpdates, setMyCommands, sendTypingAction, sendChatAction, sendRecordVoiceAction, sendMessageDraft, sendMessage, sendRichMessage, sendRichMessageDraft, downloadFile: downloadTelegramBridgeFile, editMessageText: editTelegramMessageText, editMessageReplyMarkup: editTelegramMessageReplyMarkup, answerCallbackQuery, answerGuestQuery, deleteMessage: deleteTelegramMessage, prepareTempDir, } = telegramApiRuntime;
+    const { call: callTelegramApi, callMultipart, setMyCommands, sendTypingAction, sendChatAction, sendRecordVoiceAction, sendMessageDraft, sendMessage, sendRichMessage, sendRichMessageDraft, downloadFile: downloadTelegramBridgeFile, editMessageText: editTelegramMessageText, editMessageReplyMarkup: editTelegramMessageReplyMarkup, answerCallbackQuery, answerGuestQuery, deleteMessage: deleteTelegramMessage, prepareTempDir, } = telegramApiRuntime;
     // --- Message Delivery ---
     const sendGuestReply = Replies.createGuestMarkdownReplySender({
         answerGuestQuery,
@@ -756,23 +755,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         editMessageText: editTelegramMessageText,
         deleteMessage: deleteTelegramMessage,
         recordRuntimeEvent,
-    });
-    // The poller is the sole history producer: delayed worker execution must not overwrite edits.
-    const groupHistoryBatchFilter = GroupHistory.createTelegramGroupHistoryBatchFilter({
-        buffer: groupHistoryBuffer,
-        getActiveProfileName: configStore.getActiveProfileName,
-        getProfileAccess: configControls.getProfileAccess,
-        getAllowedUserId: configStore.getAllowedUserId,
-        getBotIdentity() {
-            const config = configStore.get();
-            return { botId: config.botId, botUsername: config.botUsername };
-        },
-        wantsGroupMessages(chatId) {
-            return Updates.getTelegramUpdateHandlerRegistry().wantsGroupMessages?.(chatId) ?? true;
-        },
-        isOwnerAccessCommand(text, botUsername) {
-            return Commands.parseTelegramAccessCommand(text, botUsername) !== undefined;
-        },
     });
     // Dynamically narrow active tools during trust:allowed turns and restore on settlement/session switch.
     const activeToolFence = ActiveTools.createTelegramActiveToolFence({
@@ -797,10 +779,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         isContextActive: telegramSessionContextStore.isCurrent,
         getSessionGeneration: telegramSessionContextStore.getGeneration,
         getTransportAuthority() {
-            if (ownsTelegramDirectDelivery()) {
-                const epoch = getCurrentLeaderEpoch();
-                return epoch === undefined ? undefined : `direct:${epoch}`;
-            }
             if (!telegramBusFollowerRegistrationState.isRegistered())
                 return undefined;
             const generation = telegramBusFollowerRegistrationState.getGeneration();
@@ -822,7 +800,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
     });
     const { replyTransport, editInteractiveMessage, sendInteractiveMessage, sendSectionRichMessage, } = replyRuntime;
     const deliveryTargetPolicyRuntime = Delivery.createTelegramDeliveryTargetPolicyRuntime({
-        ownsDirect: lockRuntime.owns,
+        ownsDirect: questionAuthorityPorts.ownsDirect,
         isThreadedMode: isTelegramThreadedMode,
         isFollowerRegistered: telegramBusFollowerRegistrationState.isRegistered,
         getAllowedChatId: configStore.getAllowedUserId,
@@ -971,7 +949,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         deferredDispatch: deferredQueueDispatchRuntime,
         promptDispatch: promptDispatchRuntime,
         followerTurnProtection: {
-            ownsDirect: lockRuntime.owns,
             getLedger: workspaceAdmissionRuntime.resolve,
             captureRegistrationAuthority(target) {
                 const ctx = telegramSessionContextStore.get();
@@ -1016,8 +993,9 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         updateStatus,
     });
     const getQueueItemCount = Queue.createTelegramQueueItemCountGetter(telegramQueueStore);
-    const getPromptTemplateCommands = PromptTemplates.createTelegramPromptTemplateMenuGetter({
+    const getPromptTemplateMenuEntries = PromptTemplates.createTelegramPromptTemplateMenuGetter({
         getCommands,
+        parseFrontmatter,
         getReservedCommandNames: Commands.getTelegramReservedCommandNames,
     });
     const getQueueMenuState = Menu.createTelegramModelMenuStateBuilder({
@@ -1042,7 +1020,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 isCompactionInProgress: lifecycle.isCompactionInProgress,
                 getBridgeStatusLineState: statusRuntime.getStatusState,
             }),
-            getPromptTemplateCommands,
+            getPromptTemplateCommands: getPromptTemplateMenuEntries,
         }),
         storeModelMenuState: modelMenuRuntime.storeState,
         isIdle,
@@ -1083,14 +1061,10 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         apply(mode) {
             return ThreadDisplay.applyTelegramThreadDisplaySetting(mode, {
                 getProfileKey: configStore.getActiveProfileName,
-                ownsLeader() {
-                    return getCurrentLeaderEpoch() !== undefined;
-                },
-                getLeaderSetter() {
-                    return telegramBusLeaderRuntime.setThreadDisplayMode;
-                },
-                getFollowerSetter() {
-                    return telegramBusFollowerRegistration.setThreadDisplayMode;
+                getRegisteredSetter() {
+                    return telegramBusFollowerRegistrationState.isRegistered()
+                        ? telegramBusFollowerRegistration.setThreadDisplayMode
+                        : undefined;
                 },
                 reloadConfig: configStore.load,
             });
@@ -1147,7 +1121,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 ...Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES,
                 ...Bus.getTelegramBusHeldCommandCapabilities(name),
             ]) &&
-                typeof selectedMenuDelivery === "function" &&
                 typeof inboundRouteRuntime.prepareHeldCommand === "function" &&
                 typeof inboundRouteRuntime.canPrepareHeldCommand === "function" &&
                 inboundRouteRuntime.canPrepareHeldCommand(name, {
@@ -1192,7 +1165,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         getLocalTarget() {
             if (telegramBusFollowerRegistrationState.isRegistered())
                 return telegramBusFollowerRegistrationState.getTarget();
-            return ownsTelegramDirectDelivery() ? telegramBusLeaderState.getTarget() : undefined;
+            return undefined;
         },
         isThreadModeDisabled() {
             return threadStore.getBotState().threadMode === "disabled";
@@ -1231,24 +1204,16 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             return undefined;
         const profile = configStore.getActiveProfileName() ?? "default";
         const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: getTelegramBotId() });
-        return {
+        return Journal.prepareTelegramThreadCleanupInspection({
             directory: Paths.resolveTelegramTempDir(), profile, botIdentity,
             pollingPath: telegramLeaderJournalPath.resolve(configStore.getActiveProfileName()),
             requiredJournalBindingKeys: [binding.recoveryKey, ...requiredJournalBindingKeys],
             ...(target.threadId !== undefined && ownInputs
                 ? { cleanup: { target: { chatId: target.chatId, threadId: target.threadId }, ownInputs,
                         ...(forwardedTab ? { forwardedTab } : {}) } } : {}),
-            limits: { maxDirectoryEntries: 10_000, maxFiles: 4096, maxBytes: 64 * 1024 * 1024,
-                maxEntries: 10_000, maxWork: 100_000 },
-            withSourceReference(path, operation) {
-                return telegramJournalReferenceRegistry.withReference({
-                    referenceClass: "operator-disposition",
-                    recoveryKey: Journal.createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity }),
-                }, operation);
-            },
-        };
+        }, telegramJournalReferenceRegistry);
     };
-    const { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority, captureRecreatedFollowerStartRecipient } = BusFollower.createTelegramBusQueueJournalAuthority({
+    const { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority, captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient } = BusFollower.createTelegramBusQueueJournalAuthority({
         instanceId: telegramInstanceId,
         registrationState: telegramBusFollowerRegistrationState,
         session: telegramSessionContextStore,
@@ -1258,22 +1223,18 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             return Threads.normalizeTelegramWorkspacePath(Pi.getExtensionContextCwd(ctx));
         },
         getFollowerProfileKey: getTelegramManualFollowerProfileKey,
+        getClassicOperator() {
+            return telegramBusFollowerRegistrationState.getRelayedThreadCapability() === false
+                ? configStore.getAllowedUserId() : undefined;
+        },
         getAdmissionProfileKey() {
             return workspaceAdmissionRuntime.resolve()?.getProfileKey();
         },
         getCurrentLeaderEpoch,
         hasPublishedFollowerBinding: threadStore.hasPublishedFollowerBinding,
-        getDonorJournalKey(role) {
-            if (role === "follower") {
-                const key = followerAdmissionLifecycleRuntime.getJournalBindingKey();
-                return key && resolveTelegramFollowerJournalBinding()?.recoveryKey === key ? key : undefined;
-            }
-            const leader = updateAdmissionRuntimeBinding.getLeader();
-            const pointer = lockRuntime.getJournalPath();
-            if (!pointer || leader?.getJournalPath() !== pointer)
-                return undefined;
-            const key = leader.getJournalBindingKey();
-            return key && resolveTelegramUpdateJournalBinding()?.recoveryKey === key ? key : undefined;
+        getDonorJournalKey() {
+            const key = followerAdmissionLifecycleRuntime.getJournalBindingKey();
+            return key && resolveTelegramFollowerJournalBinding()?.recoveryKey === key ? key : undefined;
         },
         recreatedStart: {
             ownsTransport: lockRuntime.owns,
@@ -1465,30 +1426,14 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         dismissGroupPlaceholder: groupPlaceholderRuntime.dismiss,
         sendTextReply,
         setMyCommands,
-        captureThreadNameRecipientAuthority(target, ctx) {
-            // Ordinary follower/classic dialogs keep their unguarded policy; closures are leader-local only.
-            if (telegramBusFollowerRegistrationState.isRegistered() ||
-                target.threadId === undefined)
-                return undefined;
-            // Pi creates a fresh context object per event and command, so authority follows the session, not the object.
-            const sessionGeneration = telegramSessionContextStore.getGeneration();
-            return Threads.createTelegramWorkspaceThreadRenameRecipient({
-                store: threadStore,
-                instanceId: telegramInstanceId,
-                target,
-                assertAuthority() {
-                    if (!telegramSessionContextStore.isCurrent(ctx, sessionGeneration))
-                        throw new Error("Telegram Thread name dialog lost Pi context.");
-                },
-                getAuthority: threadNameRecipientAuthority.getAuthority,
-            }).assertAuthority;
-        },
+        captureThreadNameRecipientAuthority,
         validateThreadName(threadName) {
             return ThreadNaming.getTelegramManualThreadDisplayNameValidationError(threadName);
         },
         renameCurrentThread: telegramThreadDisplayNameRenameBinding.rename,
         resetCurrentThreadName: telegramThreadDisplayNameResetBinding.reset,
         getCommands,
+        getPromptTemplateMenuEntries,
         downloadFile: downloadTelegramBridgeFile,
         captureFollowerRegistrationAuthority() { return telegramBusFollowerClients.captureApiAuthority("registration"); },
         getRegisteredFollowerTarget: telegramBusFollowerRegistrationState.getTarget,
@@ -1518,8 +1463,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         recordEvent: recordRuntimeEvent,
         getWorkspaceAdmission: workspaceAdmissionRuntime.resolve,
     };
-    const recoverStaleTelegramTopicApiError = Sync.createTelegramStaleTopicApiErrorRecoveryRuntime(staleTopicApiErrorRecoveryDeps);
-    const { owner: updateWorkerOwnerRuntime, leader: updateAdmissionLifecycleRuntime, follower: followerAdmissionLifecycleRuntime, } = Updates.createTelegramUpdateAdmissionRuntimeAssembly({
+    const { owner: updateWorkerOwnerRuntime, follower: followerAdmissionLifecycleRuntime, } = Updates.createTelegramUpdateAdmissionRuntimeAssembly({
         runtimeBinding: updateAdmissionRuntimeBinding,
         acquireSourceReference(role, binding) {
             return telegramJournalReferenceRegistry.acquire({
@@ -1588,7 +1532,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 if (target?.threadId === undefined)
                     return true;
                 const ctx = telegramSessionContextStore.get();
-                return !!ctx && captureAppendAuthority(ctx, generation)?.() === true;
+                // Use the same bounded binding observation as admission, before invoking the forwarded handler.
+                return !!ctx && captureAppendAuthority(ctx, generation, {})?.() === true;
             },
             async prepareBinding(binding) {
                 await telegramJournalBindingRuntime.prepareActiveFollowerSuccession(function () {
@@ -1609,23 +1554,17 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             openModelMenu: menuActions.openModelMenu,
         }),
     });
-    const acceptStagedQueueHandoff = Updates.createTelegramQueueHandoffRecipientRuntime({
-        staging: queueHandoffStagingRuntime,
-        captureRegistrationAuthority,
-        getRecipientOwner: updateWorkerOwnerRuntime.getQueueOwnerIdentity,
-        getLifecycleForBinding: updateAdmissionRuntimeBinding.getLifecycleForJournalBinding,
-        isTransportStampActive: telegramTransportStampRuntime.isActive,
-        dispatchNext: dispatchNextQueuedTelegramTurn,
-    });
     const followerDurableAdmissionRuntime = BusFollower.createTelegramBusFollowerDurableAdmissionRuntime({
-        journal: { appendForwarded: followerAdmissionLifecycleRuntime.appendForwarded },
+        journal: {
+            appendForwarded: followerAdmissionLifecycleRuntime.appendForwarded,
+            needsForwardedWake: followerAdmissionLifecycleRuntime.needsForwardedWake,
+        },
         signalWorker() {
             followerAdmissionLifecycleRuntime.signal();
         },
     });
     const promoteTelegramBusFollowerToLeader = BusFollower.createTelegramBusFollowerPromotionHandler({
         topicTargetStore: threadStore,
-        instanceId: telegramInstanceId,
         getActiveProfileName: configStore.getActiveProfileName,
         getSessionId: Pi.getExtensionContextSessionId,
         getWorkspaceAdmission: workspaceAdmissionRuntime.resolve,
@@ -1652,7 +1591,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
     });
     const agentMessageToolRoutingRuntime = Bindings.createTelegramAgentMessageToolRoutingRuntime({
         ownsLeader: lockRuntime.owns,
-        ownsDirectDelivery: ownsTelegramDirectDelivery,
+        ownsDirectDelivery() { return false; },
         isFollowerRegistered: telegramBusFollowerRegistrationState.isRegistered,
         getSourceTarget: proactivePushTargetGetter,
         getSourceThreadName() {
@@ -1671,6 +1610,9 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         },
         getOperatorUserId: configStore.getAllowedUserId,
         getLeaderState: lockRuntime.getState,
+        ownsWorkerEndpoint(lock) {
+            return telegramWorkerConnectionRuntime.ownsWorkerEndpoint(lock);
+        },
         getAuthenticatedSecret: telegramBusFollowerControlState.getActiveAuthSecret,
         getLeaderProtocol: telegramBusFollowerRegistrationState.getLeaderProtocol,
     };
@@ -1819,7 +1761,30 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             handleLiveRebindApply: followerLiveRebindRuntime.apply,
             handleLiveRebindSettle: followerLiveRebindRuntime.settle,
             durableAdmission: followerDurableAdmissionRuntime,
-            handleQueueHandoff: acceptStagedQueueHandoff,
+            handleQueueHandoff(envelope, ctx, generation) {
+                if (generation === undefined || !updateAdmissionRuntimeBinding.attachHandoffSession(function () {
+                    return BusFollower.createTelegramBusHandoffSession({
+                        registry: telegramJournalReferenceRegistry, journals: telegramJournalBindingRuntime,
+                        staging: queueHandoffStagingRuntime, getOwner: updateWorkerOwnerRuntime.getQueueOwnerIdentity,
+                        getSessionId() { return Pi.getExtensionContextSessionId(telegramSessionContextStore.get()); },
+                        getAdmissionProfileKey() { return workspaceAdmissionRuntime.resolve()?.getProfileKey(); },
+                        getActiveJournalBindingKey: followerAdmissionLifecycleRuntime.getJournalBindingKey,
+                        getLeaderState: telegramWorkerConnectionRuntime.getHandoffLeaderState,
+                        resolvePublishedSource: threadStore.resolvePublishedHandoffSource,
+                        capturePublicationRegistration: telegramBusFollowerRegistrationState.capturePublicationRegistration,
+                        captureRegistration(registered, target) {
+                            const current = telegramSessionContextStore.get();
+                            return current && captureRegistrationAuthority(current, registered, target, "donor");
+                        },
+                        isContextCurrent: telegramSessionContextStore.isCurrent,
+                        isTransportStampActive: telegramTransportStampRuntime.isActive,
+                        dispatchNext: dispatchNextQueuedTelegramTurn,
+                        onReleaseError(error) { recordRuntimeEvent("inbound-worker", error, { phase: "queue-handoff-release" }); },
+                    });
+                }, generation))
+                    throw new Error("Telegram queue handoff session is unavailable.");
+                return updateAdmissionRuntimeBinding.receiveHandoff(generation, envelope, ctx);
+            },
         },
         recovery: {
             getLeaderState: lockRuntime.getState,
@@ -1856,464 +1821,64 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         },
     });
     const telegramBusFollowerRegistration = telegramBusFollowerAssembly.registration;
-    const { admission: pollingAdmissionRuntime } = Polling.createTelegramDurablePollingRuntimeAssembly({
-        state: pollingControllerState,
-        canStart(ctx) {
-            return (telegramSessionContextStore.isCurrent(ctx) && lockRuntime.owns(ctx));
-        },
+    const telegramWorkerConnectionRuntime = TransportWorker.createTelegramElectedWorkerConnectionRuntime({
+        configStore,
+        lockRuntime,
+        session: telegramSessionContextStore,
+        registration: telegramBusFollowerRegistration,
+        registrationState: telegramBusFollowerRegistrationState,
+        threadStore,
+        journalReferences: telegramJournalReferenceRegistry,
+        resolveJournalBinding: resolveTelegramUpdateJournalBinding,
+        getEndpoint: getTelegramBusSocketPath,
+        getBindingKey: getTelegramManualFollowerProfileKey,
+        getBotId: getTelegramBotId,
+        getSessionId: Pi.getExtensionContextSessionId,
+        getCwd: Pi.getExtensionContextCwd,
+        onCursorConfigChange: telegramSyncStateRuntime.markConfigChange,
         onPersistentConflict(ctx, count) {
             return lockedPollingRuntime.onPersistentConflict(ctx, count);
         },
-        getConfig: configStore.get,
-        hasBotToken: configStore.hasBotToken,
-        deleteWebhook,
-        getUpdates,
-        filterEphemeralUpdates: groupHistoryBatchFilter,
-        prepareUpdateBatch: textGroupRuntime.prepareUpdateBatch,
-        captureProbeScope() {
-            const owned = captureTelegramStateAuthority();
-            const binding = resolveTelegramUpdateJournalBinding();
-            const operator = configStore.getAllowedUserId();
-            if (!owned || !binding || !operator || isTelegramThreadedMode())
-                return undefined;
-            const { runtimeKey, recoveryKey } = binding;
-            return {
-                runtimeKey, recoveryKey,
-                current() {
-                    return owned() && operator === configStore.getAllowedUserId() && !isTelegramThreadedMode() &&
-                        threadStore.getBotState().threadMode === "disabled" &&
-                        !telegramBusFollowerRegistry.list().length && !threadStore.listWorkspaceBindings().length &&
-                        !threadStore.listPendingProvisions().length;
-                },
-                clearanceRevision() {
-                    const operator = configStore.getAllowedUserId();
-                    const assigned = getAssignedTelegramTarget();
-                    if (!operator || (assigned && (assigned.threadId !== undefined || assigned.chatId !== operator)))
-                        return undefined;
-                    const restore = resolveWorkspaceRestoreStore();
-                    if (!restore || !threadStore.isClassicPollingWorkspaceClear(restore))
-                        return undefined;
-                    const inspection = prepareTemporaryThreadJournalInspection({ chatId: operator }, []);
-                    if (!inspection || !Journal.isTelegramThreadCleanupJournalNamespaceClear(inspection))
-                        return undefined;
-                    return Journal.withTelegramResolvedUpdateJournalReference({
-                        registry: telegramJournalReferenceRegistry,
-                        resolveBinding: resolveTelegramUpdateJournalBinding,
-                        referenceClass: "polling-cursor",
-                        operation(binding) {
-                            if (binding.runtimeKey !== runtimeKey || binding.recoveryKey !== recoveryKey)
-                                return undefined;
-                            const file = binding.journal.readCursorSource?.();
-                            if (!file || file.entries.length || file.sourceCompletions?.length || file.operatorDispositions?.length)
-                                return undefined;
-                            return file.revision ?? 0;
-                        },
-                    });
-                },
-                async withEmptyProbe(run) {
-                    return Journal.withTelegramResolvedUpdateJournalReference({
-                        registry: telegramJournalReferenceRegistry,
-                        resolveBinding: resolveTelegramUpdateJournalBinding,
-                        referenceClass: "polling-cursor",
-                        async operation(active) {
-                            const { readCursorSource, readLowCursorStop, completeEmptyProbe } = active.journal;
-                            if (active.runtimeKey !== runtimeKey || active.recoveryKey !== recoveryKey || !readCursorSource)
-                                return false;
-                            return run({
-                                readCursorSource, readLowCursorStop, completeEmptyProbe,
-                                current() {
-                                    const live = resolveTelegramUpdateJournalBinding();
-                                    return live?.runtimeKey === runtimeKey && live.recoveryKey === recoveryKey;
-                                },
-                            });
-                        },
-                    }) ?? false;
-                },
-            };
-        },
-        journal: {
-            capturePollingAppend(current) {
-                const owned = lockRuntime.capturePollingOwner(telegramSessionContextStore);
-                return updateAdmissionLifecycleRuntime.capturePollingAppend(function () {
-                    return current() && owned();
-                });
-            },
-            appendBatch(updates, acceptedThroughUpdateId, pollingBatch, cutover) {
-                if (!lockRuntime.owns())
-                    throw new TelegramApi.TelegramApiAuthorityError(true);
-                return updateAdmissionLifecycleRuntime.appendBatch(updates, acceptedThroughUpdateId, cutover?.current, pollingBatch, cutover);
-            },
-            getPollingSnapshot() {
-                const snapshot = Journal.withTelegramResolvedUpdateJournalReference({
-                    registry: telegramJournalReferenceRegistry,
-                    resolveBinding: resolveTelegramUpdateJournalBinding,
-                    referenceClass: "polling-cursor",
-                    operation(binding) {
-                        const { acceptedThroughUpdateId, pollingBatch, emptyProbeStop } = binding.journal.read();
-                        return { acceptedThroughUpdateId, pollingBatch, emptyProbeStop };
-                    },
-                });
-                if (!snapshot)
-                    throw new Error("Telegram polling journal is unavailable.");
-                return snapshot;
-            },
-            getAcceptedThroughUpdateId() {
-                return Journal.withTelegramResolvedUpdateJournalReference({
-                    registry: telegramJournalReferenceRegistry,
-                    resolveBinding: resolveTelegramUpdateJournalBinding,
-                    referenceClass: "polling-cursor",
-                    operation(binding) {
-                        return binding.journal.readPollingCursor();
-                    },
-                });
-            },
-            readLowCursorStop() {
-                const result = Journal.withTelegramResolvedUpdateJournalReference({
-                    registry: telegramJournalReferenceRegistry,
-                    resolveBinding: resolveTelegramUpdateJournalBinding,
-                    referenceClass: "polling-cursor",
-                    operation(binding) {
-                        return { stop: binding.journal.readLowCursorStop() };
-                    },
-                });
-                if (!result)
-                    throw new Error("Telegram update journal binding is unavailable.");
-                return result.stop;
-            },
-            recordLowCursorStop(input) {
-                if (!lockRuntime.owns())
-                    throw new Error("Telegram low-cursor stop publication requires current Telegram polling authority.");
-                const result = Journal.withTelegramResolvedUpdateJournalReference({
-                    registry: telegramJournalReferenceRegistry,
-                    resolveBinding: resolveTelegramUpdateJournalBinding,
-                    referenceClass: "polling-cursor",
-                    operation(binding) {
-                        const recorded = binding.journal.recordLowCursorStop({
-                            savedCursor: input.savedCursor,
-                            first: input.first,
-                            last: input.last,
-                            count: input.count,
-                            isCurrent() {
-                                return lockRuntime.owns() && input.isCurrent();
-                            },
-                        });
-                        return { recorded };
-                    },
-                });
-                if (!result)
-                    throw new Error("Telegram update journal binding is unavailable.");
-                if (!result.recorded)
-                    throw new Error("Telegram low-cursor stop evidence was not recorded.");
-                return result.recorded;
-            },
-            async prepareCursorCutover(isCurrent, isPending) {
-                const legacy = configStore.getLegacyPollingCursor();
-                if (legacy === undefined)
-                    return;
-                const cursor = configStore.captureLegacyPollingCursor(legacy);
-                const profile = configStore.captureConnectionScope();
-                const owned = lockRuntime.capturePollingOwner(telegramSessionContextStore);
-                const cutover = Journal.withTelegramResolvedUpdateJournalReference({
-                    registry: telegramJournalReferenceRegistry,
-                    resolveBinding: resolveTelegramUpdateJournalBinding,
-                    referenceClass: "polling-cursor",
-                    operation(binding) {
-                        return Polling.cutOverTelegramPollingCursor({
-                            getLegacyCursor: configStore.getLegacyPollingCursor,
-                            ...Journal.captureTelegramLegacyCursorTransfer(binding, resolveTelegramUpdateJournalBinding, function () { return isCurrent() && owned() && profile() && configStore.getLegacyPollingCursor() === legacy; }, function () { return isPending() && profile(); }, cursor.withCursor, function (error) { recordRuntimeEvent("polling", error, { phase: "legacy-admission-release" }); }),
-                            async removeLegacyCursor(confirm) {
-                                await cursor.remove(confirm);
-                                telegramSyncStateRuntime.markConfigChange("config-persist");
-                            },
-                        });
-                    },
-                });
-                if (!cutover)
-                    throw new Error("Telegram update journal binding is unavailable.");
-                await cutover;
-            },
-            getEntryCount: updateAdmissionLifecycleRuntime.getJournalEntryCount,
-            signalWorker: updateAdmissionLifecycleRuntime.signal,
-            getBootstrapEntryCount() {
-                return (Journal.withTelegramResolvedUpdateJournalReference({
-                    registry: telegramJournalReferenceRegistry,
-                    resolveBinding: resolveTelegramUpdateJournalBinding,
-                    referenceClass: "polling-bootstrap",
-                    operation(binding) {
-                        return binding.journal.read().entries.length;
-                    },
-                }) ?? 0);
-            },
-            onSessionStart: updateAdmissionLifecycleRuntime.onSessionStart,
-        },
-        stopTypingLoop: typing.stop,
+        setTopicModeUnavailable: telegramThreadCapabilityState.setTopicModeUnavailable,
+        setBusPollingStarted: telegramThreadCapabilityState.setBusPollingStarted,
         updateStatus,
-        onPollingStateChange: runtimeDiagnostics.scheduleSnapshotPersist,
-        recordRuntimeEvent,
-    });
-    const authorizeFollowerApiCall = Bus.createTelegramFollowerApiCallAuthorizer({
-        isMessageOwned: messageOwnershipRuntime.isOwnedByFollower,
-    });
-    const selectedMenuDelivery = BusLeader.createTelegramBusSelectedMenuDeliveryHandler({
-        followerRegistry: telegramBusFollowerRegistry,
-        protocolIdentity: telegramBusProtocolIdentity,
-        recordRuntimeEvent,
-        workspace: {
-            getScopeKey() {
-                return workspaceAdmissionRuntime.resolve()?.getProfileKey();
-            },
-            captureAuthority() {
-                const isCurrent = captureTelegramStateAuthority(), epoch = lockRuntime.getOwnedLeaderEpoch(), operatorUserId = configStore.getAllowedUserId();
-                return isCurrent &&
-                    epoch !== undefined &&
-                    operatorUserId !== undefined
-                    ? {
-                        executor: {
-                            instanceId: telegramInstanceId,
-                            leaderEpoch: String(epoch),
-                        },
-                        operatorUserId,
-                        isCurrent,
-                    }
-                    : undefined;
-            },
-            getStore: resolveWorkspaceRestoreStore,
-            threadStore,
-            getJournalBindingKey: liveFollowerPorts.getJournalBindingKey,
-            run: telegramWorkspaceOperationRuntime.run,
-        },
-        api: {
-            runtime: directTelegramApiRuntime,
-            authorize: authorizeFollowerApiCall,
-            record(record, assertCurrent) {
-                assertCurrent();
-                messageOwnershipRuntime.recordFollower(record);
-                assertCurrent();
-                return messageOwnershipRuntime.isOwnedByFollower(record);
-            },
-        },
-    });
-    const telegramSessionFolderSweeper = Recovery.createTelegramSessionFolderSweeper({
-        withOwnedTransport: lockRuntime.withOwnedTransport,
-        serialize: withTelegramJournalSourceSerialization,
-        getSessionsDir: Paths.resolveTelegramSessionsDir,
-        getBotIdentity() {
-            const botToken = configStore.getBotToken();
-            return botToken ? Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: getTelegramBotId() }) : undefined;
-        },
-        getProfileName: configStore.getActiveProfileName,
-        getKeptSessionIds(protectPending, recentSinceMs) {
-            const followers = telegramBusFollowerRegistry.list();
-            const profile = configStore.getActiveProfileName();
-            return [
-                ...threadStore.listWorkspaceSessionIdsForSweep({
-                    followers, recentSinceMs,
-                    protect(source) {
-                        protectPending(Paths.resolveTelegramSessionJournalPath(source.sessionId, source.recipientBindingKey, undefined, profile));
-                    },
-                }),
-                ...followers.map(function followerSession(follower) {
-                    return follower.sessionId;
-                }),
-                Pi.getExtensionContextSessionId(telegramSessionContextStore.get()),
-            ];
-        },
-    });
-    const retiredJournalCleanup = Recovery.createTelegramRetiredJournalCleanup({
-        store: threadStore,
-        runExclusive: telegramWorkspaceOperationRuntime.runExclusive,
-        serialize: withTelegramJournalSourceSerialization,
-        getDirectory: Paths.resolveTelegramTempDir,
-        resolveJournalPath(source, profile) {
-            return Paths.resolveTelegramSessionJournalPath(source.sessionId, source.recipientBindingKey, undefined, profile);
-        },
-        getProfileName: configStore.getActiveProfileName,
-        getProfileKey() { return workspaceAdmissionRuntime.resolve()?.getProfileKey(); },
-        getBotToken: configStore.getBotToken,
-        getBotId: getTelegramBotId,
-        getLeaderEpoch: getCurrentLeaderEpoch,
-        getGeneration: telegramSessionContextStore.getGeneration,
-        onError() { recordRuntimeEvent("Retired Workspace journal cleanup deferred.", { phase: "pressure-journal-cleanup" }); },
-    });
-    const telegramBusLeaderRuntime = BusLeader.createTelegramBusLeaderRuntimeAssembly({
-        runtime: {
-            socketPath: getTelegramBusSocketPath,
-            commitEndpointPublication: lockRuntime.commitEndpointPublication,
-            followerRegistry: telegramBusFollowerRegistry,
-            authSecret: telegramBusAuthSecret,
-            protocolIdentity: telegramBusProtocolIdentity,
-            verifyHandoffSource: Updates.createTelegramQueueHandoffSourceVerifier({
-                getLeaderEpoch: getCurrentLeaderEpoch,
-                getLeaderOwner: updateWorkerOwnerRuntime.getQueueOwnerIdentity,
-                getPollingPath: lockRuntime.getJournalPath,
-                getFollowerKey: liveFollowerPorts.getJournalBindingKey,
-                journals: telegramJournalBindingRuntime,
-                hasPublishedSource(follower) {
-                    const { instanceId, profileKey, sessionId, cwd, target, slot } = follower;
-                    return !!profileKey && !!sessionId && !!cwd && !!target && !!slot &&
-                        threadStore.hasPublishedFollowerBinding({ instanceId, profileKey, sessionId, cwd, target, slot }, true);
-                },
-            }),
-            getRequiredWorkspaceReaderCapabilities: BusLeader.createTelegramBusWorkspaceReaderCapabilityResolver(threadStore),
-            selectedMenuDelivery,
-            artifactApi: directTelegramApiRuntime,
-            artifactMaxBytes: OutboundAttachments.getTelegramArtifactByteLimit(),
-            captureApiTransport() {
-                return lockedPollingRuntime.captureCurrentTransportAuthority();
-            },
-            captureArtifactTransport: captureArtifactTransportAuthority,
-            startPolling: pollingAdmissionRuntime.start,
-            stopPolling: pollingAdmissionRuntime.stop,
-            authorizeFollowerApiCall,
-            resolveAgentTarget(follower, selector) {
-                return agentMessageRuntime.resolveTarget(selector, follower.target);
-            },
-            routeAgentMessage(follower, message) {
-                return agentMessageRuntime.route({
-                    sourceTarget: follower.target,
-                    sourceThreadName: follower.threadName,
-                    message,
-                });
-            },
-            isFollowerProcessAlive: ProcessIdentity.isProcessAlive,
-            afterFollowerPrune() {
-                telegramSessionFolderSweeper.sweep();
-                retiredJournalCleanup.afterFollowerPrune();
-            },
-            shouldCleanupConfirmedDeadFollower: configControls.resolveAutomaticThreadCleanupEnabled,
-            recordFollowerMessageOwnership(record) {
-                messageOwnershipRuntime.recordFollower(record);
-            },
-        },
-        getAllowedUserId: configStore.getAllowedUserId,
-        instanceId: telegramInstanceId,
-        getCwd: Pi.getExtensionContextCwd,
-        getSessionId: Pi.getExtensionContextSessionId,
-        getSessionGeneration: telegramSessionContextStore.getGeneration,
-        getTelegramProfile: configStore.getActiveProfileName,
-        getThreadDisplayMode() {
-            return Config.resolveTelegramThreadDisplayMode(configStore.get());
-        },
-        persistThreadDisplayMode(mode, isCurrent) {
-            return Config.setTelegramThreadDisplayMode(configStore, mode, isCurrent);
-        },
-        onThreadDisplayChanged() {
-            const ctx = telegramSessionContextStore.get();
-            if (ctx)
-                updateStatus(ctx);
-        },
-        shouldForceFreshUnnamed: telegramThreadCapabilityState.shouldForceFreshLeaderThread,
-        getRequestedThreadName: telegramThreadCapabilityState.getRequestedThreadName,
-        topicTargetStore: threadStore,
-        getWorkspaceAdmission: workspaceAdmissionRuntime.resolve,
-        runWorkspaceOperation: telegramWorkspaceOperationRuntime.run,
-        captureWorkspaceExternalProtection,
-        workspaceRotation: {
-            settleReleasedJournalSources: retiredJournalCleanup.settle,
-            shouldDeleteReleasedThread: configControls.resolveAutomaticThreadCleanupEnabled,
-            getAdmission: workspaceAdmissionRuntime.resolve,
-            runExclusive: telegramWorkspaceOperationRuntime.runExclusive,
-            deleteThread: directTelegramApiRuntime.deleteWorkspaceThread,
-        },
-        callApi(method, body, options) {
-            return directTelegramApiRuntime.call(method, body, options);
-        },
-        callMultipart: directTelegramApiRuntime.callMultipart,
-        downloadFile: directTelegramApiRuntime.downloadFile,
-        recoverStaleTargetError: recoverStaleTelegramTopicApiError,
-        getCurrentLeaderEpoch,
-        getThreadReconciliationMachineState: threadReconciliationRuntime.getState,
-        recordThreadReconciliationPlan,
-        getSyncState: telegramSyncStateRuntime.getState,
-        setSyncState: telegramSyncStateRuntime.setState,
-        setLeaderTarget: telegramBusLeaderState.set,
-        onProvisioningStart: telegramProvisioningActivity.start,
-        onProvisioningEnd: telegramProvisioningActivity.end,
         recordRuntimeEvent,
     });
     queueHandoffReconciliationBinding.set(Updates.createTelegramQueueHandoffReconciliationRuntimeAssembly({
         captureDonorAuthority,
         hasPendingDispatch: lifecycle.hasDispatchPending,
         canHandoffSteerWithRecipient(recipient) {
-            const live = telegramBusFollowerRegistry.get(recipient.instanceId);
-            return live?.registrationGeneration === recipient.registrationGeneration &&
-                [telegramBusProtocolIdentity, live?.protocol,
-                    ...(telegramBusFollowerRegistrationState.isRegistered() ? [telegramBusFollowerRegistrationState.getLeaderProtocol()] : [])]
-                    .every(Bus.hasTelegramBusSteerQueueHandoffCapability);
+            return [telegramBusProtocolIdentity, recipient.protocol, telegramBusFollowerRegistrationState.getLeaderProtocol()]
+                .every(Bus.hasTelegramBusSteerQueueHandoffCapability);
         },
-        ownsDirect: lockRuntime.owns,
         isFollowerRegistered: telegramBusFollowerRegistrationState.isRegistered,
         isBusEnabled: isTelegramBusRuntimeEnabled,
+        getRegisteredTarget: telegramBusFollowerRegistrationState.getTarget,
+        discoverTarget: BusFollower.createTelegramBusFollowerQueueTargetClient({
+            instanceId: telegramInstanceId, createRequestId: telegramBusFollowerClients.createRequestId,
+            protocolIdentity: telegramBusProtocolIdentity, registrationState: telegramBusFollowerRegistrationState,
+            getLeaderState: telegramWorkerConnectionRuntime.getHandoffLeaderState,
+            getLeaderSocketPath: getTelegramBusSocketPath,
+            getActiveAuthSecret: telegramBusFollowerControlState.getActiveAuthSecret,
+            getReadySessionId: telegramBusFollowerAssembly.getReadySessionId,
+            getSessionGeneration: telegramSessionContextStore.getGeneration,
+        }),
         canHandoffWithLeader() {
             return !!telegramBusFollowerAssembly.getReadySessionId() && Bus.hasTelegramBusCapability(telegramBusFollowerRegistrationState.getLeaderProtocol(), Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF);
         },
-        listFollowers: telegramBusFollowerRegistry.list,
         createRecipientJournalResolver: telegramJournalBindingRuntime.createRecipientResolver,
         queueStore: telegramQueueStore,
         admission: updateAdmissionRuntimeBinding,
         createHandoffToken: Journal.createTelegramUpdateQueueHandoffToken,
-        createRequestId: telegramBusFollowerClients.createRequestId,
         donorInstanceId: telegramInstanceId,
-        authSecret: telegramBusAuthSecret,
         stageThroughFollower: telegramBusFollowerClients.queueHandoff,
-        routeThroughLeader: telegramBusLeaderRuntime.routeQueueHandoff,
         recordRuntimeEvent,
     }));
-    const telegramLeaderHealthRuntime = Sync.createTelegramLeaderHealthRuntime({
-        callGetMe() {
-            return directTelegramApiRuntime.call("getMe", {});
-        },
-        getSyncState: telegramSyncStateRuntime.getState,
-        setSyncState: telegramSyncStateRuntime.setState,
-        recordEvent: recordRuntimeEvent,
-    });
-    const telegramThreadCapabilityRuntime = Polling.createTelegramThreadCapabilityOrchestration({
-        state: telegramThreadCapabilityState,
-        failureLog: runtimeDiagnostics.createFailureLog({
-            category: "bus",
-            failurePhase: "capability-monitor",
-            outcomePhase: "capability-monitor-recovered",
-            label: "Threaded Mode capability probe",
-        }),
-        getAllowedUserId: configStore.getAllowedUserId,
-        callApi: callTelegramApi,
-        observeGroupVisibility(value) {
-            groupHistoryBuffer.observeVisibility(configStore.getActiveProfileName(), value);
-        },
-        topicTargetStore: threadStore,
-        isBusRuntimeEnabled: isTelegramBusRuntimeEnabled,
-        ownsLock: lockRuntime.owns,
-        isFollowerRegistered: telegramBusFollowerRegistrationState.isRegistered,
-        getRelayedThreadCapability: telegramBusFollowerRegistrationState.getRelayedThreadCapability,
-        startClassicPolling: pollingAdmissionRuntime.start,
-        stopClassicPolling: pollingAdmissionRuntime.stop,
-        startBusLeaderPolling: telegramBusLeaderRuntime.startPolling,
-        stopBusLeaderPolling: telegramBusLeaderRuntime.stopPolling,
-        startLeaderHealth: telegramLeaderHealthRuntime.start,
-        stopLeaderHealth: telegramLeaderHealthRuntime.stop,
-        registerFollowerWithLeader: telegramBusFollowerRegistration.registerWithLeader,
-        restoreFollowerWithLeader(ctx, owner) {
-            return telegramBusFollowerRegistration.registerWithLeader(ctx, owner, {
-                restoreWorkspace: true,
-            });
-        },
-        hasRememberedWorkspaceBinding(ctx) {
-            return threadStore.hasWorkspaceBinding(Pi.getExtensionContextCwd(ctx), Pi.getExtensionContextSessionId(ctx));
-        },
-        suspendLiveThreadTarget: telegramBusLeaderState.clear,
-        stopFollowerRegistration: telegramBusFollowerRegistration.stop,
-        isTopicModeUnavailableError: Threads.isTelegramTopicModeUnavailableError,
-        updateStatus,
-        recordEvent: recordRuntimeEvent,
-    });
-    const telegramThreadCapabilityMonitor = telegramThreadCapabilityRuntime.monitor;
-    observedThreadTargetBinding.set(telegramThreadCapabilityRuntime.observeTarget);
-    const threadAwarePollingPorts = telegramThreadCapabilityRuntime.pollingPorts;
     const lockedPollingRuntime = Locks.createTelegramLockedPollingRuntime({
         lock: lockRuntime,
         captureConfigScope: configStore.captureConnectionScope,
         captureStorageScope: threadStore.captureReadScope,
-        getLeaderEndpoint: getTelegramBusSocketPath,
+        getLeaderEndpoint: telegramWorkerConnectionRuntime.getLeaderEndpoint,
         proveOwnerUnresponsive: proveTelegramLeaderUnresponsive,
         assertConnectionAdmission(path, profiles) {
             stateTransaction.assertReady(path);
@@ -2327,19 +1892,18 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 WorkspaceAdmission.assertTelegramConnectionAdmission(state.profiles, profiles, resetting);
             });
         },
-        transportMonitor: telegramThreadCapabilityMonitor,
         hasBotToken: configStore.hasBotToken,
         getBotTokenDiagnostic: configStore.getBotTokenDiagnostic,
         canStartPolling: Pi.canStartPollingInExtensionContext,
         isContextCurrent: telegramSessionContextStore.isCurrent,
         getSessionId: Pi.getExtensionContextSessionId,
         formatStartBlockedMessage: Pi.formatPollingStartBlockedByRunMode,
-        startPolling: threadAwarePollingPorts.startPolling,
-        stopPolling: threadAwarePollingPorts.stopPolling,
-        canAutoStartSession: threadAwarePollingPorts.canAutoStartSession,
-        registerFollowerWithOwner: threadAwarePollingPorts.registerFollowerWithOwner,
-        restoreFollowerWithOwner: threadAwarePollingPorts.restoreFollowerWithOwner,
-        stopFollowerRegistration: threadAwarePollingPorts.stopFollowerRegistration,
+        startPolling: telegramWorkerConnectionRuntime.startPolling,
+        stopPolling: telegramWorkerConnectionRuntime.stop,
+        canAutoStartSession: telegramWorkerConnectionRuntime.canAutoStartSession,
+        registerFollowerWithOwner: telegramWorkerConnectionRuntime.registerFollower,
+        restoreFollowerWithOwner: telegramWorkerConnectionRuntime.restoreFollower,
+        stopFollowerRegistration: telegramWorkerConnectionRuntime.stopFollowerRegistration,
         onTransportAvailabilityChanged() {
             deliveryLifecycleRuntime.requestTransportRefresh();
             modelContextAvailabilityRuntime.reconcile();
@@ -2351,13 +1915,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         recordRuntimeEvent,
     });
     const { disconnect: disconnectTelegramAndDeleteCurrentThread, cleanupForSessionRestart: cleanupTelegramThreadForSessionRestart, } = Sync.createTelegramThreadDisconnectAssembly({
-        instanceId: telegramInstanceId,
-        getCurrentThreadRecord: findCurrentThreadRecord,
-        topicTargetStore: threadStore,
-        callApi: callTelegramApi,
+        getRegisteredTarget: telegramBusFollowerRegistrationState.getTarget,
         getCurrentLeaderEpoch,
-        getLeaderTarget: telegramBusLeaderState.getTarget,
-        clearLeaderTarget: telegramBusLeaderState.clear,
         disconnectFollowerThread: telegramBusFollowerRegistration.disconnectFromLeader,
         getSyncState: telegramSyncStateRuntime.getState,
         setSyncState: telegramSyncStateRuntime.setState,
@@ -2428,6 +1987,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         follower: {
             registrationState: telegramBusFollowerRegistrationState,
             registrationRuntime: telegramBusFollowerRegistration,
+            captureRecipient: getTelegramManualFollowerProfileKey.captureRecipient,
             instanceId: telegramInstanceId,
             suspendPolling: lockedPollingRuntime.suspend,
             isLeader: lockRuntime.owns,
@@ -2457,7 +2017,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 sealHandoffSession: updateAdmissionRuntimeBinding.sealHandoffSession,
                 onSessionShutdown: updateAdmissionRuntimeBinding.onSessionShutdown,
             },
-            capabilityMonitor: telegramThreadCapabilityMonitor,
+            capabilityMonitor: telegramWorkerConnectionRuntime.capabilityMonitor,
             queueWatchdog: queueDispatchWatchdogRuntime,
             guestPlaceholder: {
                 stopAll() {
@@ -2471,64 +2031,15 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
     });
     const sessionLifecycleRuntime = Lifecycle.createTelegramBridgeSessionLifecycleAssembly(telegramBridgeSessionLifecycleDeps);
     // --- Extension API Bindings ---
-    const threadNameRecipientAuthority = {
-        getAuthority() {
-            const ctx = telegramSessionContextStore.get();
-            return {
-                context: ctx,
-                sessionId: Pi.getExtensionContextSessionId(ctx),
-                sessionGeneration: telegramSessionContextStore.getGeneration(),
-                cwd: ctx && Pi.getExtensionContextCwd(ctx),
-                profileName: configStore.getActiveProfileName(),
-                botToken: configStore.getBotToken(),
-                operatorUserId: configStore.getAllowedUserId(),
-                leaderEpoch: getCurrentLeaderEpoch(),
-                ownsDirectDelivery: ownsTelegramDirectDelivery(),
-                followerRegistered: telegramBusFollowerRegistrationState.isRegistered(),
-                localTarget: telegramBusLeaderState.getTarget(),
-                localSlot: telegramBusLeaderState.getIdentity()?.slot,
-            };
-        },
-    };
     telegramThreadDisplayNameRenameBinding.bind({
         async rename(expectedTarget, threadName, options) {
             try {
                 const assertCaller = options?.assertAuthority;
                 assertCaller?.();
-                if (telegramBusFollowerRegistrationState.isRegistered()) {
-                    // A local connect attempt can fence socket issuance, not remote effects after the write.
-                    // Telegram commands carrying a recipient guard still require the direct recipient path.
-                    if (assertCaller && options?.source !== "connect")
-                        return {
-                            ok: false,
-                            message: "Guarded follower Workspace Thread rename is unavailable.",
-                        };
-                    if (typeof expectedTarget.threadId !== "number") {
-                        return {
-                            ok: false,
-                            message: "Telegram Workspace Thread target is unavailable.",
-                        };
-                    }
-                    const renamedThreadName = await telegramBusFollowerRegistration.renameThread?.({
-                        chatId: expectedTarget.chatId,
-                        threadId: expectedTarget.threadId,
-                    }, threadName, assertCaller);
-                    assertCaller?.();
-                    if (!renamedThreadName) {
-                        return {
-                            ok: false,
-                            message: "Telegram follower Workspace Thread rename is unavailable.",
-                        };
-                    }
-                    return {
-                        ok: true,
-                        threadName: renamedThreadName,
-                    };
-                }
-                if (!ownsTelegramDirectDelivery()) {
+                if (!telegramBusFollowerRegistrationState.isRegistered()) {
                     return {
                         ok: false,
-                        message: "Telegram Workspace Thread rename requires an active leader or follower connection.",
+                        message: "Telegram Workspace Thread rename requires an active connection.",
                     };
                 }
                 if (typeof expectedTarget.threadId !== "number") {
@@ -2537,32 +2048,20 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                         message: "Telegram Workspace Thread target is unavailable.",
                     };
                 }
-                const target = {
+                const renamedThreadName = await telegramBusFollowerRegistration.renameThread?.({
                     chatId: expectedTarget.chatId,
                     threadId: expectedTarget.threadId,
-                };
-                const recipient = assertCaller
-                    ? Threads.createTelegramWorkspaceThreadRenameRecipient({
-                        store: threadStore,
-                        instanceId: telegramInstanceId,
-                        target,
-                        assertAuthority: assertCaller,
-                        getAuthority: threadNameRecipientAuthority.getAuthority,
-                    })
-                    : undefined;
-                const renamed = options?.source === "connect"
-                    ? await telegramBusLeaderRuntime.renameLeaderThread(threadName, target, recipient?.assertAuthority)
-                    : await telegramBusLeaderRuntime.renameLeaderThreadAdmitted(threadName, target, recipient?.assertAuthority);
-                recipient?.assertResult(renamed);
-                telegramBusLeaderState.set({
-                    target: renamed.target,
-                    slot: renamed.slot,
-                    threadName: renamed.manualThreadName ?? renamed.threadName,
-                });
-                recipient?.assertResult(renamed);
+                }, threadName, assertCaller);
+                assertCaller?.();
+                if (!renamedThreadName) {
+                    return {
+                        ok: false,
+                        message: "Telegram follower Workspace Thread rename is unavailable.",
+                    };
+                }
                 return {
                     ok: true,
-                    threadName: renamed.manualThreadName,
+                    threadName: renamedThreadName,
                 };
             }
             catch (error) {
@@ -2580,12 +2079,12 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             try {
                 const assertCaller = options?.assertAuthority;
                 assertCaller?.();
-                const wasFollower = telegramBusFollowerRegistrationState.isRegistered();
-                if (wasFollower && assertCaller)
+                if (!telegramBusFollowerRegistrationState.isRegistered()) {
                     return {
                         ok: false,
-                        message: "Guarded follower Workspace Thread reset is unavailable.",
+                        message: "Telegram Workspace Thread name reset requires an active connection.",
                     };
+                }
                 if (typeof expectedTarget.threadId !== "number") {
                     return {
                         ok: false,
@@ -2596,38 +2095,14 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                     chatId: expectedTarget.chatId,
                     threadId: expectedTarget.threadId,
                 };
-                const recipient = assertCaller
-                    ? Threads.createTelegramWorkspaceThreadResetRecipient({
-                        store: threadStore,
-                        instanceId: telegramInstanceId,
-                        target,
-                        assertAuthority: assertCaller,
-                        getAuthority: threadNameRecipientAuthority.getAuthority,
-                    })
-                    : undefined;
-                const result = wasFollower
-                    ? await telegramBusFollowerRegistration.resetThreadName?.(target)
-                    : (await (recipient
-                        ? telegramBusLeaderRuntime.resetLeaderThreadName(target, recipient.assertAuthority)
-                        : telegramBusLeaderRuntime.resetLeaderThreadName(target))).threadName;
+                const result = await telegramBusFollowerRegistration.resetThreadName?.(target, assertCaller);
+                assertCaller?.();
                 if (!result) {
                     return {
                         ok: false,
                         message: "Thread display name reset is unavailable.",
                     };
                 }
-                recipient?.assertResult(result);
-                const leaderTarget = telegramBusLeaderState.getTarget();
-                if (!wasFollower && leaderTarget) {
-                    telegramBusLeaderState.set({
-                        target: leaderTarget,
-                        threadName: result,
-                        ...(recipient
-                            ? { slot: telegramBusLeaderState.getIdentity()?.slot }
-                            : {}),
-                    });
-                }
-                recipient?.assertResult(result);
                 return {
                     ok: true,
                     threadName: result,
@@ -2657,10 +2132,9 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         refreshProfileStateAfterReset: threadStore.refresh,
         // Ordinary disconnect failures remain protective; explicit connect alone prepares the approved envelope reset.
         getDisconnectThreadName() {
-            const record = findCurrentThreadRecord();
-            if (!record?.target.threadId)
+            if (!telegramBusFollowerRegistrationState.getTarget()?.threadId)
                 return undefined;
-            return record.threadName ?? "current Telegram thread";
+            return telegramBusFollowerRegistrationState.getThreadName() ?? "current Telegram thread";
         },
         async onTransportChanged() {
             groupHistoryBuffer.clearAll();
@@ -2702,18 +2176,24 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 channel: channel,
                 markdown,
                 async observeChannel(channelAddress) {
-                    return telegramApiRuntime.call("getChat", {
-                        chat_id: channelAddress,
+                    return await telegramBusFollowerClients.channelOperation({
+                        kind: "getChat",
+                        channel: channelAddress,
                     });
                 },
-                async send(channelAddress, body) {
-                    const sent = await telegramApiRuntime.call("sendRichMessage", {
-                        chat_id: channelAddress,
-                        rich_message: { markdown: body },
+                async send(channelAddress, body, channelId) {
+                    const sent = await telegramBusFollowerClients.channelOperation({
+                        kind: "sendText",
+                        channel: channelAddress,
+                        channelId,
+                        markdown: body,
                         ...(options.replyMarkup
-                            ? { reply_markup: options.replyMarkup }
+                            ? { replyMarkup: options.replyMarkup }
                             : {}),
-                    });
+                    }, { assertAuthority() {
+                            if (!lockRuntime.owns())
+                                throw new Error("Telegram channel delivery requires direct leader transport ownership.");
+                        } });
                     return { messageId: sent.message_id, chat: sent.chat };
                 },
             });
@@ -2742,19 +2222,27 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                 markdown,
                 media,
                 async observeChannel(channelAddress) {
-                    return telegramApiRuntime.call("getChat", {
-                        chat_id: channelAddress,
+                    return await telegramBusFollowerClients.channelOperation({
+                        kind: "getChat",
+                        channel: channelAddress,
                     });
                 },
-                async send(channelAddress) {
-                    const sent = await telegramApiRuntime.callMultipart(media.kind === "photo" ? "sendPhoto" : "sendVideo", {
-                        chat_id: String(channelAddress),
+                async send(channelAddress, _body, channelId) {
+                    const sent = await telegramBusFollowerClients.channelOperation({
+                        kind: "sendMedia",
+                        channel: channelAddress,
+                        channelId,
+                        mediaKind: media.kind,
+                        fileName: media.fileName,
+                        mediaPath,
                         caption,
-                        parse_mode: "HTML",
                         ...(options.replyMarkup
-                            ? { reply_markup: JSON.stringify(options.replyMarkup) }
+                            ? { replyMarkup: options.replyMarkup }
                             : {}),
-                    }, media.kind === "photo" ? "photo" : "video", mediaPath, media.fileName);
+                    }, { assertAuthority() {
+                            if (!lockRuntime.owns())
+                                throw new Error("Telegram channel media delivery requires direct leader transport ownership.");
+                        } });
                     return { messageId: sent.message_id, chat: sent.chat };
                 },
             });
@@ -2808,20 +2296,30 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
                     if (caption === undefined) {
                         throw new Error("Telegram channel post media caption edit requires retained media identity.");
                     }
-                    await telegramApiRuntime.call("editMessageCaption", {
-                        chat_id: begun.record.channelId,
-                        message_id: begun.record.messageId,
-                        caption,
-                        parse_mode: "HTML",
-                    });
+                    await telegramBusFollowerClients.channelOperation({
+                        kind: "editCaption",
+                        operationId: begun.record.operationId,
+                        mutationId: begun.record.mutationId,
+                        channelId: begun.record.channelId,
+                        messageId: begun.record.messageId,
+                        caption: Replies.renderTelegramMarkdownToHtmlDraft(begun.record.attemptedMarkdown),
+                    }, { assertAuthority() {
+                            if (!lockRuntime.owns())
+                                throw new Error("Telegram channel post mutation requires direct leader ownership.");
+                        } });
                 }
                 else {
-                    await telegramApiRuntime.call("editMessageText", {
-                        chat_id: begun.record.channelId,
-                        message_id: begun.record.messageId,
-                        text: Replies.renderTelegramMarkdownToHtmlDraft(input.markdown),
-                        parse_mode: "HTML",
-                    });
+                    await telegramBusFollowerClients.channelOperation({
+                        kind: "editText",
+                        operationId: begun.record.operationId,
+                        mutationId: begun.record.mutationId,
+                        channelId: begun.record.channelId,
+                        messageId: begun.record.messageId,
+                        text: Replies.renderTelegramMarkdownToHtmlDraft(begun.record.attemptedMarkdown),
+                    }, { assertAuthority() {
+                            if (!lockRuntime.owns())
+                                throw new Error("Telegram channel post mutation requires direct leader ownership.");
+                        } });
                 }
                 return store.confirmEdited({
                     operationId: input.operationId,
@@ -2842,10 +2340,16 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
             }
             if (begun.record.state !== "delete-outcome-unknown")
                 throw new Error("Telegram channel post deletion authority is invalid.");
-            await telegramApiRuntime.call("deleteMessage", {
-                chat_id: begun.record.channelId,
-                message_id: begun.record.messageId,
-            });
+            await telegramBusFollowerClients.channelOperation({
+                kind: "delete",
+                operationId: begun.record.operationId,
+                mutationId: begun.record.mutationId,
+                channelId: begun.record.channelId,
+                messageId: begun.record.messageId,
+            }, { assertAuthority() {
+                    if (!lockRuntime.owns())
+                        throw new Error("Telegram channel post mutation requires direct leader ownership.");
+                } });
             return store.confirmDeleted({
                 operationId: input.operationId,
                 mutationId: input.mutationId,
@@ -2915,9 +2419,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager) {
         proactivePushTargetGetter,
         getAssistantRenderingMode: configControls.getAssistantRenderingMode,
         recordMessageOwnership: messageOwnershipRuntime.recordLocal,
-        canSendAgentActivity(ctx) {
-            return storage.isReady() && (lockOwnershipGuard.ownsContext(ctx) ||
-                telegramBusFollowerRegistrationState.isRegistered());
+        canSendAgentActivity() {
+            return storage.isReady() && telegramBusFollowerRegistrationState.isRegistered();
         },
         isSessionContextActive(ctx) {
             return telegramSessionContextStore.isCurrent(ctx);

@@ -331,7 +331,7 @@ export interface TelegramBridgeStatusRuntimeDeps<TQueueItem extends {
         state: string;
         logs: string;
     };
-    isPollingActive: () => boolean;
+    isPollingActive: (polling?: TelegramBridgePollingState) => boolean;
     getPollingState?: () => TelegramBridgePollingState;
     getInboundWorkerState?: () => TelegramBridgeInboundWorkerState | undefined;
     getAcceptedThroughUpdateId?: () => number | undefined;

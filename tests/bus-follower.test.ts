@@ -4,14 +4,17 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
 import net from "node:net";
+import { fork } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { delayedWorkspaceAdmission, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
 import test, { mock } from "node:test";
+import { TelegramClassicOnlyError } from "../lib/polling.ts";
+import { formatTelegramConnectionFailure } from "../lib/status.ts";
 
 test("Native registration notifications include equal-field replacement without widening legacy publication evidence", () => {
   let availability = 0;
@@ -44,7 +47,8 @@ test("Queue journal authority rechecks the published follower binding and the ca
   const startSource = { sessionId: ctx.sessionId, journalBindingKey: "journal", registrationGeneration: "original",
     chatId: target.chatId, threadId: 9, recipientThreadId: 10, updateId: 91 };
   let resolvedJournal: string | undefined = startSource.journalBindingKey;
-  let pointer: string | undefined = "inbox", exactSource = true;
+  let exactSource = true;
+  let classicOperator: number | undefined;
   const authority = createTelegramBusQueueJournalAuthority({
     instanceId: "follower",
     registrationState,
@@ -58,12 +62,13 @@ test("Queue journal authority rechecks the published follower binding and the ca
     getFollowerProfileKey: () => "binding",
     getAdmissionProfileKey: () => "profile",
     getCurrentLeaderEpoch: () => epoch,
+    getClassicOperator: () => classicOperator,
     recreatedStart: {
       ownsTransport: () => false,
       getActiveJournalBindingKey: () => startSource.journalBindingKey,
       resolveJournalBindingKey: () => resolvedJournal,
     },
-    getDonorJournalKey: role => role === "leader" ? pointer : resolvedJournal,
+    getDonorJournalKey: () => resolvedJournal,
     hasPublishedFollowerBinding(expected, requireSource) {
       assert.deepEqual(expected, { instanceId: "follower", profileKey: "binding", sessionId: "session", cwd: "/repo", target, slot: "A" });
       return published && (!requireSource || exactSource);
@@ -72,18 +77,10 @@ test("Queue journal authority rechecks the published follower binding and the ca
   assert.equal(authority.captureRegistrationAuthority(ctx, metadata.generation, { ...target, threadId: 9 }), undefined);
   assert.equal(authority.captureAppendAuthority(ctx, "old"), undefined);
   const append = authority.captureAppendAuthority(ctx, metadata.generation)!;
-  const donor = authority.captureDonorAuthority(ctx, "follower")!;
-  const leader = authority.captureDonorAuthority(ctx, "leader")!;
+  const donor = authority.captureDonorAuthority(ctx)!;
   assert.equal(append(), true);
   assert.equal(donor("journal"), true);
-  assert.equal(leader("inbox"), true);
   assert.equal(donor("inbox"), false);
-  assert.equal(leader("journal"), false);
-  pointer = undefined;
-  assert.equal(leader("inbox"), false);
-  pointer = "replacement";
-  assert.equal(leader("replacement"), false);
-  pointer = "inbox";
   exactSource = false;
   assert.equal(donor("journal"), false);
   assert.equal(append(), true);
@@ -102,7 +99,6 @@ test("Queue journal authority rechecks the published follower binding and the ca
   assert.equal(typeof recipient === "function" && recipient(), false);
   assert.equal(append(), false);
   assert.equal(donor("journal"), false);
-  assert.equal(leader("inbox"), true);
   published = true;
   registrationState.setRegistered(false);
   assert.equal(captureStart(), "unavailable");
@@ -113,15 +109,28 @@ test("Queue journal authority rechecks the published follower binding and the ca
   const fresh = authority.captureAppendAuthority(ctx, metadata.generation)!;
   assert.equal(fresh(), true);
   epoch++;
-  assert.equal(leader("inbox"), false);
   assert.equal(fresh(), true);
-  const nextLeader = authority.captureDonorAuthority(ctx, "leader")!;
+  const beforeStamp = authority.captureDonorAuthority(ctx)!;
   stamp++;
-  assert.equal(nextLeader("inbox"), false);
+  assert.equal(beforeStamp("journal"), false);
   assert.equal(fresh(), false);
-  const currentLeader = authority.captureDonorAuthority(ctx, "leader")!;
+  const beforeSession = authority.captureDonorAuthority(ctx)!;
   generation++;
-  assert.equal(currentLeader("inbox"), false);
+  assert.equal(beforeSession("journal"), false);
+
+  registrationState.setRegistered(true, { chatId: 7 }, { generation: "classic", sessionId: ctx.sessionId });
+  assert.equal(authority.captureAppendAuthority(ctx, "classic"), undefined);
+  classicOperator = 7;
+  const classic = authority.captureAppendAuthority(ctx, "classic")!;
+  assert.equal(classic(), true);
+  assert.equal(authority.captureDonorAuthority(ctx), undefined);
+  classicOperator = 8;
+  assert.equal(classic(), false);
+  assert.equal(authority.captureAppendAuthority(ctx, "classic"), undefined);
+  classicOperator = 7;
+  const renewed = authority.captureAppendAuthority(ctx, "classic")!;
+  epoch++;
+  assert.equal(renewed(), false);
 });
 
 test("Artifact follower ACK lifetime cannot be refreshed by equal generation or metadata restoration", () => {
@@ -139,7 +148,7 @@ for (const fault of ["current", "one-frame", "target-copy", "scope-copy", "no-ow
   test(`Live status recipient capture is pre-binding availability and fresh independent canonical authority (${fault})`, async () => {
     await fixture(async f => {
       f.request.source.updateIds = [100];
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "capture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1"] });
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "capture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1"] });
       if (fault === "capability") protocol.capabilities = protocol.capabilities.filter(value => value !== "selected-menu-delivery-v1");
       const ctx = { cwd: "/repo" }, registration = createTelegramBusFollowerRegistrationState();
       registration.setRegistered(true, f.request.binding.target, { slot: "A", generation: "registration", leaderProtocol: protocol });
@@ -220,6 +229,7 @@ import {
   createTelegramBusFollowerClientRuntime,
   createTelegramBusFollowerControlState,
   createTelegramBusFollowerDurableAdmissionRuntime,
+  type TelegramForwardedInputWake,
   createTelegramBusFollowerLiveRebindRuntime,
   createTelegramBusFollowerHeartbeatRecoveryHandler,
   createTelegramBusFollowerRecoveryState,
@@ -238,6 +248,7 @@ import {
   createTelegramBusFollowerSessionReplacementSuspender,
   createTelegramBusForwardedUpdateReceiverRuntime,
   createTelegramManualFollowerProfileKeyResolver,
+  getTelegramManualFollowerProcessIdentity,
   getTelegramFollowerSessionHandoff,
   prepareTelegramBusFollowerJournaledUpdateForExecution,
   resolveTelegramFollowerLeaderEndpoint,
@@ -246,6 +257,7 @@ import {
 } from "../lib/bus-follower.ts";
 import {
   createTelegramBusFollowerDeliveryIdentity,
+  createTelegramBusForeignOwnedUpdateForwarder,
   type TelegramBusEnvelope,
   TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
   TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
@@ -314,7 +326,10 @@ import { TelegramFileTransactionBusyError, withTelegramRuntimeStateTransaction }
 import { createTelegramWorkspaceOperationRuntime } from "../lib/workspace-retirement.ts";
 
 import { createTelegramUpdateWorkerRuntime, createTelegramUpdateAdmissionLifecycleRuntime, createTelegramUpdateAdmissionRuntimeBinding } from "../lib/updates.ts";
-import { createTelegramUpdateJournalBindingKey } from "../lib/journal.ts";
+import { createTelegramTransportDrain } from "../lib/transport-worker.ts";
+import { createTelegramUnifiedInputJournalView, telegramJournalSourceAccess,
+  createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalEntryDigest,
+  createTelegramJournalSourceSerialization, readTelegramUpdateJournalSource, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, TelegramJournalSourceBusyError } from "../lib/journal.ts";
 import { createTelegramFailureRunLog } from "../lib/logging.ts";
 import { waitForCondition } from "./fixtures/shared.ts";
 
@@ -342,7 +357,7 @@ for (const mode of ["direct", "retained-generic", "receiver-disabled", "receiver
         hasAuthority: () => true, isContextCurrent: value => value === ctx, async executeUpdate() { executes++; return { kind: "complete" }; } }); } });
     let targetCalls = 0;
     const peer = createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => lifecycle, async applyTarget() { targetCalls++; throw new Error("Native target must not be touched"); } });
-    const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-thread-rebind-command-set-v1"];
+    const caps = ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-thread-rebind-command-set-v1"];
     const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: mode === "receiver-missing-cap" ? caps.slice(0, -1) : caps });
     const socketPath = getTelegramBusFollowerSocketPath("status-refusal", dir);
     const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId: "recipient", getAuthSecret: () => "secret",
@@ -849,92 +864,79 @@ test("Follower control state owns active auth and transient lifecycle projection
 
 test("Bus follower profile key resolver follows the active profile", () => {
   let profileName: string | undefined;
+  let session: string | undefined = "first";
   const resolveProfileKey = createTelegramManualFollowerProfileKeyResolver({
     getActiveProfileName: () => profileName,
-    manualFollowerOwnerId: "7",
+    manualFollowerOwnerId: "7", instanceId: "first-runtime",
+    getSessionId: () => session,
   });
-  assert.equal(resolveProfileKey(), "manual:7");
+  const first = resolveProfileKey();
+  assert.match(first, /^manual:7:/u);
+  session = "second";
+  assert.notEqual(resolveProfileKey(), first);
+  session = "first";
+  assert.equal(resolveProfileKey(), first);
   profileName = "work";
-  assert.equal(resolveProfileKey(), "profile:work:manual:7");
+  assert.equal(resolveProfileKey(), `profile:work:${first}`);
+  session = undefined;
+  assert.throws(resolveProfileKey);
 });
 
-test("Bus follower promotion handler transfers binding only after leadership acquisition", async () => {
+test("Sibling keys preserve historical process birth evidence without treating malformed suffixes as death", () => {
+  for (const parent of ["42:start:12345", "42:start:0123456789abcdef"]) {
+    const key = createTelegramManualFollowerProfileKeyResolver({
+      instanceId: "runtime", manualFollowerOwnerId: parent,
+      getActiveProfileName: () => undefined, getSessionId: () => "session",
+    })();
+    assert.equal(getTelegramManualFollowerProcessIdentity(key.slice("manual:".length)), parent);
+    assert.equal(getTelegramManualFollowerProcessIdentity(parent), parent);
+    assert.equal(getTelegramManualFollowerProcessIdentity(parent + ":partial"), "");
+  }
+});
+
+test("Follower recipient survives preserved replacement and reload without attaching a sibling", () => {
+  let session = "original";
+  const create = (instanceId: string) => createTelegramManualFollowerProfileKeyResolver({
+    instanceId, manualFollowerOwnerId: "parent", getActiveProfileName: () => "work", getSessionId: () => session,
+  });
+  const resolve = create("first"), original = resolve();
+  const suspend = () => setTelegramFollowerSessionHandoff({ pid: process.pid, createdAtMs: Date.now(),
+    profileName: "work", instanceId: "first", target: { chatId: 7, threadId: 8 }, recipient: resolve.captureRecipient() });
+  try {
+    suspend();
+    session = "successor";
+    assert.notEqual(create("sibling")(), original);
+    assert.equal(resolve(), original);
+    setTelegramFollowerSessionHandoff(undefined);
+    assert.equal(resolve(), original);
+    suspend();
+    const reload = create("reloaded");
+    assert.equal(reload(), original);
+    setTelegramFollowerSessionHandoff(undefined);
+    assert.equal(reload(), original);
+  } finally { setTelegramFollowerSessionHandoff(undefined); }
+});
+
+test("Bus follower promotion checks the original session and slot after acquisition", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-follower-promotion-"));
   const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
-  const events: unknown[] = [];
-  store.upsertWorkspaceBinding({
-    ...createTelegramWorkspaceBindingIdentity("/repo", 0, "session-a")!,
-    target: { chatId: 42, threadId: 11 }, slot: "E", threadName: "Ember",
-    displayTitle: "repo_e", updatedAtMs: 100,
-  });
-  await store.persist();
-  const promote = createTelegramBusFollowerPromotionHandler({
-    topicTargetStore: store,
-    instanceId: "inst-a",
-    getActiveProfileName: () => "work",
-    getSessionId: () => "session-a",
-    startLeader: async (ctx: { cwd: string }, _election, onAcquired) => {
-      events.push(`acquired:${ctx.cwd}`);
-      await onAcquired();
-      return true;
-    },
-    recordRuntimeEvent: (category, message, details) => {
-      events.push({ category, message, details });
-    },
-    getPid: () => 10,
-    getNowMs: () => 500,
-  });
+  const target = { chatId: 42, threadId: 11 };
   try {
-    await promote(
-      { cwd: "/repo" },
-      {
-        target: { chatId: 42, threadId: 11 },
-        slot: "E",
-        threadName: "Ember",
-      },
-      {},
-    );
-    assert.equal(store.list()[0]?.profileKey, "profile:work:cwd:/repo");
-    assert.equal(store.list()[0]?.owner?.kind, "leader");
-    assert.equal(store.getWorkspaceBinding("/repo"), undefined);
-    assert.equal(store.getWorkspaceBinding("/repo", "a", "session-a")?.threadName, "Ember");
-    assert.equal(store.getWorkspaceBinding("/repo", "a", "session-a")?.displayTitle, "repo_e");
-    assert.equal(events[0], "acquired:/repo");
-    assert.deepEqual(events[1], {
-      category: "bus",
-      message: "Follower thread binding promoted to leader",
-      details: {
-        phase: "follower-promoted-binding",
-        chatId: 42,
-        threadId: 11,
-        slot: "E",
-        threadName: "Ember",
-      },
+    store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/repo", 0, "session-a")!,
+      target, slot: "E", threadName: "Ember", displayTitle: "repo_e", updatedAtMs: 100 });
+    await store.persist();
+    const promote = createTelegramBusFollowerPromotionHandler({
+      topicTargetStore: store, getActiveProfileName: () => "work",
+      getSessionId: (ctx: { cwd: string; id: string }) => ctx.id,
+      async startLeader(_ctx, _election, onAcquired) { await onAcquired(); return true; },
+      recordRuntimeEvent() {},
     });
-    assert.deepEqual(events[2], {
-      category: "bus",
-      message: "Promoted leader binding retained for session replacement",
-      details: {
-        phase: "follower-promoted-session-handoff",
-        chatId: 42,
-        threadId: 11,
-        slot: "E",
-        threadName: "Ember",
-      },
-    });
-    assert.deepEqual(getTelegramLeaderSessionHandoff(), {
-      pid: 10,
-      instanceId: "inst-a",
-      createdAtMs: 500,
-      profileKey: "profile:work:cwd:/repo",
-      target: { chatId: 42, threadId: 11 },
-      slot: "E",
-      threadName: "Ember",
-    });
-  } finally {
-    setTelegramLeaderSessionHandoff(undefined);
-    rmSync(dir, { recursive: true, force: true });
-  }
+    const ctx = { cwd: "/repo/./", id: "session-a" };
+    assert.equal(await promote(ctx, { target, slot: "E" }, {}), true);
+    await assert.rejects(promote({ ...ctx, cwd: "/other" }, { target, slot: "E" }, {}), /promotion slot authority/);
+    await assert.rejects(promote({ ...ctx, id: "other" }, { target, slot: "E" }, {}), /promotion slot authority/);
+    await assert.rejects(promote(ctx, { target, slot: "F" }, {}), /promotion slot authority/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 for (const drift of ["none", "recovery", "session", "profile", "release"] as const)
@@ -958,7 +960,7 @@ test(`Follower promotion retains original authority across State waits (${drift}
         return withTelegramRuntimeStateTransaction(path, run, options);
       } });
     const promote = createTelegramBusFollowerPromotionHandler({
-      topicTargetStore: createTelegramTopicTargetStore({ path: join(dir, "threads.json") }), instanceId: "peer",
+      topicTargetStore: createTelegramTopicTargetStore({ path: join(dir, "threads.json") }),
       getActiveProfileName: () => profile, getSessionId: () => session, getWorkspaceAdmission: () => admission,
       async startLeader() { starts++; assert.equal(admission.read().leases.length, 1); return true; }, recordRuntimeEvent() {},
     });
@@ -997,7 +999,6 @@ test("Bus follower promotion is rejected before leadership acquisition by a reta
     topicTargetStore: createTelegramTopicTargetStore({
       path: join(dir, "state.json"),
     }),
-    instanceId: "inst-a",
     getActiveProfileName: () => "work",
     getWorkspaceAdmission: () => admission,
     startLeader: async () => {
@@ -1047,8 +1048,8 @@ test("Bus follower promotion rejects slotless authority at global capacity", asy
   await store.persist();
   const promote = createTelegramBusFollowerPromotionHandler({
     topicTargetStore: store,
-    instanceId: "inst-a",
     getActiveProfileName: () => undefined,
+    getSessionId: () => "slotless",
     startLeader: async (_ctx: { cwd: string }, _election, onAcquired) => {
       await onAcquired();
       return true;
@@ -1075,7 +1076,6 @@ test("Bus follower promotion leaves binding unchanged when election is lost", as
   const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
   const promote = createTelegramBusFollowerPromotionHandler({
     topicTargetStore: store,
-    instanceId: "inst-a",
     getActiveProfileName: () => "work",
     startLeader: async () => false,
     recordRuntimeEvent: () => undefined,
@@ -1658,8 +1658,21 @@ test(`Forwarded IPC preserves committed custody across State and reference settl
     createWorker: source => createTelegramUpdateWorkerRuntime({ journal: source, hasAuthority: () => false,
       executeUpdate: () => assert.fail("unexpected execution") }),
   });
+  const refused: unknown[] = [];
+  let interrupted = fault === "full";
   const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId: "peer", getContext: () => "ctx",
     getAuthSecret: () => "fixture", getRegistrationGeneration: () => "gen", getRecipientBindingKey: () => "binding",
+    captureAppendAuthority: (_ctx, _generation, check) => () => {
+      if (interrupted && check) check.refusal = "state-interrupted";
+      return !interrupted;
+    },
+    recordRuntimeEvent(_category, error, details) {
+      if (details?.phase !== "follower-forward") return;
+      assert.equal(typeof error, "string");
+      assert.doesNotMatch(String(error), /registry full|original|fixture/);
+      refused.push(details);
+      throw new Error("observer cannot replace refusal");
+    },
     durableAdmission: createTelegramBusFollowerDurableAdmissionRuntime<string>({ journal: lifecycle, signalWorker() { signals++; } }) });
   const kind = "leader.forwardMessage" as const;
   const delivery = createTelegramBusFollowerDeliveryIdentity({ kind, recipientBindingKey: "binding", sourceUpdateId: 1 });
@@ -1669,18 +1682,27 @@ test(`Forwarded IPC preserves committed custody across State and reference settl
       message: { pi_telegram_source_update_id: 1, message_id: 10, chat: { id: 7, type: "private" }, text: "original" } } });
     assert.ok(ack?.kind === "bus.ack" && ack.requestId === requestId);
     if (ack.ok) assert.deepEqual(ack.result, { deliveryId: delivery.deliveryId, sourceUpdateId: 1 });
+    else assert.doesNotMatch(ack.message ?? "", /registry full|observer|fixture|original/);
     return ack.ok;
   };
   try {
     await lifecycle.onSessionStart("ctx");
     await receiver.start();
     if (full) {
+      assert.equal(await send("interrupted"), false);
+      interrupted = false;
       assert.equal(await send("full"), false);
+      assert.deepEqual(refused, [
+        { phase: "follower-forward", stage: "authority", reason: "state-interrupted" },
+        { phase: "follower-forward", stage: "append", reason: "unconfirmed" },
+      ]);
       assert.equal(attempts, 0);
       assert.equal(publications, 0);
       full = false;
     }
     assert.equal(await send("original"), fault !== "replace");
+    if (fault === "replace")
+      assert.deepEqual(refused, [{ phase: "follower-forward", stage: "wake", reason: "unconfirmed" }]);
     await replacement;
     assert.equal(busy, 2);
     assert.equal(refs, 1);
@@ -1744,8 +1766,19 @@ test(`Forwarded follower waits for State before ACK and pins its source (${loss}
     assert.equal(publications, committed ? 1 : 0);
     if (committed) {
       assert.equal((journal.read().entries[0]!.update.message as { text: string }).text, "original");
+      if (loss === "release") {
+        current = true;
+        await assert.rejects(admit(), /replay source changed/);
+        current = false;
+        await assert.rejects(admit(), /authority changed/);
+        await assert.rejects(receiver.admit(envelope, "ctx"), /authority is unavailable/);
+        assert.equal(signals, 0);
+      }
+      envelope.message.text = "original";
       current = true;
       await admit();
+      await admit();
+      assert.equal(signals, 1, "A current retry must recover only a missed wake, without re-appending");
       assert.equal(attempts(), 4);
       assert.equal(publications, 1);
     }
@@ -1792,6 +1825,474 @@ test("Follower append rejects changed authority at the journal without caching a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function unifiedFollowerFixture(t: import("node:test").TestContext, album: boolean, ids = album ? [5, 6] : [5]) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "follower-unified-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "inbox.json");
+  const version = TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture" });
+  const sourceAccess = telegramJournalSourceAccess(path);
+  const entries = ids.map(updateId => ({ updateId, update: { update_id: updateId, message: { message_id: updateId } },
+    preApprovalExcluded: false, admittedAtMs: 1, state: "pending" as const }));
+  writeFileSync(path, JSON.stringify({ version, profile: "default", botIdentity, revision: 1,
+    acceptedThroughUpdateId: ids.at(-1) ?? 4, entries }));
+  const inspect = () => {
+    const result = readTelegramUpdateJournalSource({ ...sourceAccess, path, version, profile: "default", botIdentity });
+    assert.equal(result.kind, "present");
+    return result.file;
+  };
+  mkdirSync(join(dir, "runtime"));
+  const statePath = join(dir, "runtime", "state.json");
+  const registeredOwner = { pid: process.pid, instanceId: "worker", runtimeGeneration: 1, leaderEpoch: "first",
+    journalPath: path, busSecret: "synthetic", busSocketPath: join(dir, "worker.sock") };
+  const publishOwner = (owner: typeof registeredOwner) => withTelegramRuntimeStateTransaction(statePath, () =>
+    writeFileSync(statePath, JSON.stringify({ version: 2, profiles: { default: { transport: owner } } })), { attempts: 1 });
+  publishOwner(registeredOwner);
+  const lock = createTelegramLockRuntime({ statePath, key: () => "default", instanceId: "peer" });
+  const serialize = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+  const journalBindingKey = createTelegramUpdateJournalBindingKey({ path, botIdentity });
+  const proofs = entries.map(row => ({ ...createTelegramUpdateJournalEntryDigest(row), journalBindingKey }));
+  const messages = ids.map(id => ({ pi_telegram_source_update_id: id, message_id: id + 20,
+    chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false },
+    ...(album ? { media_group_id: "album", message_thread_id: 42, document: { file_id: String(id) } } : { text: "prompt" }) }));
+  const kind = "leader.forwardMessage" as const;
+  const delivery = createTelegramBusFollowerDeliveryIdentity({ kind, recipientBindingKey: "peer", sourceUpdateId: 5,
+    ...(album ? { albumSourceUpdateIds: ids } : {}) });
+  const source = { registeredOwner, lock, stateTransaction: withTelegramRuntimeStateTransaction,
+    journal: { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, botIdentity, withSourceSerialization: serialize,
+      withWriterAdmission<T>(operation: () => T) { return operation(); } } } as const;
+  return { dir, ids, inspect, statePath, registeredOwner, publishOwner, serialize, source, proofs, messages, kind, delivery };
+}
+
+for (const album of [false, true]) test(`Unified follower acquires the exact polling source before receipt (${album ? "album" : "scalar"})`, async t => {
+  const { dir, ids, inspect, statePath, registeredOwner, publishOwner, serialize, source: base, proofs, messages, kind, delivery } =
+    unifiedFollowerFixture(t, album);
+  let writes = 0, guardedRenames = 0;
+  const notifications: TelegramForwardedInputWake[] = [];
+  let interruptBegin = false;
+  const source = { ...base, journal: { ...base.journal,
+      withWriterAdmission<T>(operation: () => T) { writes++; return operation(); },
+      onPublicationBoundary(phase: string) {
+        if (phase !== "after-write-before-rename" || guardedRenames >= 2) return;
+        assert.throws(() => publishOwner(registeredOwner), TelegramFileTransactionBusyError);
+        assert.throws(() => serialize(() => assert.fail("Source mutex escaped before rename"), "try"),
+          TelegramJournalSourceBusyError);
+        if (interruptBegin) throw new Error("Interrupted before running publication");
+        guardedRenames++;
+      } } } as const;
+  let current = true, sessionGeneration = 1;
+  const getOwner = () => ({ instanceId: "peer", processId: 42, processBirthId: "birth", sessionGeneration });
+  const admission = createTelegramBusFollowerDurableAdmissionRuntime<string>({ source, getOwner,
+    signalWorker(_ctx, wake) {
+      const rows = withTelegramRuntimeStateTransaction(statePath, () => serialize(() => inspect().entries, "try"), { attempts: 1 });
+      assert.ok(rows.every(row => row.inputClaim?.phase === "ready" && row.inputClaim.recipientBindingKey === "peer"));
+      notifications.push(wake);
+      if (notifications.length === 1) current = false;
+    } });
+  const admit = (preparedSources?: typeof proofs) => admission.admit({ kind, delivery, preparedSources,
+    message: album ? messages : messages[0], recipientRegistrationGeneration: "g", recipientInstanceId: "peer",
+    requestId: "request", sentAtMs: 1 }, "ctx", () => current, album ? { sessionId: "peer", journalBindingKey: "local",
+      registrationGeneration: "g", chatId: 7, recipientThreadId: 42 } : undefined);
+  const stale = proofs.map((proof, i) => i === ids.length - 1 ? { ...proof, sourceSha256: "0".repeat(64) } : proof);
+  await assert.rejects(admit());
+  await assert.rejects(admit(proofs.map(proof => ({ ...proof, journalBindingKey: "local" }))));
+  await assert.rejects(admit(stale));
+  assert.equal(inspect().revision, 1);
+  assert.equal(notifications.length, 0);
+  await assert.rejects(admit(proofs), /recipient changed/);
+  const accepted = inspect();
+  assert.equal(accepted.revision, 2);
+  assert.equal(guardedRenames, 1, "State and source both span the single family publication");
+  assert.equal(new Set(accepted.entries.map(row => row.inputClaim?.owner.acquisitionId)).size, ids.length);
+  const unexpected = async () => assert.fail("A stale or repeated notification cannot enter the handler");
+  assert.equal(await notifications[0]!(unexpected), false);
+  current = true;
+  assert.deepEqual(await admit(proofs), { deliveryId: delivery.deliveryId, sourceUpdateId: 5 });
+  await assert.rejects(admit(stale));
+  sessionGeneration++;
+  await assert.rejects(admit(proofs));
+  assert.equal(notifications.length, 2);
+  assert.equal(await notifications[1]!(unexpected), false);
+  sessionGeneration--;
+  interruptBegin = true;
+  await assert.rejects(notifications[1]!(unexpected));
+  interruptBegin = false;
+  assert.deepEqual(inspect(), accepted, "Interrupted begin cannot publish a partial album");
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  const handling = notifications[1]!(async (updates, sources, settlement) => {
+    calls++;
+    const running = withTelegramRuntimeStateTransaction(statePath, () => serialize(inspect, "try"), { attempts: 1 });
+    assert.equal(running.revision, 3);
+    assert.deepEqual(updates.map(update => update.update_id), ids);
+    assert.deepEqual(running.entries.map(row => row.inputClaim), sources.map(row => row.expectedClaim));
+    assert.deepEqual(sources.map(row => row.expectedClaim.phase), ids.map(() => "running"));
+    assert.deepEqual(sources.map(row => row.expectedClaim.owner), accepted.entries.map(row => row.inputClaim!.owner));
+    assert.deepEqual(updates, sources.map(row => row.expectedClaim.executionUpdate));
+    delete updates[0]!.message;
+    await release.promise;
+    const first = sources[0]!;
+    if (!album) assert.equal(settlement.completeInput({ ...first, owner: getOwner(), recipientBindingKey: "peer",
+      executionUpdate: first.expectedClaim.executionUpdate }).kind, "completed");
+    else assert.equal(settlement.queueInputGroup({ sources, owner: getOwner(), recipientBindingKey: "peer",
+      sourceUpdateIds: ids, queueKind: "prompt", receiptId: "album-receipt", nowMs: Date.now() }).kind, "queued");
+  });
+  try {
+    assert.equal(calls, 1);
+    assert.equal(guardedRenames, 2);
+    for (const wake of notifications) assert.equal(await wake(unexpected), false);
+    assert.equal(inspect().revision, 3, "Both duplicate notifications were inert during execution");
+    const beforeReplacement = writes, beforeDisplacement = inspect();
+    publishOwner(album ? { ...registeredOwner, leaderEpoch: "second" } : { ...registeredOwner, journalPath: join(dir, "other.json") });
+    await assert.rejects(admit(proofs), /Worker input source changed/);
+    assert.equal(writes, beforeReplacement, "A displaced Worker cannot enter source admission");
+    assert.equal(notifications.length, 2);
+    assert.deepEqual(inspect(), beforeDisplacement);
+  } finally {
+    release.resolve();
+    assert.equal(await handling, true);
+  }
+  assert.equal(calls, 1);
+  assert.deepEqual(inspect().entries.map(row => row.queueReceiptId), album ? ids.map(() => "album-receipt") : []);
+});
+
+for (const album of [false, true]) test(`Unified IPC retries a lost positive ACK without a second execution (${album ? "album" : "scalar"})`, async t => {
+  const { dir, ids, inspect, source, proofs, messages, delivery } = unifiedFollowerFixture(t, album);
+  const socketPath = getTelegramBusFollowerSocketPath("peer", dir);
+  const getOwner = () => ({ instanceId: "peer", processId: process.pid, processBirthId: "fixture", sessionGeneration: 1 });
+  const getAuthSecret = () => album ? source.registeredOwner.busSecret : "classic-client";
+  const wakes: TelegramForwardedInputWake[] = [];
+  const responses: Array<{ requestId: string; ok: boolean; result: unknown }> = [];
+  const receiver = () => createTelegramBusForwardedUpdateReceiverRuntime({
+    socketPath, instanceId: "peer", getAuthSecret, getContext: () => "ctx", getSessionId: () => "peer",
+    getRegistrationGeneration: () => "g", getRecipientBindingKey: () => "peer",
+    getConfirmedRecipientTarget: () => album ? { chatId: 7, threadId: 42 } : { chatId: 7 },
+    getLiveRebindJournalBindingKey: () => "local", captureAppendAuthority: () => () => true,
+    durableAdmission: createTelegramBusFollowerDurableAdmissionRuntime<string>({ source, getOwner,
+      signalWorker(_ctx, wake) { wakes.push(wake); } }),
+    shouldDropResponse(request, response) {
+      if (request.kind !== "leader.forwardMessage" || response.kind !== "bus.ack") return false;
+      responses.push({ requestId: response.requestId, ok: response.ok, result: response.result });
+      return response.ok && response.requestId === "lost:1";
+    },
+  });
+  let sequence = 0;
+  const forwarder = createTelegramBusForeignOwnedUpdateForwarder({ socketPath, getAuthSecret,
+    createRequestId: () => `lost:${++sequence}`, timeoutMs: 1000 });
+  const current = source.lock.captureFollowerRegistrationScope(source.registeredOwner);
+  const send = () => forwarder.forwardMessage({ ctx: undefined, preparedSources: proofs,
+    ownership: { instanceId: "peer", ownerGeneration: "g", recipientBindingKey: "peer" },
+    message: album ? messages : messages[0]!, assertAuthority() { assert.ok(current()); } });
+  const receipt = { deliveryId: delivery.deliveryId, sourceUpdateId: delivery.sourceUpdateId };
+  const first = receiver();
+  try {
+    await first.start();
+    const lost = await send();
+    assert.equal(lost.status, "retryable");
+    assert.equal(lost.failureClass, "transport-failed");
+    assert.deepEqual(lost.delivery, delivery);
+    assert.equal(wakes.length, 1);
+    assert.deepEqual(responses, [{ requestId: "lost:1", ok: true, result: receipt }]);
+  } finally { await first.stop(); }
+  const ready = inspect();
+  assert.equal(ready.revision, 2);
+  assert.deepEqual(ready.entries.map(row => row.inputClaim?.phase), ids.map(() => "ready"));
+  // Reopen both the receiver and its admission runtime. Neither request nor delivery caches survive.
+  const retry = receiver();
+  let executions = 0;
+  try {
+    await retry.start();
+    assert.deepEqual(await send(), { status: "accepted", delivery });
+    assert.deepEqual(responses[1], { requestId: "lost:2", ok: true, result: receipt });
+    assert.deepEqual(inspect(), ready);
+    assert.equal(wakes.length, 2);
+    const release = Promise.withResolvers<void>();
+    const processing = wakes[1]!(async (updates, sources, settlement) => {
+      executions++;
+      assert.deepEqual(updates.map(update => update.update_id), ids);
+      assert.deepEqual(sources.map(row => row.expectedClaim.owner), ready.entries.map(row => row.inputClaim!.owner));
+      await release.promise;
+      const common = { owner: getOwner(), recipientBindingKey: delivery.recipientBindingKey };
+      if (album) assert.equal(settlement.queueInputGroup({ ...common, sources, sourceUpdateIds: ids,
+        queueKind: "prompt", receiptId: "ipc-album", nowMs: Date.now() }).kind, "queued");
+      else assert.equal(settlement.completeInput({ ...common, ...sources[0]!,
+        executionUpdate: sources[0]!.expectedClaim.executionUpdate }).kind, "completed");
+    });
+    const expectRefusal = async () => {
+      const before = inspect();
+      const replay = await send();
+      assert.equal(replay.status, "retryable");
+      assert.equal(replay.failureClass, "acknowledgement-rejected");
+      assert.deepEqual(replay.delivery, delivery);
+      assert.equal(wakes.length, 2);
+      assert.deepEqual(inspect(), before);
+    };
+    try {
+      assert.equal(executions, 1);
+      assert.deepEqual(inspect().entries.map(row => row.inputClaim?.phase), ids.map(() => "running"));
+      await expectRefusal();
+      assert.equal(await wakes[0]!(async () => { executions++; }), false);
+    } finally { release.resolve(); await processing; }
+    assert.deepEqual(inspect().entries.map(row => row.queueReceiptId), album ? ids.map(() => "ipc-album") : []);
+    await expectRefusal();
+    assert.equal(executions, 1);
+    assert.equal(inspect().revision, 4);
+  } finally { await retry.stop(); }
+});
+
+test("Worker drain releases the same lane after lost ACKs without retrying owned input", { timeout: 15000 }, async t => {
+  // Lost ACKs in four custody phases, positive control, refusals before/after acquisition, fresh control.
+  const ids = [5, 6, 7, 8, 9, 10, 11, 12];
+  const { dir, inspect, source, statePath, serialize, proofs, messages } = unifiedFollowerFixture(t, false, ids);
+  const path = source.registeredOwner.journalPath;
+  const forwarding = createTelegramUnifiedInputJournalView({ ...source.journal, path, profileName: "default",
+    sourceAccess: telegramJournalSourceAccess(path) });
+  const socketPath = getTelegramBusFollowerSocketPath("peer", dir);
+  const current = source.lock.captureFollowerRegistrationScope(source.registeredOwner);
+  const getAuthSecret = () => "classic-client";
+  const getOwner = () => ({ instanceId: "peer", processId: process.pid, processBirthId: "fixture", sessionGeneration: 1 });
+  const dropped: number[] = [], sent: number[] = [], executed: number[] = [], unknown: number[] = [];
+  const tasks: Promise<boolean>[] = [];
+  const finished = Promise.withResolvers<void>();
+  t.signal.addEventListener("abort", () => finished.reject(t.signal.reason), { once: true });
+  const rejected: Array<[number, string | undefined, string]> = [];
+  let refuseBefore = true, delayed: TelegramForwardedInputWake | undefined, retryObserved = false;
+  const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId: "peer", getAuthSecret,
+    getContext: () => "ctx", getRegistrationGeneration: () => "g", getRecipientBindingKey: () => "peer",
+    getConfirmedRecipientTarget: () => ({ chatId: 7 }), captureAppendAuthority() {
+      if (sent.at(-1) === 10 && refuseBefore) { refuseBefore = false; return undefined; }
+      return current;
+    },
+    durableAdmission: createTelegramBusFollowerDurableAdmissionRuntime<string>({ source, getOwner,
+      signalWorker(_ctx, wake) {
+        if (sent.at(-1) === 5) return;
+        if (sent.at(-1) === 11) {
+          delayed = wake;
+          throw new Error("Notification interrupted after durable acquisition");
+        }
+        const task = wake(async ([update], sources, settlement) => {
+          const id = update!.update_id;
+          executed.push(id);
+          const common = { owner: getOwner(), recipientBindingKey: "peer" };
+          if (id === 7) assert.equal(settlement.queueInputGroup({ ...common, sources, sourceUpdateIds: [id],
+            queueKind: "prompt", receiptId: "held", nowMs: Date.now() }).kind, "queued");
+          if (id === 8) assert.equal(settlement.completeInput({ ...common, ...sources[0]!,
+            executionUpdate: sources[0]!.expectedClaim.executionUpdate }).kind, "completed");
+        });
+        tasks.push(task);
+        void task.catch(finished.reject);
+      } }),
+    shouldDropResponse(request, response) {
+      if (request.kind !== "leader.forwardMessage" || response.kind !== "bus.ack" || !response.ok) return false;
+      const id = request.delivery.sourceUpdateId;
+      if (id >= 9) return false;
+      dropped.push(id);
+      return true;
+    },
+  });
+  let sequence = 0;
+  const forwarder = createTelegramBusForeignOwnedUpdateForwarder({ socketPath, getAuthSecret,
+    createRequestId: () => `drain:${++sequence}`, timeoutMs: 1000 });
+  const drain = createTelegramTransportDrain({ current, forwarding, journalBindingKey: proofs[0]!.journalBindingKey,
+    async journalPhase(_id, valid, commit) {
+      return withTelegramRuntimeStateTransaction(statePath, () => { assert.ok(valid()); return commit(); }, { attempts: 1 });
+    },
+    read() {
+      const rows = serialize(inspect, "try").entries;
+      const retry = rows.find(row => row.updateId === 10);
+      if (retry?.state === "retry-wait" && retry.failure?.attemptCount === 1 && !retry.inputClaim) retryObserved = true;
+      if (rows.at(-1)?.inputClaim?.phase === "running") finished.resolve();
+      return rows;
+    },
+    record(_event, error, details) {
+      if (details?.phase === "transport-journal-observation") finished.reject(error);
+      if (details?.phase === "transport-settlement-unknown") {
+        unknown.push(Number(details.updateId));
+        finished.reject(error);
+      }
+    },
+    select(entry) {
+      return { targetKey: "7", bindingKey: "peer", canSend: true, async send(valid, expected) {
+        const id = entry.updateId;
+        sent.push(id);
+        if (sent.length > ids.length + 1) finished.reject(new Error(`Unexpected redelivery: ${sent.join(",")}`));
+        const result = await forwarder.forwardMessage({ ctx: undefined, message: messages[ids.indexOf(id)]!,
+          preparedSources: [{ ...expected, journalBindingKey: proofs[0]!.journalBindingKey }],
+          ownership: { instanceId: "peer", ownerGeneration: "g", recipientBindingKey: "peer" },
+          assertAuthority() { assert.ok(valid()); } });
+        if (result.status !== "accepted") {
+          if (result.failureClass === "acknowledgement-rejected") {
+            const row = serialize(inspect, "try").entries.find(candidate => candidate.updateId === id);
+            rejected.push([id, row?.inputClaim?.phase ?? row?.state, result.message]);
+          }
+          throw new Error(result.failureClass);
+        }
+        return valid;
+      } };
+    },
+  });
+  try {
+    await receiver.start();
+    drain.signal();
+    await finished.promise;
+    assert.ok(retryObserved);
+    assert.deepEqual(rejected.map(([id, phase]) => [id, phase]), [[10, "pending"], [11, "ready"]]);
+    assert.equal(rejected[0]![2], rejected[1]![2], "Identical negative ACKs require different journal dispositions");
+    assert.ok(delayed);
+    const claimed = serialize(inspect, "try").entries.find(row => row.updateId === 11)!;
+    assert.equal(claimed.inputClaim?.phase, "ready");
+    assert.equal(claimed.failure, undefined);
+    assert.equal(await delayed(async ([update], [proof], settlement) => {
+      executed.push(update!.update_id);
+      assert.deepEqual(proof!.expectedClaim.owner, claimed.inputClaim!.owner);
+      assert.equal(settlement.completeInput({ ...proof!, owner: getOwner(), recipientBindingKey: "peer",
+        executionUpdate: proof!.expectedClaim.executionUpdate }).kind, "completed");
+    }), true);
+    assert.equal(await delayed(async () => assert.fail("Completed input ran twice")), false);
+  } finally {
+    try { await drain.stop(); } finally { await receiver.stop(); }
+  }
+  assert.deepEqual(await Promise.all(tasks), [true, true, true, true, true, true]);
+  assert.deepEqual(sent, [5, 6, 7, 8, 9, 10, 10, 11, 12]);
+  assert.deepEqual(dropped, [5, 6, 7, 8]);
+  assert.deepEqual(executed, [6, 7, 8, 9, 10, 12, 11]);
+  assert.deepEqual(unknown, []);
+  assert.deepEqual(inspect().entries.map(row => [row.updateId, row.inputClaim?.phase ?? row.state, row.failure?.attemptCount]),
+    [[5, "ready", undefined], [6, "running", undefined], [7, "queued", undefined], [9, "running", undefined],
+      [10, "running", undefined], [12, "running", undefined]]);
+});
+
+function forwardingProcesses(t: import("node:test").TestContext, groupAccess?: import("../lib/config.ts").TelegramProfileAccessConfig) {
+  const { source, statePath, publishOwner, inspect, serialize, dir } = unifiedFollowerFixture(t, false, []);
+  assert.deepEqual(serialize(inspect, "try").entries, []);
+  function start(recipient: string, lastId: number, owner: typeof source.registeredOwner, binding = recipient) {
+    const child = fork(new URL("./fixtures/forwarding-recipient.ts", import.meta.url), [], {
+      execArgv: ["--experimental-strip-types"], signal: t.signal,
+    });
+    const registeredOwner = { ...owner, pid: child.pid! };
+    const reported = Promise.withResolvers<unknown>();
+    child.once("message", reported.resolve);
+    child.once("error", reported.reject);
+    const exited = new Promise<number | null>(resolve => child.once("exit", code => {
+      reported.reject(new Error(`Recipient exited before reporting: ${code}`));
+      resolve(code);
+    }));
+    return { registeredOwner, async run() {
+      assert.ok(child.pid);
+      publishOwner(registeredOwner);
+      child.send({ registeredOwner, statePath, recipient, binding, lastId, groupAccess });
+      return reported.promise;
+    }, async stop() {
+      if (child.connected) child.send("release");
+      assert.equal(await exited, 0);
+    } };
+  }
+  return { start, source, inspect, serialize, dir };
+}
+
+test("Subscribed group input stays durable but only an authorized mention reaches Pi", { timeout: 30000 }, async t => {
+  const { start, source, inspect, serialize } = forwardingProcesses(t, {
+    groups: [{ chatId: -1001, enabled: true, members: "allowlist" }],
+    allowUsers: [42, 43].map(userId => ({ userId, scope: "groups", addedAtMs: 1 })),
+    denyUsers: [{ userId: 43, addedAtMs: 2 }],
+  });
+  const host = start("group-host", 14, { ...source.registeredOwner, instanceId: "group-host" });
+  try {
+    assert.deepEqual(await host.run(), { pid: host.registeredOwner.pid, executed: [14], dropped: [], submitted: ["@my_bot hello"] });
+    const saved = serialize(inspect, "try");
+    assert.equal(saved.acceptedThroughUpdateId, 14);
+    assert.deepEqual(saved.pollingBatch?.map(row => row.updateId), [12, 13, 14]);
+    assert.deepEqual(saved.entries.map(row => row.updateId), [12, 13]);
+    assert.ok(saved.entries.every(row => row.state === "pending" && !row.inputClaim && !row.inputProvenance));
+  } finally { await host.stop(); }
+});
+
+test("Worker replacement and cold restart deliver only fresh input after lost ACKs and receipt settlement", { timeout: 30000 }, async t => {
+  const { start, source, inspect, serialize, dir } = forwardingProcesses(t);
+  const first = start("old-pi", 6, source.registeredOwner);
+  try {
+    assert.deepEqual(await first.run(), { pid: first.registeredOwner.pid, executed: [5, 6], dropped: [5, 6], submitted: [] });
+    const firstCurrent = source.lock.captureFollowerRegistrationScope(first.registeredOwner);
+    const initial = serialize(inspect, "try");
+    assert.equal(initial.acceptedThroughUpdateId, 7);
+    assert.deepEqual(initial.pollingBatch?.map(row => row.updateId), [5, 6, 7]);
+    const before = initial.entries;
+    assert.ok(before[0]!.queueReceiptId);
+    assert.equal(before[0]!.queueOwner?.instanceId, "old-pi");
+    assert.equal(before[0]!.queueOwner?.processId, first.registeredOwner.pid);
+    assert.equal(before[1]!.inputClaim?.phase, "running");
+    assert.equal(before[1]!.inputClaim?.recipientBindingKey, "old-pi");
+    assert.equal(before[1]!.inputClaim?.owner.processId, first.registeredOwner.pid);
+    assert.equal(before[2]!.state, "pending");
+    assert.ok(firstCurrent());
+    const next = start("new-pi", 7, { ...source.registeredOwner, instanceId: "successor", runtimeGeneration: 2,
+      leaderEpoch: "second", busSocketPath: join(dir, "second.sock"), busSecret: "second-election" });
+    try {
+      assert.notEqual(next.registeredOwner.pid, first.registeredOwner.pid);
+      assert.deepEqual(await next.run(), { pid: next.registeredOwner.pid, executed: [7], dropped: [], submitted: ["prompt 7"] });
+      assert.equal(firstCurrent(), false);
+      assert.deepEqual(serialize(inspect, "try").entries, before.slice(0, 2));
+    } finally { await next.stop(); }
+  } finally { await first.stop(); }
+  // Both processes exited after spending their receipts. Reopen the original session/binding
+  // with no live cache, leaving the snapshot and every numbered segment in place.
+  const spent = serialize(inspect, "try");
+  assert.deepEqual(spent.entries, []);
+  assert.equal(spent.acceptedThroughUpdateId, 7);
+  const cold = start("cold-pi", 8, { ...source.registeredOwner, instanceId: "cold", runtimeGeneration: 3,
+    leaderEpoch: "third", busSocketPath: join(dir, "third.sock"), busSecret: "third-election" }, "old-pi");
+  try {
+    assert.notEqual(cold.registeredOwner.pid, first.registeredOwner.pid);
+    assert.deepEqual(await cold.run(), { pid: cold.registeredOwner.pid, executed: [8], dropped: [], submitted: ["prompt 8"] });
+  } finally { await cold.stop(); }
+  const settled = serialize(inspect, "try");
+  assert.deepEqual(settled.entries, []);
+  assert.equal(settled.acceptedThroughUpdateId, 11);
+  assert.deepEqual(settled.pollingBatch?.map(row => row.updateId), [9, 10, 11]);
+});
+
+test("All album admission binds the full group to one append, wake and receipt", async () => {
+  const recipient = { sessionId: "peer", journalBindingKey: "journal", registrationGeneration: "g", chatId: 7, recipientThreadId: 42 };
+  const message = [5, 6].map(id => ({ pi_telegram_source_update_id: id, message_id: id + 20, media_group_id: "album",
+    chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, message_thread_id: 42, document: { file_id: String(id) } }));
+  const kind = "leader.forwardMessage" as const;
+  const delivery = createTelegramBusFollowerDeliveryIdentity({ kind, recipientBindingKey: "peer", sourceUpdateId: 5, albumSourceUpdateIds: [5, 6] });
+  const attempts: number[][] = [];
+  let wakes = 0;
+  const receiver = createTelegramBusFollowerDurableAdmissionRuntime<string>({
+    journal: {
+      async appendForwarded(rows) {
+        attempts.push(rows.map(row => row.update_id));
+        if (attempts.length === 1) throw new Error("batch refused");
+        return () => true;
+      },
+      needsForwardedWake() { return false; },
+    },
+    signalWorker() { wakes++; },
+  });
+  const admit = (members: unknown) => receiver.admit({ kind, message: members, delivery, recipientRegistrationGeneration: "g",
+    requestId: "request", sentAtMs: 1, recipientInstanceId: "peer" }, "ctx", () => true, recipient);
+  const { media_group_id: _group, ...copy } = message[0];
+  const scalar = { ...copy, pi_telegram_rerouted_file: true, caption: "/queue" };
+  const single = createTelegramBusFollowerDeliveryIdentity({ kind, recipientBindingKey: "peer", sourceUpdateId: 5 });
+  for (const patch of [{ pi_telegram_album_message_ids: [25, 26] }, { message_thread_id: 43 }, { media_group_id: "album" },
+    { text: "/queue" }, { rich_message: {} }, { pi_telegram_rerouted_file: false }])
+    await assert.rejects(receiver.admit({ kind, message: { ...scalar, ...patch }, delivery: single, recipientRegistrationGeneration: "g",
+      requestId: "scalar", sentAtMs: 1, recipientInstanceId: "peer" }, "ctx", () => true, recipient));
+  for (const invalid of [message[0], message.slice(0, 1), message.toReversed(), [message[0], message[0]],
+    ...[{ pi_telegram_source_update_id: 7 }, { message_thread_id: 43 }, { media_group_id: "other" },
+      { pi_telegram_album_message_ids: [25, 26] }, { pi_telegram_rerouted_file: true }].map(patch => [message[0], { ...message[1], ...patch }])])
+    await assert.rejects(admit(invalid));
+  assert.deepEqual(attempts, []);
+  await assert.rejects(admit(message), /batch refused/);
+  assert.equal(wakes, 0);
+  const receipt = { deliveryId: delivery.deliveryId, sourceUpdateId: 5 };
+  assert.deepEqual(await admit(message), receipt);
+  assert.deepEqual(await admit(message), receipt);
+  assert.deepEqual(attempts, [[5, 6], [5, 6]]);
+  assert.equal(wakes, 1);
 });
 
 test("Follower /start admission certifies only exact private owner Originals", async () => {
@@ -1854,6 +2355,21 @@ test("Follower delivery replay window is bounded by age and capacity", async () 
   assert.deepEqual(appended, [1, 1, 2, 3, 1], "capacity evicts the oldest delivery first");
   await admit(3);
   assert.deepEqual(appended, [1, 1, 2, 3, 1], "recent deliveries inside capacity remain deduplicated");
+});
+
+test("Follower replay keeps file chooser captions literal without changing direct commands or the raw handler view", async () => {
+  const { parseTelegramOperatorCommand } = await import("../lib/commands.ts");
+  for (const caption of ["/stop", " /name Manual", "/queue@bot", "/custom input"]) {
+    const message = { message_id: 7, chat: { id: 77, type: "private" }, message_thread_id: 42, document: { file_id: "file" }, caption };
+    const prepare = (extra: object) => prepareTelegramBusFollowerJournaledUpdateForExecution({
+      update_id: 5, message: { ...message, ...extra },
+    }, () => assert.fail("Not a comment/Forward pair")).message;
+    assert.ok(parseTelegramOperatorCommand([prepare({})]));
+    const selected = prepare({ pi_telegram_rerouted_file: true });
+    assert.deepEqual(structuredClone(selected), message);
+    assert.equal(parseTelegramOperatorCommand([{ ...selected }]), undefined);
+    assert.throws(() => prepare({ pi_telegram_rerouted_file: true, text: "/queue" }));
+  }
 });
 
 test("Follower replay restores persisted forward grouping metadata without exposing it", () => {
@@ -1942,7 +2458,7 @@ test("Bus follower receiver rejects journal admission failure without a receipt"
     getContext: () => "ctx",
     durableAdmission: {
       async admit() {
-        throw new Error("Telegram inbound journal capacity exceeded.");
+        throw new Error("private journal failure", { cause: new Error("native details") });
       },
     },
   });
@@ -1971,7 +2487,7 @@ test("Bus follower receiver rejects journal admission failure without a receipt"
       kind: "bus.ack",
       requestId: "leader:1",
       ok: false,
-      message: "Telegram inbound journal capacity exceeded.",
+      message: "Telegram follower admission was not confirmed.",
     });
   } finally {
     await receiver.stop();
@@ -3424,6 +3940,43 @@ test("Cold explicit registration negotiates eviction demand without downgrading 
   }
 });
 
+test("Only the election's correlated compatible Classic refusal offers a manual choice without registration", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-classic-choice-")), socketPath = join(dir, "bus.sock");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "classic",
+    capabilities: [...TEST_BUS_PROTOCOL_IDENTITY.capabilities, TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION] });
+  const registry = createTelegramBusFollowerRegistry();
+  const handle = createTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry,
+    protocolIdentity: protocol, authSecret: "host-only", classicElectionSecret: "election" });
+  let fault = "", attempts = 0;
+  const requests: string[] = [];
+  const server = createTelegramBusLocalServer({ socketPath, async handleEnvelope(request) {
+    requests.push(request.kind);
+    const reply = await handle(request);
+    if (reply?.kind !== "bus.ack") return reply;
+    if (fault === "correlation") return { ...reply, requestId: "another" };
+    if (fault === "incompatible") return { ...reply, protocol: { ...protocol, protocolVersion: protocol.protocolVersion + 1 } };
+    if (fault === "contradiction") return { ...reply, ok: true };
+    return reply;
+  } });
+  await server.start();
+  const state = createTelegramBusFollowerRegistrationState();
+  const follower = createTelegramBusFollowerRegistrationRuntime({ instanceId: "peer", createRequestId: () => String(++attempts),
+    registrationState: state, protocolIdentity: protocol });
+  try {
+    for (fault of ["foreign", "correlation", "incompatible", "contradiction", "none"]) {
+      requests.length = 0;
+      const connect = follower.registerWithLeader({ cwd: "/peer" }, {
+        busSocketPath: socketPath, busSecret: fault === "foreign" ? "other" : "election",
+      }, { recoverConnection: true });
+      await assert.rejects(connect, error => error instanceof Error && (error instanceof TelegramClassicOnlyError) === (fault === "none"), fault);
+      assert.deepEqual(requests, ["bus.probe"], fault);
+      assert.equal(state.isRegistered(), false);
+      assert.deepEqual(registry.list(), []);
+    }
+  } finally { follower.stop(); await server.stop(); }
+});
+
 test("Bus follower restore-only registration exits quietly without a remembered Workspace", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-follower-auto-connect-"));
   const socketPath = join(dir, "bus.sock");
@@ -4108,9 +4661,15 @@ test("Bus follower registration runtime registers and explicitly disconnects", a
     assert.equal(registry.get("inst-a")?.threadName, "Navigator");
     assert.equal(registrationState.getThreadName(), "Navigator");
     await verifyRegistration("after-rename");
-    assert.equal(await follower.resetThreadName?.(
-      { chatId: 7, threadId: 42 },
-    ), "A");
+    const reset = follower.resetThreadName!;
+    await assert.rejects(reset({ chatId: 7, threadId: 43 }, assertCurrent), /lost its follower registration/);
+    const cancelledReset = assert.rejects(reset(target, assertCurrent), { name: "TelegramBusLocalAuthorityError", requestIssued: false });
+    current = false;
+    await cancelledReset;
+    assert.equal(registry.get("inst-a")?.threadName, "Navigator");
+    assert.equal(registrationState.getThreadName(), "Navigator");
+    current = true;
+    assert.equal(await reset(target, assertCurrent), "A");
     assert.equal(registry.get("inst-a")?.threadName, "A");
     assert.equal(registrationState.getThreadName(), "A");
     await verifyRegistration("after-reset");
@@ -4751,6 +5310,76 @@ test(`Bus follower registration runtime attributes leader rejection without repl
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const failureStatus of [401, 403, 500, undefined] as const) {
+  test(`Bus follower registration preserves finite provisioning failure status (${failureStatus ?? "ordinary"})`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-telegram-bus-follower-provision-status-"));
+    const socketPath = join(dir, "bus.sock");
+    const protocol = createTelegramBusProtocolIdentity({
+      runtimeBuild: "fixture-provision-status",
+      capabilities: TEST_BUS_PROTOCOL_IDENTITY.capabilities,
+    });
+    const authSecret = "fixture-provision-status-secret";
+    const registry = createTelegramBusFollowerRegistry();
+    let provisions = 0;
+    const server = createTelegramBusLocalServer({
+      socketPath,
+      handleEnvelope: createTelegramBusLeaderEnvelopeHandler({
+        followerRegistry: registry,
+        protocolIdentity: protocol,
+        authSecret,
+        provisionFollowerTarget() {
+          provisions++;
+          throw Object.assign(
+            new Error(`Telegram API failure: HTTP ${failureStatus ?? "unknown"}`),
+            failureStatus === undefined ? {} : { status: failureStatus },
+          );
+        },
+      }),
+    });
+    const rejected: Array<Record<string, unknown> | undefined> = [];
+    const follower = createTelegramBusFollowerRegistrationRuntime({
+      instanceId: "inst-a",
+      createRequestId: () => "inst-a:1",
+      protocolIdentity: protocol,
+      recordRuntimeEvent(_category, _error, details) {
+        if (details?.phase === "follower-register-rejected") rejected.push(details);
+      },
+    });
+    try {
+      await server.start();
+      const expectedStatus = failureStatus === 401 || failureStatus === 403 ? failureStatus : undefined;
+      await assert.rejects(
+        () =>
+          follower.registerWithLeader(
+            { cwd: "/repo" },
+            { busSocketPath: socketPath, busSecret: authSecret },
+          ),
+        (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.equal((error as { status?: unknown }).status, expectedStatus);
+          assert.equal(
+            formatTelegramConnectionFailure(error),
+            failureStatus === 401
+              ? "Telegram token rejected. Run /telegram-setup."
+              : failureStatus === 403
+                ? "Telegram access denied. Check /telegram-status --debug."
+                : "Telegram connection failed. Check /telegram-status --debug.",
+          );
+          return true;
+        },
+      );
+      assert.equal(provisions, 1);
+      assert.deepEqual(registry.list(), []);
+      assert.equal(rejected.length, 1);
+      assert.equal(rejected[0]?.status, expectedStatus);
+    } finally {
+      follower.stop();
+      await server.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("Bus follower registration runtime derives leader socket when lock omits it", async () => {
   const dir = mkdtempSync(
@@ -6153,7 +6782,7 @@ test("Bus follower session refresh re-registers with the handed-off target", asy
     },
   });
 
-  await refresh({}, { cwd: "/repo" });
+  await refresh({ cwd: "/repo" });
 
   assert.deepEqual(registrations, [
     {
@@ -6185,30 +6814,32 @@ test("Bus follower session refresh re-registers with the handed-off target", asy
   ]);
 });
 
-test("A default follower cannot restore a named profile's preserved Thread", async () => {
+test("Only locked startup may register a reloaded host or peer with its exact handoff", async () => {
   const registrationState = createTelegramBusFollowerRegistrationState();
-  const refresh = createTelegramBusFollowerSessionRefreshHook({
-    registrationState,
-    registrationRuntime: {
-      async registerWithLeader() { return assert.fail("Foreign Thread cannot be sent to the default leader"); },
-      setContext() { assert.fail("No default follower was registered"); },
-    },
-    getActiveProfileName: () => undefined,
-    getLeaderState: () => ({ kind: "active-elsewhere", lock: { pid: 20 } }),
-    updateStatus() {},
-    recordRuntimeEvent() {},
-  });
-  setTelegramFollowerSessionHandoff({
-    pid: process.pid, profileName: "work", instanceId: "old-work",
-    createdAtMs: Date.now(), target: { chatId: 1, threadId: 2 },
-  });
+  const handoff = { pid: process.pid, profileName: "work", instanceId: "old-work", createdAtMs: Date.now(),
+    target: { chatId: 1, threadId: 2 }, recipient: { sessionId: "s", originSessionId: "original", parent: "parent" } };
   try {
-    await refresh({}, { cwd: "/repo" });
-    assert.equal(registrationState.isRegistered(), false);
-    assert.equal(getTelegramFollowerSessionHandoff(), undefined);
-  } finally {
-    setTelegramFollowerSessionHandoff(undefined);
-  }
+    for (const fault of ["none", "session", "not-reload", "owner", "pid", "profile", "remote-profile", "expired", "remote", "remote-session"] as const) {
+      let attempts = 0;
+      setTelegramFollowerSessionHandoff(fault === "expired" ? { ...handoff, createdAtMs: 0 } : handoff);
+      const refresh = createTelegramBusFollowerSessionRefreshHook({
+        instanceId: "new-work", registrationState,
+        registrationRuntime: {
+          async registerWithLeader() { attempts++; return false; },
+          setContext() { assert.fail("No follower was registered"); },
+        },
+        getActiveProfileName: () => fault.endsWith("profile") ? undefined : "work",
+        getLeaderState: () => fault.startsWith("remote") ? { kind: "active-elsewhere", lock: { pid: 20 } } :
+          { kind: "active-here", lock: { pid: fault === "pid" ? process.pid + 1 : process.pid,
+            instanceId: fault === "owner" ? "other" : handoff.instanceId } },
+        updateStatus() {}, recordRuntimeEvent() {},
+      });
+      await refresh({ cwd: "/repo" }, fault === "not-reload" ? undefined : fault.endsWith("session") ? "other" : "s");
+      assert.equal(attempts, 0, fault);
+      assert.equal(registrationState.isRegistered(), false);
+      assert.equal(getTelegramFollowerSessionHandoff(), fault === "none" || fault === "remote" ? handoff : undefined, fault);
+    }
+  } finally { setTelegramFollowerSessionHandoff(undefined); }
 });
 
 test("follower client runtime exposes authenticated queue handoff transport", async () => {
@@ -6528,7 +7159,7 @@ test("Live-rebind apply wire accepts only an exact nonempty selected group and n
     recipientRegistrationGeneration: "registration", recipientBindingKey: "recipient-journal", operationId: "operation",
     sourceUpdateIds: [100, 101], mode: "apply", sentAtMs: 1 };
   assert.equal(parseTelegramBusEnvelope(JSON.stringify(wire))?.kind, "leader.applyLiveRebind");
-  for (const mode of ["release", "discard"]) assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...wire, kind: "leader.settleLiveRebind", mode }))?.kind, "leader.settleLiveRebind");
+  for (const mode of ["release", "discard"]) assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...wire, kind: "leader.settleLiveRebind", mode, ...(mode === "release" ? { registrationIncarnation: "a".repeat(48) } : {}) }))?.kind, "leader.settleLiveRebind");
   assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...wire, kind: "leader.settleLiveRebind", mode: "observe", oldTarget: { chatId: 7, threadId: 10 } }))?.kind, "leader.settleLiveRebind");
   for (const oldTarget of [undefined, {}, { chatId: 7, threadId: "10" }]) assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...wire, kind: "leader.settleLiveRebind", mode: "observe", oldTarget })), undefined);
   for (const mode of ["apply", "inspect", "ready"]) assert.equal(parseTelegramBusEnvelope(JSON.stringify({ ...wire, kind: "leader.settleLiveRebind", mode })), undefined);
@@ -6540,7 +7171,7 @@ for (const fault of ["normal", "not-saved", "not-committed", "save-only", "disab
   "local-lost-reply", "owner-lost-before-effect", "lost-ack", "context-after-apply", "concurrent",
   "release", "release-busy", "release-next", "release-replaced-owner", "release-lost-ack", "release-owner-lost", "release-before-phase", "release-before-apply", "release-context",
   "release-no-capability", "release-disabled", "discard", "discard-next", "discard-partial", "discard-lost-ack", "discard-unknown", "discard-before-publication",
-  "observe", "observe-work", "observe-delivery", "observe-unknown", "observe-context", "observe-wrong-target", "observe-before-release",
+  "observe", "observe-active", "observe-work", "observe-delivery", "observe-unknown", "observe-context", "observe-wrong-target", "observe-before-release", "observe-reregister",
   "observe-after-admission", "observe-canonical-change", "observe-lost-ack", "observe-bad-ack", "observe-replaced-owner"] as const) {
   test(`Live-rebind peer lifecycle joins the saved carrier and canonical owner over native IPC (${fault})`, async () => {
     await fixture(async f => {
@@ -6613,6 +7244,7 @@ for (const fault of ["normal", "not-saved", "not-committed", "save-only", "disab
           workCalls++;
           assert.deepEqual(target, f.request.binding.target, "The collector uses canonical old target, not a caller-selected namespace");
           const result = observeCurrentWork(target, context);
+          if (fault === "observe-reregister") register();
           if (fault === "observe-context") ctx = { cwd: "/repo" };
           return result;
         },
@@ -6653,9 +7285,11 @@ for (const fault of ["normal", "not-saved", "not-committed", "save-only", "disab
         durableAdmission: { async admit() { assert.fail("Live control must not enter ordinary forwarding"); } },
       });
       let requestId = 0;
-      const control = createTelegramBusLiveRebindController({ getFollower: () => ({ instanceId: "old", sessionId: "session", slot: "A",
-        registrationGeneration: "registration", target: registration.getTarget(), busSocketPath: socketPath,
-        protocol, connectedAtMs: 1, lastHeartbeatMs: 1 }), localProtocolIdentity: protocol,
+      const registry = createTelegramBusFollowerRegistry();
+      const register = () => registry.register({ instanceId: "old", sessionId: "session", slot: "A",
+        registrationGeneration: "registration", target: registration.getTarget(), busSocketPath: socketPath, protocol, connectedAtMs: 1 });
+      register();
+      const control = createTelegramBusLiveRebindController({ getFollower: registry.get, localProtocolIdentity: protocol,
         getAuthSecret: () => "secret", createRequestId: () => `control-${++requestId}`, timeoutMs: 1000 });
       const identity = { operationId: f.request.operationId, instanceId: "old", sessionId: "session", recipientBindingKey: key, isCurrent: () => true };
       const command = { ...identity, mode: "apply" as const, sourceUpdateIds: f.request.source.updateIds, slot: "A",
@@ -6689,23 +7323,32 @@ for (const fault of ["normal", "not-saved", "not-committed", "save-only", "disab
         if (settlement) {
           if (observing) {
             assert.equal((await control(command))?.status, "applied");
+            register();
             assert.ok(f.store.advanceLiveRebind(f.store.listLiveRebindings()[0]!, "release", f.auth));
             if (fault !== "observe-before-release") assert.equal((await control({ ...command, mode: "release" }))?.status, "released");
             await worker.waitForDrain();
+            if (fault === "observe-active") workTurn.set(oldTurn);
             if (fault === "observe-work") workQueue.setQueuedItems([oldTurn]);
+            // A re-registration during the sample changes only incarnation.
+            const captured = registry.get("old")!;
             const reservation = fault === "observe-delivery" ? workPublication.reserve() : undefined;
             const request = { ...command, mode: "observe" as const,
               oldTarget: fault === "observe-wrong-target" ? { ...f.request.binding.target, threadId: 99 } : f.request.binding.target };
             if (fault === "observe-replaced-owner") { await lifecycle.onSessionShutdown(); await lifecycle.onSessionStart(ctx); await worker.waitForDrain(); }
-            const failed = ["observe-context", "observe-wrong-target", "observe-before-release", "observe-canonical-change", "observe-bad-ack", "observe-replaced-owner"].includes(fault);
+            const failed = ["observe-reregister", "observe-context", "observe-wrong-target", "observe-before-release", "observe-canonical-change", "observe-bad-ack", "observe-replaced-owner"].includes(fault);
             collecting = true;
             if (fault === "observe-lost-ack") await assert.rejects(() => control(request), /Timed out|response|closed/);
             else {
               const result = await control(request);
+              if (fault === "observe-reregister") {
+                const replacement = registry.get("old")!;
+                assert.notEqual(replacement.registrationIncarnation, captured.registrationIncarnation);
+                assert.deepEqual({ ...replacement, registrationIncarnation: captured.registrationIncarnation }, captured);
+              }
               if (failed) assert.equal(result, undefined);
               else {
                 assert.ok(result && "work" in result);
-                assert.deepEqual(result.work, { sessionBusy: false, targetWork: fault === "observe-work" || fault === "observe-after-admission",
+                assert.deepEqual(result.work, { sessionBusy: false, targetWork: fault === "observe-active" || fault === "observe-work" || fault === "observe-after-admission",
                   deliveryPending: fault === "observe-delivery", unknown: fault === "observe-unknown" });
               }
             }
@@ -6723,7 +7366,10 @@ for (const fault of ["normal", "not-saved", "not-committed", "save-only", "disab
             assert.deepEqual(executed, fault === "observe-before-release" ? [] : f.request.source.updateIds);
             return;
           }
-          if (fault !== "release-before-apply") assert.equal((await control(command))?.status, "applied");
+          if (fault !== "release-before-apply") {
+            assert.equal((await control(command))?.status, "applied");
+            register();
+          }
           if (fault !== "release-before-phase") assert.ok(f.store.advanceLiveRebind(f.store.listLiveRebindings()[0]!, "release", f.auth));
           const settleCommand = { ...command, mode: "release" as const };
           if (fault === "release-lost-ack") await assert.rejects(() => control(settleCommand), /Timed out|response|closed/);
@@ -6800,9 +7446,9 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
         TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
         TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE,
         TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE,
-        "live-rebind-pre-dispatch-reader-v2", "live-rebind-pre-dispatch-v1"] });
+        "live-rebind-pre-dispatch-reader-v2", "live-rebind-pre-dispatch-v1", "artifact-document-v1"] });
       const localProtocol = boundary === "local-disabled" ? TEST_BUS_PROTOCOL_IDENTITY : protocol;
-      const registration = createTelegramBusFollowerRegistrationState(), registry = createTelegramBusFollowerRegistry();
+      const registration = createTelegramBusFollowerRegistrationState({ localProtocol }), registry = createTelegramBusFollowerRegistry();
       const sourcePath = join(dir, "assembled-recipient.json"), botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "assembled" });
       const key = createTelegramUpdateJournalBindingKey({ path: sourcePath, profileName: "default", botIdentity });
       const journal = createTelegramUpdateJournalStore({ path: sourcePath, profileName: "default", botIdentity });
@@ -6979,6 +7625,7 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
           { slot: "A", generation: "replacement-registration", leaderProtocol: protocol });
         if (boundary === "consolidated-source") command.sourceUpdateIds = [999];
         if (boundary === "consolidated-no-reader") Reflect.deleteProperty(snapshotStore, "withWorkspaceLiveRebindSnapshot");
+        const prior = registration.capturePublicationRegistration!()!;
         const applied = await control(command);
         if (["session-refresh", "journal-missing", "command-context-session-refresh", "command-context-registration-refresh", "command-context-canonical-change", "consolidated-generation", "consolidated-registration", "consolidated-source", "consolidated-no-reader", "consolidated-reader-replaced"].includes(boundary)) {
           assert.equal(applied, undefined); assert.equal(applications, 0); assert.deepEqual(registration.getTarget(), f.request.binding.target);
@@ -6987,6 +7634,11 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
         }
         assert.equal(applied?.status, "applied", errors.join("\n")); assert.equal(applications, 1);
         assert.equal((await control(command))?.status, "applied"); assert.equal(applications, 1);
+        assert.equal(prior.isCurrent(), false);
+        assert.equal(registration.capturePublicationRegistration!()?.apiIncarnation, undefined);
+        assert.equal(registration.captureArtifactRegistration!(), undefined);
+        const replacement = registry.register({ ...registry.get("old")!, target: f.request.target });
+        assert.notEqual(replacement.registrationIncarnation, prior.apiIncarnation);
         let released = restoreStore.advanceLiveRebind(intent, "release", restoreAuthority)!; assert.ok(released);
         if (preDispatch) {
           if (boundary === "consolidated-observe-generation") {
@@ -7010,6 +7662,9 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
           assert.equal(appends, 1); assert.equal(applications, 1); assert.equal(publicationCaptures, 0); return;
         }
         assert.equal((await control({ ...command, mode: "release" }))?.status, "released");
+        assert.equal(registration.capturePublicationRegistration!()?.apiIncarnation, replacement.registrationIncarnation);
+        assert.equal(registration.captureArtifactRegistration!()?.incarnation, replacement.registrationIncarnation);
+        assert.equal(prior.isCurrent(), false);
         if (preDispatch) assert.ok(restoreStore.advanceLiveRebind(released, "accept-input", restoreAuthority));
         const observed = await control({ ...command, mode: "observe" }); assert.equal(observed?.status, "observed");
         if (!observed || !("work" in observed)) assert.fail("Missing authenticated work sample");

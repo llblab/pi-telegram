@@ -74,8 +74,8 @@ export function requireTelegramStoragePathReference(
 }
 
 /** Telegram bridge configuration file (<agentDir>/telegram.json). */
-export function resolveTelegramConfigPath(): string {
-  return join(resolveAgentDir(), "telegram.json");
+export function resolveTelegramConfigPath(agentDir = resolveAgentDir()): string {
+  return join(agentDir, "telegram.json");
 }
 
 /**

@@ -69,7 +69,7 @@ import {
 } from "../lib/telegram-api.ts";
 
 import { withWorkspaceRelocationFixture, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
-import { resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
+import { resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
 import { createTelegramUpdateJournalStore, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalBindingRuntime, createTelegramJournalSourceSerialization, createTelegramUpdateJournalReferenceRegistry, isTelegramThreadCleanupJournalNamespaceClear } from "../lib/journal.ts";
 
 for (const fault of ["none", "path", "profile", "loaded-path-aba", "provider", "caught-loss", "data-only", "selected-profile"] as const)
@@ -864,6 +864,53 @@ for (const targetKind of ["old", "new", "unrelated"] as const) for (const bounda
     });
   });
 }
+
+test("Consecutive Live Rebinds can separate a waiting receipt from its original Thread without transferring custody", async () => {
+  await withLiveRebindStoreFixture("follower", "consolidated", async ({ threads, request, store, auth, path }) => {
+    const donor = recipient("follower"), peer = { ...donor, instanceId: "peer", sessionId: "other" };
+    const origin = { sessionId: donor.sessionId, recipientBindingKey: request.owner.profileKey };
+    const owner = { kind: "manual-follower" as const, instanceId: peer.instanceId, telegramProfile: "default" };
+    const destination = { sessionId: peer.sessionId, recipientBindingKey: getTelegramThreadOwnerKey(owner) };
+    const old = request.binding.target, other = { chatId: old.chatId, threadId: 20 };
+    threads.upsertWorkspaceBinding({ ...request.binding, journalSources: [origin] });
+    threads.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/other", 0, peer.sessionId)!,
+      target: other, slot: "B", updatedAtMs: 1, journalSources: [destination] });
+    threads.upsert({ owner, instanceId: peer.instanceId,
+      profileKey: destination.recipientBindingKey, target: other, slot: "B", status: "active", createdAtMs: 1, updatedAtMs: 1 });
+    await threads.persist();
+    const checkSources = () => {
+      assert.deepEqual(threads.resolvePublishedHandoffSource(donor.instanceId), origin);
+      assert.deepEqual(threads.resolvePublishedHandoffSource(peer.instanceId), destination);
+    };
+    checkSources();
+    const queueOwner = { instanceId: donor.instanceId, processId: process.pid, processBirthId: `${process.pid}:donor`, sessionGeneration: 1 };
+    const inbox = createTelegramUpdateJournalStore({ queueRuntimeIdentity: queueOwner,
+      path: resolveTelegramSessionJournalPath(origin.sessionId, origin.recipientBindingKey, dirname(path)),
+      botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "123:fixture" }) });
+    inbox.appendBatch([{ update_id: 1, message: { message_id: 1, chat: { id: old.chatId, type: "private" }, message_thread_id: old.threadId, text: "Waiting" } }]);
+    inbox.markQueued({ queueKind: "prompt", receiptId: "waiting", sourceUpdateIds: [1], owner: queueOwner });
+    const before = inbox.read();
+    assert.equal(before.entries[0]?.queueOwner?.instanceId, donor.instanceId);
+    const move = (client: typeof donor, from: typeof old, target: typeof old, id: number) => store.commitLiveRebind({
+      operationId: `move-${id}`, owner: threads.list().find(row => row.instanceId === client.instanceId)!,
+      binding: threads.getWorkspaceBindingByTarget(from, client.sessionId)!, target,
+      source: { journalBindingKey: request.source.journalBindingKey, updateIds: [id] },
+    }, client, auth, { holdInput: true });
+    const first = await move(donor, old, request.target, 2);
+    assert.ok(first);
+    const released = store.advanceLiveRebind(first, "release", auth)!;
+    const issued = store.advanceLiveRebind(released, "issue-input", auth)!;
+    const accepted = store.advanceLiveRebind(issued, "accept-input", auth)!;
+    assert.equal(await move(peer, other, old, 3), undefined, "An active cleanup still reserves the old Thread");
+    // The ordinary cleanup window ended without a delete, not with an uncertain or protected target.
+    assert.ok(store.advanceLiveRebind(accepted, "not-issued", auth));
+    assert.ok(await move(peer, other, old, 4));
+    assert.equal(threads.getWorkspaceBindingByTarget(old)?.sessionId, peer.sessionId);
+    assert.equal(threads.getWorkspaceBindingByTarget(request.target)?.sessionId, donor.sessionId);
+    checkSources();
+    assert.deepEqual(inbox.read(), before);
+  });
+});
 
 for (const cleanup of ["issued", "unknown"] as const) {
   test(`Protected Restore old target allows only unrelated provisioning (${cleanup})`, async () => {
@@ -3160,16 +3207,66 @@ test("Follower admission proves the exact published binding without cache, repai
     await writeFile(path, root(workspace), { mode: 0o600 });
     assert.equal(store.hasPublishedFollowerBinding(expected), true);
     assert.equal(store.hasPublishedFollowerBinding(expected, true), false);
-    const resolveSource = () => store.resolvePublishedHandoffSource(expected.instanceId, "leader");
+    // Swap only the synthetic file after descriptor close, before the final path check.
+    const { default: fs } = await import("node:fs");
+    const close = fs.closeSync, open = fs.openSync;
+    let descriptor: number | undefined, reads = 0, swaps = 0, replacement = root(workspace);
+    try {
+      fs.openSync = (file, flags, mode) => {
+        const fd = open(file, flags, mode);
+        if (file === path && flags === "r") descriptor = fd;
+        return fd;
+      };
+      fs.closeSync = fd => {
+        close(fd);
+        if (fd !== descriptor) return;
+        descriptor = undefined;
+        if (++reads > swaps) return;
+        if (!replacement) return fs.appendFileSync(path, " "); // Same inode, still valid JSON, not a rename.
+        writeFileSync(path + ".next", replacement, { mode: 0o600 });
+        fs.renameSync(path + ".next", path);
+      };
+      syncBuiltinESMExports();
+      for (const [interruptions, accepted] of [[1, true], [2, true], [3, false]] as const) {
+        reads = 0; swaps = interruptions;
+        const observation = {};
+        assert.equal(store.hasPublishedFollowerBinding(expected, false, observation), accepted);
+        assert.equal(reads, Math.min(3, interruptions + 1));
+        assert.deepEqual(observation, accepted ? {} : { refusal: "state-interrupted" });
+        reads = 0;
+        assert.equal(store.hasPublishedFollowerBinding(expected, false, "publication"), accepted);
+        assert.equal(reads, Math.min(3, interruptions + 1));
+      }
+      reads = 0; swaps = 1;
+      replacement = root({ ...workspace, workspaceBindings: [] });
+      const observation = {};
+      assert.equal(store.hasPublishedFollowerBinding(expected, false, observation), false);
+      assert.deepEqual([reads, observation], [2, { refusal: "binding-mismatch" }]);
+      writeFileSync(path, root(workspace), { mode: 0o600 });
+      reads = 0;
+      assert.equal(store.hasPublishedFollowerBinding(expected, false, "publication"), false, "Never resample a decoded mismatch");
+      assert.equal(reads, 2);
+      replacement = root(workspace);
+      writeFileSync(path, replacement, { mode: 0o600 });
+      reads = 0; swaps = 1;
+      assert.equal(store.hasPublishedFollowerBinding(expected), false, "Ordinary proofs remain single observation");
+      assert.equal(reads, 1);
+      reads = 0; replacement = "";
+      const inPlace = {};
+      assert.equal(store.hasPublishedFollowerBinding(expected, false, inPlace), false);
+      assert.deepEqual([reads, inPlace], [1, { refusal: "state-invalid" }]);
+      reads = 0;
+      assert.equal(store.hasPublishedFollowerBinding(expected, false, "publication"), false);
+      assert.equal(reads, 1);
+    } finally { fs.openSync = open; fs.closeSync = close; syncBuiltinESMExports(); }
+    const resolveSource = () => store.resolvePublishedHandoffSource(expected.instanceId);
     assert.equal(resolveSource(), undefined);
-    assert.deepEqual(store.resolvePublishedHandoffSource("leader", "leader"), { kind: "polling" });
+    assert.equal(store.resolvePublishedHandoffSource("leader"), undefined);
     const source = { sessionId: expected.sessionId, recipientBindingKey: expected.profileKey };
     for (const journalSources of [[{ ...source, sessionId: "previous" }, { ...source, recipientBindingKey: "manual:other" }], [source]]) {
       await writeFile(path, root({ ...workspace, workspaceBindings: [{ ...binding, journalSources }] }));
       assert.equal(store.hasPublishedFollowerBinding(expected, true), journalSources.includes(source));
-      assert.deepEqual(resolveSource(), journalSources.includes(source) ? { kind: "follower", ...source } : undefined);
-      assert.equal(store.resolvePublishedHandoffSource(expected.instanceId, expected.instanceId), undefined,
-        "A follower owner row cannot simultaneously authorize the polling source");
+      assert.deepEqual(resolveSource(), journalSources.includes(source) ? source : undefined);
     }
     Object.assign(binding, { journalSources: [source] });
     const other = { ...createTelegramWorkspaceBindingIdentity("/other", 0, "other")!, target: { chatId: 7, threadId: 43 },
@@ -3201,6 +3298,7 @@ test("Follower admission proves the exact published binding without cache, repai
     })) {
       await writeFile(path, bytes);
       assert.equal(store.hasPublishedFollowerBinding(expected), false, label);
+      assert.equal(store.hasPublishedFollowerBinding(expected, false, {}), false, label);
       assert.equal(resolveSource(), undefined, label);
       assert.equal(await readFile(path, "utf8"), bytes, label);
       await writeFile(path, root(workspace));
@@ -3534,6 +3632,69 @@ test("Thread store persists distinct same-cwd session bindings without legacy al
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+for (const race of ["sibling", "after-stage", "target", "manual", "generation", "late-manual", "late-target", "late-generation"] as const)
+test(`Acknowledged automatic title preserves a competing Workspace publication (${race})`, async () => {
+  const { createTelegramThreadDisplayReconciler } = await import("../lib/thread-display.ts");
+  let current = true, revokeAtEntry = false;
+  await withConsolidatedWorkspaceFixture(async f => {
+    assert.ok(f.owner.acquire({ cwd: "/repo" }).ok);
+    const store = openConsolidatedTopicStore(f), writer = openConsolidatedTopicStore(f);
+    await store.load();
+    const identity = createTelegramWorkspaceBindingIdentity("/repo/display-room", 0, "first")!;
+    const binding = { ...identity, target: { chatId: 7, threadId: 41 }, slot: "A", threadName: "Anchor", updatedAtMs: 1 };
+    assert.ok(store.upsertWorkspaceBinding(binding));
+    await store.persist();
+    await writer.load();
+    const sibling = { ...createTelegramWorkspaceBindingIdentity(identity.cwd, 0, "second")!,
+      target: { chatId: 7, threadId: 42 }, slot: "B", updatedAtMs: 2 };
+    const late = race === "after-stage" || race.startsWith("late-");
+    const compete = async () => {
+      assert.ok(writer.upsertWorkspaceBinding(sibling));
+      if (race.endsWith("target")) assert.ok(writer.upsertWorkspaceBinding({ ...binding, target: { chatId: 7, threadId: 43 } }));
+      if (race.endsWith("manual")) assert.ok(writer.upsertWorkspaceBinding({ ...binding, manualThreadName: "Custom" }));
+      await writer.persist();
+    };
+    let calls = 0;
+    const display = createTelegramThreadDisplayReconciler({
+      store: { ...store, async commitWorkspaceDisplayTitle(expected, title, authority) {
+        if (race === "late-generation") revokeAtEntry = true;
+        else if (late) await compete();
+        return store.commitWorkspaceDisplayTitle(expected, title, authority);
+      } },
+      getMode: () => "directory-title", getProfileKey: () => "default", getLeaderEpoch: () => 1,
+      captureLiveBindingKeys: () => new Set([binding.bindingKey]), captureBindingAuthority: () => () => current,
+      async callApi<T>(_method: string, body: Record<string, unknown>) {
+        assert.equal(++calls, 1);
+        assert.equal(body.name, "Display Room");
+        // Telegram accepted the edit. A second publisher commits before the ACK is consumed.
+        if (!late) await compete();
+        if (race === "generation") current = false;
+        return true as T;
+      },
+    });
+    const safe = race === "sibling" || race === "after-stage";
+    if (safe) {
+      assert.deepEqual(await display.reconcileLive(), { changed: 1 });
+      assert.deepEqual(await display.reconcileLive(), { changed: 0 });
+    } else await assert.rejects(display.reconcileLive(), /binding changed|authority/);
+    assert.equal(calls, 1);
+    if (race === "late-generation") {
+      assert.equal(current, false, "The original candidate reached State entry");
+      assert.ok(store.upsertWorkspaceBinding(sibling));
+      await store.persist(); // An unrelated flush cannot publish a refused ACK.
+    }
+    const canonical = f.storage.read()!.workspaceBindings!;
+    assert.deepEqual(canonical.find(row => row.bindingKey === sibling.bindingKey), sibling);
+    const first = canonical.find(row => row.bindingKey === binding.bindingKey)!;
+    assert.equal(first.target.threadId, race.endsWith("target") ? 43 : 41);
+    assert.equal(first.manualThreadName, race.endsWith("manual") ? "Custom" : undefined);
+    assert.equal(first.displayTitle, safe ? "Display Room" : undefined);
+  }, "leader", (path, run, options) => withTelegramRuntimeStateTransaction(path, () => {
+    if (revokeAtEntry) { revokeAtEntry = false; current = false; }
+    return run();
+  }, options));
 });
 
 test("Acknowledged display titles persist separately and cannot cross target replacement", async () => {
@@ -5368,6 +5529,20 @@ test("Workspace registration refuses busy State before validation or live public
       assert.throws(commit, TelegramFileTransactionBusyError);
     });
     assert.deepEqual([waits() - baseline, calls], [0, 0]);
+    let pending = true;
+    const interrupted = withTelegramRuntimeStateTransaction(rootPath, () =>
+      store.commitWorkspaceRestoreRegistration(candidate, () => { calls++; }, () => {
+        if (!pending) throw new Error("superseded registration");
+      }));
+    pending = false;
+    await assert.rejects(Promise.resolve(interrupted), /superseded registration/);
+    assert.equal(calls, 0);
+    let entered = 0;
+    await assert.rejects(async () => store.commitWorkspaceRestoreRegistration(candidate, () => {
+      entered++;
+      throw new TelegramFileTransactionBusyError("inside publication");
+    }, () => {}), /inside publication/);
+    assert.equal(entered, 1);
     store.assertWorkspaceRestoreRegistration(candidate);
     commit();
     assert.equal(calls, 1);

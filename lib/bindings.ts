@@ -300,7 +300,6 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
   >;
   promptDispatch: Runtime.TelegramPromptDispatchRuntime<TContext>;
   followerTurnProtection?: {
-    ownsDirect: () => boolean;
     captureRegistrationAuthority: (target: TelegramTarget) => (() => boolean) | undefined;
     getLedger: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireActiveTurn"> | undefined;
   };
@@ -353,7 +352,7 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
   });
   const acquireActiveTurnProtection: Queue.TelegramAcquireActiveTurnProtection = (target) => {
     const ports = deps.followerTurnProtection;
-    if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target) || ports.ownsDirect()) return;
+    if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target)) return;
     const isRegistrationCurrent = ports.captureRegistrationAuthority(target);
     const ledger = ports.getLedger();
     if (!ledger || !isRegistrationCurrent) {

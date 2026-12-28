@@ -120,9 +120,7 @@
   },
   "devDependencies": {
     "@types/node": "latest",
-    "typescript": "latest"
-  },
-  "dependencies": {
+    "typescript": "latest",
     "yaml": "2.9.1"
   }
 }

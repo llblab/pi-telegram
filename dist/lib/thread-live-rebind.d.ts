@@ -83,7 +83,7 @@ export declare function createTelegramLiveRebindCoordinator(input: {
     authority: Threads.TelegramWorkspaceRestoreAuthority;
     messages: readonly unknown[];
     restoreStore: Threads.TelegramWorkspaceRestore;
-    threadStore: Pick<Threads.TelegramTopicTargetStore, "withWorkspaceRestoreSnapshot" | "withBoundedWorkspaceRestoreSnapshot">;
+    threadStore: Pick<Threads.TelegramTopicTargetStore, "withWorkspaceRestoreSnapshot" | "withBoundedWorkspaceRestoreSnapshot" | "withWorkspaceLiveRebindSnapshot">;
     getRecipient(): (Threads.TelegramWorkspaceRestoreRecipient & {
         bindingKey: string;
     }) | undefined;
@@ -197,7 +197,13 @@ export interface TelegramLiveRebindRuntimePorts<TMessage extends TelegramRoutedM
     pendingUnboundReroutes: ReadonlyMap<string, TelegramLiveRebindPendingView<TMessage>>;
     restoreSettlementTasks: Set<Promise<void>>;
 }
-export declare function createTelegramLiveRebindRuntime<TContext, TMessage extends TelegramRoutedMessage>(deps: TelegramLiveRebindRuntimeDeps<TContext>, links: TelegramLiveRebindRuntimePorts<TMessage, TContext>): {
+type RebindDeps<C> = Omit<TelegramLiveRebindRuntimeDeps<C>, "configStore" | "telegramQueueStore" | "isIdle"> & {
+    isIdle?: (ctx: C) => boolean;
+    configStore: Pick<TelegramConfigStore, "getAllowedUserId">;
+    telegramQueueStore?: Queue.TelegramQueueStateStore<C>;
+};
+type RebindPorts<M extends TelegramRoutedMessage, C> = TelegramLiveRebindRuntimePorts<M, C> | Pick<TelegramLiveRebindRuntimePorts<M, C>, "pendingUnboundReroutes" | "restoreSettlementTasks">;
+export declare function createTelegramLiveRebindRuntime<TContext, TMessage extends TelegramRoutedMessage>(deps: RebindDeps<TContext>, links: RebindPorts<TMessage, TContext>): {
     classifyStagedMenu: (action: Commands.TelegramCommandAction) => "menu" | "help" | undefined;
     chooseLiveRebind: (pending: TelegramLiveRebindPendingView<TMessage>, record: Threads.TelegramTopicTargetRecord) => LiveRebindChoice | undefined;
     prepareLiveSelection: (selection: TelegramLiveRebindSelection<TMessage>, selectedTarget: Queue.TelegramQueueTarget & {

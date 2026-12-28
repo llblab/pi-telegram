@@ -60,7 +60,7 @@ import { createTelegramConfigStore } from "../lib/config.ts";
 import { createTelegramBusAwareApiRuntime } from "../lib/bus-api.ts";
 import { createTelegramApiClient, createTelegramBridgeApiRuntime, setTelegramApiHttpsFetchForTesting, TelegramApiAuthorityError } from "../lib/telegram-api.ts";
 import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
-import { createTelegramUpdateAdmissionLifecycleRuntime, createTelegramUpdateWorkerRuntime } from "../lib/updates.ts";
+import { createTelegramPollingCursorPreparation, createTelegramUpdateAdmissionLifecycleRuntime, createTelegramUpdateWorkerRuntime } from "../lib/updates.ts";
 import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } from "../lib/workspace-admission.ts";
 import { createTelegramLockRuntime, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction, withTelegramRuntimeStateTransaction } from "../lib/locks.ts";
 import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
@@ -562,7 +562,7 @@ test("Polling cursor cutover never removes config authority when journal publica
   assert.equal(removeCalls, 0);
 });
 
-for (const fault of ["none", "binding", "pending", "cancel", "release", "lost", "disk", "token", "profile", "existing", "early-disk", "early-token", "queued-before", "queued-after", "source-busy", "family-busy"] as const)
+for (const fault of ["none", "binding", "pending", "cancel", "owner", "release", "lost", "disk", "token", "profile", "existing", "early-disk", "early-token", "queued-before", "queued-after", "source-busy", "family-busy"] as const)
 test(`Legacy cursor transfer pins the journal through confirmed config cleanup (${fault})`, async () => {
   const dir = fs.mkdtempSync(join(tmpdir(), "pt-legacy-")), path = join(dir, "inbox.work.json"), configPath = join(dir, "telegram.json");
   const botToken = "123:test", botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
@@ -571,7 +571,7 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
   const config = createTelegramConfigStore({ agentDir: dir, configPath });
   const registry = Journal.createTelegramUpdateJournalReferenceRegistry({ maxActive: 1 });
   const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity, profileName: "work" });
-  let pending = true, selected = path, cleanup = 0, publications = 0;
+  let pending = true, owned = true, selected = path, cleanup = 0, publications = 0, configChanges = 0;
   const phases: string[] = [], releaseErrors: unknown[] = [];
   let queued: Promise<void> | undefined;
   try {
@@ -587,6 +587,7 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
         if (fault === "binding") selected = join(dir, "foreign.work.json");
         if (fault === "pending") peer.appendBatch([{ update_id: 9 }]);
         if (fault === "cancel") pending = false;
+        if (fault === "owner") owned = false;
         if (fault === "early-disk" || fault === "early-token") {
           if (fault === "early-disk") disk.profiles.work.lastUpdateId = 12;
           else disk.profiles.work.botToken = "789:changed";
@@ -610,31 +611,30 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
         if (fault === "lost") throw new Error("lost cursor ACK");
         return result;
       } });
-    const recoveryKey = resolve()!.recoveryKey, profile = config.captureConnectionScope();
-    const cursor = config.captureLegacyPollingCursor(5);
-    const operation = Journal.withTelegramResolvedUpdateJournalReference({ registry, resolveBinding: resolve, referenceClass: "polling-cursor",
-      operation(binding) {
-        return cutOverTelegramPollingCursor({ getLegacyCursor: config.getLegacyPollingCursor,
-          ...Journal.captureTelegramLegacyCursorTransfer(binding, resolve, () => pending && profile(), () => pending, cursor.withCursor, error => releaseErrors.push(error)),
-          removeLegacyCursor(confirm) {
-            cleanup++;
-            const persist = () => config.persist({ ...config.get(), botUsername: "queued" });
-            if (fault === "queued-before") queued = persist();
-            const removal = cursor.remove(() => {
-              assert.equal(registry.list()[0]?.recoveryKey, recoveryKey);
-              confirm();
-            });
-            if (fault === "queued-after") queued = persist();
-            if (fault === "profile") { config.activateProfile("default"); config.activateProfile("work"); }
-            if (fault === "disk") disk.profiles.work.lastUpdateId = 12;
-            if (fault === "token") disk.profiles.work.botToken = "789:changed";
-            disk.profiles.default.lastUpdateId = 91;
-            fs.writeFileSync(configPath, JSON.stringify(disk));
-            return removal;
-          },
-        });
-      },
-    })!;
+    const recoveryKey = resolve()!.recoveryKey;
+    const prepare = createTelegramPollingCursorPreparation({ references: registry, resolveBinding: resolve,
+      capturePollingOwner: () => () => owned, onConfigChange: () => { configChanges++; }, onReleaseError: error => releaseErrors.push(error),
+      config: { ...config, captureLegacyPollingCursor(expected) {
+        const cursor = config.captureLegacyPollingCursor(expected);
+        return { ...cursor, remove(confirm) {
+          cleanup++;
+          const persist = () => config.persist({ ...config.get(), botUsername: "queued" });
+          if (fault === "queued-before") queued = persist();
+          const removal = cursor.remove(() => {
+            assert.equal(registry.list()[0]?.recoveryKey, recoveryKey);
+            confirm();
+          });
+          if (fault === "queued-after") queued = persist();
+          if (fault === "profile") { config.activateProfile("default"); config.activateProfile("work"); }
+          if (fault === "disk") disk.profiles.work.lastUpdateId = 12;
+          if (fault === "token") disk.profiles.work.botToken = "789:changed";
+          disk.profiles.default.lastUpdateId = 91;
+          fs.writeFileSync(configPath, JSON.stringify(disk));
+          return removal;
+        } };
+      } },
+    });
+    const operation = prepare(() => pending, () => pending);
     const success = fault === "none" || fault === "existing" || fault === "queued-after";
     if (success) await operation;
     else if (fault.endsWith("-busy")) await assert.rejects(operation,
@@ -645,7 +645,8 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
     assert.deepEqual(releaseErrors, []);
     assert.deepEqual(admission.read().leases, []);
     assert.deepEqual(phases, fault === "existing" ? [] : fault === "cancel" ? ["acquire"] : ["acquire", "release"]);
-    const published = !["existing", "binding", "pending", "cancel", "early-disk", "early-token", "source-busy", "family-busy"].includes(fault);
+    assert.equal(configChanges, Number(success));
+    const published = !["existing", "binding", "pending", "cancel", "owner", "early-disk", "early-token", "source-busy", "family-busy"].includes(fault);
     assert.equal(publications, Number(published));
     assert.equal(cleanup, Number(success || ["disk", "token", "profile", "queued-before"].includes(fault)));
     assert.equal(peer.readPollingCursor(), fault === "existing" ? 8 : published ? 7 : undefined);
