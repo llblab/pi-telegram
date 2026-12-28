@@ -7,7 +7,7 @@ import { type TelegramExternalReplyInfo, type TelegramTextQuote } from "./media.
 import { type TelegramGroupEntityLike } from "./group-history.ts";
 import { type TelegramBusEnvelope, type TelegramBusFollowerView, type TelegramBusForeignUpdateSettlement, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusForwardOwnership, type TelegramBusLeaderQueueHandoffOffer } from "./bus.ts";
 import { type TelegramAccessDecision, type TelegramAuthorizationState, type TelegramConfigStore, type TelegramProfileAccessConfig, type TelegramUserPairingRuntimeDeps } from "./config.ts";
-import { TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION, TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_VERSION, type TelegramJournalPrivateTextReplyDestination, type TelegramJournaledUpdate, type TelegramRoutingInputExpiryResult, type TelegramRoutingInputJournal, type TelegramUpdateJournalAppendResult, type TelegramUpdateJournalBindingRuntime, type TelegramUpdateJournalRuntimeBinding, type createTelegramUpdateJournalReferenceRegistry, type TelegramPollingAppend, type TelegramUpdateJournalInput, type TelegramUpdateJournalEntry, type TelegramUpdateJournalFailureInput, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalStore, type TelegramUpdateJournalInputClaim, type TelegramUpdateJournalOperatorDispositionInput, type TelegramUpdateJournalOperatorDispositionResult, type TelegramUpdateJournalPendingAbandonmentInput, type TelegramUpdateJournalPendingAbandonmentResult, type TelegramUpdateJournalPendingRetentionEvidence, type TelegramUpdateJournalQueueDiscardResult, type TelegramUpdateJournalQueueHandoffAcceptResult, type TelegramUpdateJournalQueueHandoffCancelResult, type TelegramUpdateJournalQueueHandoffInput, type TelegramUpdateJournalQueueHandoffOfferResult, type TelegramUpdateJournalQueueOwner, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUpdateJournalQueuedCompletion, type TelegramUpdateJournalQueuedReceiptEvidence, type TelegramUpdateJournalRoutingChooser, type TelegramUpdateJournalRoutingInput, type TelegramUpdateJournalSourceCompletion } from "./journal.ts";
+import { TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, type TelegramUnifiedInputJournalView, type TelegramUpdateJournalInputQueueGroupSource, TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION, TELEGRAM_UPDATE_JOURNAL_VERSION, type TelegramJournalPrivateTextReplyDestination, type TelegramJournaledUpdate, type TelegramRoutingInputExpiryResult, type TelegramRoutingInputJournal, type TelegramUpdateJournalAppendResult, type TelegramUpdateJournalBindingRuntime, type TelegramUpdateJournalRuntimeBinding, type createTelegramUpdateJournalReferenceRegistry, type TelegramPollingAppend, type TelegramUpdateJournalInput, type TelegramUpdateJournalEntry, type TelegramUpdateJournalFailureInput, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalStore, type TelegramUpdateJournalInputClaim, type TelegramUpdateJournalOperatorDispositionInput, type TelegramUpdateJournalOperatorDispositionResult, type TelegramUpdateJournalPendingAbandonmentInput, type TelegramUpdateJournalPendingAbandonmentResult, type TelegramUpdateJournalPendingRetentionEvidence, type TelegramUpdateJournalQueueDiscardResult, type TelegramUpdateJournalQueueHandoffAcceptResult, type TelegramUpdateJournalQueueHandoffCancelResult, type TelegramUpdateJournalQueueHandoffInput, type TelegramUpdateJournalQueueHandoffOfferResult, type TelegramUpdateJournalQueueOwner, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUpdateJournalQueuedCompletion, type TelegramUpdateJournalQueuedReceiptEvidence, type TelegramUpdateJournalRoutingChooser, type TelegramUpdateJournalRoutingInput, type TelegramUpdateJournalSourceCompletion } from "./journal.ts";
 import type { TelegramMessageOwnershipStore } from "./ownership.ts";
 import type { TelegramProcessLiveness } from "./process-identity.ts";
 import { type PendingTelegramControlItem, type TelegramControlQueueHandoffPayload, type TelegramQueueAdmissionReceipt, type TelegramQueueHandoffPayload, type TelegramQueueHandoffStageResult, type TelegramQueueHandoffStagingRuntime, type TelegramQueueItem, type TelegramQueueReactionDisposition } from "./queue.ts";
@@ -599,7 +599,7 @@ export interface TelegramUpdateWorkerStateSnapshot {
     lastFailurePhase?: string;
 }
 export interface TelegramUpdateWorkerJournalSnapshot {
-    version: typeof TELEGRAM_UPDATE_JOURNAL_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION;
+    version: typeof TELEGRAM_UPDATE_JOURNAL_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION | typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
     acceptedThroughUpdateId?: number;
     entries: readonly {
         updateId: number;
@@ -637,6 +637,8 @@ export interface TelegramRoutingInputExpirySource {
     expire(): TelegramRoutingInputExpiryResult | undefined;
 }
 export interface TelegramUpdateWorkerJournalPort {
+    /** Only a bound recipient projection can present unified input to a Pi worker. */
+    acceptRunning?: (sources: readonly TelegramUpdateJournalInputQueueGroupSource[]) => void;
     routingInputs?: TelegramRoutingInputJournal;
     read: () => TelegramUpdateWorkerJournalSnapshot;
     inspectPendingRetention?: (entry: TelegramUpdateJournalEntry) => TelegramUpdateJournalPendingRetentionEvidence | undefined;
@@ -1063,6 +1065,15 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
     };
     hasAuthority?: () => boolean;
 }
+/** Present only this worker's begun projections to the ordinary admission scheduler.
+ * The in-memory grant is not a second inbox: it never authorizes replay on restart.
+ * Queue verification and spending remain pinned to the original source after election loss. */
+export declare function createTelegramUnifiedRecipientBinding(input: {
+    view: TelegramUnifiedInputJournalView;
+    recipientBindingKey: string;
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    isCurrent: () => boolean;
+}): TelegramUpdateAdmissionLifecycleJournalBinding;
 export interface TelegramQueueHandoffControlExecutionDeps<TContext> {
     isContextCurrent: (ctx: TContext) => boolean;
     showStatus: (chatId: number, replyToMessageId: number, ctx: TContext, threadId?: number) => Promise<void>;

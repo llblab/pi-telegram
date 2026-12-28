@@ -1153,6 +1153,7 @@ export declare function createTelegramUpdateJournalBindingRuntime(deps: {
 /** Only a refused source acquisition, never an exception from inside the source loan. */
 export declare class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyError {
 }
+export declare function runTelegramJournalStatePhase<T>(withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T, onWait?: (guard: "state" | "source") => void): T | Promise<T>;
 type SourceSerializer = NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
 export declare function getTelegramJournalSourceMutexPath(runtimeDir: string): string;
 /**
@@ -1246,6 +1247,20 @@ type QueuedInputDisposition = {
 };
 export interface TelegramUnifiedInputJournalView {
     readonly journalBindingKey: string;
+    readSnapshot(): TelegramUnifiedInputJournalCandidate;
+    readLowCursorStop(): TelegramUpdateJournalLowCursorStop | undefined;
+    completeRunningGroup(input: {
+        sources: readonly TelegramUpdateJournalInputQueueGroupSource[];
+        owner: TelegramUpdateJournalQueueOwnerIdentity;
+        recipientBindingKey: string;
+        isCurrent: () => boolean;
+    }): QueuedInputDisposition;
+    settleQueuedGroup(input: {
+        receipts: readonly TelegramUpdateJournalQueuedCompletion[];
+        owner: TelegramUpdateJournalQueueOwnerIdentity;
+        operation: "verify" | "complete";
+        isCurrent: () => boolean;
+    }): QueuedInputDisposition;
     appendPollingBatch(input: {
         updates: readonly TelegramUpdateJournalInput[];
         expectedCursor: number;

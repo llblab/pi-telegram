@@ -7115,6 +7115,43 @@ export function createTelegramUpdateJournalBindingRuntime(deps: {
 /** Only a refused source acquisition, never an exception from inside the source loan. */
 export class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyError {}
 
+// Release State before yielding on source contention. Neither an entered mutation
+// nor an ambiguous State close may be repeated.
+export function runTelegramJournalStatePhase<T>(
+  withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T,
+  onWait?: (guard: "state" | "source") => void,
+): T | Promise<T> {
+  const deadline = performance.now() + 2_000;
+  let reported = false;
+  function attempt(): T | Promise<T> {
+    if (!current()) throw new Error("Telegram journal disposition authority changed.");
+    let entered = false, completed = false;
+    try {
+      return withState(() => {
+        entered = true;
+        if (!current()) throw new Error("Telegram journal disposition authority changed.");
+        const result = commit();
+        completed = true;
+        return result;
+      });
+    } catch (error) {
+      if (completed || !(error instanceof TelegramFileTransactionBusyError) ||
+          (entered && !(error instanceof TelegramJournalSourceBusyError))) throw error;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw error;
+      if (!reported && remaining < 1_950) {
+        reported = true;
+        onWait?.(entered ? "source" : "state");
+      }
+      return delay(Math.min(5, remaining)).then(() => {
+        if (performance.now() >= deadline) throw error;
+        return attempt();
+      });
+    }
+  }
+  return attempt();
+}
+
 const JOURNAL_SOURCE_MUTEX = "journals.mutex.sqlite";
 type SourceSerializer = NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
 type RootedSourceAttempt = <T>(operation: () => T) => { acquired: false } | { acquired: true; result: T };
@@ -9874,6 +9911,20 @@ type QueuedInputDisposition =
 
 export interface TelegramUnifiedInputJournalView {
   readonly journalBindingKey: string;
+  readSnapshot(): TelegramUnifiedInputJournalCandidate;
+  readLowCursorStop(): TelegramUpdateJournalLowCursorStop | undefined;
+  completeRunningGroup(input: {
+    sources: readonly TelegramUpdateJournalInputQueueGroupSource[];
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    recipientBindingKey: string;
+    isCurrent: () => boolean;
+  }): QueuedInputDisposition;
+  settleQueuedGroup(input: {
+    receipts: readonly TelegramUpdateJournalQueuedCompletion[];
+    owner: TelegramUpdateJournalQueueOwnerIdentity;
+    operation: "verify" | "complete";
+    isCurrent: () => boolean;
+  }): QueuedInputDisposition;
   appendPollingBatch(input: {
     updates: readonly TelegramUpdateJournalInput[];
     expectedCursor: number;
@@ -10057,8 +10108,65 @@ export function createTelegramUnifiedInputJournalView(
     });
   const bindingKey = createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity: expectedIdentity });
   const filterEphemeralUpdates = options.filterEphemeralUpdates;
+  const settleQueuedGroup: TelegramUnifiedInputJournalView["settleQueuedGroup"] = input =>
+    runUnifiedInputMutation<QueuedInputDisposition>(
+      "queued input settlement", input, reason => ({ kind: "refused", reason }),
+      authority => {
+        const owner = validateJournalQueueOwnerIdentity(input.owner, path);
+        if (!input.receipts.length || (input.operation !== "verify" && input.operation !== "complete"))
+          return { kind: "refused", reason: "conflict" };
+        const ids = new Set<number>();
+        for (const receipt of input.receipts) {
+          const expected = validateQueuedReceiptObservation(receipt, path);
+          if (!isTelegramUpdateJournalQueueOwnerProcess(expected, owner) || expected.sessionGeneration !== owner.sessionGeneration)
+            return { kind: "refused", reason: "conflict" };
+          const entries = matchJournalQueuedGroup(authority.entries, receipt);
+          if (!entries || entries.some(row => !row.inputProvenance || row.preApprovalExcluded !== false || ids.has(row.updateId)))
+            return { kind: "refused", reason: "conflict" };
+          for (const row of entries) ids.add(row.updateId);
+        }
+        return input.operation === "verify" ? { kind: "ready" }
+          : { kind: "completed", removedUpdateIds: [...ids] };
+      },
+      result => result.kind === "completed" ? { removedUpdateIds: result.removedUpdateIds } : undefined,
+    );
   return {
     journalBindingKey: bindingKey,
+    readLowCursorStop() {
+      return options.withSourceSerialization(() => {
+        storage.assertStorage();
+        return readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity }),
+          getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256);
+      }, "try");
+    },
+    readSnapshot() {
+      return options.withSourceSerialization(() => {
+        storage.assertStorage();
+        const result = readTelegramUpdateJournalSource({ ...sourceAccess, path, profile, botIdentity: expectedIdentity,
+          version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
+        if (result.kind !== "present" || !isTelegramUnifiedInputJournalVersion(result.file.version))
+          throw createJournalError("conflict", path, "unified polling source is unavailable");
+        return result.file;
+      });
+    },
+    settleQueuedGroup,
+    completeRunningGroup(input) {
+      return runUnifiedInputMutation<QueuedInputDisposition>(
+        "running input settlement", input, reason => ({ kind: "refused", reason }),
+        authority => {
+          const ids = new Set<number>();
+          for (const source of input.sources) {
+            const result = transitionTelegramUpdateJournalInputCompletion({ authority, ...source,
+              owner: input.owner, recipientBindingKey: input.recipientBindingKey,
+              executionUpdate: source.expectedClaim.executionUpdate });
+            if (result.kind !== "completed" || ids.has(result.entry.updateId)) return { kind: "refused", reason: "conflict" };
+            ids.add(result.entry.updateId);
+          }
+          return ids.size ? { kind: "completed", removedUpdateIds: [...ids] } : { kind: "refused", reason: "conflict" };
+        },
+        result => result.kind === "completed" ? { removedUpdateIds: result.removedUpdateIds } : undefined,
+      );
+    },
     appendPollingBatch(input) {
       // Strict, forward-only polling on an initialized family. No bootstrap, repair or cursor cutover.
       const { expectedCursor, cursor, isCurrent } = input;
@@ -10117,23 +10225,8 @@ export function createTelegramUnifiedInputJournalView(
     },
     settleQueuedInput(input) {
       // Dispatch repeats the whole-receipt check under the removal lock. No transport lease is required.
-      return runUnifiedInputMutation<QueuedInputDisposition>(
-        "queued input settlement", input, reason => ({ kind: "refused", reason }),
-        authority => {
-          const expected = validateQueuedReceiptObservation(input.receipt, path);
-          const owner = validateJournalQueueOwnerIdentity(input.owner, path);
-          if (input.journalBindingKey !== bindingKey || !isTelegramUpdateJournalQueueOwnerProcess(expected, owner) ||
-              expected.sessionGeneration !== owner.sessionGeneration ||
-              (input.operation !== "verify" && input.operation !== "complete"))
-            return { kind: "refused", reason: "conflict" };
-          const entries = matchJournalQueuedGroup(authority.entries, input.receipt);
-          if (!entries || entries.some(row => !row.inputProvenance || row.preApprovalExcluded !== false))
-            return { kind: "refused", reason: "conflict" };
-          return input.operation === "verify" ? { kind: "ready" }
-            : { kind: "completed", removedUpdateIds: entries.map(row => row.updateId) };
-        },
-        result => result.kind === "completed" ? { removedUpdateIds: result.removedUpdateIds } : undefined,
-      );
+      if (input.journalBindingKey !== bindingKey) return { kind: "refused", reason: "conflict" };
+      return settleQueuedGroup({ ...input, receipts: [input.receipt] });
     },
     reconcileForwarding(input) {
       // An ACK never authorizes removal. Only the exact still-unowned attempt can receive a retry.

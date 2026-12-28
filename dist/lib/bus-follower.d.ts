@@ -781,11 +781,71 @@ interface WorkerInputSource {
     stateTransaction: TelegramRuntimeStateTransaction;
     journal: Omit<TelegramUnifiedInputJournalViewOptions, "path" | "profileName" | "sourceAccess">;
 }
+/** Pin the elected Classic client's single source before publishing its registration.
+ * A displaced worker loses acquisition authority, not the Pi session's existing queue receipts. */
+export declare function createTelegramClassicInputRuntime<TContext>(deps: {
+    lock: WorkerInputSource["lock"];
+    stateTransaction: TelegramRuntimeStateTransaction;
+    getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
+    signal: () => void;
+    getJournal: () => WorkerInputSource["journal"];
+}): {
+    prepare(registeredOwner: TelegramLockEntry, recipientBindingKey: string): void;
+    resolveBinding: () => import("./updates.ts").TelegramUpdateAdmissionLifecycleJournalBinding | undefined;
+    admission: {
+        admit(envelope: ({
+            kind: "leader.forwardCallback";
+            requestId: string;
+            recipientInstanceId: string;
+            recipientRegistrationGeneration: string;
+            delivery: TelegramBusFollowerDeliveryIdentity;
+            preparedSources?: import("./bus.ts").TelegramBusPreparedCommandSource[];
+            query: unknown;
+            sentAtMs: number;
+        } & {
+            auth?: string;
+        }) | ({
+            kind: "leader.forwardReaction";
+            requestId: string;
+            recipientInstanceId: string;
+            recipientRegistrationGeneration: string;
+            delivery: TelegramBusFollowerDeliveryIdentity;
+            preparedSources?: import("./bus.ts").TelegramBusPreparedCommandSource[];
+            reactionUpdate: unknown;
+            sentAtMs: number;
+        } & {
+            auth?: string;
+        }) | ({
+            kind: "leader.forwardMessage";
+            requestId: string;
+            recipientInstanceId: string;
+            recipientRegistrationGeneration: string;
+            delivery: TelegramBusFollowerDeliveryIdentity;
+            preparedSources?: import("./bus.ts").TelegramBusPreparedCommandSource[];
+            message: unknown;
+            forwardCommentBatchPosition?: "comment" | "forward";
+            sentAtMs: number;
+        } & {
+            auth?: string;
+        }) | ({
+            kind: "leader.forwardEditedMessage";
+            requestId: string;
+            recipientInstanceId: string;
+            recipientRegistrationGeneration: string;
+            delivery: TelegramBusFollowerDeliveryIdentity;
+            preparedSources?: import("./bus.ts").TelegramBusPreparedCommandSource[];
+            message: unknown;
+            sentAtMs: number;
+        } & {
+            auth?: string;
+        }), ctx: TContext, isCurrent?: (() => boolean) | undefined, recipient?: Omit<TelegramFollowerStartSource, "threadId" | "updateId"> | undefined, observation?: ForwardObservation | undefined): Promise<TelegramBusFollowerDurableAdmissionResult>;
+    };
+};
 export declare function createTelegramBusFollowerDurableAdmissionRuntime<TContext>(deps: ({
     /** The exact registration owner, not a fresh election lookup on receipt. */
     source: WorkerInputSource;
     getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
-    signalWorker: (ctx: TContext, wake: TelegramForwardedInputWake) => void;
+    signalWorker: (ctx: TContext, wake: TelegramForwardedInputWake) => unknown;
 } | {
     journal: Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "appendForwarded" | "needsForwardedWake"> | {
         appendBatch(updates: readonly ({

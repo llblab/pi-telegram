@@ -40,6 +40,9 @@ import {
 } from "./config.ts";
 import {
   TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION,
+  TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+  type TelegramUnifiedInputJournalView,
+  type TelegramUpdateJournalInputQueueGroupSource,
   TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION,
   TELEGRAM_UPDATE_JOURNAL_FAILURE_CLASS_MAX_LENGTH,
   TELEGRAM_UPDATE_JOURNAL_FAILURE_SUMMARY_MAX_LENGTH,
@@ -48,6 +51,7 @@ import {
   areTelegramUpdateJournalQueueOwnersEqual,
   captureTelegramLegacyCursorTransfer,
   createTelegramUpdateJournalEntryDigest,
+  createTelegramUpdateJournalInputSourceDigest,
   doesTelegramJournalUpdateNameThread,
   isTelegramJournalLoneCallbackUpdate,
   getTelegramUpdateJournalBindingPath,
@@ -2603,7 +2607,8 @@ export interface TelegramUpdateWorkerJournalSnapshot {
   version:
     | typeof TELEGRAM_UPDATE_JOURNAL_VERSION
     | typeof TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION
-    | typeof TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION;
+    | typeof TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION
+    | typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
   acceptedThroughUpdateId?: number;
   entries: readonly {
     updateId: number;
@@ -2643,6 +2648,8 @@ export interface TelegramRoutingInputExpirySource {
 }
 
 export interface TelegramUpdateWorkerJournalPort {
+  /** Only a bound recipient projection can present unified input to a Pi worker. */
+  acceptRunning?: (sources: readonly TelegramUpdateJournalInputQueueGroupSource[]) => void;
   routingInputs?: TelegramRoutingInputJournal;
   read: () => TelegramUpdateWorkerJournalSnapshot;
   inspectPendingRetention?: (
@@ -4031,9 +4038,12 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
     // Validate the whole snapshot before reconstructing any queue authority.
     if (
       (snapshot.version !== TELEGRAM_UPDATE_JOURNAL_VERSION &&
-        snapshot.version !== TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION) ||
+        snapshot.version !== TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION &&
+        !(snapshot.version === TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION && deps.journal.acceptRunning)) ||
       snapshot.entries.some(
         (entry) =>
+          (snapshot.version === TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION &&
+            (entry.preApprovalExcluded !== false || entry.inputClaim !== undefined)) ||
           ((snapshot.version === TELEGRAM_UPDATE_JOURNAL_EXCLUSION_VERSION ||
             entry.preApprovalExcluded !== undefined) &&
             typeof entry.preApprovalExcluded !== "boolean") ||
@@ -5920,7 +5930,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
       }
       if (
         !currentOwner() ||
-        !isTelegramUpdateJournalLegacyFamilyVersion(before.version) ||
+        before.version !== TELEGRAM_UPDATE_JOURNAL_VERSION ||
         before.entries.some((entry) => ids.includes(entry.updateId))
       )
         return undefined;
@@ -8197,6 +8207,105 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
     recoverDeadQueueOwner?: TelegramUpdateJournalStore["recoverDeadQueueOwner"];
   };
   hasAuthority?: () => boolean;
+}
+
+/** Present only this worker's begun projections to the ordinary admission scheduler.
+ * The in-memory grant is not a second inbox: it never authorizes replay on restart.
+ * Queue verification and spending remain pinned to the original source after election loss. */
+export function createTelegramUnifiedRecipientBinding(input: {
+  view: TelegramUnifiedInputJournalView;
+  recipientBindingKey: string;
+  owner: TelegramUpdateJournalQueueOwnerIdentity;
+  isCurrent: () => boolean;
+}): TelegramUpdateAdmissionLifecycleJournalBinding {
+  const { view, recipientBindingKey, isCurrent } = input;
+  const owner = { ...input.owner };
+  const recoveryKey = view.journalBindingKey;
+  const running = new Map<number, TelegramUpdateJournalInputQueueGroupSource>();
+  const requireCurrent = () => {
+    if (!isCurrent()) throw new Error("Unified recipient session changed.");
+  };
+  const sourcesFor = (ids: readonly number[]) => ids.map(id => {
+    const proof = running.get(id);
+    if (!proof) throw new Error("Missing begun Telegram input.");
+    return proof;
+  });
+  const complete = (ids: readonly number[], current = isCurrent) => {
+    const result = view.completeRunningGroup({ sources: sourcesFor(ids), recipientBindingKey, owner,
+      isCurrent: () => isCurrent() && current() });
+    if (result.kind !== "completed") throw new Error("Running Telegram input completion refused.");
+    for (const id of ids) running.delete(id);
+    return result;
+  };
+  return {
+    recoveryKey, recipientBindingKey,
+    runtimeKey: JSON.stringify([recoveryKey, recipientBindingKey, owner]),
+    journal: {
+      appendBatch() { throw new Error("Unified recipients cannot append polling input."); },
+      acceptRunning(sources) {
+        requireCurrent();
+        for (const { expectedSource, expectedClaim: claim } of sources) {
+          if (claim.phase !== "running" || claim.handoff || !claim.executionUpdate ||
+              claim.executionUpdate.update_id !== expectedSource.updateId || claim.recipientBindingKey !== recipientBindingKey ||
+              !isTelegramUpdateJournalQueueOwnerProcess(claim.owner, owner) || claim.owner.sessionGeneration !== owner.sessionGeneration ||
+              running.has(expectedSource.updateId)) throw new Error("Invalid Telegram running grant.");
+        }
+        for (const source of sources) running.set(source.expectedSource.updateId, structuredClone(source));
+      },
+      read() {
+        requireCurrent();
+        const snapshot = view.readSnapshot();
+        const entries: TelegramUpdateJournalEntry[] = [];
+        for (const row of snapshot.entries) {
+          if (row.state === "queued" && row.inputProvenance?.recipientBindingKey === recipientBindingKey && row.queueOwner &&
+              isTelegramUpdateJournalQueueOwnerProcess(row.queueOwner, owner) && row.queueOwner.sessionGeneration === owner.sessionGeneration) {
+            entries.push(row);
+            continue;
+          }
+          const proof = running.get(row.updateId);
+          if (!proof) continue;
+          const { inputClaim, ...entry } = row;
+          if (!inputClaim?.executionUpdate || !isDeepStrictEqual(inputClaim, proof.expectedClaim) ||
+              !isDeepStrictEqual(createTelegramUpdateJournalInputSourceDigest(row), proof.expectedSource))
+            throw new Error("Telegram running acquisition changed.");
+          entries.push({ ...entry, update: inputClaim.executionUpdate });
+        }
+        requireCurrent();
+        return { version: snapshot.version, entries, serializedBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
+      },
+      markQueued(receipt) {
+        if (!isDeepStrictEqual(receipt.owner, owner)) throw new Error("Telegram queue owner changed.");
+        const result = view.queueInputGroup({ ...receipt, owner, recipientBindingKey, isCurrent,
+          sources: sourcesFor(receipt.sourceUpdateIds), nowMs: Date.now() });
+        if (result.kind === "refused") throw new Error(`Telegram queue acquisition refused: ${result.reason}.`);
+        for (const id of receipt.sourceUpdateIds) running.delete(id);
+        return { queueOwner: result.queueOwner, queuedUpdateIds: result.kind === "queued" ? receipt.sourceUpdateIds : [],
+          duplicateUpdateIds: result.kind === "duplicate" ? receipt.sourceUpdateIds : [] };
+      },
+      isQueueReceiptCurrent(receipt, queueOwner) {
+        return receipt.journalBindingKey === recoveryKey && view.settleQueuedInput({ operation: "verify", owner,
+          journalBindingKey: recoveryKey, receipt: { queueKind: receipt.queueKind, receiptId: receipt.receiptId,
+            sourceUpdateIds: receipt.sourceUpdateIds, queueOwner }, isCurrent }).kind === "ready";
+      },
+      completeQueued(receipts) {
+        // The scheduler carries the source key alongside each receipt. It is not a persisted receipt field.
+        const exact = receipts.map(receipt => {
+          if ("journalBindingKey" in receipt && receipt.journalBindingKey !== recoveryKey)
+            throw new Error("Telegram queue source changed.");
+          const { queueKind, receiptId, sourceUpdateIds, queueOwner } = receipt;
+          return { queueKind, receiptId, sourceUpdateIds, queueOwner };
+        });
+        const result = view.settleQueuedGroup({ operation: "complete", owner, receipts: exact, isCurrent });
+        if (result.kind !== "completed") throw new Error("Telegram queue completion refused.");
+        return result;
+      },
+      removeCompleted: complete,
+      markExecutionFailure() {
+        // Never release a running acquisition back to the transport on an uncertain Pi outcome.
+        throw new Error("Telegram execution failure retained with its running acquisition.");
+      },
+    },
+  };
 }
 
 export interface TelegramQueueHandoffControlExecutionDeps<TContext> {

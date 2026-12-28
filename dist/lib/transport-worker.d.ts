@@ -3,16 +3,18 @@
  * Zones: telegram, storage
  */
 import { Worker } from "node:worker_threads";
-import { createTelegramBusFollowerRegistry, type TelegramBusProtocolIdentity } from "./bus.ts";
+import { createTelegramBusFollowerRegistry, createTelegramBusForeignOwnedUpdateForwarder, type TelegramBusProtocolIdentity } from "./bus.ts";
 import { type TelegramBusWorkerHost, type TelegramBusLeaderRuntimeDeps } from "./bus-leader.ts";
 import type { TelegramBusFollowerRegistrationRuntime, TelegramBusFollowerRegistrationState } from "./bus-follower.ts";
 import { type TelegramGroupHistoryBatchFilterDeps } from "./group-history.ts";
 import { type TelegramConfigStore, type TelegramThreadDisplayMode } from "./config.ts";
-import { createTelegramUpdateJournalReferenceRegistry, type TelegramUnifiedInputJournalView, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalFailureInput, type TelegramUpdateJournalRuntimeBinding } from "./journal.ts";
+import { TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, createTelegramUpdateJournalReferenceRegistry, type TelegramUnifiedInputJournalView, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalFailureInput, type TelegramUpdateJournalRuntimeBinding } from "./journal.ts";
 import { type TelegramLockContext, type TelegramLockEntry, type TelegramLockedPollingRuntime, type TelegramLockRuntime } from "./locks.ts";
+import { createTelegramBusMessageOwnershipRuntime } from "./ownership.ts";
 import { type TelegramBridgePollingState } from "./status.ts";
 import { type TelegramAutomaticStartup, type TelegramFollowerRegistrationOptions } from "./polling.ts";
 import { createTelegramTopicTargetStore } from "./threads.ts";
+import { selectTelegramRegisteredTransportRoute, type TelegramCallbackQuery, type TelegramMessageReactionUpdated, type TelegramUpdateMessage } from "./updates.ts";
 import { type TelegramWorkspaceAdmissionLedger } from "./workspace-admission.ts";
 export declare function createTelegramTransportWorkerStop(): {
     buffer: SharedArrayBuffer;
@@ -173,6 +175,10 @@ export declare function createTelegramElectedWorkerConnectionRuntime<TContext ex
     registrationState: Pick<TelegramBusFollowerRegistrationState, "getRelayedThreadCapability" | "isRegistered">;
     threadStore: ReturnType<typeof createTelegramTopicTargetStore>;
     journalReferences: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
+    classicInput?: {
+        version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+        prepare: (owner: TelegramLockEntry, binding: string) => void;
+    };
     resolveJournalBinding: () => TelegramUpdateJournalRuntimeBinding | undefined;
     getEndpoint: () => string;
     getBindingKey: () => string | undefined;
@@ -225,6 +231,7 @@ export declare function observeTelegramTransportWorkerStop(buffer: SharedArrayBu
     confirmDrain(): void;
 };
 export interface TelegramTransportWorkerBoot {
+    classicInputVersion?: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
     /** The exact hosting client identity, used when fresh Bot API evidence selects exclusive Classic access. */
     hostClient: {
         sessionId: string;
@@ -273,6 +280,21 @@ export declare function captureTelegramSharedHostRecipient(input: {
     socketPath: string;
     current: () => boolean;
 } | undefined;
+/** The registered IPC attempt is independent of whether settlement owns the source or only reconciles it. */
+export declare function selectTelegramRegisteredTransportAttempt(route: Exclude<ReturnType<typeof selectTelegramRegisteredTransportRoute>, undefined | {
+    kind: "retired";
+}>, deps: {
+    registry: ReturnType<typeof createTelegramBusFollowerRegistry>;
+    readyRecipients: ReadonlyMap<string, string>;
+    protocol: TelegramBusProtocolIdentity;
+    journalBindingKey: string;
+    forward: ReturnType<typeof createTelegramBusForeignOwnedUpdateForwarder<undefined, TelegramMessageReactionUpdated, TelegramCallbackQuery, TelegramUpdateMessage & {
+        pi_telegram_source_update_id: number;
+    }>>;
+    messageOwnership: Pick<ReturnType<typeof createTelegramBusMessageOwnershipRuntime>, "recordRouted">;
+    readonly pairingNoticeSource?: string;
+    notifyPairing?: (chatId: number, messageId: number, assertAuthority: () => void) => Promise<void>;
+}): TelegramTransportAttempt | undefined;
 export declare function createTelegramTransportDrain(deps: {
     current: () => boolean;
     read: () => readonly TelegramUpdateJournalEntry[];

@@ -11793,7 +11793,7 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
         return Reflect.apply(write, this, args);
       };
     }
-    extension(pi, ${runtimeMenuSettings.toString()});
+    extension(pi, ${runtimeMenuSettings.toString()}, undefined, takeover ? "0.75.0" : undefined);
     await handlers.get("session_start")({}, ctx);
     await commands.get("telegram-connect").handler("", ctx);
     const send = text => tools.get("telegram_message").execute("check", { chat_id: 77, text });
@@ -21189,17 +21189,43 @@ test(variant === "acknowledged"
   const teardown = () => stopping ??= shutdown();
   t.after(() => teardown().catch(() => t.diagnostic("Classic takeover shutdown failed")));
   try {
-    await config.write({ botToken, botId, allowedUserId: 77, lastUpdateId: 101 });
+    await config.write({ botToken, botId, allowedUserId: 77 });
+    const version = Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    const path = Paths.resolveTelegramSessionPollingJournalPath("independent-host", dir);
+    // An initialized session inbox must already be named by the profile's transport section.
+    await mkdir(Paths.resolveTelegramRuntimeDir(dir), { recursive: true });
+    await writeFile(Paths.resolveTelegramStatePath(dir), JSON.stringify({
+      version: 2, profiles: { default: { transport: { journalPath: path } } },
+    }), { mode: 0o600 });
+    fs.mkdirSync(dirname(path), { recursive: true });
+    fs.writeFileSync(path, JSON.stringify({ version, profile: "default", botIdentity, revision: 1,
+      acceptedThroughUpdateId: 101, entries: [] }), { flag: "wx", mode: 0o600 });
+    const serialize = Journal.createTelegramJournalSourceSerialization(() =>
+      Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
+    const readSource = () => serialize(() => {
+      const result = Journal.readTelegramUpdateJournalSource({ ...Journal.telegramJournalSourceAccess(path),
+        path, botIdentity, profile: "default", version });
+      assert.equal(result.kind, "present");
+      return result.file;
+    });
+    const assertReceipt = (row: Journal.TelegramUpdateJournalEntry | undefined, instanceId: string | undefined,
+      binding: string, original: { update_id: number; message: object }) => {
+      assert.ok(row && instanceId && row.queueOwner?.acquisitionId && row.queueReceiptId);
+      assert.deepEqual([row.state, row.queueKind, row.queueOwner.instanceId, row.update, row.inputClaim, row.queueHandoff],
+        ["queued", "prompt", instanceId, original, undefined, undefined]);
+      assert.equal(row.inputProvenance?.recipientBindingKey, binding);
+      assert.equal(row.inputProvenance?.owner.instanceId, instanceId);
+      assert.deepEqual(row.inputProvenance?.executionUpdate, { ...original,
+        message: { ...original.message, pi_telegram_source_update_id: original.update_id } });
+    };
     const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
-    extension(pi, runtimeMenuSettings);
+    extension(pi, runtimeMenuSettings, undefined, version);
     host = startIndependentWorkerHost(t, dir, artifact, 15000, lostAck ? "classic-takeover-lost-ack" : "classic-takeover");
     await host.ready();
     const elected = election()!;
     const owner = JSON.parse(await readFile(join(dir, "host-registration"), "utf8"));
-    const source = Journal.createTelegramUpdateJournalStore({ path: elected.journalPath!, botIdentity });
-    const inbox = Journal.createTelegramUpdateJournalStore({
-      path: Paths.resolveTelegramSessionJournalPath(owner.sessionId, owner.profileKey, dir), botIdentity,
-    });
+    assert.equal(elected.journalPath, path);
+    const oldInbox = Paths.resolveTelegramSessionJournalPath(owner.sessionId, owner.profileKey, dir);
     await handlers.get("session_start")!({}, ctx);
     const declined = connect();
     await waitForRuntimeState(t, "Classic takeover question", () => questions > 0);
@@ -21211,24 +21237,25 @@ test(variant === "acknowledged"
     const original = dm(102, "waiting here");
     first.resolve(createRuntimeTelegramApiResponse([original]));
     await waitForRuntimeState(t, lostAck ? "incumbent lost-ACK receipt before confirmation" : "incumbent receipt before confirmation", () =>
-      offsets.length >= 2 && (lostAck
-        ? fs.existsSync(join(dir, "host-dropped-ack")) && inbox.read().entries[0]?.state === "queued" &&
-          source.read().entries.length === 1 && source.read().entries[0]?.updateId === 102
-        : !source.read().entries.length && inbox.read().entries[0]?.state === "queued"));
+      offsets.length >= 2 && (!lostAck || fs.existsSync(join(dir, "host-dropped-ack"))) &&
+      readSource().entries[0]?.state === "queued");
     assert.deepEqual(owner, { sessionId: host.sessionId, instanceId: elected.instanceId, profileKey: owner.profileKey });
-    const queued = assertClassicReceipt(inbox, elected.instanceId, original);
+    const queued = readSource();
+    assert.equal(queued.entries.length, 1);
+    assertReceipt(queued.entries[0], elected.instanceId, owner.profileKey, original);
+    assert.equal(fs.existsSync(oldInbox), false);
     if (lostAck) {
       const { deliveryId } = Bus.createTelegramBusFollowerDeliveryIdentity({ kind: "leader.forwardMessage", sourceUpdateId: 102, recipientBindingKey: owner.profileKey });
       assert.deepEqual(JSON.parse(await readFile(join(dir, "host-dropped-ack"), "utf8")), { deliveryId });
-      assert.deepEqual(source.read().entries.map(row => [row.updateId, row.update]), [[102, original]]);
+      assert.deepEqual(readSource().entries.map(row => [row.updateId, row.update]), [[102, original]]);
     }
     confirm.resolve(false);
     await declined;
     assert.equal(questions, 1);
     assert.ok(Locks.isSameTelegramLockOwner(elected, election()));
     assert.deepEqual([offsets, polls.active, polls.closed, prompts, registrations.length], [[102, 103], 1, 0, [], 0]);
-    assert.deepEqual(inbox.read(), queued);
-    if (lostAck) assert.deepEqual(source.read().entries.map(row => row.updateId), [102]);
+    assert.deepEqual(readSource(), queued);
+    if (lostAck) assert.deepEqual(readSource().entries.map(row => row.updateId), [102]);
     await connect();
     assert.equal(questions, 2);
     const successor = election()!;
@@ -21236,7 +21263,7 @@ test(variant === "acknowledged"
     assert.notEqual(successor.leaderEpoch, elected.leaderEpoch);
     assert.equal(successor.journalPath, elected.journalPath);
     await waitForRuntimeState(t, "successor poll and incumbent cancellation", () => offsets.length >= 3 && polls.closed > 0);
-    if (!lostAck) assert.deepEqual(inbox.read(), queued);
+    if (!lostAck) assert.deepEqual(readSource(), queued);
     assert.deepEqual([offsets, polls.peak], [[102, 103, undefined], 1]);
     await send("challenger-after");
     // The restart probe may include the exact suffix already delivered to the displaced Pi.
@@ -21244,35 +21271,30 @@ test(variant === "acknowledged"
     const client = registrations[0]!;
     assert.deepEqual([client.instanceId, client.sessionId, client.slot], [successor.instanceId, ctx.sessionManager.getSessionId(), undefined]);
     assert.ok(client.profileKey && client.profileKey !== owner.profileKey);
-    const recipient = Journal.createTelegramUpdateJournalStore({
-      path: Paths.resolveTelegramSessionJournalPath(client.sessionId!, client.profileKey, dir), botIdentity,
-    });
+    const newInbox = Paths.resolveTelegramSessionJournalPath(client.sessionId!, client.profileKey, dir);
     if (spent) {
       await writeFile(join(dir, "dispatch-host"), "go");
       await waitForRuntimeState(t, "displaced host spends incumbent receipt before replay", () => fs.existsSync(join(dir, "host-dispatched")));
-      assert.deepEqual(inbox.read().entries, []);
+      assert.deepEqual(readSource().entries, []);
     }
     const fresh = dm(103, "new owner");
     next.resolve(createRuntimeTelegramApiResponse([original, fresh]));
     await waitForRuntimeState(t, lostAck ? "successor-only fresh DM receipt" : "successor-only DM receipt", () =>
-      offsets.length >= 4 && !source.read().entries.length && (lostAck
-        ? recipient.read().entries.some(row => row.updateId === 103 && row.state === "queued")
-        : recipient.read().entries[0]?.state === "queued"));
-    assert.equal(source.readPollingCursor(), 103);
-    const recipientSnapshot = recipient.read();
-    if (!lostAck) {
-      assertClassicReceipt(recipient, successor.instanceId, fresh);
-      assert.deepEqual(inbox.read(), queued);
-      assert.deepEqual(prompts, []);
-    }
+      offsets.length >= 4 && readSource().entries.some(row => row.updateId === 103 && row.state === "queued"));
+    const recipientSnapshot = readSource();
+    assert.equal(recipientSnapshot.acceptedThroughUpdateId, 103);
+    assert.deepEqual(recipientSnapshot.entries.map(row => row.updateId), spent ? [103] : [102, 103]);
+    if (!spent) assert.deepEqual(recipientSnapshot.entries[0], queued.entries[0]);
+    assertReceipt(recipientSnapshot.entries.at(-1), successor.instanceId, client.profileKey, fresh);
+    assert.deepEqual(prompts, []);
     ctx.isIdle = () => true;
     await handlers.get("agent_end")!({ messages: [] }, ctx);
     await handlers.get("agent_settled")!({ aborted: false }, ctx);
     await waitForRuntimeState(t, "successor DM dispatch", () => prompts.length > 0);
     if (!spent) await writeFile(join(dir, "dispatch-host"), "go");
     await waitForRuntimeState(t, "displaced host dispatch", () => fs.existsSync(join(dir, "host-dispatched")));
-    const recipientEntries = recipient.read().entries;
-    const inboxEntries = inbox.read().entries;
+    const remaining = readSource().entries;
+    assert.equal(fs.existsSync(oldInbox) || fs.existsSync(newInbox), false);
     assert.ok(Locks.isSameTelegramLockOwner(successor, election()));
     assert.deepEqual(readWorkerWorkspaceBindings(dir), []);
     await teardown();
@@ -21280,13 +21302,24 @@ test(variant === "acknowledged"
     const result = JSON.parse(await readFile(join(dir, "host-result"), "utf8"));
     const promptId = (text: string) => text === "[telegram] waiting here" ? 102 : text === "[telegram] new owner" ? 103 : "unknown";
     assert.deepEqual([result.executions, result.prompts.map(promptId), prompts.map(promptId)], [[102], [102], [103]]);
-    assert.deepEqual(recipientEntries, []);
-    assert.deepEqual(inboxEntries, []);
-    assertClassicReceipt({ read: () => recipientSnapshot }, successor.instanceId, fresh);
+    assert.deepEqual(remaining, []);
     assert.deepEqual(sends, ["incumbent-before", "challenger-after"]);
     assert.deepEqual([offsets, topicCalls, polls], [[102, 103, undefined, 104], [], { thread: 40, active: 0, peak: 1, closed: 2 }]);
   } catch (error) {
     t.diagnostic(`Takeover: questions=${questions}, offsets=${JSON.stringify(offsets)}, peak=${polls.peak}, closed=${polls.closed}, prompts=${prompts.length}, sends=${sends}`);
+    const log = await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8").catch(() => "");
+    const phases = log.trim().split("\n").slice(-20).flatMap(line => {
+      try {
+        const { phase, stage, reason } = JSON.parse(line).details ?? {};
+        return [phase, stage, reason].filter(value => typeof value === "string" && /^[a-z-]{1,60}$/.test(value));
+      } catch { return []; }
+    });
+    t.diagnostic(`Recent runtime phases: ${phases.join(",")}`);
+    const path = Paths.resolveTelegramSessionPollingJournalPath("independent-host", dir);
+    const snapshot = Journal.readTelegramUpdateJournalSource({ ...Journal.telegramJournalSourceAccess(path), path,
+      profile: "default", botIdentity, version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
+    if (snapshot.kind === "present") t.diagnostic(`Classic source: ${JSON.stringify(snapshot.file.entries.map(row =>
+      [row.updateId, row.state, row.inputClaim?.phase, row.failure?.attemptCount]))}`);
     throw error;
   } finally { await teardown(); }
 }, 15000);

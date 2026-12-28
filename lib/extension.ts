@@ -100,6 +100,7 @@ export default function (
   pi: Pi.ExtensionAPI,
   createSettingsManager: typeof Pi.createSettingsManager = Pi.createSettingsManager,
   parseFrontmatter = Pi.parsePromptFrontmatter,
+  classicInputVersion?: typeof Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
 ) {
   Skills.registerTelegramSkillDiscovery(pi);
   const piRuntime = Pi.createExtensionApiRuntimePorts(pi);
@@ -285,10 +286,10 @@ export default function (
     Journal.createTelegramUpdateJournalReferenceRegistry();
   const resolveTelegramUpdateJournalBinding =
     telegramJournalBindingRuntime.resolveLeader;
-  const resolveTelegramFollowerJournalBinding =
-    telegramJournalBindingRuntime.resolveFollower;
-  const getTelegramQueueJournalBinding =
-    telegramJournalBindingRuntime.getActiveRecoveryKey;
+  const resolveTelegramFollowerJournalBinding = () => classicInput
+    ? classicInput.resolveBinding() : telegramJournalBindingRuntime.resolveFollower();
+  const getTelegramQueueJournalBinding = () => classicInput
+    ? classicInput.resolveBinding()?.recoveryKey : telegramJournalBindingRuntime.getActiveRecoveryKey();
   const isTelegramBusRuntimeEnabled =
     telegramThreadCapabilityState.isBusRuntimeEnabled;
   const configControls = Config.createTelegramConfigControls(configStore);
@@ -713,7 +714,7 @@ export default function (
     isPollingActive(polling) {
       return !!polling && polling.phase !== "stopped" && polling.phase !== "unavailable";
     },
-    getPollingState() { return telegramWorkerConnectionRuntime.readPolling(); },
+    getPollingState(): Status.TelegramBridgePollingState { return telegramWorkerConnectionRuntime.readPolling(); },
     getInboundWorkerState() {
       return updateAdmissionRuntimeBinding.getActive()?.getState();
     },
@@ -1456,6 +1457,17 @@ export default function (
           ...(forwardedTab ? { forwardedTab } : {}) } } : {}),
     }, telegramJournalReferenceRegistry);
   };
+  const classicInput: ReturnType<typeof BusFollower.createTelegramClassicInputRuntime<Pi.ExtensionContext>> | undefined =
+    classicInputVersion === undefined ? undefined : BusFollower.createTelegramClassicInputRuntime<Pi.ExtensionContext>({
+    lock: lockRuntime, stateTransaction: Locks.withTelegramRuntimeStateTransaction,
+    getOwner(): Journal.TelegramUpdateJournalQueueOwnerIdentity { return updateWorkerOwnerRuntime.getQueueOwnerIdentity(); },
+    signal(): void { followerAdmissionLifecycleRuntime.signal(); },
+    getJournal() {
+      return { version: classicInputVersion, withSourceSerialization: withTelegramJournalSourceSerialization,
+        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: configStore.getBotToken()!, botId: getTelegramBotId() }),
+        withWriterAdmission(operation) { return operation(); } };
+    },
+  });
   const { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority,
     captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient } =
     BusFollower.createTelegramBusQueueJournalAuthority({
@@ -1821,6 +1833,7 @@ export default function (
         return !!ctx && captureAppendAuthority(ctx, generation, {})?.() === true;
       },
       async prepareBinding(binding) {
+        if (classicInput) return;
         await telegramJournalBindingRuntime.prepareActiveFollowerSuccession(
           function () {
             return binding.hasAuthority?.() === true;
@@ -1846,8 +1859,8 @@ export default function (
           openModelMenu: menuActions.openModelMenu,
         }),
     });
-  const followerDurableAdmissionRuntime =
-    BusFollower.createTelegramBusFollowerDurableAdmissionRuntime({
+  const followerDurableAdmissionRuntime = classicInput?.admission ??
+    BusFollower.createTelegramBusFollowerDurableAdmissionRuntime<Pi.ExtensionContext>({
       journal: {
         appendForwarded: followerAdmissionLifecycleRuntime.appendForwarded,
         needsForwardedWake: followerAdmissionLifecycleRuntime.needsForwardedWake,
@@ -2159,8 +2172,9 @@ export default function (
     });
   const telegramBusFollowerRegistration =
     telegramBusFollowerAssembly.registration;
-  const telegramWorkerConnectionRuntime =
+  const telegramWorkerConnectionRuntime: ReturnType<typeof TransportWorker.createTelegramElectedWorkerConnectionRuntime<Pi.ExtensionContext>> =
     TransportWorker.createTelegramElectedWorkerConnectionRuntime<Pi.ExtensionContext>({
+      classicInput: classicInput && { version: classicInputVersion!, prepare: classicInput.prepare },
       configStore,
       lockRuntime,
       session: telegramSessionContextStore,

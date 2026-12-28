@@ -10,9 +10,10 @@ import { createTelegramLockRuntime, withTelegramRuntimeStateTransaction, type Te
 import { createTelegramJournalSourceSerialization, createTelegramUnifiedInputJournalView,
   createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalBotIdentity, readTelegramUpdateJournalSource,
   telegramJournalSourceAccess, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION } from "../../lib/journal.ts";
-import { selectTelegramSharedHostRoute, type TelegramUpdateFlow } from "../../lib/updates.ts";
+import { createTelegramBusMessageOwnershipRuntime } from "../../lib/ownership.ts";
+import { selectTelegramRegisteredTransportRoute, selectTelegramSharedHostRoute, type TelegramUpdateFlow } from "../../lib/updates.ts";
 import type { TelegramProfileAccessConfig } from "../../lib/config.ts";
-import { captureTelegramSharedHostRecipient, createTelegramTransportDrain } from "../../lib/transport-worker.ts";
+import { selectTelegramRegisteredTransportAttempt, captureTelegramSharedHostRecipient, createTelegramTransportDrain } from "../../lib/transport-worker.ts";
 import { createTelegramGroupHistoryBatchFilter, createTelegramGroupHistoryBuffer } from "../../lib/group-history.ts";
 import { runTelegramPollLoop, pollingDigest } from "../../lib/polling.ts";
 
@@ -205,6 +206,16 @@ async function initialize() {
 const outcomes: Array<[number, string]> = [];
 const createForwarder = (endpoint: string) => createTelegramBusForeignOwnedUpdateForwarder({ socketPath: endpoint, getAuthSecret: () => secret,
   createRequestId: () => `${threadId}:${outcomes.length}`, timeoutMs: 1000 });
+const messageOwnership = createTelegramBusMessageOwnershipRuntime({
+  instanceId: owner.instanceId!, getProfileKey: () => "default", listFollowers: registry.list,
+});
+const forward = createForwarder(socketPath);
+if (!groupAccess) {
+  registry.register({ instanceId: recipient, pid: process.pid, processBirthId, sessionId: binding,
+    sessionGeneration: host.sessionGeneration, profileKey: binding, registrationGeneration: recipient,
+    busSocketPath: socketPath, target: { chatId: 7 }, connectedAtMs: Date.now(), protocol });
+  readyRecipients.set(recipient, registry.get(recipient)!.registrationIncarnation!);
+}
 const done = Promise.withResolvers<void>();
 const drain = createTelegramTransportDrain({ current, journalBindingKey, forwarding,
   read: () => read().entries,
@@ -227,15 +238,28 @@ const drain = createTelegramTransportDrain({ current, journalBindingKey, forward
     if (details?.phase !== "execute") done.reject(error);
   },
   select(entry) {
-    const route = groupAccess && selectTelegramSharedHostRoute(entry.update as TelegramUpdateFlow,
+    if (!groupAccess) {
+      const route = selectTelegramRegisteredTransportRoute(entry.update as TelegramUpdateFlow, 7,
+        messageOwnership.getForwardOwnership, "classic", () => false);
+      if (!route || route.kind === "retired") return;
+      return selectTelegramRegisteredTransportAttempt(route, {
+        registry, readyRecipients, protocol, journalBindingKey, messageOwnership,
+        forward: { ...forward, async forwardMessage(input) {
+          const result = await forward.forwardMessage(input);
+          outcomes.push([entry.updateId, result.status === "accepted" ? result.status : result.failureClass]);
+          return result;
+        } },
+      });
+    }
+    const route = selectTelegramSharedHostRoute(entry.update as TelegramUpdateFlow,
       7, groupAccess, { botId: 99, botUsername: "my_bot" });
-    if (groupAccess && route?.surface !== "group") return;
-    const selected = groupAccess ? captureHost() : undefined;
-    if (groupAccess && !selected) return;
-    const ownership = selected ? selected.ownership : { instanceId: recipient, recipientBindingKey: binding, ownerGeneration: recipient };
-    const forwarder = createForwarder(selected ? selected.socketPath : socketPath);
-    const message = route?.surface === "group" ? route.message : entry.update.message as object;
-    return { targetKey: route?.surface === "group" ? String(route.target.chatId) : "7",
+    if (route?.surface !== "group") return;
+    const selected = captureHost();
+    if (!selected) return;
+    const { ownership } = selected;
+    const forwarder = createForwarder(selected.socketPath);
+    const message = route.message;
+    return { targetKey: String(route.target.chatId),
       bindingKey: ownership.recipientBindingKey, canSend: true, async send(valid, expected) {
       const id = entry.updateId;
       const emit = Socket.prototype.emit;
@@ -262,11 +286,11 @@ const drain = createTelegramTransportDrain({ current, journalBindingKey, forward
       const result = await forwarder.forwardMessage({ ctx: undefined,
         ownership,
         message: { ...message, pi_telegram_source_update_id: id },
-        preparedSources: [{ ...expected, journalBindingKey }], assertAuthority() { assert.ok(valid() && (!selected || selected.current())); } })
+        preparedSources: [{ ...expected, journalBindingKey }], assertAuthority() { assert.ok(valid() && selected.current()); } })
         .finally(() => { if (selected) Socket.prototype.emit = emit; });
       outcomes.push([id, result.status === "accepted" ? result.status : result.failureClass]);
       if (result.status !== "accepted") throw new Error(result.failureClass);
-      return selected ? () => valid() && selected.current() : valid;
+      return () => valid() && selected.current();
     } };
   },
 });
