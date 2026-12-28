@@ -959,6 +959,7 @@ export interface TelegramUpdateHandlerRegistry {
     dispatch: (update: unknown, execution?: TelegramUpdateExecutionFence) => Promise<TelegramUpdateHandlerVerdict>;
     /** Missing on external v1 registries: keep their full raw stream. */
     wantsGroupMessages?: (chatId: number) => boolean;
+    readonly groupInterest?: SharedArrayBuffer;
 }
 interface TelegramGroupReplyAddress {
     readonly target: Readonly<TelegramTarget>;
@@ -972,6 +973,7 @@ interface TelegramGroupReplySource extends TelegramGroupReplyAddress {
 }
 /** @internal Read the original direct-dispatch source; caller-supplied clones and late lookups do not qualify. */
 export declare function getTelegramGroupReplySource(update: unknown): TelegramGroupReplySource | undefined;
+export declare function hasTelegramGroupInterest(buffer: SharedArrayBuffer | undefined, chatId: number): boolean;
 /**
  * Called by pi-telegram's own runtime to obtain the registry it dispatches
  * through. Extension consumers should not call this; use

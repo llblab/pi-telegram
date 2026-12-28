@@ -11,7 +11,7 @@ import {
   createTelegramBusFollowerRegistry, createTelegramBusForeignOwnedUpdateForwarder, createTelegramBusLiveRebindController,
   TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION,
   createTelegramBusForwardOwnershipValidator, createTelegramFollowerApiCallAuthorizer,
-  getTelegramFollowerTargetOwnership, hasTelegramBusSharedCapabilities, isTelegramBusForwardOwnershipCurrent,
+  getTelegramFollowerTargetOwnership, hasTelegramBusSharedCapabilities, isTelegramBusGuardedCall, isTelegramBusForwardOwnershipCurrent,
   createTelegramCurrentBusProtocolIdentity, getTelegramBusRegistrationCompatibility, sendTelegramBusLocalEnvelope,
   TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
   TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, TELEGRAM_BUS_CAPABILITY_CHANNEL_AUTHORING,
@@ -39,7 +39,7 @@ import { buildTelegramCommandAction, getTelegramSelectedMenuName, parseTelegramA
 import { findTelegramImplicitCreation, TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC, type TelegramImplicitCreation, recordTelegramRoutingCancellation, matchesTelegramRoutingSource, reconcileTelegramTemporaryExpiry, getTelegramAllInputExpiryView, getTelegramRoutableThreadRecords, TELEGRAM_ROUTING_CHOICE_EXPIRED, publishTelegramReroutedAllInput,
   editTelegramAllInputChooser, publishTelegramAllInputChooser, TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS, TELEGRAM_ROUTING_CHOOSER_LIMIT } from "./thread-reroute.ts";
 import { createTelegramGroupHistoryBatchFilter, createTelegramGroupHistoryBuffer, type TelegramGroupHistoryBatchFilterDeps } from "./group-history.ts";
-import { createTelegramConfigControls, createTelegramConfigStore, normalizeTelegramChannelTarget, resolveTelegramThreadDisplayMode, setTelegramThreadDisplayMode, type TelegramConfigStore, type TelegramThreadDisplayMode } from "./config.ts";
+import { createTelegramConfigControls, createTelegramConfigStore, evaluateTelegramSenderAccess, normalizeTelegramChannelTarget, resolveTelegramThreadDisplayMode, setTelegramThreadDisplayMode, type TelegramConfigStore, type TelegramThreadDisplayMode } from "./config.ts";
 import {
   createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector,
   TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, createTelegramUnifiedInputJournalView, telegramJournalSourceAccess,
@@ -62,7 +62,7 @@ import { createTelegramPollingControllerState, type TelegramPollingStateSnapshot
 import { getTelegramProcessBirthIdentity, isProcessAlive } from "./process-identity.ts";
 import { createTelegramRetiredJournalCleanup, createTelegramSessionFolderSweeper } from "./recovery.ts";
 import { createTelegramSyncStateRuntime } from "./sync.ts";
-import { getTelegramTargetKey } from "./target.ts";
+import { getTelegramTargetKey, parseTelegramGroupTarget, matchesTelegramGroupChat, type TelegramTarget } from "./target.ts";
 import { createTelegramLiveRebindRuntime, TELEGRAM_LIVE_REBIND_CLEANUP_SCHEDULE, type TelegramRoutedMessage } from "./thread-live-rebind.ts";
 import { resolveTelegramInitialWorkspaceDisplayName } from "./thread-display.ts";
 import { createDefaultTelegramBridgeApiRuntime, TelegramApiAuthorityError, type TelegramUpdate } from "./telegram-api.ts";
@@ -72,6 +72,7 @@ import { createTelegramTopicTargetStore, createTelegramWorkspaceRestoreResolver,
 import {
   TELEGRAM_PAIRED_NOTICE, getTelegramTopicLifecycleUpdate, bindTelegramPollingRebindPrompt, isWaitingTelegramRoutingInput, buildTelegramUpdateExecutionPlanFromUpdate, captureTelegramUpdateAdmissionAppend, classifyTelegramUpdateExecutionFailure,
   createTelegramPollingCursorPreparation, createTelegramQueueHandoffSourceVerifier, createTelegramUpdateRetryFailure, selectTelegramRegisteredTransportRoute,
+  getTelegramUpdateHandlerRegistry, hasTelegramGroupInterest, selectTelegramSharedHostRoute,
   type TelegramCallbackQuery, type TelegramMessageReactionUpdated, type TelegramUpdateMessage,
 } from "./updates.ts";
 import {
@@ -594,6 +595,7 @@ export function createTelegramElectedWorkerConnectionRuntime<
       agentDir, path: resolveTelegramStatePath(agentDir), profile, owner, endpoint,
       ...(deps.classicInput ? { classicInputVersion: deps.classicInput.version } : {}),
       hostClient: { sessionId, sessionGeneration: generation, bindingKey },
+      groupInterest: getTelegramUpdateHandlerRegistry().groupInterest,
       workspace: {
         botToken, ...(deps.getBotId() !== undefined ? { botId: deps.getBotId() } : {}),
         ...(configStore.get().botUsername !== undefined ? { botUsername: configStore.get().botUsername } : {}),
@@ -746,6 +748,7 @@ export interface TelegramTransportWorkerBoot {
   classicInputVersion?: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
   /** The exact hosting client identity, used when fresh Bot API evidence selects exclusive Classic access. */
   hostClient: { sessionId: string; sessionGeneration: number; bindingKey: string };
+  groupInterest?: SharedArrayBuffer;
   agentDir: string;
   path: string;
   profile: string;
@@ -1142,9 +1145,10 @@ export async function runTelegramTransportWorker(
     },
   });
   const { call: callApi } = api;
+  let sharedBot: { botId?: number; botUsername?: string } = {}, seesGroups = false;
   try {
     authority.assertCurrent();
-    const bot = await callApi<{ id?: number; is_bot?: boolean; has_topics_enabled?: unknown }>("getMe", {}, { signal, maxAttempts: 1 });
+    const bot = await callApi<{ id?: number; is_bot?: boolean; username?: string; can_read_all_group_messages?: boolean; has_topics_enabled?: unknown }>("getMe", {}, { signal, maxAttempts: 1 });
     authority.assertCurrent();
     threaded = getTelegramPrivateThreadCapability(bot);
     if (!Number.isSafeInteger(bot.id) || bot.id! <= 0 || bot.is_bot !== true ||
@@ -1152,6 +1156,8 @@ export async function runTelegramTransportWorker(
       throw new Error("Telegram Worker requires fresh bot identity and private Thread capability.");
     if (boot.classicInputVersion !== undefined && (boot.classicInputVersion !== TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION ||
         threaded || operatorUserId === undefined)) throw new Error("Unified Classic admission requires a paired private bot.");
+    sharedBot = { botId: bot.id, botUsername: bot.username ?? botUsername };
+    seesGroups = bot.can_read_all_group_messages === true;
     source = resolveSource();
     if (!source) throw new Error("Telegram Worker polling source is unavailable.");
   } catch (error) {
@@ -1269,14 +1275,30 @@ export async function runTelegramTransportWorker(
     instanceId: owner.instanceId, getProfileKey: () => profile, listFollowers: registry.list,
   });
   const positions = new Map<number, TelegramForwardCommentBatchPosition>();
+  const electedHost: TelegramBusWorkerHost = {
+      instanceId: owner.instanceId, pid: owner.pid,
+      processBirthId: getTelegramProcessBirthIdentity(owner.pid, owner.instanceId),
+      sessionId: hostClient.sessionId, sessionGeneration: hostClient.sessionGeneration,
+      bindingKey: hostClient.bindingKey,
+    };
   const groupHistory = createTelegramGroupHistoryBuffer();
-  const filterEphemeralUpdates = createTelegramGroupHistoryBatchFilter({
+  groupHistory.observeVisibility(profileName, seesGroups);
+  const readAccess = groupIngress?.getProfileAccess ?? (() =>
+    sharedConfig.withPairingAdmission(profile, tokenDigest, (_, paired, access) => {
+      if (paired !== operatorUserId) throw new Error("Telegram shared host pairing changed.");
+      return access;
+    }));
+  const filterGroups = createTelegramGroupHistoryBatchFilter({
     buffer: groupHistory, getActiveProfileName: getTelegramProfile, getAllowedUserId,
-    getProfileAccess: groupIngress?.getProfileAccess ?? (() => undefined),
-    getBotIdentity: () => ({ botId, botUsername }),
-    wantsGroupMessages: chatId => groupIngress?.wantsGroupMessages?.(chatId) !== false,
+    getProfileAccess: readAccess,
+    getBotIdentity: () => sharedBot,
+    wantsGroupMessages: groupIngress?.wantsGroupMessages ?? (chatId => hasTelegramGroupInterest(boot.groupInterest, chatId)),
     isOwnerAccessCommand: (text, username) => parseTelegramAccessCommand(text, username) !== undefined,
   });
+  const filterEphemeralUpdates: typeof filterGroups = updates => updates.some(update => {
+    const type = (update.message ?? update.edited_message)?.chat?.type;
+    return type === "group" || type === "supergroup";
+  }) ? filterGroups(updates) : updates;
   const unified = boot.classicInputVersion === undefined ? undefined : createTelegramUnifiedInputJournalView({
     version: boot.classicInputVersion, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
     sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
@@ -1550,6 +1572,69 @@ export async function runTelegramTransportWorker(
     });
   };
   const expiryRetries = new Map<number, number>();
+  // A shared reply is a grant for one observed request, not the host's private Workspace.
+  // Limit retained grants and bind every observation to the exact registration incarnation.
+  type Grant = { current: () => boolean; userId: number; target: TelegramTarget; admin: boolean };
+  const sharedGrants = new Map<string, Grant>();
+  const remember = (key: string, grant: Grant) => {
+    sharedGrants.delete(key);
+    sharedGrants.set(key, grant);
+    if (sharedGrants.size > 4096) sharedGrants.delete(sharedGrants.keys().next().value!);
+  };
+  const sharedRecipient = () => operatorUserId && captureTelegramSharedHostRecipient({
+    host: electedHost, registry, readyRecipients, protocol: bus.protocolIdentity, operatorUserId,
+  });
+  const sharedAttempt = (update: TelegramUpdate): TelegramTransportAttempt | undefined => {
+    const recipient = sharedRecipient();
+    if (!recipient) return;
+    const { ownership } = recipient;
+    const guest = update.guest_message, query = update.callback_query;
+    const message = guest ?? query?.message ?? update.message ?? update.edited_message;
+    if ([guest, query, update.message, update.edited_message, update.message_reaction].filter(Boolean).length !== 1 ||
+        guest && (typeof guest.guest_query_id !== "string" || !guest.guest_query_id.trim())) return;
+    if (!message || "business_connection_id" in message || "direct_messages_topic" in message ||
+        "sender_chat" in message || "ephemeral_message_id" in message || (!guest && "guest_query_id" in message)) return;
+    const target = guest ? { chatId: guest.chat.id } : parseTelegramGroupTarget({
+      chatId: message.chat.id, threadId: "message_thread_id" in message ? message.message_thread_id : undefined,
+    });
+    if (!target || (!guest && !matchesTelegramGroupChat(message.chat, target))) return;
+    const address = getTelegramTargetKey(target);
+    const key = guest ? "guest:" + guest.guest_query_id : "source:" + address + ":" + message.message_id;
+    const parent = query && sharedGrants.get("sent:" + target.chatId + ":" + message.message_id);
+    if (query && (!parent?.current() || getTelegramTargetKey(parent.target) !== address)) { awaitingOwnership = true; return; }
+    const access = readAccess();
+    const route = selectTelegramSharedHostRoute(update, operatorUserId, access, sharedBot);
+    const admin = !guest && !query && message.from?.id === operatorUserId &&
+      !!parseTelegramAccessCommand((message.text ?? message.caption ?? "").trim(), sharedBot.botUsername);
+    const userId = message.from?.is_bot === false ? message.from.id : undefined;
+    const grant = (route || admin) && !update.edited_message && userId && (guest || admin ||
+      access?.groups?.some(row => row.chatId === target.chatId && row.enabled))
+      ? { current: recipient.current, userId, target, admin } : undefined;
+    // Unaddressed subscribed messages still go to the host's raw registry. Pi independently
+    // enforces sender, addressing and button/requester policy before any semantic admission.
+    return {
+      targetKey: guest ? key : "group:" + address, bindingKey: electedHost.bindingKey, canSend: true,
+      async send(current, expected) {
+        const assertAuthority = () => {
+          if (!current() || !recipient.current() || (parent && !parent.current()))
+            throw new Error("Telegram shared recipient changed.");
+        };
+        assertAuthority();
+        if (grant) {
+          remember(key, grant);
+          if (!guest) remember("group:" + address, grant);
+        }
+        const common = { ownership, ctx: undefined, assertAuthority,
+          preparedSources: createForwardSourceProof(source.recoveryKey, [expected]) };
+        const carrier = { ...message, pi_telegram_source_update_id: expected.updateId };
+        const result = query ? await forward.forwardCallback({ ...common, query: { ...query, pi_telegram_source_update_id: expected.updateId } as TelegramCallbackQuery })
+          : await (update.edited_message ? forward.forwardEditedMessage : forward.forwardMessage)({ ...common, message: carrier });
+        assertAuthority();
+        if (result.status !== "accepted") throw new Error("Telegram shared input was not acknowledged.");
+        return recipient.current;
+      },
+    };
+  };
   const registeredTransport: Parameters<typeof selectTelegramRegisteredTransportAttempt>[1] = {
     registry, readyRecipients, forward, messageOwnership, protocol: bus.protocolIdentity, journalBindingKey: source.recoveryKey,
     get pairingNoticeSource() { return pairingNoticeSource; },
@@ -1603,6 +1688,9 @@ export async function runTelegramTransportWorker(
     ...(unified ? { forwarding: unified, journalBindingKey: source.recoveryKey, journalPhase } : { settle }),
     select(entry, wakeAt, album) {
       const update = entry.update as TelegramUpdate;
+      const chat = (update.callback_query?.message ?? update.message ?? update.edited_message)?.chat;
+      if (!entry.routingInput && operatorUserId && (update.guest_message || chat?.type === "group" || chat?.type === "supergroup"))
+        return sharedAttempt(update);
       if (unified) {
         if (!operatorUserId || entry.routingInput) return;
         const route = selectRoute(update, operatorUserId);
@@ -2204,9 +2292,48 @@ export async function runTelegramTransportWorker(
       signalWorker: drainer.signal,
     },
   });
-  const authorizeFollowerApiCall = createTelegramFollowerApiCallAuthorizer({
+  const authorizePrivateCall = createTelegramFollowerApiCallAuthorizer({
     isMessageOwned: messageOwnership.isOwnedByFollower,
   });
+  const authorizeFollowerApiCall: typeof authorizePrivateCall = input => {
+    const { follower, method, args } = input;
+    const [apiMethod, raw] = args;
+    const body = raw as Record<string, unknown> | undefined;
+    const guest = apiMethod === "answerGuestQuery" || body?.inline_message_id !== undefined;
+    if (!guest && apiMethod !== "telegram.groupHistory" && !(Number(body?.chat_id) < 0)) return authorizePrivateCall(input);
+    if (!body || !matchesTelegramBusWorkerHost(follower, electedHost) || !sharedRecipient() ||
+        follower.registrationIncarnation !== readyRecipients.get(follower.instanceId) ||
+        !isTelegramBusGuardedCall(method, args, false) || "business_connection_id" in body ||
+        "direct_messages_topic_id" in body || !operatorUserId) return false;
+    const access = readAccess();
+    if (guest) {
+      if ("chat_id" in body || "message_thread_id" in body || "message_id" in body) return false;
+      const answer = apiMethod === "answerGuestQuery";
+      if (!answer && apiMethod !== "editMessageText" && apiMethod !== "editMessageMedia") return false;
+      const id = answer ? body.guest_query_id : body.inline_message_id;
+      const grant = typeof id === "string" && sharedGrants.get((answer ? "guest:" : "inline:") + id);
+      return !!grant && grant.current() && evaluateTelegramSenderAccess({ surface: "guest",
+        userId: grant.userId, chatId: grant.target.chatId, allowedUserId: operatorUserId, access }).kind === "allow";
+    }
+    const chatId = body.chat_id, threadId = body.message_thread_id;
+    if (typeof chatId !== "number" || (threadId !== undefined && typeof threadId !== "number")) return false;
+    const target = parseTelegramGroupTarget({ chatId, threadId });
+    if (!target) return false;
+    const address = getTelegramTargetKey(target);
+    const reply = body.reply_parameters as { message_id?: number; chat_id?: number } | undefined;
+    if (reply?.chat_id !== undefined && reply.chat_id !== chatId) return false;
+    const lookup = apiMethod === "telegram.groupHistory" || apiMethod === "sendChatAction";
+    const sending = apiMethod === "sendMessage" || apiMethod === "sendRichMessage";
+    if (!lookup && !sending && apiMethod !== "editMessageText" && apiMethod !== "editMessageReplyMarkup" && apiMethod !== "deleteMessage") return false;
+    if (body.pi_telegram_group_source_id !== undefined && (!sending || reply !== undefined)) return false;
+    const id = sending ? reply?.message_id ?? body.pi_telegram_group_source_id : body.message_id;
+    if (!lookup && (!Number.isSafeInteger(id) || Number(id) <= 0)) return false;
+    const grant = sharedGrants.get(lookup ? "group:" + address : sending ? "source:" + address + ":" + id
+      : "sent:" + chatId + ":" + id);
+    return !!grant && grant.current() && (threadId === undefined && !sending && !lookup || getTelegramTargetKey(grant.target) === address) &&
+      (grant.admin && !lookup || access?.groups?.some(row => row.chatId === chatId && row.enabled) === true) &&
+      evaluateTelegramSenderAccess({ surface: "group", userId: grant.userId, chatId, allowedUserId: operatorUserId, access }).kind === "allow";
+  };
   const isChannelId = (value: unknown): value is number =>
     typeof value === "number" && Number.isSafeInteger(value) && value < 0;
   const authorizeChannelDelivery = (requestedChannel: number | string, confirmedChannelId?: number) => {
@@ -2253,12 +2380,7 @@ export async function runTelegramTransportWorker(
     return channelCallOptions(assertAuthority);
   };
   const channelAuthoring: TelegramBusChannelAuthoringDeps = {
-    hostClient: {
-      instanceId: owner.instanceId, pid: owner.pid,
-      processBirthId: getTelegramProcessBirthIdentity(owner.pid, owner.instanceId),
-      sessionId: hostClient.sessionId, sessionGeneration: hostClient.sessionGeneration,
-      bindingKey: hostClient.bindingKey,
-    },
+    hostClient: electedHost,
     async authorizeAndObserveChannel({ channel, expectedChannelId }) {
       const normalized = normalizeTelegramChannelTarget(channel);
       if (normalized === undefined) throw new Error("Telegram channel delivery is not authorized for this profile.");
@@ -2451,6 +2573,25 @@ export async function runTelegramTransportWorker(
       artifactApi: api,
       artifactMaxBytes: getTelegramArtifactByteLimit(),
       authorizeFollowerApiCall,
+      observeSharedResult(method, body, result) {
+        const receipt = result as { inline_message_id?: string; message_id?: number; chat?: { id?: number }; message_thread_id?: number };
+        if (method === "answerGuestQuery") {
+          const grant = sharedGrants.get("guest:" + body.guest_query_id);
+          if (grant?.current() && typeof receipt?.inline_message_id === "string") remember("inline:" + receipt.inline_message_id, grant);
+        } else if (Number(body.chat_id) < 0 && (method === "sendMessage" || method === "sendRichMessage")) {
+          const address = getTelegramTargetKey({ chatId: Number(body.chat_id), threadId: body.message_thread_id as number | undefined });
+          const grant = sharedGrants.get("source:" + address + ":" + ((body.reply_parameters as { message_id?: number })?.message_id ?? body.pi_telegram_group_source_id));
+          if (grant?.current() && Number.isSafeInteger(receipt?.message_id) && receipt.chat?.id === body.chat_id &&
+              receipt.message_thread_id === body.message_thread_id) {
+            remember("sent:" + body.chat_id + ":" + receipt.message_id, grant);
+          }
+        }
+      },
+      queryGroupHistory(body) {
+        return groupHistory.query({ profileName, chatId: Number(body.chat_id),
+          threadId: body.message_thread_id as number | undefined, access: readAccess(),
+          params: body.params as import("./group-history.ts").TelegramGroupHistoryQuery });
+      },
       channelAuthoring,
       recordFollowerMessageOwnership,
       selectedMenuDelivery,

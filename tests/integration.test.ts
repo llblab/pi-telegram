@@ -24244,6 +24244,7 @@ for (const [kind, markup, expected] of [
     if ((method === "sendRichMessage" || method === "sendMessage" || method === "editMessageText") && getRuntimeTelegramApiText(body).includes("Local follow-up answer"))
       localReplies.push([body.chat_id, body.message_thread_id]);
     if (body.chat_id === chat.id) {
+      assert.equal(Object.hasOwn(body, "pi_telegram_group_source_id"), false);
       methods.push(method);
       if (method === "editMessageText" && body.rich_message && !final && kind === "fallback") {
         rejected.push(body.reply_markup);
@@ -24254,7 +24255,7 @@ for (const [kind, markup, expected] of [
       if (final && body !== final && body.reply_markup) updatedKeyboard = body.reply_markup;
     }
     if (["sendMessage", "sendRichMessage", "editMessageText", "editMessageReplyMarkup"].includes(method))
-      return createRuntimeTelegramApiResponse({ ...topic, message_id: body.message_id ?? (method === "sendRichMessage" ? 72 : 71), chat, reply_markup: body.reply_markup, rich_message: body.rich_message });
+      return createRuntimeTelegramApiResponse({ ...topic, from: { id: 123, is_bot: true }, message_id: body.message_id ?? (method === "sendRichMessage" ? 72 : 71), chat, reply_markup: body.reply_markup, rich_message: body.rich_message });
     return createRuntimeTelegramApiResponse(true);
   });
   try {
@@ -24349,6 +24350,16 @@ for (const [kind, markup, expected] of [
     await handlers.get("agent_end")?.({ messages: [{ ...answer, stopReason: "aborted" }] }, ctx);
     await handlers.get("agent_settled")?.({ aborted: true }, ctx);
     assert.ok(getActiveTools().includes("read"));
+  } catch (error) {
+    t.diagnostic(`Group: polls=${polls}, inputs=${inputs.length}, methods=${methods.join(",")}, answers=${answers.length}, raw=${backgroundIds.length}`);
+    const log = await readFile(Paths.resolveTelegramRuntimeLogPath(await ensureRuntimeAgentDir()), "utf8").catch(() => "");
+    t.diagnostic("Recent phases: " + log.trim().split("\n").slice(-16).flatMap(line => {
+      try {
+        const { phase, stage, reason } = JSON.parse(line).details ?? {};
+        return [phase, stage, reason].filter(value => typeof value === "string" && /^[a-z-]{1,60}$/.test(value));
+      } catch { return []; }
+    }).join(","));
+    throw error;
   } finally {
     taps.resolve(createRuntimeTelegramApiResponse([]));
     secondTap.resolve(createRuntimeTelegramApiResponse([]));
@@ -24383,6 +24394,7 @@ test(`Extension runtime delivers the final answer ${scenario} (${activity}, prev
     }
     const body = parseJsonRequestBody(init) ?? {};
     if (method === "deleteWebhook" || method === "setMyCommands" || method === "sendChatAction") return createRuntimeTelegramApiResponse(true);
+    if (method === "getMe") return createRuntimeTelegramApiResponse({ id: 123, is_bot: true, has_topics_enabled: false });
     if (guest && method === "answerGuestQuery") {
       assert.equal(body.guest_query_id, "original-guest");
       return createRuntimeTelegramApiResponse({ inline_message_id: "original-inline" });

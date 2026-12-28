@@ -724,7 +724,8 @@ export function createTelegramGroupHistoryBatchFilter(
 }
 
 export interface TelegramGroupHistoryToolDeps {
-  buffer: Pick<TelegramGroupHistoryBuffer, "query">;
+  buffer: { query(input: Parameters<TelegramGroupHistoryBuffer["query"]>[0]):
+    TelegramGroupHistoryQueryResult | Promise<TelegramGroupHistoryQueryResult> };
   getActiveTurn: () =>
     | {
         chatId: number;
@@ -799,7 +800,7 @@ export function registerTelegramGroupHistoryTool(
           "telegram_group_history is only available during an active Telegram group turn.",
         );
       }
-      const result = deps.buffer.query({
+      const result = await deps.buffer.query({
         profileName: deps.getActiveProfileName(),
         chatId: turn.chatId,
         threadId: turn.target?.threadId,

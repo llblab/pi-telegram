@@ -19,7 +19,7 @@ import * as Machine from "./machine.js";
 import { TelegramClassicOnlyError, TelegramFollowerRegistrationCancelledError, TelegramFollowerReadinessExpiredError } from "./polling.js";
 import { isPiStaleContextError } from "./pi.js";
 import { areTelegramTargetsEqual, isTelegramThreadTarget, parseTelegramTarget as parseTarget, } from "./target.js";
-import { isTelegramApiMethodRetrySafe, assertTelegramApiCallAuthority, TelegramApiAuthorityError, TelegramInboundFileSizeLimitError, TelegramCloudFileTooBigError, TelegramFileIdInvalidError, TelegramFileContentHttpError, TelegramApiCommitUnknownError, TelegramApiFollowerNotAllowedError, TelegramApiStaleTargetError, } from "./telegram-api.js";
+import { isTelegramApiMethodRetrySafe, assertTelegramApiCallAuthority, TelegramApiAuthorityError, TelegramInboundFileSizeLimitError, TelegramCloudFileTooBigError, TelegramFileIdInvalidError, TelegramFileContentHttpError, TelegramApiCommitUnknownError, telegramSharedEditRejection, TelegramApiFollowerNotAllowedError, TelegramApiStaleTargetError, } from "./telegram-api.js";
 import * as Threads from "./threads.js";
 import { isWireRecord as isRecord } from "./wire.js";
 import { createTelegramWorkspaceAdmissionOperationId, runWithTelegramWorkspaceAdmissionsAsync, TelegramWorkspaceAdmissionError, } from "./workspace-admission.js";
@@ -1659,6 +1659,13 @@ export function createTelegramBusFollowerApiCaller(deps) {
         }
         if (response.error?.code === "commit-unknown") {
             throw new TelegramApiCommitUnknownError(response.error.method ?? method, new Error(message ?? "Telegram bus API call result is ambiguous."));
+        }
+        if (response.error?.code === "shared-edit-rejected") {
+            if (guardedCall && wireProtocol && response.error.method === apiMethod &&
+                (apiMethod === "editMessageText" || apiMethod === "editMessageMedia") && isRecord(body) &&
+                (Number(body.chat_id) < 0 || typeof body.inline_message_id === "string"))
+                throw telegramSharedEditRejection(apiMethod, message ?? "Telegram rejected the shared edit.");
+            throw new TelegramApiCommitUnknownError(apiMethod, new Error("Unconfirmed shared edit refusal."));
         }
         const refusedMethod = response.error?.code === "follower-api-not-allowed" &&
             response.error.method === apiMethod
@@ -3812,7 +3819,9 @@ export function createTelegramBusFollowerDurableAdmissionRuntime(deps) {
                         : envelope.kind === "leader.forwardReaction"
                             ? { message_reaction: carrier }
                             : envelope.kind === "leader.forwardMessage"
-                                ? { message: carrier }
+                                ? typeof carrier.guest_query_id === "string"
+                                    ? { guest_message: carrier }
+                                    : { message: carrier }
                                 : { edited_message: carrier }),
                 }];
             const result = {

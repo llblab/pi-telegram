@@ -903,6 +903,8 @@ export type TelegramApiUiAuthorityOptions = (
   | { assertAuthority?: TelegramApiCallOptions["assertAuthority"]; assertLocalAuthority?: never }
   | { assertAuthority?: never; assertLocalAuthority: NonNullable<TelegramApiCallOptions["assertAuthority"]> }
 ) & {
+  /** @internal Original group source, independent of visible reply-header deduplication. */
+  groupReplySourceId?: number;
   /** @internal Data from this original native edit only, never a publication or execution grant. */
   onNativeEditResult?: (result: unknown) => void;
 };
@@ -1273,6 +1275,11 @@ export function isTelegramStaleTargetHttpError(error: unknown): boolean {
   return /^Telegram API \w+ failed: HTTP 400: Bad Request: (message thread not found|thread not found|topic not found|topic deleted|topic closed|thread closed|forum topic closed|message thread closed|topic_id_invalid|topic_closed)$/i.test(
     error.message,
   );
+}
+
+/** Reconstitute only a method-bound negative ACK from the guarded shared-host broker. */
+export function telegramSharedEditRejection(method: "editMessageText" | "editMessageMedia", message: string): Error {
+  return new TelegramApiHttpError(message, undefined, undefined, method);
 }
 
 /** Only a parsed Telegram rejection of this method proves a request had no effect. */

@@ -135,6 +135,17 @@ test("Download failure evidence is restricted to well-formed negative acknowledg
   ].map(value => ({ error: { ...ack.error, download: value } }))]) assert.equal(parse({ ...ack, ...change }), undefined);
 });
 
+test("Shared edit refusal is negative-only and cannot classify another API method", () => {
+  const parse = (input: unknown) => parseTelegramBusEnvelope(JSON.stringify(input));
+  const ack = { kind: "bus.ack", requestId: "edit:1", ok: false, message: "Edit rejected" };
+  for (const method of ["editMessageText", "editMessageMedia"]) {
+    const error = { code: "shared-edit-rejected", method };
+    assert.deepEqual(parse({ ...ack, error }), { ...ack, error });
+    for (const bad of [{ ok: true }, { result: true }, { error: { ...error, method: "sendMessage" } },
+      { error: { ...error, retry: true } }]) assert.equal(parse({ ...ack, error, ...bad }), undefined);
+  }
+});
+
 test("Registration HTTP failure classification is finite and negative-ack only", () => {
   const parse = (input: unknown) => parseTelegramBusEnvelope(JSON.stringify(input));
   const rejection = { kind: "bus.ack", requestId: "register:1", ok: false, message: "Provisioning refused" };

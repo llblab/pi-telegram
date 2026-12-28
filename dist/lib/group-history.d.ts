@@ -167,7 +167,9 @@ export declare function createTelegramGroupHistoryBatchFilter(deps: TelegramGrou
     edited_message?: TelegramGroupHistoryMessageLike;
 }>(updates: readonly TUpdate[]) => readonly TUpdate[];
 export interface TelegramGroupHistoryToolDeps {
-    buffer: Pick<TelegramGroupHistoryBuffer, "query">;
+    buffer: {
+        query(input: Parameters<TelegramGroupHistoryBuffer["query"]>[0]): TelegramGroupHistoryQueryResult | Promise<TelegramGroupHistoryQueryResult>;
+    };
     getActiveTurn: () => {
         chatId: number;
         target?: {

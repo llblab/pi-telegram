@@ -7315,6 +7315,7 @@ export interface TelegramUpdateHandlerRegistry {
   ) => Promise<TelegramUpdateHandlerVerdict>;
   /** Missing on external v1 registries: keep their full raw stream. */
   wantsGroupMessages?: (chatId: number) => boolean;
+  readonly groupInterest?: SharedArrayBuffer;
 }
 
 const UPDATE_HANDLER_REGISTRY_KEY = "__piTelegramUpdateHandlerRegistry__";
@@ -7372,20 +7373,50 @@ function isValidV1UpdateHandlerRegistry(
   );
 }
 
+export function hasTelegramGroupInterest(buffer: SharedArrayBuffer | undefined, chatId: number): boolean {
+  if (!buffer || buffer.byteLength !== 258 * BigInt64Array.BYTES_PER_ELEMENT || !Number.isSafeInteger(chatId)) return true;
+  const slots = new BigInt64Array(buffer);
+  const before = Atomics.load(slots, 0), count = Number(Atomics.load(slots, 1));
+  if (before % 2n || count < 0 || count > slots.length - 2) return true;
+  for (let i = 0; i < count; i++) if (Atomics.load(slots, i + 2) === BigInt(chatId)) return true;
+  return Atomics.load(slots, 0) !== before;
+}
+
 function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
   const g = globalThis as Record<string, unknown>;
   const existing = g[UPDATE_HANDLER_REGISTRY_KEY];
   if (isValidV1UpdateHandlerRegistry(existing)) return existing;
   const handlers = new Map<TelegramUpdateHandler, ReadonlySet<number> | undefined>();
+  // Single-writer subscription metadata only. Overflow and torn reads retain chatter.
+  const groupInterest = new SharedArrayBuffer(258 * BigInt64Array.BYTES_PER_ELEMENT);
+  const slots = new BigInt64Array(groupInterest);
+  const publish = () => {
+    Atomics.add(slots, 0, 1n);
+    const union = new Set<number>();
+    let all = false;
+    for (const ids of handlers.values()) {
+      if (!ids) { all = true; break; }
+      for (const id of ids) {
+        union.add(id);
+        if (union.size > slots.length - 2) { all = true; break; }
+      }
+      if (all) break;
+    }
+    let i = 2;
+    if (!all) for (const id of union) Atomics.store(slots, i++, BigInt(id));
+    Atomics.store(slots, 1, all ? -1n : BigInt(union.size));
+    Atomics.add(slots, 0, 1n);
+  };
   const registry: TelegramUpdateHandlerRegistry = {
-    version: 1,
+    version: 1, groupInterest,
     add(handler, options) {
       const ids = options?.groupChatIds;
       if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id >= 0)))
         throw new TypeError("groupChatIds requires negative group chat IDs.");
       const interest = ids === undefined ? undefined : new Set(ids);
       handlers.set(handler, interest);
-      return () => { if (handlers.get(handler) === interest) handlers.delete(handler); };
+      publish();
+      return () => { if (handlers.get(handler) === interest && handlers.delete(handler)) publish(); };
     },
     async dispatch(update, execution) {
       const carrier = update as TelegramUpdateRouting | undefined;

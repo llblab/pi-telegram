@@ -139,7 +139,7 @@ import {
   TelegramCloudFileTooBigError,
   TelegramFileIdInvalidError,
   TelegramFileContentHttpError,
-  TelegramApiCommitUnknownError,
+  TelegramApiCommitUnknownError, telegramSharedEditRejection,
   TelegramApiFollowerNotAllowedError,
   TelegramApiStaleTargetError,
   type TelegramApiCallOptions,
@@ -2694,6 +2694,13 @@ export function createTelegramBusFollowerApiCaller(
         response.error.method ?? method,
         new Error(message ?? "Telegram bus API call result is ambiguous."),
       );
+    }
+    if (response.error?.code === "shared-edit-rejected") {
+      if (guardedCall && wireProtocol && response.error.method === apiMethod &&
+          (apiMethod === "editMessageText" || apiMethod === "editMessageMedia") && isRecord(body) &&
+          (Number(body.chat_id) < 0 || typeof body.inline_message_id === "string"))
+        throw telegramSharedEditRejection(apiMethod, message ?? "Telegram rejected the shared edit.");
+      throw new TelegramApiCommitUnknownError(apiMethod, new Error("Unconfirmed shared edit refusal."));
     }
     const refusedMethod = response.error?.code === "follower-api-not-allowed" &&
       response.error.method === apiMethod
@@ -5414,7 +5421,9 @@ export function createTelegramBusFollowerDurableAdmissionRuntime<
           : envelope.kind === "leader.forwardReaction"
             ? { message_reaction: carrier }
             : envelope.kind === "leader.forwardMessage"
-              ? { message: carrier }
+              ? typeof carrier.guest_query_id === "string"
+                ? { guest_message: carrier }
+                : { message: carrier }
               : { edited_message: carrier }),
       }];
       const result = {

@@ -16,7 +16,6 @@ import * as Commands from "./commands.js";
 import * as Config from "./config.js";
 import * as Delivery from "./delivery.js";
 import * as GenerativeApps from "./generative-apps.js";
-import * as GroupHistory from "./group-history.js";
 import * as Inbound from "./inbound.js";
 import * as Journal from "./journal.js";
 import * as Lifecycle from "./lifecycle.js";
@@ -100,10 +99,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
     });
     const runtimeEvents = runtimeDiagnostics.events;
     const recordRuntimeEvent = runtimeDiagnostics.recordRuntimeEvent;
-    const groupHistoryBuffer = GroupHistory.createTelegramGroupHistoryBuffer();
     const configStore = Config.createTelegramConfigStore({
         recordRuntimeEvent,
-        onAccessChanged: groupHistoryBuffer.reconcile,
     });
     const busProcessRuntime = Bus.createCurrentTelegramBusProcessRuntime({
         getActiveProfileName: configStore.getActiveProfileName,
@@ -2039,7 +2036,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
                 stopAll() {
                     guestPlaceholderRuntime.stopAll();
                     groupPlaceholderRuntime.stopAll();
-                    groupHistoryBuffer.clearAll();
                 },
             },
             prepareThreadPreservationOnQuit,
@@ -2153,7 +2149,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
             return telegramBusFollowerRegistrationState.getThreadName() ?? "current Telegram thread";
         },
         async onTransportChanged() {
-            groupHistoryBuffer.clearAll();
             groupPlaceholderRuntime.stopAll();
             await deliveryLifecycleRuntime.onTransportChanged();
             activityVerbosityRuntime.reset();
@@ -2165,7 +2160,18 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
         connectionIntent,
         connectThreadName: connectThreadNameRuntime,
         groupHistory: {
-            buffer: groupHistoryBuffer,
+            buffer: {
+                async query(input) {
+                    const assertAuthority = telegramBusFollowerClients.captureApiAuthority("registration");
+                    if (!assertAuthority)
+                        throw new Error("Telegram group history host is unavailable.");
+                    const result = await telegramBusFollowerClients.callApi("call", ["telegram.groupHistory", {
+                            chat_id: input.chatId, message_thread_id: input.threadId, params: input.params,
+                        }, { maxAttempts: 1, retrySafety: "non-idempotent" }], { assertAuthority });
+                    assertAuthority();
+                    return result;
+                },
+            },
             getActiveProfileName: configStore.getActiveProfileName,
             getProfileAccess: configControls.getProfileAccess,
         },

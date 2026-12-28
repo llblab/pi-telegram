@@ -534,7 +534,7 @@ export type TelegramBusEnvelope = ({
     result?: unknown;
     protocol?: TelegramBusProtocolIdentity;
     error?: {
-        code: "commit-unknown" | "request-id-collision" | "ledger-overloaded" | "incompatible-protocol" | "classic-only" | "stale-target" | "follower-api-not-allowed" | "workspace-binding-unavailable" | "download-failed";
+        code: "commit-unknown" | "shared-edit-rejected" | "request-id-collision" | "ledger-overloaded" | "incompatible-protocol" | "classic-only" | "stale-target" | "follower-api-not-allowed" | "workspace-binding-unavailable" | "download-failed";
         download?: TelegramBusDownloadFailure;
         method?: string;
         chatId?: number;

@@ -991,7 +991,7 @@ export function createTelegramConfigStore(options = {}) {
             setEffectiveConfig(nextConfig);
         },
         publishPairing: (profileName, tokenSha256, userId, withSource, assertPublication) => publishPairing(profileName, tokenSha256, userId, withSource, assertPublication).profiles?.[profileName]?.allowedUserId === userId,
-        withPairingAdmission: (profileName, tokenSha256, publish) => withPersistedProfile(profileName, tokenSha256, (_latest, profile) => publish(profile.allowedUserId === undefined, profile.allowedUserId)),
+        withPairingAdmission: (profileName, tokenSha256, publish) => withPersistedProfile(profileName, tokenSha256, (_latest, profile) => publish(profile.allowedUserId === undefined, profile.allowedUserId, profile.access)),
         observePairedOwner(profileName, tokenSha256, assertCurrent) {
             assertCurrent();
             return withPersistedProfile(profileName, tokenSha256, (latest, profile) => {

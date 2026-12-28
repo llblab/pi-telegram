@@ -238,6 +238,7 @@ export interface TelegramTransportWorkerBoot {
         sessionGeneration: number;
         bindingKey: string;
     };
+    groupInterest?: SharedArrayBuffer;
     agentDir: string;
     path: string;
     profile: string;

@@ -271,7 +271,7 @@ interface TelegramCommandsAndToolsBindingDeps {
     connectionIntent: NonNullable<Commands.TelegramBridgeCommandRegistrationDeps["connectionIntent"]>;
     connectThreadName?: Commands.TelegramBridgeCommandRegistrationDeps["connectThreadName"];
     groupHistory?: {
-        buffer: GroupHistory.TelegramGroupHistoryBuffer;
+        buffer: GroupHistory.TelegramGroupHistoryToolDeps["buffer"];
         getActiveProfileName: () => string | undefined;
         getProfileAccess?: () => Config.TelegramProfileAccessConfig | undefined;
     };

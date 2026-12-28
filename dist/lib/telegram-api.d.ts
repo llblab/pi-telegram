@@ -446,6 +446,8 @@ export type TelegramApiUiAuthorityOptions = ({
     assertAuthority?: never;
     assertLocalAuthority: NonNullable<TelegramApiCallOptions["assertAuthority"]>;
 }) & {
+    /** @internal Original group source, independent of visible reply-header deduplication. */
+    groupReplySourceId?: number;
     /** @internal Data from this original native edit only, never a publication or execution grant. */
     onNativeEditResult?: (result: unknown) => void;
 };
@@ -585,6 +587,8 @@ export declare function getTelegramApiErrorRequestTarget(error: unknown): {
     threadId: number;
 } | undefined;
 export declare function isTelegramStaleTargetHttpError(error: unknown): boolean;
+/** Reconstitute only a method-bound negative ACK from the guarded shared-host broker. */
+export declare function telegramSharedEditRejection(method: "editMessageText" | "editMessageMedia", message: string): Error;
 /** Only a parsed Telegram rejection of this method proves a request had no effect. */
 export declare function isTelegramApiRequestRejected(error: unknown, method: string): boolean;
 export declare function isTelegramMessageNotModifiedError(error: unknown): boolean;

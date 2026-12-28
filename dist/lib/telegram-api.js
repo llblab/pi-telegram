@@ -483,6 +483,10 @@ export function isTelegramStaleTargetHttpError(error) {
         return false;
     return /^Telegram API \w+ failed: HTTP 400: Bad Request: (message thread not found|thread not found|topic not found|topic deleted|topic closed|thread closed|forum topic closed|message thread closed|topic_id_invalid|topic_closed)$/i.test(error.message);
 }
+/** Reconstitute only a method-bound negative ACK from the guarded shared-host broker. */
+export function telegramSharedEditRejection(method, message) {
+    return new TelegramApiHttpError(message, undefined, undefined, method);
+}
 /** Only a parsed Telegram rejection of this method proves a request had no effect. */
 export function isTelegramApiRequestRejected(error, method) {
     if (error instanceof TelegramArtifactObserverError)

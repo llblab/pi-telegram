@@ -356,7 +356,9 @@ async function sendTelegramChunkSequence<TChunk, TReplyMarkup>(
   ) => Promise<TelegramSentMessage>,
   selectedMenu?: TelegramSelectedMenuOwnershipPublication,
 ): Promise<number | undefined> {
-  const authorityOptions = captureTelegramUiAuthorityOptions(options);
+  const captured = captureTelegramUiAuthorityOptions(options);
+  const authorityOptions = chatId < 0 && replyToMessageId !== undefined
+    ? { ...captured, groupReplySourceId: replyToMessageId } : captured;
   const target = options?.target && { ...options.target },
     assertAuthority = getTelegramUiAuthorityAssertion(authorityOptions),
     replyMarkup = options?.replyMarkup;

@@ -725,12 +725,14 @@ export function stripTelegramBusApiMetadata<T extends Record<string, unknown>>(
   body: T,
 ): T {
   if (
+    !("pi_telegram_group_source_id" in body) &&
     !(TELEGRAM_BUS_AGGREGATE_DELIVERY_FIELD in body) &&
     !(TELEGRAM_BUS_CROSS_TARGET_DELIVERY_FIELD in body)
   ) {
     return body;
   }
   const clean = { ...body };
+  delete clean.pi_telegram_group_source_id;
   delete clean[TELEGRAM_BUS_AGGREGATE_DELIVERY_FIELD];
   delete clean[TELEGRAM_BUS_CROSS_TARGET_DELIVERY_FIELD];
   return clean;
@@ -1227,6 +1229,7 @@ export type TelegramBusEnvelope = (
         | {
             code:
               | "commit-unknown"
+              | "shared-edit-rejected"
               | "request-id-collision"
               | "ledger-overloaded"
               | "incompatible-protocol"
@@ -4398,6 +4401,13 @@ function parseAckEnvelope(
           d.kind === "http" && keys === 3 && Number.isSafeInteger(d.status) && (d.status as number) >= 400 && (d.status as number) <= 599 ||
           (d.kind === "cloud-size" || d.kind === "invalid-id") && keys === 2)) return undefined;
       envelope.error = { code, download: d as TelegramBusDownloadFailure };
+      return envelope;
+    }
+    if (code === "shared-edit-rejected") {
+      const method = value.error.method;
+      if (value.ok || Object.hasOwn(value, "result") || Object.keys(value.error).length !== 2 ||
+          (method !== "editMessageText" && method !== "editMessageMedia")) return undefined;
+      envelope.error = { code, method };
       return envelope;
     }
     if (code === "classic-only") {

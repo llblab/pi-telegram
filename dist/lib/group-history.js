@@ -543,7 +543,7 @@ export function registerTelegramGroupHistoryTool(pi, deps) {
             if (!turn || turn.surface !== "group") {
                 throw new Error("telegram_group_history is only available during an active Telegram group turn.");
             }
-            const result = deps.buffer.query({
+            const result = await deps.buffer.query({
                 profileName: deps.getActiveProfileName(),
                 chatId: turn.chatId,
                 threadId: turn.target?.threadId,

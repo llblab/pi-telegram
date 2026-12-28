@@ -288,7 +288,7 @@ export interface TelegramConfigStore {
     /** Worker publication under the exact election. The synchronous source scope encloses the grant. */
     publishPairing: (profileName: string, tokenSha256: string, userId: number, withSource: (publish: () => void) => void, assertPublication: () => void) => boolean;
     /** Trusted synchronous publication only; caller acquires Workspace admission before this config transaction. */
-    withPairingAdmission: <T>(profileName: string, tokenSha256: string, publish: (preApprovalExcluded: boolean, owner: number | undefined) => T) => T;
+    withPairingAdmission: <T>(profileName: string, tokenSha256: string, publish: (preApprovalExcluded: boolean, owner: number | undefined, access?: TelegramProfileAccessConfig) => T) => T;
     /** Adopt the elected Worker's persisted grant after rechecking the captured host attempt. */
     observePairedOwner: (profileName: string, tokenSha256: string, assertCurrent: () => void) => number | undefined;
     /** Observe an existing exact owner and refresh an unpaired cache; never create an owner. Callback must be synchronous. */

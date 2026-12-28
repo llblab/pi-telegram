@@ -907,7 +907,7 @@ export interface TelegramConfigStore {
   withPairingAdmission: <T>(
     profileName: string,
     tokenSha256: string,
-    publish: (preApprovalExcluded: boolean, owner: number | undefined) => T,
+    publish: (preApprovalExcluded: boolean, owner: number | undefined, access?: TelegramProfileAccessConfig) => T,
   ) => T;
   /** Adopt the elected Worker's persisted grant after rechecking the captured host attempt. */
   observePairedOwner: (profileName: string, tokenSha256: string, assertCurrent: () => void) => number | undefined;
@@ -1550,7 +1550,7 @@ export function createTelegramConfigStore(
       withPersistedProfile(
         profileName,
         tokenSha256,
-        (_latest, profile) => publish(profile.allowedUserId === undefined, profile.allowedUserId),
+        (_latest, profile) => publish(profile.allowedUserId === undefined, profile.allowedUserId, profile.access),
       ),
     observePairedOwner(profileName, tokenSha256, assertCurrent) {
       assertCurrent();

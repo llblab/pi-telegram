@@ -407,7 +407,7 @@ async function connect(m: Modules, boot: Boot, client: Client, custody?: {
       signalWorker() {
         if (custody) return;
         const ids = inbox.read().entries.map(entry => entry.updateId);
-        const expected = classic ? [102, 105] : client === "peer" ? [102, 103, 118, 120] : [104, 109, 110, 111, 114, 116, 119];
+        const expected = classic ? [102, 105] : client === "peer" ? [102, 103, 118, 120] : hostAdmissionIds(profileName);
         assert.deepEqual(ids, expected.slice(0, ids.length));
         if (client === "peer" ? ids.length === 2 : ids.length === expected.length)
           publish(boot.dir, `${client}-admitted`, JSON.stringify({ at: now(), ids }));
@@ -611,7 +611,7 @@ async function runPeer(boot: Boot) {
           return;
         }
         const group = (id: number, groupId: number, text: string) => ({ update_id: id,
-          message: { ...message(id, text), chat: { id: groupId, type: "supergroup" } } });
+          message: { message_id: id, date: 1, from, text, chat: { id: groupId, type: "supergroup" } } });
         reply([
           { update_id: 104, message: message(104, "host") },
           group(105, -70, "background"), group(106, -71, "subscribed background"), group(107, -70, "/group"),
@@ -678,6 +678,12 @@ async function elect(dir: string, variant: Variant, profileName?: string) {
   return { m, lock, ctx, boot, getOwnerWrites: () => ownerWrites };
 }
 
+// Unknown interest retains both background messages. A scoped subscription retains
+// only its group. Neither the owner command nor mention may go to the peer.
+function hostAdmissionIds(profileName?: string) {
+  return [104, ...(profileName ? [105] : []), 106, 107, 109, 110, 111, 114, 116, 117, 119];
+}
+
 export async function witness(dir: string, variant: Variant, profileName?: string) {
   const { m, lock, ctx, boot, getOwnerWrites } = await elect(dir, variant, profileName);
   const { Locks } = m;
@@ -685,7 +691,14 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
   const directPoll = lock.capturePollingOwner({ get: () => ctx, getGeneration: () => 1, isCurrent: () => true });
   assert.ok(directPoll());
   const source = journal(m, boot);
-  if (profileName) source.appendBatch([], 101);
+  if (profileName) {
+    writeFileSync(join(dir, "telegram.json"), JSON.stringify({ activeProfile: profileName, profiles: {
+      [profileName]: { botToken: token, allowedUserId: chatId, access: {
+        groups: [-70, -71].map(id => ({ chatId: id, enabled: true })),
+      } },
+    } }), { mode: 0o600 });
+    source.appendBatch([], 101);
+  }
   const fixture = new URL(import.meta.url);
   const args = ["--experimental-strip-types"];
   const peer = spawn(process.execPath, [...args, fileURLToPath(fixture), "peer", JSON.stringify(boot)], { timeout: 30_000, stdio: ["ignore", "ignore", "inherit"] });
@@ -802,8 +815,8 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
       }
     } finally { blocker?.close(); }
     await until(() => existsSync(marker(dir, "host-admitted")) || undefined, "host follows the same authenticated path");
-    assert.deepEqual(host.inbox.read().entries.map(e => e.updateId), [104, 109, 110, 111, 114, 116, 119]);
-    const held = [...(profileName ? [105] : []), 106, 107, 108, 112, 113, 115, 117];
+    assert.deepEqual(host.inbox.read().entries.map(e => e.updateId), hostAdmissionIds(profileName));
+    const held = [108, 112, 113, 115];
     const retained = await until(() => {
       const snapshot = source.read();
       return snapshot.acceptedThroughUpdateId === 120 && snapshot.entries.map(entry => entry.updateId).join() === held.join() ? snapshot : undefined;

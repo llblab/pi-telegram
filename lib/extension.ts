@@ -17,7 +17,7 @@ import * as Commands from "./commands.ts";
 import * as Config from "./config.ts";
 import * as Delivery from "./delivery.ts";
 import * as GenerativeApps from "./generative-apps.ts";
-import * as GroupHistory from "./group-history.ts";
+import type * as GroupHistory from "./group-history.ts";
 import * as Inbound from "./inbound.ts";
 import * as Journal from "./journal.ts";
 import * as Lifecycle from "./lifecycle.ts";
@@ -121,10 +121,8 @@ export default function (
     });
   const runtimeEvents = runtimeDiagnostics.events;
   const recordRuntimeEvent = runtimeDiagnostics.recordRuntimeEvent;
-  const groupHistoryBuffer = GroupHistory.createTelegramGroupHistoryBuffer();
   const configStore = Config.createTelegramConfigStore({
     recordRuntimeEvent,
-    onAccessChanged: groupHistoryBuffer.reconcile,
   });
   const busProcessRuntime = Bus.createCurrentTelegramBusProcessRuntime({
     getActiveProfileName: configStore.getActiveProfileName,
@@ -2404,7 +2402,6 @@ export default function (
           stopAll() {
             guestPlaceholderRuntime.stopAll();
             groupPlaceholderRuntime.stopAll();
-            groupHistoryBuffer.clearAll();
           },
         },
         prepareThreadPreservationOnQuit,
@@ -2539,7 +2536,6 @@ export default function (
       return telegramBusFollowerRegistrationState.getThreadName() ?? "current Telegram thread";
     },
     async onTransportChanged() {
-      groupHistoryBuffer.clearAll();
       groupPlaceholderRuntime.stopAll();
       await deliveryLifecycleRuntime.onTransportChanged();
       activityVerbosityRuntime.reset();
@@ -2551,7 +2547,17 @@ export default function (
     connectionIntent,
     connectThreadName: connectThreadNameRuntime,
     groupHistory: {
-      buffer: groupHistoryBuffer,
+      buffer: {
+        async query(input) {
+          const assertAuthority = telegramBusFollowerClients.captureApiAuthority("registration");
+          if (!assertAuthority) throw new Error("Telegram group history host is unavailable.");
+          const result = await telegramBusFollowerClients.callApi("call", ["telegram.groupHistory", {
+            chat_id: input.chatId, message_thread_id: input.threadId, params: input.params,
+          }, { maxAttempts: 1, retrySafety: "non-idempotent" }], { assertAuthority });
+          assertAuthority();
+          return result as GroupHistory.TelegramGroupHistoryQueryResult;
+        },
+      },
       getActiveProfileName: configStore.getActiveProfileName,
       getProfileAccess: configControls.getProfileAccess,
     },
