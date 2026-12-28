@@ -729,7 +729,7 @@ export interface TelegramTopicTargetStore {
   observeWorkspaceSnapshot: <T>(observe: () => T) => T;
   /** Same read-only frame, yielding only before State entry while the scope and caller remain current. */
   observeBoundedWorkspaceSnapshot: (observe: () => void, isCurrent: () => boolean) => void | Promise<void>;
-  isClassicPollingWorkspaceClear: (restore: TelegramWorkspaceRestore) => boolean;
+  isClassicPollingWorkspaceClear: (restore: TelegramWorkspaceRestore, stateLoan?: TelegramRuntimeStateTransaction) => boolean;
   /** Optional caller fence supplements, never replaces, captured publication authority. */
   persist: (isCurrent?: () => boolean) => Promise<void>;
   commitWorkspaceDisplayTitle: (binding: TelegramWorkspaceThreadBinding, title: string, isCurrent: () => boolean) => Promise<boolean>;
@@ -5230,12 +5230,12 @@ export function createTelegramTopicTargetStore(
       if (!inherited) workspaceFrame = undefined;
     }
   };
-  const observeWorkspaceSnapshot = <T>(observe: () => T): T => {
+  const observeWorkspaceSnapshot = <T>(observe: () => T, stateLoan?: TelegramRuntimeStateTransaction): T => {
     const path = getPath(), profile = activeProfile();
     const sample = () => sampleWorkspaceObservation(path, profile, observe);
     // Retain the original reader and its revision history; only physical observation is serialized.
     return workspaceIO && !workspaceFrame
-      ? (consolidated?.stateTransaction ?? withTelegramRuntimeStateTransaction)(path, sample, TELEGRAM_TRY_FILE_TRANSACTION)
+      ? (stateLoan ?? consolidated?.stateTransaction ?? withTelegramRuntimeStateTransaction)(path, sample, TELEGRAM_TRY_FILE_TRANSACTION)
       : sample();
   };
   const readWorkspaceReadOnlyOnce = (
@@ -6820,7 +6820,7 @@ export function createTelegramTopicTargetStore(
         return undefined;
       }
     },
-    isClassicPollingWorkspaceClear(restore) {
+    isClassicPollingWorkspaceClear(restore, stateLoan) {
       // Scope/revision validation and cold claims must describe the same physical snapshot.
       return observeWorkspaceSnapshot(() => {
         if (restore.listLiveRebindings().length) return false;
@@ -6829,7 +6829,7 @@ export function createTelegramTopicTargetStore(
           !file.workspaceBindings?.length && !file.workspaceRetirements?.length &&
           !file.pendingProvisions?.length && !file.pendingCleanups?.length &&
           !file.reservations?.length && !file.sessionReplacement && !file.workspaceRestore?.temporaryThreads?.length;
-      });
+      }, stateLoan);
     },
     getWorkspaceReaderRequirements() {
       const file = readWorkspaceReadOnlyProjection();

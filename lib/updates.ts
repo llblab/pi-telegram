@@ -8331,9 +8331,14 @@ export function createTelegramUnifiedRecipientBinding(input: {
         return result;
       },
       removeCompleted: complete,
-      markExecutionFailure() {
-        // Never release a running acquisition back to the transport on an uncertain Pi outcome.
-        throw new Error("Telegram execution failure retained with its running acquisition.");
+      markExecutionFailure(failure) {
+        const proof = sourcesFor([failure.updateId])[0]!;
+        const result = view.failRunning({ ...proof, owner, recipientBindingKey, failure, isCurrent });
+        if (result.kind !== "recorded") throw new Error("Telegram running failure disposition refused.");
+        const { inputClaim, ...entry } = result.entry;
+        if (inputClaim) running.set(entry.updateId, { ...proof, expectedClaim: structuredClone(inputClaim) });
+        else running.delete(entry.updateId);
+        return { entry: { ...entry, update: proof.expectedClaim.executionUpdate! } };
       },
     },
   };

@@ -1236,6 +1236,13 @@ type ForwardingDisposition = {
     kind: "retry-wait";
     entry: TelegramUpdateJournalEntry;
 };
+type RunningFailureDisposition = {
+    kind: "refused";
+    reason: "unsupported-version" | "missing-source" | "conflict";
+} | {
+    kind: "recorded";
+    entry: TelegramUpdateJournalEntry;
+};
 type QueuedInputDisposition = {
     kind: "refused";
     reason: "unsupported-version" | "missing-source" | "conflict";
@@ -1249,6 +1256,12 @@ export interface TelegramUnifiedInputJournalView {
     readonly journalBindingKey: string;
     readSnapshot(): TelegramUnifiedInputJournalCandidate;
     readLowCursorStop(): TelegramUpdateJournalLowCursorStop | undefined;
+    failRunning(input: TelegramUpdateJournalInputQueueGroupSource & {
+        owner: TelegramUpdateJournalQueueOwnerIdentity;
+        recipientBindingKey: string;
+        failure: TelegramUpdateJournalFailureInput;
+        isCurrent: () => boolean;
+    }): RunningFailureDisposition;
     completeRunningGroup(input: {
         sources: readonly TelegramUpdateJournalInputQueueGroupSource[];
         owner: TelegramUpdateJournalQueueOwnerIdentity;
@@ -1261,9 +1274,12 @@ export interface TelegramUnifiedInputJournalView {
         operation: "verify" | "complete";
         isCurrent: () => boolean;
     }): QueuedInputDisposition;
+    recordLowCursorStop: TelegramUpdateJournalStore["recordLowCursorStop"];
+    assertBootstrap(cursor: number | undefined): void;
+    bootstrap(cursor: number | undefined, isCurrent: () => boolean): void;
     appendPollingBatch(input: {
         updates: readonly TelegramUpdateJournalInput[];
-        expectedCursor: number;
+        expectedCursor: number | undefined;
         cursor: number;
         evidence: readonly TelegramUpdateJournalEntryDigest[];
         isCurrent: () => boolean;
@@ -1285,6 +1301,7 @@ export interface TelegramUnifiedInputJournalView {
     }): ForwardingDisposition;
     acquireForwarded(input: ForwardedInputAcquisition): ForwardedInputResult;
     beginForwarded(input: Pick<ForwardedInputAcquisition, "owner" | "recipientBindingKey" | "isCurrent"> & {
+        recoverDeadOwner?: boolean;
         ready: readonly TelegramUpdateJournalEntry[];
     }): ForwardedInputBeginResult;
     acquireInput(input: TelegramUnifiedInputJournalAcquisitionInput): TelegramUpdateJournalInputAcquisitionResult;
@@ -1292,6 +1309,8 @@ export interface TelegramUnifiedInputJournalView {
     queueInputGroup(input: TelegramUnifiedInputJournalQueueGroupInput): TelegramUpdateJournalInputQueueGroupResult;
     completeInput(input: TelegramUnifiedInputJournalCompletionInput): TelegramUpdateJournalInputCompletionResult;
 }
+/** Elected polling startup only. Recipients never initialize, convert or repair their source. */
+export declare function prepareTelegramUnifiedPollingSource(options: TelegramUnifiedInputJournalViewOptions, isCurrent: () => boolean): TelegramUnifiedInputJournalView;
 /** Explicit 0.75.0 unified input view; strict pre-existing family only, no raw mutation surface. */
 export declare function createTelegramUnifiedInputJournalView(options: TelegramUnifiedInputJournalViewOptions): TelegramUnifiedInputJournalView;
 export declare function createTelegramUpdateJournalStore(options: TelegramUpdateJournalStoreOptions): TelegramUpdateJournalStore;

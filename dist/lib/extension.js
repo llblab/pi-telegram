@@ -1546,7 +1546,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
             },
             async prepareBinding(binding) {
                 if (classicInput)
-                    return;
+                    return classicInput.recover(() => binding.hasAuthority?.() === true);
                 await telegramJournalBindingRuntime.prepareActiveFollowerSuccession(function () {
                     return binding.hasAuthority?.() === true;
                 });

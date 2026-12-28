@@ -42,7 +42,7 @@ import { createTelegramGroupHistoryBatchFilter, createTelegramGroupHistoryBuffer
 import { createTelegramConfigControls, createTelegramConfigStore, evaluateTelegramSenderAccess, normalizeTelegramChannelTarget, resolveTelegramThreadDisplayMode, setTelegramThreadDisplayMode, type TelegramConfigStore, type TelegramThreadDisplayMode } from "./config.ts";
 import {
   createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector,
-  TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, createTelegramUnifiedInputJournalView, telegramJournalSourceAccess,
+  TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess,
   createTelegramUpdateJournalBotIdentity,
   createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection,
   canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest,
@@ -658,6 +658,16 @@ export function createTelegramElectedWorkerConnectionRuntime<
   const registerFollower = async (ctx: TContext, owner: TelegramLockEntry,
     options?: TelegramFollowerRegistrationOptions) => {
     const readiness = options?.readiness;
+    // The local reader may already have observed history the elected Worker never saw.
+    options?.assertAuthority?.();
+    try {
+      await deps.threadStore.refresh?.();
+    } catch (error) {
+      try { deps.recordRuntimeEvent("bus", error, { phase: "follower-readiness-refresh-refused", source: "local" }); }
+      catch { /* Preserve the original refusal. */ }
+      throw error;
+    }
+    options?.assertAuthority?.();
     const registered = await deps.registration.registerWithLeader(ctx, owner, {
       ...(options?.recoverConnection ? { recoverConnection: true } : {}),
       ...(options?.assertAuthority ? { assertAuthority: options.assertAuthority } : {}),
@@ -1133,6 +1143,7 @@ export async function runTelegramTransportWorker(
     },
   });
   let source: ReturnType<typeof resolveSource>, threaded: boolean | undefined;
+  let issuanceLoan: typeof withTelegramRuntimeStateTransaction | undefined;
   const api = createDefaultTelegramBridgeApiRuntime({
     getBotToken: () => botToken, getBotScope: () => botUsername ?? (botId === undefined ? undefined : String(botId)),
     isThreadedMode: () => threaded === true, tempDir: resolveTelegramAttachmentsDir(agentDir), recordRuntimeEvent,
@@ -1141,7 +1152,12 @@ export async function runTelegramTransportWorker(
     requestAuthority: {
       assertAuthority: authority.assertCurrent, withRequestIssuance: authority.withRequestIssuance,
       runStateIssuance: (issue, signal) => runTelegramRuntimeStatePhase(
-        withTelegramRuntimeStateTransaction, path, issue, () => !signal?.aborted && authority.isCurrent()),
+        withTelegramRuntimeStateTransaction, path, loan => {
+          // The final empty-probe clearance runs inside native issuance. Reuse its
+          // synchronous State loan instead of trying to acquire the same mutex twice.
+          issuanceLoan = loan;
+          try { issue(loan); } finally { issuanceLoan = undefined; }
+        }, () => !signal?.aborted && authority.isCurrent()),
     },
   });
   const { call: callApi } = api;
@@ -1299,14 +1315,16 @@ export async function runTelegramTransportWorker(
     const type = (update.message ?? update.edited_message)?.chat?.type;
     return type === "group" || type === "supergroup";
   }) ? filterGroups(updates) : updates;
-  const unified = boot.classicInputVersion === undefined ? undefined : createTelegramUnifiedInputJournalView({
-    version: boot.classicInputVersion, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
+  const selectedVersion = boot.classicInputVersion;
+  const unified = selectedVersion === undefined ? undefined : await runTelegramJournalStatePhase(
+    authority.withOwnedTransport, authority.isCurrent, () => prepareTelegramUnifiedPollingSource({
+    version: selectedVersion, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
     sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
     withWriterAdmission(operation) { authority.assertCurrent(); return operation(); },
     filterEphemeralUpdates: updates => filterEphemeralUpdates(updates as readonly (TelegramUpdate & Record<string, unknown>)[]),
-  });
-  if (unified && (unified.journalBindingKey !== source.recoveryKey || unified.readSnapshot().acceptedThroughUpdateId === undefined))
-    throw new Error("Classic Worker requires an initialized polling source.");
+  }, authority.isCurrent));
+  if (unified && unified.journalBindingKey !== source.recoveryKey)
+    throw new Error("Classic Worker polling source changed.");
   const readInbox = unified ? unified.readSnapshot : journal.read;
   const forward = createTelegramBusForeignOwnedUpdateForwarder<undefined, TelegramMessageReactionUpdated,
     TelegramCallbackQuery, TelegramUpdateMessage & { pi_telegram_source_update_id: number }>({
@@ -2170,7 +2188,7 @@ export async function runTelegramTransportWorker(
         runtimeKey, recoveryKey, current,
         clearanceRevision() {
           const restore = workspaceRestoreStore();
-          if (!current() || !restore || !topicTargetStore.isClassicPollingWorkspaceClear(restore)) return undefined;
+          if (!current() || !restore || !topicTargetStore.isClassicPollingWorkspaceClear(restore, issuanceLoan)) return undefined;
           if (!isTelegramThreadCleanupJournalNamespaceClear(prepareTelegramThreadCleanupInspection({
             directory: resolveTelegramTempDir(agentDir), profile, botIdentity, pollingPath: journalPath,
             requiredJournalBindingKeys: [recoveryKey],
@@ -2255,11 +2273,18 @@ export async function runTelegramTransportWorker(
     journal: {
       capturePollingAppend: current => unified ? {
         current: () => current() && authority.isCurrent(),
-        assertBootstrap() { throw new Error("Unified Classic polling cannot bootstrap an absent cursor."); },
-        async bootstrap() { throw new Error("Unified Classic polling cannot bootstrap an absent cursor."); },
+        assertBootstrap(cursor) {
+          if (!current()) throw new Error("Classic bootstrap generation changed.");
+          authority.assertCurrent();
+          unified.assertBootstrap(cursor);
+        },
+        async bootstrap(cursor) {
+          const active = () => current() && authority.isCurrent();
+          await journalPhase(cursor ?? 0, active, () => unified.bootstrap(cursor, active));
+        },
         async append(updates, polling) {
           const { expectedCursor, cursor, evidence, cutover } = polling;
-          if (expectedCursor === undefined || !evidence || cutover) throw new Error("Classic polling cursor proof is unavailable.");
+          if (!evidence || cutover) throw new Error("Classic polling cursor proof is unavailable.");
           const isCurrent = () => current() && authority.isCurrent();
           const result = await journalPhase(cursor, isCurrent, () => unified.appendPollingBatch({
             updates, expectedCursor, cursor, evidence, isCurrent,
@@ -2283,8 +2308,8 @@ export async function runTelegramTransportWorker(
       getAcceptedThroughUpdateId: () => observeSource(unified ? () => unified.readSnapshot().acceptedThroughUpdateId : journal.readPollingCursor),
       readLowCursorStop: () => observeSource(unified ? unified.readLowCursorStop : journal.readLowCursorStop),
       recordLowCursorStop: evidence => observeSource(() => {
-        if (unified) throw new Error("Unified polling stopped before a cursor discontinuity.");
-        return journal.recordLowCursorStop({ ...evidence, isCurrent: () => authority.isCurrent() && evidence.isCurrent() });
+        const input = { ...evidence, isCurrent: () => authority.isCurrent() && evidence.isCurrent() };
+        return unified ? authority.withOwnedTransport(() => unified.recordLowCursorStop(input)) : journal.recordLowCursorStop(input);
       }),
       getEntryCount: () => observeSource(() => readInbox().entries.length),
       getBootstrapEntryCount: () => observeSource(() => readInbox().entries.length),

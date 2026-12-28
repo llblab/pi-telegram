@@ -70,6 +70,7 @@ import { createTelegramJournalSourceSerialization, discardRetiredTelegramSession
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_COUNT,
   createTelegramUpdateJournalStore,
   createTelegramUnifiedInputJournalView,
+  prepareTelegramUnifiedPollingSource,
   getTelegramUpdateJournalAdmissionScopes,
   TelegramUpdateJournalError,
   type TelegramJournaledUpdate,
@@ -529,6 +530,101 @@ test("Unified 0.75.0 candidate codec reads combined snapshot/segments while acti
       assert.deepEqual(await readFile(segmentPath), content, label);
     }
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Unified polling startup preserves the predecessor window, refuses occupied families and fences bootstrap", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    let current = true, interrupt = false;
+    const prepare = () => prepareTelegramUnifiedPollingSource({
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } },
+      withSourceSerialization, withWriterAdmission: operation => operation(),
+      onPublicationBoundary(phase) { if (interrupt && phase === "after-write-before-rename") current = false; },
+    }, () => current);
+    const store = createStore(path);
+    store.appendBatch([{ update_id: 10 }], 10);
+    const occupied = await readFile(path);
+    assert.throws(prepare, { code: "conflict" });
+    assert.deepEqual(await readFile(path), occupied);
+    store.removeCompleted([10]);
+    const window = [{ updateId: 11, sourceSha256: "a".repeat(64) }];
+    store.appendBatch([], 11, undefined, window);
+    interrupt = true;
+    assert.throws(prepare, { code: "conflict" });
+    assert.equal(store.readPollingCursor(), 11);
+    current = true; interrupt = false;
+    const converted = prepare().readSnapshot();
+    assert.deepEqual([converted.acceptedThroughUpdateId, converted.pollingBatch, converted.entries], [11, window, []]);
+    assert.deepEqual(prepare().readSnapshot(), converted);
+    for (const variant of [{ version: "0.76.0" }, { profile: "foreign" }]) {
+      const bytes = JSON.stringify({ ...converted, ...variant });
+      await writeFile(path, bytes);
+      assert.throws(prepare);
+      assert.equal(await readFile(path, "utf8"), bytes);
+    }
+    await rm(path);
+    assert.deepEqual(await readdir(`${path}.segments`), []);
+    await fs.promises.rmdir(`${path}.segments`);
+    const fresh = prepare();
+    fresh.assertBootstrap(undefined);
+    const pristine = await readFile(path, "utf8");
+    await writeFile(path, JSON.stringify({ ...JSON.parse(pristine), revision: 1 }));
+    assert.throws(() => fresh.readSnapshot(), { code: "pairing-evidence" });
+    await writeFile(path, pristine);
+    fresh.bootstrap(undefined, () => true);
+    assert.throws(() => fresh.bootstrap(55, () => false), { code: "conflict" });
+    fresh.bootstrap(55, () => true);
+    assert.throws(() => fresh.bootstrap(56, () => true), { code: "conflict" });
+    prepare().assertBootstrap(55);
+    const stop = { savedCursor: 55, first: 3, last: 4, count: 2 };
+    fresh.recordLowCursorStop({ ...stop, isCurrent: () => true });
+    assert.deepEqual(prepare().readLowCursorStop(), stop);
+    assert.throws(() => fresh.assertBootstrap(55), { code: "conflict" });
+  });
+});
+
+test("Unified startup recovers only exact unbegun ownership and fences failed attempts", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const departed = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(departed.status, 0);
+    const owner = { ...queueOwnerIdentity, processId: departed.pid, processBirthId: "departed" };
+    const pending = { updateId: 42, update: { update_id: 42 }, preApprovalExcluded: false, admittedAtMs: 1, state: "pending" };
+    await writeFile(path, JSON.stringify({ version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, profile: "work",
+      botIdentity: identity, acceptedThroughUpdateId: 42, entries: [pending] }), { mode: 0o600 });
+    const view = createTelegramUnifiedInputJournalView({
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: { maxFiles: 16, maxBytes: 100_000, maxEntries: 32, maxWork: 1000 } },
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite")),
+      withWriterAdmission: operation => operation(),
+    });
+    const recipientBindingKey = "same-session", executionUpdate = { update_id: 42, message: { text: "projection" } };
+    const acquired = view.acquireInput({ expectedSource: createTelegramUpdateJournalEntryDigest(view.readSnapshot().entries[0]!),
+      owner, recipientBindingKey, executionUpdate, nowMs: 2 });
+    assert.ok(acquired.kind === "acquired");
+    const resume = { owner: queueOwnerIdentity, recipientBindingKey, ready: [acquired.entry], isCurrent: () => true, recoverDeadOwner: true };
+    assert.equal(view.beginForwarded({ ...resume, recipientBindingKey: "foreign" }).kind, "refused");
+    const begun = view.beginForwarded(resume);
+    assert.ok(begun.kind === "begun");
+    assert.equal(view.beginForwarded(resume).kind, "refused");
+    const proof = begun.sources[0]!;
+    const failure = { updateId: 42, failureClass: "temporary", summary: "retry", disposition: "retry-wait" as const,
+      expectedAttemptCount: 0, failedAtMs: 4, nextRetryAtMs: 5 };
+    const result = view.failRunning({ ...resume, ...proof, failure });
+    assert.ok(result.kind === "recorded");
+    const row = view.readSnapshot().entries[0]!;
+    assert.deepEqual([row.state, row.update, row.inputClaim?.executionUpdate], ["retry-wait", pending.update, executionUpdate]);
+    assert.equal(view.completeInput({ ...resume, ...proof, executionUpdate }).kind, "refused");
+    assert.equal(view.beginForwarded({ ...resume, ready: [row] }).kind, "refused");
+    const terminal = view.failRunning({ ...resume, ...proof, expectedClaim: row.inputClaim!, failure: {
+      ...failure, expectedAttemptCount: 1, disposition: "failed", nextRetryAtMs: undefined, terminalReason: "name-dialog:commit-unknown",
+    } });
+    assert.ok(terminal.kind === "recorded");
+    const stopped = view.readSnapshot().entries[0]!;
+    assert.deepEqual([stopped.state, stopped.failure?.attemptCount, stopped.inputClaim], ["failed", 2, undefined]);
+  });
 });
 
 test("Unified 0.75.0 view durably acquires one claim under strict rooted guard and refuses competitors unchanged", async () => {
@@ -6466,6 +6562,33 @@ test("Update journal deletes and resets an uncertain orphaned segment history", 
     await assert.rejects(() => stat(`${path}.segments`), /ENOENT/u);
     assert.equal(existsSync(join(dir, "recovery")), false, "No recovery quarantine is created");
     assert.deepEqual(store.appendBatch([{ update_id: 2 }]).addedUpdateIds, [2]);
+  });
+});
+
+test("Unsegmented torn v1 snapshots reset once only under exact writable identity", async () => {
+  for (const directory of [false, true]) await withJournalTempDir(async ({ path, dir }) => {
+    const events: string[] = [];
+    const store = createStore(path, { onRecovery: event => events.push(event.kind) });
+    store.appendBatch([{ update_id: 10, message: { text: "torn" } }], 10);
+    const original = await readFile(path, "utf8");
+    if (directory) await mkdir(`${path}.segments`, { recursive: true });
+    const torn = original.slice(0, original.indexOf("torn") + 2);
+    for (const bytes of [torn.replace('"work"', '"other"'), torn.replace('"version": 1', '"version": "0.76.0"'),
+      torn.replace(identity.tokenSha256, "f".repeat(64)), "{"]) {
+      await writeFile(path, bytes);
+      assert.throws(() => store.read());
+      assert.equal(await readFile(path, "utf8"), bytes);
+    }
+    const stage = join(dir, stagedJournalName);
+    await writeFile(stage, "untouched");
+    await writeFile(path, torn);
+    assert.throws(() => readTelegramUpdateJournalSource({ path, directory: dir, profile: "work", botIdentity: identity, version: 1,
+      limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } }));
+    assert.equal(await readFile(path, "utf8"), torn);
+    assert.deepEqual(store.read().entries, []);
+    assert.equal(store.readPollingCursor(), undefined);
+    assert.deepEqual(events, ["reset"]);
+    assert.equal(await readFile(stage, "utf8"), "untouched");
   });
 });
 

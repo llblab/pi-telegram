@@ -1831,7 +1831,7 @@ export default function (
         return !!ctx && captureAppendAuthority(ctx, generation, {})?.() === true;
       },
       async prepareBinding(binding) {
-        if (classicInput) return;
+        if (classicInput) return classicInput.recover(() => binding.hasAuthority?.() === true);
         await telegramJournalBindingRuntime.prepareActiveFollowerSuccession(
           function () {
             return binding.hasAuthority?.() === true;

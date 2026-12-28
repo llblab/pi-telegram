@@ -3129,12 +3129,12 @@ export function createTelegramTopicTargetStore(options) {
                 workspaceFrame = undefined;
         }
     };
-    const observeWorkspaceSnapshot = (observe) => {
+    const observeWorkspaceSnapshot = (observe, stateLoan) => {
         const path = getPath(), profile = activeProfile();
         const sample = () => sampleWorkspaceObservation(path, profile, observe);
         // Retain the original reader and its revision history; only physical observation is serialized.
         return workspaceIO && !workspaceFrame
-            ? (consolidated?.stateTransaction ?? withTelegramRuntimeStateTransaction)(path, sample, TELEGRAM_TRY_FILE_TRANSACTION)
+            ? (stateLoan ?? consolidated?.stateTransaction ?? withTelegramRuntimeStateTransaction)(path, sample, TELEGRAM_TRY_FILE_TRANSACTION)
             : sample();
     };
     const readWorkspaceReadOnlyOnce = (path) => parseTopicTargetFile(readStoreSnapshot(path, false) ?? { version: 1, records: [] });
@@ -4450,7 +4450,7 @@ export function createTelegramTopicTargetStore(options) {
                 return undefined;
             }
         },
-        isClassicPollingWorkspaceClear(restore) {
+        isClassicPollingWorkspaceClear(restore, stateLoan) {
             // Scope/revision validation and cold claims must describe the same physical snapshot.
             return observeWorkspaceSnapshot(() => {
                 if (restore.listLiveRebindings().length)
@@ -4460,7 +4460,7 @@ export function createTelegramTopicTargetStore(options) {
                     !file.workspaceBindings?.length && !file.workspaceRetirements?.length &&
                     !file.pendingProvisions?.length && !file.pendingCleanups?.length &&
                     !file.reservations?.length && !file.sessionReplacement && !file.workspaceRestore?.temporaryThreads?.length;
-            });
+            }, stateLoan);
         },
         getWorkspaceReaderRequirements() {
             const file = readWorkspaceReadOnlyProjection();

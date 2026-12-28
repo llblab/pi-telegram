@@ -791,6 +791,7 @@ export declare function createTelegramClassicInputRuntime<TContext>(deps: {
     getJournal: () => WorkerInputSource["journal"];
 }): {
     prepare(registeredOwner: TelegramLockEntry, recipientBindingKey: string): void;
+    recover(current: () => boolean): Promise<void>;
     resolveBinding: () => import("./updates.ts").TelegramUpdateAdmissionLifecycleJournalBinding | undefined;
     admission: {
         admit(envelope: ({

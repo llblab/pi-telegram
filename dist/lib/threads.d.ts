@@ -513,7 +513,7 @@ export interface TelegramTopicTargetStore {
     observeWorkspaceSnapshot: <T>(observe: () => T) => T;
     /** Same read-only frame, yielding only before State entry while the scope and caller remain current. */
     observeBoundedWorkspaceSnapshot: (observe: () => void, isCurrent: () => boolean) => void | Promise<void>;
-    isClassicPollingWorkspaceClear: (restore: TelegramWorkspaceRestore) => boolean;
+    isClassicPollingWorkspaceClear: (restore: TelegramWorkspaceRestore, stateLoan?: TelegramRuntimeStateTransaction) => boolean;
     /** Optional caller fence supplements, never replaces, captured publication authority. */
     persist: (isCurrent?: () => boolean) => Promise<void>;
     commitWorkspaceDisplayTitle: (binding: TelegramWorkspaceThreadBinding, title: string, isCurrent: () => boolean) => Promise<boolean>;

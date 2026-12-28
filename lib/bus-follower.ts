@@ -5256,7 +5256,8 @@ export function createTelegramClassicInputRuntime<TContext>(deps: {
   getJournal: () => WorkerInputSource["journal"];
 }) {
   let active: { binding: ReturnType<typeof createTelegramUnifiedRecipientBinding>;
-    admission: TelegramBusFollowerDurableAdmissionPort<TContext> } | undefined;
+    admission: TelegramBusFollowerDurableAdmissionPort<TContext>;
+    recover: (current: () => boolean) => Promise<void> } | undefined;
   return {
     prepare(registeredOwner: TelegramLockEntry, recipientBindingKey: string) {
       const owner = deps.getOwner();
@@ -5279,7 +5280,25 @@ export function createTelegramClassicInputRuntime<TContext>(deps: {
           if (!begun) throw new Error("Classic input execution was not acquired.");
         },
       });
-      active = { binding, admission };
+      active = { binding, admission, async recover(current) {
+        const isCurrent = () => active?.binding === binding && current() && isDeepStrictEqual(owner, deps.getOwner());
+        for (const row of view.readSnapshot().entries) {
+          const claim = row.inputClaim;
+          if (claim?.phase !== "ready" || claim.recipientBindingKey !== recipientBindingKey || !claim.executionUpdate) continue;
+          // Classic ordinary delivery is scalar. Grouped reroutes need their own whole-set proof.
+          const message = claim.executionUpdate.message;
+          if (message && typeof message === "object" && TELEGRAM_FOLLOWER_ALBUM_FIELD in message) continue;
+          const same = claim.owner.instanceId === owner.instanceId && claim.owner.processId === owner.processId &&
+            claim.owner.processBirthId === owner.processBirthId && claim.owner.sessionGeneration === owner.sessionGeneration;
+          const result = await runTelegramJournalStatePhase(authority.acquire, isCurrent, () =>
+            view.beginForwarded({ ready: [row], recipientBindingKey, owner, isCurrent, recoverDeadOwner: !same }));
+          if (result.kind === "begun") binding.journal.acceptRunning!(result.sources);
+        }
+      } };
+    },
+    async recover(current: () => boolean) {
+      if (!active) throw new Error("Classic input is not prepared.");
+      await active.recover(current);
     },
     resolveBinding: () => active?.binding,
     admission: {
