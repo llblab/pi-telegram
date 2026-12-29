@@ -228,7 +228,9 @@ test("Only a connected default session carries a local new switch to its exact d
   for (const connected of [false, true]) for (const match of [false, true]) {
     const store: TelegramConnectionHandoffStore = {};
     const source = createTelegramConnectionIntentRuntime({ store });
-    source.suspend({ ...shutdown, reason: "new", connected, sourceSessionId: "source" });
+    source.suspend({ ...shutdown, reason: "new", connected, source: {
+      sessionId: "source", instanceId: "old", target: { chatId: 7, threadId: 42 }, slot: "A",
+    } });
     const successor = createTelegramConnectionIntentRuntime({ store });
     const next = { ...resume, reason: "new", sessionFile: match ? resume.sessionFile : "/other" };
     assert.equal(!!successor.resume(next), connected && match);
@@ -542,6 +544,58 @@ test("Session replacement connection claims before queue startup and replaces or
         `${reason}:${resumeIntent}`,
       );
     }
+  }
+});
+
+test("Local new startup refuses a mismatched destination or lost predecessor without automatic fallback", async () => {
+  for (const fault of ["none", "peer", "file", "cwd", "same-session", "expired", "missing", "instance", "target",
+    "slot", "profile", "epoch-lost", "host-replaced", "during-load", "during-delivery"] as const) {
+    const store: TelegramConnectionHandoffStore = {};
+    const source = { sessionId: "old", instanceId: "old-instance", target: { chatId: 7, threadId: 42 }, slot: "A" };
+    createTelegramConnectionIntentRuntime({ store }).suspend({ ...shutdown, connected: true, reason: "new", source });
+    const handoff = { ...source, pid: process.pid, createdAtMs: fault === "expired" ? 0 : Date.now(),
+      recipient: { sessionId: "old", originSessionId: "old", parent: "parent" },
+      ...(fault === "instance" && { instanceId: "other" }), ...(fault === "profile" && { profileName: "work" }),
+      ...(fault === "target" && { target: { chatId: 7, threadId: 43 } }), ...(fault === "slot" && { slot: "B" }) };
+    const replace = () => BusFollower.setTelegramFollowerSessionHandoff({ ...handoff, instanceId: "newer" });
+    BusFollower.setTelegramFollowerSessionHandoff(fault === "missing" ? undefined : handoff);
+    const contexts = createTelegramSessionContextStore<ExtensionContext>();
+    const ctx = { cwd: fault === "cwd" ? "/elsewhere" : "/repo", sessionManager: {
+      getSessionId: () => fault === "same-session" ? "old" : "new",
+      getSessionFile: () => fault === "file" ? "/other" : resume.sessionFile,
+    }, ui: { notify() {} } } as unknown as ExtensionContext;
+    const effects: string[] = [];
+    const lock = { instanceId: fault === "host-replaced" || fault === "peer" ? "other" : source.instanceId,
+      pid: fault === "peer" ? process.pid + 1 : process.pid, leaderEpoch: "observed" };
+    const connection = createTelegramConnectionLifecycle({
+      intent: createTelegramConnectionIntentRuntime({ store }), getGeneration: contexts.getGeneration, isCurrent: contexts.isCurrent,
+      getProfileName: () => undefined, isConnected: () => false, activateProfile: () => true,
+      getLeaderState: () => fault === "epoch-lost" ? { kind: "inactive" } : { kind: fault === "peer" ? "active-elsewhere" : "active-here", lock },
+      async start(_ctx, assertAuthority, owner) {
+        assertAuthority(); assert.deepEqual(owner, lock); effects.push("start"); return { ok: true };
+      },
+      recordError() { effects.push("error"); },
+    });
+    const runtime = createTelegramBridgeSessionLifecycleAssembly({
+      contextStore: contexts,
+      queue: { getCurrentModel: () => undefined, async loadConfig() { if (fault === "during-load") replace(); },
+        setQueuedItems() {}, setCurrentModel() {}, setPendingModelSwitch() {}, syncCounters() {}, syncFlags() {},
+        bindDeferredDispatchContext() {}, prepareTempDir: async () => {}, updateStatus() {} },
+      follower: { registrationState: { isRegistered: () => false }, getLeaderState: () => ({ kind: "active-elsewhere", lock }),
+        registrationRuntime: { async registerWithLeader() { effects.push("parallel"); return false; } },
+        updateStatus() {}, recordRuntimeEvent() {} },
+      services: { connection, resumeGroupedInput() {}, delivery: { async onSessionStart() { if (fault === "during-delivery") replace(); } },
+        polling: { async onSessionStart() { effects.push("fallback"); } }, queueWatchdog: { start() {} },
+        capabilityMonitor: { start() { effects.push("monitor"); } }, settleSessionReplacement() { effects.push("settle"); } },
+    } as unknown as Parameters<typeof createTelegramBridgeSessionLifecycleAssembly>[0]);
+    try {
+      await runtime.onSessionStart({ type: "session_start", reason: "new" }, ctx);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(effects, fault === "none" || fault === "peer" ? ["start", "monitor", "settle"] : [], fault);
+      if (fault === "during-load" || fault === "during-delivery")
+        assert.equal(BusFollower.getTelegramFollowerSessionHandoff()?.instanceId, "newer");
+      if (fault === "file" || fault === "cwd") assert.equal(BusFollower.getTelegramFollowerSessionHandoff(), undefined);
+    } finally { BusFollower.setTelegramFollowerSessionHandoff(undefined); }
   }
 });
 

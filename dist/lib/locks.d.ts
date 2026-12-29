@@ -60,6 +60,7 @@ export type TelegramLockState = {
     lock: TelegramLockEntry;
 };
 interface TelegramLockAcquireOptions {
+    handoffOwner?: TelegramLockEntry;
     force?: boolean;
     expectedOwner?: TelegramLockEntry;
     election?: boolean;
@@ -369,6 +370,7 @@ export declare function createTelegramDirectDeliveryOwnershipChecker<TContext ex
     contextStore: TelegramLockContextStore<TContext>;
 }): () => boolean;
 interface TelegramLockedPollingStartOptions {
+    handoffOwner?: TelegramLockEntry;
     assertAuthority?: () => void;
     force?: boolean;
     forceFreshLeaderThread?: boolean;

@@ -5,6 +5,7 @@
  * Transport authority, durable bindings, and queue custody remain with their owners.
  */
 import * as BusFollower from "./bus-follower.ts";
+import type { TelegramLockEntry } from "./locks.ts";
 import type { AgentEndEvent, AgentSettledEvent, AgentStartEvent, AssistantMessageEvent, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionContext, InputEvent, MessageEndEvent, SessionBeforeCompactEvent, SessionCompactEvent, SessionCompactFailedEvent, SessionShutdownEvent, SessionStartEvent, ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent, TurnEndEvent, TurnEndEventResult, UIPromptEndEvent, UIPromptStartEvent } from "./pi.ts";
 import * as Machine from "./machine.ts";
 import * as Queue from "./queue.ts";
@@ -54,9 +55,12 @@ export interface TelegramSessionLifecycleHooks {
     onSessionStart: (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>;
     onSessionShutdown: (event: SessionShutdownEvent, ctx: ExtensionContext) => Promise<void>;
 }
+type LocalNewSource = Pick<BusFollower.TelegramFollowerSessionHandoff, "instanceId" | "target" | "slot"> & {
+    sessionId: string;
+};
 export interface TelegramConnectionIntent {
     id: string;
-    localNewSource?: string;
+    localNewSource?: LocalNewSource;
     cwd: string;
     profileName?: string;
 }
@@ -72,7 +76,7 @@ type TelegramCarriedReconnect = (onConnected: () => void) => Promise<void>;
 export interface TelegramConnectionLifecycle {
     /** Claim now; select from loaded local config before profile-dependent startup. */
     prepare(event: SessionStartEvent, ctx: ExtensionContext): (() => TelegramCarriedReconnect | undefined) | undefined;
-    onSessionShutdown(event: SessionShutdownEvent, ctx: ExtensionContext): void;
+    onSessionShutdown(event: SessionShutdownEvent, ctx: ExtensionContext, source?: LocalNewSource): void;
 }
 export declare function createTelegramConnectionLifecycle(deps: {
     intent: ReturnType<typeof createTelegramConnectionIntentRuntime>;
@@ -83,7 +87,7 @@ export declare function createTelegramConnectionLifecycle(deps: {
     getLeaderState?: BusFollower.TelegramBusFollowerSessionRefreshHookDeps<ExtensionContext>["getLeaderState"];
     isConnected(): boolean;
     activateProfile(profileName: string | undefined): boolean;
-    start(ctx: ExtensionContext, assertAuthority: () => void): Promise<{
+    start(ctx: ExtensionContext, assertAuthority: () => void, handoffOwner?: TelegramLockEntry): Promise<{
         ok: boolean;
         message?: string;
     }>;
@@ -103,10 +107,11 @@ export declare function createTelegramConnectionIntentRuntime(options?: {
         cwd: string;
         targetSessionFile?: string;
         connected: boolean;
-        sourceSessionId?: string;
+        source?: LocalNewSource;
         profileName?: string;
     }): void;
     resume(input: {
+        onRefusedNew?: (source: LocalNewSource) => void;
         reason: string;
         cwd: string;
         sessionFile?: string;

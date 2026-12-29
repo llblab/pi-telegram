@@ -2340,8 +2340,8 @@ export default function (
     activateProfile(profileName) {
       return configStore.activateProfile(profileName) && configStore.hasBotToken();
     },
-    start(ctx, assertAuthority) {
-      return lockedPollingRuntime.start(ctx, { assertAuthority });
+    start(ctx, assertAuthority, handoffOwner) {
+      return lockedPollingRuntime.start(ctx, { assertAuthority, handoffOwner });
     },
     recordError(error) {
       recordRuntimeEvent("connection", error, { phase: "resume-connect" });

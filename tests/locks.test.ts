@@ -3774,6 +3774,30 @@ test(`Original readiness budget cannot renew its clock or selected scope (${faul
   } finally { rmSync(temp.dir, { recursive: true, force: true }); }
 });
 
+test("Carried Thread startup cannot acquire a lost election or promote after failed peer registration", async () => {
+  for (const fault of ["vacant", "stale", "epoch", "other-host", "refused"] as const) {
+    const temp = createTempLockPath(), statePath = join(temp.dir, "state.json");
+    const prior = { pid: 99, cwd: "/leader", instanceId: "leader", leaderEpoch: "epoch", runtimeGeneration: 1, busSecret: "fixture" };
+    const owner = fault === "vacant" ? undefined : { ...prior, ...(fault === "epoch" && { leaderEpoch: "next" }),
+      ...(fault === "other-host" && { pid: 10, instanceId: "other" }) };
+    const state = JSON.stringify({ version: 2, profiles: { default: { transport: owner } } });
+    writeFileSync(statePath, state);
+    const effects: string[] = [];
+    const lock = createTelegramLockRuntime({ statePath, pid: 10, instanceId: "successor", isProcessAlive: () => fault !== "stale" });
+    const runtime = createTelegramLockedPollingRuntime({
+      lock, hasBotToken: () => true, startPolling: async () => { effects.push("poll"); }, stopPolling: async () => {},
+      updateStatus() {}, registerFollowerWithOwner: async () => { effects.push("register"); return false; },
+      proveOwnerUnresponsive: async () => { effects.push("probe"); return true; },
+    });
+    try {
+      const result = await runtime.start({ cwd: "/repo" }, { handoffOwner: prior });
+      assert.equal(result.ok, false, fault);
+      assert.deepEqual(effects, fault === "refused" ? ["register"] : [], fault);
+      assert.equal(readFileSync(statePath, "utf8"), state);
+    } finally { rmSync(temp.dir, { recursive: true, force: true }); }
+  }
+});
+
 test("Original readiness deadline is born before an existing transport drain", async () => {
   const temp = createTempLockPath(), statePath = join(temp.dir, "state.json");
   const config = createTelegramConfigStore({ initialConfig: { botToken: "123:scope" } });

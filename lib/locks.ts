@@ -155,6 +155,7 @@ export type TelegramLockState =
   | { kind: "stale"; lock: TelegramLockEntry };
 
 interface TelegramLockAcquireOptions {
+  handoffOwner?: TelegramLockEntry;
   force?: boolean;
   expectedOwner?: TelegramLockEntry;
   election?: boolean;
@@ -2593,6 +2594,11 @@ export function createTelegramLockRuntime<TContext extends TelegramLockContext>(
         ownerAlive,
         stateOptions(),
       );
+      // A carried Thread may follow only its observed live election, never fill a vacancy.
+      const prior = acquireOptions.handoffOwner;
+      if (prior && ((observedState.kind !== "active-here" && observedState.kind !== "active-elsewhere") ||
+          !hasSameLockOwner(current, prior)))
+        return { result: { ok: false, lock: current ?? prior } as const, changed: false };
       const replacedUnresponsive = observedState.kind === "active-elsewhere" &&
         hasSameLockOwner(current, acquireOptions.unresponsiveOwner);
       const state: TelegramLockState = replacedUnresponsive
@@ -2975,6 +2981,7 @@ export function createTelegramDirectDeliveryOwnershipChecker<
 }
 
 interface TelegramLockedPollingStartOptions {
+  handoffOwner?: TelegramLockEntry;
   assertAuthority?: () => void;
   force?: boolean;
   forceFreshLeaderThread?: boolean;
@@ -3536,6 +3543,7 @@ export function createTelegramLockedPollingRuntime<
       }
       if (!canAcquire()) return acquisitionCancelled();
       const initial = acquireForStart(ctx, {
+        ...(options.handoffOwner && { handoffOwner: options.handoffOwner }),
         force: options.force,
         expectedOwner:
           options.election?.expectedOwner ??
@@ -3549,13 +3557,17 @@ export function createTelegramLockedPollingRuntime<
       if (!acquired || !canAcquire()) return acquisitionCancelled();
       if (!acquired.ok && !options.election) {
         const currentState = deps.lock.getState();
+        if (options.handoffOwner && ((currentState.kind !== "active-here" && currentState.kind !== "active-elsewhere") ||
+            !hasSameLockOwner(currentState.lock, options.handoffOwner) || !hasSameLockOwner(acquired.lock, options.handoffOwner)))
+          return cancelled;
         if (
           currentState.kind === "active-here" &&
           hasSameLockOwner(currentState.lock, acquired.lock)
         ) {
-          const handoff = acquireForStart(ctx, { force: true, expectedOwner: acquired.lock }, canAcquire);
+          const handoff = acquireForStart(ctx, { force: true, expectedOwner: acquired.lock,
+            ...(options.handoffOwner && { handoffOwner: options.handoffOwner }) }, canAcquire);
           acquired = handoff instanceof Promise ? await handoff : handoff;
-          if (!acquired || !canAcquire()) return acquisitionCancelled();
+          if (!acquired || !canAcquire() || (options.handoffOwner && !acquired.ok)) return acquisitionCancelled();
         }
       }
       if (!acquired.ok) {
@@ -3657,7 +3669,7 @@ export function createTelegramLockedPollingRuntime<
           if (failureMessage) {
             const unresponsiveOwner = acquired.lock;
             if (
-              deps.proveOwnerUnresponsive &&
+              !options.handoffOwner && deps.proveOwnerUnresponsive &&
               (await deps.proveOwnerUnresponsive(unresponsiveOwner))
             ) {
               if (!registrationCurrent()) return cancelled;
