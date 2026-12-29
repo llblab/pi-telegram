@@ -229,6 +229,8 @@ import {
   createTelegramBusFollowerClientRuntime,
   createTelegramBusFollowerControlState,
   createTelegramBusFollowerDurableAdmissionRuntime,
+  createTelegramUnifiedInputRuntime,
+  captureTelegramInputPreparation,
   type TelegramForwardedInputWake,
   createTelegramBusFollowerLiveRebindRuntime,
   createTelegramBusFollowerHeartbeatRecoveryHandler,
@@ -1865,6 +1867,104 @@ function unifiedFollowerFixture(t: import("node:test").TestContext, album: boole
       withWriterAdmission<T>(operation: () => T) { return operation(); } } } as const;
   return { dir, ids, inspect, statePath, registeredOwner, publishOwner, serialize, source, proofs, messages, kind, delivery };
 }
+
+test("Unified registration prepares only the acknowledged endpoint and exact elected source", t => {
+  const { registeredOwner } = unifiedFollowerFixture(t, false);
+  let lock = { ...registeredOwner };
+  const leader = () => ({ kind: "active-elsewhere" as const, lock });
+  const prepared: string[] = [];
+  const capture = (secret = registeredOwner.busSecret) => captureTelegramInputPreparation(leader,
+    registeredOwner.busSocketPath, secret, "peer", (owner, key) => {
+      assert.deepEqual(owner, registeredOwner);
+      prepared.push(key);
+    });
+  assert.throws(() => capture("other"));
+  for (const change of [{ pid: lock.pid + 1 }, { cwd: "elsewhere" }, { instanceId: "replacement" },
+    { runtimeGeneration: 2 }, { leaderEpoch: "next" }, { busSocketPath: `${lock.busSocketPath}.other` },
+    { busSecret: "changed" }, { journalPath: `${lock.journalPath}.other` }]) {
+    const acknowledge = capture();
+    lock = { ...registeredOwner, ...change };
+    assert.throws(acknowledge);
+    lock = { ...registeredOwner };
+  }
+  assert.deepEqual(prepared, []);
+  capture()();
+  assert.deepEqual(prepared, ["peer"]);
+});
+
+test("Unified Restore requires the selected State grant and cannot recover an interrupted release as ready", async t => {
+  const { source, registeredOwner, inspect, statePath } = unifiedFollowerFixture(t, false);
+  const path = registeredOwner.journalPath;
+  const initial = inspect();
+  const update = { update_id: 5, message: { chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, message_id: 5, text: "move" } };
+  initial.entries[0]!.update = update;
+  writeFileSync(path, JSON.stringify(initial));
+  const view = createTelegramUnifiedInputJournalView({ ...source.journal, path, profileName: "default",
+    sourceAccess: telegramJournalSourceAccess(path) });
+  const scope = { journalBindingKey: view.journalBindingKey, operatorUserId: 7, isCurrent: () => true };
+  const entries = view.routingInputs.arm({ ...scope, entries: initial.entries, publishedAtMs: Date.now(),
+    chooser: { chatId: 7, threadId: 42, messageId: 8, allStartCopyId: 7 } });
+  view.routingInputs.select({ ...scope, entries });
+  const owner = { instanceId: "peer", processId: process.pid, processBirthId: "fixture-birth", sessionGeneration: 1 };
+  let signals = 0;
+  const open = () => {
+    const runtime = createTelegramUnifiedInputRuntime({ lock: source.lock, stateTransaction: source.stateTransaction,
+      getJournal: () => source.journal, getOwner: () => owner, signal: () => { signals++; } });
+    runtime.prepare(registeredOwner, "peer");
+    return runtime;
+  };
+  const runtime = open(), binding = runtime.resolveBinding()!;
+  const prepare = () => binding.prepareSelectedInput!([update], scope.isCurrent, () => { signals++; });
+  const held = prepare()!, selected = inspect();
+  assert.ok(held.confirmSaved());
+  const target = { chatId: 7, threadId: 42 };
+  assert.equal(held.release(() => true, target), false);
+  assert.throws(() => held.release(commit => { commit!("replacement"); return true; }, target));
+  assert.deepEqual(inspect(), selected);
+  assert.throws(() => held.release(commit => withTelegramRuntimeStateTransaction(statePath, () => {
+    commit!(scope.journalBindingKey);
+    throw new Error("interrupted after CAS");
+  }), target), /interrupted after CAS/);
+  const interrupted = inspect();
+  assert.equal(interrupted.revision, selected.revision! + 1);
+  assert.equal(interrupted.entries[0]?.inputClaim?.phase, "running");
+  assert.deepEqual(interrupted.entries[0]?.update, update);
+  assert.equal(prepare(), undefined);
+  assert.deepEqual(binding.journal.read().entries, []);
+  const replacement = open();
+  await replacement.recover(scope.isCurrent);
+  assert.deepEqual(replacement.resolveBinding()!.journal.read().entries, []);
+  assert.equal(signals, 0);
+  assert.deepEqual(inspect(), interrupted);
+});
+
+for (const complete of [true, false]) test(`Unified startup begins only complete ready albums (complete=${complete})`, async t => {
+  const { source, registeredOwner, messages, proofs, inspect } = unifiedFollowerFixture(t, true);
+  const owner = { instanceId: registeredOwner.instanceId, processId: process.pid,
+    processBirthId: "fixture-birth", sessionGeneration: 1 };
+  const path = registeredOwner.journalPath;
+  const view = createTelegramUnifiedInputJournalView({ ...source.journal, path, profileName: "default",
+    sourceAccess: telegramJournalSourceAccess(path) });
+  const updates = messages.map((message, index) => ({ update_id: proofs[index]!.updateId,
+    message: { ...message, pi_telegram_album_message_ids: messages.map(member => member.message_id) } }));
+  const count = complete ? 2 : 1;
+  const result = view.acquireForwarded({ sources: proofs.slice(0, count), updates: updates.slice(0, count),
+    recipientBindingKey: "peer", owner, isCurrent: () => true, nowMs: Date.now() });
+  assert.equal(result.kind, "acquired");
+  const runtime = createTelegramUnifiedInputRuntime({ lock: source.lock, stateTransaction: source.stateTransaction,
+    getJournal: () => source.journal, getOwner: () => owner, signal: () => assert.fail("Recovery is part of preparation") });
+  runtime.prepare(registeredOwner, "peer");
+  const before = inspect();
+  await runtime.recover(() => true);
+  const after = inspect();
+  if (complete) {
+    assert.equal(after.revision, before.revision! + 1);
+    assert.deepEqual(after.entries.map(row => row.inputClaim?.phase), ["running", "running"]);
+    assert.deepEqual(runtime.resolveBinding()!.journal.read().entries.map(row => row.update), updates);
+  } else assert.deepEqual(after, before);
+  await runtime.recover(() => true);
+  assert.deepEqual(inspect(), after);
+});
 
 for (const album of [false, true]) test(`Unified follower acquires the exact polling source before receipt (${album ? "album" : "scalar"})`, async t => {
   const { dir, ids, inspect, statePath, registeredOwner, publishOwner, serialize, source: base, proofs, messages, kind, delivery } =

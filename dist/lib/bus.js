@@ -40,6 +40,7 @@ export function createTelegramBusAuthSecret() {
 }
 // Reject v3 in both registration directions, before either leader provisions a Thread.
 const TELEGRAM_BUS_PROTOCOL_VERSION = 4;
+export const TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT = "unified-input-0.75.0";
 export const TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION = "durable-follower-admission-v3";
 export const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF = "queue-handoff-v2";
 /** Private exact-target lookup, independent of the ability to accept an offer. */
@@ -275,6 +276,10 @@ export function getTelegramBusRegistrationCompatibility(input) {
     const base = getTelegramBusProtocolCompatibility(input);
     if (!base.compatible)
         return base;
+    // A copied inbox ACK and an acquisition on the polling source are not interchangeable.
+    if (hasTelegramBusCapability(input.local, TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT) !==
+        hasTelegramBusCapability(input.remote, TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT))
+        return { compatible: false, reason: "missing-capability", missingCapabilities: [TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT] };
     const missingCapabilities = [TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY]
         .filter(capability => !hasTelegramBusCapability(input.local, capability) || !hasTelegramBusCapability(input.remote, capability));
     return missingCapabilities.length ? { compatible: false, reason: "missing-capability", missingCapabilities } : base;
@@ -3022,6 +3027,13 @@ function parseAckEnvelope(value, requestId) {
                 (d.kind === "cloud-size" || d.kind === "invalid-id") && keys === 2))
                 return undefined;
             envelope.error = { code, download: d };
+            return envelope;
+        }
+        if (code === "group-send-rejected") {
+            if (value.ok || Object.hasOwn(value, "result") || Object.keys(value.error).length !== 2 ||
+                value.error.method !== "sendMessage")
+                return undefined;
+            envelope.error = { code, method: "sendMessage" };
             return envelope;
         }
         if (code === "shared-edit-rejected") {

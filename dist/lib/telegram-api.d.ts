@@ -588,7 +588,7 @@ export declare function getTelegramApiErrorRequestTarget(error: unknown): {
 } | undefined;
 export declare function isTelegramStaleTargetHttpError(error: unknown): boolean;
 /** Reconstitute only a method-bound negative ACK from the guarded shared-host broker. */
-export declare function telegramSharedEditRejection(method: "editMessageText" | "editMessageMedia", message: string): Error;
+export declare function telegramSharedRequestRejection(method: "editMessageText" | "editMessageMedia" | "sendMessage", message: string): Error;
 /** Only a parsed Telegram rejection of this method proves a request had no effect. */
 export declare function isTelegramApiRequestRejected(error: unknown, method: string): boolean;
 export declare function isTelegramMessageNotModifiedError(error: unknown): boolean;

@@ -517,13 +517,12 @@ export interface TelegramCommandTargetRuntimeDeps<TContext> {
     showStatus: (chatId: number, replyToMessageId: number | undefined, ctx: TContext, threadId?: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     openModelMenu: (chatId: number, replyToMessageId: number | undefined, ctx: TContext, threadId?: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     openSettingsMenu?: (chatId: number, replyToMessageId: number | undefined, ctx: TContext, threadId?: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
-    sendTextReply: (chatId: number, replyToMessageId: number | undefined, text: string, options?: {
+    sendTextReply: (chatId: number, replyToMessageId: number | undefined, text: string, options?: TelegramApiUiAuthorityOptions & {
         parseMode?: "HTML";
         target?: {
             chatId: number;
             threadId?: number;
         };
-        assertAuthority?: TelegramApiCallOptions["assertAuthority"];
     }) => Promise<unknown>;
 }
 export interface TelegramCommandTargetRuntime<TMessage extends TelegramCommandRuntimeMessage, TContext> {
@@ -531,9 +530,8 @@ export interface TelegramCommandTargetRuntime<TMessage extends TelegramCommandRu
     showStatus: (message: TMessage, ctx: TContext, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     openModelMenu: (message: TMessage, ctx: TContext, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     openSettingsMenu: (message: TMessage, ctx: TContext, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
-    sendTextReply: (message: TMessage, text: string, options?: {
+    sendTextReply: (message: TMessage, text: string, options?: TelegramApiUiAuthorityOptions & {
         parseMode?: "HTML";
-        assertAuthority?: TelegramApiCallOptions["assertAuthority"];
     }) => Promise<void>;
 }
 export declare function getTelegramCommandMessageTarget(message: TelegramCommandRuntimeMessage): TelegramCommandMessageTarget;
@@ -625,9 +623,8 @@ export interface TelegramCommandRuntimeDeps<TMessage extends TelegramCommandRunt
     getAllowedUserId: () => number | undefined;
     registerBotCommands: (options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
     getPromptTemplateCommands?: () => readonly TelegramPromptTemplateMenuCommand[];
-    sendTextReply: (message: TMessage, text: string, options?: {
+    sendTextReply: (message: TMessage, text: string, options?: TelegramApiUiAuthorityOptions & {
         parseMode?: "HTML";
-        assertAuthority?: TelegramApiCallOptions["assertAuthority"];
     }) => Promise<void>;
     getActiveTurnReply?: () => ((text: string, options?: {
         parseMode?: "HTML";

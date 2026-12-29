@@ -883,7 +883,7 @@ export interface TelegramConfigStore {
   getLegacyPollingCursor: () => number | undefined;
   captureLegacyPollingCursor: (expected: number) => {
     withCursor: (publish: () => void) => void;
-    remove: (confirm: () => void) => Promise<void>;
+    remove: (confirm: () => void, guard?: (remove: () => void) => void) => Promise<void>;
   };
   getInboundHandlers: () => TelegramInboundHandlerConfig[] | undefined;
   getAttachmentHandlers: () => TelegramInboundHandlerConfig[] | undefined;
@@ -920,6 +920,8 @@ export interface TelegramConfigStore {
     assertExecutionCurrent?: () => void,
   ) => { admitted: false } | { admitted: true; value: T };
   /** Strict read-only current channel grant under the shared config transaction; never loads or repairs. */
+  authorizeCurrentGroupDelivery(profileName: string, tokenSha256: string, operator: number,
+    kind: "group-reply" | "group-message", target: { chatId: number; threadId?: number }): boolean;
   authorizeCurrentChannelDelivery: (input: {
     profileName: string;
     tokenSha256: string;
@@ -1512,12 +1514,14 @@ export function createTelegramConfigStore(
         });
       return {
         withCursor: publish => withCursor(() => publish()),
-        remove(confirm) {
+        remove(confirm, guard = remove => remove()) {
           const cleanup = persistQueue.then(() => {
             const merged = withCursor((latest, selected) => {
-              confirm();
-              delete selected.lastUpdateId;
-              writeTelegramConfigInTransaction(agentDir, configPath, latest);
+              guard(() => {
+                confirm();
+                delete selected.lastUpdateId;
+                writeTelegramConfigInTransaction(agentDir, configPath, latest);
+              });
               return latest;
             });
             const previous = config;
@@ -1586,6 +1590,12 @@ export function createTelegramConfigStore(
           return { admitted: true, value: publish() };
         },
       );
+    },
+    authorizeCurrentGroupDelivery(name, digest, operator, kind, target) {
+      try {
+        return withPersistedProfile(name, digest, (latest, selected) =>
+          selected.allowedUserId === operator && isTelegramGroupDeliveryAllowed(latest, kind, name, target));
+      } catch { return false; }
     },
     authorizeCurrentChannelDelivery,
     persistAllowedUserId: (userId, assertExecutionCurrent, commitIfOwned) => {

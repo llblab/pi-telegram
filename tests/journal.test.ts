@@ -548,7 +548,21 @@ test("Unified polling startup preserves the predecessor window, refuses occupied
     const occupied = await readFile(path);
     assert.throws(prepare, { code: "conflict" });
     assert.deepEqual(await readFile(path), occupied);
-    store.removeCompleted([10]);
+    const group = { queueKind: "prompt" as const, receiptId: "predecessor", sourceUpdateIds: [10] };
+    const queueOwner = store.markQueued({ ...group, owner: queueOwnerIdentity }).queueOwner!;
+    const handoff = { ...group, handoffToken: createTelegramUpdateQueueHandoffToken(), expectedOwner: queueOwner,
+      recipientOwner: { instanceId: "next", processId: 301, processBirthId: "next-birth", sessionGeneration: 2 } };
+    store.offerQueuedHandoff(handoff);
+    const protectedGroup = store.read();
+    const segments = async () => Promise.all((await readdir(`${path}.segments`)).sort().map(async name =>
+      [name, await readFile(join(`${path}.segments`, name))]));
+    const protectedSegments = await segments();
+    assert.throws(prepare, { code: "conflict" });
+    assert.deepEqual(await readFile(path), occupied);
+    assert.deepEqual(await segments(), protectedSegments);
+    assert.deepEqual(store.read(), protectedGroup);
+    store.cancelQueuedHandoff(handoff);
+    store.completeQueued([{ ...group, queueOwner }]);
     const window = [{ updateId: 11, sourceSha256: "a".repeat(64) }];
     store.appendBatch([], 11, undefined, window);
     interrupt = true;
@@ -582,6 +596,78 @@ test("Unified polling startup preserves the predecessor window, refuses occupied
     fresh.recordLowCursorStop({ ...stop, isCurrent: () => true });
     assert.deepEqual(prepare().readLowCursorStop(), stop);
     assert.throws(() => fresh.assertBootstrap(55), { code: "conflict" });
+    const revision = fresh.readSnapshot().revision!;
+    assert.throws(() => fresh.completeEmptyProbe(stop, revision + 1, () => true), { code: "conflict" });
+    assert.deepEqual(fresh.readLowCursorStop(), stop);
+    fresh.completeEmptyProbe(stop, revision, () => true);
+    const resumed = prepare();
+    assert.equal(resumed.readLowCursorStop(), undefined);
+    assert.equal(resumed.readSnapshot().acceptedThroughUpdateId, 0);
+    assert.deepEqual(resumed.readSnapshot().emptyProbeStop, stop);
+  });
+});
+
+test("Unified startup preserves independent custody before bootstrap, named cutover and reopen", async () => {
+  await withJournalTempDir(async ({ dir: agent }) => {
+    const root = join(agent, "tmp", "pi-telegram"), profile = "work";
+    const path = resolveTelegramSessionPollingJournalPath("elected", agent, profile);
+    const recipient = resolveTelegramSessionJournalPath("previous", "peer", agent, profile);
+    const legacy = resolveTelegramFollowerJournalPath("previous", agent, profile);
+    const flat = join(root, "inbox.work.json"), foreign = join(root, "inbox.other.json");
+    const references = createTelegramUpdateJournalReferenceRegistry();
+    const serialize = createTelegramJournalSourceSerialization(() => getTelegramJournalSourceMutexPath(join(root, "runtime")));
+    let publications = 0;
+    const prepare = () => prepareTelegramUnifiedPollingSource({ path, botIdentity: identity, profileName: profile,
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, withSourceSerialization: serialize,
+      sourceAccess: { directory: dirname(path), limits: sourceLimits }, withWriterAdmission: fn => fn(),
+      onPublicationBoundary() { publications++; } }, () => true, references);
+    const base = { version: 1, profile, botIdentity: identity, revision: 1, entries: [] };
+    const pending = { updateId: 7, update: { update_id: 7 }, admittedAtMs: 1, state: "pending" };
+    const write = (file: string, value: unknown) => writeFile(file, JSON.stringify(value), { mode: 0o600 });
+    await mkdir(dirname(recipient), { recursive: true });
+    await mkdir(join(root, "runtime"), { recursive: true });
+    await writeFile(foreign, "foreign profile, never decoded");
+    const refuse = async (files: string[]) => {
+      const bytes = () => Promise.all(files.map(file => readFile(file)));
+      const before = await bytes(), count = publications;
+      assert.throws(prepare);
+      assert.equal(publications, count);
+      assert.deepEqual(await bytes(), before);
+      assert.deepEqual(references.list(), []);
+    };
+    await write(legacy, { ...base, entries: [pending] });
+    await refuse([legacy, foreign]);
+    assert.equal(fs.existsSync(path), false);
+    await write(legacy, base);
+    await write(flat, { ...base, acceptedThroughUpdateId: 80 });
+    await refuse([flat, legacy]);
+    assert.equal(fs.existsSync(path), false, "Do not bootstrap beside an unresolved polling cursor");
+    const window = [{ updateId: 19, sourceSha256: "b".repeat(64) }];
+    await write(path, { ...base, acceptedThroughUpdateId: 19, pollingBatch: window });
+    await write(flat, { ...base, acceptedThroughUpdateId: 80, entries: [pending] });
+    await refuse([flat, path]);
+    await write(flat, { ...base, acceptedThroughUpdateId: 80 });
+    await write(recipient, base);
+    const segment = join(`${recipient}.segments`, "0000000000000002.json");
+    await mkdir(dirname(segment));
+    await write(segment, { version: 1, profile, botIdentity: identity, revision: 2, previousRevision: 1,
+      upsertedEntries: [pending], removedUpdateIds: [] });
+    await refuse([path, recipient, segment]);
+    await rm(segment);
+    const active = prepare().readSnapshot();
+    assert.deepEqual([active.acceptedThroughUpdateId, active.pollingBatch], [19, window]);
+    assert.equal(JSON.parse(await readFile(flat, "utf8")).acceptedThroughUpdateId, 80);
+    for (const evidence of [{ ...base, entries: [pending] }, { ...base, version: "0.76.0" },
+      { ...base, botIdentity: { ...identity, botId: 99 } }]) {
+      await write(recipient, evidence);
+      await refuse([path, recipient]);
+    }
+    await write(recipient, base);
+    await mkdir(`${recipient}.retained`);
+    await refuse([path, recipient]);
+    await fs.promises.rmdir(`${recipient}.retained`);
+    assert.deepEqual(prepare().readSnapshot(), active);
+    assert.deepEqual(references.list(), []);
   });
 });
 
@@ -869,6 +955,107 @@ test("Unified 0.75.0 view chains acquire, begin and whole-group queue across str
       receiptId: "receipt-competing" })), { kind: "refused", reason: "conflict" });
     assert.deepEqual(await fingerprint(path), afterQueue);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Unified routing protects a selected recipient claim from local disposition and retains only cancelled input", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const version = TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    const entries = [1, 2].map(updateId => ({ updateId, preApprovalExcluded: false, state: "pending" as const,
+      admittedAtMs: Date.now(), update: { update_id: updateId, message: { message_id: updateId + 10, text: "/start",
+        from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } } } }));
+    await writeFile(path, JSON.stringify({ version, profile: "work", botIdentity: identity, revision: 1,
+      acceptedThroughUpdateId: 2, entries }));
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    const view = prepareTelegramUnifiedPollingSource({ version, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization, withWriterAdmission: fn => fn() }, () => true);
+    const scope = { journalBindingKey: view.journalBindingKey, isCurrent: () => true, operatorUserId: 7 };
+    const [first, second] = view.readSnapshot().entries.map(entry => view.routingInputs.arm({ ...scope, entries: [entry],
+      publishedAtMs: Date.now(), chooser: { chatId: 7, threadId: 41, messageId: 90 + entry.updateId, allStartCopyId: 80 + entry.updateId } })[0]!);
+    assert.equal(view.completeTransport(createTelegramUpdateJournalEntryDigest(first!), scope.isCurrent), false);
+    const selected = view.routingInputs.select({ ...scope, entries: [first!] }).entries[0]!;
+    const expectedSource = createTelegramUpdateJournalEntryDigest(selected);
+    const acquired = view.acquireInput({ expectedSource, owner: { instanceId: "peer", processId: 42, processBirthId: "birth", sessionGeneration: 1 },
+      recipientBindingKey: "peer", executionUpdate: selected.update, nowMs: Date.now() });
+    assert.equal(acquired.kind, "acquired");
+    assert.equal(view.completeTransport(expectedSource, scope.isCurrent), false);
+    view.abandonPending({ ...scope, entry: second!, operatorAuthorityId: "telegram-owner:7" });
+    const inspected = withSourceSerialization(() => inspectTelegramUpdateJournalRetention({ directory: dir, path, profile: "work",
+      botIdentity: identity, limits: sourceLimits }));
+    assert.deepEqual(inspected.retainedInputs.map(row => [row.updateId, row.state]), [[2, "committed"]]);
+    assert.deepEqual(view.readSnapshot().entries, [acquired.entry]);
+  });
+});
+
+test("Unified queue handoff changes only the owner of the original group under Workspace admission", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    const departed = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(departed.status, 0);
+    const owner = { instanceId: "donor", processId: departed.pid, processBirthId: `${departed.pid}:departed`, sessionGeneration: 1 };
+    const processBirthId = getTelegramProcessBirthIdentity(process.pid, "recipient");
+    const recipientOwner = { instanceId: "recipient", processId: process.pid, processBirthId, sessionGeneration: 2 };
+    const workspaceAdmission = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "admission.json"),
+      profileKey: "fixture:work", owner: { processId: process.pid, processBirthId }, getProcessLiveness: () => "alive" });
+    const version = TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    const entries = [5, 6].map(updateId => ({ updateId, update: { update_id: updateId },
+      preApprovalExcluded: false, admittedAtMs: 1, state: "pending" as const }));
+    await writeFile(path, JSON.stringify({ version, profile: "work", botIdentity: identity, revision: 1,
+      acceptedThroughUpdateId: 6, entries }));
+    let interruptRecovery = false, current = true;
+    const open = (queueRuntimeIdentity: typeof owner) => createTelegramUnifiedInputJournalView({
+      version, path, profileName: "work", botIdentity: identity, queueRuntimeIdentity, workspaceAdmission,
+      onPublicationBoundary(stage) {
+        if (interruptRecovery && stage === "after-write-before-rename") current = false;
+      },
+      sourceAccess: { directory: dir, limits: { maxFiles: 20, maxBytes: 100_000, maxEntries: 10, maxWork: 200 } },
+      withSourceSerialization, withWriterAdmission: operation => operation(),
+    });
+    const donor = open(owner), recipient = open(recipientOwner);
+    const journalBindingKey = donor.journalBindingKey, recipientBindingKey = "donor-session", isCurrent = () => true;
+    const acquired = donor.acquireForwarded({ owner, recipientBindingKey, isCurrent, nowMs: 10,
+      sources: entries.map(row => ({ journalBindingKey, ...createTelegramUpdateJournalEntryDigest(row) })),
+      updates: entries.map(row => ({ ...row.update, message: { message_id: row.updateId + 20 } })) });
+    assert.equal(acquired.kind, "acquired");
+    const running = donor.beginForwarded({ ready: acquired.entries, owner, recipientBindingKey, isCurrent });
+    assert.equal(running.kind, "begun");
+    const group = { queueKind: "prompt" as const, receiptId: "handoff-5-6", sourceUpdateIds: [5, 6] };
+    const queued = donor.queueInputGroup({ ...group, sources: running.sources, owner, recipientBindingKey, isCurrent, nowMs: 20 });
+    assert.equal(queued.kind, "queued");
+    const request = { ...group, handoffToken: createTelegramUpdateQueueHandoffToken(), expectedOwner: queued.queueOwner,
+      recipientOwner, isCurrent };
+    const original = donor.readSnapshot().entries;
+    const recover = (binding = recipientBindingKey) => recipient.recoverQueued({ ...group,
+      deadOwner: queued.queueOwner, recoveryOwner: recipientOwner }, binding, () => current);
+    assert.throws(() => recover("foreign-session"), { code: "conflict" });
+    interruptRecovery = true;
+    assert.throws(() => recover(), { code: "conflict" });
+    assert.equal(current, false, "Recovery actually reached the publication boundary");
+    current = true;
+    interruptRecovery = false;
+    assert.deepEqual(open(owner).readSnapshot().entries, original);
+    await donor.handoff!.offerAdmitted!(request, () => {});
+    const offered = donor.readSnapshot();
+    assert.throws(() => recover(), { code: "conflict" });
+    assert.deepEqual(open(recipientOwner).readSnapshot(), offered);
+    const verify = () => donor.settleQueuedInput({ journalBindingKey, owner, operation: "verify", isCurrent,
+      receipt: { ...group, queueOwner: queued.queueOwner } });
+    assert.equal(verify().kind, "refused");
+    const accepted = await recipient.handoff!.acceptHandoffForSettlement!(journalBindingKey, request, () => {});
+    const committed = recipient.readSnapshot();
+    const repeated = await open(recipientOwner).handoff!.acceptHandoffForSettlement!(journalBindingKey, request, () => {});
+    assert.equal(repeated.accepted.duplicate, true);
+    assert.equal(repeated.complete, undefined, "An ACK retry cannot create another settlement owner");
+    assert.throws(() => recover(), { code: "conflict" });
+    assert.throws(() => donor.handoff!.cancelQueuedHandoff!(request), { code: "conflict" });
+    assert.deepEqual(open(owner).readSnapshot(), committed);
+    assert.equal(verify().kind, "refused");
+    assert.deepEqual(recipient.readSnapshot().entries, original.map(row => ({ ...row, queueOwner: accepted.accepted.queueOwner })));
+    assert.deepEqual(accepted.complete!(isCurrent).removedUpdateIds, [5, 6]);
+    assert.deepEqual(donor.readSnapshot().entries, []);
+    assert.equal(workspaceAdmission.read().leases.length, 0);
+  });
 });
 
 test("Unified 0.75.0 view fences begin, queue and exact whole-receipt settlement before rename", async () => {

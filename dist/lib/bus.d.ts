@@ -25,6 +25,7 @@ export declare function createCurrentTelegramBusProcessRuntime(input: {
     parentPid?: number;
 }): TelegramBusProcessRuntime;
 export declare function createTelegramBusAuthSecret(): string;
+export declare const TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT = "unified-input-0.75.0";
 export declare const TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION: "durable-follower-admission-v3";
 export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF: "queue-handoff-v2";
 /** Private exact-target lookup, independent of the ability to accept an offer. */
@@ -534,7 +535,7 @@ export type TelegramBusEnvelope = ({
     result?: unknown;
     protocol?: TelegramBusProtocolIdentity;
     error?: {
-        code: "commit-unknown" | "shared-edit-rejected" | "request-id-collision" | "ledger-overloaded" | "incompatible-protocol" | "classic-only" | "stale-target" | "follower-api-not-allowed" | "workspace-binding-unavailable" | "download-failed";
+        code: "commit-unknown" | "group-send-rejected" | "shared-edit-rejected" | "request-id-collision" | "ledger-overloaded" | "incompatible-protocol" | "classic-only" | "stale-target" | "follower-api-not-allowed" | "workspace-binding-unavailable" | "download-failed";
         download?: TelegramBusDownloadFailure;
         method?: string;
         chatId?: number;

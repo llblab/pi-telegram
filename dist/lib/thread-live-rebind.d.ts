@@ -77,7 +77,9 @@ type TelegramLiveRebindSelectedCommandReference = {
     selectedCommand: Bus.TelegramBusSelectedCommandInput;
 };
 /** One warm live attempt with independent leader input/cleanup grants and exact peer donor settlement; no startup recovery or legacy Restore ACK. */
+type RebindStateEntry = (commit: (loan: NonNullable<Threads.TelegramWorkspaceRestoreAuthority["stateLoan"]>) => void, current: () => boolean) => void | Promise<void>;
 export declare function createTelegramLiveRebindCoordinator(input: {
+    enterState?: RebindStateEntry;
     request: Threads.TelegramWorkspaceRestoreRequest;
     /** Captures caller source/reference, admission, profile, transport and Pi lifetime. */
     authority: Threads.TelegramWorkspaceRestoreAuthority;
@@ -123,6 +125,7 @@ export declare function createTelegramLiveRebindCoordinator(input: {
 };
 /** Routing ports shared with Live Rebind; the inbound route dependencies extend this contract. */
 export interface TelegramLiveRebindRuntimeDeps<TContext> {
+    enterState?: RebindStateEntry;
     configStore: Pick<TelegramConfigStore, "get" | "getAllowedUserId" | "persistAllowedUserId" | "persist"> & {
         set?: TelegramConfigStore["set"];
     };

@@ -1278,7 +1278,7 @@ export function isTelegramStaleTargetHttpError(error: unknown): boolean {
 }
 
 /** Reconstitute only a method-bound negative ACK from the guarded shared-host broker. */
-export function telegramSharedEditRejection(method: "editMessageText" | "editMessageMedia", message: string): Error {
+export function telegramSharedRequestRejection(method: "editMessageText" | "editMessageMedia" | "sendMessage", message: string): Error {
   return new TelegramApiHttpError(message, undefined, undefined, method);
 }
 

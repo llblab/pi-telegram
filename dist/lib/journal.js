@@ -226,6 +226,8 @@ function getUpdateCarrierScope(value) {
     };
 }
 function getUpdateAdmissionScope(update) {
+    if (!isRecord(update))
+        return { kind: "profile" };
     const payloadKeys = Object.keys(update).filter((key) => key !== "update_id");
     if (payloadKeys.length !== 1)
         return { kind: "profile" };
@@ -602,7 +604,11 @@ function journalHasCustodyFields(version) {
     return version === TELEGRAM_UPDATE_JOURNAL_CUSTODY_VERSION ||
         version === TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION;
 }
-/** Only legacy v1 carries routing-lifetime, scoped-ACK and pairing-free queue-receipt semantics. */
+// Sharing a routing codec never grants legacy admission, repair or queue mutation rights.
+function supportsRoutingCustody(version) {
+    return isTelegramUpdateJournalLegacyFamilyVersion(version) || isTelegramUnifiedInputJournalVersion(version);
+}
+/** Legacy-only operations must not infer write compatibility from a shared field. */
 export function isTelegramUpdateJournalLegacyFamilyVersion(version) {
     return version === TELEGRAM_UPDATE_JOURNAL_VERSION;
 }
@@ -2260,8 +2266,8 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
             const snapshotVersion = raw.version;
             if (snapshotVersion !== 1 && snapshotVersion !== 2 && snapshotVersion !== 3 &&
                 snapshotVersion !== 4 &&
-                !(selectedVersion === TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION &&
-                    snapshotVersion === TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION)) {
+                !(snapshotVersion === TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION &&
+                    (selectedVersion === snapshotVersion || (selectedVersion === undefined && inspectRetention)))) {
                 throw createJournalError("unsupported-version", path, "has an unsupported snapshot version");
             }
             if (selectedVersion !== undefined)
@@ -2337,8 +2343,8 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
         if (retentionNames.length > limits.maxEntries)
             capacity();
         if (retention) {
-            if (!file || file.version !== 1)
-                fail("private retention requires its exact v1 journal snapshot");
+            if (!file || !supportsRoutingCustody(file.version))
+                fail("private retention requires an exact routing journal snapshot");
             const current = file;
             const bindingKeys = new Set([expected ?? current.botIdentity, current.botIdentity].map((botIdentity) => createTelegramUpdateJournalBindingKey({
                 path,
@@ -2361,7 +2367,7 @@ function acquireTelegramUpdateJournalFamily(input, selectedVersion, inspectReten
                 if (typeof raw.journalBindingKey !== "string" ||
                     !bindingKeys.has(raw.journalBindingKey))
                     throw createJournalError("invalid", target, "has foreign private retention evidence");
-                const entry = validateJournalEntry(raw.entry, target, 1);
+                const entry = validateJournalEntry(raw.entry, target, current.version);
                 const disposition = validateJournalOperatorDisposition(raw.requestedDisposition, target);
                 const digest = createHash("sha256")
                     .update(JSON.stringify({ journalBindingKey: raw.journalBindingKey, entry }))
@@ -2519,6 +2525,10 @@ export function inspectTelegramProfileJournalNamespace(input) {
 export function inspectTelegramSessionJournalNamespace(input) {
     return inspectTelegramJournalNamespace(input, true);
 }
+const journalNamespaceLimits = Object.freeze({
+    maxDirectoryEntries: 10_000, maxFiles: 4096, maxBytes: 64 * 1024 * 1024,
+    maxEntries: 10_000, maxWork: 100_000,
+});
 /** Resolve the current profile and identical inspection limits for both Workspace paths. */
 export function createTelegramWorkspaceJournalAccess(deps) {
     const namespace = () => {
@@ -2535,13 +2545,7 @@ export function createTelegramWorkspaceJournalAccess(deps) {
                 botToken,
                 botId: deps.getBotId(),
             }),
-            limits: {
-                maxDirectoryEntries: 10_000,
-                maxFiles: 4096,
-                maxBytes: 64 * 1024 * 1024,
-                maxEntries: 10_000,
-                maxWork: 100_000,
-            },
+            limits: { ...journalNamespaceLimits },
         };
     };
     return {
@@ -2883,8 +2887,7 @@ export function withTelegramThreadCleanupIssuance(owned, serialize, clear, issue
 export function prepareTelegramThreadCleanupInspection(scope, references) {
     return {
         ...scope,
-        limits: { maxDirectoryEntries: 10_000, maxFiles: 4096, maxBytes: 64 * 1024 * 1024,
-            maxEntries: 10_000, maxWork: 100_000 },
+        limits: { ...journalNamespaceLimits },
         withSourceReference(path, operation) {
             return references.withReference({ referenceClass: "operator-disposition",
                 recoveryKey: createTelegramUpdateJournalBindingKey({ path, profileName: scope.profile, botIdentity: scope.botIdentity }),
@@ -4042,29 +4045,23 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(deps) {
         const recoveryKey = createTelegramUpdateJournalBindingKey({ path, profileName, botIdentity });
         const readProtectedFile = () => {
             storage.assertStorage();
-            const evidence = inspectTelegramUpdateJournalFamily({ ...sourceAccess, path, profile: profileName, botIdentity });
+            const { evidence } = inspectTelegramUpdateJournalRetention({ ...sourceAccess, path, profile: profileName, botIdentity });
             return evidence.kind === "present" ? evidence.file : undefined;
         };
         return {
             runtimeKey: JSON.stringify({ path, profileName, botIdentity }),
             recoveryKey,
             ...(strict && completionJournal?.acceptAdmitted && options.queueRuntimeIdentity ? {
-                async acceptHandoffForSettlement(sourceKey, input, assertActive, onReleaseError) {
-                    if (sourceKey !== recoveryKey)
-                        throw createJournalError("conflict", path, "mismatched handoff source binding");
-                    const group = { queueKind: input.queueKind, receiptId: input.receiptId, sourceUpdateIds: [...input.sourceUpdateIds] };
-                    validateQueuedReceiptObservation({ ...group, queueOwner: input.expectedOwner }, path);
-                    const accepted = await completionJournal.acceptAdmitted(input, assertActive, onReleaseError);
-                    if (accepted.duplicate)
-                        return { accepted };
-                    const exact = { ...group, queueOwner: { ...accepted.queueOwner } };
-                    return { accepted, complete(isCurrent) {
-                            if (!isCurrent())
-                                throw createJournalError("conflict", path, "requires current accepted handoff authority");
-                            return completionJournal.completeQueued([exact], isCurrent);
-                        } };
-                },
+                acceptHandoffForSettlement: createHandoffAcceptance(path, recoveryKey, completionJournal),
             } : {}),
+            readUnifiedPollingCursor() {
+                return storage.withSourceSerialization?.(() => {
+                    storage.assertStorage();
+                    const source = readTelegramUpdateJournalSource({ ...sourceAccess, path, profile: profileName, botIdentity,
+                        version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
+                    return source.kind === "present" ? source.file.acceptedThroughUpdateId : undefined;
+                }, "try");
+            },
             readForProtection() {
                 // Protection must never turn corruption/recovery into empty-work evidence.
                 return { entries: readProtectedFile()?.entries ?? [] };
@@ -4073,7 +4070,8 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(deps) {
                 storage.assertStorage();
                 return inspectTelegramUpdateJournalRetention({ ...sourceAccess, path, profile: profileName, botIdentity })
                     .retainedInputs.flatMap(row => row.journalBindingKey === recoveryKey && row.cancelledRoutingText
-                    ? [{ journalBindingKey: row.journalBindingKey, updateId: row.updateId, ...row.cancelledRoutingText }] : []);
+                    ? [{ journalBindingKey: row.journalBindingKey, updateId: row.updateId, ...row.cancelledRoutingText,
+                            retainedPath: row.path, originalTarget: row.originalTarget }] : []);
             },
             inspectGroupExpiryForProtection(updateIds) {
                 const file = readProtectedFile();
@@ -4145,9 +4143,9 @@ export function createTelegramUpdateJournalReferenceRegistry(input = {}) {
     };
 }
 /** The legacy transfer precedes worker creation; its caller holds the exact polling reference. */
-export function captureTelegramLegacyCursorTransfer(binding, resolve, isCurrent, isPending, withCursor, onReleaseError) {
-    const { readCursorSource, appendAdmitted } = binding.journal;
-    if (!readCursorSource || !appendAdmitted)
+export function captureTelegramLegacyCursorTransfer(binding, resolve, isCurrent, isPending, withCursor, onReleaseError, unifiedReferences) {
+    const { readCursorSource, appendAdmitted, withUnifiedCursorRemoval } = binding.journal;
+    if (!readCursorSource || !appendAdmitted || (unifiedReferences && !withUnifiedCursorRemoval))
         throw new Error("Telegram legacy cursor admission is unavailable.");
     const { runtimeKey, recoveryKey } = binding;
     const current = () => {
@@ -4163,6 +4161,7 @@ export function captureTelegramLegacyCursorTransfer(binding, resolve, isCurrent,
     let original;
     return {
         assertCurrent,
+        guardRemoval: unifiedReferences && ((remove) => withUnifiedCursorRemoval(unifiedReferences, remove)),
         readJournal() {
             const file = readCursorSource();
             original ??= file;
@@ -4176,7 +4175,7 @@ export function captureTelegramLegacyCursorTransfer(binding, resolve, isCurrent,
             return appendAdmitted([], current, () => {
                 if (!isPending())
                     throw new Error("Telegram legacy cursor transfer was superseded.");
-            }, onReleaseError, { legacy, cursor, withCursor });
+            }, onReleaseError, { legacy, cursor, withCursor, unifiedReferences });
         },
     };
 }
@@ -4219,11 +4218,12 @@ function matchJournalQueuedGroup(rows, expected, offer) {
     return entries;
 }
 function inspectJournalQueuedReceipt(file, expected, path, offer) {
-    if (!isTelegramUpdateJournalLegacyFamilyVersion(file.version))
-        throw createJournalError("invalid", path, "queue receipt observation requires an exact legacy v1 source handle");
+    if (!supportsRoutingCustody(file.version))
+        throw createJournalError("invalid", path, "queue receipt observation requires a supported custody source");
     const { queueOwner } = expected;
     const entries = matchJournalQueuedGroup(file.entries, expected, offer);
-    if (!entries)
+    if (!entries || (isTelegramUnifiedInputJournalVersion(file.version) &&
+        entries.some(row => !row.inputProvenance || row.preApprovalExcluded !== false)))
         return undefined;
     return {
         receipt: {
@@ -4239,7 +4239,7 @@ function inspectJournalQueuedReceipt(file, expected, path, offer) {
     };
 }
 function inspectJournalSourceCompletion(file, completion, path) {
-    if (!isTelegramUpdateJournalLegacyFamilyVersion(file.version) && file.version !== TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION)
+    if (!supportsRoutingCustody(file.version) && file.version !== TELEGRAM_UPDATE_JOURNAL_PRIVATE_TEXT_VERSION)
         throw createJournalError("invalid", path, "source completion requires a legacy v1 or explicit v4 source");
     const retained = file.sourceCompletions?.find((value) => value.updateId === completion.updateId);
     if (!retained)
@@ -4743,6 +4743,38 @@ function isExactQueuedReceiptEntry(entry, requestedIds, queueKind, owner) {
         entry.queueHandoff === undefined &&
         areTelegramUpdateJournalQueueOwnersEqual(entry.queueOwner, owner));
 }
+function createEmptyProbeCompletion(context) {
+    const { path, profile, expectedIdentity, runMutation, sourceAccess, readCurrentStrict, publishMutation, onPublicationBoundary } = context;
+    return (stop, revision, isCurrent) => {
+        const root = getTelegramUpdateJournalRoot(path);
+        const guard = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity });
+        runMutation(read => {
+            const check = () => {
+                if (!isCurrent() || !isDeepStrictEqual(readLowCursorStopEvidence(guard, root, profile, expectedIdentity.tokenSha256), stop))
+                    throw createJournalError("conflict", path, "empty probe authority changed");
+            };
+            check();
+            const current = sourceAccess ? read() : readCurrentStrict(false);
+            const file = current.file;
+            if ((file.revision ?? 0) !== revision || stop.last >= stop.savedCursor || file.entries.length ||
+                file.operatorDispositions?.length || file.sourceCompletions?.length)
+                throw createJournalError("conflict", path, "empty probe custody changed");
+            if (file.acceptedThroughUpdateId === stop.savedCursor) {
+                // Cursor zero means no historical ACK. Persist the exact receipt before retiring the shared guard.
+                publishMutation(current, [], true, undefined, 0, (phase, target) => {
+                    onPublicationBoundary?.(phase, target);
+                    if (phase === "after-write-before-rename")
+                        check();
+                }, undefined, undefined, stop);
+            }
+            else if (file.acceptedThroughUpdateId !== 0 || !isDeepStrictEqual(file.emptyProbeStop, stop)) {
+                throw createJournalError("conflict", path, "empty probe predecessor changed");
+            }
+            check();
+            unlinkSync(guard);
+        });
+    };
+}
 function createTelegramJournalQueueReceiptOperations(context) {
     const { path, queueRuntimeIdentity, runMutation, sourceAccess, version, publishMutation, onPublicationBoundary, getNowMs, getQueueProcessLiveness, runMutationCore, } = context;
     // Handoff and dead-owner disposal may change only proven custody, never repair a damaged family.
@@ -5098,6 +5130,7 @@ function createTelegramJournalQueueReceiptOperations(context) {
                             ? { preApprovalExcluded: entry.preApprovalExcluded }
                             : {}),
                         ...(entry.privateTextReply ? { privateTextReply: structuredClone(entry.privateTextReply) } : {}),
+                        ...(entry.routingInput ? { routingInput: structuredClone(entry.routingInput) } : {}),
                         state: "queued",
                         queueKind: input.queueKind,
                         queueReceiptId: input.receiptId,
@@ -5250,8 +5283,17 @@ function createTelegramJournalQueueReceiptOperations(context) {
                         serializedBytes: current.serializedBytes,
                     };
                 }
+                const scope = context.recoveryBinding;
+                if (isTelegramUnifiedInputJournalVersion(version) && (!scope?.isCurrent() || deadOwner.handoffId ||
+                    receiptEntries.some(row => row.inputProvenance?.recipientBindingKey !== scope.recipientBindingKey ||
+                        row.preApprovalExcluded !== false || row.queueHandoff)))
+                    throw createJournalError("conflict", path, "queued recovery requires exact untransferred recipient custody");
                 const recoveredUpdateIds = [...requestedIds].sort((a, b) => a - b);
-                const published = publishMutation(current, current.file.entries.filter((entry) => !requestedIds.has(entry.updateId)), true);
+                const published = publishMutation(current, current.file.entries.filter((entry) => !requestedIds.has(entry.updateId)), true, undefined, undefined, scope ? (stage, target) => {
+                    context.onPublicationBoundary?.(stage, target);
+                    if (!scope.isCurrent())
+                        throw createJournalError("conflict", path, "queued recovery authority changed");
+                } : context.onPublicationBoundary);
                 return {
                     status: "recovered",
                     previousOwner: cloneJournalQueueOwner(deadOwner),
@@ -5436,7 +5478,7 @@ function createTelegramJournalDispositionOperations(context) {
         },
         inspectPendingRetention(entry, scope) {
             return runMutation(readCurrent => {
-                if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
+                if (!supportsRoutingCustody(version)) {
                     throw createJournalError("unsupported-version", path, "pending retention requires the legacy v1 source");
                 }
                 const expected = validateJournalEntry(entry, path, version);
@@ -5470,7 +5512,7 @@ function createTelegramJournalDispositionOperations(context) {
         },
         abandonPending(input) {
             return runMutation((readCurrent) => {
-                if (!isTelegramUpdateJournalLegacyFamilyVersion(version)) {
+                if (!supportsRoutingCustody(version)) {
                     throw createJournalError("unsupported-version", path, "pending abandonment requires the legacy v1 source");
                 }
                 const journalBindingKey = createTelegramUpdateJournalBindingKey({
@@ -5638,7 +5680,7 @@ function createTelegramJournalDispositionOperations(context) {
 function createTelegramJournalRoutingInputs(context) {
     const { runMutation, version, path, profile, expectedIdentity, maxEntries, sourceAccess, readCurrentStrict, getNowMs, maxBytes, publishMutation, onPublicationBoundary, } = context;
     const mutateRoutingInputs = (input, select, publishedAtMs, chooser) => runMutation((readCurrent) => {
-        if (!isTelegramUpdateJournalLegacyFamilyVersion(version))
+        if (!supportsRoutingCustody(version))
             throw createJournalError("unsupported-version", path, "routing input lifetime requires a private v1 source");
         const binding = createTelegramUpdateJournalBindingKey({
             path,
@@ -5674,6 +5716,7 @@ function createTelegramJournalRoutingInputs(context) {
             const entry = current.file.entries.find((value) => value.updateId === original.updateId);
             if (!entry ||
                 entry.state !== "pending" ||
+                entry.preApprovalExcluded ||
                 original.state !== "pending" ||
                 entry.inputClaim ||
                 entry.inputProvenance ||
@@ -6293,8 +6336,97 @@ function mergeJournalAppend(file, path, normalizedUpdates, previousAcceptedThrou
     }
     return { entriesById, addedUpdateIds, duplicateUpdateIds };
 }
+const handoffAdmission = (ledger) => ({
+    ledger, operationId: `journal-handoff:${randomUUID()}`, operationKind: "queue.handoff",
+    scopes: [{ kind: "profile" }],
+});
+function createAdmittedHandoff(path, workspaceAdmission, assertStorage, runMutationCore) {
+    return (mutate) => async (input, assertActive, onReleaseError) => {
+        assertStorage();
+        const { isCurrent, ...data } = input;
+        const request = { ...structuredClone(data), isCurrent };
+        return runWithTelegramWorkspaceAdmissionsAsync({
+            ...handoffAdmission(workspaceAdmission), assertCurrent: assertActive, onReleaseError,
+            async operation() {
+                assertStorage();
+                // Full donor/recipient proof outside State, then again at the fresh family CAS.
+                if (!isCurrent())
+                    throw createJournalError("conflict", path, "queue handoff authority is no longer current");
+                return mutate(request, runMutationCore);
+            },
+        });
+    };
+}
+function createHandoffAcceptance(path, recoveryKey, completionJournal) {
+    return async function (sourceKey, input, assertActive, onReleaseError) {
+        if (sourceKey !== recoveryKey)
+            throw createJournalError("conflict", path, "mismatched handoff source binding");
+        const group = { queueKind: input.queueKind, receiptId: input.receiptId, sourceUpdateIds: [...input.sourceUpdateIds] };
+        validateQueuedReceiptObservation({ ...group, queueOwner: input.expectedOwner }, path);
+        const accepted = await completionJournal.acceptAdmitted(input, assertActive, onReleaseError);
+        if (accepted.duplicate)
+            return { accepted };
+        const exact = { ...group, queueOwner: { ...accepted.queueOwner } };
+        return { accepted, complete(isCurrent) {
+                if (!isCurrent())
+                    throw createJournalError("conflict", path, "requires current accepted handoff authority");
+                return completionJournal.completeQueued([exact], isCurrent);
+            } };
+    };
+}
+export function telegramJournalAppendAdmission(workspaceAdmission, path, canonicalUpdates, requestedAcceptedThroughUpdateId) {
+    const operationHash = createHash("sha256").update(path).update("\0");
+    for (const update of canonicalUpdates) {
+        operationHash.update(String(update.update_id)).update("\0");
+    }
+    operationHash.update(String(requestedAcceptedThroughUpdateId ?? "none"));
+    return {
+        ledger: workspaceAdmission,
+        operationId: `journal:${operationHash.digest("hex")}`,
+        operationKind: "journal.append",
+        scopes: getTelegramUpdateJournalAdmissionScopes(canonicalUpdates),
+    };
+}
+function occupiedPredecessor(file) {
+    return file.entries.length || file.operatorDispositions?.length || file.sourceCompletions?.length || file.emptyProbeStop;
+}
+/** State or Config already fences the caller; inspect under rooted source exclusion without repair. */
+function inspectUnifiedPredecessors(path, profile, botIdentity, references) {
+    const root = getTelegramUpdateJournalRoot(path);
+    if (!isTelegramPollingJournalPath(path, root, profile))
+        throw createJournalError("conflict", path, "requires a canonical polling source");
+    // The elected path is the only polling authority. Even when it is already
+    // unified, unclaimed work in another family must not be bypassed or copied.
+    const namespace = inspectTelegramSessionJournalNamespace({
+        directory: root, profile, pollingPath: path, botIdentity, limits: journalNamespaceLimits,
+        withSourceReference: references && ((journalPath, read) => references.withReference({
+            referenceClass: "polling-bootstrap",
+            recoveryKey: createTelegramUpdateJournalBindingKey({ path: journalPath, profileName: profile, botIdentity }),
+        }, read)),
+    });
+    const polling = namespace.sources.find(item => item.role === "polling")?.evidence;
+    const hasCursor = polling?.kind === "present" && polling.file.acceptedThroughUpdateId !== undefined;
+    for (const other of namespace.sources) {
+        if (other.role === "polling")
+            continue;
+        const file = other.evidence.kind === "present" ? other.evidence.file : undefined;
+        if (!file || file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION || occupiedPredecessor(file) ||
+            (!hasCursor && file.acceptedThroughUpdateId !== undefined && isTelegramPollingJournalPath(other.path, root, profile)) ||
+            lstatSync(`${other.path}.retained`, { throwIfNoEntry: false }))
+            throw createJournalError("conflict", other.path, "independent journal requires custody reconciliation");
+    }
+    return polling?.kind === "present" ? polling.file : undefined;
+}
+function assertUnifiedCursorTransfer(path, profile, botIdentity, references) {
+    const file = inspectUnifiedPredecessors(path, profile, botIdentity, references);
+    if ((file && (file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION || occupiedPredecessor(file) ||
+        !isDeepStrictEqual(file.botIdentity, botIdentity))) ||
+        lstatSync(`${path}.retained`, { throwIfNoEntry: false }) ||
+        readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity }), getTelegramUpdateJournalRoot(path), profile, botIdentity.tokenSha256))
+        throw createJournalError("conflict", path, "polling predecessor requires custody reconciliation");
+}
 /** Elected polling startup only. Recipients never initialize, convert or repair their source. */
-export function prepareTelegramUnifiedPollingSource(options, isCurrent) {
+export function prepareTelegramUnifiedPollingSource(options, isCurrent, references) {
     const view = createTelegramUnifiedInputJournalView(options);
     const { path, botIdentity, withSourceSerialization } = options;
     const profile = options.profileName ?? TELEGRAM_DEFAULT_PROFILE_NAME;
@@ -6318,6 +6450,8 @@ export function prepareTelegramUnifiedPollingSource(options, isCurrent) {
     };
     options.withWriterAdmission(() => withSourceSerialization(() => withTelegramJournalFamilyTransaction(path, () => {
         check();
+        inspectUnifiedPredecessors(path, profile, botIdentity, references);
+        check();
         const scope = { ...options.sourceAccess, path, profile, botIdentity };
         let previous;
         try {
@@ -6339,8 +6473,7 @@ export function prepareTelegramUnifiedPollingSource(options, isCurrent) {
             readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity }), root, profile, botIdentity.tokenSha256))
             throw createJournalError("conflict", path, "retained custody or stopped cursor prevents polling cutover");
         const prior = previous?.evidence.kind === "present" ? previous.evidence.file : undefined;
-        if (prior && (prior.entries.length || prior.operatorDispositions?.length || prior.sourceCompletions?.length ||
-            prior.emptyProbeStop || !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
+        if (prior && (occupiedPredecessor(prior) || !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
             (prior.botIdentity.botId === undefined && previous?.segments.some(item => item.botId !== undefined))))
             throw createJournalError("conflict", path, "polling predecessor requires custody reconciliation");
         const next = { ...(prior ?? { profile, botIdentity, entries: [] }), version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION };
@@ -6471,6 +6604,29 @@ export function createTelegramUnifiedInputJournalView(options) {
         return input.operation === "verify" ? { kind: "ready" }
             : { kind: "completed", removedUpdateIds: [...ids] };
     }, result => result.kind === "completed" ? { removedUpdateIds: result.removedUpdateIds } : undefined);
+    const context = {
+        path, profile, version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, sourceAccess, expectedIdentity, maxEntries, maxBytes,
+        getNowMs: Date.now, getQueueProcessLiveness: getTelegramProcessLiveness, queueRuntimeIdentity: options.queueRuntimeIdentity,
+        onPublicationBoundary, runMutation: runtime.runMutation, runMutationCore: runtime.runMutationCore,
+        readCurrentStrict: () => runtime.readAcquiredSource(acquireSource()), publishMutation,
+    };
+    const { inspectPendingRetention, abandonPending } = createTelegramJournalDispositionOperations(context);
+    const handoff = (() => {
+        if (!options.workspaceAdmission || !options.queueRuntimeIdentity)
+            return;
+        const { offer, accept, cancelQueuedHandoff, completeQueued } = createTelegramJournalQueueReceiptOperations(context);
+        const admitted = createAdmittedHandoff(path, options.workspaceAdmission, storage.assertStorage, runtime.runMutationCore);
+        return { offerAdmitted: admitted(offer), cancelQueuedHandoff,
+            acceptHandoffForSettlement: createHandoffAcceptance(path, bindingKey, { acceptAdmitted: admitted(accept), completeQueued }) };
+    })();
+    const readForProtection = () => {
+        storage.assertStorage();
+        const result = readTelegramUpdateJournalSource({ ...sourceAccess, path, profile, botIdentity: expectedIdentity,
+            version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
+        if (result.kind !== "present")
+            throw createJournalError("conflict", path, "unified polling source is unavailable");
+        return result.file;
+    };
     function requireBootstrap(file, cursor) {
         if (file.acceptedThroughUpdateId !== cursor || file.entries.length || file.pollingBatch ||
             file.emptyProbeStop || file.sourceCompletions?.length || file.operatorDispositions?.length ||
@@ -6479,6 +6635,34 @@ export function createTelegramUnifiedInputJournalView(options) {
     }
     return {
         journalBindingKey: bindingKey,
+        routingInputs: createTelegramJournalRoutingInputs(context), inspectPendingRetention, abandonPending, readForProtection, handoff,
+        completeEmptyProbe: createEmptyProbeCompletion(context),
+        recoverQueued(input, recipientBindingKey, isCurrent) {
+            if (!context.queueRuntimeIdentity || !recipientBindingKey || !isCurrent())
+                throw createJournalError("conflict", path, "queued recovery requires a current recipient");
+            return createTelegramJournalQueueReceiptOperations({ ...context, recoveryBinding: { recipientBindingKey, isCurrent } })
+                .recoverDeadQueueOwner(input);
+        },
+        completeTransport(source, isCurrent) {
+            // Only a Worker-local action can consume an unclaimed input. Recipient ACKs
+            // use reconcileForwarding and never enter this removal transaction.
+            return runtime.runMutation(read => {
+                if (!isCurrent())
+                    return false;
+                const current = read();
+                const entry = current.file.entries.find(row => row.updateId === source.updateId);
+                if (!entry || entry.inputClaim || entry.inputProvenance || entry.preApprovalExcluded !== false ||
+                    (entry.state !== "pending" && entry.state !== "retry-wait") || entry.routingInput?.phase === "waiting" ||
+                    !isDeepStrictEqual(createTelegramUpdateJournalEntryDigest(entry), source))
+                    return false;
+                publishMutation(current, current.file.entries.filter(row => row !== entry), true, undefined, undefined, (phase, target) => {
+                    onPublicationBoundary(phase, target);
+                    if (!isCurrent())
+                        throw createJournalError("conflict", path, "local disposition authority changed");
+                });
+                return true;
+            }, "try");
+        },
         recordLowCursorStop(input) {
             return recordPollingStop(path, profile, expectedIdentity, input, commit => runtime.runMutation(read => commit(read().file.acceptedThroughUpdateId)));
         },
@@ -6509,14 +6693,7 @@ export function createTelegramUnifiedInputJournalView(options) {
             }, "try");
         },
         readSnapshot() {
-            return options.withSourceSerialization(() => {
-                storage.assertStorage();
-                const result = readTelegramUpdateJournalSource({ ...sourceAccess, path, profile, botIdentity: expectedIdentity,
-                    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
-                if (result.kind !== "present" || !isTelegramUnifiedInputJournalVersion(result.file.version))
-                    throw createJournalError("conflict", path, "unified polling source is unavailable");
-                return result.file;
-            });
+            return options.withSourceSerialization(readForProtection);
         },
         settleQueuedGroup,
         failRunning(input) {
@@ -6528,13 +6705,14 @@ export function createTelegramUnifiedInputJournalView(options) {
                 if (checked.kind !== "completed" || checked.entry.updateId !== failure.updateId ||
                     !expectedClaim.executionUpdate)
                     return { kind: "refused", reason: "conflict" };
-                const { inputClaim: _claim, ...original } = checked.entry;
+                const { inputClaim: _claim, routingInput, ...original } = checked.entry;
+                // Failure digests describe the recipient view, not the donor's chooser.
                 const projection = { ...original, update: expectedClaim.executionUpdate };
                 validateJournalExecutionFailure(path, failure);
                 const failed = prepareJournalExecutionFailure(path, failure, projection);
                 // Retain the original packet. Only the live scheduler may retry its projection.
                 // Rotate the acquisition so delayed completions cannot spend the retry.
-                const entry = { ...failed, update: original.update, ...(failed.state === "retry-wait" ? {
+                const entry = { ...failed, update: original.update, ...(routingInput ? { routingInput } : {}), ...(failed.state === "retry-wait" ? {
                         inputClaim: { ...expectedClaim, owner: { ...expectedClaim.owner, acquisitionId: randomUUID() } },
                     } : {}) };
                 return { kind: "recorded", entry };
@@ -6596,15 +6774,22 @@ export function createTelegramUnifiedInputJournalView(options) {
                 const current = read();
                 if (expectedCursor === undefined)
                     requireBootstrap(current.file, undefined);
+                const reopen = input.cutover;
+                if (reopen && (reopen.recoveryKey !== bindingKey || !reopen.current() || replayCount !== 0 ||
+                    !Object.hasOwn(reopen, "offset") || reopen.offset !== undefined ||
+                    (current.file.revision ?? 0) !== reopen.revision ||
+                    !isDeepStrictEqual(current.file.pollingBatch, reopen.previous) ||
+                    !permitsPollingCutover(current.file, [...evidence], updates.map(row => row.update_id))))
+                    throw createJournalError("conflict", path, "polling cutover is not authorized");
                 if (!current.exists || current.file.acceptedThroughUpdateId !== expectedCursor ||
-                    (expectedCursor !== undefined && updates[0].update_id <= expectedCursor) ||
-                    current.file.emptyProbeStop || readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity }), getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256))
+                    (!reopen && expectedCursor !== undefined && updates[0].update_id <= expectedCursor) ||
+                    readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity }), getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256))
                     throw createJournalError("conflict", path, "polling cursor changed or stopped before admission");
                 if (replayCount && !isDeepStrictEqual(current.file.pollingBatch?.slice(-replayCount), evidence.slice(0, replayCount)))
                     throw createJournalError("conflict", path, "polling replay does not match the saved packet");
                 if (typeof excluded !== "boolean")
                     throw createJournalError("pairing-evidence", path, "missing exclusion evidence");
-                const { entriesById, addedUpdateIds, duplicateUpdateIds } = mergeJournalAppend(current.file, path, durable, expectedCursor, Date.now, excluded);
+                const { entriesById, addedUpdateIds, duplicateUpdateIds } = mergeJournalAppend(current.file, path, durable, reopen ? undefined : expectedCursor, Date.now, excluded);
                 assertCurrent();
                 const published = publishMutation(current, [...entriesById.values()], addedUpdateIds.length > 0, current.file.operatorDispositions, cursor, (phase, target) => {
                     onPublicationBoundary(phase, target);
@@ -6664,6 +6849,24 @@ export function createTelegramUnifiedInputJournalView(options) {
                 }
                 return { kind: kind, entries };
             }, result => result.kind === "acquired" ? { entries: result.entries } : undefined);
+        },
+        beginSelected(input) {
+            // A Live Rebind has already applied its destination. Publish only the
+            // running claim, never a recoverable ready row between apply and release.
+            return runUnifiedInputMutation("selected input release", input, reason => ({ kind: "refused", reason }), authority => {
+                const original = authority.entries.find(row => row.updateId === input.expectedSource.updateId);
+                if (!original || original.state !== "pending" || original.routingInput?.phase !== "selected" ||
+                    original.inputClaim || original.routingInput.expiresAtMs <= input.nowMs)
+                    return { kind: "refused", reason: "stale-source" };
+                // Cross-tab projection clears optional reply fields. Both halves of
+                // this CAS and the warm execution proof must use the persisted shape.
+                const executionUpdate = normalizeIncomingJournaledUpdate(input.executionUpdate, path);
+                const acquired = transitionTelegramUpdateJournalInputAcquisition({ ...input, executionUpdate, authority });
+                if (acquired.kind !== "acquired")
+                    return { kind: "refused", reason: "stale-source" };
+                return transitionTelegramUpdateJournalInputBegin({ ...input, executionUpdate, expectedClaim: acquired.claim,
+                    authority: { ...authority, entries: authority.entries.map(row => row === original ? acquired.entry : row) } });
+            }, result => result.kind === "begun" ? { entries: [result.entry] } : undefined);
         },
         beginForwarded(input) {
             // A stale final member must not strand the rest of an album in running state.
@@ -7214,10 +7417,6 @@ function openJournalStore(options, storage, transactionMode) {
         readCurrent,
         withWriterAdmission: options.withWriterAdmission,
     });
-    const handoffAdmission = (ledger) => ({
-        ledger, operationId: `journal-handoff:${randomUUID()}`, operationKind: "queue.handoff",
-        scopes: [{ kind: "profile" }],
-    });
     const runHandoffMutation = (operation) => {
         if (!workspaceAdmission)
             return runMutation(operation);
@@ -7380,6 +7579,11 @@ function openJournalStore(options, storage, transactionMode) {
             }
             let current;
             try {
+                if (poll && "legacy" in poll && poll.unifiedReferences) {
+                    if (!withSourceSerialization?.assertRoot)
+                        throw createJournalError("conflict", path, "requires rooted cursor serialization");
+                    assertUnifiedCursorTransfer(path, profile, expectedIdentity, poll.unifiedReferences);
+                }
                 current = poll && !sourceAccess ? readCurrentStrict(false) : readCurrent();
                 if (poll && "legacy" in poll) {
                     if (current.file.acceptedThroughUpdateId !== undefined || !isDeepStrictEqual(current.file, poll.legacy))
@@ -7460,17 +7664,7 @@ function openJournalStore(options, storage, transactionMode) {
         const admission = () => {
             if (!workspaceAdmission)
                 return undefined;
-            const operationHash = createHash("sha256").update(path).update("\0");
-            for (const update of canonicalUpdates) {
-                operationHash.update(String(update.update_id)).update("\0");
-            }
-            operationHash.update(String(requestedAcceptedThroughUpdateId ?? "none"));
-            return {
-                ledger: workspaceAdmission,
-                operationId: `journal:${operationHash.digest("hex")}`,
-                operationKind: "journal.append",
-                scopes: getTelegramUpdateJournalAdmissionScopes(canonicalUpdates),
-            };
+            return telegramJournalAppendAdmission(workspaceAdmission, path, canonicalUpdates, requestedAcceptedThroughUpdateId);
         };
         return { append, admission, appendUnderSource: () => transactionalAppendWithEvidence() };
     }
@@ -7498,32 +7692,7 @@ function openJournalStore(options, storage, transactionMode) {
                 : readEvidence();
             return withWriterAdmission(readSerialized);
         },
-        completeEmptyProbe(stop, revision, isCurrent) {
-            const root = getTelegramUpdateJournalRoot(path);
-            const guard = getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity: expectedIdentity });
-            runMutation(read => {
-                const check = () => {
-                    if (!isCurrent() || !isDeepStrictEqual(readLowCursorStopEvidence(guard, root, profile, expectedIdentity.tokenSha256), stop))
-                        throw createJournalError("conflict", path, "empty probe authority changed");
-                };
-                check();
-                const current = sourceAccess ? read() : readCurrentStrict(false);
-                const file = current.file;
-                if ((file.revision ?? 0) !== revision || stop.last >= stop.savedCursor || file.entries.length ||
-                    file.operatorDispositions?.length || file.sourceCompletions?.length)
-                    throw createJournalError("conflict", path, "empty probe custody changed");
-                if (file.acceptedThroughUpdateId === stop.savedCursor) {
-                    check();
-                    // Cursor zero means no historical ACK. Persist the exact receipt before retiring the shared guard.
-                    publishMutation(current, [], true, undefined, 0, onPublicationBoundary, undefined, undefined, stop);
-                }
-                else if (file.acceptedThroughUpdateId !== 0 || !isDeepStrictEqual(file.emptyProbeStop, stop)) {
-                    throw createJournalError("conflict", path, "empty probe predecessor changed");
-                }
-                check();
-                unlinkSync(guard);
-            });
-        },
+        completeEmptyProbe: createEmptyProbeCompletion(operations),
         recordLowCursorStop(input) {
             return recordPollingStop(path, profile, expectedIdentity, input, commit => runMutation(read => commit((sourceAccess ? read() : readCurrentStrict(false)).file.acceptedThroughUpdateId)));
         },
@@ -7560,24 +7729,16 @@ function openJournalStore(options, storage, transactionMode) {
             assertStorage();
             return readCurrentStrict(false).file;
         };
-        const admittedHandoff = (mutate) => async (input, assertActive, onReleaseError) => {
-            assertStorage();
-            const { isCurrent, ...data } = input;
-            const request = { ...structuredClone(data), isCurrent };
-            return runWithTelegramWorkspaceAdmissionsAsync({
-                ...handoffAdmission(workspaceAdmission), assertCurrent: assertActive, onReleaseError,
-                async operation() {
-                    assertStorage();
-                    // Full donor/recipient proof outside State, then again at the fresh family CAS.
-                    if (!isCurrent())
-                        throw createJournalError("conflict", path, "queue handoff authority is no longer current");
-                    return mutate(request, runMutationCore);
-                },
-            });
-        };
+        const admittedHandoff = createAdmittedHandoff(path, workspaceAdmission, assertStorage, runMutationCore);
         journal.offerAdmitted = admittedHandoff(offer);
         journal.acceptAdmitted = admittedHandoff(accept);
         journal.readCursorSource = readCursorSource;
+        if (withSourceSerialization?.assertRoot)
+            journal.withUnifiedCursorRemoval = (references, remove) => withSourceSerialization(() => {
+                assertStorage();
+                assertUnifiedCursorTransfer(path, profile, expectedIdentity, references);
+                remove();
+            }, "try");
         journal.assertBootstrap = cursor => assertBootstrap(readCursorSource(), cursor);
         const trySource = withSourceSerialization && rootedSourceAttempts.get(withSourceSerialization);
         journal.appendAdmitted = async (updates, isCurrent, assertActive, onReleaseError, polling, forwarded) => {

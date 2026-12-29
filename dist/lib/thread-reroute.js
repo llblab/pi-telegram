@@ -593,7 +593,7 @@ function createTelegramTemporaryThreadCleanup(context) {
             reportCancellationOutcome = false;
             try {
                 deps.recordRuntimeEvent?.("routing", retained.cleanupIssued
-                    ? "Routing cancelled; Thread removal is unconfirmed and will not be retried."
+                    ? Threads.TELEGRAM_ORPHAN_REMOVAL_UNCONFIRMED
                     : "Routing cancelled; Thread cleanup is blocked by work protection or unavailable proof.", {
                     phase: "orphan-cancel-cleanup-outcome",
                     outcome: retained.cleanupIssued ? "unconfirmed" : "retained",

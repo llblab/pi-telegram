@@ -178,7 +178,13 @@ type TelegramLiveRebindSelectedCommandReference = {
 };
 
 /** One warm live attempt with independent leader input/cleanup grants and exact peer donor settlement; no startup recovery or legacy Restore ACK. */
+type RebindStateEntry = (
+  commit: (loan: NonNullable<Threads.TelegramWorkspaceRestoreAuthority["stateLoan"]>) => void,
+  current: () => boolean,
+) => void | Promise<void>;
+
 export function createTelegramLiveRebindCoordinator(input: {
+  enterState?: RebindStateEntry;
   request: Threads.TelegramWorkspaceRestoreRequest;
   /** Captures caller source/reference, admission, profile, transport and Pi lifetime. */
   authority: Threads.TelegramWorkspaceRestoreAuthority;
@@ -321,6 +327,22 @@ export function createTelegramLiveRebindCoordinator(input: {
       ),
     );
   const authority = { executor, operatorUserId, isCurrent: current };
+  // Only wait for State before the CAS. Never repeat an entered mutation or
+  // keep the loan across an IPC call, recipient wake or donor settlement.
+  const advance = (
+    expected: Threads.TelegramWorkspaceLiveRebindIntent,
+    step: "release" | "issue-input" | "accept-input",
+    grant = authority,
+  ) => {
+    const store = input.restoreStore;
+    if (!input.enterState || recipient?.kind !== "follower")
+      return store.advanceLiveRebind(expected, step, grant);
+    let next: Threads.TelegramWorkspaceLiveRebindIntent | undefined;
+    const waiting = input.enterState(stateLoan => {
+      next = store.advanceLiveRebind(expected, step, { ...grant, stateLoan });
+    }, () => input.restoreStore === store && grant.isCurrent());
+    return waiting ? waiting.then(() => next) : next;
+  };
   const retained = () => {
     if (!current()) return undefined;
     const intent = input.restoreStore
@@ -471,7 +493,12 @@ export function createTelegramLiveRebindCoordinator(input: {
       const proof = checkCanonical(intent, "bounded");
       if (!(proof instanceof Promise ? await proof : proof)) return "unknown";
     }
-    const accepted = acceptInput(intent);
+    let accepted: Threads.TelegramWorkspaceLiveRebindIntent | undefined;
+    if (intent.inputRelease === "issued" && input.enterState) {
+      try { accepted = await advance(intent, "accept-input"); }
+      catch { accepted = retained(); }
+      if (accepted?.inputRelease !== "accepted") return "unknown";
+    } else accepted = acceptInput(intent);
     if (!accepted) return "unknown";
     donorSettlementAttempted = true;
     if (accepted.inputRelease === "accepted" && !await checkCanonical(accepted, "bounded")) return "unknown";
@@ -669,7 +696,7 @@ export function createTelegramLiveRebindCoordinator(input: {
         }
         if (intent.phase === "rebound") {
           const expected = intent;
-          input.restoreStore.advanceLiveRebind(
+          const releasing = advance(
             expected,
             "release",
             recipient!.kind === "leader"
@@ -679,6 +706,7 @@ export function createTelegramLiveRebindCoordinator(input: {
                 }
               : authority,
           );
+          if (releasing instanceof Promise) await releasing;
           intent = retained();
         }
         if (
@@ -699,7 +727,10 @@ export function createTelegramLiveRebindCoordinator(input: {
             (recipient!.kind === "leader" && !leader!.isApplied(intent)) ||
             intent.inputRelease !== "held" || intent.cleanup === "issued") return "unknown";
           let issued: Threads.TelegramWorkspaceLiveRebindIntent | undefined;
-          try { issued = input.restoreStore.advanceLiveRebind(intent, "issue-input", authority); }
+          try {
+            const issuing = advance(intent, "issue-input");
+            issued = issuing instanceof Promise ? await issuing : issuing;
+          }
           catch { issued = retained(); }
           if (!issued || issued.inputRelease !== "issued" || !canonical(issued)) return "unknown";
           intent = issued;
@@ -746,6 +777,7 @@ export function createTelegramLiveRebindCoordinator(input: {
 
 /** Routing ports shared with Live Rebind; the inbound route dependencies extend this contract. */
 export interface TelegramLiveRebindRuntimeDeps<TContext> {
+  enterState?: RebindStateEntry;
   configStore: Pick<
     TelegramConfigStore,
     "get" | "getAllowedUserId" | "persistAllowedUserId" | "persist"
@@ -1912,6 +1944,7 @@ function createTelegramLiveRebindSelectionPreparation<
       deps.runWorkspaceOperation !== undefined && deps.canUsePreDispatchRebind?.(recipient) === true;
     const createCoordinator = () =>
       createTelegramLiveRebindCoordinator({
+        enterState: deps.enterState,
         request,
         messages: selection.messages,
         restoreStore: store,

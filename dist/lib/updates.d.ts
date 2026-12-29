@@ -14,6 +14,7 @@ import { type PendingTelegramControlItem, type TelegramControlQueueHandoffPayloa
 import { type TelegramTarget } from "./target.ts";
 /** Config owns the legacy pointer; the exact polling journal must publish before Config can remove it. */
 export declare function createTelegramPollingCursorPreparation(deps: {
+    unifiedInput?: boolean;
     config: Pick<TelegramConfigStore, "getLegacyPollingCursor" | "captureLegacyPollingCursor" | "captureConnectionScope">;
     references: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
     resolveBinding: () => TelegramUpdateJournalRuntimeBinding | undefined;
@@ -321,7 +322,9 @@ export declare function bindTelegramPollingRebindPrompt<T extends TelegramUpdate
     journalBindingKey: string;
     execution: TelegramUpdateExecutionFence;
     read(): TelegramUpdateJournalEntry | undefined;
-    remove(expected: TelegramUpdateJournalEntryDigest, current: () => boolean, authorizeUnderState: () => boolean): boolean;
+    /** Shared custody has already moved at recipient release; only the acknowledged intent remains to verify. */
+    sharedSource?: boolean;
+    settle(expected: TelegramUpdateJournalEntryDigest, current: () => boolean, authorizeUnderState: () => boolean): boolean;
 }): T;
 /** Reuse only live bound deferred originals; raw IDs or cold/adopted input cannot mint this carrier. */
 export declare function prepareTelegramLiveDeferredInput(values: readonly unknown[], isCurrent: () => boolean): TelegramLiveDeferredInputPreparation | undefined;
@@ -609,6 +612,7 @@ export interface TelegramUpdateWorkerJournalSnapshot {
         routingInput?: TelegramUpdateJournalRoutingInput;
         state: "pending" | "retry-wait" | "queued" | "failed";
         inputClaim?: TelegramUpdateJournalInputClaim;
+        inputProvenance?: TelegramUpdateJournalEntry["inputProvenance"];
         queueKind?: "prompt" | "control";
         queueReceiptId?: string;
         queueOwner?: TelegramUpdateJournalQueueOwner;
@@ -766,7 +770,8 @@ export interface TelegramLiveInputPreparation {
     prepareStatusConsumption?(input: TelegramLiveStatusConsumption): boolean;
     /** Native owner availability before recipient append; not admission or future target activation. */
     canPrepareStatusConsumption?(): boolean;
-    release(canRelease: () => boolean, target?: TelegramTarget & {
+    readonly sharedSource?: true;
+    release(canRelease: (commit?: (journalBindingKey: string) => void) => boolean, target?: TelegramTarget & {
         threadId: number;
     }): boolean;
     /** Ends a failed pre-append attempt only when no selected input was saved. */
@@ -967,12 +972,18 @@ interface TelegramGroupReplyAddress {
     readonly messageId: number;
 }
 interface TelegramGroupReplySource extends TelegramGroupReplyAddress {
+    readonly updateId: number;
     readonly journalBindingKey: string;
     isCurrent(): boolean;
     claim(): boolean;
 }
 /** @internal Read the original direct-dispatch source; caller-supplied clones and late lookups do not qualify. */
 export declare function getTelegramGroupReplySource(update: unknown): TelegramGroupReplySource | undefined;
+export declare function captureTelegramGroupReplyAddress(update: TelegramUpdateFlow & {
+    update_id: number;
+}): (TelegramGroupReplyAddress & {
+    readonly updateId: number;
+}) | undefined;
 export declare function hasTelegramGroupInterest(buffer: SharedArrayBuffer | undefined, chatId: number): boolean;
 /**
  * Called by pi-telegram's own runtime to obtain the registry it dispatches
@@ -1026,7 +1037,9 @@ export declare function createTelegramQueueAdmissionSettlementRuntime<TContext>(
 /** Private ordinary-receipt path. The caller selects the source locally; neither the
  * wire binding nor an exact duplicate grants a fresh dispatch or settlement handle. */
 export declare function acceptTelegramHandoffForSettlement<TContext>(input: {
-    source: TelegramUpdateJournalRuntimeBinding;
+    source: Pick<TelegramUpdateJournalRuntimeBinding, "recoveryKey" | "acceptHandoffForSettlement"> & {
+        journal: Pick<TelegramUpdateWorkerJournalPort, "isQueueReceiptCurrent">;
+    };
     registry: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
     receipt: TelegramQueueAdmissionReceipt;
     expectedOwner: TelegramUpdateJournalQueueOwner;
@@ -1045,6 +1058,7 @@ export declare function acceptTelegramHandoffForSettlement<TContext>(input: {
     };
 }>;
 export interface TelegramUpdateAdmissionLifecycleJournalBinding {
+    prepareSelectedInput?: (updates: readonly TelegramUpdateJournalInput[], current: () => boolean, signal: () => void) => TelegramLiveInputPreparation | undefined;
     runtimeKey: string;
     recoveryKey: string;
     recipientBindingKey?: string;
@@ -1073,9 +1087,10 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
 export declare function createTelegramUnifiedRecipientBinding(input: {
     view: TelegramUnifiedInputJournalView;
     recipientBindingKey: string;
+    assertRegistration: () => void;
     owner: TelegramUpdateJournalQueueOwnerIdentity;
     isCurrent: () => boolean;
-}): TelegramUpdateAdmissionLifecycleJournalBinding;
+}): TelegramUpdateAdmissionLifecycleJournalBinding & Pick<TelegramUpdateJournalRuntimeBinding, "acceptHandoffForSettlement">;
 export interface TelegramQueueHandoffControlExecutionDeps<TContext> {
     isContextCurrent: (ctx: TContext) => boolean;
     showStatus: (chatId: number, replyToMessageId: number, ctx: TContext, threadId?: number) => Promise<void>;

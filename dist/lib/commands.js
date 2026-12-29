@@ -1049,8 +1049,8 @@ export function createTelegramCommandTargetRuntime(deps) {
             await deps.openSettingsMenu(target.chatId, target.replyToMessageId, ctx, target.threadId, options);
         },
         sendTextReply: async (message, text, options) => {
-            const target = getReplyTarget(message, options);
-            const assertAuthority = options?.assertAuthority, send = deps.sendTextReply;
+            const assertAuthority = options?.assertLocalAuthority ?? options?.assertAuthority, send = deps.sendTextReply;
+            const target = getReplyTarget(message, { assertAuthority });
             const capturedOptions = { ...options, target };
             assertAuthority?.();
             await send(target.chatId, target.replyToMessageId, text, capturedOptions);
@@ -2954,7 +2954,7 @@ async function handleTelegramNameCommand(message, ctx, requestedName, deps, admi
             admission.assertRecipientCurrent();
             await deps.sendTextReply(message, text, {
                 parseMode: "HTML",
-                assertAuthority: admission.assertRecipientCurrent,
+                assertLocalAuthority: admission.assertRecipientCurrent,
             });
             admission.assertRecipientCurrent();
         }

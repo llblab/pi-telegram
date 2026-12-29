@@ -8,7 +8,7 @@
 import type { TelegramPreparedHeldCommand } from "./commands.ts";
 import type { TelegramTopicTargetStore, TelegramWorkspaceRestoreExecutor } from "./threads.ts";
 import type { TelegramQueueAdmissionSettlementRuntime, TelegramLiveSourceCompletionReadiness, TelegramUpdateAdmissionLifecycleRuntime, TelegramFollowerStartSource } from "./updates.ts";
-import { acceptTelegramHandoffForSettlement } from "./updates.ts";
+import { acceptTelegramHandoffForSettlement, createTelegramUnifiedRecipientBinding } from "./updates.ts";
 import { createTelegramBusLocalServer, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusChannelOperation, type TelegramBusEnvelope, type TelegramBusFollowerDeliveryIdentity, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusFollowerRegistry, type TelegramBusForwardOwnership, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import { type TelegramUpdateJournalBindingRuntime, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUnifiedInputJournalViewOptions, type TelegramUnifiedInputJournalView, type TelegramJournaledUpdate, type TelegramUpdateJournalInputQueueGroupSource } from "./journal.ts";
@@ -164,6 +164,7 @@ export declare function createTelegramBusQueueJournalAuthority<TContext, TStamp>
     getFollowerProfileKey: () => string | undefined;
     getAdmissionProfileKey: () => string | undefined;
     getClassicOperator?: () => number | undefined;
+    getOperator?: () => number | undefined;
     getCurrentLeaderEpoch: TelegramLockRuntime<TelegramLockContext>["getOwnedLeaderEpoch"];
     hasPublishedFollowerBinding: TelegramTopicTargetStore["hasPublishedFollowerBinding"];
     getDonorJournalKey: () => string | undefined;
@@ -173,10 +174,19 @@ export declare function createTelegramBusQueueJournalAuthority<TContext, TStamp>
         resolveJournalBindingKey: () => string | undefined;
     };
 }): {
-    captureRegistrationAuthority: (ctx: TContext, registrationGeneration: string, expectedTarget: TelegramTarget, purpose?: "registration" | "append" | "donor" | "publication", forwarding?: Threads.TelegramForwardedBindingCheck) => (() => boolean) | undefined;
-    captureAppendAuthority: (ctx: TContext, generation: string, forwarding?: Threads.TelegramForwardedBindingCheck) => (() => boolean) | undefined;
+    captureRegistrationAuthority: (ctx: TContext, registrationGeneration: string, expectedTarget: TelegramTarget, purpose?: "registration" | "append" | "donor" | "publication", forwarding?: Threads.TelegramForwardedBindingCheck) => ((publishedName?: {
+        manual?: string;
+        title: string;
+    }) => boolean) | undefined;
+    captureAppendAuthority: (ctx: TContext, generation: string, forwarding?: Threads.TelegramForwardedBindingCheck) => ((publishedName?: {
+        manual?: string;
+        title: string;
+    }) => boolean) | undefined;
     captureDonorAuthority: (ctx: TContext) => ((receiptKey: string) => boolean) | undefined;
-    captureThreadNameRecipientAuthority: (target: TelegramTarget, ctx: TContext) => (() => void) | undefined;
+    captureThreadNameRecipientAuthority: (target: TelegramTarget, ctx: TContext) => ((publishedName?: {
+        manual?: string;
+        title: string;
+    }) => void) | undefined;
     captureRecreatedFollowerStartRecipient: (source: TelegramFollowerStartSource, ctx: TContext) => "unavailable" | "unchanged" | "unrelated" | (() => boolean);
 };
 /** Selecting a source does not spend the offer; only accept performs the CAS. */
@@ -188,6 +198,7 @@ export declare function captureTelegramBusHandoffSource(deps: {
     getActiveJournalBindingKey: () => string | undefined;
     resolvePublishedSource: TelegramTopicTargetStore["resolvePublishedHandoffSource"];
     journals: Pick<TelegramUpdateJournalBindingRuntime, "resolveHandoffSource" | "resolveFollower" | "hasQueueHandoffOffer">;
+    resolveSharedSource?: () => ReturnType<typeof createTelegramUnifiedRecipientBinding> | undefined;
     capturePublicationRegistration: NonNullable<TelegramBusFollowerRegistrationState["capturePublicationRegistration"]>;
     captureRegistration: (generation: string, target: TelegramTarget) => (() => boolean) | undefined;
 }, envelope: Extract<TelegramBusEnvelope, {
@@ -341,6 +352,11 @@ export interface TelegramBusFollowerRegistrationRuntimeDeps<TContext extends {
     heartbeatTimeoutMs?: number;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
     onHeartbeatFailure?: (error: unknown, ctx: TContext) => Promise<void> | void;
+    captureNameRecipient?: (target: TelegramTarget, ctx: TContext) => ((publishedName?: {
+        manual?: string;
+        title: string;
+    }) => void) | undefined;
+    captureInputPreparation?: (endpoint: string, auth: string | undefined, profileKey: string | undefined) => () => void;
     onRegistered?: (ctx: TContext) => Promise<void> | void;
     onDisplayTitleChanged?: (ctx: TContext) => void;
 }
@@ -536,7 +552,7 @@ export declare function createTelegramBusFollowerLiveRebindTarget<TContext>(deps
             threadId: number;
         };
         registrationIncarnation?: string;
-        release?: (canRelease: () => boolean, target: TelegramTarget & {
+        release?: (canRelease: (commit?: (journalBindingKey: string) => void) => boolean, target: TelegramTarget & {
             threadId: number;
         }) => void;
         observeWork?: (oldTarget: TelegramTarget & {
@@ -781,9 +797,10 @@ interface WorkerInputSource {
     stateTransaction: TelegramRuntimeStateTransaction;
     journal: Omit<TelegramUnifiedInputJournalViewOptions, "path" | "profileName" | "sourceAccess">;
 }
-/** Pin the elected Classic client's single source before publishing its registration.
- * A displaced worker loses acquisition authority, not the Pi session's existing queue receipts. */
-export declare function createTelegramClassicInputRuntime<TContext>(deps: {
+/** Bind an authenticated registration to locally observed State, never to an IPC-supplied path. */
+export declare function captureTelegramInputPreparation(getLeader: () => TelegramLockState, endpoint: string, auth: string | undefined, profileKey: string | undefined, prepare: (owner: TelegramLockEntry, key: string) => void): () => void;
+/** A displaced Worker loses acquisition authority, not the Pi session's existing queue receipts. */
+export declare function createTelegramUnifiedInputRuntime<TContext>(deps: {
     lock: WorkerInputSource["lock"];
     stateTransaction: TelegramRuntimeStateTransaction;
     getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
@@ -792,7 +809,9 @@ export declare function createTelegramClassicInputRuntime<TContext>(deps: {
 }): {
     prepare(registeredOwner: TelegramLockEntry, recipientBindingKey: string): void;
     recover(current: () => boolean): Promise<void>;
-    resolveBinding: () => import("./updates.ts").TelegramUpdateAdmissionLifecycleJournalBinding | undefined;
+    resolveBinding: () => (import("./updates.ts").TelegramUpdateAdmissionLifecycleJournalBinding & Pick<import("./journal.ts").TelegramUpdateJournalRuntimeBinding, "acceptHandoffForSettlement">) | undefined;
+    getActiveRecoveryKey: () => string | undefined;
+    createRecipientResolver(): () => (import("./updates.ts").TelegramUpdateAdmissionLifecycleJournalBinding & Pick<import("./journal.ts").TelegramUpdateJournalRuntimeBinding, "acceptHandoffForSettlement">) | undefined;
     admission: {
         admit(envelope: ({
             kind: "leader.forwardCallback";

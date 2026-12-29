@@ -562,6 +562,75 @@ test("Polling cursor cutover never removes config authority when journal publica
   assert.equal(removeCalls, 0);
 });
 
+for (const fault of ["clear", "named-occupied", "recipient", "other-cursor", "before-remove", "existing-occupied"] as const)
+test(`Unified legacy cursor transfer guards the named source and Config removal (${fault})`, async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pt-unified-cursor-")));
+  try {
+    const session = join(dir, "sessions", "named"), path = join(session, "inbox.work.json");
+    const configPath = join(dir, "telegram.json"), botToken = "123:test";
+    const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
+    const config = createTelegramConfigStore({ agentDir: dir, configPath });
+    fs.mkdirSync(session, { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ profiles: { work: { botToken, botId: 123, lastUpdateId: 5 } } }), { mode: 0o600 });
+    const before = fs.readFileSync(configPath);
+    await config.load();
+    assert.ok(config.activateProfile("work"));
+    const base = { version: 1, profile: "work", botIdentity, revision: 1, entries: [] };
+    const occupied = { ...base, entries: [{ updateId: 4, update: { update_id: 4 }, admittedAtMs: 1, state: "pending" }] };
+    const other = fault === "other-cursor" ? join(dir, "inbox.work.json") : join(session, "journal.aaaaaaaaaaaaaaaa.work.json");
+    const write = (target: string, value: unknown) => fs.writeFileSync(target, JSON.stringify(value), { mode: 0o600 });
+    if (fault === "named-occupied") write(path, occupied);
+    if (fault === "existing-occupied") write(path, { ...occupied, acceptedThroughUpdateId: 9 });
+    if (fault === "other-cursor") write(other, { ...base, acceptedThroughUpdateId: 17 });
+    const bytes = (target: string) => fs.existsSync(target) ? fs.readFileSync(target) : undefined;
+    let namedBytes = bytes(path), otherBytes = bytes(other), removals = 0;
+    const { admission } = delayedWorkspaceAdmission(dir, phase => {
+      if (phase === "acquire" && fault === "recipient") {
+        write(other, occupied);
+        otherBytes = bytes(other);
+      }
+    }, "work", botToken);
+    const references = Journal.createTelegramUpdateJournalReferenceRegistry();
+    const prepare = createTelegramPollingCursorPreparation({ unifiedInput: true, references,
+      config: { ...config, captureLegacyPollingCursor(expected) {
+        const cursor = config.captureLegacyPollingCursor(expected);
+        return { ...cursor, remove(confirm, guard) {
+          removals++;
+          if (fault === "before-remove") {
+            namedBytes = bytes(path);
+            assert.equal(JSON.parse(namedBytes!.toString()).acceptedThroughUpdateId, 5);
+            write(other, occupied);
+            otherBytes = bytes(other);
+          }
+          return cursor.remove(confirm, guard);
+        } };
+      } },
+      resolveBinding: Journal.createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => "work",
+        getBotToken: () => botToken, getBotId: () => 123, getJournalPath: () => path, getWorkspaceAdmission: () => admission,
+        withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() =>
+          Journal.getTelegramJournalSourceMutexPath(join(dir, "runtime"))) }),
+      capturePollingOwner: () => () => true, onConfigChange() {}, onReleaseError(error) { throw error; },
+    });
+    const transfer = prepare(() => true, () => true, path);
+    if (fault === "clear") {
+      await transfer;
+      assert.equal(JSON.parse(fs.readFileSync(path, "utf8")).acceptedThroughUpdateId, 5);
+      assert.equal(config.getLegacyPollingCursor(), undefined);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).profiles.work.lastUpdateId, undefined);
+    } else {
+      await assert.rejects(transfer, /requires custody reconciliation/);
+      assert.deepEqual(bytes(configPath), before);
+      assert.equal(config.getLegacyPollingCursor(), 5);
+      assert.deepEqual(bytes(path), namedBytes);
+      assert.deepEqual(bytes(other), otherBytes);
+      if (fault === "recipient" || fault === "before-remove") assert.ok(otherBytes);
+    }
+    assert.equal(removals, Number(["clear", "before-remove", "existing-occupied"].includes(fault)));
+    assert.deepEqual(references.list(), []);
+    assert.deepEqual(admission.read().leases, []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 for (const fault of ["none", "binding", "pending", "cancel", "owner", "release", "lost", "disk", "token", "profile", "existing", "early-disk", "early-token", "queued-before", "queued-after", "source-busy", "family-busy"] as const)
 test(`Legacy cursor transfer pins the journal through confirmed config cleanup (${fault})`, async () => {
   const dir = fs.mkdtempSync(join(tmpdir(), "pt-legacy-")), path = join(dir, "inbox.work.json"), configPath = join(dir, "telegram.json");

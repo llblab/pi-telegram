@@ -343,6 +343,7 @@ export interface TelegramBridgeStatusLineState {
   polling?: TelegramBridgePollingState;
   inboundWorker?: TelegramBridgeInboundWorkerState;
   lastUpdateId?: number;
+  orphanCleanupWarning?: string;
   activeSourceMessageIds?: number[];
   hasActiveTurn?: boolean;
   pendingDispatch: boolean;
@@ -398,6 +399,7 @@ export interface TelegramStatusRuntimeDeps<
   statusKey?: string;
   getStatusBarState: (ctx: TContext, error?: string) => TelegramStatusBarState;
   getBridgeStatusLineState: () => TelegramBridgeStatusLineState;
+  getOrphanCleanupWarning?: () => string | undefined;
   getAcceptedThroughUpdateId?: () => number | undefined;
 }
 
@@ -450,6 +452,7 @@ export interface TelegramBridgeStatusRuntimeDeps<
   isPollingActive: (polling?: TelegramBridgePollingState) => boolean;
   getPollingState?: () => TelegramBridgePollingState;
   getInboundWorkerState?: () => TelegramBridgeInboundWorkerState | undefined;
+  getOrphanCleanupWarning?: () => string | undefined;
   getAcceptedThroughUpdateId?: () => number | undefined;
   getActiveSourceMessageIds: () => number[] | undefined;
   hasActiveTurn: () => boolean;
@@ -790,10 +793,10 @@ export function createTelegramStatusRuntime<
     },
     getStatusLines(options) {
       const state = deps.getBridgeStatusLineState();
-      if (!options?.verbose || !deps.getAcceptedThroughUpdateId)
-        return buildTelegramBridgeStatusLines(state, options);
+      if (!options?.verbose) return buildTelegramBridgeStatusLines(state, options);
       return buildTelegramBridgeStatusLines({
-        ...state, lastUpdateId: deps.getAcceptedThroughUpdateId(),
+        ...state, lastUpdateId: deps.getAcceptedThroughUpdateId ? deps.getAcceptedThroughUpdateId() : state.lastUpdateId,
+        orphanCleanupWarning: deps.getOrphanCleanupWarning?.(),
       }, options);
     },
     getStatusState: deps.getBridgeStatusLineState,
@@ -809,6 +812,7 @@ export function createTelegramBridgeStatusRuntime<
   return createTelegramStatusRuntime({
     statusKey: deps.statusKey,
     getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
+    getOrphanCleanupWarning: deps.getOrphanCleanupWarning,
     getStatusBarState: (_ctx, error) => {
       const config = deps.getConfig();
       const queuedItems = deps.getQueuedItems();
@@ -1389,7 +1393,7 @@ export function buildTelegramBridgeStatusLines(
       user: state.allowedUserId ?? "not paired", thread_mode: state.botThreadMode,
       role: state.busRole, lifecycle: state.busLifecyclePhase,
       instance: state.instanceThreadName || state.instanceSlot, owner: state.lockState,
-      ...(full && { reconcile: state.botThreadModeAction, protocol: statusProtocol(state.busProtocol) }),
+      ...(full && { reconcile: state.botThreadModeAction, protocol: statusProtocol(state.busProtocol), thread_cleanup: state.orphanCleanupWarning }),
     },
     polling: {
       state: state.pollingActive ? "running" : "stopped", phase: polling?.phase, stop_reason: polling?.stopReason,

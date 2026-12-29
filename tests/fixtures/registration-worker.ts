@@ -1,24 +1,81 @@
 /** Hold actual Worker registration boundaries in the isolated two-root integration child. Zones: telegram, tests. */
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mock } from "node:test";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
+import { dirname, join } from "node:path";
 import * as Threads from "node:worker_threads";
 
-// Only counters and a release latch cross isolates. Requests and ACKs still use the real sockets.
+// Application requests and ACKs use real sockets. Only namespace tests need
+// a fixture port to stage and resume the same Worker-owned dormant operation.
+type NamespaceStep = { action: "prepare"; sourceKey: string; issued: boolean; retainForRefresh?: boolean } | { action: "inspect" | "finish" | "replace-root" };
 const fields = ["entered", "released", "completed", "leaderStarts", "leaderReady", "startupDelayed",
-  "probeReceived", "received", "prepared", "returned", "wireReceipts", "refusals"] as const;
+  "probeReceived", "received", "prepared", "returned", "wireReceipts", "refusals", "peerPid", "apiCaptured", "apiCurrent", "httpDone", "checks",
+  "armFault", "faults", "nativeReturn", "nativeError", "authorityError", "issuedError", "ack", "correlated", "authorityRefusal",
+  "physicalId", "records", "receiverReplacements", "confirmedOrigin"] as const;
 type Field = typeof fields[number];
 
 export function observeRegistrationWorker(phase: string, artifact: "source" | "compiled") {
-  const cells = new Int32Array(new SharedArrayBuffer(fields.length * Int32Array.BYTES_PER_ELEMENT));
+  const cells = new Int32Array(new SharedArrayBuffer((fields.length + 256) * Int32Array.BYTES_PER_ELEMENT));
+  let namespace: Threads.MessagePort | undefined;
   mock.module("node:worker_threads", { namedExports: { ...Threads, Worker: class extends Threads.Worker {
     constructor(entry: URL, options: Threads.WorkerOptions) {
-      super(new URL(import.meta.url), { ...options, execArgv: [...options.execArgv!, "--experimental-test-module-mocks"],
-        workerData: { ...options.workerData, observer: { phase, artifact, cells, entry: entry.href } } });
+      // App/tool Workers must retain their native entry and lifetime.
+      if (!options?.workerData?.stopCell || !options.workerData.owner?.instanceId) {
+        super(entry, options);
+        return;
+      }
+      const channel = phase === "warm-original" || phase === "os-original" ? new Threads.MessageChannel() : undefined;
+      super(new URL(import.meta.url), { ...options, execArgv: [...(options.execArgv ?? []), "--experimental-test-module-mocks"],
+        transferList: [...(options.transferList ?? []), ...(channel ? [channel.port2] : [])],
+        workerData: { ...options.workerData, observer: { phase, artifact, cells, entry: entry.href, port: channel?.port2 } } });
+      this.once("error", (error: Error) => {
+        const frames = error.stack?.match(/[\w-]+\.(?:ts|js):\d+:\d+/g)?.slice(0, 6);
+        const reason = /busy|conflict|invalid|unavailable|refused|changed|unconfirmed|stopped|expired|aborted|did not start/i.exec(error.message)?.[0];
+        console.error("transport-worker-failure", { phase, reason, frames });
+      });
+      if (channel) {
+        namespace = channel.port1;
+        namespace.unref();
+        channel.port1.once("close", () => { if (namespace === channel.port1) namespace = undefined; });
+        this.once("exit", () => channel.port1.close());
+      }
     }
   } } });
   const read = (field: Field) => Atomics.load(cells, fields.indexOf(field));
   return {
     read,
+    closeNamespace() { namespace?.close(); },
+    async namespace(step: NamespaceStep) {
+      const port = namespace;
+      assert.ok(port);
+      return new Promise<string>((resolve, reject) => {
+        const closed = () => reject(new Error("Original Workspace Worker stopped"));
+        port.once("close", closed);
+        port.once("message", (result: string) => {
+          port.off("close", closed);
+          if (result.startsWith("error:")) reject(new Error(result));
+          else resolve(result);
+        });
+        port.postMessage(step);
+      });
+    },
+    observeMessage: (id: number) => { Atomics.store(cells, fields.indexOf("physicalId"), id); },
+    httpDone: () => { Atomics.store(cells, fields.indexOf("httpDone"), 1); },
+    armFault: () => { Atomics.store(cells, fields.indexOf("armFault"), 1); },
+    peerPids() {
+      const received = read("received");
+      assert.ok(received <= 1, "The same peer must not repeat registration");
+      return received ? [read("peerPid")] : [];
+    },
+    transportChecks() {
+      const count = read("checks");
+      assert.ok(count <= cells.length - fields.length, "Original API transport observation overflow");
+      return Array.from({ length: count }, (_, index) => {
+        const sample = Atomics.load(cells, fields.length + index);
+        return { current: !!(sample & 2), completed: sample & 1 };
+      });
+    },
     snapshot: () => Object.fromEntries(fields.map(field => [field, read(field)])),
     release() {
       const latch = fields.indexOf("released");
@@ -57,17 +114,173 @@ if (!Threads.isMainThread) {
       return store;
     } } });
   }
+  const original = new AsyncLocalStorage<boolean>();
+  let checking = false;
+  if (phase === "os-original") {
+    const { default: defaultExport, ...fs } = await import("node:fs");
+    mock.module("node:fs", { defaultExport, namedExports: { ...fs, openSync(...args: Parameters<typeof fs.openSync>) {
+      if (checking && args[0] === Threads.workerData.path &&
+          Atomics.exchange(cells, fields.indexOf("armFault"), 0)) {
+        mark("faults");
+        throw new Error("Fixture original ownership observation refused");
+      }
+      return fs.openSync(...args);
+    } } });
+  }
+  const port: Threads.MessagePort | undefined = Threads.workerData.observer.port;
+  if (port) {
+    const model: typeof import("../../lib/threads.ts") = await import(url("threads"));
+    const { createHash } = await import("node:crypto");
+    const { profile, owner, workspace } = Threads.workerData;
+    let store: ReturnType<typeof model.createTelegramTopicTargetStore> | undefined;
+    mock.module(url("threads"), { namedExports: { ...model,
+      createTelegramTopicTargetStore(options: Parameters<typeof model.createTelegramTopicTargetStore>[0]) {
+        const created = model.createTelegramTopicTargetStore(options);
+        if (options.consolidated) { assert.equal(store, undefined); store = created; }
+        return created;
+      },
+    } });
+    const locks: typeof import("../../lib/locks.ts") = await import(url("locks"));
+    let resume: ((finish: boolean) => Promise<string>) | undefined;
+    const run = async (step: NamespaceStep) => {
+      assert.ok(store);
+      if (step.action === "replace-root") {
+        // This witness preserves transport. Do not expose a second fault
+        // (missing State between renames) to the Worker's ownership checks.
+        const warm = phase === "warm-original";
+        assert.ok(warm || phase === "os-original");
+        assert.ok(resume);
+        const { agentDir, path } = Threads.workerData;
+        const runtime = dirname(path);
+        const paths: typeof import("../../lib/paths.ts") = await import(url("paths"));
+        assert.equal(path, paths.resolveTelegramStatePath(agentDir));
+        assert.match(agentDir, warm ? /[/\\]pt-warm-original-[^/\\]+$/u : /[/\\]pt-os-original-[^/\\]+$/u);
+        const replacement = join(agentDir, warm ? "replacement-envelope.json" : "os-envelope.json");
+        assert.ok(existsSync(replacement));
+        renameSync(runtime, join(agentDir, warm ? "displaced-runtime-root" : "os-displaced-runtime"));
+        mkdirSync(runtime, { mode: 0o700 });
+        renameSync(replacement, path);
+        return "replaced";
+      }
+      if (step.action !== "prepare") { assert.ok(resume); return resume(step.action === "finish"); }
+      assert.equal(resume, undefined);
+      // A replacement may drain the old transport before the second observation.
+      // Retain only the fixture continuation, not a listener or election grant.
+      if (step.retainForRefresh) port.ref();
+      const binding = { ...model.createTelegramWorkspaceBindingIdentity("/os-dormant-original", 0, "original-session")!,
+        slot: "C", threadName: "Atlas", target: { chatId: 77, threadId: 900 }, updatedAtMs: 1 };
+      const source = { kind: "leader" as const, cwd: binding.cwd, instanceId: "original",
+        ...(profile !== "default" ? { telegramProfile: profile } : {}) };
+      const record = { profileKey: model.getTelegramThreadOwnerKey(source), owner: source, instanceId: source.instanceId,
+        slot: binding.slot, threadName: binding.threadName, target: binding.target, status: "active" as const, createdAtMs: 1, updatedAtMs: 1 };
+      store.upsert(record);
+      store.upsertWorkspaceBinding(binding);
+      await store.persist();
+      const view = store.workspaceRestore({ profileName: profile, tokenSha256: createHash("sha256").update(workspace.botToken).digest("hex") });
+      const auth = { executor: { instanceId: owner.instanceId, leaderEpoch: String(owner.leaderEpoch) }, operatorUserId: 77, isCurrent: () => true };
+      const request = { operationId: "os-original", binding: store.listWorkspaceBindings().find(row => row.bindingKey === binding.bindingKey)!,
+        owner: store.getByProfileKey(record.profileKey)!, target: { chatId: 77, threadId: 901 },
+        source: { journalBindingKey: step.sourceKey, updateIds: [900] } };
+      assert.ok(model.isTelegramWorkspaceRestoreRequest(request));
+      const rebound = await view.commitLiveRebind(request, { kind: "leader", instanceId: "original", sessionId: "original-session",
+        generation: "fixture-recipient" }, auth, { holdInput: true });
+      assert.ok(rebound);
+      const advance = async (intent: typeof rebound, action: "release" | "issue-input") => {
+        let result: typeof rebound | undefined;
+        await locks.runTelegramRuntimeStatePhase(locks.withTelegramRuntimeStateTransaction, Threads.workerData.path,
+          stateLoan => { result = view.advanceLiveRebind(intent, action, { ...auth, stateLoan }); }, auth.isCurrent);
+        assert.ok(result);
+        return result;
+      };
+      const saved = step.issued ? await advance(rebound, "release") : rebound;
+      resume = async finish => {
+        if (!finish) { assert.deepEqual(view.listLiveRebindings(), [saved]); return "retained"; }
+        // A refused original may be checked again after a later startup; never advance a successful one twice.
+        try {
+          await advance(saved, step.issued ? "issue-input" : "release");
+          resume = undefined;
+          return "ready";
+        }
+        catch (error) { if (error instanceof model.TelegramWorkspaceRestoreEvidenceError) return error.reason; throw error; }
+      };
+      return record.profileKey;
+    };
+    port.on("message", (step: NamespaceStep) => { void run(step).then(value => port.postMessage(value),
+      error => {
+        const frames = error instanceof Error ? error.stack?.match(/(?:threads|locks|registration-worker)\.(?:ts|js):\d+/g) : undefined;
+        port.postMessage(`error:${step.action}:${error instanceof Error ? error.name : "unknown"}:${frames?.join(",")}`);
+      }); });
+    port.unref();
+  }
+  const carrier = phase === "sdk-peer" || phase === "sdk-replace";
+  if (carrier) {
+    const ownership: typeof import("../../lib/ownership.ts") = await import(url("ownership"));
+    mock.module(url("ownership"), { namedExports: { ...ownership,
+      createTelegramBusMessageOwnershipRuntime(...args: Parameters<typeof ownership.createTelegramBusMessageOwnershipRuntime>) {
+        const runtime = ownership.createTelegramBusMessageOwnershipRuntime(...args), record = runtime.recordFollower;
+        runtime.recordFollower = (...values) => {
+          const stored = record(...values);
+          if (values[0].messageId === Atomics.load(cells, fields.indexOf("physicalId"))) mark("records");
+          return stored;
+        };
+        return runtime;
+      },
+    } });
+  }
   const bus: typeof import("../../lib/bus.ts") = await import(url("bus"));
-  mock.module(url("bus"), { namedExports: { ...bus, createTelegramBusLocalServer(options: Parameters<typeof bus.createTelegramBusLocalServer>[0]) {
+  let registry: ReturnType<typeof bus.createTelegramBusFollowerRegistry> | undefined;
+  mock.module(url("bus"), { namedExports: { ...bus,
+    createTelegramBusFollowerRegistry() {
+      registry = bus.createTelegramBusFollowerRegistry();
+      if (phase === "restore-gap") {
+        const lookup = registry.getByTarget, dir = Threads.workerData.agentDir;
+        registry.getByTarget = target => {
+          const live = lookup(target);
+          if (live && live.instanceId !== host && existsSync(join(dir, "miss-peer-once"))) {
+            renameSync(join(dir, "miss-peer-once"), join(dir, "peer-missed"));
+            return undefined;
+          }
+          return live;
+        };
+      }
+      return registry;
+    },
+    createTelegramBusLocalServer(options: Parameters<typeof bus.createTelegramBusLocalServer>[0]) {
     const server = bus.createTelegramBusLocalServer({ ...options,
       async handleEnvelope(request) {
+        if (phase === "sdk-replace" && request.kind === "follower.callApi" && JSON.stringify(request.args).includes("Carrier root SDK")) {
+          const before = registry?.get(request.instanceId);
+          assert.ok(registry && before?.registrationIncarnation);
+          assert.equal(request.apiRegistrationIncarnation, before.registrationIncarnation);
+          registry.register(before);
+          assert.notEqual(registry.get(request.instanceId)?.registrationIncarnation, request.apiRegistrationIncarnation);
+          mark("receiverReplacements");
+        }
+        if (phase === "os-original" && request.kind === "follower.callApi" && JSON.stringify(request.args).includes("os-held-original"))
+          return original.run(true, async () => {
+            const response = await options.handleEnvelope(request);
+            if (response?.kind === "bus.ack") {
+              if (response.requestId === request.requestId) mark("correlated");
+              if (response.message === "Telegram API call authority is unavailable.") mark("authorityRefusal");
+              Atomics.store(cells, fields.indexOf("ack"), response.ok ? 1 : -1);
+            }
+            return response;
+          });
         if (request.kind === "bus.probe" && request.requestId.startsWith("demand-probe:") &&
             !request.requestId.startsWith(`demand-probe:${host}:`)) mark("probeReceived");
         if (request.kind !== "follower.register" || request.registration.instanceId === host) return options.handleEnvelope(request);
+        Atomics.store(cells, fields.indexOf("peerPid"), request.registration.pid!);
         mark("received");
         const response = await options.handleEnvelope(request);
-        assert.ok(response?.kind === "bus.ack");
-        assert.equal(response.ok, phase !== "connect-protocol" && phase !== "connect-auth");
+        assert.ok(response?.kind === "bus.ack" && response.requestId === request.requestId);
+        if (carrier) {
+          const live = registry?.get(request.registration.instanceId);
+          if (response.ok) {
+            assert.ok(live?.registrationIncarnation && live.registrationGeneration === request.requestId);
+            assert.equal((response.result as { apiRegistrationIncarnation?: string })?.apiRegistrationIncarnation, live.registrationIncarnation);
+            mark("confirmedOrigin");
+          } else assert.equal(live, undefined);
+        } else assert.equal(response.ok, phase !== "connect-protocol" && phase !== "connect-auth");
         if (phase === "connect-auth") assert.match(response.message ?? "", /Unauthorized/);
         if (phase === "connect-protocol") assert.match(response.message ?? "", /Incompatible/);
         if (response.ok) mark("prepared");
@@ -91,5 +304,50 @@ if (!Threads.isMainThread) {
       mark("leaderReady");
     } };
   } } });
+  if (phase === "sdk" || phase === "os-original") {
+    const leader: typeof import("../../lib/bus-leader.ts") = await import(url("bus-leader"));
+    const api: typeof import("../../lib/telegram-api.ts") = await import(url("telegram-api"));
+    mock.module(url("bus-leader"), { namedExports: { ...leader,
+      createTelegramBusLeaderRuntimeAssembly(options: Parameters<typeof leader.createTelegramBusLeaderRuntimeAssembly>[0]) {
+        const capture = options.runtime.captureApiTransport, call = options.callApi;
+        assert.ok(capture);
+        return leader.createTelegramBusLeaderRuntimeAssembly({ ...options, runtime: { ...options.runtime,
+          captureApiTransport() {
+            const current = capture();
+            if (!current || (phase !== "sdk" && !original.getStore())) return current;
+            mark("apiCaptured");
+            return () => {
+              checking = true;
+              try {
+                const valid = current(), done = Atomics.load(cells, fields.indexOf("httpDone"));
+                if (valid) mark("apiCurrent");
+                if (phase === "os-original") {
+                  const index = fields.length + Atomics.load(cells, fields.indexOf("checks"));
+                  if (index < cells.length) Atomics.store(cells, index, (valid ? 2 : 0) | done);
+                  mark("checks");
+                }
+                return valid;
+              } finally { checking = false; }
+            };
+          },
+        }, async callApi<T>(method: string, body: Record<string, unknown>, options?: Parameters<typeof call>[2]) {
+          try {
+            const result = await call<T>(method, body, options);
+            if (original.getStore()) mark("nativeReturn");
+            return result;
+          } catch (error) {
+            if (original.getStore()) {
+              mark("nativeError");
+              if (error instanceof api.TelegramApiAuthorityError) {
+                mark("authorityError");
+                if (error.requestIssued) mark("issuedError");
+              }
+            }
+            throw error;
+          }
+        } });
+      },
+    } });
+  }
   await import(entry);
 }

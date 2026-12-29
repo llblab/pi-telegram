@@ -277,7 +277,7 @@ export interface TelegramConfigStore {
     getLegacyPollingCursor: () => number | undefined;
     captureLegacyPollingCursor: (expected: number) => {
         withCursor: (publish: () => void) => void;
-        remove: (confirm: () => void) => Promise<void>;
+        remove: (confirm: () => void, guard?: (remove: () => void) => void) => Promise<void>;
     };
     getInboundHandlers: () => TelegramInboundHandlerConfig[] | undefined;
     getAttachmentHandlers: () => TelegramInboundHandlerConfig[] | undefined;
@@ -299,6 +299,10 @@ export interface TelegramConfigStore {
         value: T;
     };
     /** Strict read-only current channel grant under the shared config transaction; never loads or repairs. */
+    authorizeCurrentGroupDelivery(profileName: string, tokenSha256: string, operator: number, kind: "group-reply" | "group-message", target: {
+        chatId: number;
+        threadId?: number;
+    }): boolean;
     authorizeCurrentChannelDelivery: (input: {
         profileName: string;
         tokenSha256: string;

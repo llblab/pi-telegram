@@ -410,6 +410,7 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
     followerRegistry: TelegramBusFollowerRegistry;
     /** Narrow elected-host channel authoring port; absent on peers with no Worker API transport. */
     channelAuthoring?: TelegramBusChannelAuthoringDeps;
+    callGroupDelivery?: (method: string, body: Record<string, unknown>, options: TelegramApiCallOptions) => Promise<unknown>;
     queryGroupHistory?: (body: Record<string, unknown>) => unknown;
     observeSharedResult?: (method: string, body: Record<string, unknown>, result: unknown) => void;
     authSecret?: string;

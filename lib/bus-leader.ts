@@ -4348,6 +4348,7 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
   followerRegistry: TelegramBusFollowerRegistry;
   /** Narrow elected-host channel authoring port; absent on peers with no Worker API transport. */
   channelAuthoring?: TelegramBusChannelAuthoringDeps;
+  callGroupDelivery?: (method: string, body: Record<string, unknown>, options: TelegramApiCallOptions) => Promise<unknown>;
   queryGroupHistory?: (body: Record<string, unknown>) => unknown;
   observeSharedResult?: (method: string, body: Record<string, unknown>, result: unknown) => void;
   authSecret?: string;
@@ -5878,7 +5879,10 @@ async function handleFollowerApiCall(
       ? deps.followerRegistry.captureRegistration?.(follower.instanceId, envelope.registrationGeneration!) : undefined;
     let result: unknown;
     try {
-      if (initial.apiMethod === "telegram.groupHistory") {
+      if (initial.body && "pi_telegram_group_delivery" in initial.body) {
+        if (!assertBroker || !brokerArgs || !deps.callGroupDelivery) throw new TelegramApiAuthorityError(false);
+        result = await deps.callGroupDelivery(initial.apiMethod, initial.body, brokerArgs[2] as TelegramApiCallOptions);
+      } else if (initial.apiMethod === "telegram.groupHistory") {
         if (!assertBroker || !initial.body || !deps.queryGroupHistory) throw new TelegramApiAuthorityError(false);
         result = deps.queryGroupHistory(initial.body);
       } else result = await deps.callApi(envelope.method, brokerArgs ?? transportArgs ?? envelope.args);
@@ -5911,7 +5915,8 @@ async function handleFollowerApiCall(
         throw new TelegramApiCommitUnknownError(initial.apiMethod, new Error("Original follower publication acknowledgement is unavailable."));
       assertBroker();
     }
-    if (assertBroker && initial.body) deps.observeSharedResult?.(initial.apiMethod, initial.body, result);
+    const companionGroup = initial.body && "pi_telegram_group_delivery" in initial.body;
+    if (assertBroker && initial.body && !companionGroup) deps.observeSharedResult?.(initial.apiMethod, initial.body, result);
     if (recordInput) {
       try {
         assertInputReceiver?.();
@@ -5921,7 +5926,7 @@ async function handleFollowerApiCall(
       } catch (error) {
         throw new TelegramApiCommitUnknownError("sendMessage", error);
       }
-    } else recordFollowerApiMessageOwnership({ envelope, follower, result, record: deps.recordFollowerMessageOwnership });
+    } else if (!companionGroup) recordFollowerApiMessageOwnership({ envelope, follower, result, record: deps.recordFollowerMessageOwnership });
     assertBroker?.();
     return {
       kind: "bus.ack",
@@ -5948,7 +5953,10 @@ async function handleFollowerApiCall(
           ? error.message
           : "Telegram bus API call failed.",
       ...(brokerProtocol ? { protocol: brokerProtocol } : {}),
-      ...(brokerProtocol && (initial.apiMethod === "editMessageText" || initial.apiMethod === "editMessageMedia") &&
+      ...(brokerProtocol && initial.body?.pi_telegram_group_delivery && initial.apiMethod === "sendMessage" &&
+        isTelegramApiRequestRejected(error, initial.apiMethod)
+        ? { error: { code: "group-send-rejected" as const, method: initial.apiMethod } }
+        : brokerProtocol && (initial.apiMethod === "editMessageText" || initial.apiMethod === "editMessageMedia") &&
         isTelegramApiRequestRejected(error, initial.apiMethod) &&
         (Number(initial.body?.chat_id) < 0 || typeof initial.body?.inline_message_id === "string")
         ? { error: { code: "shared-edit-rejected" as const, method: initial.apiMethod } }
@@ -6284,6 +6292,7 @@ export function createTelegramBusLeaderRuntime<TContext>(
     captureApiTransport: deps.captureApiTransport,
     captureArtifactTransport: deps.captureArtifactTransport,
     channelAuthoring: deps.channelAuthoring,
+    callGroupDelivery: deps.callGroupDelivery,
     queryGroupHistory: deps.queryGroupHistory,
     observeSharedResult: deps.observeSharedResult,
     artifactApi: deps.artifactApi,

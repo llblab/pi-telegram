@@ -4383,7 +4383,12 @@ async function handleFollowerApiCall(envelope, deps, getNowMs) {
             ? deps.followerRegistry.captureRegistration?.(follower.instanceId, envelope.registrationGeneration) : undefined;
         let result;
         try {
-            if (initial.apiMethod === "telegram.groupHistory") {
+            if (initial.body && "pi_telegram_group_delivery" in initial.body) {
+                if (!assertBroker || !brokerArgs || !deps.callGroupDelivery)
+                    throw new TelegramApiAuthorityError(false);
+                result = await deps.callGroupDelivery(initial.apiMethod, initial.body, brokerArgs[2]);
+            }
+            else if (initial.apiMethod === "telegram.groupHistory") {
                 if (!assertBroker || !initial.body || !deps.queryGroupHistory)
                     throw new TelegramApiAuthorityError(false);
                 result = deps.queryGroupHistory(initial.body);
@@ -4422,7 +4427,8 @@ async function handleFollowerApiCall(envelope, deps, getNowMs) {
                 throw new TelegramApiCommitUnknownError(initial.apiMethod, new Error("Original follower publication acknowledgement is unavailable."));
             assertBroker();
         }
-        if (assertBroker && initial.body)
+        const companionGroup = initial.body && "pi_telegram_group_delivery" in initial.body;
+        if (assertBroker && initial.body && !companionGroup)
             deps.observeSharedResult?.(initial.apiMethod, initial.body, result);
         if (recordInput) {
             try {
@@ -4436,7 +4442,7 @@ async function handleFollowerApiCall(envelope, deps, getNowMs) {
                 throw new TelegramApiCommitUnknownError("sendMessage", error);
             }
         }
-        else
+        else if (!companionGroup)
             recordFollowerApiMessageOwnership({ envelope, follower, result, record: deps.recordFollowerMessageOwnership });
         assertBroker?.();
         return {
@@ -4465,26 +4471,29 @@ async function handleFollowerApiCall(envelope, deps, getNowMs) {
                 ? error.message
                 : "Telegram bus API call failed.",
             ...(brokerProtocol ? { protocol: brokerProtocol } : {}),
-            ...(brokerProtocol && (initial.apiMethod === "editMessageText" || initial.apiMethod === "editMessageMedia") &&
-                isTelegramApiRequestRejected(error, initial.apiMethod) &&
-                (Number(initial.body?.chat_id) < 0 || typeof initial.body?.inline_message_id === "string")
-                ? { error: { code: "shared-edit-rejected", method: initial.apiMethod } }
-                : staleTarget
-                    ? {
-                        error: {
-                            code: "stale-target",
-                            chatId: staleTarget.chatId,
-                            threadId: staleTarget.threadId,
-                        },
-                    }
-                    : isTelegramApiCommitUnknownError(error)
+            ...(brokerProtocol && initial.body?.pi_telegram_group_delivery && initial.apiMethod === "sendMessage" &&
+                isTelegramApiRequestRejected(error, initial.apiMethod)
+                ? { error: { code: "group-send-rejected", method: initial.apiMethod } }
+                : brokerProtocol && (initial.apiMethod === "editMessageText" || initial.apiMethod === "editMessageMedia") &&
+                    isTelegramApiRequestRejected(error, initial.apiMethod) &&
+                    (Number(initial.body?.chat_id) < 0 || typeof initial.body?.inline_message_id === "string")
+                    ? { error: { code: "shared-edit-rejected", method: initial.apiMethod } }
+                    : staleTarget
                         ? {
                             error: {
-                                code: "commit-unknown",
-                                method: error.method,
+                                code: "stale-target",
+                                chatId: staleTarget.chatId,
+                                threadId: staleTarget.threadId,
                             },
                         }
-                        : {}),
+                        : isTelegramApiCommitUnknownError(error)
+                            ? {
+                                error: {
+                                    code: "commit-unknown",
+                                    method: error.method,
+                                },
+                            }
+                            : {}),
         };
     }
 }
@@ -4754,6 +4763,7 @@ export function createTelegramBusLeaderRuntime(deps) {
         captureApiTransport: deps.captureApiTransport,
         captureArtifactTransport: deps.captureArtifactTransport,
         channelAuthoring: deps.channelAuthoring,
+        callGroupDelivery: deps.callGroupDelivery,
         queryGroupHistory: deps.queryGroupHistory,
         observeSharedResult: deps.observeSharedResult,
         artifactApi: deps.artifactApi,

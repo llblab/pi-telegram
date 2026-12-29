@@ -4607,11 +4607,12 @@ for (const mode of ["current", "failed-result", "source-entry", "recipient-entry
     f.deps.renameCurrentThread = async (target, name, options) => { assert.equal(name, "T"); return effect(target, options); };
     f.deps.sendTextReply = async (chat, anchor, text, options) => {
       assert.deepEqual([chat, anchor, options?.target?.threadId], [7, 11, 41]);
-      assert.equal(options?.assertAuthority, assertRecipientCurrent);
+      assert.equal(options?.assertAuthority, undefined);
+      assert.equal(options?.assertLocalAuthority, assertRecipientCurrent);
       assert.equal(options?.parseMode, "HTML");
       assert.equal(text, mode === "failed-result" ? "<b>⚠️ Not saved</b>" : "<b>✅ Thread display name saved as <i>Confirmed</i>.</b>");
       assert.equal(reports, 1); sends++;
-      await reply.promise; options?.assertAuthority?.();
+      await reply.promise; options.assertLocalAuthority();
     };
     const admission = {
       assertSourceCurrent() { if (!source) throw new Error("Source revoked"); }, assertRecipientCurrent,
@@ -4657,7 +4658,11 @@ for (const mode of ["invalid", "validation-loss", "format-loss"] as const) {
       options?.assertAuthority?.(); mutations++;
       return { ok: true, get threadName() { if (mode === "format-loss") source = false; return "Confirmed"; } };
     };
-    f.deps.sendTextReply = async (_chat, _anchor, text, options) => { sends++; assert.match(text, /Printable ASCII/); assert.equal(typeof options?.assertAuthority, "function"); };
+    f.deps.sendTextReply = async (_chat, _anchor, text, options) => {
+      sends++; assert.match(text, /Printable ASCII/);
+      assert.equal(options?.assertAuthority, undefined);
+      assert.equal(typeof options?.assertLocalAuthority, "function");
+    };
     const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedNameCommand({ name: "name", args: "bad" }, [f.message], f.ctx, {
       assertSourceCurrent() { if (!source) throw new Error("Source revoked"); }, assertRecipientCurrent() {}, reportCompleted() { reports++; source = false; f.revoke(); return true; },
     })!;

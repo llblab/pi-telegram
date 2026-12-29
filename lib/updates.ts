@@ -125,6 +125,7 @@ import {
 
 /** Config owns the legacy pointer; the exact polling journal must publish before Config can remove it. */
 export function createTelegramPollingCursorPreparation(deps: {
+  unifiedInput?: boolean;
   config: Pick<TelegramConfigStore, "getLegacyPollingCursor" | "captureLegacyPollingCursor" | "captureConnectionScope">;
   references: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
   resolveBinding: () => TelegramUpdateJournalRuntimeBinding | undefined;
@@ -146,13 +147,15 @@ export function createTelegramPollingCursorPreparation(deps: {
     const operation = withTelegramResolvedUpdateJournalReference({
       registry: references, resolveBinding, referenceClass: "polling-cursor",
       operation(binding) {
+        const transfer = captureTelegramLegacyCursorTransfer(binding, resolveBinding,
+          () => isCurrent() && owned() && profile() && config.getLegacyPollingCursor() === legacy,
+          () => isPending() && profile(), cursor.withCursor, deps.onReleaseError,
+          deps.unifiedInput ? references : undefined);
         return cutOverTelegramPollingCursor({
           getLegacyCursor: config.getLegacyPollingCursor,
-          ...captureTelegramLegacyCursorTransfer(binding, resolveBinding,
-            () => isCurrent() && owned() && profile() && config.getLegacyPollingCursor() === legacy,
-            () => isPending() && profile(), cursor.withCursor, deps.onReleaseError),
+          ...transfer,
           async removeLegacyCursor(confirm) {
-            await cursor.remove(confirm);
+            await cursor.remove(confirm, transfer.guardRemoval);
             deps.onConfigChange();
           },
         });
@@ -986,7 +989,9 @@ export function bindTelegramPollingRebindPrompt<T extends TelegramUpdateMessage>
   journalBindingKey: string;
   execution: TelegramUpdateExecutionFence;
   read(): TelegramUpdateJournalEntry | undefined;
-  remove(expected: TelegramUpdateJournalEntryDigest, current: () => boolean, authorizeUnderState: () => boolean): boolean;
+  /** Shared custody has already moved at recipient release; only the acknowledged intent remains to verify. */
+  sharedSource?: boolean;
+  settle(expected: TelegramUpdateJournalEntryDigest, current: () => boolean, authorizeUnderState: () => boolean): boolean;
 }) {
   const { entry, execution, journalBindingKey } = input;
   if (!journalBindingKey || entry.state !== "pending" || entry.routingInput?.phase !== "selected" || entry.queueOwner ||
@@ -1011,13 +1016,13 @@ export function bindTelegramPollingRebindPrompt<T extends TelegramUpdateMessage>
         sourceUpdateIds: [entry.updateId], isOwnerCurrent: execution.isCurrent, isCurrent: available,
         confirmSaved: () => available() && exact(), beginRelease: () => false, cancel: () => false,
         settleTransferred(canSettle) {
-          if (!available() || !exact()) return "protected";
+          if (!available() || (!input.sharedSource && !exact())) return "protected";
           const authorize = () => {
             if (!available() || !canSettle("state-held")) return false;
             spent = true;
             return true;
           };
-          if (!input.remove(digest, () => execution.isCurrent() && isCurrent(), authorize) || !spent) return "unknown";
+          if (!input.settle(digest, () => execution.isCurrent() && isCurrent(), authorize) || !spent) return "unknown";
           transferred?.();
           return "settled";
         },
@@ -2618,6 +2623,7 @@ export interface TelegramUpdateWorkerJournalSnapshot {
     routingInput?: TelegramUpdateJournalRoutingInput;
     state: "pending" | "retry-wait" | "queued" | "failed";
     inputClaim?: TelegramUpdateJournalInputClaim;
+    inputProvenance?: TelegramUpdateJournalEntry["inputProvenance"];
     queueKind?: "prompt" | "control";
     queueReceiptId?: string;
     queueOwner?: TelegramUpdateJournalQueueOwner;
@@ -2909,7 +2915,8 @@ export interface TelegramLiveInputPreparation {
   prepareStatusConsumption?(input: TelegramLiveStatusConsumption): boolean;
   /** Native owner availability before recipient append; not admission or future target activation. */
   canPrepareStatusConsumption?(): boolean;
-  release(canRelease: () => boolean, target?: TelegramTarget & { threadId: number }): boolean;
+  readonly sharedSource?: true;
+  release(canRelease: (commit?: (journalBindingKey: string) => void) => boolean, target?: TelegramTarget & { threadId: number }): boolean;
   /** Ends a failed pre-append attempt only when no selected input was saved. */
   cancelEmpty(): boolean;
   /** One fenced removal of this never-dispatched recipient copy; unknown issuance cannot be retried. */
@@ -3158,14 +3165,16 @@ function findExactQueuedPromptEntry(
   queueOwner: TelegramUpdateJournalQueueOwner,
   update: unknown,
 ): TelegramUpdateWorkerJournalSnapshot["entries"][number] | undefined {
-  if (!isTelegramUpdateJournalLegacyFamilyVersion(snapshot.version))
-    return undefined;
+  if (!isTelegramUpdateJournalLegacyFamilyVersion(snapshot.version) &&
+      snapshot.version !== TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION) return undefined;
   const entries = snapshot.entries.filter(
     (entry) => entry.queueReceiptId === receiptId,
   );
   const entry = entries[0];
   return entries.length === 1 &&
     entry?.updateId === updateId &&
+    (snapshot.version !== TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION ||
+      (entry.preApprovalExcluded === false && !!entry.inputProvenance && !entry.inputClaim)) &&
     entry.state === "queued" &&
     entry.queueKind === "prompt" &&
     !entry.queueHandoff &&
@@ -7327,6 +7336,7 @@ interface TelegramGroupReplyAddress {
 }
 
 interface TelegramGroupReplySource extends TelegramGroupReplyAddress {
+  readonly updateId: number;
   readonly journalBindingKey: string;
   isCurrent(): boolean;
   claim(): boolean;
@@ -7341,7 +7351,7 @@ export function getTelegramGroupReplySource(update: unknown): TelegramGroupReply
   return groupReplySources.get(update);
 }
 
-function captureTelegramGroupReplyAddress(update: TelegramUpdateFlow & { update_id: number }): (TelegramGroupReplyAddress & { readonly updateId: number }) | undefined {
+export function captureTelegramGroupReplyAddress(update: TelegramUpdateFlow & { update_id: number }): (TelegramGroupReplyAddress & { readonly updateId: number }) | undefined {
   const message = update.message;
   if (!isTelegramUpdateAdmissionRecord(message) ||
       !isTelegramUpdateAdmissionRecord(message.chat) ||
@@ -7606,7 +7616,7 @@ function createTelegramUpdateSourceAdmissionHandle<
         const { target, senderId, messageId } = reply;
         const isCurrent = () => dispatching && execution.isCurrent() && deps.getJournalBindingKey?.() === journalBindingKey;
         groupReplySources.set(update, Object.freeze({
-          target, senderId, messageId, journalBindingKey, isCurrent,
+          target, senderId, messageId, updateId: reply.updateId, journalBindingKey, isCurrent,
           claim() {
             if (claimed || !isCurrent()) return false;
             claimed = true;
@@ -8102,7 +8112,8 @@ export function createTelegramQueueAdmissionSettlementRuntime<TContext>(
 /** Private ordinary-receipt path. The caller selects the source locally; neither the
  * wire binding nor an exact duplicate grants a fresh dispatch or settlement handle. */
 export async function acceptTelegramHandoffForSettlement<TContext>(input: {
-  source: TelegramUpdateJournalRuntimeBinding;
+  source: Pick<TelegramUpdateJournalRuntimeBinding, "recoveryKey" | "acceptHandoffForSettlement"> &
+    { journal: Pick<TelegramUpdateWorkerJournalPort, "isQueueReceiptCurrent"> };
   registry: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
   receipt: TelegramQueueAdmissionReceipt;
   expectedOwner: TelegramUpdateJournalQueueOwner;
@@ -8203,6 +8214,8 @@ export async function acceptTelegramHandoffForSettlement<TContext>(input: {
 }
 
 export interface TelegramUpdateAdmissionLifecycleJournalBinding {
+  prepareSelectedInput?: (updates: readonly TelegramUpdateJournalInput[], current: () => boolean, signal: () => void) =>
+    TelegramLiveInputPreparation | undefined;
   runtimeKey: string;
   recoveryKey: string;
   recipientBindingKey?: string;
@@ -8246,9 +8259,10 @@ export interface TelegramUpdateAdmissionLifecycleJournalBinding {
 export function createTelegramUnifiedRecipientBinding(input: {
   view: TelegramUnifiedInputJournalView;
   recipientBindingKey: string;
+  assertRegistration: () => void;
   owner: TelegramUpdateJournalQueueOwnerIdentity;
   isCurrent: () => boolean;
-}): TelegramUpdateAdmissionLifecycleJournalBinding {
+}): TelegramUpdateAdmissionLifecycleJournalBinding & Pick<TelegramUpdateJournalRuntimeBinding, "acceptHandoffForSettlement"> {
   const { view, recipientBindingKey, isCurrent } = input;
   const owner = { ...input.owner };
   const recoveryKey = view.journalBindingKey;
@@ -8259,7 +8273,7 @@ export function createTelegramUnifiedRecipientBinding(input: {
   const sourcesFor = (ids: readonly number[]) => ids.map(id => {
     const proof = running.get(id);
     if (!proof) throw new Error("Missing begun Telegram input.");
-    return proof;
+    return { expectedSource: proof.expectedSource, expectedClaim: proof.expectedClaim };
   });
   const complete = (ids: readonly number[], current = isCurrent) => {
     const result = view.completeRunningGroup({ sources: sourcesFor(ids), recipientBindingKey, owner,
@@ -8271,7 +8285,56 @@ export function createTelegramUnifiedRecipientBinding(input: {
   return {
     recoveryKey, recipientBindingKey,
     runtimeKey: JSON.stringify([recoveryKey, recipientBindingKey, owner]),
+    acceptHandoffForSettlement: view.handoff?.acceptHandoffForSettlement,
+    prepareSelectedInput(updates, current, signal) {
+      // Restore is a single selected prompt. Preparation pins the polling row;
+      // there is no recipient append to roll back if apply or release is refused.
+      if (updates.length !== 1 || !current() || !isCurrent()) return;
+      const id = updates[0]!.update_id;
+      const read = () => view.readSnapshot().entries.find(entry => entry.updateId === id);
+      const row = read();
+      if (!row || row.state !== "pending" || row.preApprovalExcluded !== false || row.inputClaim || row.inputProvenance ||
+          row.routingInput?.phase !== "selected" || !isDeepStrictEqual(row.update, updates[0]) || running.has(id)) return;
+      const message = row.update.message as TelegramUpdateMessage | undefined;
+      if (message?.chat?.type !== "private" || message.chat.id !== row.routingInput.operatorUserId) return;
+      const expectedSource = createTelegramUpdateJournalEntryDigest(row);
+      let issued = false;
+      const active = () => current() && isCurrent();
+      const available = () => !issued && active() && !running.has(id);
+      const saved = () => available() && isDeepStrictEqual(read(), row) && available();
+      return {
+        sharedSource: true, sourceUpdateIds: Object.freeze([id]), isCurrent: available, isOwnerCurrent: active,
+        confirmSaved: saved, cancelEmpty: () => false,
+        discardSaved(canDiscard) {
+          if (!saved() || !canDiscard()) return "protected";
+          issued = true;
+          return "discarded";
+        },
+        release(canRelease, target) {
+          if (!target || target.chatId !== message.chat.id || !Number.isSafeInteger(target.threadId) || target.threadId <= 0 || !saved()) return false;
+          const executionUpdate = { ...row.update, message: message.message_thread_id === target.threadId ? message :
+            stripCrossTabTelegramReplyContext({ ...message, message_thread_id: target.threadId }) };
+          let begun: TelegramUpdateJournalInputQueueGroupSource | undefined;
+          // The canonical Workspace observer holds State through this synchronous
+          // source CAS. A boolean-only authorization cannot start execution.
+          const granted = canRelease(key => {
+            if (key !== recoveryKey || !available()) throw new Error("Selected polling source changed.");
+            issued = true;
+            const result = view.beginSelected({ expectedSource, executionUpdate, owner, recipientBindingKey,
+              nowMs: Date.now(), isCurrent: () => { input.assertRegistration(); return active() && !running.has(id); } });
+            if (result.kind !== "begun") throw new Error("Selected polling acquisition refused.");
+            begun = { expectedSource: result.source, expectedClaim: result.claim };
+          });
+          if (!granted || !begun || !active() || running.has(id)) return false;
+          running.set(id, begun);
+          signal();
+          return true;
+        },
+      };
+    },
     journal: {
+      offerAdmitted: view.handoff?.offerAdmitted,
+      cancelQueuedHandoff: view.handoff?.cancelQueuedHandoff,
       appendBatch() { throw new Error("Unified recipients cannot append polling input."); },
       acceptRunning(sources) {
         requireCurrent();
@@ -8290,16 +8353,25 @@ export function createTelegramUnifiedRecipientBinding(input: {
         for (const row of snapshot.entries) {
           if (row.state === "queued" && row.inputProvenance?.recipientBindingKey === recipientBindingKey && row.queueOwner &&
               isTelegramUpdateJournalQueueOwnerProcess(row.queueOwner, owner) && row.queueOwner.sessionGeneration === owner.sessionGeneration) {
-            entries.push(row);
+            entries.push({ ...row, update: row.inputProvenance.executionUpdate ?? row.update });
             continue;
           }
           const proof = running.get(row.updateId);
           if (!proof) continue;
-          const { inputClaim, ...entry } = row;
+          // The chooser clock protects the donor, not a second scheduler hold
+          // on work already acquired by the recipient.
+          const { inputClaim, routingInput: _routing, ...entry } = row;
           if (!inputClaim?.executionUpdate || !isDeepStrictEqual(inputClaim, proof.expectedClaim) ||
               !isDeepStrictEqual(createTelegramUpdateJournalInputSourceDigest(row), proof.expectedSource))
             throw new Error("Telegram running acquisition changed.");
-          entries.push({ ...entry, update: inputClaim.executionUpdate });
+          const update = inputClaim.executionUpdate;
+          // JSON cannot carry the local suppression symbol. Only the original
+          // message projected across tabs lacks a confirmed destination copy.
+          const original = row.update.message as TelegramUpdateMessage | undefined;
+          const destination = update.message as TelegramUpdateMessage | undefined;
+          entries.push({ ...entry, update: _routing && original && destination &&
+            original.message_id === destination.message_id && original.message_thread_id !== destination.message_thread_id
+            ? { ...update, message: withoutTelegramTurnReplyAnchor(destination) } : update });
         }
         requireCurrent();
         return { version: snapshot.version, entries, serializedBytes: Buffer.byteLength(JSON.stringify(snapshot)) };
@@ -8335,7 +8407,7 @@ export function createTelegramUnifiedRecipientBinding(input: {
         const proof = sourcesFor([failure.updateId])[0]!;
         const result = view.failRunning({ ...proof, owner, recipientBindingKey, failure, isCurrent });
         if (result.kind !== "recorded") throw new Error("Telegram running failure disposition refused.");
-        const { inputClaim, ...entry } = result.entry;
+        const { inputClaim, routingInput: _routing, ...entry } = result.entry;
         if (inputClaim) running.set(entry.updateId, { ...proof, expectedClaim: structuredClone(inputClaim) });
         else running.delete(entry.updateId);
         return { entry: { ...entry, update: proof.expectedClaim.executionUpdate! } };
@@ -9781,6 +9853,10 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
         );
       };
       if (!current()) return undefined;
+      if (expectedBinding.prepareSelectedInput) {
+        if (!expectedUpdates || !isDeepStrictEqual(sourceUpdateIds, expectedUpdates.map(update => update.update_id))) return;
+        return expectedBinding.prepareSelectedInput(expectedUpdates, current, expectedWorker.signal);
+      }
       return expectedWorker.prepareLiveInput(ctx, sourceUpdateIds, current, expectedUpdates);
     },
     getState: () => {

@@ -957,12 +957,14 @@ export function createTelegramConfigStore(options = {}) {
             });
             return {
                 withCursor: publish => withCursor(() => publish()),
-                remove(confirm) {
+                remove(confirm, guard = remove => remove()) {
                     const cleanup = persistQueue.then(() => {
                         const merged = withCursor((latest, selected) => {
-                            confirm();
-                            delete selected.lastUpdateId;
-                            writeTelegramConfigInTransaction(agentDir, configPath, latest);
+                            guard(() => {
+                                confirm();
+                                delete selected.lastUpdateId;
+                                writeTelegramConfigInTransaction(agentDir, configPath, latest);
+                            });
                             return latest;
                         });
                         const previous = config;
@@ -1017,6 +1019,14 @@ export function createTelegramConfigStore(options = {}) {
                 adoptPairedOwner(latest, profileName, profile, userId);
                 return { admitted: true, value: publish() };
             });
+        },
+        authorizeCurrentGroupDelivery(name, digest, operator, kind, target) {
+            try {
+                return withPersistedProfile(name, digest, (latest, selected) => selected.allowedUserId === operator && isTelegramGroupDeliveryAllowed(latest, kind, name, target));
+            }
+            catch {
+                return false;
+            }
         },
         authorizeCurrentChannelDelivery,
         persistAllowedUserId: (userId, assertExecutionCurrent, commitIfOwned) => {

@@ -309,10 +309,11 @@ export function createTelegramStatusRuntime(deps) {
         },
         getStatusLines(options) {
             const state = deps.getBridgeStatusLineState();
-            if (!options?.verbose || !deps.getAcceptedThroughUpdateId)
+            if (!options?.verbose)
                 return buildTelegramBridgeStatusLines(state, options);
             return buildTelegramBridgeStatusLines({
-                ...state, lastUpdateId: deps.getAcceptedThroughUpdateId(),
+                ...state, lastUpdateId: deps.getAcceptedThroughUpdateId ? deps.getAcceptedThroughUpdateId() : state.lastUpdateId,
+                orphanCleanupWarning: deps.getOrphanCleanupWarning?.(),
             }, options);
         },
         getStatusState: deps.getBridgeStatusLineState,
@@ -322,6 +323,7 @@ export function createTelegramBridgeStatusRuntime(deps) {
     return createTelegramStatusRuntime({
         statusKey: deps.statusKey,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId,
+        getOrphanCleanupWarning: deps.getOrphanCleanupWarning,
         getStatusBarState: (_ctx, error) => {
             const config = deps.getConfig();
             const queuedItems = deps.getQueuedItems();
@@ -804,7 +806,7 @@ export function buildTelegramBridgeStatusLines(state, options = {}) {
             user: state.allowedUserId ?? "not paired", thread_mode: state.botThreadMode,
             role: state.busRole, lifecycle: state.busLifecyclePhase,
             instance: state.instanceThreadName || state.instanceSlot, owner: state.lockState,
-            ...(full && { reconcile: state.botThreadModeAction, protocol: statusProtocol(state.busProtocol) }),
+            ...(full && { reconcile: state.botThreadModeAction, protocol: statusProtocol(state.busProtocol), thread_cleanup: state.orphanCleanupWarning }),
         },
         polling: {
             state: state.pollingActive ? "running" : "stopped", phase: polling?.phase, stop_reason: polling?.stopReason,

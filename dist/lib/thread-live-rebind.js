@@ -73,7 +73,6 @@ export const TELEGRAM_LIVE_REBIND_CLEANUP_SCHEDULE = Object.freeze({
     intervalMs: 60_000,
     windowMs: 15 * 60_000,
 });
-/** One warm live attempt with independent leader input/cleanup grants and exact peer donor settlement; no startup recovery or legacy Restore ACK. */
 export function createTelegramLiveRebindCoordinator(input) {
     const request = structuredClone(input.request), messages = [...input.messages];
     const executor = structuredClone(input.authority.executor), operatorUserId = input.authority.operatorUserId;
@@ -129,6 +128,18 @@ export function createTelegramLiveRebindCoordinator(input) {
     const sourceSaved = () => current() &&
         messages.every((message, index) => isDeepStrictEqual(Updates.inspectTelegramDeferredSource(message), sources[index]));
     const authority = { executor, operatorUserId, isCurrent: current };
+    // Only wait for State before the CAS. Never repeat an entered mutation or
+    // keep the loan across an IPC call, recipient wake or donor settlement.
+    const advance = (expected, step, grant = authority) => {
+        const store = input.restoreStore;
+        if (!input.enterState || recipient?.kind !== "follower")
+            return store.advanceLiveRebind(expected, step, grant);
+        let next;
+        const waiting = input.enterState(stateLoan => {
+            next = store.advanceLiveRebind(expected, step, { ...grant, stateLoan });
+        }, () => input.restoreStore === store && grant.isCurrent());
+        return waiting ? waiting.then(() => next) : next;
+    };
     const retained = () => {
         if (!current())
             return undefined;
@@ -269,7 +280,19 @@ export function createTelegramLiveRebindCoordinator(input) {
             if (!(proof instanceof Promise ? await proof : proof))
                 return "unknown";
         }
-        const accepted = acceptInput(intent);
+        let accepted;
+        if (intent.inputRelease === "issued" && input.enterState) {
+            try {
+                accepted = await advance(intent, "accept-input");
+            }
+            catch {
+                accepted = retained();
+            }
+            if (accepted?.inputRelease !== "accepted")
+                return "unknown";
+        }
+        else
+            accepted = acceptInput(intent);
         if (!accepted)
             return "unknown";
         donorSettlementAttempted = true;
@@ -454,12 +477,14 @@ export function createTelegramLiveRebindCoordinator(input) {
                 }
                 if (intent.phase === "rebound") {
                     const expected = intent;
-                    input.restoreStore.advanceLiveRebind(expected, "release", recipient.kind === "leader"
+                    const releasing = advance(expected, "release", recipient.kind === "leader"
                         ? {
                             ...authority,
                             isCurrent: () => current() && leader.isApplied(expected),
                         }
                         : authority);
+                    if (releasing instanceof Promise)
+                        await releasing;
                     intent = retained();
                 }
                 if (!intent ||
@@ -481,7 +506,8 @@ export function createTelegramLiveRebindCoordinator(input) {
                         return "unknown";
                     let issued;
                     try {
-                        issued = input.restoreStore.advanceLiveRebind(intent, "issue-input", authority);
+                        const issuing = advance(intent, "issue-input");
+                        issued = issuing instanceof Promise ? await issuing : issuing;
                     }
                     catch {
                         issued = retained();
@@ -1305,6 +1331,7 @@ function createTelegramLiveRebindSelectionPreparation(context) {
         const heldLocalCompletion = useLiveRecipientSnapshot && !!completeCommand;
         const preDispatchCleanup = deps.runWorkspaceOperation !== undefined && deps.canUsePreDispatchRebind?.(recipient) === true;
         const createCoordinator = () => createTelegramLiveRebindCoordinator({
+            enterState: deps.enterState,
             request,
             messages: selection.messages,
             restoreStore: store,

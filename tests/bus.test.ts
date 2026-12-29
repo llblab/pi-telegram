@@ -135,13 +135,14 @@ test("Download failure evidence is restricted to well-formed negative acknowledg
   ].map(value => ({ error: { ...ack.error, download: value } }))]) assert.equal(parse({ ...ack, ...change }), undefined);
 });
 
-test("Shared edit refusal is negative-only and cannot classify another API method", () => {
+test("Shared publication refusal is negative-only and cannot classify another API method", () => {
   const parse = (input: unknown) => parseTelegramBusEnvelope(JSON.stringify(input));
   const ack = { kind: "bus.ack", requestId: "edit:1", ok: false, message: "Edit rejected" };
-  for (const method of ["editMessageText", "editMessageMedia"]) {
-    const error = { code: "shared-edit-rejected", method };
+  for (const method of ["editMessageText", "editMessageMedia", "sendMessage"]) {
+    const send = method === "sendMessage";
+    const error = { code: send ? "group-send-rejected" : "shared-edit-rejected", method };
     assert.deepEqual(parse({ ...ack, error }), { ...ack, error });
-    for (const bad of [{ ok: true }, { result: true }, { error: { ...error, method: "sendMessage" } },
+    for (const bad of [{ ok: true }, { result: true }, { error: { ...error, method: send ? "editMessageText" : "sendMessage" } },
       { error: { ...error, retry: true } }]) assert.equal(parse({ ...ack, error, ...bad }), undefined);
   }
 });
@@ -198,6 +199,10 @@ import {
   getTelegramBusEnvelopeTrafficClass,
   getTelegramBusFollowerSocketPath,
   getTelegramBusProtocolCompatibility,
+  getTelegramBusRegistrationCompatibility,
+  TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
+  TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
+  TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
   getTelegramBusSocketPath,
   getTelegramFollowerTargetOwnership,
   hasTelegramBusCapability,
@@ -630,6 +635,19 @@ test("Bus protocol capabilities are explicit and independently negotiable", () =
     hasTelegramBusCapability(undefined, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF),
     false,
   );
+});
+
+test("Registration requires agreement on the meaning of a durable forwarding receipt", () => {
+  const copied = createTelegramCurrentBusProtocolIdentity([TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
+    TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY]);
+  const shared = createTelegramCurrentBusProtocolIdentity([...copied.capabilities, TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT]);
+  for (const local of [copied, shared]) {
+    assert.equal(getTelegramBusRegistrationCompatibility({ local, remote: local }).compatible, true);
+    const remote = local === copied ? shared : copied;
+    assert.deepEqual(getTelegramBusRegistrationCompatibility({ local, remote }), {
+      compatible: false, reason: "missing-capability", missingCapabilities: [TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT],
+    });
+  }
 });
 
 test("Bus protocol compatibility ignores build skew and enforces capabilities", () => {

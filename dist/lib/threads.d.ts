@@ -266,6 +266,9 @@ export interface TelegramTemporaryThreadInput {
     updateIds: number[];
 }
 /** Journal-owned donor discard evidence: retained manual cancellation or body-free chooser expiry, never recipient cancellation. */
+export declare const TELEGRAM_ORPHAN_REMOVAL_UNCONFIRMED = "Routing cancelled; Thread removal is unconfirmed and will not be retried.";
+/** The Worker records the failure; verbose Pi diagnostics also surface the durable hazard after restart. */
+export declare function getTelegramOrphanCleanupWarning(resolve: () => TelegramWorkspaceRestore | undefined): "Routing cancelled; Thread removal is unconfirmed and will not be retried." | "Thread cleanup evidence is unavailable." | undefined;
 export interface TelegramTemporaryThreadCancellationEvidence {
     journalBindingKey: string;
     updateId: number;
@@ -648,6 +651,10 @@ export interface TelegramTopicTargetStore {
         cwd: string;
         target: TelegramTarget;
         slot: string;
+        publishedName?: {
+            manual?: string;
+            title: string;
+        };
     }, requireJournalSource?: boolean, observation?: TelegramForwardedBindingCheck | "publication") => boolean;
     hasWorkspaceBinding: (cwd: string, sessionId?: string) => boolean;
     setWorkspaceDisplayTitle: (expected: TelegramWorkspaceThreadBinding, title: string) => boolean;

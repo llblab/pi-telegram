@@ -368,6 +368,18 @@ export interface TelegramTemporaryThreadInput {
   updateIds: number[];
 }
 /** Journal-owned donor discard evidence: retained manual cancellation or body-free chooser expiry, never recipient cancellation. */
+export const TELEGRAM_ORPHAN_REMOVAL_UNCONFIRMED = "Routing cancelled; Thread removal is unconfirmed and will not be retried.";
+
+/** The Worker records the failure; verbose Pi diagnostics also surface the durable hazard after restart. */
+export function getTelegramOrphanCleanupWarning(resolve: () => TelegramWorkspaceRestore | undefined) {
+  try {
+    return resolve()?.listTemporaryThreads().some(row => row.phase === "orphan-cancelled" && row.cleanupIssued)
+      ? TELEGRAM_ORPHAN_REMOVAL_UNCONFIRMED : undefined;
+  } catch {
+    return "Thread cleanup evidence is unavailable.";
+  }
+}
+
 export interface TelegramTemporaryThreadCancellationEvidence {
   journalBindingKey: string;
   updateId: number;
@@ -941,6 +953,7 @@ export interface TelegramTopicTargetStore {
     cwd: string;
     target: TelegramTarget;
     slot: string;
+    publishedName?: { manual?: string; title: string };
   }, requireJournalSource?: boolean, observation?: TelegramForwardedBindingCheck | "publication") => boolean;
   hasWorkspaceBinding: (cwd: string, sessionId?: string) => boolean;
   setWorkspaceDisplayTitle: (
@@ -4167,7 +4180,10 @@ function createTelegramWorkspaceRestoreView(
           // A chooser in an existing tab needs positive absence of ownership, never a fabricated creation.
           const target = { chatId: operator, threadId: expected.unboundThreadId };
           if (!Number.isSafeInteger(target.threadId) || target.threadId <= 0 ||
-              before.state.temporaryThreads?.some(tab => !tab.target || targetMatches(tab.target, target))) return undefined;
+              before.state.temporaryThreads?.some(tab => !tab.target || (targetMatches(tab.target, target) &&
+                (tab.phase !== "orphan-cancelled" || tab.operatorUserId !== operator)))) return undefined;
+          // A cancelled-orphan hazard owns no tab. A fresh chooser may retain
+          // another original without clearing or renewing the deletion permit.
           const result = inspectRoutingOwnership(before, target, false);
           return current() ? result : undefined;
         }
@@ -4211,7 +4227,7 @@ function createTelegramWorkspaceRestoreView(
           (!orphan || authority.sessionGeneration === generation) &&
           current()
         );
-      });
+      }, { stateLoan: authority.stateLoan, isCurrent: current });
     },
     listTemporaryThreads: () =>
       structuredClone(storage.read().temporaryThreads ?? []),
@@ -5089,6 +5105,9 @@ export function createTelegramTopicTargetStore(
     const binding = bindings[0];
     const namesSource = (row: TelegramWorkspaceThreadBinding) => row.journalSources?.some(source =>
       source.sessionId === sessionId && source.recipientBindingKey === profileKey) === true;
+    const name = expected.publishedName;
+    if (name && (binding?.manualThreadName !== name.manual || owner.manualThreadName !== name.manual ||
+        binding?.displayTitle !== name.title)) return false;
     return bindings.length === 1 && !!binding &&
       !workspaceBindings.some(row => row !== binding &&
         (row.bindingKey === binding.bindingKey || (requireJournalSource && namesSource(row)))) &&

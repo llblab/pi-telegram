@@ -30,7 +30,7 @@ export declare function launchTelegramTransportWorker(spawn: (buffer: SharedArra
     stop(): Promise<void>;
 };
 /** Advertise only ports composed in the isolate, never the Pi client's full capability list. */
-export declare function getTelegramTransportWorkerProtocol(): TelegramBusProtocolIdentity;
+export declare function getTelegramTransportWorkerProtocol(unifiedInputVersion?: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION): TelegramBusProtocolIdentity;
 export declare function getTelegramTransportWorkerEntry(): URL;
 interface TelegramTransportWorkerLaunch {
     entry?: URL;
@@ -159,6 +159,7 @@ export declare function createTelegramTransportWorkerHost(deps: {
 /** Integration lifecycle between the elected Worker host and one Pi client session. */
 export declare function createTelegramElectedWorkerConnectionRuntime<TContext extends TelegramLockContext>(deps: {
     configStore: TelegramConfigStore;
+    instanceId: string;
     lockRuntime: Pick<TelegramLockRuntime<TContext>, "getState" | "owns" | "adoptOwnedEndpoint"> & {
         capturePollingOwner(session: {
             get(): TContext | undefined;
@@ -175,9 +176,8 @@ export declare function createTelegramElectedWorkerConnectionRuntime<TContext ex
     registrationState: Pick<TelegramBusFollowerRegistrationState, "getRelayedThreadCapability" | "isRegistered">;
     threadStore: ReturnType<typeof createTelegramTopicTargetStore>;
     journalReferences: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
-    classicInput?: {
+    unifiedInput?: {
         version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
-        prepare: (owner: TelegramLockEntry, binding: string) => void;
     };
     resolveJournalBinding: () => TelegramUpdateJournalRuntimeBinding | undefined;
     getEndpoint: () => string;
@@ -207,13 +207,14 @@ export declare function createTelegramElectedWorkerConnectionRuntime<TContext ex
         kind: "active-here";
         lock: TelegramLockEntry;
     } | {
-        kind: "active-elsewhere";
-        lock: TelegramLockEntry;
-    } | {
         kind: "stale";
         lock: TelegramLockEntry;
     } | {
+        readonly kind: "active-elsewhere";
+        readonly lock: TelegramLockEntry;
+    } | {
         readonly kind: "inactive";
+        readonly lock?: undefined;
     };
     readPolling(): TelegramBridgePollingState | {
         phase: string;
@@ -231,7 +232,7 @@ export declare function observeTelegramTransportWorkerStop(buffer: SharedArrayBu
     confirmDrain(): void;
 };
 export interface TelegramTransportWorkerBoot {
-    classicInputVersion?: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    unifiedInputVersion?: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
     /** The exact hosting client identity, used when fresh Bot API evidence selects exclusive Classic access. */
     hostClient: {
         sessionId: string;
@@ -258,6 +259,7 @@ export interface TelegramTransportWorkerBoot {
 }
 type WorkerBus = Omit<TelegramBusLeaderRuntimeDeps<undefined>, "authSecret" | "classicElectionSecret" | "callApi" | "artifactApi" | "authorizeFollowerApiCall" | "canServe" | "captureApiTransport" | "captureArtifactTransport" | "commitEndpointPublication" | "drainRequestsOnStop" | "followerRegistry" | "getAllowedUserId" | "getCurrentLeaderEpoch" | "getTelegramProfile" | "getRequiredWorkspaceReaderCapabilities" | "isFollowerProcessAlive" | "provisionLeaderTarget" | "provisionFollowerTarget" | "commitFollowerRegistration" | "runWorkspaceAdmission" | "recordFollowerMessageOwnership" | "socketPath" | "startPolling" | "stopPolling">;
 interface TelegramTransportAttempt {
+    localDisposition?: true;
     targetKey: string;
     bindingKey?: string;
     canSend: boolean;
@@ -304,6 +306,7 @@ export declare function createTelegramTransportDrain(deps: {
 } & ({
     settle: (source: TelegramUpdateJournalEntryDigest, current: () => boolean, failure?: TelegramUpdateJournalFailureInput) => Promise<void>;
 } | {
+    completeLocal?: (source: TelegramUpdateJournalEntryDigest, current: () => boolean) => Promise<void>;
     forwarding: Pick<TelegramUnifiedInputJournalView, "reconcileForwarding">;
     journalBindingKey: string;
     journalPhase: <T>(updateId: number, current: () => boolean, commit: () => T) => Promise<T>;

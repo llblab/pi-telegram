@@ -5,4 +5,4 @@
  */
 import * as Journal from "./journal.ts";
 import * as Pi from "./pi.ts";
-export default function (pi: Pi.ExtensionAPI, createSettingsManager?: typeof Pi.createSettingsManager, parseFrontmatter?: typeof Pi.parsePromptFrontmatter, classicInputVersion?: typeof Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION): void;
+export default function (pi: Pi.ExtensionAPI, createSettingsManager?: typeof Pi.createSettingsManager, parseFrontmatter?: typeof Pi.parsePromptFrontmatter, unifiedInputVersion?: typeof Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION): void;

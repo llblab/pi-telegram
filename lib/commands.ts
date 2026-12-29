@@ -1606,10 +1606,9 @@ export interface TelegramCommandTargetRuntimeDeps<TContext> {
     chatId: number,
     replyToMessageId: number | undefined,
     text: string,
-    options?: {
+    options?: TelegramApiUiAuthorityOptions & {
       parseMode?: "HTML";
       target?: { chatId: number; threadId?: number };
-      assertAuthority?: TelegramApiCallOptions["assertAuthority"];
     },
   ) => Promise<unknown>;
 }
@@ -1643,9 +1642,8 @@ export interface TelegramCommandTargetRuntime<
   sendTextReply: (
     message: TMessage,
     text: string,
-    options?: {
+    options?: TelegramApiUiAuthorityOptions & {
       parseMode?: "HTML";
-      assertAuthority?: TelegramApiCallOptions["assertAuthority"];
     },
   ) => Promise<void>;
 }
@@ -1826,9 +1824,9 @@ export function createTelegramCommandTargetRuntime<
       );
     },
     sendTextReply: async (message, text, options) => {
-      const target = getReplyTarget(message, options);
-      const assertAuthority = options?.assertAuthority,
+      const assertAuthority = options?.assertLocalAuthority ?? options?.assertAuthority,
         send = deps.sendTextReply;
+      const target = getReplyTarget(message, { assertAuthority });
       const capturedOptions = { ...options, target };
       assertAuthority?.();
       await send(target.chatId, target.replyToMessageId, text, capturedOptions);
@@ -1992,9 +1990,8 @@ export interface TelegramCommandRuntimeDeps<
   sendTextReply: (
     message: TMessage,
     text: string,
-    options?: {
+    options?: TelegramApiUiAuthorityOptions & {
       parseMode?: "HTML";
-      assertAuthority?: TelegramApiCallOptions["assertAuthority"];
     },
   ) => Promise<void>;
   getActiveTurnReply?: () =>
@@ -4812,7 +4809,7 @@ async function handleTelegramNameCommand<
       admission.assertRecipientCurrent();
       await deps.sendTextReply(message, text, {
         parseMode: "HTML",
-        assertAuthority: admission.assertRecipientCurrent,
+        assertLocalAuthority: admission.assertRecipientCurrent,
       });
       admission.assertRecipientCurrent();
     } else {
