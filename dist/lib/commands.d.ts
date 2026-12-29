@@ -815,7 +815,12 @@ export interface TelegramSessionActionRuntimeDeps {
         chatId: number;
         threadId?: number;
         messageId: number;
-    }, isCurrent?: () => boolean) => Promise<void | (() => Promise<boolean>)>;
+    }, isCurrent?: () => boolean) => Promise<void | {
+        cancel: () => Promise<boolean>;
+        setup?: (manager: {
+            getSessionId(): string;
+        }) => Promise<void>;
+    }>;
     recordRuntimeEvent?: (category: string, error: unknown) => void;
 }
 export interface TelegramSessionReplacementSettlementDeps {

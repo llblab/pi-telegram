@@ -20822,8 +20822,9 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const lost of [false, true])
-test(lost ? `Classic Worker loses /new acknowledgements after publication, cancellation and claim (${artifact})`
+for (const scenario of ["normal", "lost", "interrupted"] as const)
+test(scenario === "interrupted" ? `Classic Worker refuses unrelated /new success after interrupted withdrawal (${artifact})`
+  : scenario === "lost" ? `Classic Worker loses /new acknowledgements after publication, cancellation and claim (${artifact})`
   : `Classic Worker cancels and completes /new once in the same DM (${artifact})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:replacement", botId = 123, chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
@@ -20903,15 +20904,20 @@ test(lost ? `Classic Worker loses /new acknowledgements after publication, cance
     };
     const published: (Threads.TelegramSessionReplacementIntent | undefined)[] = [];
     const requests: string[] = [], dropped: string[] = [];
-    if (lost) {
+    const lost = scenario === "lost", interrupted = scenario === "interrupted";
+    if (lost || interrupted) {
       const { Socket } = await import("node:net"), write = Socket.prototype.write;
       t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
         const phase = typeof args[0] === "string" && args[0].match(/"kind":"follower\.(publish|cancel|settle)SessionReplacement"/)?.[1];
         if (phase) {
           const request = JSON.parse(String(args[0]));
           requests.push(phase);
+          if (interrupted && phase === "cancel") {
+            this.destroy(new Error("Fixture interrupted withdrawal before issuance."));
+            return true;
+          }
           // Let the compensating cancellation through. Drop the SDK cancellation instead.
-          if (!dropped.includes(phase) && (phase !== "cancel" || requests.length > 2)) {
+          if (lost && !dropped.includes(phase) && (phase !== "cancel" || requests.length > 2)) {
             this.removeAllListeners("data");
             let reply = "";
             this.on("data", chunk => {
@@ -20940,11 +20946,12 @@ test(lost ? `Classic Worker loses /new acknowledgements after publication, cance
       assert.equal(gateway.length, count);
       if (outcome !== "button") {
         assert.deepEqual(atGateway[count - 1], [sourceUpdateId, 0]);
-        const commandCtx = { ...ctx, async newSession() {
+        const commandCtx = { ...ctx, async newSession(options: { setup(manager: typeof ctx.sessionManager): Promise<void> }) {
           published.push(intent());
           if (outcome === "cancelled") return { cancelled: true };
           await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "new" }, ctx);
           ctx = createRuntimeExtensionContext();
+          await options.setup(ctx.sessionManager);
           await handlers.get("session_start")!({ type: "session_start", reason: "new" }, ctx);
           return { cancelled: false };
         } };
@@ -20960,19 +20967,30 @@ test(lost ? `Classic Worker loses /new acknowledgements after publication, cance
       }
       if (lost && outcome === "started") await waitForRuntimeState(t, "lost successor claim", () => dropped.includes("settle"));
       else await waitForRuntimeState(t, "Classic result " + outcome, () => results.length > i);
+      if (interrupted && outcome === "cancelled") {
+        assert.deepEqual(intent(), published[0]);
+        // Even another local /new has the same reason, instance, cwd and DM. It is not the SDK successor.
+        await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "new" }, ctx);
+        ctx = createRuntimeExtensionContext();
+        await handlers.get("session_start")!({ type: "session_start", reason: "new" }, ctx);
+        break;
+      }
       assert.equal(intent(), undefined);
     }
     assert.notEqual(ctx.sessionManager.getSessionId(), sourceId);
     await dm("successor only");
     await waitForRuntimeState(t, "Classic successor prompt", () => prompts.length > 0);
     assert.deepEqual(prompts, ["[telegram] successor only"]);
-    if (lost) {
+    if (interrupted) {
+      assert.deepEqual(requests, ["publish", "cancel"]);
+      assert.deepEqual(results, [["editMessageText", 77, "cancelled"], ["sendMessage", 77, "failed"]]);
+    } else if (lost) {
       assert.deepEqual(requests, ["publish", "cancel", "publish", "cancel", "publish", "settle"]);
       assert.deepEqual(dropped, ["publish", "cancel", "settle"]);
       assert.deepEqual(results, [["sendMessage", 77, "failed"], ["sendMessage", 77, "failed"]]);
     } else assert.deepEqual(results, [["editMessageText", 77, "cancelled"], ["sendMessage", 77, "cancelled"], ["sendMessage", 77, "started"]]);
     assert.deepEqual(violations, []);
-    assert.equal(intent(), undefined);
+    assert.deepEqual(intent(), interrupted ? published[0] : undefined);
   } finally {
     try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
     finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
@@ -22288,12 +22306,13 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
           const workspace = () => Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!;
           const successor = createRuntimeModelContext({ model, availableModels: [model] });
           let published: Threads.TelegramSessionReplacementIntent | undefined;
-          const commandCtx = { ...ctx, async newSession() {
+          const commandCtx = { ...ctx, async newSession(options: { setup(manager: typeof ctx.sessionManager): Promise<void> }) {
             replacements++;
             published = workspace().sessionReplacement;
             if (!replacement) return { cancelled: true };
             await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "new" }, ctx);
             ctx = successor;
+            await options.setup(ctx.sessionManager);
             await handlers.get("session_start")!({ type: "session_start", reason: "new" }, ctx);
             return { cancelled: false };
           } };

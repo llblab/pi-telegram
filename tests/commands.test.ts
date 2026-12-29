@@ -6131,7 +6131,11 @@ test("Follower Thread session action publishes and settles through leader-mediat
         `new ${getInternalCommandToken(dispatched.at(-1)!)}`, {
         cwd: "/repo",
         sessionManager: { getSessionId: () => "session-old" },
-        newSession: async () => { newSessions += 1; return { cancelled: false }; },
+        newSession: async (options?: { setup?: (manager: { getSessionId(): string }) => Promise<void> }) => {
+          newSessions++;
+          await options?.setup?.({ getSessionId: () => "session-new" });
+          return { cancelled: false };
+        },
       } as unknown as ExtensionCommandContext);
       return newSessions;
     };
@@ -6152,11 +6156,8 @@ test("Follower Thread session action publishes and settles through leader-mediat
 
   // The successor claims only after the leader re-keyed its binding and its
   // own follower registration is live again.
-  // Successor settlement uses the real clock; publish a live copy of the intent.
-  const liveAtMs = Date.now();
-  const intent = { ...success.requests[0]!.intent,
-    createdAtMs: liveAtMs, expiresAtMs: liveAtMs + 30_000 };
-  success.state.intent = intent;
+  const intent = success.requests[0]!.intent;
+  success.state.intent = { ...intent };
   success.state.registered = false;
   success.state.rekeyed = true;
   let delivered!: () => void;
@@ -6175,6 +6176,21 @@ test("Follower Thread session action publishes and settles through leader-mediat
     })]);
   } finally { clearInterval(poll); if (guard) clearTimeout(guard); }
   assert.deepEqual(success.requests.slice(1), [{ operation: "settle", intent }]);
+  // Neither another startup nor a different publication can reuse the setup witness.
+  const startup = (fixture: typeof success) => fixture.assembly.settlement.onSessionStart({
+    cwd: "/repo", sessionManager: { getSessionId: () => "session-new" },
+  } as unknown as ExtensionContext);
+  startup(success);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(success.requests.length, 2);
+  const changed = createHarness();
+  assert.equal(await changed.run(), 1);
+  changed.state.intent = { ...intent, sourceUpdateId: 42 };
+  changed.state.rekeyed = true;
+  startup(changed);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(changed.requests.length, 1);
+  assert.deepEqual(changed.results, []);
   assert.deepEqual(success.localRemovals, []);
   assert.deepEqual(success.results, ["<b>🆕 New session started.</b>"]);
 
