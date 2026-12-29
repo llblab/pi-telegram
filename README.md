@@ -59,7 +59,7 @@ Paste the bot token or accept the saved one. If you set a [token environment var
 /telegram-connect
 ```
 
-Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. Confirming takeover in a second Pi moves the connection there. The first Pi keeps its queued work but can no longer send Telegram replies. If delivery to the first Pi went unacknowledged, [takeover can repeat that input](./docs/multi-instance-bus.md#leader-hosted-transport-worker). In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
+Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. Confirming takeover in a second Pi moves the connection there. The first Pi keeps its queued work but can no longer send Telegram replies. A lost delivery acknowledgement does not make an accepted prompt eligible for a second dispatch. In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
 
 Resume with `pi -c` to return to a remembered Thread. In a connected instance, `/resume` switches to the destination session’s Thread. `/new`, `/fork` and `/reload` keep the active profile for file-backed sessions. For an unrelated new session, connect explicitly.
 
@@ -276,7 +276,7 @@ Direct sends outside the default destination require an enabled group, a registe
 
 ### Threaded Mode And Multi-Instance Bus
 
-Upgrade all instances sharing the same bot together. Peers with different IPC protocol versions cannot register with each other; no journal conversion is required for IPC v4.
+Before upgrading, finish all outstanding Telegram work on the original version. If you cannot, defer the upgrade. Stop every Pi instance sharing the agent directory and update them together. The first connection converts eligible drained journals. [After conversion, do not downgrade](./docs/architecture.md#unified-worker-input-cutover), even to check status.
 
 In both modes, one running Pi hosts a Worker that polls Telegram and makes Bot API calls for the bot. Each Pi keeps its own queue, tools and replies. If the hosting Pi is busy, the Worker can still receive messages and serve other sessions. It stops with the host process; there is no separate service.
 

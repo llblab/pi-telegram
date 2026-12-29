@@ -11873,6 +11873,7 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
 /** Real elected host in a different process. Only its Worker may use the shared synthetic HTTP endpoint. */
 function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-stall-lost-ack" | "classic-takeover" | "classic-takeover-lost-ack" | "classic-takeover-negative" | "classic-refused-missing" | "classic-refused-negative" | "unified" | "dialog-crash" | "restore-gap", profile = "default") {
   const sessionId = "independent-host";
+  const packaged = artifact === "compiled" && (mode?.startsWith("classic-takeover") || mode?.startsWith("classic-refused") || mode === "stall");
   const host = runNodeEval(`
     import assert from "node:assert/strict";
     import { Socket } from "node:net";
@@ -11884,7 +11885,7 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
       const { observeRegistrationWorker } = await import("./tests/fixtures/registration-worker.ts");
       observeRegistrationWorker("restore-gap", ${JSON.stringify(artifact)});
     }
-    const { default: extension } = await import(${JSON.stringify(artifact === "source" ? "./index.ts" : "./dist/index.js")});
+    const { default: extension } = await import(${JSON.stringify(packaged ? "./dist/pi-telegram/index.js" : artifact === "source" ? "./index.ts" : "./dist/index.js")});
     const dir = process.env.PI_CODING_AGENT_DIR;
     installTestWorkerEntries();
     globalThis.fetch = () => assert.fail("Only the Worker can send HTTP");
@@ -11980,7 +11981,8 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
         return Reflect.apply(write, this, args);
       };
     }
-    extension(pi, ${runtimeMenuSettings.toString()}, undefined, ${mode === undefined ? "undefined" : JSON.stringify(Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION)});
+    if (${!!packaged}) extension(pi);
+    else extension(pi, ${runtimeMenuSettings.toString()}, undefined, ${mode === undefined ? "undefined" : JSON.stringify(Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION)});
     await handlers.get("session_start")({}, ctx);
     await commands.get("telegram-connect").handler(${JSON.stringify(profile === "default" ? "" : profile)}, ctx);
     const send = text => tools.get("telegram_message").execute("check", { chat_id: 77, text });
@@ -17743,11 +17745,8 @@ test(`Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
 });
 
 for (const mode of ["classic", "threaded"] as const)
-for (const image of ["v1", "converted", "admitted", "drained", "occupied", "independent"] as const)
-test(image === "drained" || image === "occupied" || image === "independent"
-  ? `Explicit unified Worker checks predecessor custody before Workspace publication (${mode}/${image})`
-  : `Packaged v1 Worker checks polling format before Workspace publication (${mode}/${image})`, async t => {
-  const unified = image === "drained" || image === "occupied" || image === "independent";
+for (const image of ["converted", "drained", "occupied", "independent", "newer"] as const)
+test(`Packaged Worker checks polling custody before Workspace publication (${mode}/${image})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture(dir);
   const sessionId = "packaged-format", botToken = "123:packaged-format", botId = 123;
   const path = Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir), state = Paths.resolveTelegramStatePath(dir);
@@ -17785,15 +17784,15 @@ test(image === "drained" || image === "occupied" || image === "independent"
       writer.appendBatch([update], 104);
       assert.deepEqual(writer.read().entries.map(row => [row.updateId, row.state]), [[104, "pending"]]);
     }
-    if (image === "converted" || image === "admitted") Locks.withTelegramRuntimeStateTransaction(state, () => {
+    if (image === "newer") {
+      const file = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({ ...file, version: "9.0.0" }));
+    }
+    if (image === "converted") Locks.withTelegramRuntimeStateTransaction(state, () => {
       const view = Journal.prepareTelegramUnifiedPollingSource({ version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
         path, botIdentity, sourceAccess: Journal.telegramJournalSourceAccess(path), withSourceSerialization,
         withWriterAdmission: operation => operation() }, () => true);
-      if (image === "admitted") {
-        view.appendPollingBatch({ updates: [update], expectedCursor: 103, cursor: 104, evidence: [Polling.pollingDigest(update)],
-          isCurrent: () => true, withPairingAdmission: publish => publish(false) });
-      }
-      assert.deepEqual(view.readSnapshot().entries.map(row => row.updateId), image === "admitted" ? [104] : []);
+      assert.equal(view.readSnapshot().acceptedThroughUpdateId, 103);
     });
     const sessions = Paths.resolveTelegramSessionsDir(dir);
     const snapshot = () => fs.readdirSync(sessions, { recursive: true, encoding: "utf8" }).sort().flatMap(name => {
@@ -17801,21 +17800,19 @@ test(image === "drained" || image === "occupied" || image === "independent"
       return stat.isFile() ? [[name, stat.ino, stat.mtimeMs, fs.readFileSync(file)]] : [];
     });
     const before = snapshot();
-    if (image === "admitted") assert.ok(before.some(([name]) => String(name).includes(".segments")));
-    if (unified) (await import("../dist/index.js")).default(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
-    else (await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href)).default(pi);
+    (await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href)).default(pi);
     await handlers.get("session_start")!({}, ctx);
     await commands.get("telegram-connect")!.handler("", ctx);
-    if (image === "v1" || image === "drained") {
+    if (image === "converted" || image === "drained") {
       await waitForRuntimeState(t, "compatible polling source", () => offsets.length > 0);
       assert.deepEqual(offsets, [104]);
-      assert.equal(JSON.parse(await readFile(path, "utf8")).version, unified ? Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION : 1);
+      assert.equal(JSON.parse(await readFile(path, "utf8")).version, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
       assert.ok(readWorkerState(dir).profiles.default?.workspace);
     } else {
       assert.ok(notices.some(value => value.includes("connection failed")));
       assert.deepEqual(methods, ["getMe"]);
       const log = await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8");
-      assert.ok(log.includes(unified ? '"phase":"worker-journal-custody"' : '"phase":"worker-journal-version"'));
+      assert.ok(log.includes(image === "newer" ? '"phase":"worker-journal-version"' : '"phase":"worker-journal-custody"'));
       const profile = readWorkerState(dir).profiles.default!;
       assert.equal(profile.workspace, undefined);
       assert.deepEqual(profile.transport, { journalPath: path });
@@ -22082,8 +22079,8 @@ test(variant === "acknowledged"
       assert.equal(result.kind, "present");
       return result.file;
     });
-    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
-    extension(pi, runtimeMenuSettings, undefined, version);
+    if (artifact === "source") (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings, undefined, version);
+    else (await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href)).default(pi);
     host = startIndependentWorkerHost(t, dir, artifact, 15000,
       variant === "refused-negative" ? "classic-refused-negative" : variant === "refused-missing" ? "classic-refused-missing" :
       variant.startsWith("negative") ? "classic-takeover-negative" : failedReply ? "classic-takeover-lost-ack" : "classic-takeover");
@@ -22358,8 +22355,8 @@ test(`Threaded Worker registers a Pi peer and settles its batch during a synchro
   t.after(() => teardown().catch(() => t.diagnostic("Host stall fixture shutdown failed")));
   try {
     await config.write({ botToken, botId, allowedUserId: 77, lastUpdateId: 101, threads: { automaticCleanup: false } });
-    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
-    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    if (artifact === "source") (await getRuntimeTelegramExtension())(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    else (await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href)).default(pi);
     const election = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
     host = startIndependentWorkerHost(t, dir, artifact, 15000, "stall");
     await host.ready();

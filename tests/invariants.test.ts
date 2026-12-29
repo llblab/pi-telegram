@@ -1186,7 +1186,7 @@ test("Pi SDK imports stay centralized in the pi adapter and entrypoint-only host
     getImportSpecifiers(file).some(specifier => specifier.endsWith("/pi-host.ts")));
   assert.deepEqual(hostConsumers, []);
   assert.deepEqual(getImportSpecifiers("dist/pi-telegram/index.js"), [
-    "../index.js", "../lib/pi-host.js", "../lib/pi.js",
+    "../index.js", "../lib/pi-host.js", "../lib/pi.js", "../lib/journal.js",
   ]);
 });
 
