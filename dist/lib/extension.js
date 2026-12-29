@@ -296,6 +296,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
         captureAuthority: captureTelegramStateAuthority,
     });
     const sessionActionAssembly = Commands.createTelegramSessionActionAssembly({
+        getSessionGeneration: telegramSessionContextStore.getGeneration,
         getQuitContext: telegramSessionContextStore.get,
         sendUserMessage,
         store: threadStore,
@@ -322,9 +323,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
                 ? { ok: true }
                 : {
                     ok: false,
-                    retryable: delivery.reason === "runtime-unavailable" ||
-                        delivery.reason === "target-unavailable" ||
-                        delivery.reason === "transport-retryable",
+                    // Runtime invalidation can follow a committed send. Only target resolution precedes issuance.
+                    retryable: delivery.reason === "target-unavailable",
                 };
         },
         handoffTtlMs: Threads.TELEGRAM_LEADER_SESSION_HANDOFF_TTL_MS,

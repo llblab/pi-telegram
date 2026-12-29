@@ -841,6 +841,7 @@ export interface TelegramSessionReplacementSettlementDeps {
 }
 export declare function settleTelegramSessionReplacement(deps: TelegramSessionReplacementSettlementDeps): Promise<"none" | "settled" | "expired" | "failed" | "stale">;
 export interface TelegramSessionActionAssemblyDeps {
+    getSessionGeneration?: () => number;
     getQuitContext?: TelegramSessionActionRuntimeDeps["getQuitContext"];
     sendUserMessage: Pi.ExtensionAPI["sendUserMessage"];
     store: {

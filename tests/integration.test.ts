@@ -20824,7 +20824,9 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 for (const artifact of ["source", "compiled"] as const)
 for (const profile of ["default", "work"] as const)
 for (const mode of ["Classic", "Threaded", "peer"] as const)
-test(profile === "work" ? `Pi SDK carries only the selected named profile across /new (${artifact}/${mode})`
+for (const local of (profile === "work" && mode !== "Classic" ? ["none", "withdrawn", "interrupted"] : ["none"]))
+test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a cancelled Telegram replacement (${artifact}/${mode}/${local})`
+  : profile === "work" ? `Pi SDK carries only the selected named profile across /new (${artifact}/${mode})`
   : mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate Worker host (${artifact})`
   : `Pi SDK replaces the registered Worker host on /new without changing the destination (${artifact}/${mode})`, async t => {
   const named = profile === "work", peer = mode === "peer", threaded = mode !== "Classic";
@@ -20837,10 +20839,19 @@ test(profile === "work" ? `Pi SDK carries only the selected named profile across
   const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(peer ? "independent-host" : sourceId, dir, profile),
     Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId }), profile);
   const events: string[] = [], gateways: unknown[] = [], inputs: unknown[] = [], results: unknown[] = [];
-  const registrations: unknown[] = [], publications: unknown[] = [];
+  const registrations: unknown[] = [], publications: unknown[] = [], operations: string[] = [];
+  let published: Threads.TelegramSessionReplacementIntent | undefined;
   let firstInstance: string | undefined;
   const { Socket } = await import("node:net"), write = Socket.prototype.write;
   t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
+    const operation = typeof args[0] === "string" && args[0].match(/"kind":"follower\.(publish|cancel|settle)SessionReplacement"/)?.[1];
+    if (operation) {
+      operations.push(operation);
+      if (operation === "cancel" && local === "interrupted") {
+        this.destroy(new Error("Fixture interrupted withdrawal before issuance."));
+        return true;
+      }
+    }
     if (typeof args[0] === "string" && /"kind":"follower\.(register|restoreWorkspace)"/.test(args[0])) {
       const { kind, registration } = JSON.parse(args[0]);
       firstInstance ??= registration.instanceId;
@@ -20910,7 +20921,8 @@ test(profile === "work" ? `Pi SDK carries only the selected named profile across
             pi.on("session_before_switch", event => {
               if (event.reason !== "new") errors.push("unexpected switch");
               const intent = workspace().sessionReplacement;
-              publications.push([intent?.profileName, intent?.sourceInstanceId === firstInstance,
+              if (!switches) published = intent;
+              if (!switches || local === "none") publications.push([intent?.profileName, intent?.sourceInstanceId === firstInstance,
                 intent?.sourceSessionId === sourceId, intent?.sourceUpdateId, intent?.target.chatId, intent?.target.threadId]);
               return { cancel: ++switches === 1 };
             });
@@ -20960,15 +20972,23 @@ test(profile === "work" ? `Pi SDK carries only the selected named profile across
       send(createRuntimeTelegramApiResponse([update]));
     };
     const source = threaded ? readWorkerQueueOwner(dir, sourceId, profile) : undefined;
-    for (const [i, id] of [102, 104].entries()) {
+    const commands = local === "none" ? [102, 104] : [102];
+    for (const [i, id] of commands.entries()) {
       await deliver({ update_id: id, message: { ...thread, message_id: id, chat, from, text: "/new" } });
       await waitForRuntimeState(t, "SDK /new confirmation " + i, () => dialogs.length > i && !read().entries.length);
       const dialog = dialogs[i]!;
       await deliver({ update_id: id + 1, callback_query: { id: String(id + 1), from, data: dialog.yes,
         message: { ...thread, message_id: dialog.id, chat } } });
       await waitForRuntimeState(t, "SDK /new outcome " + i, () => results.length > i);
-      assert.equal(workspace().sessionReplacement, undefined);
+      assert.ok(isDeepStrictEqual(workspace().sessionReplacement, local === "interrupted" ? published : undefined));
       if (!i) assert.equal(runtime.session === original, true);
+    }
+    if (local !== "none") {
+      // Same process, cwd and destination, but no Telegram setup witness for this independent SDK switch.
+      assert.ok(published);
+      assert.equal((await runtime.newSession()).cancelled, false);
+      await waitForRuntimeState(t, "local successor binding", () =>
+        !!workspace().workspaceBindings?.some(row => row.sessionId === runtime!.session.sessionManager.getSessionId()));
     }
     const successor = runtime.session.sessionManager.getSessionId();
     assert.notEqual(successor, sourceId);
@@ -20977,10 +20997,9 @@ test(profile === "work" ? `Pi SDK carries only the selected named profile across
     assert.deepEqual([births, switches, topics], [2, 2, peer ? 2 : threaded ? 1 : 0]);
     assert.deepEqual(registrations, [["follower.register", true, false, undefined],
       [peer && !named ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
-    assert.deepEqual(publications, [103, 105].map(id => [profile, true, true, id, chat.id, thread.message_thread_id]));
-    assert.deepEqual(answers, ["103", "105"]);
-    assert.deepEqual(gateways, [[1, 103, 0, true], [1, 105, 0, true]]);
-    assert.deepEqual(results, ["cancelled", "started"].map(result => [77, thread.message_thread_id, result]));
+    assert.deepEqual(publications, commands.map(id => [profile, true, true, id + 1, chat.id, thread.message_thread_id]));
+    assert.deepEqual(answers, commands.map(id => String(id + 1)));
+    assert.deepEqual(gateways, commands.map(id => [1, id + 1, 0, true]));
     if (source) {
       const owner = readWorkerQueueOwner(dir, successor, profile);
       assert.deepEqual([owner.target, owner.slot], [source.target, source.slot]);
@@ -20999,6 +21018,10 @@ test(profile === "work" ? `Pi SDK carries only the selected named profile across
       : threaded ? "[telegram|thread:A] SDK successor only" : "[telegram] SDK successor only"]]);
     const file = read();
     assert.deepEqual([file.acceptedThroughUpdateId, file.entries.length], [106, 0]);
+    assert.deepEqual(operations, local === "none" ? ["publish", "cancel", "publish", "settle"] : ["publish", "cancel"]);
+    const outcomes = local === "none" ? ["cancelled", "started"] : [local === "interrupted" ? "failed" : "cancelled"];
+    assert.deepEqual(results, outcomes.map(result => [77, thread.message_thread_id, result]));
+    assert.ok(isDeepStrictEqual(workspace().sessionReplacement, local === "interrupted" ? published : undefined));
     if (named) {
       assert.equal(election()?.journalPath, Paths.resolveTelegramSessionPollingJournalPath(host?.sessionId ?? sourceId, dir, profile));
       const other = readWorkerState(dir).profiles.default;

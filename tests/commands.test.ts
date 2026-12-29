@@ -6033,6 +6033,16 @@ test("Successor settlement rejects mismatches, expiry, and lost cleanup acknowle
     editSuccess: async () => { deliveredWithoutClaim = true; return { ok: true }; },
     clearIntent: async () => false }), "failed");
   assert.equal(deliveredWithoutClaim, false);
+  for (const cut of ["read", "claim"]) {
+    let current = true, claims = 0;
+    assert.equal(await settleTelegramSessionReplacement({
+      ...base, isCurrent: () => current,
+      getIntent: async () => { current = cut !== "read"; return intent; },
+      clearIntent: async () => { claims++; current = false; return true; },
+      editSuccess: async () => assert.fail("stale successor cannot announce success"),
+    }), "stale");
+    assert.equal(claims, cut === "read" ? 0 : 1);
+  }
 });
 
 test("Classic session action publishes chat continuity without a Workspace binding", async () => {
@@ -6078,6 +6088,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
   const threadTarget = { chatId: 7, threadId: 8 };
   const createHarness = (options: {
     registered?: boolean;
+    notification?: "replaced" | "throw";
     publish?: (intent: TelegramSessionReplacementIntent) => Promise<boolean>;
   } = {}) => {
     const dispatched: string[] = [];
@@ -6085,7 +6096,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
     const localCommits: TelegramSessionReplacementIntent[] = [];
     const localRemovals: TelegramSessionReplacementIntent[] = [];
     const results: string[] = [];
-    const state = { registered: options.registered ?? true, refreshes: 0, rekeyed: false,
+    const state = { generation: 1, registered: options.registered ?? true, refreshes: 0, rekeyed: false,
       intent: undefined as TelegramSessionReplacementIntent | undefined };
     const assembly = createTelegramSessionActionAssembly({
       sendUserMessage: async (content) => { dispatched.push(content as string); },
@@ -6118,11 +6129,20 @@ test("Follower Thread session action publishes and settles through leader-mediat
           return true;
         },
       },
-      sendResult: async (_target, html) => { results.push(html); return { ok: true }; },
+      getSessionGeneration: () => state.generation,
+      sendResult: async (_target, html) => {
+        results.push(html);
+        if (results.length === 1 && options.notification) {
+          if (options.notification === "throw") throw new Error("unconfirmed send");
+          state.generation++;
+          return { ok: false, retryable: true };
+        }
+        return { ok: true };
+      },
       handoffTtlMs: 30_000,
       now: () => 1000,
     });
-    const run = async () => {
+    const run = async (cancelled = false) => {
       assert.equal(assembly.action.scheduleAfterUpdate(41, { ...threadTarget, messageId: 9 }), true);
       assembly.action.onUpdateCompleted(41);
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -6133,6 +6153,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
         sessionManager: { getSessionId: () => "session-old" },
         newSession: async (options?: { setup?: (manager: { getSessionId(): string }) => Promise<void> }) => {
           newSessions++;
+          if (cancelled) return { cancelled: true };
           await options?.setup?.({ getSessionId: () => "session-new" });
           return { cancelled: false };
         },
@@ -6142,6 +6163,13 @@ test("Follower Thread session action publishes and settles through leader-mediat
     return { assembly, requests, localCommits, localRemovals, results, state, run };
   };
 
+  for (const notification of ["replaced", "throw"] as const) {
+    const cancelled = createHarness({ notification });
+    assert.equal(await cancelled.run(true), 1);
+    assert.deepEqual(cancelled.requests.map(r => r.operation), ["publish", "cancel"]);
+    assert.equal(cancelled.results.length, 1);
+    assert.match(cancelled.results[0]!, /cancelled/);
+  }
   const success = createHarness();
   assert.equal(await success.run(), 1);
   assert.equal(success.state.refreshes, 1);

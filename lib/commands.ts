@@ -5088,6 +5088,7 @@ export async function settleTelegramSessionReplacement(
     ((delayMs) => new Promise<void>((resolve) => setTimeout(resolve, delayMs)));
   while (deps.isCurrent?.() !== false) {
     const intent = await deps.getIntent();
+    if (deps.isCurrent?.() === false) return "stale";
     if (!intent || intent.sourceSessionId === deps.sessionId) return "none";
     if (intent.profileName !== deps.profileName || intent.cwd !== deps.cwd)
       return "stale";
@@ -5097,6 +5098,7 @@ export async function settleTelegramSessionReplacement(
       continue;
     }
     if (!(await deps.clearIntent(intent))) return "failed";
+    if (deps.isCurrent?.() === false) return "stale";
     do {
       const delivered = await deps.editSuccess(intent);
       if (delivered.ok) return "settled";
@@ -5133,6 +5135,7 @@ function createTelegramSessionReplacementSettlementRuntime<TContext>(deps: {
 }
 
 export interface TelegramSessionActionAssemblyDeps {
+  getSessionGeneration?: () => number;
   getQuitContext?: TelegramSessionActionRuntimeDeps["getQuitContext"];
   sendUserMessage: Pi.ExtensionAPI["sendUserMessage"];
   store: {
@@ -5206,13 +5209,17 @@ export function createTelegramSessionActionAssembly(
         : result === "cancelled"
           ? "<b>🚫 New session cancelled.</b>"
           : "<b>⚠️ New session failed.</b>";
+    const generation = deps.getSessionGeneration?.();
     const deadline = now() + 10_000;
     do {
-      const delivery = await deps.sendResult(target, text);
+      // A failed notification is not a failed SDK operation. Never issue a second outcome.
+      let delivery;
+      try { delivery = await deps.sendResult(target, text); }
+      catch (error) { report(error); return; }
       if (delivery.ok) return;
-      if (!delivery.retryable) break;
+      if (!delivery.retryable || deps.getSessionGeneration?.() !== generation) break;
       await delayTelegramSessionAction(100);
-    } while (now() < deadline);
+    } while (deps.getSessionGeneration?.() === generation && now() < deadline);
     report(new Error("Telegram new-session result delivery failed."));
   };
   const action = createTelegramSessionActionRuntime({
@@ -5290,11 +5297,13 @@ export function createTelegramSessionActionAssembly(
       resolve(ctx) {
         const sessionId = ctx.sessionManager?.getSessionId?.();
         if (!sessionId) return undefined;
+        const generation = deps.getSessionGeneration?.();
         const successors = replacementSuccessors();
         const expected = successors.get(sessionId);
         successors.delete(sessionId);
         return {
           now,
+          isCurrent: () => deps.getSessionGeneration?.() === generation,
           async getIntent() {
             await deps.store.refresh?.();
             const intent = deps.store.getSessionReplacementIntent();
