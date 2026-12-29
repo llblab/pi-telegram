@@ -23191,6 +23191,29 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       }
       assert.deepEqual(prompts, replacement ? ["[telegram|thread:B] successor only"] : []);
       assertUnclaimed({ chatId: 77, threadId: 41 }, peer.target);
+      if (scenario === "name") {
+        // Selecting a dialog grants no subsequent title command a destination.
+        const retained = readShared().entries;
+        const names = () => readWorkerWorkspaceBindings(dir).map(row =>
+          [row.target.threadId, row.bindingKey, row.manualThreadName, row.displayTitle]).sort();
+        const before = names();
+        const outside = [prompt(++id, "/name Aggregate"), addressed(++id, 53, "/name Unbound"),
+          addressed(++id, 42, "/name Foreign", { from: { ...from, id: 88 } })];
+        const direct = addressed(++id, 42, "/name Selected");
+        await deliver(...outside, direct);
+        await waitForRuntimeState(t, "registered rename settled beside unaddressed titles", () => {
+          const snapshot = readShared();
+          return snapshot.acceptedThroughUpdateId === direct.update_id &&
+            !snapshot.entries.some(row => row.updateId === direct.update_id) && titled.length > 0;
+        });
+        const rows = readShared().entries;
+        assert.deepEqual(rows.slice(0, retained.length), retained);
+        assert.deepEqual(rows.slice(retained.length).map(row => [row.update, row.state, row.routingInput, row.inputClaim]),
+          outside.map(update => [update, "pending", undefined, undefined]));
+        assert.deepEqual(names(), [before[0], [42, peer.bindingKey, "Selected", "Selected"]]);
+        assert.deepEqual([thread, titled, chooserAnchors, copies, prompts], [42, [[42, "Selected"]],
+          [[53, inputs[0]!.message.message_id]], [[inputs[0]!.message.message_id, 42]], []]);
+      }
       return;
     }
     // Before pairing two private chats may have the same Thread number. An unrelated
