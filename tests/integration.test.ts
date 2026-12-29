@@ -21191,6 +21191,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["All reactions", "applies Skip and Priority only to accepted All prompt destinations"],
   ["All controls", "routes literal queue controls from All and dispatches the selected continuation before older work"],
   ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
+  ["replacement", "completes routed /new once in the selected peer Thread and dispatches to its successor"],
   ["confirmed", "executes each routed /compact and /new confirmation once at the selected Pi"],
   ["first menu", "routes only the first-contact menu from an unfamiliar Thread after registration and selection"],
   ["name", "routes bare /name from an unfamiliar Thread to the selected busy peer"],
@@ -21241,7 +21242,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
   const firstContact = scenario.startsWith("first "), firstUnfamiliar = scenario.startsWith("first unfamiliar");
   const nameDialog = scenario === "name" || scenario === "first name" ? Promise.withResolvers<void>() : undefined;
-  const positive = scenario === "confirmed";
+  const replacement = scenario === "replacement";
+  const positive = replacement || scenario === "confirmed";
   const confirmations = positive || scenario === "confirmations";
   const controls = scenario === "controls";
   const allControls = scenario === "All controls";
@@ -21273,10 +21275,12 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const restoreMenuGate = Promise.withResolvers<void>();
   const restoreMenuSettled = Promise.withResolvers<void>();
   let restoreMenuIssued = 0, restoreMenuReturned = 0;
-  const gateway: string[] = [];
+  const gateway: string[] = [], replacementResults: unknown[] = [];
+  let captureGateway: (() => void) | undefined;
   let compactions = 0, replacements = 0;
   const selected = createRuntimePiHarness({ sendUserMessage(content) {
     if (positive && typeof content === "string" && content.startsWith("/telegram-connect --internal new ")) {
+      captureGateway?.();
       gateway.push(content.slice("/telegram-connect ".length));
     } else prompts.push(getRuntimeHarnessMessageText(content));
   } });
@@ -21333,6 +21337,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       return ok({ message_id: message });
     }
     if (method === "sendMessage" || method === "sendRichMessage" || method === "editMessageText") {
+      if (replacement && /New session (started|cancelled|failed)/.test(String(body.text)))
+        replacementResults.push([method, body.chat_id, body.message_thread_id, String(body.text).includes("started")]);
       if (allControls && String(body.text).includes("Dispatching next queued turn"))
         dispatchNotices.push([body.chat_id, body.message_thread_id, (body.reply_parameters as { message_id?: number })?.message_id]);
       if (JSON.stringify(body).includes("restored-answer")) replies.push([body.chat_id, body.message_thread_id]);
@@ -22111,24 +22117,47 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
           await checkTaps("spent compaction", [confirm(compact!)], [expired]);
           assert.deepEqual([compactions, gateway.length], [1, 0]);
           const request = confirm(replace!);
+          let atGateway: unknown;
+          captureGateway = () => {
+            const snapshot = readShared();
+            atGateway = [snapshot.acceptedThroughUpdateId, snapshot.entries.map(row => row.update)];
+          };
           await checkTaps("confirmed replacement", [request], [undefined]);
           await waitForRuntimeState(t, "post-settlement replacement gateway", () => gateway.length > 0);
           assert.equal(gateway.length, 1);
-          // Exercise the registered command with a command context. Stop at the SDK boundary:
-          // Pi can cancel a replacement without giving the spent button another attempt.
+          assert.deepEqual(atGateway, [request.update_id, retained]);
           const command = selected.commands.get("telegram-connect")!;
+          const workspace = () => Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!;
+          const successor = createRuntimeModelContext({ model, availableModels: [model] });
           let published: Threads.TelegramSessionReplacementIntent | undefined;
           const commandCtx = { ...ctx, async newSession() {
             replacements++;
-            published = Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!.sessionReplacement;
-            return { cancelled: true };
+            published = workspace().sessionReplacement;
+            if (!replacement) return { cancelled: true };
+            await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "new" }, ctx);
+            ctx = successor;
+            await handlers.get("session_start")!({ type: "session_start", reason: "new" }, ctx);
+            return { cancelled: false };
           } };
           await command.handler(gateway[0]!, commandCtx);
           assert.equal(replacements, 1);
           assert.deepEqual([published?.continuity, published?.sourceSessionId, published?.sourceUpdateId, published?.target, published?.messageId],
             ["workspace-thread", peer.sessionId, request.update_id, peer.target, replace!.messageId]);
+          assert.equal(published?.sourceInstanceId, peer.instanceId);
           await command.handler(gateway[0]!, commandCtx);
-          await checkTaps("spent replacement", [confirm(replace!)], [expired]);
+          if (replacement) {
+            await waitForRuntimeState(t, "successor replacement result", () => replacementResults.length > 0);
+            const current = readWorkerQueueOwner(dir, successor.sessionManager.getSessionId());
+            assert.notEqual(current.sessionId, peer.sessionId);
+            assert.notEqual(current.bindingKey, peer.bindingKey);
+            assert.deepEqual([current.target, current.slot], [peer.target, peer.slot]);
+            assert.equal(workspace().workspaceBindings?.some(binding => binding.sessionId === peer.sessionId), false);
+            assert.equal(workspace().sessionReplacement, undefined);
+            await deliver(addressed(++id, destination, "successor only"));
+            await waitForRuntimeState(t, "successor prompt", () => prompts.length > 0);
+            assert.deepEqual(readShared().entries.map(row => row.update), retained);
+            assert.deepEqual(replacementResults, [["sendMessage", 77, destination, true]]);
+          } else await checkTaps("spent replacement", [confirm(replace!)], [expired]);
           assert.deepEqual([compactions, gateway.length, replacements], [1, 1, 1]);
           assert.deepEqual(deleted, [...roots.map(root => ["deleteMessage", 77, root]), ["deleteMessage", 77, replace!.messageId]]);
         } else {
@@ -22149,7 +22178,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         assert.equal(answers.get(cancel.callback_query.id), undefined);
         assert.equal(menuTargets.length, 1);
       }
-      assert.deepEqual(prompts, []);
+      assert.deepEqual(prompts, replacement ? ["[telegram|thread:B] successor only"] : []);
       assertUnclaimed({ chatId: 77, threadId: 41 }, peer.target);
       return;
     }
