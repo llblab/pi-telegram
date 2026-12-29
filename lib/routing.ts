@@ -3314,7 +3314,7 @@ export function createTelegramInboundRouteRuntime<
             messageId !== message.message_id || !isDeepStrictEqual(originalTarget, Updates.getTelegramMessageTarget(message)))
           throw new Error("Telegram unbound routing authority changed.");
       };
-      const operation = async (): Promise<void> => {
+      const operation = async (): Promise<"registered" | void> => {
         assertRoutingCurrent();
         if (!deps.threadStore) {
           await textDispatch.handleMessage(message as TMessage, ctx);
@@ -3492,6 +3492,9 @@ export function createTelegramInboundRouteRuntime<
                 (!localInstance || !follower || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target)))
               throw new TelegramApi.TelegramApiAuthorityError(false);
             assertRoutingCurrent();
+            // No Workspace mutation remains for an already registered recipient. Its
+            // semantic work and API calls have their own custody and admission.
+            if (follower) return "registered";
             await textDispatch.handleMessage(message as TMessage, ctx);
             return;
           }
@@ -3707,8 +3710,7 @@ export function createTelegramInboundRouteRuntime<
         await sendUnboundRerouteChooser(message as TMessage, ctx);
         return;
       };
-      if (!deps.runWorkspaceOperation) return operation();
-      return deps.runWorkspaceOperation(
+      const route = !deps.runWorkspaceOperation ? await operation() : await deps.runWorkspaceOperation(
         {
           operationId: `workspace-unbound:${message.chat.id}:${message.message_id}`,
           operationKind: "workspace.route-unbound-thread",
@@ -3717,6 +3719,12 @@ export function createTelegramInboundRouteRuntime<
         },
         operation,
       );
+      if (route === "registered") {
+        assertRoutingCurrent();
+        if (!isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget))
+          throw new TelegramApi.TelegramApiAuthorityError(false);
+        await textDispatch.handleMessage(message as TMessage, ctx);
+      }
     },
   });
   return {

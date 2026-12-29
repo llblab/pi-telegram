@@ -6517,7 +6517,7 @@ test(`Native private ${kind} stays in its addressed Thread after interception ($
   });
 });
 
-for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", "unregistered", "host-unregistered", "promoted"] as const)
+for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", "unregistered", "host-unregistered", "promoted", "released-target", "released-registration"] as const)
   test(`Local Thread input requires exact registration without Workspace publication (${mode})`, async t => {
     await withTopicStore(async (threadStore, path) => {
       const target = { chatId: 100, threadId: 42 };
@@ -6532,11 +6532,17 @@ for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", 
       const before = threadStore.list();
       const persist = t.mock.method(threadStore, "persist", async () => { throw new Error("Leader-only publication"); });
       let epoch = mode.startsWith("host") ? 1 : undefined;
+      let released = false;
       const { routeRuntime, telegramQueueStore } = createRouteHarness({
         threadStore, instanceId: "local", getCurrentLeaderEpoch: () => epoch, getAdmissionJournalBinding: () => binding,
-        getRegisteredFollowerTarget: () => mode === "wrong-target" ? { ...target, threadId: 43 } : target,
+        async runWorkspaceOperation(_, operation) {
+          const result = await operation();
+          released = true;
+          return result;
+        },
+        getRegisteredFollowerTarget: () => mode === "wrong-target" || (released && mode === "released-target") ? { ...target, threadId: 43 } : target,
         captureFollowerRegistrationAuthority: () => mode.endsWith("unregistered") ? undefined : () => {
-          if (mode === "lost") throw new Error("Registration lost");
+          if (mode === "lost" || (released && mode === "released-registration")) throw new Error("Registration lost");
           if (mode === "promoted") epoch = 1;
         },
       });
@@ -6552,6 +6558,7 @@ for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", 
         await worker.waitForDrain();
         assert.equal(persist.mock.callCount(), 0);
         assert.deepEqual(threadStore.list(), before, "A follower must not leave a dirty confirmation for replay");
+        if (mode.startsWith("released-")) assert.ok(released);
         const entries = journal.read().entries, accepted = mode === "current" || mode === "host";
         assert.deepEqual(entries.map(row => [row.updateId, row.state, row.failure?.attemptCount]),
           [[100, accepted ? "queued" : "retry-wait", accepted ? undefined : 1]]);

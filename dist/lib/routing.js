@@ -2392,6 +2392,10 @@ export function createTelegramInboundRouteRuntime(deps) {
                             (!localInstance || !follower || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target)))
                             throw new TelegramApi.TelegramApiAuthorityError(false);
                         assertRoutingCurrent();
+                        // No Workspace mutation remains for an already registered recipient. Its
+                        // semantic work and API calls have their own custody and admission.
+                        if (follower)
+                            return "registered";
                         await textDispatch.handleMessage(message, ctx);
                         return;
                     }
@@ -2519,14 +2523,18 @@ export function createTelegramInboundRouteRuntime(deps) {
                 await sendUnboundRerouteChooser(message, ctx);
                 return;
             };
-            if (!deps.runWorkspaceOperation)
-                return operation();
-            return deps.runWorkspaceOperation({
+            const route = !deps.runWorkspaceOperation ? await operation() : await deps.runWorkspaceOperation({
                 operationId: `workspace-unbound:${message.chat.id}:${message.message_id}`,
                 operationKind: "workspace.route-unbound-thread",
                 assertCurrent: epoch !== undefined || follower ? assertRoutingCurrent : undefined,
                 scopes: [{ kind: "profile" }],
             }, operation);
+            if (route === "registered") {
+                assertRoutingCurrent();
+                if (!isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget))
+                    throw new TelegramApi.TelegramApiAuthorityError(false);
+                await textDispatch.handleMessage(message, ctx);
+            }
         },
     });
     return {

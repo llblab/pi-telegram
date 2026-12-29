@@ -11901,6 +11901,29 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
       writeFileSync(join(dir, "host-dispatched"), "done");
     } });
     const ctx = (${createRuntimeExtensionContext.toString()})({ cwd: join(dir, "host"), isIdle: () => idle, sessionManager: { getSessionId: () => ${JSON.stringify(sessionId)} } });
+    if (${mode === "dialog-crash"}) {
+      const write = Socket.prototype.write;
+      Socket.prototype.write = function (...args) {
+        if (typeof args[0] === "string" && args[0].includes("thread-name:cancel")) {
+          const request = JSON.parse(args[0]);
+          assert.equal(request.kind, "follower.callApi");
+          // Observe the completed Worker response without delivering any chunk to Pi.
+          const emit = this.emit;
+          let response = "";
+          this.emit = function (event, ...values) {
+            if (event !== "data") return Reflect.apply(emit, this, [event, ...values]);
+            response += values[0];
+            if (!response.includes("\\n")) return true;
+            const ack = JSON.parse(response);
+            assert.ok(ack.kind === "bus.ack" && ack.ok && ack.requestId === request.requestId);
+            assert.ok(Number.isSafeInteger(ack.result.message_id));
+            writeFileSync(join(dir, "dialog-ack-id"), String(ack.result.message_id), { flag: "wx" });
+            process.exit(74);
+          };
+        }
+        return Reflect.apply(write, this, args);
+      };
+    }
     if (classic) {
       const { registerTelegramUpdateHandler } = await import(${JSON.stringify(artifact === "source" ? "./lib/updates.ts" : "./dist/lib/updates.js")});
       registerTelegramUpdateHandler((_update, execution) => { executions.push(execution.updateId); return "pass"; });
@@ -11967,6 +11990,11 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
       const owner = Locks.parseTelegramLockEntry(readWorkerState(dir).profiles[profile]?.transport);
       assert.equal(owner?.pid, Number(fs.readFileSync(ready, "utf8")));
       assert.notEqual(owner?.pid, process.pid);
+    },
+    async joinDialogCrash() {
+      const result = await host;
+      assert.equal(result.code, 74, result.stderr || result.stdout);
+      return Number(await readFile(join(dir, "dialog-ack-id"), "utf8"));
     },
     async stop() {
       await writeFile(join(dir, "stop-host"), "");
@@ -22198,6 +22226,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["All reactions", "applies Skip and Priority only to accepted All prompt destinations"],
   ["unknown name", "protects a lost All name dialog response across unified Worker restart"],
   ["interrupted name", "protects a running All name claim after host death during publication"],
+  ["name ACK", "restarts beside a running All name claim after host death before Pi consumes the ACK"],
   ["All controls", "routes literal queue controls from All and dispatches the selected continuation before older work"],
   ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
   ["replacement", "completes routed /new once in the selected peer Thread and dispatches to its successor"],
@@ -22252,7 +22281,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
   const firstContact = scenario.startsWith("first "), firstUnfamiliar = scenario.startsWith("first unfamiliar");
   const nameDialog = scenario === "name" || scenario === "first name" ? Promise.withResolvers<void>() : undefined;
-  const interruptedName = scenario === "interrupted name";
+  const crashBeforeAck = scenario === "name ACK";
+  const interruptedName = crashBeforeAck || scenario === "interrupted name";
   const lostDialog = interruptedName || scenario === "unknown name" ? Promise.withResolvers<void>() : undefined;
   let dialogRequest: AbortSignal | null | undefined, dialogReturns = 0, afterHostExit = false;
   const lateMethods: string[] = [];
@@ -22907,18 +22937,24 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const epoch = () => transport()?.leaderEpoch;
       const previous = epoch();
       assert.ok(previous);
+      const leases = () => (readWorkerState(dir).profiles.default!.admission as ReturnType<WorkspaceAdmission.TelegramWorkspaceAdmissionLedger["read"]>).leases;
       if (interruptedName) {
         assert.ok(host && dialogRequest && !dialogRequest.aborted);
         assert.equal(held!.inputClaim!.owner.processId, transport()!.pid);
         assert.equal(dialogReturns, 0);
-        await host.stop();
+        const duringSend = leases();
+        assert.ok(duringSend.some(lease => lease.operationKind === "api.sendMessage" &&
+          lease.owner.processId === held!.inputClaim!.owner.processId));
+        assert.ok(!duringSend.some(lease => lease.operationKind === "workspace.route-unbound-thread"));
+      }
+      if (scenario === "interrupted name") {
+        await host!.stop();
         host = undefined;
         await waitForRuntimeState(t, "dead Worker closed the dialog socket", () => !!dialogRequest?.aborted);
         assert.deepEqual(readShared().entries, [held]);
         // Death during send leaves a Workspace lease as well as running custody. Neither
         // the dead PID nor a late remote success proves the publisher settled that lease.
-        const admission = readWorkerState(dir).profiles.default!.admission as ReturnType<WorkspaceAdmission.TelegramWorkspaceAdmissionLedger["read"]>;
-        assert.ok(admission.leases.some(lease => lease.operationKind === "api.sendMessage" &&
+        assert.ok(leases().some(lease => lease.operationKind === "api.sendMessage" &&
           lease.owner.processId === held!.inputClaim!.owner.processId));
         const state = await readFile(Paths.resolveTelegramStatePath(dir));
         afterHostExit = true;
@@ -22934,14 +22970,26 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         return;
       }
       lostDialog.resolve();
-      await waitForRuntimeState(t, "terminal name evidence", () => readShared().entries[0]?.state === "failed");
-      const protectedRow = readShared().entries[0]!;
-      assert.deepEqual([protectedRow.update, protectedRow.routingInput, protectedRow.failure?.attemptCount, protectedRow.terminalReason,
-        protectedRow.inputClaim, protectedRow.nextRetryAtMs], [input, held!.routingInput, 1, "name-dialog:commit-unknown", undefined, undefined]);
-      assert.ok(protectedRow.terminalFailureId);
-      await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "reload" }, ctx);
-      poll = undefined;
-      await handlers.get("session_start")!({ type: "session_start", reason: "reload" }, ctx);
+      let protectedRow = held!;
+      if (crashBeforeAck) {
+        const crashed = host!;
+        host = undefined;
+        assert.equal(await crashed.joinDialogCrash(), menuTargets[0]![2]);
+        assert.equal(dialogReturns, 1);
+        assert.deepEqual(leases().map(lease => lease.operationKind), []);
+        assert.deepEqual(readShared().entries, [held]);
+        poll = undefined;
+        await connect();
+      } else {
+        await waitForRuntimeState(t, "terminal name evidence", () => readShared().entries[0]?.state === "failed");
+        protectedRow = readShared().entries[0]!;
+        assert.deepEqual([protectedRow.update, protectedRow.routingInput, protectedRow.failure?.attemptCount, protectedRow.terminalReason,
+          protectedRow.inputClaim, protectedRow.nextRetryAtMs], [input, held!.routingInput, 1, "name-dialog:commit-unknown", undefined, undefined]);
+        assert.ok(protectedRow.terminalFailureId);
+        await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "reload" }, ctx);
+        poll = undefined;
+        await handlers.get("session_start")!({ type: "session_start", reason: "reload" }, ctx);
+      }
       await waitForRuntimeState(t, "replacement Worker polling", () => !!poll && !!epoch() && epoch() !== previous);
       assert.equal(transport()?.journalPath, pollingPath);
       assert.deepEqual(readShared().entries, [protectedRow]);
