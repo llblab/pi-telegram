@@ -55,8 +55,8 @@ export interface TelegramSessionLifecycleHooks {
     onSessionStart: (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>;
     onSessionShutdown: (event: SessionShutdownEvent, ctx: ExtensionContext) => Promise<void>;
 }
-type LocalNewSource = Pick<BusFollower.TelegramFollowerSessionHandoff, "instanceId" | "target" | "slot"> & {
-    sessionId: string;
+type LocalNewSource = BusFollower.TelegramThreadHandoffSource & {
+    sourceInstanceId: string;
 };
 export interface TelegramConnectionIntent {
     id: string;

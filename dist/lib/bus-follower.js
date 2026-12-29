@@ -60,6 +60,12 @@ export function setTelegramFollowerSessionHandoff(handoff) {
     else
         store[TELEGRAM_FOLLOWER_SESSION_HANDOFF_KEY] = handoff;
 }
+/** The suspended registration and any SDK witness must identify the same predecessor. */
+export function matchesTelegramFollowerSessionHandoff(handoff, source) {
+    return source.sourceInstanceId === handoff.instanceId && source.sourceSessionId === handoff.recipient?.sessionId &&
+        source.profileName === (handoff.profileName ?? "default") && source.target.chatId === handoff.target.chatId &&
+        source.target.threadId === handoff.target.threadId && source.slot === handoff.slot;
+}
 export function isTelegramFollowerSessionHandoffFresh(handoff, options = {}) {
     if (!handoff)
         return false;
@@ -1880,9 +1886,7 @@ export function createTelegramBusFollowerSessionRefreshHook(deps) {
                     ? intent.continuity === "workspace-thread"
                     : lockState.kind === "active-here" && lockState.lock.pid === handoff.pid &&
                         lockState.lock.instanceId === handoff.instanceId;
-                if (!owner || intent.sourceInstanceId !== handoff.instanceId || intent.sourceSessionId !== handoff.recipient?.sessionId ||
-                    intent.profileName !== (handoff.profileName ?? "default") || intent.target.chatId !== handoff.target.chatId ||
-                    intent.target.threadId !== handoff.target.threadId || intent.slot !== handoff.slot)
+                if (!owner || !matchesTelegramFollowerSessionHandoff(handoff, intent))
                     setTelegramFollowerSessionHandoff(undefined);
                 return;
             }

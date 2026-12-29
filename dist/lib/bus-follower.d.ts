@@ -38,6 +38,9 @@ export interface TelegramFollowerSessionHandoff {
 }
 export declare function getTelegramFollowerSessionHandoff(): TelegramFollowerSessionHandoff | undefined;
 export declare function setTelegramFollowerSessionHandoff(handoff: TelegramFollowerSessionHandoff | undefined): void;
+export type TelegramThreadHandoffSource = Pick<Threads.TelegramSessionReplacementIntent, "sourceInstanceId" | "sourceSessionId" | "profileName" | "target" | "slot">;
+/** The suspended registration and any SDK witness must identify the same predecessor. */
+export declare function matchesTelegramFollowerSessionHandoff(handoff: TelegramFollowerSessionHandoff, source: TelegramThreadHandoffSource): boolean;
 export declare function isTelegramFollowerSessionHandoffFresh(handoff: TelegramFollowerSessionHandoff | undefined, options?: {
     pid?: number;
     nowMs?: number;

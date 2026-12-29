@@ -229,7 +229,7 @@ test("Only a connected default session carries a local new switch to its exact d
     const store: TelegramConnectionHandoffStore = {};
     const source = createTelegramConnectionIntentRuntime({ store });
     source.suspend({ ...shutdown, reason: "new", connected, source: {
-      sessionId: "source", instanceId: "old", target: { chatId: 7, threadId: 42 }, slot: "A",
+      sourceSessionId: "source", sourceInstanceId: "old", profileName: "default", target: { chatId: 7, threadId: 42 }, slot: "A",
     } });
     const successor = createTelegramConnectionIntentRuntime({ store });
     const next = { ...resume, reason: "new", sessionFile: match ? resume.sessionFile : "/other" };
@@ -548,14 +548,17 @@ test("Session replacement connection claims before queue startup and replaces or
 });
 
 test("Local new startup refuses a mismatched destination or lost predecessor without automatic fallback", async () => {
-  for (const fault of ["none", "peer", "file", "cwd", "same-session", "expired", "missing", "instance", "target",
+  for (const profile of [undefined, "work"])
+  for (const fault of ["none", "peer", "file", "cwd", "same-session", "expired", "missing", "instance", "target", "witness", "selection",
     "slot", "profile", "epoch-lost", "host-replaced", "during-load", "during-delivery"] as const) {
     const store: TelegramConnectionHandoffStore = {};
-    const source = { sessionId: "old", instanceId: "old-instance", target: { chatId: 7, threadId: 42 }, slot: "A" };
-    createTelegramConnectionIntentRuntime({ store }).suspend({ ...shutdown, connected: true, reason: "new", source });
-    const handoff = { ...source, pid: process.pid, createdAtMs: fault === "expired" ? 0 : Date.now(),
+    const source = { sourceSessionId: "old", sourceInstanceId: "old-instance", profileName: profile ?? "default",
+      target: { chatId: 7, threadId: 42 }, slot: "A" };
+    createTelegramConnectionIntentRuntime({ store }).suspend({ ...shutdown, connected: true, reason: "new", source, profileName: profile });
+    const handoff = { instanceId: source.sourceInstanceId, profileName: profile, target: source.target, slot: source.slot,
+      pid: process.pid, createdAtMs: fault === "expired" ? 0 : Date.now(),
       recipient: { sessionId: "old", originSessionId: "old", parent: "parent" },
-      ...(fault === "instance" && { instanceId: "other" }), ...(fault === "profile" && { profileName: "work" }),
+      ...(fault === "instance" && { instanceId: "other" }), ...(fault === "profile" && { profileName: "foreign" }),
       ...(fault === "target" && { target: { chatId: 7, threadId: 43 } }), ...(fault === "slot" && { slot: "B" }) };
     const replace = () => BusFollower.setTelegramFollowerSessionHandoff({ ...handoff, instanceId: "newer" });
     BusFollower.setTelegramFollowerSessionHandoff(fault === "missing" ? undefined : handoff);
@@ -565,14 +568,18 @@ test("Local new startup refuses a mismatched destination or lost predecessor wit
       getSessionFile: () => fault === "file" ? "/other" : resume.sessionFile,
     }, ui: { notify() {} } } as unknown as ExtensionContext;
     const effects: string[] = [];
-    const lock = { instanceId: fault === "host-replaced" || fault === "peer" ? "other" : source.instanceId,
+    let selected: string | undefined;
+    const lock = { instanceId: fault === "host-replaced" || fault === "peer" ? "other" : source.sourceInstanceId,
       pid: fault === "peer" ? process.pid + 1 : process.pid, leaderEpoch: "observed" };
     const connection = createTelegramConnectionLifecycle({
       intent: createTelegramConnectionIntentRuntime({ store }), getGeneration: contexts.getGeneration, isCurrent: contexts.isCurrent,
-      getProfileName: () => undefined, isConnected: () => false, activateProfile: () => true,
+      getProfileName: () => selected, isConnected: () => false,
+      activateProfile(name) { selected = fault === "selection" ? "foreign" : name; return true; },
+      getReplacement: () => fault === "witness" ? { ...source, sourceSessionId: "foreign", continuity: "workspace-thread",
+        cwd: "/repo", sourceUpdateId: 1, messageId: 2, createdAtMs: Date.now(), expiresAtMs: Date.now() + 30000 } : undefined,
       getLeaderState: () => fault === "epoch-lost" ? { kind: "inactive" } : { kind: fault === "peer" ? "active-elsewhere" : "active-here", lock },
       async start(_ctx, assertAuthority, owner) {
-        assertAuthority(); assert.deepEqual(owner, lock); effects.push("start"); return { ok: true };
+        assertAuthority(); assert.equal(selected, profile); assert.deepEqual(owner, lock); effects.push("start"); return { ok: true };
       },
       recordError() { effects.push("error"); },
     });

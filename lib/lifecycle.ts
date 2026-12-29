@@ -165,7 +165,7 @@ export interface TelegramSessionLifecycleHooks {
   ) => Promise<void>;
 }
 
-type LocalNewSource = Pick<BusFollower.TelegramFollowerSessionHandoff, "instanceId" | "target" | "slot"> & { sessionId: string };
+type LocalNewSource = BusFollower.TelegramThreadHandoffSource & { sourceInstanceId: string };
 
 export interface TelegramConnectionIntent {
   id: string;
@@ -271,10 +271,8 @@ export function createTelegramConnectionLifecycle(deps: {
           : undefined,
       });
       const prior = BusFollower.getTelegramFollowerSessionHandoff();
-      const matchesPrior = (source: LocalNewSource) => !!prior && !prior.profileName &&
-        prior.instanceId === source.instanceId && prior.recipient?.sessionId === source.sessionId &&
-        prior.slot === source.slot && prior.target.chatId === source.target.chatId &&
-        prior.target.threadId === source.target.threadId && BusFollower.getTelegramFollowerSessionHandoff() === prior;
+      const matchesPrior = (source: LocalNewSource) => !!prior && BusFollower.getTelegramFollowerSessionHandoff() === prior &&
+        BusFollower.matchesTelegramFollowerSessionHandoff(prior, source);
       const discardPrior = (source: LocalNewSource) => {
         if (matchesPrior(source)) BusFollower.setTelegramFollowerSessionHandoff(undefined);
       };
@@ -283,10 +281,18 @@ export function createTelegramConnectionLifecycle(deps: {
         discardPrior(refused);
         return () => undefined; // A rejected destination cannot fall through to automatic registration.
       }
-      // The exact Telegram successor retains its restore-only path. An independent
-      // local new session has no binding of its own yet and needs ordinary handoff.
       const source = intent.localNewSource;
-      if (source && deps.getReplacement?.(ctx)) {
+      const witness = source && deps.getReplacement?.(ctx);
+      if (source && (source.profileName !== (intent.profileName ?? "default") ||
+          !BusFollower.isTelegramFollowerSessionHandoffFresh(prior) || !matchesPrior(source) ||
+          (witness && !BusFollower.matchesTelegramFollowerSessionHandoff(prior, witness)))) {
+        discardPrior(source);
+        deps.intent.finish(intent.id);
+        return () => undefined;
+      }
+      // Only a default-profile Telegram successor uses scheduled restore. Named
+      // profiles must be selected before any election or registration work.
+      if (witness && !intent.profileName) {
         deps.intent.finish(intent.id);
         return undefined;
       }
@@ -307,14 +313,15 @@ export function createTelegramConnectionLifecycle(deps: {
             const isSelected = () => isCurrent() && deps.getProfileName() === profile;
             let handoffOwner: TelegramLockEntry | undefined;
             const successor = source && getExtensionContextSessionId(ctx);
-            const matchesSource = () => source && successor && successor !== source.sessionId && !profile &&
+            const matchesSource = () => source && successor && successor !== source.sourceSessionId &&
+              source.profileName === (profile ?? "default") &&
               getExtensionContextSessionId(ctx) === successor && matchesPrior(source) &&
               BusFollower.isTelegramFollowerSessionHandoffFresh(prior);
             if (source) {
-              const leader = deps.getLeaderState?.();
+              const leader = matchesSource() ? deps.getLeaderState?.() : undefined;
               const owner = leader?.kind === "active-elsewhere" || (leader?.kind === "active-here" &&
-                leader.lock.instanceId === source.instanceId && leader.lock.pid === prior?.pid);
-              if (!owner || !matchesSource()) {
+                leader.lock.instanceId === source.sourceInstanceId && leader.lock.pid === prior?.pid);
+              if (!owner) {
                 discardPrior(source);
                 deps.intent.finish(intent.id);
                 return undefined;
@@ -395,8 +402,7 @@ export function createTelegramConnectionIntentRuntime(
       const carriesNamedProfile =
         carriesTelegramNamedConnectionHandoff(input.reason) &&
         intent?.profileName !== undefined;
-      const localNewSource = input.reason === "new" && input.connected && !intent?.profileName
-        ? input.source : undefined;
+      const localNewSource = input.reason === "new" && input.connected ? input.source : undefined;
       store.pending =
         (input.reason === "resume" || carriesNamedProfile || localNewSource) &&
         input.targetSessionFile &&
@@ -801,7 +807,8 @@ export function createTelegramBridgeSessionLifecycleAssembly<
       const target = event.reason === "new" && registration.isRegistered() ? registration.getTarget() : undefined;
       const sessionId = target?.threadId && getExtensionContextSessionId(ctx);
       deps.services.connection?.onSessionShutdown(event, ctx, sessionId && target ? {
-        sessionId, instanceId: deps.follower.instanceId, target: { ...target }, slot: registration.getSlot(),
+        sourceSessionId: sessionId, sourceInstanceId: deps.follower.instanceId,
+        profileName: deps.follower.getActiveProfileName?.() ?? "default", target: { ...target }, slot: registration.getSlot(),
       } : undefined);
       const preserveTarget = event.reason !== "resume";
       let preserveThread: (() => Promise<void>) | undefined;
