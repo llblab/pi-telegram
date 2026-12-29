@@ -22187,6 +22187,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
   ["replacement", "completes routed /new once in the selected peer Thread and dispatches to its successor"],
   ["confirmed", "executes each routed /compact and /new confirmation once at the selected Pi"],
+  ["first start", "routes only the first-contact /start from an unfamiliar Thread to the selected peer"],
   ["first menu", "routes only the first-contact menu from an unfamiliar Thread after registration and selection"],
   ["name", "routes bare /name from an unfamiliar Thread to the selected busy peer"],
   ["first name", "routes first-contact /name from an unfamiliar Thread after registration and selection"],
@@ -22242,7 +22243,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const controls = scenario === "controls";
   const allControls = scenario === "All controls";
   const dispatchNotices: unknown[] = [];
-  const menus = controls || confirmations || scenario === "menus" || scenario === "first menu" || !!nameDialog;
+  const menus = controls || confirmations || scenario === "menus" || scenario === "first menu" || scenario === "first start" || !!nameDialog;
   const registration = firstUnfamiliar || (menus && firstContact) ? Promise.withResolvers<void>() : undefined;
   const unfamiliar = menus || firstUnfamiliar || scenario === "unfamiliar";
   const cancelSecond = unfamiliar || cancelSibling || scenario === "cancel both";
@@ -22977,12 +22978,12 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       return;
     }
     if (menus) {
-      const commands = controls ? ["continue", "abort", "next", "stop"] : confirmations ? ["new", "compact"] : nameDialog ? ["name"] : firstContact ? ["queue"] : ["help", "model", "thinking", "queue", "settings"];
+      const commands = controls ? ["continue", "abort", "next", "stop"] : confirmations ? ["new", "compact"] : nameDialog ? ["name"] : scenario === "first start" ? ["start"] : firstContact ? ["queue"] : ["start", "help", "model", "thinking", "queue", "settings"];
       let id = 0;
       const inputs = commands.map(name => addressed(++id, 53, `/${name}`));
       const held = firstContact ? [addressed(++id, 53, inputs[0]!.message.text), addressed(++id, 54, "/help")] :
         (confirmations ? ["/new extra", "/compact@fixture_bot", "/compact now", "/new\n", "/quit"] :
-          ["/queue extra", "/help@fixture_bot", " /model", "/settings\n", "/name Manual", "/name@fixture_bot", "/start", "/status", "/stop now", "/abort@fixture_bot", "/next\n", " /continue"])
+          ["/queue extra", "/help@fixture_bot", " /model", "/settings\n", "/name Manual", "/name@fixture_bot", "/start extra", "/start@fixture_bot", "/status", "/stop now", "/abort@fixture_bot", "/next\n", " /continue"])
           .map(text => addressed(++id, 53, text));
       const batch = [...inputs, ...held];
       const model = createRuntimeModel("fixture", "selected-model", true);
@@ -23008,7 +23009,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const separate = Paths.resolveTelegramSessionJournalPath(peer.sessionId, peer.profileKey, dir);
       const running = () => readShared().entries.filter(row => row.inputClaim?.recipientBindingKey === peer.profileKey);
       const admitted: unknown[] = [];
-      t.after(Updates.registerTelegramUpdateHandler(() => {
+      t.after(Updates.registerTelegramUpdateHandler(update => {
+        assert.ok(update && typeof update === "object" && !("pi_telegram_follower_start_source" in update));
         admitted.push(running().map(row => row.inputClaim?.executionUpdate)); return "pass";
       }));
       assert.equal(fs.existsSync(separate), false);
@@ -23055,6 +23057,17 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         assert.deepEqual([chatId, threadId], [77, 42]);
         const expected = { update_id: input.update_id, message: { ...input.message, message_id: forwardedIds[i],
           message_thread_id: 42, pi_telegram_source_update_id: input.update_id } };
+        if (commands[i] === "start") {
+          // The recipient proof describes the forwarded copy, not the unfamiliar source tab.
+          const generation = (admitted[i] as { pi_telegram_follower_start_source?: Updates.TelegramFollowerStartSource }[])[0]
+            ?.pi_telegram_follower_start_source?.registrationGeneration;
+          assert.ok(generation);
+          Object.assign(expected, { pi_telegram_follower_start_source: {
+            sessionId: peer.sessionId, registrationGeneration: generation,
+            journalBindingKey: Journal.createTelegramUpdateJournalBindingKey({ path: pollingPath, botIdentity: journalBotIdentity }),
+            chatId: 77, threadId: 42, recipientThreadId: 42, updateId: input.update_id,
+          } });
+        }
         assert.deepEqual(admitted[i], [expected]);
         if (nameDialog) {
           // The unpublished dialog retains the exact original under the selected recipient's claim.
@@ -23063,7 +23076,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
             [[input, "running", expected]]);
           nameDialog.resolve();
         } else {
-          const prefix = confirmations ? "tgconfirm" : commands[i] === "help" ? "menu" : commands[i];
+          const prefix = confirmations ? "tgconfirm" : commands[i] === "help" || commands[i] === "start" ? "menu" : commands[i];
           if (confirmations) {
             const [yes, no] = views.get(menuId)!;
             assert.match(yes!, /^tgconfirm:[a-f0-9]{32}:yes$/);

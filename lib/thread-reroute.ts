@@ -2475,7 +2475,7 @@ export async function publishTelegramAllInputChooser(input: {
   const attachment = input.kind === "attachment";
   const command = input.kind === "text" || attachment ? undefined : input.kind;
   const addressed = input.unboundThreadId !== undefined || !!input.sibling || input.native?.addressed;
-  const start = input.kind === "start", canCancel = input.canCancel && (start || (addressed && input.kind === "text"));
+  const start = input.kind === "start", canCancel = input.canCancel && (addressed ? input.kind === "text" : start);
   // Bind the copy and the chooser to the same original, clock and physical tab. Executor adoption changes none of them.
   const textProof = (token: string, chooser: TelegramUpdateJournalRoutingChooser, copyId: number, publishedAtMs: number) =>
     createHash("sha256").update(JSON.stringify([group.journalBindingKey, input.sourceSha256, token,
@@ -2510,7 +2510,7 @@ export async function publishTelegramAllInputChooser(input: {
   const ids = input.albumIds ?? [messageId];
   if (unboundThreadId !== undefined) {
     // Bind one in-place chooser to the whole polling group without creating a temporary owner.
-    if (start || input.native || sibling || ids.length !== group.updateIds.length || ids[0] !== messageId ||
+    if (input.native || sibling || ids.length !== group.updateIds.length || ids[0] !== messageId ||
         (input.albumIds && (!attachment || ids.length < 2 || ids.length > 10)) ||
         await input.phase(grant => store.inspectTemporaryThreadTarget({ unboundThreadId }, grant)?.kind) !== "unbound") return;
   } else if (sibling) {
