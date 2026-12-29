@@ -19012,8 +19012,9 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 
 for (const artifact of ["source", "compiled"] as const)
 for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
-  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["host", "deadline"], ["peer", "retained status"], ["peer", "retained model"]] as const)
-test(mode === "deadline" ? `Worker refuses a late handoff at the State admission deadline (${artifact})` :
+  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["host", "deadline"], ["host", "revoke"], ["peer", "retained status"], ["peer", "retained model"]] as const)
+test(mode === "revoke" ? `Worker eviction fences staged handoff and recipient auto-restore (${artifact})` :
+  mode === "deadline" ? `Worker refuses a late handoff at the State admission deadline (${artifact})` :
   mode === "successor" ? `Worker attaches fresh handoff custody after recipient reload and State contention (${artifact})` :
   mode === "cancel" ? `Worker cancels only the unaccepted offer after recipient authority loss (${artifact}/${donor})` :
   mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observation after ${mode} (${artifact})` :
@@ -19049,9 +19050,10 @@ test(mode === "deadline" ? `Worker refuses a late handoff at the State admission
       let drops = 0, arrivals = 0, donorExecutions = 0, originalItem;
       const transfer = [];
       const cutoff = ${JSON.stringify(mode.startsWith("queue-") ? mode : null)};
-      const observer = cutoff && role === "host" ?
-        (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff, ${JSON.stringify(artifact)}) : undefined;
-      const expired = ${mode === "deadline"}, cancel = expired || ${mode === "cancel"}, successor = ${mode === "successor"};
+      const revoke = ${mode === "revoke"};
+      const observer = (cutoff || revoke) && role === "host" ?
+        (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff || "queue-revoke", ${JSON.stringify(artifact)}) : undefined;
+      const expired = ${mode === "deadline"}, cancel = expired || revoke || ${mode === "cancel"}, successor = ${mode === "successor"};
       const sessions = [], accepted = [];
       let busy = 0;
       async function contend(start) {
@@ -19116,6 +19118,16 @@ test(mode === "deadline" ? `Worker refuses a late handoff at the State admission
                   const source = ports.resolveSharedSource();
                   return source && { ...source, acceptHandoffForSettlement(key, input, ...args) {
                     assert.ok(ports.staging.hasStaged({ ...input, journalBindingKey: key }));
+                    if (revoke) return (async () => {
+                      assert.ok(input.isCurrent());
+                      mark("recipient-staged");
+                      await until("recipient-revoked");
+                      return source.acceptHandoffForSettlement(key, { ...input, isCurrent() {
+                        const current = input.isCurrent();
+                        transfer.push(current ? "still-current" : "revoked");
+                        return current;
+                      } }, ...args);
+                    })();
                     if (expired) return contend(() => source.acceptHandoffForSettlement(key, {
                       ...input, isCurrent() { transfer.push("entered"); return input.isCurrent(); },
                     }, ...args)).catch(error => {
@@ -19345,7 +19357,14 @@ test(mode === "deadline" ? `Worker refuses a late handoff at the State admission
             await until("cancelled");
             if (role === "recipient") {
               assert.deepEqual([arrivals, drops], [1, 0]);
-              assert.deepEqual(transfer, expired ? ["expired", "unstaged", "unconfirmed"] :
+              if (revoke) {
+                assert.deepEqual(transfer, ["revoked", "unstaged"]);
+                await handlers.get("session_shutdown")({ reason: "reload" }, ctx);
+                status = "";
+                await handlers.get("session_start")({ reason: "reload" }, ctx);
+                await until("restore-refused");
+                assert.ok(!status.endsWith("follower"));
+              } else assert.deepEqual(transfer, expired ? ["expired", "unstaged", "unconfirmed"] :
                 ["admitted", "refused-cas", "unstaged", "unconfirmed"]);
             }
           }
@@ -19419,6 +19438,10 @@ test(mode === "deadline" ? `Worker refuses a late handoff at the State admission
             mark("successor-settled");
           }
           await until("successor-settled");
+        }
+        if (revoke && observer) {
+          await until("evicted recipient registration refusal", () => observer.read("authorityRefusal") > 0);
+          mark("restore-refused");
         }
         if (observer) assert.deepEqual([observer.read("receiverReplacements"), observer.read("authorityRefusal")], [1, 1]);
         if ((lost || cutoff) && role === "recipient") {

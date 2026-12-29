@@ -243,13 +243,53 @@ if (!Threads.isMainThread) {
       },
     } });
   }
+  let evictionStore: import("../../lib/threads.ts").TelegramTopicTargetStore | undefined;
+  if (phase === "queue-revoke") {
+    const model: typeof import("../../lib/threads.ts") = await import(url("threads"));
+    mock.module(url("threads"), { namedExports: { ...model,
+      createTelegramTopicTargetStore(options: Parameters<typeof model.createTelegramTopicTargetStore>[0]) {
+        const store = model.createTelegramTopicTargetStore(options);
+        if (options.consolidated) evictionStore = store;
+        return store;
+      },
+    } });
+  }
   const bus: typeof import("../../lib/bus.ts") = await import(url("bus"));
   let registry: ReturnType<typeof bus.createTelegramBusFollowerRegistry> | undefined;
   mock.module(url("bus"), { namedExports: { ...bus,
-    ...(phase === "queue-prune" || phase === "queue-replace" ? {
+    ...(phase === "queue-prune" || phase === "queue-replace" || phase === "queue-revoke" ? {
     async sendTelegramBusLocalEnvelope(options: Parameters<typeof bus.sendTelegramBusLocalEnvelope>[0]) {
-      const reply = await bus.sendTelegramBusLocalEnvelope(options);
       const request = options.envelope;
+      if (phase === "queue-revoke" && request.kind === "leader.offerQueueHandoff") {
+        const pending = bus.sendTelegramBusLocalEnvelope(options);
+        const drained = pending.catch(() => undefined);
+        try {
+          const dir = Threads.workerData.agentDir, deadline = performance.now() + 2000;
+          while (!existsSync(join(dir, "recipient-staged"))) {
+            if (performance.now() >= deadline) throw new Error("Missing recipient staging");
+            await new Promise(resolve => setTimeout(resolve, 5));
+          }
+          // Inject the committed eviction boundary, not a capacity decision or an election.
+          const peer = registry?.get(request.recipientInstanceId);
+          assert.ok(registry && evictionStore && peer?.target?.threadId && peer.sessionId && peer.profileKey &&
+            peer.registrationIncarnation && peer.registrationGeneration === request.recipientRegistrationGeneration);
+          const binding = evictionStore.getWorkspaceBindingByTarget(peer.target, peer.sessionId);
+          const record = evictionStore.getByProfileKey(peer.profileKey);
+          assert.ok(binding && record && !binding.eviction);
+          registry.heartbeat(peer.instanceId, 1);
+          assert.deepEqual(registry.pruneStale(24002, 24000).map(row => row.instanceId), [peer.instanceId]);
+          const revokedWriter = { instanceId: peer.instanceId, registrationGeneration: peer.registrationGeneration,
+            registrationIncarnation: peer.registrationIncarnation, profileKey: peer.profileKey, sessionId: peer.sessionId,
+            bindingKey: binding.bindingKey, target: { chatId: peer.target.chatId, threadId: peer.target.threadId } };
+          assert.ok(await evictionStore.detachTargetOwner(record, () => !registry?.get(peer.instanceId),
+            { expectedBindingKey: binding.bindingKey, eviction: { operationId: "fixture-revoke", revokedWriter } }));
+          assert.deepEqual(evictionStore.getWorkspaceBindingByTarget(peer.target)?.eviction?.revokedWriter, revokedWriter);
+          mark("receiverReplacements");
+          renameSync(join(dir, "recipient-staged"), join(dir, "recipient-revoked"));
+        } finally { await drained; }
+        return pending;
+      }
+      const reply = await bus.sendTelegramBusLocalEnvelope(options);
       if (request.kind === "leader.observeQueueHandoff" &&
           reply?.kind === "bus.ack" && reply.ok && reply.requestId === request.requestId) {
         // Cut the route after the real recipient reply, before the Worker's final authority check.
@@ -305,6 +345,15 @@ if (!Threads.isMainThread) {
           });
         if (request.kind === "bus.probe" && request.requestId.startsWith("demand-probe:") &&
             !request.requestId.startsWith(`demand-probe:${host}:`)) mark("probeReceived");
+        if (phase === "queue-revoke" && (request.kind === "follower.restoreWorkspace" || request.kind === "follower.register") &&
+            existsSync(join(Threads.workerData.agentDir, "recipient-revoked"))) {
+          const reply = await options.handleEnvelope(request);
+          if (reply?.kind === "bus.ack" && !reply.ok && reply.requestId === request.requestId &&
+              !registry?.get(request.registration.instanceId) &&
+              evictionStore?.getWorkspaceBindingByTarget({ chatId: 7, threadId: 42 })?.eviction?.revokedWriter)
+            mark("authorityRefusal");
+          return reply;
+        }
         if (request.kind !== "follower.register" || request.registration.instanceId === host) return options.handleEnvelope(request);
         Atomics.store(cells, fields.indexOf("peerPid"), request.registration.pid!);
         mark("received");
