@@ -21187,6 +21187,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["unfamiliar", "offers fresh plain text in unfamiliar Threads without claiming the tabs"],
   ["menus", "routes literal menus from an unfamiliar Thread to the selected busy peer"],
   ["confirmations", "routes only literal /new and /compact confirmations from an unfamiliar Thread to a busy peer"],
+  ["confirmed", "executes each routed /compact and /new confirmation once at the selected Pi"],
   ["first menu", "routes only the first-contact menu from an unfamiliar Thread after registration and selection"],
   ["name", "routes bare /name from an unfamiliar Thread to the selected busy peer"],
   ["first name", "routes first-contact /name from an unfamiliar Thread after registration and selection"],
@@ -21229,7 +21230,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
   const firstContact = scenario.startsWith("first "), firstUnfamiliar = scenario.startsWith("first unfamiliar");
   const nameDialog = scenario === "name" || scenario === "first name" ? Promise.withResolvers<void>() : undefined;
-  const confirmations = scenario === "confirmations";
+  const positive = scenario === "confirmed";
+  const confirmations = positive || scenario === "confirmations";
   const menus = confirmations || scenario === "menus" || scenario === "first menu" || !!nameDialog;
   const registration = firstUnfamiliar || (menus && firstContact) ? Promise.withResolvers<void>() : undefined;
   const unfamiliar = menus || firstUnfamiliar || scenario === "unfamiliar";
@@ -21257,7 +21259,13 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const restoreMenuGate = Promise.withResolvers<void>();
   const restoreMenuSettled = Promise.withResolvers<void>();
   let restoreMenuIssued = 0, restoreMenuReturned = 0;
-  const selected = createRuntimePiHarness({ sendUserMessage(content) { prompts.push(getRuntimeHarnessMessageText(content)); } });
+  const gateway: string[] = [];
+  let compactions = 0, replacements = 0;
+  const selected = createRuntimePiHarness({ sendUserMessage(content) {
+    if (positive && typeof content === "string" && content.startsWith("/telegram-connect --internal new ")) {
+      gateway.push(content.slice("/telegram-connect ".length));
+    } else prompts.push(getRuntimeHarnessMessageText(content));
+  } });
   let host: ReturnType<typeof startIndependentWorkerHost> | undefined;
   const { launchPeer, stopPeer } = createBusyWorkerPeer(t, dir, artifact, "album");
   // When both recipients are children the parent can host the real Worker itself.
@@ -21723,7 +21731,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const batch = [...inputs, ...held];
       const model = createRuntimeModel("fixture", "selected-model", true);
       ctx = createRuntimeModelContext({ model, availableModels: [model] });
-      if (!firstContact) await connectBusy();
+      if (positive) {
+        Object.assign(ctx, { compact({ onComplete }: { onComplete(): void }) { compactions++; onComplete(); } });
+        await connect();
+      } else if (!firstContact) await connectBusy();
       await deliver(...batch);
       if (firstContact) await checkPairing(batch);
       await waitForRuntimeState(t, "literal menu choosers", () => journal.read().entries.filter(row => row.routingInput).length === inputs.length);
@@ -21818,13 +21829,44 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         await checkTaps("crossed confirmation messages", dialogs.map(({ yes }, i) =>
           tap(dialogs[1 - i]!.messageId, yes, destination)), [expired, expired]);
         assert.deepEqual(confirmationEdits, []);
-        for (const [i, { messageId, yes, no }] of dialogs.entries()) {
-          await checkTaps("exact confirmation cancellation", [tap(messageId, no, destination)], [undefined]);
-          await checkTaps("spent confirmation controls", [tap(messageId, yes, destination), tap(messageId, no, destination)], [expired, expired]);
-          assert.deepEqual(confirmationEdits, dialogs.slice(0, i + 1).map(dialog => [77, dialog.messageId, { inline_keyboard: [] }]));
+        if (positive) {
+          assert.deepEqual([compactions, gateway.length, replacements], [0, 0, 0]);
+          const [replace, compact] = dialogs;
+          const confirm = (dialog: typeof dialogs[number]) => tap(dialog.messageId, dialog.yes, destination);
+          await checkTaps("confirmed compaction", [confirm(compact!)], [undefined]);
+          assert.equal(compactions, 1);
+          await checkTaps("spent compaction", [confirm(compact!)], [expired]);
+          assert.deepEqual([compactions, gateway.length], [1, 0]);
+          const request = confirm(replace!);
+          await checkTaps("confirmed replacement", [request], [undefined]);
+          await waitForRuntimeState(t, "post-settlement replacement gateway", () => gateway.length > 0);
+          assert.equal(gateway.length, 1);
+          // Exercise the registered command with a command context. Stop at the SDK boundary:
+          // Pi can cancel a replacement without giving the spent button another attempt.
+          const command = selected.commands.get("telegram-connect")!;
+          let published: Threads.TelegramSessionReplacementIntent | undefined;
+          const commandCtx = { ...ctx, async newSession() {
+            replacements++;
+            published = Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!.sessionReplacement;
+            return { cancelled: true };
+          } };
+          await command.handler(gateway[0]!, commandCtx);
+          assert.equal(replacements, 1);
+          assert.deepEqual([published?.continuity, published?.sourceSessionId, published?.sourceUpdateId, published?.target, published?.messageId],
+            ["workspace-thread", peer.sessionId, request.update_id, peer.target, replace!.messageId]);
+          await command.handler(gateway[0]!, commandCtx);
+          await checkTaps("spent replacement", [confirm(replace!)], [expired]);
+          assert.deepEqual([compactions, gateway.length, replacements], [1, 1, 1]);
+          assert.deepEqual(deleted, [...roots.map(root => ["deleteMessage", 77, root]), ["deleteMessage", 77, replace!.messageId]]);
+        } else {
+          for (const [i, { messageId, yes, no }] of dialogs.entries()) {
+            await checkTaps("exact confirmation cancellation", [tap(messageId, no, destination)], [undefined]);
+            await checkTaps("spent confirmation controls", [tap(messageId, yes, destination), tap(messageId, no, destination)], [expired, expired]);
+            assert.deepEqual(confirmationEdits, dialogs.slice(0, i + 1).map(dialog => [77, dialog.messageId, { inline_keyboard: [] }]));
+          }
+          assert.equal(menuTargets.length, 2);
+          assert.deepEqual(deleted, roots.map(root => ["deleteMessage", 77, root]));
         }
-        assert.equal(menuTargets.length, 2);
-        assert.deepEqual(deleted, roots.map(root => ["deleteMessage", 77, root]));
       }
       if (nameDialog) {
         const cancel = tap(menuTargets[0]![2], "thread-name:cancel", peer.target.threadId);
