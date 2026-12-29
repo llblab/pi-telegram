@@ -7410,7 +7410,7 @@ function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
   const g = globalThis as Record<string, unknown>;
   const existing = g[UPDATE_HANDLER_REGISTRY_KEY];
   if (isValidV1UpdateHandlerRegistry(existing)) return existing;
-  const handlers = new Map<TelegramUpdateHandler, ReadonlySet<number> | undefined>();
+  const handlers = new Map<TelegramUpdateHandler, { ids?: ReadonlySet<number> }>();
   // Single-writer subscription metadata only. Overflow and torn reads retain chatter.
   const groupInterest = new SharedArrayBuffer(258 * BigInt64Array.BYTES_PER_ELEMENT);
   const slots = new BigInt64Array(groupInterest);
@@ -7418,7 +7418,7 @@ function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
     Atomics.add(slots, 0, 1n);
     const union = new Set<number>();
     let all = false;
-    for (const ids of handlers.values()) {
+    for (const { ids } of handlers.values()) {
       if (!ids) { all = true; break; }
       for (const id of ids) {
         union.add(id);
@@ -7437,7 +7437,8 @@ function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
       const ids = options?.groupChatIds;
       if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id >= 0)))
         throw new TypeError("groupChatIds requires negative group chat IDs.");
-      const interest = ids === undefined ? undefined : new Set(ids);
+      // Each registration needs its own disposer identity, including unscoped subscriptions.
+      const interest = ids === undefined ? {} : { ids: new Set(ids) };
       handlers.set(handler, interest);
       publish();
       return () => { if (handlers.get(handler) === interest && handlers.delete(handler)) publish(); };
@@ -7446,7 +7447,7 @@ function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
       const carrier = update as TelegramUpdateRouting | undefined;
       const chat = (carrier?.message ?? carrier?.edited_message)?.chat;
       const group = chat?.type === "group" || chat?.type === "supergroup";
-      for (const [handler, ids] of handlers) {
+      for (const [handler, { ids }] of handlers) {
         if (group && ids && (chat.id === undefined || !ids.has(chat.id))) continue;
         execution?.assertCurrent();
         try {
@@ -7459,7 +7460,7 @@ function getOrCreateUpdateHandlerRegistry(): TelegramUpdateHandlerRegistry {
       return "pass";
     },
     wantsGroupMessages(chatId) {
-      for (const ids of handlers.values()) if (!ids || ids.has(chatId)) return true;
+      for (const { ids } of handlers.values()) if (!ids || ids.has(chatId)) return true;
       return false;
     },
   };

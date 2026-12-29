@@ -4490,7 +4490,10 @@ test("Raw handler group interest controls retention and dispatch without losing 
   await registry.dispatch({ message: { chat: { id: -13, type: "supergroup" } } });
   await registry.dispatch({ callback_query: { message: { chat: { id: -13, type: "group" } } } });
   assert.deepEqual(events, ["group", "callbacks", "group"]);
-  const all = registerTelegramUpdateHandler(() => {});
+  const handler = () => {};
+  const previous = registerTelegramUpdateHandler(handler);
+  const all = registerTelegramUpdateHandler(handler);
+  previous();
   assert.equal(registry.wantsGroupMessages?.(-13), true);
   assert.equal(wants(-13), true);
   all(); scoped();

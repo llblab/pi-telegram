@@ -20686,6 +20686,90 @@ function installWorkerPeerPolling(botId: number, batches: Record<number, Promise
   return { offsets, polls, topicCalls, sends, menus, answers, restore };
 }
 
+for (const artifact of ["source", "compiled"] as const)
+test(`Worker tracks live group subscriptions while a raw host handler holds a source (${artifact})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const bot = { botToken: "123:subscriptions", botId: 123 }, sessionId = "subscriptions";
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir),
+    Journal.createTelegramUpdateJournalBotIdentity(bot));
+  const batches = Array.from({ length: 3 }, () => Promise.withResolvers<Response>());
+  const { offsets, topicCalls, restore } = installWorkerPeerPolling(bot.botId,
+    Object.fromEntries(batches.map((batch, i) => [i + 1, batch.promise])), "classic");
+  const ctx = createRuntimeExtensionContext({ sessionManager: { getSessionId: () => sessionId } });
+  const prompts: string[] = [], scoped: number[] = [], wildcard: number[] = [];
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) {
+    prompts.push(getRuntimeHarnessMessageText(content));
+  } });
+  const group = (id: number, chatId: number) => ({ update_id: id, message: {
+    message_id: id + 400, chat: { id: chatId, type: "supergroup" }, from: { id: 88, is_bot: false }, text: "background",
+  } });
+  const first = group(102, -12), other = group(103, -13);
+  const edit = (id: number, original: typeof first) => ({ update_id: id,
+    edited_message: { ...original.message, text: "edited", edit_date: Math.floor(Date.now() / 1000) } });
+  const release = Promise.withResolvers<void>();
+  const finalRelease = Promise.withResolvers<void>();
+  const all: Updates.TelegramUpdateHandler = async (_update, execution) => {
+    wildcard.push(execution!.updateId);
+    await release.promise;
+    execution!.assertCurrent();
+    return "consume" as const;
+  };
+  const dispose: (() => void)[] = [];
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  try {
+    await config.write({ ...bot, allowedUserId: 77, lastUpdateId: 101 });
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    await waitForRuntimeState(t, "active Worker before subscription", () => offsets.length === 1);
+    dispose.push(Updates.registerTelegramUpdateHandler(async (_update, execution) => {
+      scoped.push(execution!.updateId);
+      await (execution!.updateId === 102 ? release : finalRelease).promise;
+      execution!.assertCurrent();
+      return "consume" as const;
+    }, { groupChatIds: [-12] }));
+    batches[0]!.resolve(createRuntimeTelegramApiResponse([first, other]));
+    await waitForRuntimeState(t, "scoped interception", () => scoped.length > 0 && offsets.length === 2);
+    const held = read();
+    assert.deepEqual(held.entries.map(row => row.update), [first]);
+    assert.equal(held.entries[0]!.inputClaim?.phase, "running");
+    assert.deepEqual(held.pollingBatch, [first, other].map(update => Polling.pollingDigest(update)));
+
+    // Late cleanup from the old registration cannot withdraw its replacement's wildcard interest.
+    const stale = Updates.registerTelegramUpdateHandler(all);
+    const off = Updates.registerTelegramUpdateHandler(all);
+    dispose.push(off);
+    stale();
+    const changed = edit(104, other);
+    batches[1]!.resolve(createRuntimeTelegramApiResponse([changed]));
+    await waitForRuntimeState(t, "poll advances while handler is held", () => offsets.length === 3);
+    const admitted = read();
+    assert.deepEqual(admitted.entries[0], held.entries[0]);
+    assert.deepEqual(admitted.entries[1]?.update, changed);
+    release.resolve();
+    await waitForRuntimeState(t, "both raw sources settled", () => read().entries.length === 0);
+    off();
+    const final = [edit(105, first), group(106, -13)];
+    batches[2]!.resolve(createRuntimeTelegramApiResponse(final));
+    await waitForRuntimeState(t, "scoped interest after wildcard removal", () => offsets.length === 4 && scoped.length === 2);
+    const retained = read();
+    assert.deepEqual(retained.entries.map(row => row.update), [final[0]]);
+    assert.deepEqual(retained.pollingBatch, final.map(update => Polling.pollingDigest(update)));
+    finalRelease.resolve();
+    await waitForRuntimeState(t, "scoped edit settled", () => read().entries.length === 0);
+    assert.deepEqual([scoped, wildcard, offsets, prompts, topicCalls], [[102, 105], [104], [102, 104, 105, 107], [], []]);
+  } finally {
+    release.resolve();
+    finalRelease.resolve();
+    for (const batch of batches) batch.resolve(createRuntimeTelegramApiResponse([]));
+    for (const off of dispose) off();
+    try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
+}, 15000);
+
 function workerPeerForwardPair() {
   return [102, 103].map(id => ({ update_id: id, message: { message_id: 400 + id, message_thread_id: 42,
     chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: id === 102 ? "comment" : "forwarded",

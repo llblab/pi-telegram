@@ -4518,7 +4518,7 @@ function getOrCreateUpdateHandlerRegistry() {
         Atomics.add(slots, 0, 1n);
         const union = new Set();
         let all = false;
-        for (const ids of handlers.values()) {
+        for (const { ids } of handlers.values()) {
             if (!ids) {
                 all = true;
                 break;
@@ -4546,7 +4546,8 @@ function getOrCreateUpdateHandlerRegistry() {
             const ids = options?.groupChatIds;
             if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => !Number.isSafeInteger(id) || id >= 0)))
                 throw new TypeError("groupChatIds requires negative group chat IDs.");
-            const interest = ids === undefined ? undefined : new Set(ids);
+            // Each registration needs its own disposer identity, including unscoped subscriptions.
+            const interest = ids === undefined ? {} : { ids: new Set(ids) };
             handlers.set(handler, interest);
             publish();
             return () => { if (handlers.get(handler) === interest && handlers.delete(handler))
@@ -4556,7 +4557,7 @@ function getOrCreateUpdateHandlerRegistry() {
             const carrier = update;
             const chat = (carrier?.message ?? carrier?.edited_message)?.chat;
             const group = chat?.type === "group" || chat?.type === "supergroup";
-            for (const [handler, ids] of handlers) {
+            for (const [handler, { ids }] of handlers) {
                 if (group && ids && (chat.id === undefined || !ids.has(chat.id)))
                     continue;
                 execution?.assertCurrent();
@@ -4572,7 +4573,7 @@ function getOrCreateUpdateHandlerRegistry() {
             return "pass";
         },
         wantsGroupMessages(chatId) {
-            for (const ids of handlers.values())
+            for (const { ids } of handlers.values())
                 if (!ids || ids.has(chatId))
                     return true;
             return false;
