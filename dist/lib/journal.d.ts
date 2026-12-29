@@ -528,7 +528,7 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
     readCursorSource?(): TelegramUpdateJournalFile;
     withUnifiedCursorRemoval?(references: CursorReferences, remove: () => void): void;
     assertBootstrap?(cursor: number | undefined): void;
-    appendAdmitted?(updates: readonly TelegramUpdateJournalInput[], isCurrent: () => boolean, assertActive: () => void, onReleaseError: (error: unknown) => void, polling?: TelegramPollingAppend, forwarded?: true): Promise<void>;
+    appendAdmitted?(updates: readonly TelegramUpdateJournalInput[], isCurrent: () => boolean, assertActive: () => void, onReleaseError: (error: unknown) => void, polling?: TelegramPollingAppend): Promise<void>;
     abandonPending(input: TelegramUpdateJournalPendingAbandonmentInput): TelegramUpdateJournalPendingAbandonmentResult;
     /**
      * @param isCurrent Synchronous check of caller-captured authority under append

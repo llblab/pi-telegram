@@ -55,9 +55,10 @@ import * as ThreadDisplay from "../lib/thread-display.ts";
 import * as Turns from "../lib/turns.ts";
 import * as Queue from "../lib/queue.ts";
 import * as Routing from "../lib/routing.ts";
-import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDurableAdmissionRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
+import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { delayedWorkspaceAdmission, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
+import { forwardingSource } from "./fixtures/forwarding-source.ts";
 import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector, waitForCondition } from "./fixtures/shared.ts";
 
 /** Advance only the unbound album's quiet period. The chooser takes a fresh, asynchronous
@@ -9945,7 +9946,11 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     getProfileKey: () => "profile-a:bot-a", listFollowers: followerRegistry.list });
   const forwardedSources: number[] = [];
   const followerSocket = Bus.getTelegramBusFollowerSocketPath("old", dirname(path));
-  const recipientJournal = Journal.createTelegramUpdateJournalStore({ ...options, path: `${path}.recipient` });
+  // Historical router tests drive a separate donor. The IPC end uses real polling
+  // grants; independent historical evidence remains available for expiry tests.
+  const historicalRecipient = Journal.createTelegramUpdateJournalStore({ ...options, path: `${path}.recipient` });
+  const polling = realIpc ? forwardingSource<TestContext>(dirname(path), "old", "manual:old", () => { followerWorker?.signal(); }) : undefined;
+  const recipientJournal = polling?.binding.journal ?? historicalRecipient;
   const followerRegistration = createTelegramBusFollowerRegistrationState();
   const ipcCtx: TestContext = { cwd: "/repo" };
   const ipcStore = Threads.createTelegramTopicTargetStore({ path, canPersist: () => false });
@@ -9954,7 +9959,7 @@ function createAllCommandFixture(scenario: AllCommandScenario,
   let releaseDeliveryReply: (() => void) | undefined;
   const deliveryReplyGate = new Promise<void>(resolve => { releaseDeliveryReply = resolve; });
   const followerHarness = drainRecipient ? createRouteHarness({ threadStore: ipcStore, instanceId: "old",
-    getAdmissionJournalBinding: () => Journal.createTelegramUpdateJournalBindingKey({ ...options, path: `${path}.recipient` }),
+    getAdmissionJournalBinding: () => polling!.binding.recoveryKey,
     isContextActive: () => true,
     ...(scenario.startsWith("visibility") ? { async downloadFile(_fileId: string, fileName: string) {
       const target = `${path}.${fileName}${fileName.endsWith(".jpg") ? ".png" : ""}`;
@@ -9966,20 +9971,22 @@ function createAllCommandFixture(scenario: AllCommandScenario,
   const followerWorker = followerHarness ? Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
     journal: recipientJournal, hasAuthority: () => true,
     isContextCurrent: ctx => ctx === ipcCtx,
-    getJournalBindingKey: () => Journal.createTelegramUpdateJournalBindingKey({ ...options, path: `${path}.recipient` }),
-    getQueueOwnerIdentity: () => ({ instanceId: "old", processId: process.pid,
-      processBirthId: `${process.pid}:visibility-follower`, sessionGeneration: 1 }),
+    getJournalBindingKey: () => polling!.binding.recoveryKey,
+    getQueueOwnerIdentity: polling!.getOwner,
     async defaultHandle(update, ctx, execution) {
       if (update.message) followerExecutions.push(update.update_id);
       await followerHarness.routeRuntime.handleUpdate(update, ctx, execution);
     } }) : undefined;
   const forwardedIds = (): number[] => drainRecipient ? admittedIds : realIpc ? recipientJournal.read().entries.map(entry => entry.updateId).sort((left, right) => left - right) : forwardedSources;
-  const ipcAdmission = createTelegramBusFollowerDurableAdmissionRuntime({ journal: recipientJournal, signalWorker() { followerWorker?.signal(); } });
   const ipcReceiver = realIpc ? createTelegramBusForwardedUpdateReceiverRuntime({ socketPath: followerSocket, instanceId: "old",
     getAuthSecret: () => "ipc-secret", getRegistrationGeneration: followerRegistration.getGeneration,
     getRecipientBindingKey: () => "manual:old", getContext: () => ipcCtx,
-    durableAdmission: { async admit(envelope, context) {
-      const accepted = await ipcAdmission.admit(envelope, context);
+    durableAdmission: { async admit(envelope, context, current, recipient, observation) {
+      const ids = envelope.kind === "leader.forwardMessage" && Array.isArray(envelope.message)
+        ? envelope.message.map(member => Number(member.pi_telegram_source_update_id)) : [envelope.delivery!.sourceUpdateId];
+      const rows = journal.read().entries;
+      const preparedSources = polling!.publish(ids.map(id => rows.find(row => row.updateId === id)!.update));
+      const accepted = await polling!.input.admission.admit({ ...envelope, preparedSources }, context, current, recipient, observation);
       if (envelope.kind === "leader.forwardMessage") {
         admittedIds.push(accepted.sourceUpdateId);
         onFollowerAdmitted?.();

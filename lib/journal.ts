@@ -1038,7 +1038,6 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
     assertActive: () => void,
     onReleaseError: (error: unknown) => void,
     polling?: TelegramPollingAppend,
-    forwarded?: true,
   ): Promise<void>;
   abandonPending(
     input: TelegramUpdateJournalPendingAbandonmentInput,
@@ -11971,7 +11970,7 @@ function openJournalStore(
       }, "try");
     journal.assertBootstrap = cursor => assertBootstrap(readCursorSource(), cursor);
     const trySource = withSourceSerialization && rootedSourceAttempts.get(withSourceSerialization);
-    journal.appendAdmitted = async (updates, isCurrent, assertActive, onReleaseError, polling, forwarded) => {
+    journal.appendAdmitted = async (updates, isCurrent, assertActive, onReleaseError, polling) => {
       assertStorage();
       if (polling && !("prepare" in polling) && updates.length)
         throw createJournalError("invalid", path, "cursor transfer cannot append history");
@@ -11983,7 +11982,7 @@ function openJournalStore(
       const current = cutover ? () => isCurrent() && cutover.current() : isCurrent;
       const prepared = prepareAppend(poll, updates, poll?.cursor, current, poll?.evidence, cutover);
       const canWaitForSource = !withPairedAdmission && !withPairingAdmission &&
-        (poll ? "prepare" in poll && !cutover : forwarded === true);
+        !!poll && "prepare" in poll && !cutover;
       await runWithTelegramWorkspaceAdmissionsAsync({
         ...prepared.admission()!,
         assertCurrent: assertActive,

@@ -1226,8 +1226,6 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends Teleg
     onSessionStart: (ctx: TContext) => Promise<void>;
     onSessionShutdown: () => Promise<void>;
     onTransportChanged: (ctx?: TContext) => Promise<void>;
-    appendForwarded: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<() => boolean>;
-    needsForwardedWake: (update: TelegramJournaledUpdate, isCurrent: () => boolean) => boolean;
     appendLiveInput: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<void>;
     capturePollingAppend: (isCurrent: () => boolean) => {
         current: () => boolean;
@@ -1323,7 +1321,7 @@ export declare function captureTelegramUpdateAdmissionAppend(deps: {
     recordRuntimeEvent?: TelegramUpdateAdmissionLifecycleRuntimeDeps<unknown>["recordRuntimeEvent"];
 }): {
     current: () => boolean;
-    append: (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend, forwarded?: true) => Promise<void>;
+    append: (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend) => Promise<void>;
     assertBootstrap(cursor: number | undefined): void;
     bootstrap: (cursor: number | undefined) => Promise<void>;
 };

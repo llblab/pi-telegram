@@ -9098,8 +9098,6 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<
   onSessionStart: (ctx: TContext) => Promise<void>;
   onSessionShutdown: () => Promise<void>;
   onTransportChanged: (ctx?: TContext) => Promise<void>;
-  appendForwarded: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<() => boolean>;
-  needsForwardedWake: (update: TelegramJournaledUpdate, isCurrent: () => boolean) => boolean;
   appendLiveInput: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<void>;
   capturePollingAppend: (isCurrent: () => boolean) => {
     current: () => boolean;
@@ -9371,7 +9369,7 @@ export function captureTelegramUpdateAdmissionAppend(deps: {
   const { source, active, current } = deps;
   const append = source.journal.appendAdmitted;
   if (!append) throw new Error("Telegram admission journal is not active.");
-  const publish = async (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend, forwarded?: true) => {
+  const publish = async (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend) => {
     const probe = polling && "prepare" in polling ? polling.cutover : undefined;
     if (probe && (source.runtimeKey !== probe.runtimeKey || source.recoveryKey !== probe.recoveryKey))
       throw new Error("Polling journal binding changed before cutover.");
@@ -9382,8 +9380,8 @@ export function captureTelegramUpdateAdmissionAppend(deps: {
         // Published binding checks belong outside the State transaction.
         if (!active()) throw new Error("Telegram admission journal was replaced.");
       }, error => deps.recordRuntimeEvent?.("inbound-worker", error, {
-        phase: polling ? "polling-admission-release" : "forwarded-admission-release",
-      }), polling, forwarded);
+        phase: polling ? "polling-admission-release" : "live-input-admission-release",
+      }), polling);
     } finally {
       deps.releaseReference(release);
     }
@@ -9616,16 +9614,6 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
       throw error;
     }
   };
-  const normalizedForward = (update: TelegramJournaledUpdate): Record<string, unknown> => {
-    const copy = structuredClone(update) as unknown as Record<string, unknown>;
-    delete copy.pi_telegram_follower_start_source;
-    delete copy.pi_telegram_forward_comment_batch_position;
-    for (const carrier of [copy.message, copy.edited_message]) {
-      if (carrier && typeof carrier === "object" && !Array.isArray(carrier))
-        delete (carrier as Record<string, unknown>).pi_telegram_source_update_id;
-    }
-    return copy;
-  };
   const captureActiveSource = (isCurrent: () => boolean) => {
     const source = sourceReferenceBinding, original = worker, reference = releaseSourceReference;
     if (!source || !original || (deps.acquireSourceReference && !reference))
@@ -9676,27 +9664,6 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
         // Standalone journals and synchronous writer loans have no yielding admission.
         source.journal.appendBatch(updates, undefined, isCurrent);
       }
-    },
-    needsForwardedWake(update, isCurrent) {
-      const { current } = captureActiveSource(isCurrent);
-      const entry = readObservedJournal().entries.find(row => row.updateId === update.update_id);
-      if (!current()) throw new Error("Telegram follower append authority changed.");
-      if (!entry) return false; // Another wake already drained the committed delivery.
-      if (!isDeepStrictEqual(normalizedForward(entry.update), normalizedForward(update)))
-        throw new Error("Telegram follower replay source changed.");
-      return entry.state === "pending" || entry.state === "retry-wait";
-    },
-    async appendForwarded(updates, isCurrent) {
-      const captured = captureAppend(isCurrent);
-      const existing = new Map(readObservedJournal().entries.map(entry => [entry.updateId, entry.update]));
-      const replay = updates.length > 0 && updates.every(update => {
-        const id = (update as { update_id?: unknown }).update_id;
-        if (typeof id !== "number") return false;
-        const prior = existing.get(id);
-        return prior !== undefined && isDeepStrictEqual(normalizedForward(prior), normalizedForward(update));
-      });
-      if (!replay) await captured.append(updates, undefined, true);
-      return captured.current;
     },
     appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover) {
       if (!journal || !worker) {

@@ -5370,9 +5370,7 @@ export function createTelegramUnifiedInputRuntime<TContext>(deps: {
       const owner = deps.getOwner();
       if (!recipientBindingKey) throw new Error("Worker input requires a recipient binding.");
       const source = { lock: deps.lock, registeredOwner, stateTransaction: deps.stateTransaction, journal: deps.getJournal() };
-      const authority = captureTelegramWorkerInputSource(source.lock, registeredOwner, source.stateTransaction);
-      const view = createTelegramUnifiedInputJournalView({ ...source.journal, path: authority.journalPath,
-        profileName: authority.profile, sourceAccess: telegramJournalSourceAccess(authority.journalPath) });
+      const { authority, journal: view } = bindWorkerInputSource(source);
       const candidate = createTelegramUnifiedRecipientBinding({ view, recipientBindingKey, owner,
         assertRegistration() {
           if (!active || active.binding.runtimeKey !== candidate.runtimeKey) throw new Error("Worker registration replaced.");
@@ -5382,7 +5380,7 @@ export function createTelegramUnifiedInputRuntime<TContext>(deps: {
       // Re-registration can replace transport authority during an in-flight turn.
       // Keep that session's exact running proofs; only the acquisition port is renewed.
       const binding = active?.binding.runtimeKey === candidate.runtimeKey ? active.binding : candidate;
-      const admission = createTelegramBusFollowerDurableAdmissionRuntime<TContext>({ source, getOwner: deps.getOwner,
+      const admission = createBoundFollowerAdmission<TContext>({ authority, journal: view }, { getOwner: deps.getOwner,
         async signalWorker(_ctx, wake) {
           const begun = await wake(async (_updates, sources, settlement) => {
             if (active?.binding !== binding || settlement.journalBindingKey !== binding.recoveryKey)
@@ -5468,54 +5466,31 @@ export function createTelegramUnifiedInputRuntime<TContext>(deps: {
   };
 }
 
-export function createTelegramBusFollowerDurableAdmissionRuntime<
-  TContext,
->(deps: ({
-  /** The exact registration owner, not a fresh election lookup on receipt. */
-  source: WorkerInputSource;
+function bindWorkerInputSource(input: WorkerInputSource) {
+  const authority = captureTelegramWorkerInputSource(input.lock, input.registeredOwner, input.stateTransaction);
+  const journal = createTelegramUnifiedInputJournalView({
+    ...input.journal, path: authority.journalPath, profileName: authority.profile,
+    sourceAccess: telegramJournalSourceAccess(authority.journalPath),
+  });
+  return { journal, authority };
+}
+
+interface FollowerAdmissionDeps<TContext> {
   getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
   signalWorker: (ctx: TContext, wake: TelegramForwardedInputWake) => unknown;
-} | {
-  journal: Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "appendForwarded" | "needsForwardedWake"> | {
-    appendBatch(
-      updates: readonly ({ update_id: number } & Record<string, unknown>)[],
-      acceptedThroughUpdateId?: number,
-      isCurrent?: () => boolean,
-    ): unknown;
-  };
-  signalWorker: (ctx: TContext) => void;
-}) & {
   getNowMs?: () => number;
-  /** Bounded process-local replay window; omit for the production 24 h / 4,096-delivery defaults. */
-  recentDeliveryLimit?: { maxAgeMs: number; maxEntries: number };
-}): TelegramBusFollowerDurableAdmissionPort<TContext> {
-  const bound = "source" in deps ? bindWorkerInputSource(deps.source) : undefined;
-  function bindWorkerInputSource(input: WorkerInputSource) {
-    const authority = captureTelegramWorkerInputSource(input.lock, input.registeredOwner, input.stateTransaction);
-    const journal = createTelegramUnifiedInputJournalView({
-      ...input.journal, path: authority.journalPath, profileName: authority.profile,
-      sourceAccess: telegramJournalSourceAccess(authority.journalPath),
-    });
-    return { journal, authority };
-  }
-  // The journal forgets a delivery once its worker completes; this window absorbs a leader retry after a lost ACK.
-  const pending = new Set<string>();
-  const recentDeliveries = new Map<string, { admittedAtMs: number; wakePending: boolean }>();
+}
+
+export function createTelegramBusFollowerDurableAdmissionRuntime<TContext>(
+  deps: FollowerAdmissionDeps<TContext> & { source: WorkerInputSource },
+): TelegramBusFollowerDurableAdmissionPort<TContext> {
+  return createBoundFollowerAdmission(bindWorkerInputSource(deps.source), deps);
+}
+
+function createBoundFollowerAdmission<TContext>(
+  bound: ReturnType<typeof bindWorkerInputSource>, deps: FollowerAdmissionDeps<TContext>,
+): TelegramBusFollowerDurableAdmissionPort<TContext> {
   const getNowMs = deps.getNowMs ?? Date.now;
-  const limit = deps.recentDeliveryLimit ?? {
-    maxAgeMs: 24 * 60 * 60 * 1000,
-    maxEntries: 4096,
-  };
-  const pruneRecentDeliveries = (nowMs: number): void => {
-    for (const [deliveryId, { admittedAtMs }] of recentDeliveries) {
-      if (
-        recentDeliveries.size <= limit.maxEntries &&
-        nowMs - admittedAtMs < limit.maxAgeMs
-      )
-        break;
-      recentDeliveries.delete(deliveryId);
-    }
-  };
   return {
     async admit(envelope, ctx, isCurrent, recipient, observation) {
       const delivery = envelope.delivery;
@@ -5607,85 +5582,41 @@ export function createTelegramBusFollowerDurableAdmissionRuntime<
         deliveryId: delivery.deliveryId,
         sourceUpdateId: delivery.sourceUpdateId,
       };
-      if ("source" in deps) {
-        // Composition selects the custody contract. Missing proof can never select local append.
-        const sources = envelope.preparedSources;
-        if (!bound || !isCurrent?.() || !sources || sources.length !== updates.length)
-          throw new Error("Telegram forwarding source authority is unavailable.");
-        const owner = deps.getOwner();
-        if (owner.instanceId !== envelope.recipientInstanceId)
-          throw new Error("Telegram forwarding recipient changed.");
-        if (observation) observation.stage = "append";
-        const acquisition = runTelegramJournalStatePhase(bound.authority.acquire, isCurrent, () => bound.journal.acquireForwarded({
-          sources, updates, owner, recipientBindingKey: delivery.recipientBindingKey, nowMs: getNowMs(), isCurrent,
+      const sources = envelope.preparedSources;
+      if (!isCurrent?.() || !sources || sources.length !== updates.length)
+        throw new Error("Telegram forwarding source authority is unavailable.");
+      const owner = deps.getOwner();
+      if (owner.instanceId !== envelope.recipientInstanceId)
+        throw new Error("Telegram forwarding recipient changed.");
+      if (observation) observation.stage = "append";
+      const acquisition = runTelegramJournalStatePhase(bound.authority.acquire, isCurrent, () => bound.journal.acquireForwarded({
+        sources, updates, owner, recipientBindingKey: delivery.recipientBindingKey, nowMs: getNowMs(), isCurrent,
+      }));
+      const claim = acquisition instanceof Promise ? await acquisition : acquisition;
+      if (claim.kind === "refused" || !isCurrent())
+        throw new Error("Telegram forwarding source acquisition was not confirmed.");
+      // A retry can recover a missed wake. Only the journal's ready → running CAS permits execution.
+      if (observation) observation.stage = claim.kind === "duplicate" ? "replay" : "wake";
+      const recipientBindingKey = delivery.recipientBindingKey;
+      const signaled = deps.signalWorker(ctx, async handle => {
+        if (!isCurrent()) return false;
+        const beginning = runTelegramJournalStatePhase(bound.authority.acquire, isCurrent, () => bound.journal.beginForwarded({
+          ready: claim.entries, owner: deps.getOwner(), recipientBindingKey, isCurrent,
         }));
-        const claim = acquisition instanceof Promise ? await acquisition : acquisition;
-        if (claim.kind === "refused" || !isCurrent())
-          throw new Error("Telegram forwarding source acquisition was not confirmed.");
-        // A retry can recover a missed wake. Only the journal's ready → running CAS permits execution.
-        if (observation) observation.stage = claim.kind === "duplicate" ? "replay" : "wake";
-        const recipientBindingKey = delivery.recipientBindingKey;
-        const signaled = deps.signalWorker(ctx, async handle => {
-          if (!isCurrent()) return false;
-          const beginning = runTelegramJournalStatePhase(bound.authority.acquire, isCurrent, () => bound.journal.beginForwarded({
-            ready: claim.entries, owner: deps.getOwner(), recipientBindingKey, isCurrent,
-          }));
-          const running = beginning instanceof Promise ? await beginning : beginning;
-          if (running.kind !== "begun" || !isCurrent()) return false;
-          // No State/source loan spans preparation or handling. Keep mutable handler data off the settlement proof.
-          const projected = running.sources.map(row => structuredClone(row.expectedClaim.executionUpdate!));
-          const { queueInputGroup, completeInput, journalBindingKey, settleQueuedInput } = bound.journal;
-          await handle(projected, running.sources, { queueInputGroup, completeInput, journalBindingKey,
-            settleQueuedInput: input => settleQueuedInput({ ...input, owner: deps.getOwner() }),
-          });
-          return true;
+        const running = beginning instanceof Promise ? await beginning : beginning;
+        if (running.kind !== "begun" || !isCurrent()) return false;
+        // No State/source loan spans preparation or handling. Keep mutable handler data off the settlement proof.
+        const projected = running.sources.map(row => structuredClone(row.expectedClaim.executionUpdate!));
+        const { queueInputGroup, completeInput, journalBindingKey, settleQueuedInput } = bound.journal;
+        await handle(projected, running.sources, { queueInputGroup, completeInput, journalBindingKey,
+          settleQueuedInput: input => settleQueuedInput({ ...input, owner: deps.getOwner() }),
         });
-        if (signaled instanceof Promise) await signaled;
-        bound.authority.assertCurrent();
-        if (!isCurrent()) throw new Error("Telegram forwarding recipient changed.");
-        return result;
-      }
-      pruneRecentDeliveries(getNowMs());
-      if (isCurrent && !isCurrent())
-        throw new Error("Telegram follower append authority changed.");
-      const id = result.deliveryId;
-      const recent = recentDeliveries.get(id);
-      if (recent) {
-        // Retry only the missed wake under the new request's authority, never the append.
-        if (recent.wakePending) {
-          if (observation) observation.stage = "replay";
-          if (!isCurrent) throw new Error("Telegram follower append authority is unavailable.");
-          const journal = deps.journal;
-          if (!("appendForwarded" in journal) || updates.some(row => journal.needsForwardedWake(row, isCurrent)))
-            deps.signalWorker(ctx);
-          recent.wakePending = false;
-        }
-        return result;
-      }
-      if (pending.has(id)) throw new Error("Telegram follower delivery is still pending.");
-      pending.add(id);
-      try {
-        if (observation) observation.stage = "append";
-        let confirmed: (() => boolean) | undefined;
-        if ("appendForwarded" in deps.journal) {
-          if (!isCurrent) throw new Error("Telegram follower append authority is unavailable.");
-          confirmed = await deps.journal.appendForwarded(updates, isCurrent);
-        } else {
-          await deps.journal.appendBatch(updates, undefined, isCurrent);
-        }
-        if (observation) observation.stage = "wake";
-        // Remember committed custody even if replacement now prevents a wake or ACK.
-        const committed = { admittedAtMs: getNowMs(), wakePending: true };
-        recentDeliveries.set(id, committed);
-        pruneRecentDeliveries(committed.admittedAtMs);
-        if (confirmed ? !confirmed() : isCurrent && !isCurrent())
-          throw new Error("Telegram follower append authority changed.");
-        deps.signalWorker(ctx);
-        committed.wakePending = false;
-        return result;
-      } finally {
-        pending.delete(id);
-      }
+        return true;
+      });
+      if (signaled instanceof Promise) await signaled;
+      bound.authority.assertCurrent();
+      if (!isCurrent()) throw new Error("Telegram forwarding recipient changed.");
+      return result;
     },
   };
 }

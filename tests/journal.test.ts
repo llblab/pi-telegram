@@ -4154,10 +4154,10 @@ test("Delayed journal publication prepares outside State before consumers and ca
   assert.equal(attempts, 2);
 });
 
-for (const scenario of ["poll", "forward", "lease-lost", "entered-failure"] as const)
+for (const scenario of ["poll", "compiled-poll", "lease-lost", "entered-failure"] as const)
 test(`Admitted append waits only for the native source mutex (${scenario})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const compiled = scenario === "forward" || scenario === "entered-failure";
+    const compiled = scenario === "compiled-poll" || scenario === "entered-failure";
     const J = compiled ? await import("../dist/lib/journal.js") as unknown as typeof import("../lib/journal.ts") : await import("../lib/journal.ts");
     const A = compiled ? await import("../dist/lib/workspace-admission.js") as unknown as typeof import("../lib/workspace-admission.ts") : await import("../lib/workspace-admission.ts");
     const { Worker } = await import("node:worker_threads");
@@ -4176,8 +4176,7 @@ test(`Admitted append waits only for the native source mutex (${scenario})`, asy
         queueMicrotask(() => { microtaskSawPreparation = prepares === 1; });
         if (scenario === "entered-failure") throw enteredFailure;
       } });
-    if (scenario === "poll") store.appendBatch([], 10);
-    else store.appendBatch([{ update_id: 10 }]);
+    store.appendBatch([], 10);
     const before = store.read();
     armed = true;
     const barrier = new Int32Array(new SharedArrayBuffer(4));
@@ -4196,16 +4195,15 @@ test(`Admitted append waits only for the native source mutex (${scenario})`, asy
     try {
       assert.deepEqual(await once(holder, "message", { signal: AbortSignal.timeout(8_000) }), ["held"]);
       const retried = Promise.withResolvers<void>();
-      const polling = scenario === "poll" ? { expectedCursor: 10, cursor: 11, preventRetry() {}, prepare(result: { addedUpdateIds: number[] }) {
+      const polling = { expectedCursor: 10, cursor: 11, preventRetry() {}, prepare(result: { addedUpdateIds: number[] }) {
         assert.deepEqual(result.addedUpdateIds, [11]);
         assert.equal(tryTelegramSqliteTransaction(mutex, () => true).acquired, true, "Prepare after releasing source");
         prepares++;
-      } } : undefined;
+      } };
       let settled = false;
-      const forward = polling ? undefined : true;
       const outcome = store.appendAdmitted!([{ update_id: 11 }], () => true, () => {
         if (++guardChecks >= 5) retried.resolve();
-      }, error => releaseErrors.push(error), polling, forward).then(() => ({ ok: true as const }), error => ({ ok: false as const, error }))
+      }, error => releaseErrors.push(error), polling).then(() => ({ ok: true as const }), error => ({ ok: false as const, error }))
         .finally(() => { settled = true; });
       await Promise.race([retried.promise, outcome]);
       assert.equal(settled, false, "Native acquisition refusal must yield without settling or entering append");
@@ -4229,10 +4227,10 @@ test(`Admitted append waits only for the native source mutex (${scenario})`, asy
         assert.equal(writes, 1);
       } else {
         if (!result.ok) throw result.error;
-        assert.deepEqual(store.read().entries.map(entry => entry.updateId), polling ? [11] : [10, 11]);
-        assert.equal(store.readPollingCursor(), polling ? 11 : undefined);
+        assert.deepEqual(store.read().entries.map(entry => entry.updateId), [11]);
+        assert.equal(store.readPollingCursor(), 11);
         assert.equal(writes, 1);
-        if (polling) assert.equal(microtaskSawPreparation, true, "Prepare must not yield after durable append");
+        assert.equal(microtaskSawPreparation, true, "Prepare must not yield after durable append");
       }
       assert.deepEqual(ledger.read().leases, []);
       if (!result.ok) assert.deepEqual(store.read(), before);

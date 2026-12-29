@@ -872,25 +872,13 @@ export declare function createTelegramUnifiedInputRuntime<TContext>(deps: {
         }), ctx: TContext, isCurrent?: (() => boolean) | undefined, recipient?: Omit<TelegramFollowerStartSource, "threadId" | "updateId"> | undefined, observation?: ForwardObservation | undefined): Promise<TelegramBusFollowerDurableAdmissionResult>;
     };
 };
-export declare function createTelegramBusFollowerDurableAdmissionRuntime<TContext>(deps: ({
-    /** The exact registration owner, not a fresh election lookup on receipt. */
-    source: WorkerInputSource;
+interface FollowerAdmissionDeps<TContext> {
     getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
     signalWorker: (ctx: TContext, wake: TelegramForwardedInputWake) => unknown;
-} | {
-    journal: Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "appendForwarded" | "needsForwardedWake"> | {
-        appendBatch(updates: readonly ({
-            update_id: number;
-        } & Record<string, unknown>)[], acceptedThroughUpdateId?: number, isCurrent?: () => boolean): unknown;
-    };
-    signalWorker: (ctx: TContext) => void;
-}) & {
     getNowMs?: () => number;
-    /** Bounded process-local replay window; omit for the production 24 h / 4,096-delivery defaults. */
-    recentDeliveryLimit?: {
-        maxAgeMs: number;
-        maxEntries: number;
-    };
+}
+export declare function createTelegramBusFollowerDurableAdmissionRuntime<TContext>(deps: FollowerAdmissionDeps<TContext> & {
+    source: WorkerInputSource;
 }): TelegramBusFollowerDurableAdmissionPort<TContext>;
 export declare function createTelegramBusForwardedUpdateReceiverRuntime<TContext>(deps: TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext>): TelegramBusForwardedUpdateReceiverRuntime;
 export {};

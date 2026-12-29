@@ -1,0 +1,46 @@
+/** Standalone elected polling source for IPC and readiness tests. Zones: telegram, test infrastructure */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createTelegramUnifiedInputRuntime } from "../../lib/bus-follower.ts";
+import * as Journal from "../../lib/journal.ts";
+import { createTelegramLockRuntime, withTelegramRuntimeStateTransaction } from "../../lib/locks.ts";
+import { pollingDigest } from "../../lib/polling.ts";
+import { getTelegramProcessBirthIdentity } from "../../lib/process-identity.ts";
+
+export function forwardingSource<T>(root: string, instanceId: string, bindingKey: string, signal: () => void,
+  generation = () => 1) {
+  const dir = mkdtempSync(join(realpathSync(root), "polling-"));
+  mkdirSync(join(dir, "runtime"));
+  const path = join(dir, "inbox.json"), statePath = join(dir, "runtime", "state.json");
+  const owner = { pid: process.pid, instanceId: "worker", runtimeGeneration: 1, leaderEpoch: "first",
+    journalPath: path, busSecret: "synthetic", busSocketPath: join(dir, "worker.sock") };
+  writeFileSync(statePath, JSON.stringify({ version: 2, profiles: { default: { transport: owner } } }));
+  const lock = createTelegramLockRuntime({ statePath, key: "default", instanceId });
+  const current = lock.captureFollowerRegistrationScope(owner);
+  const identity = { instanceId, processId: process.pid, processBirthId: getTelegramProcessBirthIdentity(process.pid, instanceId) };
+  const getOwner = () => ({ ...identity, sessionGeneration: generation() });
+  const getJournal = () => ({ version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }), queueRuntimeIdentity: identity,
+    withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => Journal.getTelegramJournalSourceMutexPath(join(dir, "runtime"))),
+    withWriterAdmission<R>(operation: () => R) { return operation(); } } as const);
+  const polling = withTelegramRuntimeStateTransaction(statePath, () => Journal.prepareTelegramUnifiedPollingSource({
+    ...getJournal(), path, sourceAccess: Journal.telegramJournalSourceAccess(path),
+  }, current));
+  const input = createTelegramUnifiedInputRuntime<T>({ lock, getOwner, signal, getJournal, stateTransaction: withTelegramRuntimeStateTransaction });
+  const prepare = () => input.prepare(owner, bindingKey);
+  prepare();
+  const proof = (id: number) => {
+    const row = polling.readSnapshot().entries.find(entry => entry.updateId === id);
+    assert.ok(row, `Missing polling source ${id}`);
+    return { ...Journal.createTelegramUpdateJournalEntryDigest(row), journalBindingKey: polling.journalBindingKey };
+  };
+  function publish(updates: readonly Journal.TelegramJournaledUpdate[]) {
+    const expectedCursor = polling.readSnapshot().acceptedThroughUpdateId;
+    withTelegramRuntimeStateTransaction(statePath, () => polling.appendPollingBatch({ updates, expectedCursor,
+      cursor: updates.at(-1)!.update_id, evidence: updates.map(pollingDigest), isCurrent: current,
+      withPairingAdmission: commit => commit(false) }));
+    return updates.map(row => proof(row.update_id));
+  }
+  return { input, prepare, getOwner, publish, proof, read: polling.readSnapshot, binding: input.resolveBinding()! };
+}
