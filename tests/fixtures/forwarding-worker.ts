@@ -242,7 +242,7 @@ const drain = createTelegramTransportDrain({ current, journalBindingKey, forward
       const route = selectTelegramRegisteredTransportRoute(entry.update as TelegramUpdateFlow, 7,
         messageOwnership.getForwardOwnership, "classic", () => false);
       if (!route || route.kind === "retired") return;
-      return selectTelegramRegisteredTransportAttempt(route, {
+      return selectTelegramRegisteredTransportAttempt(entry, route, {
         registry, readyRecipients, protocol, journalBindingKey, messageOwnership,
         forward: { ...forward, async forwardMessage(input) {
           const result = await forward.forwardMessage(input);

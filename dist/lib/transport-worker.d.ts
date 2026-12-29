@@ -283,10 +283,7 @@ export declare function captureTelegramSharedHostRecipient(input: {
     socketPath: string;
     current: () => boolean;
 } | undefined;
-/** The registered IPC attempt is independent of whether settlement owns the source or only reconciles it. */
-export declare function selectTelegramRegisteredTransportAttempt(route: Exclude<ReturnType<typeof selectTelegramRegisteredTransportRoute>, undefined | {
-    kind: "retired";
-}>, deps: {
+interface RegisteredTransportDeps {
     registry: ReturnType<typeof createTelegramBusFollowerRegistry>;
     readyRecipients: ReadonlyMap<string, string>;
     protocol: TelegramBusProtocolIdentity;
@@ -298,7 +295,11 @@ export declare function selectTelegramRegisteredTransportAttempt(route: Exclude<
     readAdmittedMessage?: (id: number) => TelegramUpdateJournalEntry | undefined;
     readonly pairingNoticeSource?: string;
     notifyPairing?: (chatId: number, messageId: number, assertAuthority: () => void) => Promise<void>;
-}): TelegramTransportAttempt | undefined;
+}
+/** The registered IPC attempt is independent of whether settlement owns the source or only reconciles it. */
+export declare function selectTelegramRegisteredTransportAttempt(entry: TelegramUpdateJournalEntry, route: Exclude<ReturnType<typeof selectTelegramRegisteredTransportRoute>, undefined | {
+    kind: "retired";
+}>, deps: RegisteredTransportDeps): TelegramTransportAttempt | undefined;
 export declare function createTelegramTransportDrain(deps: {
     current: () => boolean;
     read: () => readonly TelegramUpdateJournalEntry[];

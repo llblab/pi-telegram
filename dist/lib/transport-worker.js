@@ -732,7 +732,7 @@ function matchesAdmittedMessage(row, expected, client, binding, message) {
         isDeepStrictEqual(proof.executionUpdate, JSON.parse(JSON.stringify({ update_id: expected.updateId, message })));
 }
 /** The registered IPC attempt is independent of whether settlement owns the source or only reconciles it. */
-export function selectTelegramRegisteredTransportAttempt(route, deps) {
+export function selectTelegramRegisteredTransportAttempt(entry, route, deps) {
     const { registry, readyRecipients, forward, messageOwnership } = deps;
     const follower = registry.getByTarget(route.target);
     if (!follower?.registrationIncarnation || readyRecipients.get(follower.instanceId) !== follower.registrationIncarnation)
@@ -769,7 +769,9 @@ export function selectTelegramRegisteredTransportAttempt(route, deps) {
                 if (!admitted && route.kind === "message" && deps.readAdmittedMessage) {
                     const row = deps.readAdmittedMessage(expected.updateId);
                     assertAuthority();
-                    admitted = matchesAdmittedMessage(row, expected, follower, ownership.recipientBindingKey, carrier(route.message));
+                    // Retry metadata belongs to the exact forwarding CAS, not to the
+                    // immutable input. Queue acquisition can already have removed it.
+                    admitted = matchesAdmittedMessage(row, createTelegramUpdateJournalInputSourceDigest(entry), follower, ownership.recipientBindingKey, carrier(route.message));
                 }
                 if (admitted)
                     messageOwnership.recordRouted({ chatId: route.target.chatId, messageId: route.message.message_id,
@@ -2276,7 +2278,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     async send() { return () => topicTargetStore.isRetiredWorkspaceTarget(route.target); },
                 };
             }
-            return selectTelegramRegisteredTransportAttempt(route, registeredTransport);
+            return selectTelegramRegisteredTransportAttempt(entry, route, registeredTransport);
         },
     });
     const recordFollowerMessageOwnership = record => {

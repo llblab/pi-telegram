@@ -861,21 +861,24 @@ function matchesAdmittedMessage(
     isDeepStrictEqual(proof.executionUpdate, JSON.parse(JSON.stringify({ update_id: expected.updateId, message })));
 }
 
+interface RegisteredTransportDeps {
+  registry: ReturnType<typeof createTelegramBusFollowerRegistry>;
+  readyRecipients: ReadonlyMap<string, string>;
+  protocol: TelegramBusProtocolIdentity;
+  journalBindingKey: string;
+  forward: ReturnType<typeof createTelegramBusForeignOwnedUpdateForwarder<undefined, TelegramMessageReactionUpdated,
+    TelegramCallbackQuery, TelegramUpdateMessage & { pi_telegram_source_update_id: number }>>;
+  messageOwnership: Pick<ReturnType<typeof createTelegramBusMessageOwnershipRuntime>, "recordRouted">;
+  readAdmittedMessage?: (id: number) => TelegramUpdateJournalEntry | undefined;
+  readonly pairingNoticeSource?: string;
+  notifyPairing?: (chatId: number, messageId: number, assertAuthority: () => void) => Promise<void>;
+}
+
 /** The registered IPC attempt is independent of whether settlement owns the source or only reconciles it. */
 export function selectTelegramRegisteredTransportAttempt(
+  entry: TelegramUpdateJournalEntry,
   route: Exclude<ReturnType<typeof selectTelegramRegisteredTransportRoute>, undefined | { kind: "retired" }>,
-  deps: {
-    registry: ReturnType<typeof createTelegramBusFollowerRegistry>;
-    readyRecipients: ReadonlyMap<string, string>;
-    protocol: TelegramBusProtocolIdentity;
-    journalBindingKey: string;
-    forward: ReturnType<typeof createTelegramBusForeignOwnedUpdateForwarder<undefined, TelegramMessageReactionUpdated,
-      TelegramCallbackQuery, TelegramUpdateMessage & { pi_telegram_source_update_id: number }>>;
-    messageOwnership: Pick<ReturnType<typeof createTelegramBusMessageOwnershipRuntime>, "recordRouted">;
-    readAdmittedMessage?: (id: number) => TelegramUpdateJournalEntry | undefined;
-    readonly pairingNoticeSource?: string;
-    notifyPairing?: (chatId: number, messageId: number, assertAuthority: () => void) => Promise<void>;
-  },
+  deps: RegisteredTransportDeps,
 ): TelegramTransportAttempt | undefined {
   const { registry, readyRecipients, forward, messageOwnership } = deps;
   const follower = registry.getByTarget(route.target);
@@ -912,7 +915,10 @@ export function selectTelegramRegisteredTransportAttempt(
         if (!admitted && route.kind === "message" && deps.readAdmittedMessage) {
           const row = deps.readAdmittedMessage(expected.updateId);
           assertAuthority();
-          admitted = matchesAdmittedMessage(row, expected, follower, ownership.recipientBindingKey, carrier(route.message));
+          // Retry metadata belongs to the exact forwarding CAS, not to the
+          // immutable input. Queue acquisition can already have removed it.
+          admitted = matchesAdmittedMessage(row, createTelegramUpdateJournalInputSourceDigest(entry),
+            follower, ownership.recipientBindingKey, carrier(route.message));
         }
         if (admitted) messageOwnership.recordRouted({ chatId: route.target.chatId, messageId: route.message.message_id!,
           target: route.target, instanceId: ownership.instanceId });
@@ -1739,7 +1745,7 @@ export async function runTelegramTransportWorker(
       },
     };
   };
-  const registeredTransport: Parameters<typeof selectTelegramRegisteredTransportAttempt>[1] = {
+  const registeredTransport: RegisteredTransportDeps = {
     registry, readyRecipients, forward, messageOwnership, protocol: bus.protocolIdentity, journalBindingKey: source.recoveryKey,
     readAdmittedMessage: unified ? id => readRoutingSources([id])[0] : undefined,
     get pairingNoticeSource() { return pairingNoticeSource; },
@@ -2280,7 +2286,7 @@ export async function runTelegramTransportWorker(
           async send() { return () => topicTargetStore.isRetiredWorkspaceTarget(route.target); },
         };
       }
-      return selectTelegramRegisteredTransportAttempt(route, registeredTransport);
+      return selectTelegramRegisteredTransportAttempt(entry, route, registeredTransport);
     },
   });
   const recordFollowerMessageOwnership: typeof messageOwnership.recordFollower = record => {

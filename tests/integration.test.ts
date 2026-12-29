@@ -11871,7 +11871,7 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
 }, 30000);
 
 /** Real elected host in a different process. Only its Worker may use the shared synthetic HTTP endpoint. */
-function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-takeover" | "classic-takeover-lost-ack" | "unified" | "restore-gap", profile = "default") {
+function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-stall-lost-ack" | "classic-takeover" | "classic-takeover-lost-ack" | "unified" | "restore-gap", profile = "default") {
   const sessionId = "independent-host";
   const host = runNodeEval(`
     import assert from "node:assert/strict";
@@ -11892,7 +11892,8 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
     const takeover = ${mode === "classic-takeover" || mode === "classic-takeover-lost-ack"};
     const dropClassicAck = ${mode === "classic-takeover-lost-ack"};
     let droppedClassicAck = false;
-    const classic = takeover || ${mode === "classic-stall"}, prompts = [], receipts = [], executions = [];
+    const loseStallReceipts = ${mode === "classic-stall-lost-ack"};
+    const classic = takeover || loseStallReceipts || ${mode === "classic-stall"}, prompts = [], receipts = [], executions = [];
     let idle = !classic;
     const { pi, handlers, commands, tools } = (${createRuntimePiHarness.toString()})({ sendUserMessage(content) {
       if (!classic || !idle) process.exit(2);
@@ -11918,7 +11919,13 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
             writeFileSync(join(dir, "host-dropped-ack"), JSON.stringify({ deliveryId: packet.result.deliveryId }));
             return true;
           }
-          if (packet.kind === "bus.ack" && packet.ok && packet.result?.deliveryId) receipts.push(packet.result);
+          if (packet.kind === "bus.ack" && packet.ok && packet.result?.deliveryId) {
+            receipts.push(packet.result);
+            if (loseStallReceipts && packet.result.sourceUpdateId === 102) {
+              this.destroy();
+              return true;
+            }
+          }
         }
         return Reflect.apply(write, this, args);
       };
@@ -11929,7 +11936,7 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
     const send = text => tools.get("telegram_message").execute("check", { chat_id: 77, text });
     if (takeover) await send("incumbent-before");
     writeFileSync(join(dir, "host-ready"), String(process.pid));
-    if (${mode === "stall" || mode === "classic-stall"}) {
+    if (loseStallReceipts || ${mode === "stall" || mode === "classic-stall"}) {
       const sleeper = new Int32Array(new SharedArrayBuffer(4));
       const start = process.hrtime.bigint();
       const result = Atomics.wait(sleeper, 0, 0, 2400);
@@ -20681,15 +20688,19 @@ function assertClassicReceipt(row: Journal.TelegramUpdateJournalEntry | undefine
 }
 
 for (const artifact of ["source", "compiled"] as const)
-test(`Classic Worker retains the DM original during a synchronous host stall and dispatches once on resume (${artifact})`, async t => {
+for (const lost of [false, true])
+test(lost ? `Classic Worker honors Skip received during a host stall despite lost retry ACKs (${artifact})`
+  : `Classic Worker retains the DM original during a synchronous host stall and dispatches once on resume (${artifact})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:stall", botId = 123, botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId });
   const batch = Promise.withResolvers<Response>();
-  const { offsets, polls, topicCalls, restore } = installWorkerPeerPolling(botId, { 1: batch.promise }, "classic");
+  const reaction = Promise.withResolvers<Response>(), fresh = Promise.withResolvers<Response>();
+  const { offsets, polls, topicCalls, restore } = installWorkerPeerPolling(botId,
+    lost ? { 1: batch.promise, 2: reaction.promise, 3: fresh.promise } : { 1: batch.promise }, "classic");
   const election = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
   let host: ReturnType<typeof startIndependentWorkerHost> | undefined;
   const shutdown = async () => {
-    batch.resolve(createRuntimeTelegramApiResponse([]));
+    for (const pending of [batch, reaction, fresh]) pending.resolve(createRuntimeTelegramApiResponse([]));
     try { await host?.stop(); } finally { restore(); await config.restore(); }
   };
   let stopping: Promise<void> | undefined;
@@ -20697,7 +20708,7 @@ test(`Classic Worker retains the DM original during a synchronous host stall and
   t.after(() => teardown().catch(() => t.diagnostic("Classic stall fixture shutdown failed")));
   try {
     await config.write({ botToken, botId, allowedUserId: 77, lastUpdateId: 101 });
-    host = startIndependentWorkerHost(t, dir, artifact, 15000, "classic-stall");
+    host = startIndependentWorkerHost(t, dir, artifact, 15000, lost ? "classic-stall-lost-ack" : "classic-stall");
     await host.ready();
     const elected = election()!;
     const owner = JSON.parse(await readFile(join(dir, "host-registration"), "utf8"));
@@ -20723,8 +20734,21 @@ test(`Classic Worker retains the DM original during a synchronous host stall and
     assert.deepEqual(retry.entries.map(row => [row.state, row.failure?.attemptCount, row.update, row.inputClaim]),
       [["retry-wait", 1, original, undefined]]);
     assert.equal(fs.existsSync(inbox), false);
+    if (lost) {
+      const skip = { update_id: 103, message_reaction: { chat: original.message.chat, user: original.message.from,
+        message_id: original.message.message_id, date: Math.floor(Date.now() / 1000),
+        old_reaction: [], new_reaction: [{ type: "emoji", emoji: "👎" }] } };
+      reaction.resolve(createRuntimeTelegramApiResponse([skip]));
+      await waitForRuntimeState(t, "Skip journaled during stall", () => offsets.length >= 3);
+      const held = readSource();
+      assert.deepEqual(held.entries.map(row => [row.update, row.state, row.inputClaim]),
+        [[original, "retry-wait", undefined], [skip, "pending", undefined]]);
+    }
     const observed = process.hrtime.bigint();
-    await waitForRuntimeState(t, "Classic original queued after resume", () => readSource().entries[0]?.state === "queued");
+    await waitForRuntimeState(t, "Classic original queued after resume and reaction settled", () => {
+      const rows = readSource().entries;
+      return rows.length === 1 && rows[0]?.state === "queued";
+    });
     const queued = readSource();
     assert.equal(queued.entries.length, 1);
     assertClassicReceipt(queued.entries[0], elected.instanceId, owner.profileKey, original);
@@ -20732,11 +20756,19 @@ test(`Classic Worker retains the DM original during a synchronous host stall and
     assert.equal(fs.existsSync(inbox), false);
     assert.deepEqual(readWorkerWorkspaceBindings(dir), []);
     assert.ok(Locks.isSameTelegramLockOwner(elected, election()));
+    const next = { update_id: 104, message: { ...original.message, message_id: 504, text: "after stall" } };
+    if (lost) {
+      fresh.resolve(createRuntimeTelegramApiResponse([next]));
+      await waitForRuntimeState(t, "independent prompt behind skipped receipt", () => readSource().entries[1]?.state === "queued");
+      const rows = readSource().entries;
+      assert.deepEqual(rows[0], queued.entries[0]);
+      assertClassicReceipt(rows[1], elected.instanceId, owner.profileKey, next);
+    }
     await writeFile(join(dir, "dispatch-host"), "go");
     await waitForRuntimeState(t, "Classic dispatch", () => fs.existsSync(join(dir, "host-dispatched")));
     const spent = readSource();
     assert.ok((spent.revision ?? 0) > (queued.revision ?? 0));
-    assert.deepEqual([spent.entries, spent.acceptedThroughUpdateId, spent.pollingBatch], [[], 102, snapshot.pollingBatch]);
+    assert.deepEqual([spent.entries, spent.acceptedThroughUpdateId, spent.pollingBatch], [[], lost ? 104 : 102, lost ? [Polling.pollingDigest(next)] : snapshot.pollingBatch]);
     await teardown();
     assert.deepEqual(readSource(), spent, "Shutdown must not spend or readmit the original a second time");
     assert.equal(fs.existsSync(inbox), false);
@@ -20744,12 +20776,16 @@ test(`Classic Worker retains the DM original during a synchronous host stall and
     assert.ok(start <= sent && observed < end, "The sole recipient is still blocked when the polling cursor advances");
     const { prompts, receipts, executions } = JSON.parse(await readFile(join(dir, "host-result"), "utf8"));
     // A buffered request and its retry can both receive the same receipt, never a second execution.
-    assert.deepEqual(executions, [102]);
-    const { deliveryId } = Bus.createTelegramBusFollowerDeliveryIdentity({ kind: "leader.forwardMessage", sourceUpdateId: 102, recipientBindingKey: owner.profileKey });
-    assert.ok(receipts.length > 0);
-    for (const receipt of receipts) assert.deepEqual(receipt, { deliveryId, sourceUpdateId: 102 });
-    assert.deepEqual(prompts, ["[telegram] during stall"]);
-    assert.deepEqual([offsets, topicCalls, polls], [[102, 103], [], { thread: 40, active: 0, peak: 1, closed: 1 }]);
+    assert.deepEqual(executions, lost ? [102, 103, 104] : [102]);
+    assert.deepEqual([...new Set(receipts.map((receipt: { sourceUpdateId: number }) => receipt.sourceUpdateId))], executions);
+    for (const receipt of receipts) {
+      const { sourceUpdateId } = receipt;
+      const { deliveryId } = Bus.createTelegramBusFollowerDeliveryIdentity({ kind: sourceUpdateId === 103 ? "leader.forwardReaction" : "leader.forwardMessage",
+        sourceUpdateId, recipientBindingKey: owner.profileKey });
+      assert.deepEqual(receipt, { deliveryId, sourceUpdateId });
+    }
+    assert.deepEqual(prompts, [lost ? "[telegram] after stall" : "[telegram] during stall"]);
+    assert.deepEqual([offsets, topicCalls, polls], [lost ? [102, 103, 104, 105] : [102, 103], [], { thread: 40, active: 0, peak: 1, closed: 1 }]);
   } finally { await teardown(); }
 }, 15000);
 
