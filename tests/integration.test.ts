@@ -11985,7 +11985,7 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
   const slot = peer ? "B" : "A";
   let host: ReturnType<typeof startIndependentWorkerHost> | undefined;
   const heldInbound = threaded || settlement === "public-reload-inbound";
-  const heldPublication = peer || settlement === "public-reload-held", reloadCase = settlement.startsWith("public-reload");
+  const heldPublication = threaded || settlement === "public-reload-held", reloadCase = settlement.startsWith("public-reload");
   const thread = threaded ? { message_thread_id: 42 } : {};
   const successorReplies: unknown[] = [];
   const observerTimeout = settlement.endsWith("observer-timeout");
@@ -12106,6 +12106,7 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
         questionReturned++;
       }
       if (heldPublication && JSON.stringify(body).includes("Fresh SDK after reload")) {
+        assert.deepEqual([body.chat_id, body.message_thread_id], [77, thread.message_thread_id]);
         freshQuestionCallback = sdkCallback; freshQuestionMessageId = id;
       }
       if (heldPublication && JSON.stringify(body).includes("Early SDK tap")) {
@@ -12396,10 +12397,11 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
       assert.deepEqual(reloadEvents, ["start:1:startup", "command-enter:1", "shutdown-enter:1:reload", "shutdown-return:1", "start:2:reload", "command-return:1"]);
       assert.equal(beforeReload?.filter(row => row.queueOwner !== undefined).length, 3, "Sources held actual durable queued ownership");
       assert.equal(registrations.length, 2, "Reload must not require a second connect command");
+      let retainedCallbacks: ReturnType<typeof inspectJournal> = [];
       if (heldPublication && !peer) {
         assert.equal(questionReturned, 0);
         assert.equal(oldRequest?.aborted, true, "The old Worker closed its request while the remote effect remained uncertain");
-        const fresh = await Delivery.openTelegramConfirm({ owner: "@test/sdk-reload", scope: { kind: "target", target: { chatId: 77 } },
+        const fresh = await Delivery.openTelegramConfirm({ owner: "@test/sdk-reload", scope: { kind: "target", target: binding?.target ?? { chatId: 77 } },
           question: "Fresh SDK after reload", confirmLabel: "Proceed", cancelLabel: "Cancel", signal: t.signal });
         assert.ok(fresh.ok, JSON.stringify(fresh));
         let freshSettled = false;
@@ -12409,17 +12411,25 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
         releaseQuestion();
         // Native HTTP return is observable here; it is not a certificate for every publisher/file writer.
         await waitForCondition(() => questionReturned === 1);
-        incoming({ update_id: 5, callback_query: { id: "sdk-reload-old", from: { id: 77, is_bot: false }, data: oldQuestionCallback,
-          message: { message_id: oldQuestionMessageId, chat: { id: 77, type: "private" } } } });
-        await waitForCondition(() => sdkCallbackAnswers.has("sdk-reload-old"));
+        const stale = { update_id: threaded ? 6 : 5, callback_query: { id: "sdk-reload-old", from: { id: 77, is_bot: false }, data: oldQuestionCallback,
+          message: { ...thread, message_id: oldQuestionMessageId, chat: { id: 77, type: "private" } } } };
+        incoming(stale);
+        if (threaded) {
+          // A matching Thread cannot replace the old Worker's missing publication receipt.
+          await waitForRuntimeState(t, "unowned old Thread callback", () => inspectJournal(pollingPath).some(row => row.updateId === stale.update_id));
+          retainedCallbacks = inspectJournal(pollingPath);
+          assert.deepEqual(retainedCallbacks.map(row => [row.update, row.state]), [[stale, "pending"]]);
+        } else await waitForCondition(() => sdkCallbackAnswers.has("sdk-reload-old"));
         assert.equal(freshSettled, false, "Late old publication/callback cannot answer the successor's fresh question");
         assert.equal(questionResult?.ok, false);
         assert.equal(oldQuestionEdits, 0, "The old publisher cannot acquire the successor transport for late cleanup");
-        incoming({ update_id: 6, callback_query: { id: "sdk-reload-fresh", from: { id: 77, is_bot: false }, data: freshQuestionCallback,
-          message: { message_id: freshQuestionMessageId, chat: { id: 77, type: "private" } } } });
+        incoming({ update_id: stale.update_id + 1, callback_query: { id: "sdk-reload-fresh", from: { id: 77, is_bot: false }, data: freshQuestionCallback,
+          message: { ...thread, message_id: freshQuestionMessageId, chat: { id: 77, type: "private" } } } });
         assert.deepEqual(await fresh.handle.result, { status: "confirmed" });
         await waitForCondition(() => sdkCallbackAnswers.has("sdk-reload-fresh"));
         assert.equal(questionIssued, 1, "The old physical request is never reissued");
+      }
+      if (heldPublication && !threaded) {
         const early = Delivery.openTelegramConfirm({ owner: "@test/sdk-reload", scope: { kind: "target", target: { chatId: 77 } },
           question: "Early SDK tap", confirmLabel: "Proceed", cancelLabel: "Cancel", signal: t.signal });
         await waitForCondition(() => sdkCallbackAnswers.has("sdk-reload-early") ||
@@ -12435,7 +12445,7 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
       assert.equal(dispatches.length, 1, "Reload must not replay disposed queued inputs through the new Root");
       assert.equal(registrations.length, 2);
       assert.deepEqual(inspectOriginalQueue(), []);
-      assert.deepEqual(inspectJournal(owner.journalPath), []);
+      assert.deepEqual(inspectJournal(owner.journalPath), retainedCallbacks);
       if (heldPublication) assert.deepEqual([questionIssued, questionReturned, oldQuestionEdits], [1, 1, 0], "Late old I/O cannot reissue or acquire cleanup authority");
       for (const text of ["queued fixture A", "queued fixture B", "button fixture"]) assert.equal(session.sessionManager.getEntries().filter(entry =>
         entry.type === "message" && entry.message.role === "user" && JSON.stringify(entry.message.content).includes(text)).length, 0, "Disposed work never entered Pi's conversation");
@@ -12444,7 +12454,7 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
         assert.deepEqual(next.target, binding.target);
         assert.equal(readWorkerWorkspaceBindings(dir).length, peer ? 2 : 1);
         assert.deepEqual(readWorkerQueueOwner(dir, binding.sessionId), { ...binding, instanceId: next.instanceId });
-        incoming({ update_id: 6, message: { ...thread, message_id: 16, chat: { id: 77, type: "private" },
+        incoming({ update_id: peer ? 6 : 8, message: { ...thread, message_id: 16, chat: { id: 77, type: "private" },
           from: { id: 77, is_bot: false }, text: "after reload" } });
         await waitForRuntimeState(t, "successor reply in the retained Thread", () => successorReplies.length > 0);
         await session.waitForIdle();
@@ -12455,7 +12465,8 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
         if (peer) assert.equal(methods.filter(method => method === "getMe").length, 1);
         assert.ok(!methods.includes("deleteForumTopic"));
         await waitForRuntimeState(t, "successor settlement in both original journals", () =>
-          inspectOriginalQueue().length === 0 && inspectJournal(pollingPath).length === 0);
+          inspectOriginalQueue().length === 0 && isDeepStrictEqual(inspectJournal(pollingPath), retainedCallbacks));
+        assert.equal(sdkCallbackAnswers.has("sdk-reload-old"), false);
       }
       assert.equal(toolAborts, 0, "The tool actually finishes before the public reload command");
       assert.deepEqual(errors, []);
