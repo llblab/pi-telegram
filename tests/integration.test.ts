@@ -20641,7 +20641,8 @@ function createBusyWorkerPeer(t: TestContext, dir: string, artifact: "source" | 
   return { launchPeer, checkpoint, release, stopPeer };
 }
 
-function installWorkerPeerPolling(botId: number, batches: Record<number, Promise<Response>> = {}, mode: "threaded" | "classic" = "threaded", downloads?: string[]) {
+function installWorkerPeerPolling(botId: number, batches: Record<number, Promise<Response>> = {}, mode: "threaded" | "classic" = "threaded",
+  downloads?: string[], retryBody?: () => Response | Promise<Response>) {
   const offsets: unknown[] = [], topicCalls: string[] = [], sends: string[] = [];
   const polls = { thread: 40, active: 0, peak: 0, closed: 0 };
   const restore = setTestFetch(async (input, init) => {
@@ -20655,6 +20656,7 @@ function installWorkerPeerPolling(botId: number, batches: Record<number, Promise
         return Response.json({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }, { status: 400 });
       return ok({ file_path: body?.file_id });
     }
+    if (retryBody && method === "retry.txt") return retryBody();
     if (downloads && (method === "one.txt" || method === "two.txt")) return new Response(method);
     if (method === "createForumTopic") return ok({ message_thread_id: ++polls.thread });
     if (method === "sendMessage" || method === "sendRichMessage") {
@@ -20794,6 +20796,75 @@ test(lost ? `Classic Worker honors Skip received during a host stall despite los
     assert.deepEqual(prompts, [lost ? "[telegram] after stall" : "[telegram] during stall"]);
     assert.deepEqual([offsets, topicCalls, polls], [lost ? [102, 103, 104, 105] : [102, 103], [], { thread: 40, active: 0, peak: 1, closed: 1 }]);
   } finally { await teardown(); }
+}, 15000);
+
+for (const artifact of ["source", "compiled"] as const)
+for (const outcome of ["recovered", "exhausted"] as const)
+test(`Classic DM progresses during durable file HTTP retries (${artifact}/${outcome})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const bot = { botToken: "123:retry-dm", botId: 123 }, sessionId = "retry-dm";
+  const chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
+  const file = { update_id: 102, message: { chat, from, message_id: 502, caption: "review",
+    document: { file_id: "retry.txt", file_name: "retry.txt", file_unique_id: "retry" } } };
+  const next = { update_id: 103, message: { chat, from, message_id: 503, text: "independent" } };
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir),
+    Journal.createTelegramUpdateJournalBotIdentity(bot));
+  const later = Promise.withResolvers<Response>(), last = Promise.withResolvers<Response>();
+  const downloads: string[] = [], prompts: string[] = [];
+  let attempts = 0;
+  const { offsets, topicCalls, restore } = installWorkerPeerPolling(bot.botId, {
+    1: Promise.resolve(createRuntimeTelegramApiResponse([file])), 2: later.promise,
+  }, "classic", downloads, () => ++attempts === 3 ? last.promise : new Response(null, { status: 503 }));
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) {
+    prompts.push(getRuntimeHarnessMessageText(content));
+  } });
+  const ctx = createRuntimeExtensionContext({ cwd: join(dir, sessionId), sessionManager: { getSessionId: () => sessionId } });
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  try {
+    await config.write({ ...bot, allowedUserId: 77, lastUpdateId: 101 });
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    const instance = Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport)?.instanceId;
+    assert.ok(instance);
+    const acquisitions = new Set<string>();
+    for (const [i, failure] of ["file-http:first", "file-http:repeated"].entries()) {
+      await waitForRuntimeState(t, failure, () => read().entries[0]?.failure?.attemptCount === i + 1);
+      const row = read().entries[0]!;
+      assert.deepEqual([row.update, row.state, row.inputClaim?.phase, row.inputClaim?.owner.instanceId,
+        row.failure?.failureClass, row.nextRetryAtMs! - row.failure!.failedAtMs, row.queueReceiptId],
+        [file, "retry-wait", "running", instance, failure, 1000 * (i + 1), undefined]);
+      acquisitions.add(row.inputClaim!.owner.acquisitionId);
+      if (!i) later.resolve(createRuntimeTelegramApiResponse([next]));
+    }
+    assert.equal(acquisitions.size, 2);
+    await waitForRuntimeState(t, "independent submission before file completion", () => prompts.length > 0);
+    assert.deepEqual(prompts, ["[telegram] independent"]);
+    await handlers.get("agent_start")!({}, ctx);
+    await waitForRuntimeState(t, "third file body request", () => attempts === 3);
+    const held = read();
+    assert.deepEqual([held.acceptedThroughUpdateId, held.entries.map(row => row.update)], [103, [file]]);
+    ctx.isIdle = () => false;
+    last.resolve(outcome === "recovered" ? new Response("contents") : new Response(null, { status: 503 }));
+    await waitForRuntimeState(t, "file receipt after third attempt", () => read().entries[0]?.state === "queued");
+    assertClassicReceipt(read().entries[0], instance, held.entries[0]!.inputClaim!.recipientBindingKey, file);
+    ctx.isIdle = () => true;
+    await handlers.get("agent_end")!({ messages: [] }, ctx);
+    await handlers.get("agent_settled")!({ aborted: false }, ctx);
+    await waitForRuntimeState(t, "file submission after independent turn", () => prompts.length > 1);
+    assert.equal(prompts.length, 2);
+    if (outcome === "exhausted") assert.equal(prompts[1], "[telegram] review\n\n[attachments]\n- retry.txt (download failed)");
+    else assert.match(prompts[1]!, /^\[telegram\] review\n\n\[attachments\][\s\S]*retry\.txt$/);
+    assert.deepEqual([attempts, downloads, offsets, topicCalls, read().entries],
+      [3, ["retry.txt", "retry.txt", "retry.txt"], [102, 103, 104], [], []]);
+  } finally {
+    later.resolve(createRuntimeTelegramApiResponse([]));
+    last.resolve(new Response(null, { status: 503 }));
+    try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
