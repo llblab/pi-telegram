@@ -22956,6 +22956,19 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         // the dead PID nor a late remote success proves the publisher settled that lease.
         assert.ok(leases().some(lease => lease.operationKind === "api.sendMessage" &&
           lease.owner.processId === held!.inputClaim!.owner.processId));
+        // A surviving peer's unrelated ledger transaction must not erase the
+        // unresolved HTTP effect before the connection guard can observe it.
+        const admission = artifact === "source" ? WorkspaceAdmission : await import("../dist/lib/workspace-admission.js");
+        const peerLedger = admission.createTelegramWorkspaceAdmissionLedger({
+          path: Paths.resolveTelegramStatePath(dir), stateProfile: "default",
+          profileKey: admission.createTelegramWorkspaceAdmissionProfileKey({ botToken: "123:test" }),
+          owner: { processId: process.pid, processBirthId: ProcessIdentity.getTelegramProcessBirthIdentity(process.pid, "dialog-peer") },
+        });
+        const pending = leases().filter(lease => lease.operationKind === "api.sendMessage");
+        const unrelated = peerLedger.acquireActiveTurn({ chatId: 77, threadId: 53 });
+        assert.equal(unrelated.kind, "acquired");
+        await unrelated.release();
+        assert.deepEqual(leases().filter(lease => lease.operationKind === "api.sendMessage"), pending);
         const state = await readFile(Paths.resolveTelegramStatePath(dir));
         afterHostExit = true;
         const notices: string[] = [];

@@ -22,6 +22,7 @@ import test from "node:test";
 import { createTelegramLockRuntime, readTelegramRuntimeState, mutateTelegramRuntimeStateSection, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError } from "../lib/locks.ts";
 import { getTelegramProcessBirthIdentity } from "../lib/process-identity.ts";
 import {
+  assertTelegramConnectionAdmission,
   createTelegramWorkspaceAdmissionLedger,
   createTelegramWorkspaceAdmissionProfileKey,
   createTelegramWorkspaceAdmissionRuntimeBinding,
@@ -1929,7 +1930,7 @@ test("Cross-process admission and retirement contenders serialize without overla
   }
 });
 
-test("A crashed process admission is reclaimed only after process-birth death proof", async () => {
+test("A stopped process loses local turn protection but another writer cannot settle its Bot API request", async () => {
   const temp = createTempPath();
   try {
     const moduleUrl = new URL("../lib/workspace-admission.ts", import.meta.url).href;
@@ -1938,8 +1939,10 @@ test("A crashed process admission is reclaimed only after process-birth death pr
       import { createTelegramWorkspaceAdmissionLedger } from ${JSON.stringify(moduleUrl)};
       import { getTelegramProcessBirthIdentity } from ${JSON.stringify(processIdentityUrl)};
       const owner = { processId: process.pid, processBirthId: getTelegramProcessBirthIdentity(process.pid, Date.now()) };
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: process.env.LEDGER_PATH, profileKey: ${JSON.stringify(profileKey)}, owner });
-      const result = ledger.acquireAdmission({ operationId: "crashed-admission", operationKind: "api.sendMessage", scope: { kind: "target", target: ${JSON.stringify(target)} } });
+      const ledger = createTelegramWorkspaceAdmissionLedger({ path: process.env.LEDGER_PATH, stateProfile: "default", profileKey: ${JSON.stringify(rootProfileKey)}, owner });
+      const target = ${JSON.stringify(target)};
+      if (ledger.acquireActiveTurn(target).kind !== "acquired") throw new Error("turn refused");
+      const result = ledger.acquireAdmission({ operationId: "crashed-admission", operationKind: "api.sendMessage", scope: { kind: "target", target } });
       process.stdout.write(JSON.stringify(result));
     `;
     const child = await runNodeEval(source, { env: { LEDGER_PATH: temp.path } });
@@ -1951,10 +1954,22 @@ test("A crashed process admission is reclaimed only after process-birth death pr
       processBirthId: getTelegramProcessBirthIdentity(process.pid, Date.now()),
     };
     const recovered = createTelegramWorkspaceAdmissionLedger({
-      path: temp.path,
-      profileKey,
-      owner: currentOwner,
+      path: temp.path, stateProfile: "default", profileKey: rootProfileKey, owner: currentOwner,
     });
+    const [turn, send] = recovered.read().leases;
+    assert.equal(turn?.operationKind, "turn.active");
+    assert.equal(send?.operationKind, "api.sendMessage");
+    const before = readFileSync(temp.path);
+    const connect = () => assertTelegramConnectionAdmission(readTelegramRuntimeState(temp.path).profiles, { selected: "default" });
+    assert.throws(connect, /unresolved admission/);
+    assert.equal(recovered.hasActiveTurn(target), false);
+    assert.deepEqual(readFileSync(temp.path), before);
+    const other = recovered.acquireActiveTurn({ ...target, threadId: target.threadId + 1 });
+    assert.equal(other.kind, "acquired");
+    await other.release();
+    assert.deepEqual(recovered.read().leases, [send]);
+    assert.throws(connect, /unresolved admission/);
+    assert.throws(() => recovered.releaseAdmission(send!), /lease owner authority/);
     const result = recovered.acquireRetirementFence({
       operationId: "post-crash-fence",
       retirementIntentId: "post-crash-intent",
@@ -1964,8 +1979,8 @@ test("A crashed process admission is reclaimed only after process-birth death pr
       leaderEpoch: 1,
       retirementRequestedAtMs: 1,
     });
-    assert.equal(result.kind, "acquired");
-    assert.equal(recovered.read().leases.length, 0);
+    assert.equal(result.kind, "blocked");
+    assert.deepEqual(recovered.read().leases, [send]);
   } finally {
     rmSync(temp.dir, { recursive: true, force: true });
   }
