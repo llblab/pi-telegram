@@ -20822,7 +20822,9 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-test(`Classic Worker cancels and completes /new once in the same DM (${artifact})`, async t => {
+for (const lost of [false, true])
+test(lost ? `Classic Worker loses /new acknowledgements after publication, cancellation and claim (${artifact})`
+  : `Classic Worker cancels and completes /new once in the same DM (${artifact})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:replacement", botId = 123, chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
   let ctx = createRuntimeExtensionContext(), poll: ((response: Response) => void) | undefined;
@@ -20900,17 +20902,44 @@ test(`Classic Worker cancels and completes /new once in the same DM (${artifact}
       assert.equal(answers.get(key), expected);
     };
     const published: (Threads.TelegramSessionReplacementIntent | undefined)[] = [];
-    for (const [i, outcome] of (["button", "cancelled", "started"] as const).entries()) {
+    const requests: string[] = [], dropped: string[] = [];
+    if (lost) {
+      const { Socket } = await import("node:net"), write = Socket.prototype.write;
+      t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
+        const phase = typeof args[0] === "string" && args[0].match(/"kind":"follower\.(publish|cancel|settle)SessionReplacement"/)?.[1];
+        if (phase) {
+          const request = JSON.parse(String(args[0]));
+          requests.push(phase);
+          // Let the compensating cancellation through. Drop the SDK cancellation instead.
+          if (!dropped.includes(phase) && (phase !== "cancel" || requests.length > 2)) {
+            this.removeAllListeners("data");
+            let reply = "";
+            this.on("data", chunk => {
+              reply += chunk;
+              if (!reply.includes("\n")) return;
+              const ack = JSON.parse(reply);
+              if (ack.kind === "bus.ack" && ack.requestId === request.requestId && ack.ok && ack.result?.committed === true)
+                dropped.push(phase);
+              this.destroy(new Error("Fixture lost replacement acknowledgement."));
+            });
+          }
+        }
+        return Reflect.apply(write, this, args);
+      });
+    }
+    const outcomes = lost ? ["unconfirmed", "cancelled", "started"] as const : ["button", "cancelled", "started"] as const;
+    for (const [i, outcome] of outcomes.entries()) {
       await dm("/new");
       await waitForRuntimeState(t, "Classic confirmation " + i, () => dialogs.length > i);
       const dialog = dialogs[i]!;
       await tap(dialog.id, outcome === "button" ? dialog.no : dialog.yes);
       const sourceUpdateId = id;
-      if (i) await waitForRuntimeState(t, "Classic post-settlement gateway", () => gateway.length >= i);
+      const count = lost ? i + 1 : i;
+      if (count) await waitForRuntimeState(t, "Classic post-settlement gateway", () => gateway.length >= count);
       await tap(dialog.id, dialog.yes, "Confirmation expired");
-      assert.equal(gateway.length, i);
+      assert.equal(gateway.length, count);
       if (outcome !== "button") {
-        assert.deepEqual(atGateway[i - 1], [sourceUpdateId, 0]);
+        assert.deepEqual(atGateway[count - 1], [sourceUpdateId, 0]);
         const commandCtx = { ...ctx, async newSession() {
           published.push(intent());
           if (outcome === "cancelled") return { cancelled: true };
@@ -20919,22 +20948,29 @@ test(`Classic Worker cancels and completes /new once in the same DM (${artifact}
           await handlers.get("session_start")!({ type: "session_start", reason: "new" }, ctx);
           return { cancelled: false };
         } };
-        await command.handler(gateway[i - 1]!, commandCtx);
-        await command.handler(gateway[i - 1]!, commandCtx);
+        await command.handler(gateway[count - 1]!, commandCtx);
+        await command.handler(gateway[count - 1]!, commandCtx);
         assert.equal(published.length, i);
+      }
+      if (i) {
         const row = published[i - 1];
         assert.deepEqual([row?.continuity, row?.sourceSessionId, row?.sourceUpdateId, row?.target, row?.messageId, row?.slot, row?.threadName],
           ["classic-chat", sourceId, sourceUpdateId, { chatId: 77 }, dialog.id, undefined, undefined]);
         assert.ok(row?.sourceInstanceId);
       }
-      await waitForRuntimeState(t, "Classic result " + outcome, () => results.length > i);
+      if (lost && outcome === "started") await waitForRuntimeState(t, "lost successor claim", () => dropped.includes("settle"));
+      else await waitForRuntimeState(t, "Classic result " + outcome, () => results.length > i);
       assert.equal(intent(), undefined);
     }
     assert.notEqual(ctx.sessionManager.getSessionId(), sourceId);
     await dm("successor only");
     await waitForRuntimeState(t, "Classic successor prompt", () => prompts.length > 0);
     assert.deepEqual(prompts, ["[telegram] successor only"]);
-    assert.deepEqual(results, [["editMessageText", 77, "cancelled"], ["sendMessage", 77, "cancelled"], ["sendMessage", 77, "started"]]);
+    if (lost) {
+      assert.deepEqual(requests, ["publish", "cancel", "publish", "cancel", "publish", "settle"]);
+      assert.deepEqual(dropped, ["publish", "cancel", "settle"]);
+      assert.deepEqual(results, [["sendMessage", 77, "failed"], ["sendMessage", 77, "failed"]]);
+    } else assert.deepEqual(results, [["editMessageText", 77, "cancelled"], ["sendMessage", 77, "cancelled"], ["sendMessage", 77, "started"]]);
     assert.deepEqual(violations, []);
     assert.equal(intent(), undefined);
   } finally {

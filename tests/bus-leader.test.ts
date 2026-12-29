@@ -9866,7 +9866,7 @@ test("Bus leader runtime stops the local server if polling startup fails", async
   }
 });
 
-for (const phase of ["publish", "settle"] as const) {
+for (const phase of ["publish", "cancel", "settle"] as const) {
   test(`Follower replacement ${phase} preserves committed State across delayed acknowledgement`, async () => {
     for (const loss of ["none", "acquire", "release"] as const) {
       const dir = mkdtempSync(join(tmpdir(), "pt-replace-wait-"));
@@ -9890,15 +9890,16 @@ for (const phase of ["publish", "settle"] as const) {
       try {
         store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/peer", 0, "old")!, target, slot: "B", threadName: "Beacon", updatedAtMs: 1 });
         await store.persist(); await runtime.startPolling("ctx");
+        if (phase !== "publish") assert.ok(await store.commitSessionReplacementIntent(intent, () => true));
         if (phase === "settle") {
-          assert.ok(await store.commitSessionReplacementIntent(intent, () => true));
           assert.ok(store.claimWorkspaceIdentity("/peer", "next", "peer", { sessionId: "new", existingBindingOnly: true }));
           await store.persist();
         }
-        const live = registry.register(phase === "publish" ? follower : { ...follower, sessionId: "new" });
+        const live = registry.register(phase === "settle" ? { ...follower, sessionId: "new" } : follower);
         armed = true;
         const ack = await sendTelegramBusLocalEnvelope({ socketPath, envelope: {
-          kind: phase === "publish" ? "follower.publishSessionReplacement" : "follower.settleSessionReplacement",
+          kind: phase === "publish" ? "follower.publishSessionReplacement"
+            : phase === "cancel" ? "follower.cancelSessionReplacement" : "follower.settleSessionReplacement",
           requestId: phase, instanceId: live.instanceId, registrationGeneration: "peer:1", intent, sentAtMs: 1000,
         } });
         assert.ok(ack?.kind === "bus.ack"); assert.equal(ack.ok, loss === "none", JSON.stringify(ack));

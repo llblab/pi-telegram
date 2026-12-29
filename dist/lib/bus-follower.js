@@ -3156,32 +3156,44 @@ export function createTelegramBusFollowerRegistrationRuntime(deps) {
             const expectedLeaderSocketPath = activeLeaderSocketPath;
             const expectedRegistrationGeneration = activeRegistrationGeneration;
             const expectedAuthSecret = activeAuthSecret;
-            const requestId = deps.createRequestId();
-            const response = await sendTelegramBusOperation(expectedLeaderSocketPath, registrationTimeoutMs, {
-                kind: operation === "publish"
-                    ? "follower.publishSessionReplacement"
-                    : operation === "cancel" ? "follower.cancelSessionReplacement" : "follower.settleSessionReplacement",
-                requestId,
-                auth: expectedAuthSecret,
-                instanceId: deps.instanceId,
-                registrationGeneration: expectedRegistrationGeneration,
-                intent,
-                sentAtMs: getNowMs(),
-            });
-            if (response?.kind !== "bus.ack" ||
-                !response.ok ||
-                response.requestId !== requestId ||
-                !isRecord(response.result) ||
-                response.result.committed !== true) {
-                throw new Error(response?.kind === "bus.ack"
-                    ? (response.message ?? "Telegram session replacement was rejected.")
-                    : "Telegram session replacement was not acknowledged.");
+            const assertCurrent = () => {
+                if (!isLeaderSessionCurrent(expectedLeaderSocketPath, expectedRegistrationGeneration) ||
+                    activeAuthSecret !== expectedAuthSecret)
+                    throw new Error("Telegram session replacement registration changed.");
+            };
+            let issued = false;
+            const request = async (phase) => {
+                const requestId = deps.createRequestId();
+                const response = await sendTelegramBusOperation(expectedLeaderSocketPath, registrationTimeoutMs, {
+                    kind: phase === "publish" ? "follower.publishSessionReplacement"
+                        : phase === "cancel" ? "follower.cancelSessionReplacement" : "follower.settleSessionReplacement",
+                    requestId, auth: expectedAuthSecret, instanceId: deps.instanceId,
+                    registrationGeneration: expectedRegistrationGeneration, intent, sentAtMs: getNowMs(),
+                }, assertCurrent, () => { issued = true; });
+                assertCurrent();
+                if (response?.kind !== "bus.ack" || response.requestId !== requestId || !response.ok ||
+                    !isRecord(response.result) || response.result.committed !== true)
+                    throw new Error(response?.kind === "bus.ack"
+                        ? (response.message ?? "Telegram session replacement was rejected.")
+                        : "Telegram session replacement was not acknowledged.");
+                return true;
+            };
+            try {
+                return await request(operation);
             }
-            if (!isLeaderSessionCurrent(expectedLeaderSocketPath, expectedRegistrationGeneration) ||
-                activeAuthSecret !== expectedAuthSecret) {
-                throw new Error("Telegram session replacement completed for a stale follower registration.");
+            catch (error) {
+                // Publication can commit before the ACK is lost. Pi has not called newSession yet.
+                // Withdraw only this intent on the same connection; never repeat a claim or cancellation.
+                if (operation === "publish" && issued) {
+                    try {
+                        await request("cancel");
+                    }
+                    catch (withdrawal) {
+                        throw new AggregateError([error, withdrawal], "Telegram replacement publication and withdrawal are unconfirmed.");
+                    }
+                }
+                throw error;
             }
-            return true;
         },
         async disconnectFromLeader() {
             if (!activeLeaderSocketPath || !activeRegistrationGeneration) {
