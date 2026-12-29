@@ -86,6 +86,7 @@ import { createTelegramActivityPublicationRuntime } from "../lib/activity.ts";
 import { TelegramApiAuthorityError, TelegramApiCommitUnknownError, assertTelegramApiCallAuthority, createDefaultTelegramBridgeApiRuntime, createTelegramApiClient, createTelegramBridgeApiRuntime, type TelegramApiCallOptions } from "../lib/telegram-api.ts";
 import { createTelegramBusAwareApiRuntime, createTelegramSelectedMenuTextApi } from "../lib/bus-api.ts";
 import { withWorkspaceRestoreFixture } from "./fixtures/workspace.ts";
+import { historicalLiveLifecycle, historicalSelection } from "./fixtures/forwarding-source.ts";
 import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerTargetContextGetter, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerLiveRebindTarget, createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { createTelegramBusSelectedMenuDeliveryHandler, createTelegramBusLeaderEnvelopeHandler, createTelegramBusLeaderRuntime, createTelegramBusLeaderApiProxy } from "../lib/bus-leader.ts";
 import { createTelegramBusMessageOwnershipRuntime } from "../lib/ownership.ts";
@@ -3395,7 +3396,7 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
       const options = { path: `${w.path}.recipient.json`, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) }, journal = createTelegramUpdateJournalStore(options), key = createTelegramUpdateJournalBindingKey(options);
       let defaults = 0, prepares = 0, getters = 0, appends = 0, removals = 0, menus = 0, applications = 0, available = true, recipientAvailable = true, observingQuery = false;
       let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof f.ctx>>;
-      const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof f.ctx>({ resolveBinding: () => ({ runtimeKey: "status-peer", recoveryKey: key,
+      const lifecycle = historicalLiveLifecycle(f.ctx, { resolveBinding: () => ({ runtimeKey: "status-peer", recoveryKey: key,
         journal: { ...journal, appendBatch(updates) { appends++; return journal.appendBatch(updates); }, removeCompletedExact(...args: Parameters<typeof journal.removeCompletedExact>) {
           removals++; const result = journal.removeCompletedExact(...args); if (mode === "ack-lost" || mode === "ipc-ack-lost") throw new Error("ACK lost"); return result;
         } } }), createWorker(source) {
@@ -3820,10 +3821,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
           if (rootPlan) { const execute = rootPlan.execute; rootPlan.execute = async () => { completed++; return execute(); }; }
           return rootPlan;
         } };
-        const rootAdmission = { prepareLiveInput: worker.prepareLiveInput!, getJournalBindingKey: () => binding,
-          async appendLiveInput(updates: Parameters<typeof journal.appendBatch>[0], current: () => boolean) {
-            journal.appendBatch(updates, undefined, current);
-          } };
+        const rootAdmission = { prepareLiveInput: historicalSelection(worker, journal), getJournalBindingKey: () => binding };
         const peer = rootMode ? createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => rootAdmission, applyTarget: targetOwner!,
           getCommandOwner(input, ctx) {
             rootGetters++;

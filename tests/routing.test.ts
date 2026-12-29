@@ -58,7 +58,7 @@ import * as Routing from "../lib/routing.ts";
 import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { delayedWorkspaceAdmission, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
-import { forwardingSource } from "./fixtures/forwarding-source.ts";
+import { forwardingSource, historicalLiveLifecycle } from "./fixtures/forwarding-source.ts";
 import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector, waitForCondition } from "./fixtures/shared.ts";
 
 /** Advance only the unbound album's quiet period. The chooser takes a fresh, asynchronous
@@ -216,7 +216,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         cap !== (fault === "chooser-capability" ? Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET : selectedName === "start" ? Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY : Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES));
       const registration = createTelegramBusFollowerRegistrationState(); registration.setRegistered(true, f.request.binding.target, { slot: "A", generation, leaderProtocol: protocol });
       let worker!: Updates.TelegramUpdateWorkerRuntime<typeof ctx>;
-      const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({ resolveBinding: () => ({ runtimeKey: "status", recoveryKey: recipientKey,
+      const admission = historicalLiveLifecycle(ctx, { resolveBinding: () => ({ runtimeKey: "status", recoveryKey: recipientKey,
         journal: { ...targetJournal, appendBatch(batch) { appends++; return targetJournal.appendBatch(batch); }, removeCompletedExact(...args) {
           recipientRemovals++; const result = targetJournal.removeCompletedExact(...args);
           if (fault === "chooser-integrated-ack-lost") throw new Error("Native recipient ACK lost after CAS"); return result;
@@ -996,7 +996,7 @@ for (const role of ["leader", "follower"] as const) {
         const recipientJournal = Journal.createTelegramUpdateJournalStore({ path: recipientPath, profileName: "default", botIdentity });
         let recipientWorker!: Updates.TelegramUpdateWorkerRuntime<{ cwd: string }>;
         const ctx = { cwd: "/repo" };
-        const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({
+        const admission = historicalLiveLifecycle(ctx, {
           resolveBinding: () => ({ runtimeKey: "recipient", recoveryKey: recipientKey, journal: { ...recipientJournal,
             appendBatch(batch) { appends++; return recipientJournal.appendBatch(batch); } } }),
           createWorker(journal) { return recipientWorker = Updates.createTelegramUpdateWorkerRuntime({ journal,
@@ -4072,7 +4072,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
       if (guard === "dispatch") recipientRoute.bridgeRuntime.lifecycle.setDispatchPending(true);
       let recipientWorker!: Updates.TelegramUpdateWorkerRuntime<TestContext>;
       let appends = 0, setters = 0, donorRemovals = 0, dropped = false, callbackId = 200, requestId = 0, recipientExecutions = 0;
-      const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<TestContext>({
+      const admission = historicalLiveLifecycle(recipientCtx, {
         resolveBinding: () => ({ ...recipientBinding, journal: { ...recipientJournal,
           appendBatch(batch) { appends++; return recipientJournal.appendBatch(batch); } } }),
         createWorker(journal) { return recipientWorker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
@@ -15406,7 +15406,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
         getQueueOwnerIdentity: () => ({ instanceId: "leader", processId: process.pid, processBirthId: `${process.pid}:abort-donor`, sessionGeneration: 1 }),
         async defaultHandle(update, _context, execution) { await harness!.routeRuntime.handleUpdate(update as TestUpdate, ctx, execution); } });
       let worker!: Updates.TelegramUpdateWorkerRuntime<typeof ctx>, queuedHarness: ReturnType<typeof createRouteHarness> | undefined;
-      const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({ resolveBinding: () => ({ runtimeKey: "abort", recoveryKey: recipientKey,
+      const admission = historicalLiveLifecycle(ctx, { resolveBinding: () => ({ runtimeKey: "abort", recoveryKey: recipientKey,
         journal: { ...targetJournal, removeCompletedExact(...args) { recipientRemovals++; return targetJournal.removeCompletedExact(...args); },
           completeQueuedExact(...args) { recipientRemovals++; const result = targetJournal.completeQueuedExact(...args);
             if (fault === "queue-ack-lost") throw new Error("Queued native ACK lost"); return result; } } }), createWorker(journal) {

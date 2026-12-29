@@ -769,7 +769,6 @@ export interface TelegramLiveInputPreparation {
     prepareStatusConsumption?(input: TelegramLiveStatusConsumption): boolean;
     /** Native owner availability before recipient append; not admission or future target activation. */
     canPrepareStatusConsumption?(): boolean;
-    readonly sharedSource?: true;
     release(canRelease: (commit?: (journalBindingKey: string) => void) => boolean, target?: TelegramTarget & {
         threadId: number;
     }): boolean;
@@ -1225,7 +1224,6 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends Teleg
     onSessionStart: (ctx: TContext) => Promise<void>;
     onSessionShutdown: () => Promise<void>;
     onTransportChanged: (ctx?: TContext) => Promise<void>;
-    appendLiveInput: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<void>;
     capturePollingAppend: (isCurrent: () => boolean) => {
         current: () => boolean;
         assertBootstrap: (cursor: number | undefined) => void;
@@ -1320,7 +1318,7 @@ export declare function captureTelegramUpdateAdmissionAppend(deps: {
     recordRuntimeEvent?: TelegramUpdateAdmissionLifecycleRuntimeDeps<unknown>["recordRuntimeEvent"];
 }): {
     current: () => boolean;
-    append: (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend) => Promise<void>;
+    append: (updates: readonly TelegramUpdateJournalInput[], polling: TelegramPollingAppend) => Promise<void>;
     assertBootstrap(cursor: number | undefined): void;
     bootstrap: (cursor: number | undefined) => Promise<void>;
 };

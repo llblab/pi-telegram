@@ -2915,7 +2915,6 @@ export interface TelegramLiveInputPreparation {
   prepareStatusConsumption?(input: TelegramLiveStatusConsumption): boolean;
   /** Native owner availability before recipient append; not admission or future target activation. */
   canPrepareStatusConsumption?(): boolean;
-  readonly sharedSource?: true;
   release(canRelease: (commit?: (journalBindingKey: string) => void) => boolean, target?: TelegramTarget & { threadId: number }): boolean;
   /** Ends a failed pre-append attempt only when no selected input was saved. */
   cancelEmpty(): boolean;
@@ -8317,7 +8316,7 @@ export function createTelegramUnifiedRecipientBinding(input: {
       const available = () => !issued && active() && !running.has(id);
       const saved = () => available() && isDeepStrictEqual(read(), row) && available();
       return {
-        sharedSource: true, sourceUpdateIds: Object.freeze([id]), isCurrent: available, isOwnerCurrent: active,
+        sourceUpdateIds: Object.freeze([id]), isCurrent: available, isOwnerCurrent: active,
         confirmSaved: saved, cancelEmpty: () => false,
         discardSaved(canDiscard) {
           if (!saved() || !canDiscard()) return "protected";
@@ -9098,7 +9097,6 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<
   onSessionStart: (ctx: TContext) => Promise<void>;
   onSessionShutdown: () => Promise<void>;
   onTransportChanged: (ctx?: TContext) => Promise<void>;
-  appendLiveInput: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<void>;
   capturePollingAppend: (isCurrent: () => boolean) => {
     current: () => boolean;
     assertBootstrap: (cursor: number | undefined) => void;
@@ -9369,8 +9367,8 @@ export function captureTelegramUpdateAdmissionAppend(deps: {
   const { source, active, current } = deps;
   const append = source.journal.appendAdmitted;
   if (!append) throw new Error("Telegram admission journal is not active.");
-  const publish = async (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend) => {
-    const probe = polling && "prepare" in polling ? polling.cutover : undefined;
+  const publish = async (updates: readonly TelegramUpdateJournalInput[], polling: TelegramPollingAppend) => {
+    const probe = "prepare" in polling ? polling.cutover : undefined;
     if (probe && (source.runtimeKey !== probe.runtimeKey || source.recoveryKey !== probe.recoveryKey))
       throw new Error("Polling journal binding changed before cutover.");
     if (!current()) throw new Error("Telegram journal append authority changed.");
@@ -9380,7 +9378,7 @@ export function captureTelegramUpdateAdmissionAppend(deps: {
         // Published binding checks belong outside the State transaction.
         if (!active()) throw new Error("Telegram admission journal was replaced.");
       }, error => deps.recordRuntimeEvent?.("inbound-worker", error, {
-        phase: polling ? "polling-admission-release" : "live-input-admission-release",
+        phase: "polling-admission-release",
       }), polling);
     } finally {
       deps.releaseReference(release);
@@ -9631,9 +9629,9 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
   };
   // Capture is local only. The loop checks before its first request; every
   // publisher checks again before acquiring a reference and entering the journal.
-  const captureAppend = (isCurrent: () => boolean, captured = captureActiveSource(isCurrent)) =>
+  const captureAppend = (isCurrent: () => boolean) =>
     captureTelegramUpdateAdmissionAppend({
-      ...captured,
+      ...captureActiveSource(isCurrent),
       acquireSourceReference: deps.acquireSourceReference,
       releaseReference,
       recordRuntimeEvent: deps.recordRuntimeEvent,
@@ -9655,16 +9653,6 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
       return runExclusive(() => bind(ctx, true, current));
     },
     capturePollingAppend: captureAppend,
-    async appendLiveInput(updates, isCurrent) {
-      const captured = captureActiveSource(isCurrent);
-      const { source } = captured;
-      if (source.journal.appendAdmitted) {
-        await captureAppend(isCurrent, captured).append(updates);
-      } else {
-        // Standalone journals and synchronous writer loans have no yielding admission.
-        source.journal.appendBatch(updates, undefined, isCurrent);
-      }
-    },
     appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover) {
       if (!journal || !worker) {
         throw new Error("Telegram update admission worker is not active.");
@@ -9813,8 +9801,8 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
         expectedBinding = sourceReferenceBinding,
         reference = releaseSourceReference;
       if (
-        !expectedWorker?.prepareLiveInput ||
-        !expectedBinding ||
+        !expectedWorker ||
+        !expectedBinding?.prepareSelectedInput ||
         (deps.acquireSourceReference && !reference)
       )
         return undefined;
@@ -9835,12 +9823,8 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
           binding.hasAuthority?.() !== false
         );
       };
-      if (!current()) return undefined;
-      if (expectedBinding.prepareSelectedInput) {
-        if (!expectedUpdates || !isDeepStrictEqual(sourceUpdateIds, expectedUpdates.map(update => update.update_id))) return;
-        return expectedBinding.prepareSelectedInput(expectedUpdates, current, expectedWorker.signal);
-      }
-      return expectedWorker.prepareLiveInput(ctx, sourceUpdateIds, current, expectedUpdates);
+      if (!current() || !expectedUpdates || !isDeepStrictEqual(sourceUpdateIds, expectedUpdates.map(update => update.update_id))) return;
+      return expectedBinding.prepareSelectedInput(expectedUpdates, current, expectedWorker.signal);
     },
     getState: () => {
       const state = worker?.getState();

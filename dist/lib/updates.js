@@ -5213,7 +5213,7 @@ export function createTelegramUnifiedRecipientBinding(input) {
             const available = () => !issued && active() && !running.has(id);
             const saved = () => available() && isDeepStrictEqual(read(), row) && available();
             return {
-                sharedSource: true, sourceUpdateIds: Object.freeze([id]), isCurrent: available, isOwnerCurrent: active,
+                sourceUpdateIds: Object.freeze([id]), isCurrent: available, isOwnerCurrent: active,
                 confirmSaved: saved, cancelEmpty: () => false,
                 discardSaved(canDiscard) {
                     if (!saved() || !canDiscard())
@@ -5921,7 +5921,7 @@ export function captureTelegramUpdateAdmissionAppend(deps) {
     if (!append)
         throw new Error("Telegram admission journal is not active.");
     const publish = async (updates, polling) => {
-        const probe = polling && "prepare" in polling ? polling.cutover : undefined;
+        const probe = "prepare" in polling ? polling.cutover : undefined;
         if (probe && (source.runtimeKey !== probe.runtimeKey || source.recoveryKey !== probe.recoveryKey))
             throw new Error("Polling journal binding changed before cutover.");
         if (!current())
@@ -5933,7 +5933,7 @@ export function captureTelegramUpdateAdmissionAppend(deps) {
                 if (!active())
                     throw new Error("Telegram admission journal was replaced.");
             }, error => deps.recordRuntimeEvent?.("inbound-worker", error, {
-                phase: polling ? "polling-admission-release" : "live-input-admission-release",
+                phase: "polling-admission-release",
             }), polling);
         }
         finally {
@@ -6161,8 +6161,8 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
     };
     // Capture is local only. The loop checks before its first request; every
     // publisher checks again before acquiring a reference and entering the journal.
-    const captureAppend = (isCurrent, captured = captureActiveSource(isCurrent)) => captureTelegramUpdateAdmissionAppend({
-        ...captured,
+    const captureAppend = (isCurrent) => captureTelegramUpdateAdmissionAppend({
+        ...captureActiveSource(isCurrent),
         acquireSourceReference: deps.acquireSourceReference,
         releaseReference,
         recordRuntimeEvent: deps.recordRuntimeEvent,
@@ -6185,17 +6185,6 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
             return runExclusive(() => bind(ctx, true, current));
         },
         capturePollingAppend: captureAppend,
-        async appendLiveInput(updates, isCurrent) {
-            const captured = captureActiveSource(isCurrent);
-            const { source } = captured;
-            if (source.journal.appendAdmitted) {
-                await captureAppend(isCurrent, captured).append(updates);
-            }
-            else {
-                // Standalone journals and synchronous writer loans have no yielding admission.
-                source.journal.appendBatch(updates, undefined, isCurrent);
-            }
-        },
         appendBatch(updates, acceptedThroughUpdateId, isCurrent, pollingBatch, cutover) {
             if (!journal || !worker) {
                 throw new Error("Telegram update admission worker is not active.");
@@ -6329,8 +6318,8 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
         signal: () => worker?.signal(),
         prepareLiveInput(ctx, sourceUpdateIds, isCurrent, expectedUpdates) {
             const expectedWorker = worker, expectedBinding = sourceReferenceBinding, reference = releaseSourceReference;
-            if (!expectedWorker?.prepareLiveInput ||
-                !expectedBinding ||
+            if (!expectedWorker ||
+                !expectedBinding?.prepareSelectedInput ||
                 (deps.acquireSourceReference && !reference))
                 return undefined;
             const current = () => {
@@ -6346,14 +6335,9 @@ export function createTelegramUpdateAdmissionLifecycleRuntime(deps) {
                     binding.recoveryKey === expectedBinding.recoveryKey &&
                     binding.hasAuthority?.() !== false);
             };
-            if (!current())
-                return undefined;
-            if (expectedBinding.prepareSelectedInput) {
-                if (!expectedUpdates || !isDeepStrictEqual(sourceUpdateIds, expectedUpdates.map(update => update.update_id)))
-                    return;
-                return expectedBinding.prepareSelectedInput(expectedUpdates, current, expectedWorker.signal);
-            }
-            return expectedWorker.prepareLiveInput(ctx, sourceUpdateIds, current, expectedUpdates);
+            if (!current() || !expectedUpdates || !isDeepStrictEqual(sourceUpdateIds, expectedUpdates.map(update => update.update_id)))
+                return;
+            return expectedBinding.prepareSelectedInput(expectedUpdates, current, expectedWorker.signal);
         },
         getState: () => {
             const state = worker?.getState();

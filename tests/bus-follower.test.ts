@@ -302,7 +302,7 @@ import { createTelegramDeliveryRuntime } from "../lib/delivery.ts";
 import { createTelegramApiTargetActivityRuntime, TelegramApiFollowerNotAllowedError } from "../lib/telegram-api.ts";
 import { TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS, createTelegramLockRuntime } from "../lib/locks.ts";
 import { createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalStore } from "../lib/journal.ts";
-import { forwardingSource } from "./fixtures/forwarding-source.ts";
+import { forwardingSource, historicalLiveLifecycle } from "./fixtures/forwarding-source.ts";
 import {
   createTelegramBusFollowerTargetProvisioner,
   createTelegramBusSelectedMenuDeliveryHandler,
@@ -356,7 +356,7 @@ for (const mode of ["direct", "retained-generic", "receiver-disabled", "receiver
     const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }), journal = createTelegramUpdateJournalStore({ path, botIdentity });
     const key = createTelegramUpdateJournalBindingKey({ path, botIdentity });
     let appends = 0, handles = 0, executes = 0, worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof ctx>>;
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({ resolveBinding: () => ({ runtimeKey: "live", recoveryKey: key,
+    const lifecycle = historicalLiveLifecycle(ctx, { resolveBinding: () => ({ runtimeKey: "live", recoveryKey: key,
       journal: { ...journal, appendBatch(updates) { appends++; return journal.appendBatch(updates); } } }),
       createWorker(source) { return worker = createTelegramUpdateWorkerRuntime({ journal: source, getJournalBindingKey: () => key,
         hasAuthority: () => true, isContextCurrent: value => value === ctx, async executeUpdate() { executes++; return { kind: "complete" }; } }); } });
@@ -558,40 +558,6 @@ test("Local IPC retains its original guard when caller replaces options before c
   } finally { await server.stop(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("Live-rebind save checks the captured target inside journal append", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "live-save-authority-"));
-  const ctx = { cwd: "/repo" }, key = "recipient-journal";
-  const journal = createTelegramUpdateJournalStore({
-    path: join(dir, "recipient.json"), profileName: "default",
-    botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }),
-  });
-  let originalTarget = true;
-  const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({
-    resolveBinding: () => ({ runtimeKey: "recipient", recoveryKey: key, journal: {
-      ...journal,
-      appendBatch(updates, cursor, isCurrent) {
-        originalTarget = false;
-        return journal.appendBatch(updates, cursor, isCurrent);
-      },
-    } }),
-    createWorker: source => createTelegramUpdateWorkerRuntime({
-      journal: source, getJournalBindingKey: () => key, hasAuthority: () => true,
-      async executeUpdate() { return assert.fail("Stale source must not execute"); },
-    }),
-  });
-  try {
-    await lifecycle.onSessionStart(ctx);
-    const { save } = createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => lifecycle });
-    await assert.rejects(() => save({ kind: "leader.prepareLiveRebind", requestId: "save", recipientInstanceId: "recipient",
-      recipientRegistrationGeneration: "generation", recipientSessionId: "session", recipientBindingKey: key,
-      operationId: "operation", updates: [{ update_id: 1 }], sentAtMs: 1 }, ctx, () => true, () => originalTarget), /append authority/);
-    assert.deepEqual(journal.read().entries, []);
-  } finally {
-    await lifecycle.onSessionShutdown();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("Live-rebind save wire rejects malformed groups", () => {
   const envelope = { kind: "leader.prepareLiveRebind", requestId: "save", auth: "secret", recipientInstanceId: "recipient",
     recipientRegistrationGeneration: "generation", recipientSessionId: "session", recipientBindingKey: "binding",
@@ -605,62 +571,38 @@ test("Live-rebind save wire rejects malformed groups", () => {
 });
 
 for (const mode of ["normal", "busy-worker", "legacy", "version", "disabled", "auth", "session", "binding", "generation",
-  "context-after-save", "protocol-after-save", "registry-protocol-after-save", "sender-after-save", "append-failure", "append-lost-reply", "lost-ack", "mismatched-ack",
-  "profile-key", "journal-missing", "journal-after-save", "state-busy-conflict", "state-acquire", "state-release"] as const) {
-  test(`Live-rebind save holds a group through authenticated native IPC (${mode})`, async () => {
+  "context-after-save", "protocol-after-save", "registry-protocol-after-save", "sender-after-save", "unselected", "different", "group", "target-changed", "lost-ack", "mismatched-ack",
+  "profile-key", "journal-missing", "journal-after-save"] as const) {
+  test(`Live-rebind save pins one selected polling original through authenticated native IPC (${mode})`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "live-save-"));
     const socketPath = getTelegramBusFollowerSocketPath("recipient", dir);
     const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "test", capabilities: [
       TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE] });
     let ctx = { name: "live" }, generation = "generation", sessionId = "session";
     let journalCurrent = true;
-    const sourcePath = join(dir, "journal.json"), identity = createTelegramUpdateJournalBotIdentity({ botToken: "test-live-save" });
-    const key = createTelegramUpdateJournalBindingKey({ path: sourcePath, profileName: "work", botIdentity: identity });
-    const statePath = join(dir, "state.json");
-    const blocked = Promise.withResolvers<void>();
-    let hold = true, stateEntries = 0, references = 0;
-    const ledger = mode.startsWith("state-") ? createTelegramWorkspaceAdmissionLedger({ path: statePath, stateProfile: "work",
-      profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "test-live-save" }),
-      owner: { processId: process.pid, processBirthId: `${process.pid}:live` }, getProcessLiveness: () => "alive",
-      stateTransaction(path, run, options) {
-        assert.equal(options?.attempts, 1);
-        if (hold && stateEntries === (mode === "state-release" ? 1 : 0)) {
-          blocked.resolve();
-          return withTelegramRuntimeStateTransaction(path, () => withTelegramRuntimeStateTransaction(path, run, options));
-        }
-        stateEntries++;
-        return withTelegramRuntimeStateTransaction(path, run, options);
-      },
-    }) : undefined;
-    const journal = createTelegramUpdateJournalStore({ path: sourcePath, profileName: "work", botIdentity: identity, workspaceAdmission: ledger });
-    let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof ctx>>;
-    let appends = 0, saves = 0, dropped = 0, senderCurrent = true;
+    const source = forwardingSource<typeof ctx>(dir, "recipient", "manual:recipient", () => assert.fail("Save cannot wake input"));
+    const key = source.binding.recoveryKey;
+    let saves = 0, dropped = 0, senderCurrent = true, targetCurrent = true;
     const executed: number[] = [];
     const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof ctx>>;
     const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({
-      acquireSourceReference() { references++; return () => { references--; }; },
-      resolveBinding: () => ({ runtimeKey: "live", recoveryKey: key, journal: { ...journal,
-        ...(ledger ? { async appendAdmitted(...args: Parameters<NonNullable<typeof journal.appendAdmitted>>) {
-          appends++; await journal.appendAdmitted!(...args);
-        } } : {}),
-        appendBatch(updates) {
-        assert.ok(!ledger, "Admitted save cannot fall back to synchronous append");
-        appends++;
-        if (mode === "append-failure") throw new Error("Save refused before publication");
-        const result = journal.appendBatch(updates);
-        if (mode === "append-lost-reply") throw new Error("Save reply lost after publication");
-        return result;
-      } } }),
-      createWorker(source) { return worker = createTelegramUpdateWorkerRuntime({ journal: source, getJournalBindingKey: () => key,
-        hasAuthority: () => true, isContextCurrent: current => current === ctx,
-        async executeUpdate(update) { executed.push(update.update_id);
-          if (mode === "busy-worker" && update.update_id === 1) { entered.resolve(); await finish.promise; }
-          return { kind: "complete" }; } }); },
+      resolveBinding: source.input.resolveBinding,
+      createWorker(journal) { return worker = createTelegramUpdateWorkerRuntime({ journal, getJournalBindingKey: () => key,
+        getQueueOwnerIdentity: source.getOwner, hasAuthority: () => true, isContextCurrent: current => current === ctx,
+        async executeUpdate(update) {
+          executed.push(update.update_id);
+          if (update.update_id === 1) { entered.resolve(); await finish.promise; }
+          return { kind: "complete" };
+        } }); },
     });
-    const { save, settle, apply } = createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => lifecycle,
-      async applyTarget() { assert.fail("No target application during pending save"); } });
+    const { save } = createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => lifecycle });
     const handle = async (envelope: Extract<TelegramBusEnvelope, { kind: "leader.prepareLiveRebind" }>, context: typeof ctx, current: () => boolean) => {
-      saves++; const result = await save(envelope, context, current);
+      saves++; const result = await save(envelope, context, current, () => {
+        const captured = targetCurrent;
+        if (mode === "target-changed") targetCurrent = false;
+        return captured;
+      });
       if (mode === "context-after-save") ctx = { name: "replacement" };
       if (mode === "protocol-after-save") protocol.protocolVersion++;
       if (mode === "sender-after-save") senderCurrent = false;
@@ -691,82 +633,45 @@ for (const mode of ["normal", "busy-worker", "legacy", "version", "disabled", "a
     let request = 0;
     const control = createTelegramBusLiveRebindController({ getFollower: () => remote, localProtocolIdentity: protocol,
       getAuthSecret: () => mode === "auth" ? "wrong" : "secret", createRequestId: () => `save-${++request}`, timeoutMs: 1000 });
-    const input = { operationId: "operation", instanceId: "recipient", sessionId: "session", recipientBindingKey: key,
-      updates: [{ update_id: 2, message: { text: "selected" } }, { update_id: 3, message: { text: "group" } }], isCurrent: () => senderCurrent };
-    if (mode === "session") sessionId = "other-session";
-    if (mode === "binding") input.recipientBindingKey = "foreign-binding";
-    if (mode === "profile-key") input.recipientBindingKey = "manual:recipient";
-    if (mode === "generation") generation = "replacement";
+    const independent = async (id: number) => {
+      source.stageReady([{ update_id: id }]);
+      await source.input.recover(() => true);
+      lifecycle.signal();
+    };
     try {
       await lifecycle.onSessionStart(ctx); await worker.waitForDrain(); await receiver.start();
-      if (mode === "busy-worker") { journal.appendBatch([{ update_id: 1 }]); lifecycle.signal(); await entered.promise; }
-      if (ledger) {
-        let acknowledged = false;
-        const saving = control(input).finally(() => { acknowledged = true; });
-        try {
-          await Promise.race([blocked.promise, saving.then(() => assert.fail("Missing State wait"))]);
-          assert.equal(references, 2);
-          assert.equal(worker.getState().preparedInputCount, 2);
-          assert.equal(journal.read().entries.length, mode === "state-release" ? 2 : 0);
-          const fields = { requestId: "pending", recipientInstanceId: "recipient", recipientSessionId: sessionId,
-            recipientRegistrationGeneration: generation, recipientBindingKey: key, operationId: input.operationId,
-            sourceUpdateIds: [2, 3], sentAtMs: 1 };
-          assert.equal(await control(input), undefined);
-          await assert.rejects(apply({ ...fields, kind: "leader.applyLiveRebind", mode: "apply" }, ctx, () => true), /no exact/);
-          await assert.rejects(settle({ ...fields, kind: "leader.settleLiveRebind", mode: "discard" }, ctx, () => true), /no exact/);
-          assert.equal(acknowledged, false);
-          if (mode === "state-busy-conflict") createTelegramUpdateJournalStore({ path: sourcePath, profileName: "work", botIdentity: identity })
-            .appendBatch([{ update_id: 2, message: { text: "other" } }, input.updates[1]!]);
-        } finally { hold = false; }
-        const result = await saving;
-        assert.deepEqual([appends, references, stateEntries, executed], [1, 1, 2, []]);
-        if (mode !== "state-busy-conflict") {
-          assert.equal(result?.status, "saved");
-          assert.deepEqual(journal.read().entries.map(entry => entry.update), input.updates);
-          assert.deepEqual(ledger.read().leases, []);
-          return;
-        }
-        assert.equal(result, undefined);
-        assert.equal(await control(input), undefined);
-        assert.equal(appends, 1);
-        const discarded = await settle({ kind: "leader.settleLiveRebind", mode: "discard", requestId: "discard",
-          recipientInstanceId: "recipient", recipientSessionId: sessionId, recipientRegistrationGeneration: generation,
-          recipientBindingKey: key, operationId: input.operationId, sourceUpdateIds: [2, 3], sentAtMs: 1 }, ctx, () => true);
-        assert.equal(discarded.status, "protected");
-        assert.deepEqual(journal.read().entries.map(entry => entry.update), [{ update_id: 2, message: { text: "other" } }, input.updates[1]]);
-        assert.deepEqual(ledger!.read().leases, []);
-        assert.deepEqual(executed, []);
-        return;
-      }
+      if (mode === "busy-worker") { await independent(1); await entered.promise; }
+      const update = source.select(2, mode !== "unselected");
+      const selected = source.read();
+      const input = { operationId: "operation", instanceId: "recipient", sessionId: "session", recipientBindingKey: key,
+        updates: mode === "group" ? [update, { update_id: 3 }] : mode === "different" ? [{ update_id: 2 }] : [update],
+        isCurrent: () => senderCurrent };
+      if (mode === "session") sessionId = "other-session";
+      if (mode === "binding") input.recipientBindingKey = "foreign-binding";
+      if (mode === "profile-key") input.recipientBindingKey = "manual:recipient";
+      if (mode === "generation") generation = "replacement";
       if (mode === "lost-ack") {
         await assert.rejects(() => control(input), /Timed out|response|closed/);
-        assert.equal(appends, 1); assert.deepEqual(executed, []);
-        assert.equal((await control(input))?.status, "saved", "Exact retry reobserves the held group without another append");
-        assert.equal(appends, 1); assert.equal(dropped, 1);
+        assert.equal(dropped, 1);
+        assert.equal((await control(input))?.status, "saved");
       } else {
         const result = await control(input);
-        const confirmed = mode === "normal" || mode === "busy-worker" || mode === "append-lost-reply";
-        assert.equal(result?.status, confirmed ? "saved" : undefined);
-      }
-      assert.deepEqual(executed, mode === "busy-worker" ? [1] : [], "Save ACK never activates input");
-      if (mode === "busy-worker") { journal.appendBatch([{ update_id: 4 }]); lifecycle.signal(); finish.resolve();
-        await worker.waitForDrain(); assert.deepEqual(executed, [1, 4]); }
-      if (["normal", "busy-worker", "append-lost-reply", "lost-ack", "mismatched-ack", "context-after-save", "protocol-after-save", "registry-protocol-after-save", "sender-after-save", "journal-after-save"].includes(mode)) {
-        assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [2, 3]);
-        assert.equal(worker.getState().preparedInputCount, 2);
-      } else assert.deepEqual(journal.read().entries, []);
-      if (mode === "append-failure") {
-        assert.equal(await control(input), undefined);
-        assert.equal(appends, 1, "An unconfirmed save attempt never repeats its write");
+        assert.equal(result?.status, mode === "normal" || mode === "busy-worker" ? "saved" : undefined);
       }
       if (mode === "normal") {
-        assert.equal((await control(input))?.status, "saved"); assert.equal(appends, 1);
-        assert.equal(await control({ ...input, updates: [{ update_id: 2, message: { text: "changed" } }] }), undefined);
-        assert.equal(appends, 1);
-        journal.appendBatch([{ update_id: 4 }]); lifecycle.signal(); await worker.waitForDrain();
-        assert.deepEqual(executed, [4], "Unrelated work still drains while the selected group is held");
+        assert.equal((await control(input))?.status, "saved");
+        assert.equal(await control({ ...input, updates: [{ update_id: 2 }] }), undefined);
       }
-      if (["legacy", "version", "disabled", "auth", "session", "binding", "generation", "profile-key", "journal-missing"].includes(mode)) assert.equal(saves, 0);
+      assert.deepEqual(source.read(), selected, "Save and repeated observations cannot mutate polling custody");
+      assert.deepEqual(executed, mode === "busy-worker" ? [1] : []);
+      if (mode === "normal" || mode === "busy-worker") {
+        await independent(4); finish.resolve(); await worker.waitForDrain();
+        assert.deepEqual(executed, mode === "busy-worker" ? [1, 4] : [4]);
+        assert.deepEqual(source.read().entries, selected.entries.filter(row => row.updateId === 2));
+      }
+      if (["legacy", "version", "disabled", "auth", "session", "binding", "generation", "profile-key", "journal-missing"].includes(mode))
+        assert.equal(saves, 0);
+      else assert.ok(saves > 0);
     } finally { finish.resolve(); await receiver.stop(); await lifecycle.onSessionShutdown(); rmSync(dir, { recursive: true, force: true }); }
   });
 }
@@ -7037,7 +6942,7 @@ for (const fault of ["normal", "not-saved", "not-committed", "save-only", "disab
       const journal = createTelegramUpdateJournalStore({ path: sourcePath, profileName: "default", botIdentity });
       const executed: number[] = [];
       let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof ctx>>;
-      const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({
+      const lifecycle = historicalLiveLifecycle(ctx, {
         resolveBinding: () => ({ runtimeKey: "live-control", recoveryKey: key, journal: { ...journal, appendBatch(updates) {
           appends++;
           if (fault === "discard-partial") { journal.appendBatch(updates.slice(0, 1)); throw new Error("Partial save"); }
@@ -7291,7 +7196,7 @@ for (const boundary of ["ready", "busy", "before-ready", "local-disabled", "wron
       const journal = createTelegramUpdateJournalStore({ path: sourcePath, profileName: "default", botIdentity });
       const executed: number[] = [], entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
       let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof ctx>>, capturedOldTarget: unknown;
-      const admission = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({
+      const admission = historicalLiveLifecycle(ctx, {
         resolveBinding: () => ({ runtimeKey: "assembled", recoveryKey: key, journal: { ...journal,
           appendBatch(updates) { appends++; return journal.appendBatch(updates); } } }),
         createWorker(source) { return worker = createTelegramUpdateWorkerRuntime({ journal: source,

@@ -775,7 +775,7 @@ export interface TelegramBusFollowerCommandOwner<TContext> {
 }
 /** One current warm preparation, not a prompt queue or restart recovery record. */
 export declare function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
-    getAdmission(ctx: TContext): Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "prepareLiveInput" | "appendLiveInput" | "getJournalBindingKey"> | undefined;
+    getAdmission(ctx: TContext): Pick<TelegramUpdateAdmissionLifecycleRuntime<TContext>, "prepareLiveInput" | "getJournalBindingKey"> | undefined;
     applyTarget?: (...args: Parameters<ReturnType<typeof createTelegramBusFollowerLiveRebindTarget<TContext>>>) => ReturnType<ReturnType<typeof createTelegramBusFollowerLiveRebindTarget<TContext>>>;
     observeWork?: (oldTarget: TelegramTarget & {
         threadId: number;

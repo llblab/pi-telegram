@@ -4655,7 +4655,7 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
   ):
     | Pick<
         TelegramUpdateAdmissionLifecycleRuntime<TContext>,
-        "prepareLiveInput" | "appendLiveInput" | "getJournalBindingKey"
+        "prepareLiveInput" | "getJournalBindingKey"
       >
     | undefined;
   applyTarget?: (
@@ -4698,7 +4698,6 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
         held: TelegramLiveInputPreparation;
         ctx: TContext;
         observation: TelegramBusLiveRebindSaveObservation;
-        saving?: true;
         applyIssued?: true;
         applying?: true;
         settling?: true;
@@ -4716,7 +4715,6 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
       isCurrent: () => boolean,
       isAppendAuthorityCurrent?: () => boolean,
     ): Promise<TelegramBusLiveRebindSaveObservation> {
-      if (retained?.saving) throw new Error("Live-rebind save is still pending.");
       const captured = structuredClone(envelope),
         selectedCommand = captured.selectedCommand;
       const heldMarker = selectedCommand,
@@ -4728,8 +4726,7 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
       )
         throw new Error("Selected command native consumption is unavailable.");
       const admission = deps.getAdmission(ctx),
-        prepareInput = admission?.prepareLiveInput,
-        append = admission?.appendLiveInput;
+        prepareInput = admission?.prepareLiveInput;
       let status =
         retained?.operationId === captured.operationId
           ? retained.status
@@ -4738,14 +4735,13 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
         isCurrent() &&
         deps.getAdmission(ctx) === admission &&
         admission?.getJournalBindingKey() === captured.recipientBindingKey &&
-        admission?.appendLiveInput === append &&
         admission?.prepareLiveInput === prepareInput &&
         (!heldMarker ||
           (deps.getCommandOwner === getCommandOwner &&
             deps.applyTarget === applyOwner &&
             !!status?.current()));
-      // The original target authorizes saving, not later apply/settlement on the replacement target.
-      const appendCurrent = () => current() && (isAppendAuthorityCurrent?.() ?? true);
+      // The original target authorizes pinning the selected original, not later apply/settlement on the replacement target.
+      const saveCurrent = () => current() && (isAppendAuthorityCurrent?.() ?? true);
       if (
         retained?.status &&
         retained.operationId !== captured.operationId &&
@@ -4806,7 +4802,7 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
           boundedRecipient: ports.assertRecipientCurrentBounded,
         };
       }
-      if (!admission?.prepareLiveInput || !appendCurrent())
+      if (!admission?.prepareLiveInput || !saveCurrent())
         throw new Error("Live-rebind recipient admission is unavailable.");
       const digest = createHash("sha256")
         .update(JSON.stringify(captured.updates))
@@ -4886,18 +4882,8 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
             status: "saved",
           },
         };
-        const pending = retained;
-        pending.saving = true;
-        try {
-          if (!held.sharedSource)
-            await admission.appendLiveInput(captured.updates, () => retained === pending && appendCurrent() && held.isCurrent());
-        } catch (error) {
-          if (retained !== pending || !appendCurrent() || !held.confirmSaved()) throw error;
-        } finally {
-          delete pending.saving;
-        }
       }
-      if (!appendCurrent() || !retained.held.confirmSaved())
+      if (!saveCurrent() || !retained.held.confirmSaved() || !saveCurrent())
         throw new Error("Live-rebind recipient save is unconfirmed.");
       if (status && !status.plan) {
         if (status.attempted)
@@ -4994,7 +4980,6 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
         matchesLiveRebindBranch(record.observation, !!record.status, envelope);
       if (
         !record ||
-        record.saving ||
         !current() ||
         !record.held.confirmSaved() ||
         !deps.applyTarget ||
@@ -5089,7 +5074,6 @@ export function createTelegramBusFollowerLiveRebindRuntime<TContext>(deps: {
         matchesLiveRebindBranch(record.observation, !!record.status, envelope);
       if (
         !record ||
-        record.saving ||
         !current() ||
         record.applying ||
         record.settling ||

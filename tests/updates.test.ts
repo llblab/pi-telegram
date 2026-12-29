@@ -5841,88 +5841,51 @@ test("Admission lifecycle forwards append authority to the journal", async () =>
   });
 });
 
-test("Admission live preparation uses a retained source reference without pausing ordinary work or adopting leader originals", async () => {
-  await withLiveInputWorker(1, async f => {
-    let references = 0;
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => ({ runtimeKey: "live-runtime", recoveryKey: f.scope.binding, journal: f.journal }),
-      acquireSourceReference() { references++; return () => { references--; }; }, createWorker: () => f.worker,
-    });
-    await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain();
-    assert.equal(references, 1);
-    f.setHandler(update => ({ kind: update.update_id === 1 ? "deferred" : "complete" }));
-    lifecycle.appendBatch([{ update_id: 1 }]); lifecycle.signal(); await f.worker.waitForDrain();
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [1]), undefined, "Leader deferred original keeps its original carrier");
-    const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2, 3])!; assert.ok(held);
-    lifecycle.appendBatch([{ update_id: 2 }, { update_id: 3 }, { update_id: 4 }]);
-    assert.equal(held.confirmSaved(), true); lifecycle.signal(); await f.worker.waitForDrain();
-    assert.deepEqual(f.executed, [1, 4]);
-    assert.equal(held.release(() => true), true); await f.worker.waitForDrain();
-    assert.deepEqual(f.executed, [1, 4, 2, 3]);
-    assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [1]);
-    await lifecycle.onSessionShutdown(); assert.equal(references, 0);
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [5]), undefined, "Stopped retained observations cannot grant preparation");
-  });
-});
-
 for (const change of ["runtime", "missing", "authority", "renewal", "shutdown", "resume", "session"] as const) {
-  test(`Admission live preparation refuses old carriers across binding/source lifetime changes (${change})`, async () => {
-    await withLiveInputWorker(1, async f => {
-      let runtimeKey = "live-runtime", present = true, authorized = true, references = 0;
-      const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-        resolveBinding: () => present ? { runtimeKey, recoveryKey: f.scope.binding, journal: f.journal, hasAuthority: () => authorized } : undefined,
-        acquireSourceReference() { references++; return () => { references--; }; }, createWorker: () => f.worker,
-      });
-      await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain();
-      const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2])!;
-      lifecycle.appendBatch([{ update_id: 2 }]); assert.equal(held.confirmSaved(), true);
-      if (change === "runtime") runtimeKey = "replacement";
-      if (change === "missing") present = false;
-      if (change === "authority") authorized = false;
-      // Replace with the very same worker object: old source-reference identity still must not become a grant.
-      if (change === "renewal") { await lifecycle.onTransportChanged(TEST_CONTEXT); await f.worker.waitForDrain(); }
-      if (change === "shutdown") await lifecycle.onSessionShutdown();
-      if (change === "resume") { await lifecycle.onSessionShutdown(); await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain(); }
-      if (change === "session") { await lifecycle.onSessionStart("other-context"); await f.worker.waitForDrain(); }
-      assert.equal(held.confirmSaved(), false);
-      assert.equal(held.release(() => true), false);
-      assert.equal(held.cancelEmpty(), false);
-      assert.equal(held.discardSaved(() => true), "protected");
-      assert.equal(f.getRemovalCount(), 0);
-      assert.deepEqual(f.executed, []);
-      assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [2]);
-      await lifecycle.onSessionShutdown(); assert.equal(references, 0);
+  test(`Admission pins a selected polling original only for the current source lifetime (${change})`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "live-selected-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = forwardingSource<string>(dir, "recipient", "manual:recipient", () => assert.fail("Unexpected wake"));
+    const update = source.select(2), selected = source.read();
+    let runtimeKey = source.binding.runtimeKey, present = true, authorized = true, references = 0;
+    let startupProbe: unknown = "not-probed";
+    const worker = createTelegramUpdateWorkerRuntime<string>({
+      journal: source.binding.journal, getJournalBindingKey: () => source.binding.recoveryKey,
+      getQueueOwnerIdentity: source.getOwner, hasAuthority: () => true,
+      executeUpdate: () => assert.fail("A held original cannot execute"),
     });
+    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+      resolveBinding: () => present ? { ...source.binding, runtimeKey, hasAuthority: () => authorized } : undefined,
+      acquireSourceReference() { references++; return () => { references--; }; },
+      createWorker: () => worker,
+    });
+    const prepare = () => lifecycle.prepareLiveInput!(TEST_CONTEXT, [2], () => true, [update]);
+    const start = worker.start;
+    worker.start = ctx => { start(ctx); startupProbe = prepare(); };
+    assert.equal(prepare(), undefined);
+    await lifecycle.onSessionStart(TEST_CONTEXT); await worker.waitForDrain();
+    assert.equal(startupProbe, undefined);
+    assert.equal(references, 1);
+    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [3], () => true, [update]), undefined);
+    const held = prepare()!;
+    assert.equal(held.confirmSaved(), true);
+    if (change === "runtime") runtimeKey = "replacement";
+    if (change === "missing") present = false;
+    if (change === "authority") authorized = false;
+    // Reusing the worker cannot renew a released source reference.
+    if (change === "renewal") { await lifecycle.onTransportChanged(TEST_CONTEXT); await worker.waitForDrain(); }
+    if (change === "shutdown") await lifecycle.onSessionShutdown();
+    if (change === "resume") { await lifecycle.onSessionShutdown(); await lifecycle.onSessionStart(TEST_CONTEXT); await worker.waitForDrain(); }
+    if (change === "session") { await lifecycle.onSessionStart("other-context"); await worker.waitForDrain(); }
+    assert.equal(held.confirmSaved(), false);
+    assert.equal(held.release(() => assert.fail("Stale release"), { chatId: 7, threadId: 42 }), false);
+    assert.equal(held.discardSaved(() => true), "protected");
+    assert.deepEqual(source.read(), selected);
+    await lifecycle.onSessionShutdown();
+    assert.equal(references, 0);
+    assert.equal(prepare(), undefined);
   });
 }
-
-test("Admission live preparation refuses startup readiness and fences parent binding changes during publication", async () => {
-  await withLiveInputWorker(1, async f => {
-    let runtimeKey = "live-runtime", startupProbe: unknown = "not-probed", workerProbe: unknown = "not-probed";
-    await f.worker.stop();
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => ({ runtimeKey, recoveryKey: f.scope.binding, journal: f.journal }),
-      createWorker: () => ({ ...f.worker, start(ctx) {
-        f.worker.start(ctx);
-        workerProbe = f.worker.prepareLiveInput!(ctx, [2]);
-        startupProbe = lifecycle.prepareLiveInput!(ctx, [2]);
-      } }),
-    });
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [2]), undefined);
-    await lifecycle.onSessionStart(TEST_CONTEXT);
-    assert.equal(workerProbe, undefined, "Initial drain must establish the ordinary startup baseline");
-    assert.equal(startupProbe, undefined, "Starting source has not published execution context yet");
-    await f.worker.waitForDrain();
-    const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2])!;
-    lifecycle.appendBatch([{ update_id: 2 }]); assert.equal(held.confirmSaved(), true);
-    f.setPublicationHook(stage => { if (stage === "after-write-before-rename") runtimeKey = "replacement"; });
-    assert.equal(held.discardSaved(() => true), "unknown");
-    assert.equal(f.getRemovalCount(), 1);
-    assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [2]);
-    assert.equal(held.release(() => true), false);
-    await lifecycle.onSessionShutdown();
-  });
-});
 
 test("Admission lifecycle reuses only the active runtime identity without resetting queued authority", async () => {
   const storage = createTestUpdateWorkerJournal([]);
