@@ -21274,6 +21274,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   let thread = 40, message = 100, poll: ((response: Response) => void) | undefined, bootstrap = true;
   const views = new Map<number, string[]>();
   const menuTargets: [unknown, unknown, number][] = [];
+  const confirmationEdits: unknown[] = [];
   const chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
   const restore = setTestFetch(async (input, init) => {
     const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {};
@@ -21311,6 +21312,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
     }
     if (method === "sendMessage" || method === "sendRichMessage" || method === "editMessageText") {
       if (JSON.stringify(body).includes("restored-answer")) replies.push([body.chat_id, body.message_thread_id]);
+      if (confirmations && method === "editMessageText" && menuTargets.some(([, , id]) => id === body.message_id))
+        confirmationEdits.push([body.chat_id, body.message_id, body.reply_markup]);
       const id = Number(body.message_id ?? ++message);
       const markup = body.reply_markup as import("../lib/keyboard.ts").TelegramInlineKeyboardMarkup | undefined;
       if (markup) {
@@ -21792,6 +21795,37 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       assert.deepEqual(copies, inputs.map(input => [input.message.message_id, 42]));
       assert.deepEqual(deleted, roots.map(root => ["deleteMessage", 77, root]));
       assert.deepEqual(journal.read().entries, entries.slice(inputs.length));
+      if (confirmations) {
+        const dialogs = menuTargets.map(([, , messageId]) => {
+          const [yes, no] = views.get(messageId)!;
+          return { messageId, yes: yes!, no: no! };
+        });
+        // A real publication in a different Thread cannot grant the source tab authority.
+        // A mismatched message in the right Thread reaches Pi but cannot consume either dialog.
+        const wrongThread = tap(dialogs[0]!.messageId, dialogs[0]!.yes);
+        const retained = [...held, wrongThread];
+        const checkTaps = async (phase: string, actions: ReturnType<typeof tap>[], expected: (string | undefined)[]) => {
+          await deliver(...actions);
+          await waitForRuntimeState(t, phase, () => actions.every(action => answers.has(action.callback_query.id)) &&
+            readShared().entries.length === retained.length);
+          assert.deepEqual(actions.map(action => answers.get(action.callback_query.id)), expected);
+          assert.deepEqual(readShared().entries.map(row => row.update), retained);
+          assert.equal(answers.has(wrongThread.callback_query.id), false);
+        };
+        await deliver(wrongThread);
+        const destination = peer.target.threadId;
+        const expired = "Confirmation expired";
+        await checkTaps("crossed confirmation messages", dialogs.map(({ yes }, i) =>
+          tap(dialogs[1 - i]!.messageId, yes, destination)), [expired, expired]);
+        assert.deepEqual(confirmationEdits, []);
+        for (const [i, { messageId, yes, no }] of dialogs.entries()) {
+          await checkTaps("exact confirmation cancellation", [tap(messageId, no, destination)], [undefined]);
+          await checkTaps("spent confirmation controls", [tap(messageId, yes, destination), tap(messageId, no, destination)], [expired, expired]);
+          assert.deepEqual(confirmationEdits, dialogs.slice(0, i + 1).map(dialog => [77, dialog.messageId, { inline_keyboard: [] }]));
+        }
+        assert.equal(menuTargets.length, 2);
+        assert.deepEqual(deleted, roots.map(root => ["deleteMessage", 77, root]));
+      }
       if (nameDialog) {
         const cancel = tap(menuTargets[0]![2], "thread-name:cancel", peer.target.threadId);
         await deliver(cancel);
