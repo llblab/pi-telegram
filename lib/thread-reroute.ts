@@ -2450,7 +2450,7 @@ export async function editTelegramAllInputChooser(
 
 /** Publish an All chooser without transferring its polling custody to a Pi client. */
 export async function publishTelegramAllInputChooser(input: {
-  kind: "start" | "help" | "name" | "new" | "compact" | "text" | "attachment" | NonNullable<ReturnType<typeof Commands.getTelegramSelectedMenuName>>;
+  kind: "start" | "help" | "name" | "new" | "compact" | "continue" | "abort" | "next" | "stop" | "text" | "attachment" | NonNullable<ReturnType<typeof Commands.getTelegramSelectedMenuName>>;
   phase: RoutingStatePhase;
   store: Threads.TelegramWorkspaceRestore;
   authority: Threads.TelegramWorkspaceRestoreAuthority;

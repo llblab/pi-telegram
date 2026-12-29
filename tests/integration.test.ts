@@ -21187,6 +21187,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["unfamiliar", "offers fresh plain text in unfamiliar Threads without claiming the tabs"],
   ["menus", "routes literal menus from an unfamiliar Thread to the selected busy peer"],
   ["confirmations", "routes only literal /new and /compact confirmations from an unfamiliar Thread to a busy peer"],
+  ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
   ["confirmed", "executes each routed /compact and /new confirmation once at the selected Pi"],
   ["first menu", "routes only the first-contact menu from an unfamiliar Thread after registration and selection"],
   ["name", "routes bare /name from an unfamiliar Thread to the selected busy peer"],
@@ -21232,7 +21233,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const nameDialog = scenario === "name" || scenario === "first name" ? Promise.withResolvers<void>() : undefined;
   const positive = scenario === "confirmed";
   const confirmations = positive || scenario === "confirmations";
-  const menus = confirmations || scenario === "menus" || scenario === "first menu" || !!nameDialog;
+  const controls = scenario === "controls";
+  const menus = controls || confirmations || scenario === "menus" || scenario === "first menu" || !!nameDialog;
   const registration = firstUnfamiliar || (menus && firstContact) ? Promise.withResolvers<void>() : undefined;
   const unfamiliar = menus || firstUnfamiliar || scenario === "unfamiliar";
   const cancelSecond = unfamiliar || cancelSibling || scenario === "cancel both";
@@ -21721,16 +21723,17 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       return { ...input, message: { ...input.message, message_thread_id: thread, is_topic_message: true, ...fields } };
     };
     if (menus) {
-      const commands = confirmations ? ["new", "compact"] : nameDialog ? ["name"] : firstContact ? ["queue"] : ["help", "model", "thinking", "queue", "settings"];
+      const commands = controls ? ["continue", "abort", "next", "stop"] : confirmations ? ["new", "compact"] : nameDialog ? ["name"] : firstContact ? ["queue"] : ["help", "model", "thinking", "queue", "settings"];
       let id = 0;
       const inputs = commands.map(name => addressed(++id, 53, `/${name}`));
       const held = firstContact ? [addressed(++id, 53, inputs[0]!.message.text), addressed(++id, 54, "/help")] :
         (confirmations ? ["/new extra", "/compact@fixture_bot", "/compact now", "/new\n", "/quit"] :
-          ["/queue extra", "/help@fixture_bot", " /model", "/settings\n", "/name Manual", "/name@fixture_bot", "/start", "/status", "/stop"])
+          ["/queue extra", "/help@fixture_bot", " /model", "/settings\n", "/name Manual", "/name@fixture_bot", "/start", "/status", "/stop now", "/abort@fixture_bot", "/next\n", " /continue"])
           .map(text => addressed(++id, 53, text));
       const batch = [...inputs, ...held];
       const model = createRuntimeModel("fixture", "selected-model", true);
-      ctx = createRuntimeModelContext({ model, availableModels: [model] });
+      let aborts = 0;
+      ctx = createRuntimeModelContext({ model, availableModels: [model], abort: () => { aborts++; } });
       if (positive) {
         Object.assign(ctx, { compact({ onComplete }: { onComplete(): void }) { compactions++; onComplete(); } });
         await connect();
@@ -21776,6 +21779,22 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         assert.ok(choice);
         const select = tap(root, choice);
         await deliver(select, tap(root, choice));
+        if (controls) {
+          const retained = i < 3;
+          await waitForRuntimeState(t, `selected /${commands[i]} control`, () => answers.get(select.callback_query.id) === "Sent" &&
+            admitted.length === i + 1 && aborts === i && readShared().entries.length === entries.length - i - 1 + Number(retained) &&
+            (!retained || readShared().entries[0]?.state === "queued"));
+          const remaining = readShared().entries;
+          assert.deepEqual(remaining.map(row => row.update), [...(retained ? inputs.slice(0, 1) : []), ...batch.slice(i + 1)]);
+          if (retained) {
+            const queued = remaining[0]!;
+            assert.ok(queued.queueReceiptId);
+            assert.equal(queued.inputProvenance?.recipientBindingKey, peer.profileKey);
+            assert.deepEqual(queued.inputProvenance?.executionUpdate, (admitted[0] as unknown[])[0]);
+          }
+          assert.deepEqual(prompts, []);
+          continue;
+        }
         await waitForRuntimeState(t, `selected /${commands[i]} menu`, () => answers.get(select.callback_query.id) === "Sent" &&
           menuTargets.length === i + 1 && readShared().entries.length === entries.length - i - (nameDialog ? 0 : 1));
         const [chatId, threadId, menuId] = menuTargets[i]!;

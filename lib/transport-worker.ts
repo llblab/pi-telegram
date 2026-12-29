@@ -816,10 +816,12 @@ function allInputKind(entry: TelegramUpdateJournalEntry, operator: number) {
   }
   if (!isTelegramUnquotedAllText(entry, operator) || !message.text.trim()) return;
   if (!message.text.trimStart().startsWith("/")) return "text" as const;
-  // Only literal commands. The recipient opens UI only; routing never confirms a session action.
+  // Only literal built-ins. The recipient owns queue effects and session confirmations.
   const action = buildTelegramCommandAction(parseTelegramOperatorCommand([message])?.name);
   const name = action.kind === "help" ? action.commandName
-    : action.kind === "name" || action.kind === "new" || action.kind === "compact" ? action.kind : getTelegramSelectedMenuName(action);
+    : action.kind === "name" || action.kind === "new" || action.kind === "compact" ||
+      action.kind === "continue" || action.kind === "abort" || action.kind === "next" || action.kind === "stop"
+      ? action.kind : getTelegramSelectedMenuName(action);
   if (name && message.text === `/${name}`) return name;
 }
 
