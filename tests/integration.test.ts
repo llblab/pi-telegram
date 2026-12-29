@@ -19043,10 +19043,24 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
       const base = ${JSON.stringify(artifact === "source" ? "./lib/" : "./dist/lib/")}, ext = ${JSON.stringify(artifact === "source" ? ".ts" : ".js")};
       const journal = await import(base + "journal" + ext);
       let drops = 0, arrivals = 0, donorExecutions = 0, originalItem;
+      const transfer = [];
       if (lost && role === "recipient") {
         const path = base + "bus-follower" + ext, follower = await import(path);
         const { sendTelegramBusLocalEnvelope } = await import(base + "bus" + ext);
-        mock.module(path, { namedExports: { ...follower, createTelegramBusFollowerRuntimeAssembly(ports) {
+        let published;
+        mock.module(path, { namedExports: { ...follower,
+          createTelegramBusHandoffSession(ports) {
+            // Observe the actual publication and wake without taking a second journal loan.
+            return follower.createTelegramBusHandoffSession({ ...ports,
+              staging: { ...ports.staging, accept(receipt) {
+                const accepted = ports.staging.accept(receipt);
+                if (accepted) { published = receipt; transfer.push("published"); }
+                return accepted;
+              } },
+              dispatchNext(ctx) { transfer.push("wake"); return ports.dispatchNext(ctx); },
+            });
+          },
+          createTelegramBusFollowerRuntimeAssembly(ports) {
           const { receiver } = ports;
           return follower.createTelegramBusFollowerRuntimeAssembly({ ...ports, receiver: { ...receiver,
             async handleQueueHandoff(envelope, ...args) {
@@ -19062,6 +19076,11 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
             },
             shouldDropResponse(request, response) {
               if (request.kind !== "leader.offerQueueHandoff" || response.kind !== "bus.ack" || !response.ok) return false;
+              // The wake is observable before even this first positive reply can leave the recipient.
+              const result = response.result;
+              transfer.push(published && result?.receiptId === published.receiptId &&
+                result.sourceUpdateIds?.length === 1 && result.sourceUpdateIds[0] === 101 &&
+                result.queueOwner?.processId === process.pid && result.queueOwner.handoffId ? "recipient-ack" : "mismatch");
               drops++;
               mark("accepted-without-ack");
               return true;
@@ -19231,7 +19250,10 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
           mark("settled");
         }
         if (!control) await until("settled");
-        if (lost && role === "recipient") assert.deepEqual([arrivals, drops], [1, 1]);
+        if (lost && role === "recipient") {
+          assert.deepEqual([arrivals, drops], [1, 1]);
+          assert.deepEqual(transfer, ["published", "wake", "recipient-ack"]);
+        }
         assert.equal(sent.length, role === "recipient" && !steer && !control ? 1 : 0);
         if (role === "host") {
           assert.equal(topics, donor === "host" ? 2 : 3);
@@ -19239,8 +19261,10 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
           if (donor === "peer") await until("peer-done");
           if (control) assert.equal(menus, 1);
         }
-      } catch (error) { mark("failed"); console.error(error); throw error; }
-      finally {
+      } catch (error) {
+        if (lost) console.error(role, { arrivals, drops, transfer });
+        mark("failed"); console.error(error); throw error;
+      } finally {
         const stop = handlers.get("session_shutdown")?.({}, ctx);
         if (lost && role === donor && existsSync(join(dir, "settled"))) {
           await assert.rejects(stop, /queue items could not be discarded durably/);
