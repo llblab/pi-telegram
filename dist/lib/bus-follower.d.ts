@@ -86,6 +86,7 @@ export interface TelegramBusFollowerSessionReplacementSuspenderDeps {
 }
 export interface TelegramBusFollowerSessionRefreshHookDeps<TContext> {
     instanceId?: string;
+    getReplacement?: (ctx: TContext) => Threads.TelegramSessionReplacementIntent | undefined;
     registrationState: Pick<TelegramBusFollowerRegistrationState, "isRegistered">;
     registrationRuntime: Pick<TelegramBusFollowerRegistrationRuntime<TContext>, "registerWithLeader" | "setContext">;
     getLeaderState: () => TelegramLockState;

@@ -20822,6 +20822,164 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
+for (const threaded of [false, true])
+test(`Pi SDK replaces the registered Worker host on /new without changing the destination (${artifact}/${threaded ? "Threaded" : "Classic"})`, async t => {
+  const sdk = await import("@earendil-works/pi-coding-agent");
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const botToken = "123:sdk-new", botId = 123, chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
+  const thread = threaded ? { message_thread_id: 41 } : {};
+  const initial = sdk.SessionManager.create(dir, join(dir, "sessions")), sourceId = initial.getSessionId();
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sourceId, dir),
+    Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId }));
+  const events: string[] = [], gateways: unknown[] = [], inputs: unknown[] = [], results: unknown[] = [];
+  const registrations: unknown[] = [];
+  let firstInstance: string | undefined;
+  const { Socket } = await import("node:net"), write = Socket.prototype.write;
+  t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
+    if (typeof args[0] === "string" && args[0].includes('"kind":"follower.register"')) {
+      const { registration } = JSON.parse(args[0]);
+      firstInstance ??= registration.instanceId;
+      registrations.push([registration.sessionId === sourceId, !!firstInstance && registration.previousInstanceId === firstInstance,
+        registration.target?.threadId]);
+    }
+    return Reflect.apply(write, this, args);
+  });
+  const dialogs: { id: number; yes: string }[] = [], answers: string[] = [], errors: string[] = [];
+  let poll: ((response: Response) => void) | undefined, mid = 500, topics = 0, births = 0, switches = 0;
+  let runtime: import("@earendil-works/pi-coding-agent").AgentSessionRuntime | undefined;
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  const restore = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {}, ok = createRuntimeTelegramApiResponse;
+    if (method === "getMe") return ok({ id: botId, is_bot: true, username: "fixture_bot", has_topics_enabled: threaded });
+    if (method === "getUpdates") {
+      if (body.offset === -1) return ok([]);
+      return new Promise<Response>((resolve, reject) => {
+        poll = resolve;
+        const stop = () => {
+          if (poll === resolve) poll = undefined;
+          reject(new DOMException("stop", "AbortError"));
+        };
+        if (init?.signal?.aborted) stop(); else init?.signal?.addEventListener("abort", stop, { once: true });
+      });
+    }
+    if (method === "createForumTopic") return ok({ message_thread_id: 40 + ++topics, name: "Fixture" });
+    if (method === "getChat") return ok(chat);
+    if (method === "answerCallbackQuery") { answers.push(String(body.callback_query_id)); return ok(true); }
+    if (method === "sendMessage" || method === "sendRichMessage") {
+      const id = ++mid;
+      const markup = body.reply_markup as import("../lib/keyboard.ts").TelegramInlineKeyboardMarkup | undefined;
+      const yes = markup?.inline_keyboard.flat().find(cell => cell.callback_data?.endsWith(":yes"))?.callback_data;
+      if (yes) dialogs.push({ id, yes });
+      const outcome = String(body.text).match(/New session (started|cancelled|failed)/)?.[1];
+      if (outcome) results.push([body.chat_id, body.message_thread_id, outcome]);
+      if (yes || outcome) {
+        if (body.chat_id !== chat.id || body.message_thread_id !== thread.message_thread_id) errors.push("destination");
+      }
+      return ok({ message_id: id, message_thread_id: body.message_thread_id, chat });
+    }
+    if (!["deleteWebhook", "setMyCommands", "sendChatAction", "deleteMessage", "editMessageText", "editMessageReplyMarkup",
+      ...(threaded ? ["editForumTopic"] : [])].includes(method)) errors.push(method);
+    return ok(true);
+  });
+  const workspace = () => Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!;
+  try {
+    await config.write({ botToken, botId, allowedUserId: chat.id, lastUpdateId: 101 });
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    runtime = await sdk.createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+      const modelRuntime = await sdk.ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null,
+        modelsStorePath: join(dir, "models-cache.json"), allowModelNetwork: false, refreshOnCreate: false });
+      const services = await sdk.createAgentSessionServices({ cwd, agentDir, modelRuntime,
+        settingsManager: sdk.SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
+        resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+          extensionFactories: [pi => {
+            const birth = ++births;
+            pi.on("session_start", event => { events.push("start:" + birth + ":" + event.reason); });
+            pi.on("session_shutdown", event => { events.push("stop:" + birth + ":" + event.reason); });
+            pi.on("session_before_switch", event => {
+              if (event.reason !== "new") errors.push("unexpected switch");
+              return { cancel: ++switches === 1 };
+            });
+            // End fresh input at the public SDK boundary, before any provider or model work.
+            pi.on("input", (event, ctx) => {
+              inputs.push([birth, ctx.sessionManager.getSessionId(), event.text]);
+              return { action: "handled" };
+            });
+            pi.on("agent_start", () => { errors.push("unexpected inference"); });
+            extension({ ...pi, sendUserMessage(content, options) {
+              if (typeof content === "string" && content.startsWith("/telegram-connect --internal new ")) {
+                const file = read();
+                gateways.push([birth, file.acceptedThroughUpdateId, file.entries.length, options?.expandPromptTemplates]);
+              }
+              pi.sendUserMessage(content, options);
+            } }, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+          }] },
+      });
+      assert.equal(services.resourceLoader.getExtensions().errors.length, 0);
+      const created = await sdk.createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, noTools: "all" });
+      return { ...created, services, diagnostics: services.diagnostics };
+    }, { cwd: dir, agentDir: dir, sessionManager: initial });
+    const bind = (session: import("@earendil-works/pi-coding-agent").AgentSession) => session.bindExtensions({
+      mode: "rpc", uiContext: { notify() {}, setStatus() {} } as unknown as import("@earendil-works/pi-coding-agent").ExtensionUIContext,
+      commandContextActions: {
+        waitForIdle: () => session.waitForIdle(), newSession: options => runtime!.newSession(options),
+        reload: async () => assert.fail("unexpected reload"), fork: async () => assert.fail("unexpected fork"),
+        navigateTree: async () => assert.fail("unexpected navigation"), switchSession: async () => assert.fail("unexpected switch"),
+      },
+      onError: () => { errors.push("SDK extension error"); },
+    });
+    runtime.setRebindSession(bind);
+    const original = runtime.session;
+    await bind(original);
+    await original.prompt("/telegram-connect");
+    const deliver = async (update: object) => {
+      await waitForRuntimeState(t, "SDK /new long poll", () => !!poll);
+      const send = poll!;
+      poll = undefined;
+      send(createRuntimeTelegramApiResponse([update]));
+    };
+    const source = threaded ? readWorkerQueueOwner(dir, sourceId) : undefined;
+    for (const [i, id] of [102, 104].entries()) {
+      await deliver({ update_id: id, message: { ...thread, message_id: id, chat, from, text: "/new" } });
+      await waitForRuntimeState(t, "SDK /new confirmation " + i, () => dialogs.length > i && !read().entries.length);
+      const dialog = dialogs[i]!;
+      await deliver({ update_id: id + 1, callback_query: { id: String(id + 1), from, data: dialog.yes,
+        message: { ...thread, message_id: dialog.id, chat } } });
+      await waitForRuntimeState(t, "SDK /new outcome " + i, () => results.length > i);
+      assert.equal(workspace().sessionReplacement, undefined);
+      if (!i) assert.equal(runtime.session === original, true);
+    }
+    const successor = runtime.session.sessionManager.getSessionId();
+    assert.notEqual(successor, sourceId);
+    assert.equal(runtime.session === original, false);
+    assert.deepEqual(events, ["start:1:startup", "stop:1:new", "start:2:new"]);
+    assert.deepEqual([births, switches, topics], [2, 2, threaded ? 1 : 0]);
+    assert.deepEqual(registrations, [[true, false, undefined], [false, true, thread.message_thread_id]]);
+    assert.deepEqual(answers, ["103", "105"]);
+    assert.deepEqual(gateways, [[1, 103, 0, true], [1, 105, 0, true]]);
+    assert.deepEqual(results, ["cancelled", "started"].map(result => [77, thread.message_thread_id, result]));
+    if (source) {
+      const owner = readWorkerQueueOwner(dir, successor);
+      assert.deepEqual([owner.target, owner.slot], [source.target, source.slot]);
+      assert.notEqual(owner.instanceId, source.instanceId);
+      assert.deepEqual(workspace().workspaceBindings?.map(row => row.sessionId), [successor]);
+    } else assert.deepEqual([workspace().workspaceBindings ?? [], workspace().threads], [[], []]);
+    await deliver({ update_id: 106, message: { ...thread, message_id: 106, chat, from, text: "SDK successor only" } });
+    await waitForRuntimeState(t, "SDK successor input", () => inputs.length > 0);
+    assert.deepEqual(inputs, [[2, successor, threaded ? "[telegram|thread:A] SDK successor only" : "[telegram] SDK successor only"]]);
+    const file = read();
+    assert.deepEqual([file.acceptedThroughUpdateId, file.entries.length], [106, 0]);
+    assert.deepEqual(errors, []);
+  } catch (error) {
+    t.diagnostic(JSON.stringify({ events, gateways, answers, results, births, switches, topics, registrations, errors, phases: workerFailurePhases(dir) }));
+    throw error;
+  } finally {
+    try { await runtime?.dispose(); }
+    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
+}, 15000);
+
+for (const artifact of ["source", "compiled"] as const)
 for (const scenario of ["normal", "lost", "interrupted"] as const)
 test(scenario === "interrupted" ? `Classic Worker refuses unrelated /new success after interrupted withdrawal (${artifact})`
   : scenario === "lost" ? `Classic Worker loses /new acknowledgements after publication, cancellation and claim (${artifact})`

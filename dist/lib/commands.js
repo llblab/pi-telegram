@@ -3295,7 +3295,14 @@ export function createTelegramSessionActionAssembly(deps) {
         },
         onError: report,
     });
-    return { action, settlement };
+    return {
+        action, settlement,
+        getReplacement(ctx) {
+            const id = ctx.sessionManager?.getSessionId?.();
+            const intent = id && replacementSuccessors().get(id);
+            return intent && intent.cwd === ctx.cwd && intent.expiresAtMs > now() ? intent : undefined;
+        },
+    };
 }
 /** Bind native lifecycle requests to their original source and semantic session, never a cached Pi context. */
 export function createTelegramSessionActionRequests(deps) {

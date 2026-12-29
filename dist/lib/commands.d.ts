@@ -895,6 +895,7 @@ export declare function createTelegramSessionActionAssembly(deps: TelegramSessio
     settlement: {
         onSessionStart: (ctx: Pi.ExtensionContext) => void;
     };
+    getReplacement: (ctx: Pi.ExtensionContext) => TelegramSessionReplacementIntent | undefined;
 };
 interface TelegramSessionActionAuthority {
     isCurrent?: () => boolean;

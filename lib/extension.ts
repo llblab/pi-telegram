@@ -2379,6 +2379,7 @@ export default function (
         registrationState: telegramBusFollowerRegistrationState,
         registrationRuntime: telegramBusFollowerRegistration,
         captureRecipient: getTelegramManualFollowerProfileKey.captureRecipient,
+        getReplacement: sessionActionAssembly.getReplacement,
         instanceId: telegramInstanceId,
         suspendPolling: lockedPollingRuntime.suspend,
         isLeader: lockRuntime.owns,

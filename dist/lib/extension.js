@@ -2013,6 +2013,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
             registrationState: telegramBusFollowerRegistrationState,
             registrationRuntime: telegramBusFollowerRegistration,
             captureRecipient: getTelegramManualFollowerProfileKey.captureRecipient,
+            getReplacement: sessionActionAssembly.getReplacement,
             instanceId: telegramInstanceId,
             suspendPolling: lockedPollingRuntime.suspend,
             isLeader: lockRuntime.owns,

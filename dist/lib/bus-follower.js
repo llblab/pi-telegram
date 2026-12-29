@@ -1897,8 +1897,18 @@ export function createTelegramBusFollowerSessionRefreshHook(deps) {
                 }
             }
             else if (handoff) {
-                if (currentHandoff && lockState.kind === "active-here" && handoff.instanceId === deps.instanceId)
-                    return;
+                if (currentHandoff && lockState.kind === "active-here") {
+                    if (handoff.instanceId === deps.instanceId)
+                        return;
+                    // Pi recreates the host extension. Locked startup still needs the old identity
+                    // to register the exact SDK successor, not a second connection or a fresh tab.
+                    const intent = deps.getReplacement?.(ctx);
+                    if (intent && lockState.lock.pid === handoff.pid && lockState.lock.instanceId === handoff.instanceId &&
+                        intent.sourceInstanceId === handoff.instanceId && intent.sourceSessionId === handoff.recipient?.sessionId &&
+                        intent.profileName === (handoff.profileName ?? "default") && intent.target.chatId === handoff.target.chatId &&
+                        intent.target.threadId === handoff.target.threadId && intent.slot === handoff.slot)
+                        return;
+                }
                 setTelegramFollowerSessionHandoff(undefined);
             }
         }

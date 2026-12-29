@@ -6939,6 +6939,34 @@ test("Bus follower session refresh re-registers with the handed-off target", asy
   ]);
 });
 
+test("Recreated SDK host preserves only the matching elected replacement for locked startup", async () => {
+  const target = { chatId: 7, threadId: 42 }, createdAtMs = Date.now();
+  const handoff = { pid: process.pid, instanceId: "old", target, createdAtMs, slot: "A",
+    recipient: { sessionId: "source", originSessionId: "source", parent: "parent" } };
+  const intent = { continuity: "workspace-thread" as const, cwd: "/repo", profileName: "default",
+    sourceSessionId: "source", sourceInstanceId: "old", sourceUpdateId: 1, target, slot: "A",
+    messageId: 2, createdAtMs, expiresAtMs: createdAtMs + 30000 };
+  try {
+    for (const fault of ["none", "owner", "pid", "profile", "instance", "session", "target", "slot"] as const) {
+      setTelegramFollowerSessionHandoff(handoff);
+      await createTelegramBusFollowerSessionRefreshHook({
+        instanceId: "new", registrationState: createTelegramBusFollowerRegistrationState(),
+        registrationRuntime: {
+          async registerWithLeader() { return assert.fail("Locked startup owns registration"); },
+          setContext() { assert.fail("Not registered"); },
+        },
+        getLeaderState: () => ({ kind: "active-here", lock: { instanceId: fault === "owner" ? "other" : "old",
+          pid: fault === "pid" ? process.pid + 1 : process.pid } }),
+        getReplacement: () => ({ ...intent, ...(fault === "profile" && { profileName: "work" }),
+          ...(fault === "session" && { sourceSessionId: "other" }), ...(fault === "instance" && { sourceInstanceId: "other" }),
+          ...(fault === "target" && { target: { ...target, threadId: 43 } }), ...(fault === "slot" && { slot: "B" }) }),
+        updateStatus() {}, recordRuntimeEvent() {},
+      })({ cwd: "/repo" });
+      assert.equal(getTelegramFollowerSessionHandoff(), fault === "none" ? handoff : undefined, fault);
+    }
+  } finally { setTelegramFollowerSessionHandoff(undefined); }
+});
+
 test("Only locked startup may register a reloaded host or peer with its exact handoff", async () => {
   const registrationState = createTelegramBusFollowerRegistrationState();
   const handoff = { pid: process.pid, profileName: "work", instanceId: "old-work", createdAtMs: Date.now(),

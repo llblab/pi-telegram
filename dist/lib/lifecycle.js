@@ -423,6 +423,7 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
                 registrationState: deps.follower.registrationState,
                 registrationRuntime: deps.follower.registrationRuntime,
                 getLeaderState: deps.follower.getLeaderState,
+                getReplacement: event.reason === "new" ? deps.follower.getReplacement : undefined,
                 getActiveProfileName: deps.follower.getActiveProfileName,
                 isSessionActive: isCurrent,
                 updateStatus: deps.follower.updateStatus,
