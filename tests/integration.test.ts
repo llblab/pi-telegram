@@ -21187,6 +21187,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["unfamiliar", "offers fresh plain text in unfamiliar Threads without claiming the tabs"],
   ["menus", "routes literal menus from an unfamiliar Thread to the selected busy peer"],
   ["confirmations", "routes only literal /new and /compact confirmations from an unfamiliar Thread to a busy peer"],
+  ["All controls", "routes literal queue controls from All and dispatches the selected continuation before older work"],
   ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
   ["confirmed", "executes each routed /compact and /new confirmation once at the selected Pi"],
   ["first menu", "routes only the first-contact menu from an unfamiliar Thread after registration and selection"],
@@ -21234,6 +21235,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const positive = scenario === "confirmed";
   const confirmations = positive || scenario === "confirmations";
   const controls = scenario === "controls";
+  const allControls = scenario === "All controls";
+  const dispatchNotices: unknown[] = [];
   const menus = controls || confirmations || scenario === "menus" || scenario === "first menu" || !!nameDialog;
   const registration = firstUnfamiliar || (menus && firstContact) ? Promise.withResolvers<void>() : undefined;
   const unfamiliar = menus || firstUnfamiliar || scenario === "unfamiliar";
@@ -21321,6 +21324,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       return ok({ message_id: message });
     }
     if (method === "sendMessage" || method === "sendRichMessage" || method === "editMessageText") {
+      if (allControls && String(body.text).includes("Dispatching next queued turn"))
+        dispatchNotices.push([body.chat_id, body.message_thread_id, (body.reply_parameters as { message_id?: number })?.message_id]);
       if (JSON.stringify(body).includes("restored-answer")) replies.push([body.chat_id, body.message_thread_id]);
       if (confirmations && method === "editMessageText" && menuTargets.some(([, , id]) => id === body.message_id))
         confirmationEdits.push([body.chat_id, body.message_id, body.reply_markup]);
@@ -21722,6 +21727,79 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const input = prompt(id, text);
       return { ...input, message: { ...input.message, message_thread_id: thread, is_topic_message: true, ...fields } };
     };
+    if (allControls) {
+      const owner = readWorkerQueueOwner(dir, ctx.sessionManager.getSessionId());
+      assert.deepEqual(owner.target, { chatId: 77, threadId: 41 });
+      let id = 0, aborts = 0;
+      ctx.isIdle = () => false;
+      ctx.abort = () => { aborts++; };
+      await handlers.get("input")!({ source: "interactive" }, ctx);
+      await handlers.get("agent_start")!({}, ctx);
+      const route = async (command: string, waiting: number, expectedAborts: number) => {
+        const input = prompt(++id, command);
+        const before = copies.length;
+        await deliver(input);
+        const original = () => readShared().entries.find(row => row.updateId === input.update_id);
+        await waitForRuntimeState(t, `${command} All chooser`, () => !!original()?.routingInput?.chooser);
+        const row = original()!;
+        const { threadId, messageId } = row.routingInput!.chooser!;
+        assert.ok(threadId && threadId !== owner.target.threadId);
+        const tap = (data: string) => ({ update_id: ++id, callback_query: { id: `tap-${id}`, from, data,
+          message: { chat, message_id: messageId, message_thread_id: threadId } } });
+        const root = views.get(messageId)!;
+        assert.deepEqual(root.map(value => value.split(":")[0]), ["reroutemenu"]);
+        const open = tap(root[0]!);
+        await deliver(open);
+        await waitForRuntimeState(t, "All control destinations", () => answers.has(open.callback_query.id) &&
+          readShared().acceptedThroughUpdateId === id && readShared().entries.length === waiting + 1);
+        assert.deepEqual(original(), row);
+        assert.deepEqual(copies.slice(before), [[input.message.message_id, threadId]]);
+        const choice = views.get(messageId)!.find(value => value.startsWith("reroute:") && value.endsWith(":41"));
+        assert.ok(choice);
+        const select = tap(choice), duplicate = tap(choice);
+        await deliver(select, duplicate);
+        const after = command === "/stop" ? 0 : waiting + Number(command === "/continue");
+        await waitForRuntimeState(t, `${command} selection and duplicate settlement`, () => {
+          const snapshot = readShared();
+          return answers.get(select.callback_query.id) === "Sent" && snapshot.acceptedThroughUpdateId === id &&
+            snapshot.entries.length === after && snapshot.entries.every(entry => entry.state === "queued") && aborts === expectedAborts;
+        });
+        assert.notEqual(answers.get(duplicate.callback_query.id), "Sent");
+        assert.deepEqual(copies.slice(before), [[input.message.message_id, threadId], [forwardedIds[before], 41]]);
+        assert.deepEqual(prompts, []);
+        if (command !== "/continue") return;
+        // A continuation is a control-lane prompt, not a status/model control action.
+        const queued = original()!;
+        assert.ok(queued.queueReceiptId);
+        assert.deepEqual([queued.update, queued.queueKind, queued.queueOwner?.instanceId, queued.inputProvenance?.recipientBindingKey],
+          [input, "prompt", owner.instanceId, owner.profileKey]);
+        assert.deepEqual(queued.routingInput, { ...row.routingInput!, phase: "selected" });
+        assert.deepEqual(queued.inputProvenance?.executionUpdate, { update_id: input.update_id, message: {
+          ...input.message, message_id: forwardedIds.at(-1), message_thread_id: 41,
+          pi_telegram_source_update_id: input.update_id } });
+        return queued;
+      };
+      const first = await route("/continue", 0, 0);
+      await route("/abort", 1, 1);
+      assert.deepEqual(readShared().entries, [first]);
+      await route("/stop", 1, 2);
+      const normal = addressed(++id, 41, "older work");
+      await deliver(normal);
+      await waitForRuntimeState(t, "older queued prompt", () => readShared().entries.some(row => row.updateId === id && row.state === "queued"));
+      const older = readShared().entries[0]!;
+      const next = await route("/continue", 1, 2);
+      const anchor = forwardedIds.at(-1);
+      await route("/next", 2, 3);
+      assert.deepEqual(readShared().entries, [older, next]);
+      ctx.isIdle = () => true;
+      await handlers.get("agent_end")!({ messages: [] }, ctx);
+      await handlers.get("agent_settled")!({ aborted: true }, ctx);
+      await waitForRuntimeState(t, "continuation submitted", () => prompts.length > 0);
+      assert.deepEqual(prompts, ["[telegram|thread:A] continue"]);
+      assert.deepEqual(dispatchNotices, [[77, 41, anchor]]);
+      assert.deepEqual(readShared().entries, [older]);
+      return;
+    }
     if (menus) {
       const commands = controls ? ["continue", "abort", "next", "stop"] : confirmations ? ["new", "compact"] : nameDialog ? ["name"] : firstContact ? ["queue"] : ["help", "model", "thinking", "queue", "settings"];
       let id = 0;
