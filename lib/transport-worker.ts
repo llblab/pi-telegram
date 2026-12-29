@@ -2187,8 +2187,9 @@ export async function runTelegramTransportWorker(
                   assertRecipient();
                   if (result.status !== "accepted") throw new Error("All destination receipt is unconfirmed.");
                   // Reactions carry no Thread. Only the accepted destination copy addresses
-                  // the waiting continuation, never its original or the chooser's copy.
-                  if (allInputKind(original, operator) === "continue")
+                  // the waiting prompt, never its original or the chooser's copy.
+                  const kind = allInputKind(original, operator);
+                  if (kind === "continue" || kind === "text")
                     recordFollowerMessageOwnership({ follower: client, target, chatId: operator, messageId: routed[0]!.message_id });
                   if (unified) {
                     // The recipient already owns (or has spent) these rows. Never

@@ -21187,6 +21187,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["unfamiliar", "offers fresh plain text in unfamiliar Threads without claiming the tabs"],
   ["menus", "routes literal menus from an unfamiliar Thread to the selected busy peer"],
   ["confirmations", "routes only literal /new and /compact confirmations from an unfamiliar Thread to a busy peer"],
+  ["All reactions", "applies Skip and Priority only to accepted All prompt destinations"],
   ["All controls", "routes literal queue controls from All and dispatches the selected continuation before older work"],
   ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
   ["confirmed", "executes each routed /compact and /new confirmation once at the selected Pi"],
@@ -21727,7 +21728,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const input = prompt(id, text);
       return { ...input, message: { ...input.message, message_thread_id: thread, is_topic_message: true, ...fields } };
     };
-    if (allControls) {
+    if (allControls || scenario === "All reactions") {
       const owner = readWorkerQueueOwner(dir, ctx.sessionManager.getSessionId());
       assert.deepEqual(owner.target, { chatId: 77, threadId: 41 });
       let id = 0, aborts = 0;
@@ -21747,8 +21748,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         const tap = (data: string) => ({ update_id: ++id, callback_query: { id: `tap-${id}`, from, data,
           message: { chat, message_id: messageId, message_thread_id: threadId } } });
         const root = views.get(messageId)!;
-        assert.deepEqual(root.map(value => value.split(":")[0]), ["reroutemenu"]);
-        const open = tap(root[0]!);
+        if (allControls) assert.deepEqual(root.map(value => value.split(":")[0]), ["reroutemenu"]);
+        const open = tap(root.find(value => value.startsWith("reroutemenu:"))!);
         await deliver(open);
         await waitForRuntimeState(t, "All control destinations", () => answers.has(open.callback_query.id) &&
           readShared().acceptedThroughUpdateId === id && readShared().entries.length === waiting + 1);
@@ -21758,7 +21759,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         assert.ok(choice);
         const select = tap(choice), duplicate = tap(choice);
         await deliver(select, duplicate);
-        const after = command === "/stop" ? 0 : waiting + Number(command === "/continue");
+        const queuesPrompt = !allControls || command === "/continue";
+        const after = command === "/stop" ? 0 : waiting + Number(queuesPrompt);
         await waitForRuntimeState(t, `${command} selection and duplicate settlement`, () => {
           const snapshot = readShared();
           return answers.get(select.callback_query.id) === "Sent" && snapshot.acceptedThroughUpdateId === id &&
@@ -21767,7 +21769,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         assert.notEqual(answers.get(duplicate.callback_query.id), "Sent");
         assert.deepEqual(copies.slice(before), [[input.message.message_id, threadId], [forwardedIds[before], 41]]);
         assert.deepEqual(prompts, []);
-        if (command !== "/continue") return;
+        if (!queuesPrompt) return;
         // A continuation is a control-lane prompt, not a status/model control action.
         const queued = original()!;
         assert.ok(queued.queueReceiptId);
@@ -21779,6 +21781,44 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
           pi_telegram_source_update_id: input.update_id } });
         return queued;
       };
+      const reaction = (messageId: number, emoji: string) => ({ update_id: ++id, message_reaction: {
+        chat, user: from, message_id: messageId, date: Math.floor(Date.now() / 1000),
+        old_reaction: [], new_reaction: [{ type: "emoji", emoji }],
+      } });
+      if (!allControls) {
+        const skipped = await route("skip this", 0, 0);
+        const normal = await route("normal", 1, 0);
+        const priority = await route("priority", 2, 0);
+        const [copy, destination, , , , last] = forwardedIds;
+        const held = [reaction(skipped!.updateId, "👍"), reaction(copy!, "👍"),
+          reaction(skipped!.routingInput!.chooser!.messageId, "👍")];
+        await deliver(...held, reaction(destination!, "👎"), reaction(last!, "👍"));
+        await waitForRuntimeState(t, "destination reactions settled", () => {
+          const snapshot = readShared();
+          return snapshot.acceptedThroughUpdateId === id && snapshot.entries.length === 3 + held.length &&
+            snapshot.entries.slice(3).every((row, i) => row.updateId === held[i]!.update_id);
+        });
+        const retained = readShared().entries;
+        assert.deepEqual(retained.slice(0, 3), [skipped, normal, priority]);
+        assert.deepEqual(retained.slice(3).map(row => [row.update, row.state, row.inputClaim]),
+          held.map(update => [update, "pending", undefined]));
+        assert.deepEqual(prompts, []);
+        ctx.isIdle = () => true;
+        const finish = async () => {
+          await handlers.get("agent_end")!({ messages: [] }, ctx);
+          await handlers.get("agent_settled")!({ aborted: false }, ctx);
+        };
+        await finish();
+        await waitForRuntimeState(t, "priority submission", () => prompts.length > 0);
+        assert.deepEqual(prompts, ["[telegram|thread:A] priority"]);
+        assert.deepEqual(readShared().entries, [skipped, normal, ...retained.slice(3)]);
+        await handlers.get("agent_start")!({}, ctx);
+        await finish();
+        await waitForRuntimeState(t, "normal submission after Skip", () => prompts.length > 1);
+        assert.deepEqual(prompts, ["[telegram|thread:A] priority", "[telegram|thread:A] normal"]);
+        assert.deepEqual(readShared().entries, retained.slice(3));
+        return;
+      }
       const first = await route("/continue", 0, 0);
       await route("/abort", 1, 1);
       assert.deepEqual(readShared().entries, [first]);
@@ -21792,10 +21832,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const next = await route("/continue", 2, 2);
       const anchor = forwardedIds.at(-1);
       const react = async (emoji: string, remaining: number) => {
-        await deliver({ update_id: ++id, message_reaction: {
-          chat, user: from, message_id: cancelledAnchor, date: Math.floor(Date.now() / 1000),
-          old_reaction: [], new_reaction: [{ type: "emoji", emoji }],
-        } });
+        await deliver(reaction(cancelledAnchor, emoji));
         await waitForRuntimeState(t, `destination continuation reaction ${emoji}`, () => {
           const snapshot = readShared();
           return snapshot.acceptedThroughUpdateId === id && snapshot.entries.length === remaining;
