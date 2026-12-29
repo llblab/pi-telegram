@@ -64,6 +64,7 @@ import {
   type TelegramQueueAdmissionReceiptLike,
   type TelegramUpdateWorkerRuntimeDeps,
 } from "./updates.ts";
+import { normalizeTelegramWorkspacePath } from "./workspace-identity.ts";
 
 export type TelegramHeldCommandName =
   "start" | "help" | "abort" | "stop" | "next" | "continue";
@@ -5226,20 +5227,22 @@ export function createTelegramSessionActionAssembly(
       else await deps.store.load();
       assertCurrent();
       const sessionId = ctx.sessionManager.getSessionId();
+      // Workspace bindings store normalized CWDs; Pi's ctx.cwd is a raw platform path.
+      const normalizedCwd = normalizeTelegramWorkspacePath(ctx.cwd) ?? ctx.cwd;
       const binding =
         typeof target.threadId === "number"
           ? deps.store.getWorkspaceBindingByTarget(target)
           : undefined;
       if (
         typeof target.threadId === "number" &&
-        (!binding || binding.cwd !== ctx.cwd || binding.sessionId !== sessionId)
+        (!binding || binding.cwd !== normalizedCwd || binding.sessionId !== sessionId)
       ) {
         throw new Error("Telegram session replacement binding is unavailable.");
       }
       const createdAtMs = now();
       const intent: TelegramSessionReplacementIntent = {
         continuity: binding ? "workspace-thread" : "classic-chat",
-        cwd: binding?.cwd ?? ctx.cwd,
+        cwd: binding?.cwd ?? normalizedCwd,
         profileName: deps.getProfileName() ?? "default",
         sourceSessionId: sessionId,
         sourceUpdateId: updateId,
@@ -5316,7 +5319,7 @@ export function createTelegramSessionActionAssembly(
             );
           },
           profileName: deps.getProfileName() ?? "default",
-          cwd: ctx.cwd,
+          cwd: normalizeTelegramWorkspacePath(ctx.cwd) ?? ctx.cwd,
           sessionId,
         };
       },

@@ -14,6 +14,7 @@ import { escapeHtml } from "./rendering.js";
 import { formatTelegramConnectionFailure, } from "./status.js";
 import { TelegramApiAuthorityError, } from "./telegram-api.js";
 import { acquireTelegramUpdateRouting, carryTelegramUpdateExecutionFence, getTelegramUpdateExecutionFence, getTelegramUpdateSourceJournalBinding, inspectTelegramDeferredSource, prepareTelegramDeferredQueueAdmission, reportTelegramQueueAdmission, } from "./updates.js";
+import { normalizeTelegramWorkspacePath } from "./workspace-identity.js";
 /** Exact singleton operator-private text command original eligible for a held follower plan. */
 export function isTelegramSelectedHeldOriginal(update, target, operator, name) {
     if (!update ||
@@ -3196,17 +3197,19 @@ export function createTelegramSessionActionAssembly(deps) {
                 await deps.store.load();
             assertCurrent();
             const sessionId = ctx.sessionManager.getSessionId();
+            // Workspace bindings store normalized CWDs; Pi's ctx.cwd is a raw platform path.
+            const normalizedCwd = normalizeTelegramWorkspacePath(ctx.cwd) ?? ctx.cwd;
             const binding = typeof target.threadId === "number"
                 ? deps.store.getWorkspaceBindingByTarget(target)
                 : undefined;
             if (typeof target.threadId === "number" &&
-                (!binding || binding.cwd !== ctx.cwd || binding.sessionId !== sessionId)) {
+                (!binding || binding.cwd !== normalizedCwd || binding.sessionId !== sessionId)) {
                 throw new Error("Telegram session replacement binding is unavailable.");
             }
             const createdAtMs = now();
             const intent = {
                 continuity: binding ? "workspace-thread" : "classic-chat",
-                cwd: binding?.cwd ?? ctx.cwd,
+                cwd: binding?.cwd ?? normalizedCwd,
                 profileName: deps.getProfileName() ?? "default",
                 sourceSessionId: sessionId,
                 sourceUpdateId: updateId,
@@ -3260,7 +3263,7 @@ export function createTelegramSessionActionAssembly(deps) {
                     return ((await deps.follower?.requestSessionReplacement("settle", intent)) ?? false);
                 },
                 profileName: deps.getProfileName() ?? "default",
-                cwd: ctx.cwd,
+                cwd: normalizeTelegramWorkspacePath(ctx.cwd) ?? ctx.cwd,
                 sessionId,
             };
         },

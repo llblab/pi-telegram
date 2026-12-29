@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `Session replacement`: `/new` and successor settlement compare normalized Workspace CWDs, so Windows paths with a drive letter and backslashes no longer fail with a new-session error.
+
 ## 0.75.0: Isolated Telegram Transport
 
 - `Transport`: An elected Worker handles polling, routing and Bot API calls in both Classic DM and Threaded Mode. A busy hosting Pi no longer needs to process another session’s traffic. Each Pi, including the host, registers over local IPC and keeps its own queue, tools and replies. Stop all instances sharing an agent directory before updating them together.

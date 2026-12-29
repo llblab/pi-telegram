@@ -6074,6 +6074,81 @@ test("Classic session action publishes chat continuity without a Workspace bindi
   }]);
 });
 
+test("Threaded session replacement matches a normalized Workspace binding across Windows and POSIX CWD forms", async () => {
+  const cases = [
+    { bindingCwd: "/repo", ctxCwd: "/repo/./nested/.." },
+    ...(process.platform === "win32"
+      ? [{ bindingCwd: "c:/Users/shinobi", ctxCwd: "C:\\Users\\shinobi" }]
+      : []),
+  ];
+  for (const { bindingCwd, ctxCwd } of cases) {
+    const threadTarget = { chatId: 7, threadId: 8 };
+    const dispatched: string[] = [];
+    const intents: TelegramSessionReplacementIntent[] = [];
+    const results: string[] = [];
+    let intent: TelegramSessionReplacementIntent | undefined;
+    const createdAtMs = Date.now();
+    const assembly = createTelegramSessionActionAssembly({
+      sendUserMessage: async (content) => {
+        assert.equal(typeof content, "string");
+        dispatched.push(content as string);
+      },
+      store: {
+        load: async () => {}, refresh: async () => {},
+        getWorkspaceBindingByTarget: (target, sessionId) =>
+          target.chatId === threadTarget.chatId &&
+            target.threadId === threadTarget.threadId &&
+            (sessionId === undefined || sessionId === "session-new")
+            ? { cwd: bindingCwd, sessionId: sessionId ?? "session-old", slot: "A", threadName: "Atlas", target: threadTarget }
+            : undefined,
+        getSessionReplacementIntent: () => intent,
+        commitSessionReplacementIntent: async (next) => {
+          intent = next;
+          intents.push(next);
+          return true;
+        },
+        removeSessionReplacementIntent: async (expected) => {
+          if (intent !== expected) return false;
+          intent = undefined;
+          return true;
+        },
+      },
+      getProfileName: () => undefined,
+      ownsPersistence: () => true,
+      sendResult: async (_target, html) => { results.push(html); return { ok: true }; },
+      handoffTtlMs: 30_000,
+      now: () => createdAtMs,
+    });
+    assert.equal(assembly.action.scheduleAfterUpdate(41, { ...threadTarget, messageId: 9 }), true);
+    assembly.action.onUpdateCompleted(41);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    let newSessions = 0;
+    await assembly.action.handleInternalAction(
+      `new ${getInternalCommandToken(dispatched[0]!)}`, {
+        cwd: ctxCwd,
+        sessionManager: { getSessionId: () => "session-old" },
+        newSession: async () => { newSessions += 1; return { cancelled: false }; },
+      } as unknown as ExtensionCommandContext);
+    assert.equal(newSessions, 1, `${ctxCwd} must publish a replacement intent`);
+    assert.deepEqual(intents, [{
+      continuity: "workspace-thread", cwd: bindingCwd, profileName: "default",
+      sourceSessionId: "session-old", sourceUpdateId: 41, target: threadTarget,
+      messageId: 9, slot: "A", threadName: "Atlas", createdAtMs,
+      expiresAtMs: createdAtMs + 30_000,
+    }]);
+    assembly.settlement.onSessionStart({
+      cwd: ctxCwd,
+      sessionManager: { getSessionId: () => "session-new" },
+    } as unknown as ExtensionContext);
+    const deadline = Date.now() + 2_000;
+    while (results.length === 0 && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(results, ["<b>🆕 New session started.</b>"], `${ctxCwd} must settle the successor`);
+    assert.equal(intent, undefined, `${ctxCwd} must clear the settled intent`);
+  }
+});
+
 test("Follower Thread session action publishes and settles through leader-mediated authority", async () => {
   const threadTarget = { chatId: 7, threadId: 8 };
   const createHarness = (options: {
