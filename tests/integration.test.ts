@@ -16768,6 +16768,7 @@ for (const timing of ["during connect", "after connect", "after session replacem
   "with retained Threaded All input as /model", "with retained Threaded All input as /thinking",
   "with retained Threaded All input as /queue", "with retained Threaded All input as /settings",
   "with retained Threaded All input as /queue already paired",
+  "with retained Threaded All input as /new", "with retained Threaded All input as /compact already paired",
   "with retained Threaded All input as /name", "with retained Threaded All input as /name to a busy peer",
   "with retained Threaded All input as /name with lost response to a busy peer",
   "with retained Threaded All input as explicit /name Manual",
@@ -16783,7 +16784,7 @@ test(`Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
   const caption = commandCaption ? "/queue" : media && !["voice", "sticker", "video_note"].includes(media) ? "read this" : undefined;
   const historical = timing.includes("as historical"), provisioning = timing.endsWith("during provisioning");
   const plain = timing.includes("as plain text"), reply = timing.endsWith("as a reply");
-  const menuCommand = timing.match(/ as \/(help|model|thinking|queue|settings|name)\b/)?.[1], routeOnly = plain || !!menuCommand || !!file;
+  const menuCommand = timing.match(/ as \/(help|model|thinking|queue|settings|name|new|compact)\b/)?.[1], routeOnly = plain || !!menuCommand || !!file;
   const nameDialog = menuCommand === "name" ? { ack: Promise.withResolvers<void>(), followUp: createRuntimeDeferredResponse(),
     lost: timing.includes("lost response") } : undefined;
   const unsupported = timing.endsWith("retired /status") ? "/status" : timing.endsWith("explicit /name Manual") ? "/name Manual" : undefined;
@@ -17629,7 +17630,11 @@ test(`Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
         }
         assert.deepEqual([peerMessages, queueRequests], [[], []]);
       } else {
-        const prefix = menuCommand === "help" ? "menu" : menuCommand;
+        const prefix = menuCommand === "help" ? "menu" : menuCommand === "new" || menuCommand === "compact" ? "tgconfirm" : menuCommand;
+        if (prefix === "tgconfirm") {
+          assert.match(String(selected.text), menuCommand === "new" ? /Start a new session/ : /Compact session/);
+          assert.deepEqual(buttons(selected).flat().map(button => button.callback_data?.split(":").at(-1)), ["yes", "no"]);
+        }
         assert.ok(buttons(selected).flat().some(button => button.callback_data?.startsWith(prefix + ":")), menuCommand);
       }
     }
@@ -21181,6 +21186,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["direct", "routes directly addressed implicit Threads without claiming manual tabs"],
   ["unfamiliar", "offers fresh plain text in unfamiliar Threads without claiming the tabs"],
   ["menus", "routes literal menus from an unfamiliar Thread to the selected busy peer"],
+  ["confirmations", "routes only literal /new and /compact confirmations from an unfamiliar Thread to a busy peer"],
   ["first menu", "routes only the first-contact menu from an unfamiliar Thread after registration and selection"],
   ["name", "routes bare /name from an unfamiliar Thread to the selected busy peer"],
   ["first name", "routes first-contact /name from an unfamiliar Thread after registration and selection"],
@@ -21223,7 +21229,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
   const firstContact = scenario.startsWith("first "), firstUnfamiliar = scenario.startsWith("first unfamiliar");
   const nameDialog = scenario === "name" || scenario === "first name" ? Promise.withResolvers<void>() : undefined;
-  const menus = scenario === "menus" || scenario === "first menu" || !!nameDialog;
+  const confirmations = scenario === "confirmations";
+  const menus = confirmations || scenario === "menus" || scenario === "first menu" || !!nameDialog;
   const registration = firstUnfamiliar || (menus && firstContact) ? Promise.withResolvers<void>() : undefined;
   const unfamiliar = menus || firstUnfamiliar || scenario === "unfamiliar";
   const cancelSecond = unfamiliar || cancelSibling || scenario === "cancel both";
@@ -21703,11 +21710,12 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       return { ...input, message: { ...input.message, message_thread_id: thread, is_topic_message: true, ...fields } };
     };
     if (menus) {
-      const commands = nameDialog ? ["name"] : firstContact ? ["queue"] : ["help", "model", "thinking", "queue", "settings"];
+      const commands = confirmations ? ["new", "compact"] : nameDialog ? ["name"] : firstContact ? ["queue"] : ["help", "model", "thinking", "queue", "settings"];
       let id = 0;
       const inputs = commands.map(name => addressed(++id, 53, `/${name}`));
       const held = firstContact ? [addressed(++id, 53, inputs[0]!.message.text), addressed(++id, 54, "/help")] :
-        ["/queue extra", "/help@fixture_bot", " /model", "/settings\n", "/name Manual", "/name@fixture_bot", "/start", "/status", "/stop"]
+        (confirmations ? ["/new extra", "/compact@fixture_bot", "/compact now", "/new\n", "/quit"] :
+          ["/queue extra", "/help@fixture_bot", " /model", "/settings\n", "/name Manual", "/name@fixture_bot", "/start", "/status", "/stop"])
           .map(text => addressed(++id, 53, text));
       const batch = [...inputs, ...held];
       const model = createRuntimeModel("fixture", "selected-model", true);
@@ -21768,7 +21776,12 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
             [[input, "running", expected]]);
           nameDialog.resolve();
         } else {
-          const prefix = commands[i] === "help" ? "menu" : commands[i];
+          const prefix = confirmations ? "tgconfirm" : commands[i] === "help" ? "menu" : commands[i];
+          if (confirmations) {
+            const [yes, no] = views.get(menuId)!;
+            assert.match(yes!, /^tgconfirm:[a-f0-9]{32}:yes$/);
+            assert.equal(no, yes!.replace(/:yes$/, ":no"));
+          }
           assert.ok(views.get(menuId)?.some(data => data.startsWith(`${prefix}:`)), commands[i]);
         }
         await waitForRuntimeState(t, "recipient command disposition", () =>

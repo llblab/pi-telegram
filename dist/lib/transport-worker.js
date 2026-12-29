@@ -695,10 +695,10 @@ function allInputKind(entry, operator) {
         return;
     if (!message.text.trimStart().startsWith("/"))
         return "text";
-    // Only literal commands. The recipient opens the dialog or menu; arguments are not a routing grant.
+    // Only literal commands. The recipient opens UI only; routing never confirms a session action.
     const action = buildTelegramCommandAction(parseTelegramOperatorCommand([message])?.name);
     const name = action.kind === "help" ? action.commandName
-        : action.kind === "name" ? action.kind : getTelegramSelectedMenuName(action);
+        : action.kind === "name" || action.kind === "new" || action.kind === "compact" ? action.kind : getTelegramSelectedMenuName(action);
     if (name && message.text === `/${name}`)
         return name;
 }
