@@ -169,6 +169,35 @@ test(`Polling first observation reaches the native ${owner} without a new pollin
   assert.ok(h.scope); assert.throws(h.scope.assertCurrent); assert.deepEqual(h.errors, []);
 });
 
+for (const loss of ["generation", "transport", "replaced-port"] as const)
+test(`Ordinary polling retains both fences inside the request (${loss})`, async () => {
+  const h = firstObservationHarness();
+  let elected = true, entered = 0, localChecks = 0;
+  h.deps.onFirstUpdateBatch = undefined;
+  const request: typeof h.deps.getUpdates = async (_body, _signal, assertLocal) => {
+    entered++;
+    await Promise.resolve();
+    if (loss === "generation") h.deps.ctx = "successor";
+    else elected = false;
+    if (loss !== "replaced-port" && !elected) throw new Error("Transport revoked");
+    assertLocal!();
+    h.events.push("issued");
+    return h.raw;
+  };
+  h.deps.getUpdates = request;
+  h.deps.capturePollingAdmission = current => {
+    if (loss === "replaced-port") h.deps.getUpdates = (...args) => request(...args);
+    return {
+      current: () => current() && elected,
+      ordinaryGuard: { request, assertGeneration() { localChecks++; if (!current()) throw new Error("Generation revoked"); } },
+      assertBootstrap: () => assert.fail(), bootstrap: async () => assert.fail(), append: async () => assert.fail(),
+    };
+  };
+  await h.run();
+  assert.deepEqual([entered, localChecks, h.events.includes("issued"), h.events.includes("signal")],
+    [1, loss === "generation" ? 1 : 0, false, false]);
+});
+
 test("Polling first observation is closed before ordinary response and append callbacks", async () => {
   const h = firstObservationHarness();
   h.deps.onSuccessfulResponse = () => { assert.ok(h.scope); assert.throws(h.scope.assertCurrent); h.events.push("response"); };

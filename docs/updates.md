@@ -39,7 +39,7 @@ Each handler returns one of:
 - `"consume"` — `pi-telegram` skips its default routing for this update.
 - `"pass"` or `void` / `undefined` — `pi-telegram` routes the update normally. Other handlers registered after this one still run for the same update. For ordinary private messages and edits, interceptors share a detached view; changing it cannot strip or replace the original address or forwarded content used by built-in routing.
 
-The first handler that returns `"consume"` wins; later handlers are not called for that update. An [opt-in group reply](./delivery.md#replies-to-a-group-message) that claims its original update suppresses default routing even if the companion returns `"pass"`.
+The first handler that returns `"consume"` wins; later handlers are not called for that update. For a [rerouted album](./multi-instance-bus.md#leader-hosted-transport-worker), handle all members consistently. Consuming only some members prevents the entire Pi prompt; passed siblings remain held, not dispatched separately. An [opt-in group reply](./delivery.md#replies-to-a-group-message) that claims its original update suppresses default routing even if the companion returns `"pass"`.
 
 ## Registering a handler
 

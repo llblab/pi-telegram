@@ -2371,6 +2371,11 @@ export async function runTelegramTransportWorker(
     updateStatus() {}, stopTypingLoop() {},
     journal: {
       capturePollingAppend: current => unified ? {
+        // The API already checks this same election at every request boundary, including under State.
+        ordinaryGuard: {
+          request: api.getUpdates,
+          assertGeneration() { if (!current()) throw new Error("Telegram polling request authority changed."); },
+        },
         current: () => current() && authority.isCurrent(),
         assertBootstrap(cursor) {
           if (!current()) throw new Error("Worker bootstrap generation changed.");

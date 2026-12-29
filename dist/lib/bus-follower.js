@@ -13,7 +13,7 @@ import { bindTelegramForwardedAlbum, bindTelegramReroutedFile, TELEGRAM_REROUTED
 import { acceptTelegramHandoffForSettlement, bindTelegramFollowerStartSource, createTelegramUnifiedRecipientBinding, getTelegramQueueHandoffDonorOwner, isTelegramFollowerStartCarrier } from "./updates.js";
 import { classifyTelegramBusTransportError, getTelegramBusTransportRetryPolicy, TELEGRAM_BUS_REGISTRATION_RETRY, TelegramBusConnectionReadinessExpiredError, } from "./bus-transport.js";
 import { createTelegramBusFollowerDeliveryIdentity, getTelegramBusAlbumSourceIds, createTelegramBusForeignOwnedUpdateForwarder, createTelegramBusLocalServer, createTelegramBusRequestIdFactory, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusProtocolCompatibility, getTelegramBusRegistrationCompatibility, getTelegramBusSocketPath, hasTelegramBusCapability, parseTelegramBusQueueTarget, telegramQueueRecipientProof, TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, hasTelegramBusSteerQueueHandoffCapability, hasTelegramBusLiveConnectionEvictionCapability, supportsTelegramBusLiveConnectionEviction, isTelegramBusEnvelopeAuthorized, parseTelegramBusEnvelope, resolveTelegramBusSocketPath, sendTelegramBusLocalEnvelope, getTelegramBusDisplayModeCapability, isTelegramBusGuardedCall, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, TELEGRAM_BUS_CAPABILITY_CHANNEL_AUTHORING, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_HELD_COMMAND_CAPABILITIES, getTelegramBusHeldCommandCapabilities, TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, TelegramBusLocalAuthorityError, TelegramBusArtifactIpcError, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
-import { parseTelegramUpdateJournalQueueOwner, TelegramUpdateJournalError, createTelegramUnifiedInputJournalView, telegramJournalSourceAccess, runTelegramJournalStatePhase, } from "./journal.js";
+import { parseTelegramUpdateJournalQueueOwner, TelegramUpdateJournalError, createTelegramUnifiedInputJournalView, TELEGRAM_FOLLOWER_ALBUM_FIELD, telegramJournalSourceAccess, runTelegramJournalStatePhase, } from "./journal.js";
 import { TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS, TelegramFileTransactionBusyError, TelegramRuntimeStateError, captureTelegramWorkerInputSource, isSameTelegramLockOwner, } from "./locks.js";
 import * as Machine from "./machine.js";
 import { TelegramClassicOnlyError, TelegramFollowerRegistrationCancelledError, TelegramFollowerReadinessExpiredError } from "./polling.js";
@@ -3182,7 +3182,6 @@ export function createTelegramBusFollowerRegistrationRuntime(deps) {
     };
 }
 const TELEGRAM_FOLLOWER_START_SOURCE_FIELD = "pi_telegram_follower_start_source";
-const TELEGRAM_FOLLOWER_ALBUM_FIELD = "pi_telegram_album_message_ids";
 const TELEGRAM_FOLLOWER_FORWARD_BATCH_POSITION_FIELD = "pi_telegram_forward_comment_batch_position";
 /** One authenticated local operation request with the shared operation retry policy; no replay semantics. */
 function sendTelegramBusOperation(socketPath, timeoutMs, envelope, assertAuthority, onRequestIssued) {
@@ -3836,19 +3835,6 @@ export function createTelegramUnifiedInputRuntime(deps) {
                     }
                     for (const ready of packets) {
                         const claim = ready[0].inputClaim;
-                        const first = claim.executionUpdate.message;
-                        if (isRecord(first) && TELEGRAM_FOLLOWER_ALBUM_FIELD in first) {
-                            const members = ready.map(row => row.inputClaim.executionUpdate.message);
-                            const ids = members.map(message => isRecord(message) ? message.message_id : undefined);
-                            if (ready.length < 2 || ready.length > 10 || members.some((message, index) => {
-                                const prior = ready[index].inputClaim.owner;
-                                return !isRecord(message) || !isDeepStrictEqual(message[TELEGRAM_FOLLOWER_ALBUM_FIELD], ids) ||
-                                    !Number.isSafeInteger(ids[index]) || Number(ids[index]) <= Number(index ? ids[index - 1] : 0) ||
-                                    prior.instanceId !== claim.owner.instanceId || prior.processId !== claim.owner.processId ||
-                                    prior.processBirthId !== claim.owner.processBirthId || prior.sessionGeneration !== claim.owner.sessionGeneration;
-                            }))
-                                continue;
-                        }
                         const same = claim.owner.instanceId === owner.instanceId && claim.owner.processId === owner.processId &&
                             claim.owner.processBirthId === owner.processBirthId && claim.owner.sessionGeneration === owner.sessionGeneration;
                         const result = await runTelegramJournalStatePhase(authority.acquire, isCurrent, () => view.beginForwarded({ ready, recipientBindingKey, owner, isCurrent, recoverDeadOwner: !same }));

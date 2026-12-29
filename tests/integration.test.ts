@@ -6051,12 +6051,39 @@ async function createRuntimeSeedWorkspaceStore(): Promise<{ threads: Threads.Tel
 /** A Worker may atomically replace State during an assertion. Repeat only an interrupted read, never a decoded result. */
 function workerFailurePhases(dir: string) {
   try {
-    return fs.readFileSync(Paths.resolveTelegramRuntimeLogPath(dir), "utf8").split("\n").slice(-16).flatMap(line => {
-      if (!line) return [];
-      const event = JSON.parse(line);
-      const message = String(event.message ?? "");
+    // Serialized into the SDK child too. Attribute only an exact leader rejection,
+    // never an arbitrary message containing a familiar word or prefix.
+    const registration = new Map([
+      ["Workspace canonical snapshot changed before publication.", "workspace-snapshot"],
+      ["Workspace registration binding changed before publication.", "workspace-binding"],
+      ["Workspace publication authority changed.", "workspace-authority"],
+      ["Telegram follower Workspace binding changed before registration publication.", "follower-binding"],
+      ["Telegram follower registration changed before publication.", "registration-publication"],
+      ["Telegram follower registration changed before acknowledgement.", "registration-ack"],
+      ["Telegram API registration changed before acknowledgement.", "api-registration-ack"],
+      ["Telegram follower registration lost leader ownership.", "leader-ownership"],
+      ["Thread display mode changed; update or restart this follower before connecting.", "display-mode"],
+    ]);
+    const fd = fs.openSync(Paths.resolveTelegramRuntimeLogPath(dir), "r");
+    let lines: string[];
+    try {
+      const size = fs.fstatSync(fd).size, tail = Buffer.alloc(Math.min(size, 65536));
+      const offset = size - tail.length;
+      lines = tail.toString("utf8", 0, fs.readSync(fd, tail, 0, tail.length, offset)).split("\n");
+      if (offset) lines.shift();
+    } finally { fs.closeSync(fd); }
+    const label = (value: unknown) => typeof value === "string" && /^[a-z][a-z-]{0,62}$/u.test(value) ? value : undefined;
+    return lines.filter(Boolean).slice(-16).flatMap(line => {
+      let event;
+      try { event = JSON.parse(line); } catch { return []; }
+      const phase = label(event?.details?.phase);
+      const message = typeof event?.message === "string" ? event.message : "";
+      if (phase === "follower-register-rejected") {
+        const cause = event.category === "bus" && event.details.source === "leader" ? registration.get(message) : undefined;
+        return [[phase, undefined, cause ?? "unknown"]];
+      }
       const reason = /(?:busy|conflict|invalid|unavailable|refused|changed|unconfirmed|blocked|unbound|expired|not current|missing|stopped|unknown)/i.exec(message)?.[0];
-      return [[event.details?.phase, event.details?.guard, reason]];
+      return [[phase, label(event?.details?.guard), reason]];
     });
   } catch { return []; }
 }
@@ -6103,12 +6130,12 @@ function readWorkerQueueOwner(dir: string, sessionId: string) {
 function unifiedWorkerReader(dir: string, path: string, botIdentity: Journal.TelegramUpdateJournalBotIdentity) {
   const serialize = Journal.createTelegramJournalSourceSerialization(() =>
     Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
-  return () => serialize(() => {
+  return (mode?: "try") => serialize(() => {
     const result = Journal.readTelegramUpdateJournalSource({ ...Journal.telegramJournalSourceAccess(path), path,
       profile: "default", botIdentity, version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
     assert.equal(result.kind, "present");
     return result.file;
-  });
+  }, mode);
 }
 
 async function waitForWorkerPrompt(t: TestContext, dir: string, owner: ReturnType<typeof readWorkerQueueOwner>,
@@ -8078,8 +8105,11 @@ const singletonAppInputSetup = `
   } } });
 `;
 
-for (const source of [true, false]) for (const threaded of [false, true]) for (const [callbackKind, rich] of [["independent", false], ["read-only", false], ["read-only", true], ["state-written", false], ["pure", false], ["queued", true], ["deferred", false], ["conditional", true], ["lost-sdk", false], ["second-sdk", true], ["retained", true], ["partial-retained", true], ["retained-lost-sdk", true], ["retained-text", false], ["retained-text-mixed", false], ...(["timed-direct", "timed-direct-legacy", "timed-direct-proxy", "timed-direct-sdk-loss", "timed-direct-no-bot", "timed-direct-wrong-bot", "timed-direct-pure", "timed-direct-child-legacy", "timed-direct-child-bot", "timed-direct-child-thread", "timed-direct-parent-loss", "timed-direct-later"] as const).flatMap(kind => [[kind, false], [kind, true]] as const), ["app-coheads", false], ["app-coheads", true]] as const)
-test(`Production question root uses original SDK binding at birth, not ACK (${source ? "source" : "compiled"}/${threaded}/${callbackKind}/rich=${rich})`, async () => {
+for (const source of [true, false]) for (const threaded of [false, true]) for (const [callbackKind, rich] of [["independent", false], ["read-only", false], ["read-only", true], ["state-written", false], ["pure", false], ["queued", true], ["deferred", false], ["conditional", true], ["lost-sdk", false], ["second-sdk", true], ["retained", true], ["partial-retained", true], ["retained-lost-sdk", true], ["retained-text", false], ["retained-text-mixed", false], ...(["timed-direct", "timed-direct-legacy", "timed-direct-proxy", "timed-direct-sdk-loss", "timed-direct-no-bot", "timed-direct-wrong-bot", "timed-direct-pure", "timed-direct-child-legacy", "timed-direct-child-bot", "timed-direct-child-thread", "timed-direct-parent-loss", "timed-direct-later"] as const).flatMap(kind => [[kind, false], [kind, true]] as const), ["app-coheads", false], ["app-coheads", true],
+  ...(threaded ? [["registration-refusal", false] as const] : [])] as const) {
+const refusal = callbackKind === "registration-refusal";
+test(refusal ? `SDK root attributes a rejected Threaded registration without publication (${source ? "source" : "compiled"})` :
+  `Production question root uses original SDK binding at birth, not ACK (${source ? "source" : "compiled"}/${threaded}/${callbackKind}/rich=${rich})`, async () => {
   const result = await runNodeEval(`
     import assert from "node:assert/strict";
     import { mkdtemp, realpath, writeFile, readFile, rm } from "node:fs/promises";
@@ -8098,7 +8128,7 @@ test(`Production question root uses original SDK binding at birth, not ACK (${so
     };
     phase("import-start");
     const { observeRegistrationWorker } = await import("./tests/fixtures/registration-worker.ts");
-    const workerBroker = observeRegistrationWorker("sdk", ${source ? '"source"' : '"compiled"'});
+    const workerBroker = observeRegistrationWorker(${refusal ? '"sdk-refusal"' : '"sdk"'}, ${source ? '"source"' : '"compiled"'});
     const timedDirect = callbackKind.startsWith("timed-direct"), qualifiedDirect = callbackKind === "timed-direct" || callbackKind === "timed-direct-pure" || callbackKind === "timed-direct-later", timers = new Map(), refreshEntered = Promise.withResolvers(), refreshRelease = Promise.withResolvers(), refreshFinished = Promise.withResolvers();
     const retained = callbackKind.includes("retained"), textRetention = callbackKind.startsWith("retained-text"), pure = retained && callbackKind !== "retained-text-mixed" || ["pure", "deferred", "conditional", "lost-sdk", "second-sdk"].includes(callbackKind);
     const feedbackEntered = Promise.withResolvers(), feedbackRelease = Promise.withResolvers(), editorEntered = Promise.withResolvers(), editorRelease = Promise.withResolvers(), resultBegan = Promise.withResolvers();
@@ -8299,8 +8329,9 @@ test(`Production question root uses original SDK binding at birth, not ACK (${so
       await writeFile(join(dir, "telegram.json"), JSON.stringify({ botToken: "123:root-question", botId: 123, allowedUserId: 77, lastUpdateId: 0,
         threads: { automaticCleanup: false }, assistant: { activity: "quiet", rendering: ${JSON.stringify(rich ? "rich" : "html")} } }), { mode: 0o600 });
       extension(pi); await handlers.get("session_start")({}, ctx); await commands.get("telegram-connect").handler("", ctx);
-      phase("connected");
+      phase("connect-returned");
       assert.ok(Delivery.captureTelegramQuestionLifetimeOwner(), "Root must bind a native coordinated SDK owner, not merely pass a flag");
+      phase("sdk-owner-bound");
       const priorCapture = workerBroker.read("apiCaptured"), priorCheck = workerBroker.read("apiCurrent");
       const opening = await open();
       if (!opening.ok) assert.fail("First SDK publication refused: " + JSON.stringify({
@@ -8557,6 +8588,7 @@ test(`Production question root uses original SDK binding at birth, not ACK (${so
       const fs = await import("node:fs"), Paths = await import(base + "paths" + suffix);
       const workerFailurePhases = ${workerFailurePhases.toString()};
       console.error("root-question-failure", JSON.stringify({ polls, phases: workerFailurePhases(dir),
+        refusals: workerBroker.read("refusals"), captures: workerBroker.read("apiCaptured"),
         frames: error.stack?.match(/(?:eval1]|[\\w-]+\\.(?:ts|js)):\\d+:\\d+/g)?.slice(0, 6) }));
       throw error;
     } finally {
@@ -8573,7 +8605,22 @@ test(`Production question root uses original SDK binding at birth, not ACK (${so
   `, { nodeArgs: ["--experimental-test-module-mocks"], timeoutMs: callbackKind.startsWith("timed-direct") ? 20000 : 12000,
     readiness: { stdoutPrefix: "root-question-phase:import-complete:", startupTimeoutMs: 10000 } });
   assert.equal(result.signal, null);
+  if (refusal) {
+    const report = result.stderr.match(/^root-question-failure (.+)$/mu)?.[1];
+    assert.ok(report, "Missing SDK registration refusal diagnostic");
+    const { phases, refusals, captures } = JSON.parse(report);
+    assert.deepEqual(phases.filter(([phase]: string[]) => phase === "follower-register-rejected"),
+      [["follower-register-rejected", null, source ? "workspace-binding" : "unknown"]]);
+    assert.deepEqual([refusals, captures], [1, 0]);
+    assert.doesNotMatch(report, /private-fixture-detail|Workspace registration binding/u);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /Root must bind a native coordinated SDK owner/u);
+    assert.match(result.stdout, /root-question-phase:shutdown-done:/u);
+    assert.doesNotMatch(result.stdout, /sdk-owner-bound|root-question-original-binding-pass/u);
+    return;
+  }
   assert.equal(result.code, 0, result.stdout + result.stderr); assert.match(result.stdout, /root-question-original-binding-pass/u);
+  assert.match(result.stdout, /root-question-phase:sdk-owner-bound:/u);
   const phases = [...result.stdout.matchAll(/^root-question-phase:([^:\r\n]+):uptimeMs=(\d+):cpuMs=(\d+):pid=(\d+)$/gmu)];
   assert.equal(new Set(phases.map(row => row[4])).size, 1);
   assert.ok(phases.every((row, index) => Number(row[4]) > 0 && (index === 0 ||
@@ -8586,6 +8633,7 @@ test(`Production question root uses original SDK binding at birth, not ACK (${so
     assert.equal(phases.some(row => row[1] === name), callbackKind === "app-coheads", "Only the app co-head control may execute its separate app setup/mutation");
   assert.equal(phases.some(row => row[1] === "callback-sdk-context-ready"), callbackKind !== "app-coheads", "Callbacks retain the same original SDK renewal without the unrelated app control");
 }, callbackKind.startsWith("timed-direct") ? 35000 : 25000);
+}
 
 type FollowerSdkFirstSendScenario = {
   /** Stable registration/shard identity only; the child never receives it. */
@@ -13737,7 +13785,10 @@ test(`Production warm Restore refusal attributes its original reader (${artifact
     extension(follower.pi);
     await follower.handlers.get("session_start")?.({}, followerCtx);
     if (origin === "local") changeRestore(false);
-    const before = Locks.readTelegramRuntimeState(statePath).profiles.default!.workspace;
+    // A concurrent Worker publication can replace State between stat and read.
+    const readWorkspace = () => Locks.withTelegramRuntimeStateTransaction(statePath, () =>
+      Locks.readTelegramRuntimeState(statePath).profiles.default!.workspace);
+    const before = readWorkspace();
     const pollerCalls = polls, deletionsBefore = deletions;
     await follower.commands.get("telegram-connect")!.handler("", followerCtx);
     const events = (await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line));
@@ -13756,7 +13807,7 @@ test(`Production warm Restore refusal attributes its original reader (${artifact
       assert.equal(events.some(e => e.details?.phase === (origin === "local" ? "follower-register-rejected" : "follower-readiness-refresh-refused")), false, "Local refresh and correlated remote rejection remain distinct");
       assert.equal(creations, 1, "Refusal cannot provision a follower Thread");
       await assert.rejects(follower.tools.get("telegram_message")!.execute("refused-evidence", { text: "Fixture", chat_id: 77, thread_id: 999 }));
-      assert.deepEqual(Locks.readTelegramRuntimeState(statePath).profiles.default!.workspace, before, "Neither cache nor protocol failure repairs or overwrites canonical evidence");
+      assert.deepEqual(readWorkspace(), before, "Neither cache nor protocol failure repairs or overwrites canonical evidence");
     }
     assert.equal(takeovers, 0, "Changing the warning grants no takeover path");
     assert.equal(polls, pollerCalls, "The follower never starts another poller");
@@ -20905,6 +20956,8 @@ for (const [scenario, title, replaceProtected = false] of [
   ["cancel both", "cleans up after cancelling both siblings"],
   ["cold cancellation", "recovers only the committed sibling cancellation across replacement"],
   ["album", "routes a cross-batch All album to one busy peer"],
+  ["consume first", "protects the tail after a companion consumes the first rerouted album member"],
+  ["consume last", "protects the prefix after a companion consumes the last rerouted album member"],
   ["album restart", "recovers a cross-batch All album after recipient exit before queue acquisition"],
   ["album foreign", "protects a cross-batch All album when the recipient key changes after exit"],
   ["implicit album", "routes an implicit album in place to one busy peer"],
@@ -20926,7 +20979,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const foreignAlbum = scenario === "album foreign", sameRecipient = scenario === "album restart";
   const restartAlbum = foreignAlbum || sameRecipient;
   const unboundMedia = scenario.includes("unfamiliar ");
-  const inPlace = unboundMedia || scenario.startsWith("implicit "), media = inPlace || scenario === "album" || restartAlbum;
+  const consumed = scenario === "consume first" ? 5 : scenario === "consume last" ? 6 : undefined;
+  const inPlace = unboundMedia || scenario.startsWith("implicit "), media = inPlace || scenario === "album" || restartAlbum || !!consumed;
   const downloads: unknown[] = [], chooserAnchors: unknown[] = [];
   const cancelSibling = scenario === "cancel sibling";
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
@@ -21273,6 +21327,15 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         return expected;
       };
       let admitted: ReturnType<typeof packet> | undefined;
+      const intercepted: number[] = [];
+      if (consumed) {
+        t.after(Updates.registerTelegramUpdateHandler((_update, execution) => {
+          if (!execution || !ids.includes(execution.updateId)) return "pass";
+          intercepted.push(execution.updateId);
+          admitted ??= packet();
+          return execution.updateId === consumed ? "consume" : "pass";
+        }));
+      }
       if (unboundMedia) {
         t.after(Updates.registerTelegramUpdateHandler((_update, execution) => {
           if (execution?.updateId === 5) admitted ??= packet();
@@ -21290,6 +21353,25 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       assert.equal(fs.existsSync(separate), false);
       const selection = [tap(8, "reroute:"), tap(9, "reroute:")];
       await deliver(...selection);
+      if (consumed) {
+        await waitForRuntimeState(t, "one consumed member and one held sibling", () =>
+          intercepted.length >= 2 && packet().entries.length === 1 && readShared().entries.length === 1);
+        assertInitialAdmission(admitted);
+        const sibling = admitted!.entries.filter(row => row.updateId !== consumed);
+        assert.deepEqual(packet().entries, sibling);
+        await deliver({ update_id: 10, message: { ...prompt(10, "independent").message, message_thread_id: 42 } });
+        await waitForRuntimeState(t, "independent receipt beside held album", () => readShared().entries.some(row =>
+          row.updateId === 10 && row.state === "queued" && row.inputProvenance?.recipientBindingKey === peer.profileKey));
+        ctx.isIdle = () => true;
+        await handlers.get("agent_end")!({ messages: [] }, ctx);
+        await handlers.get("agent_settled")!({ aborted: false }, ctx);
+        await waitForRuntimeState(t, "independent prompt spent", () => prompts.length > 0 && readShared().entries.length === 1);
+        await waitForTimeout(TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS + 100, undefined, { signal: t.signal });
+        assert.deepEqual([intercepted, downloads, prompts], [[5, 6], [], ["[telegram|thread:B] independent"]]);
+        assert.deepEqual(readShared().entries, sibling);
+        assert.deepEqual(copies, [[[5, 6], 43], [forwardedIds.slice(0, 2), 42]]);
+        return;
+      }
       if (restartAlbum) {
         await waitForRuntimeState(t, "durable album before queue acquisition", () =>
           fs.existsSync(join(dir, sameRecipient ? "album-ready" : "album-entered")) &&
@@ -21562,8 +21644,11 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         return views.has(id) && !isDeepStrictEqual(views.get(id), roots.get(id));
       }));
       // The HTTP observer sees the edit before the Worker validates the original under State.
-      // Take locks in publication order so this inspection cannot veto that validation.
-      const redrawn = Locks.withTelegramRuntimeStateTransaction(Paths.resolveTelegramStatePath(dir), () => readShared());
+      // Take State first, but release it before yielding to a competing source reader.
+      const redrawn = await Journal.runTelegramJournalStatePhase(
+        operation => Locks.withTelegramRuntimeStateTransaction(Paths.resolveTelegramStatePath(dir), operation,
+          { recoverAbandoned: false, attempts: 1 }),
+        () => !t.signal.aborted, () => readShared("try"));
       assert.deepEqual(redrawn.entries, entries, "Redraw must preserve both original clocks and copies");
       const adopted = temporaryTabs();
       assert.equal(adopted.length, 2);

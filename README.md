@@ -59,7 +59,7 @@ Paste the bot token or accept the saved one. If you set a [token environment var
 /telegram-connect
 ```
 
-Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. Confirming takeover in a second Pi moves the connection there. The first Pi keeps its queued work but can no longer send Telegram replies. If delivery to the first Pi went unacknowledged, [takeover can repeat that input](./docs/multi-instance-bus.md#leader-hosted-transport-worker-planned). In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
+Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. Confirming takeover in a second Pi moves the connection there. The first Pi keeps its queued work but can no longer send Telegram replies. If delivery to the first Pi went unacknowledged, [takeover can repeat that input](./docs/multi-instance-bus.md#leader-hosted-transport-worker). In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
 
 Resume with `pi -c` to return to a remembered Thread. In a connected instance, `/resume` switches to the destination session’s Thread. `/new`, `/fork` and `/reload` keep the active profile for file-backed sessions. For an unrelated new session, connect explicitly.
 
@@ -276,9 +276,11 @@ Direct sends outside the default destination require an enabled group, a registe
 
 Upgrade all instances sharing the same bot together. Peers with different IPC protocol versions cannot register with each other; no journal conversion is required for IPC v4.
 
-Classic private DM mode is the base product mode. When Telegram private-chat Threaded Mode is available, the bridge enables a local leader/follower bus automatically:
+In both modes, one running Pi hosts a Worker that polls Telegram and makes Bot API calls for the bot. Each Pi keeps its own queue, tools and replies. If the hosting Pi is busy, the Worker can still receive messages and serve other sessions. It stops with the host process; there is no separate service.
 
-- One live leader owns `getUpdates`.
+Classic DM connects one session. When Telegram private-chat Threaded Mode is available, the bridge enables a local leader/follower bus automatically:
+
+- The leader hosts the Worker and registers its own session through the same local connection as followers.
 - Followers are visible Pi processes started by the operator.
 - Each connected instance gets a Telegram thread target.
 - Queued work for a live follower transfers through authenticated exact-journal handoff rather than replaying under the transport owner.
@@ -344,7 +346,7 @@ Stable public entrypoints are documented in [Public API](./docs/public-api.md), 
 
 Inbound recovery protects against **process crashes**, not power loss or storage failure. Keep `~/.pi/agent` on reliable storage with appropriate backups. Do not downgrade to a runtime that cannot read the current journal format: it could process already admitted input again. See [Durable Admission and Recovery](./docs/architecture.md#durable-admission-and-recovery).
 
-If messages stop arriving, check `/telegram-status --debug`. Classic DM can recover automatically after a long idle period. If the bridge cannot safely distinguish new messages from repeats, it pauses polling while accepted work drains. Do not delete journal files to force a restart.
+If messages stop arriving, check `/telegram-status --debug`. Check polling and the intended session’s queue separately: an active poll does not mean Pi received or ran a prompt. Classic DM can recover automatically after a long idle period. If the bridge cannot safely distinguish new messages from repeats, it pauses polling while accepted work drains. Do not delete journal files to force a restart.
 
 Configuration lives in `telegram.json`; runtime data lives under `<agent-dir>/tmp/pi-telegram`. Pending-input retention and cleanup rules are documented in [Session-Owned Journal Storage](./docs/multi-instance-bus.md#session-owned-journal-storage).
 

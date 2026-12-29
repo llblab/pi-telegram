@@ -810,6 +810,7 @@ export type TelegramUpdateJournalInputQueueGroupResult = {
  * transitions. Retry-only and custody metadata are intentionally excluded.
  */
 export declare function createTelegramUpdateJournalInputSourceDigest(entry: TelegramUpdateJournalEntry): TelegramUpdateJournalEntryDigest;
+export declare const TELEGRAM_FOLLOWER_ALBUM_FIELD = "pi_telegram_album_message_ids";
 /**
  * Pure whole-group running-input to queued-receipt transition plan for an upcoming
  * journal transaction. Every source must already own one exact running claim; the

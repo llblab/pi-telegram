@@ -23,7 +23,14 @@ type EmptyProbeJournal = {
 type PollingDigest = { updateId: number; sourceSha256: string };
 type PollingAdmissionReceipt = { nonExcludedUpdateIds: readonly number[]; addedUpdateIds?: readonly number[] };
 type DisjointCutover = ProbeScope & { revision: number; previous: PollingDigest[]; offset: undefined };
-type PollingBootstrap = {
+type PollingGrant = {
+  current: () => boolean;
+  /** This exact port independently fences transport on ordinary polls only.
+   * Bootstrap and low-cursor probes always retain their full local proof. */
+  readonly ordinaryGuard?: {
+    request: TelegramPollLoopTransportPorts<TelegramUpdate>["getUpdates"];
+    assertGeneration: () => void;
+  };
   assertBootstrap: (cursor: number | undefined) => void;
   bootstrap: (cursor: number | undefined) => Promise<void>;
 };
@@ -357,8 +364,7 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<
       pollingBatch?: PollingDigest[],
       cutover?: DisjointCutover,
     ) => PollingAdmissionReceipt;
-    capturePollingAppend?: (current: () => boolean) => PollingBootstrap & {
-      current: () => boolean;
+    capturePollingAppend?: (current: () => boolean) => PollingGrant & {
       append: (updates: readonly TUpdate[], polling: {
         expectedCursor: number | undefined; cursor: number; evidence?: PollingDigest[]; cutover?: DisjointCutover;
         preventRetry: () => void;
@@ -426,6 +432,7 @@ export function createTelegramDurablePollingRuntimeAssembly<
       const grant = capture(current);
       return {
         current: grant.current,
+        ordinaryGuard: grant.ordinaryGuard,
         assertBootstrap: grant.assertBootstrap,
         bootstrap: grant.bootstrap,
         append(updates, cursor, expectedCursor, evidence, preventRetry, cutover) {
@@ -1958,8 +1965,7 @@ export interface TelegramPollLoopTransportPorts<
     acceptedThroughUpdateId?: number,
     evidence?: PollingDigest[],
   ) => MaybePromise<unknown>;
-  capturePollingAdmission?: (current: () => boolean) => PollingBootstrap & {
-    current: () => boolean;
+  capturePollingAdmission?: (current: () => boolean) => PollingGrant & {
     append: (updates: readonly TUpdate[], cursor: number, expectedCursor: number | undefined,
       evidence: PollingDigest[] | undefined, preventRetry: () => void, cutover?: DisjointCutover) => Promise<void>;
   };
@@ -2135,6 +2141,7 @@ async function requestTelegramUpdatesWithinBudget<
   body: Record<string, unknown>,
   originalGetUpdates?: TelegramPollLoopDeps<TUpdate, TContext>["getUpdates"],
   assertAuthority?: () => void,
+  ordinaryGuard?: PollingGrant["ordinaryGuard"],
 ): Promise<TUpdate[]> {
   if (deps.signal.aborted) throw getTelegramPollingAbortReason(deps.signal);
   const configuredBudgetMs = deps.getUpdatesRequestBudgetMs?.(body);
@@ -2175,7 +2182,8 @@ async function requestTelegramUpdatesWithinBudget<
       const request = originalGetUpdates ?? deps.getUpdates;
       if (!assertAuthority) return request.call(deps, body, controller.signal);
       assertAuthority();
-      return request.call(deps, body, controller.signal, assertAuthority);
+      const local = ordinaryGuard?.request === request ? ordinaryGuard.assertGeneration : assertAuthority;
+      return request.call(deps, body, controller.signal, local);
     })
     .catch((error) => {
       if (controller.signal.aborted) {
@@ -2549,7 +2557,7 @@ export async function runTelegramPollLoop<
         getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs, appendUpdateBatch: deps.appendUpdateBatch,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId, signalUpdateWorker: deps.signalUpdateWorker, onFirstUpdateBatch: observe } : undefined;
       const token = owner?.config.botToken;
-      let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates, assertOrdinaryOwner);
+      let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates, assertOrdinaryOwner, ordinary?.ordinaryGuard);
       if (ordinary && !ordinary.current()) return;
       const observedPort = Object.getOwnPropertyDescriptor(deps, "onFirstUpdateBatch");
       if ((observedPort && !Object.hasOwn(observedPort, "value")) || observedPort?.value !== observe)

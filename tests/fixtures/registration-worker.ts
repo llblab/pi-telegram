@@ -99,6 +99,22 @@ if (!Threads.isMainThread) {
     } finally { clearInterval(keepAlive); }
   }
   const url = (name: string) => new URL(artifact === "source" ? `../../lib/${name}.ts` : `../../dist/lib/${name}.js`, import.meta.url).href;
+  if (phase === "sdk-refusal") {
+    const model: typeof import("../../lib/threads.ts") = await import(url("threads"));
+    mock.module(url("threads"), { namedExports: { ...model, createTelegramTopicTargetStore(options: Parameters<typeof model.createTelegramTopicTargetStore>[0]) {
+      const store = model.createTelegramTopicTargetStore(options), commit = store.commitWorkspaceRestoreRegistration;
+      store.commitWorkspaceRestoreRegistration = async (candidate, publish, pending) => {
+        // Force the canonical binding check to refuse without changing persisted State.
+        try { await commit({ ...candidate, bindingKey: "fixture-mismatch" }, publish, pending); }
+        catch (error) {
+          mark("refusals");
+          if (artifact === "compiled" && error instanceof Error) throw new Error(error.message + " private-fixture-detail");
+          throw error;
+        }
+      };
+      return store;
+    } } });
+  }
   if (phase === "publication" || phase === "connect-protocol") {
     const model: typeof import("../../lib/threads.ts") = await import(url("threads"));
     mock.module(url("threads"), { namedExports: { ...model, createTelegramTopicTargetStore(options: Parameters<typeof model.createTelegramTopicTargetStore>[0]) {
@@ -304,7 +320,7 @@ if (!Threads.isMainThread) {
       mark("leaderReady");
     } };
   } } });
-  if (phase === "sdk" || phase === "os-original") {
+  if (phase === "sdk" || phase === "sdk-refusal" || phase === "os-original") {
     const leader: typeof import("../../lib/bus-leader.ts") = await import(url("bus-leader"));
     const api: typeof import("../../lib/telegram-api.ts") = await import(url("telegram-api"));
     mock.module(url("bus-leader"), { namedExports: { ...leader,
@@ -314,7 +330,7 @@ if (!Threads.isMainThread) {
         return leader.createTelegramBusLeaderRuntimeAssembly({ ...options, runtime: { ...options.runtime,
           captureApiTransport() {
             const current = capture();
-            if (!current || (phase !== "sdk" && !original.getStore())) return current;
+            if (!current || (phase === "os-original" && !original.getStore())) return current;
             mark("apiCaptured");
             return () => {
               checking = true;

@@ -34,7 +34,14 @@ type DisjointCutover = ProbeScope & {
     previous: PollingDigest[];
     offset: undefined;
 };
-type PollingBootstrap = {
+type PollingGrant = {
+    current: () => boolean;
+    /** This exact port independently fences transport on ordinary polls only.
+     * Bootstrap and low-cursor probes always retain their full local proof. */
+    readonly ordinaryGuard?: {
+        request: TelegramPollLoopTransportPorts<TelegramUpdate>["getUpdates"];
+        assertGeneration: () => void;
+    };
     assertBootstrap: (cursor: number | undefined) => void;
     bootstrap: (cursor: number | undefined) => Promise<void>;
 };
@@ -161,8 +168,7 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUp
     prepareUpdateBatch?: (updates: readonly TUpdate[], addedUpdateIds?: readonly number[]) => void;
     journal: {
         appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, pollingBatch?: PollingDigest[], cutover?: DisjointCutover) => PollingAdmissionReceipt;
-        capturePollingAppend?: (current: () => boolean) => PollingBootstrap & {
-            current: () => boolean;
+        capturePollingAppend?: (current: () => boolean) => PollingGrant & {
             append: (updates: readonly TUpdate[], polling: {
                 expectedCursor: number | undefined;
                 cursor: number;
@@ -468,8 +474,7 @@ export interface TelegramPollLoopTransportPorts<TUpdate extends TelegramUpdate> 
     /** @internal Opt-in, synchronous and fail-closed; runs before response/cursor/phase/append callbacks. No scope may escape. */
     onFirstUpdateBatch?: (scope: Readonly<TelegramPollingFirstObservation<TUpdate>>) => void;
     appendUpdateBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, evidence?: PollingDigest[]) => MaybePromise<unknown>;
-    capturePollingAdmission?: (current: () => boolean) => PollingBootstrap & {
-        current: () => boolean;
+    capturePollingAdmission?: (current: () => boolean) => PollingGrant & {
         append: (updates: readonly TUpdate[], cursor: number, expectedCursor: number | undefined, evidence: PollingDigest[] | undefined, preventRetry: () => void, cutover?: DisjointCutover) => Promise<void>;
     };
     getPollingSnapshot?: () => PollingSnapshot;

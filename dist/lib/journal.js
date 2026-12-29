@@ -1122,6 +1122,26 @@ function getTelegramUpdateJournalInputSourceProjection(entry) {
 export function createTelegramUpdateJournalInputSourceDigest(entry) {
     return createTelegramUpdateJournalEntryDigest(getTelegramUpdateJournalInputSourceProjection(entry));
 }
+export const TELEGRAM_FOLLOWER_ALBUM_FIELD = "pi_telegram_album_message_ids";
+// A companion may complete a member independently. Surviving claims still carry
+// the original destination membership; absence never shrinks the packet.
+function hasCompleteInputAlbum(claims) {
+    const messages = claims.map(claim => claim.executionUpdate?.message);
+    if (!messages.some(message => isRecord(message) && TELEGRAM_FOLLOWER_ALBUM_FIELD in message))
+        return true;
+    const first = messages[0];
+    if (messages.length < 2 || messages.length > 10 || !isRecord(first) || !isRecord(first.chat) ||
+        first.chat.type !== "private" || !Number.isSafeInteger(first.chat.id) || !Number.isSafeInteger(first.message_thread_id) ||
+        typeof first.media_group_id !== "string" || !first.media_group_id.trim())
+        return false;
+    const chatId = first.chat.id, owner = claims[0].owner;
+    const ids = messages.map(message => isRecord(message) ? message.message_id : undefined);
+    return messages.every((message, index) => isRecord(message) && isRecord(message.chat) &&
+        message.chat.type === "private" && message.chat.id === chatId && message.message_thread_id === first.message_thread_id &&
+        message.media_group_id === first.media_group_id && isDeepStrictEqual(message[TELEGRAM_FOLLOWER_ALBUM_FIELD], ids) &&
+        Number.isSafeInteger(ids[index]) && Number(ids[index]) > Number(index ? ids[index - 1] : 0) &&
+        isTelegramUpdateJournalQueueOwnerProcess(claims[index].owner, owner) && claims[index].owner.sessionGeneration === owner.sessionGeneration);
+}
 /**
  * Pure whole-group running-input to queued-receipt transition plan for an upcoming
  * journal transaction. Every source must already own one exact running claim; the
@@ -1206,6 +1226,8 @@ export function transitionTelegramUpdateJournalInputQueueGroup(input) {
     }
     if (expectedById.size !== requestedIds.size)
         return refuse("invalid-input");
+    if (!hasCompleteInputAlbum(input.sourceUpdateIds.map(id => expectedById.get(id).expectedClaim)))
+        return refuse("conflict");
     const entriesById = new Map(input.authority.entries.map((entry) => [entry.updateId, entry]));
     for (const updateId of requestedIds)
         if (!entriesById.has(updateId))
@@ -6902,6 +6924,9 @@ export function createTelegramUnifiedInputJournalView(options) {
                     entries.push(result.entry);
                     sources.push({ expectedSource: result.source, expectedClaim: result.claim });
                 }
+                // Check original owners, not the replacement owner after dead-process recovery.
+                if (!hasCompleteInputAlbum(ready.map(row => row.inputClaim)))
+                    return { kind: "refused", reason: "conflict" };
                 return { kind: "begun", entries, sources };
             }, result => result.kind === "begun" ? { entries: result.entries } : undefined);
         },

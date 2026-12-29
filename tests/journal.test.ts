@@ -42,6 +42,7 @@ import { createTelegramJournalSourceSerialization, discardRetiredTelegramSession
   transitionTelegramUpdateJournalInputBegin,
   transitionTelegramUpdateJournalInputCompletion,
   transitionTelegramUpdateJournalInputQueueGroup,
+  type TelegramUpdateJournalInputQueueGroupSource,
   createTelegramUpdateJournalBindingRuntime,
   TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX,
   createTelegramUpdateJournalBotIdentity,
@@ -1016,11 +1017,18 @@ test("Unified queue handoff changes only the owner of the original group under W
     const journalBindingKey = donor.journalBindingKey, recipientBindingKey = "donor-session", isCurrent = () => true;
     const acquired = donor.acquireForwarded({ owner, recipientBindingKey, isCurrent, nowMs: 10,
       sources: entries.map(row => ({ journalBindingKey, ...createTelegramUpdateJournalEntryDigest(row) })),
-      updates: entries.map(row => ({ ...row.update, message: { message_id: row.updateId + 20 } })) });
+      updates: entries.map(row => ({ ...row.update, message: { message_id: row.updateId + 20,
+        chat: { id: 77, type: "private" }, message_thread_id: 42, media_group_id: "pair", pi_telegram_album_message_ids: [25, 26] } })) });
     assert.equal(acquired.kind, "acquired");
+    assert.equal(donor.beginForwarded({ ready: acquired.entries.slice(1), owner, recipientBindingKey, isCurrent }).kind, "refused");
     const running = donor.beginForwarded({ ready: acquired.entries, owner, recipientBindingKey, isCurrent });
     assert.equal(running.kind, "begun");
     const group = { queueKind: "prompt" as const, receiptId: "handoff-5-6", sourceUpdateIds: [5, 6] };
+    for (const sourceUpdateIds of [[5], [6], [6, 5]]) {
+      const sources: TelegramUpdateJournalInputQueueGroupSource[] = running.sources.filter(source => sourceUpdateIds.includes(source.expectedSource.updateId));
+      assert.deepEqual(donor.queueInputGroup({ ...group, sourceUpdateIds, sources, owner, recipientBindingKey, isCurrent, nowMs: 20 }),
+        { kind: "refused", reason: "conflict" });
+    }
     const queued = donor.queueInputGroup({ ...group, sources: running.sources, owner, recipientBindingKey, isCurrent, nowMs: 20 });
     assert.equal(queued.kind, "queued");
     const request = { ...group, handoffToken: createTelegramUpdateQueueHandoffToken(), expectedOwner: queued.queueOwner,

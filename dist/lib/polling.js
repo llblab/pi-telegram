@@ -204,6 +204,7 @@ export function createTelegramDurablePollingRuntimeAssembly(deps) {
             const grant = capture(current);
             return {
                 current: grant.current,
+                ordinaryGuard: grant.ordinaryGuard,
                 assertBootstrap: grant.assertBootstrap,
                 bootstrap: grant.bootstrap,
                 append(updates, cursor, expectedCursor, evidence, preventRetry, cutover) {
@@ -1377,7 +1378,7 @@ function reportTelegramPollingResponse(deps, updateCount) {
 function getTelegramPollingAbortReason(signal) {
     return signal.reason ?? new DOMException("Aborted", "AbortError");
 }
-async function requestTelegramUpdatesWithinBudget(deps, body, originalGetUpdates, assertAuthority) {
+async function requestTelegramUpdatesWithinBudget(deps, body, originalGetUpdates, assertAuthority, ordinaryGuard) {
     if (deps.signal.aborted)
         throw getTelegramPollingAbortReason(deps.signal);
     const configuredBudgetMs = deps.getUpdatesRequestBudgetMs?.(body);
@@ -1419,7 +1420,8 @@ async function requestTelegramUpdatesWithinBudget(deps, body, originalGetUpdates
         if (!assertAuthority)
             return request.call(deps, body, controller.signal);
         assertAuthority();
-        return request.call(deps, body, controller.signal, assertAuthority);
+        const local = ordinaryGuard?.request === request ? ordinaryGuard.assertGeneration : assertAuthority;
+        return request.call(deps, body, controller.signal, local);
     })
         .catch((error) => {
         if (controller.signal.aborted) {
@@ -1755,7 +1757,7 @@ export async function runTelegramPollLoop(deps) {
                 getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs, appendUpdateBatch: deps.appendUpdateBatch,
                 getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId, signalUpdateWorker: deps.signalUpdateWorker, onFirstUpdateBatch: observe } : undefined;
             const token = owner?.config.botToken;
-            let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates, assertOrdinaryOwner);
+            let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates, assertOrdinaryOwner, ordinary?.ordinaryGuard);
             if (ordinary && !ordinary.current())
                 return;
             const observedPort = Object.getOwnPropertyDescriptor(deps, "onFirstUpdateBatch");
