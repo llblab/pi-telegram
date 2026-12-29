@@ -344,7 +344,7 @@ Stable public entrypoints are documented in [Public API](./docs/public-api.md), 
 
 ## Safety Boundaries
 
-Inbound recovery protects against **process crashes**, not power loss or storage failure. Keep `~/.pi/agent` on reliable storage with appropriate backups. Do not downgrade to a runtime that cannot read the current journal format: it could process already admitted input again. See [Durable Admission and Recovery](./docs/architecture.md#durable-admission-and-recovery).
+Inbound recovery protects against **process crashes**, not power loss or storage failure. Keep `~/.pi/agent` on reliable storage with appropriate backups. Never start an older, incompatible runtime against converted journals, even to check status. Reading the polling cursor can erase pending input or cause duplicate processing. Keep all instances stopped until you can restart with a [compatible runtime](./docs/architecture.md#unified-worker-input-cutover).
 
 If messages stop arriving, check `/telegram-status --debug`. Check polling and the intended session’s queue separately: an active poll does not mean Pi received or ran a prompt. Classic DM can recover automatically after a long idle period. If the bridge cannot safely distinguish new messages from repeats, it pauses polling while accepted work drains. Do not delete journal files to force a restart.
 
