@@ -295,6 +295,7 @@ export declare function selectTelegramRegisteredTransportAttempt(route: Exclude<
         pi_telegram_source_update_id: number;
     }>>;
     messageOwnership: Pick<ReturnType<typeof createTelegramBusMessageOwnershipRuntime>, "recordRouted">;
+    readAdmittedMessage?: (id: number) => TelegramUpdateJournalEntry | undefined;
     readonly pairingNoticeSource?: string;
     notifyPairing?: (chatId: number, messageId: number, assertAuthority: () => void) => Promise<void>;
 }): TelegramTransportAttempt | undefined;

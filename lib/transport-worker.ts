@@ -846,6 +846,21 @@ export function captureTelegramSharedHostRecipient(input: {
   if (current()) return { ownership, socketPath: follower.busSocketPath, current };
 }
 
+// A lost forwarding ACK may hide admission. Match the complete wire projection,
+// not local reply-anchor symbols or omitted undefined fields. Never settle from this proof.
+function matchesAdmittedMessage(
+  row: TelegramUpdateJournalEntry | undefined, expected: TelegramUpdateJournalEntryDigest,
+  client: TelegramBusFollowerView, binding: string, message: object,
+): boolean {
+  const proof = row?.inputClaim ?? row?.inputProvenance;
+  return !!row && !!proof && !row.queueHandoff && !row.inputClaim?.handoff &&
+    proof.recipientBindingKey === binding &&
+    proof.owner.instanceId === client.instanceId && proof.owner.sessionGeneration === client.sessionGeneration &&
+    proof.owner.processId === client.pid && proof.owner.processBirthId === client.processBirthId &&
+    isDeepStrictEqual(createTelegramUpdateJournalInputSourceDigest(row), expected) &&
+    isDeepStrictEqual(proof.executionUpdate, JSON.parse(JSON.stringify({ update_id: expected.updateId, message })));
+}
+
 /** The registered IPC attempt is independent of whether settlement owns the source or only reconciles it. */
 export function selectTelegramRegisteredTransportAttempt(
   route: Exclude<ReturnType<typeof selectTelegramRegisteredTransportRoute>, undefined | { kind: "retired" }>,
@@ -857,6 +872,7 @@ export function selectTelegramRegisteredTransportAttempt(
     forward: ReturnType<typeof createTelegramBusForeignOwnedUpdateForwarder<undefined, TelegramMessageReactionUpdated,
       TelegramCallbackQuery, TelegramUpdateMessage & { pi_telegram_source_update_id: number }>>;
     messageOwnership: Pick<ReturnType<typeof createTelegramBusMessageOwnershipRuntime>, "recordRouted">;
+    readAdmittedMessage?: (id: number) => TelegramUpdateJournalEntry | undefined;
     readonly pairingNoticeSource?: string;
     notifyPairing?: (chatId: number, messageId: number, assertAuthority: () => void) => Promise<void>;
   },
@@ -891,11 +907,17 @@ export function selectTelegramRegisteredTransportAttempt(
         : route.kind === "reaction" ? await forward.forwardReaction({ ...common, reactionUpdate: carrier(route.reactionUpdate) })
         : await (route.kind === "message" ? forward.forwardMessage : forward.forwardEditedMessage)({ ...common, message: carrier(route.message) });
       assertAuthority();
-      if (result.status !== "accepted") throw new Error(`Transport forwarding did not settle: ${result.failureClass}.`);
       if (route.kind === "message" || route.kind === "edited-message") {
-        messageOwnership.recordRouted({ chatId: route.target.chatId, messageId: route.message.message_id!,
+        let admitted = result.status === "accepted";
+        if (!admitted && route.kind === "message" && deps.readAdmittedMessage) {
+          const row = deps.readAdmittedMessage(expected.updateId);
+          assertAuthority();
+          admitted = matchesAdmittedMessage(row, expected, follower, ownership.recipientBindingKey, carrier(route.message));
+        }
+        if (admitted) messageOwnership.recordRouted({ chatId: route.target.chatId, messageId: route.message.message_id!,
           target: route.target, instanceId: ownership.instanceId });
       }
+      if (result.status !== "accepted") throw new Error(`Transport forwarding did not settle: ${result.failureClass}.`);
       return registration;
     },
   };
@@ -1719,6 +1741,7 @@ export async function runTelegramTransportWorker(
   };
   const registeredTransport: Parameters<typeof selectTelegramRegisteredTransportAttempt>[1] = {
     registry, readyRecipients, forward, messageOwnership, protocol: bus.protocolIdentity, journalBindingKey: source.recoveryKey,
+    readAdmittedMessage: unified ? id => readRoutingSources([id])[0] : undefined,
     get pairingNoticeSource() { return pairingNoticeSource; },
     async notifyPairing(chatId, messageId, assertAuthority) {
       // Spend before issuance: neither a lost API response nor an admission retry may repeat the notice.
@@ -2195,15 +2218,8 @@ export async function runTelegramTransportWorker(
                     // packet and its exact destination projection for reaction routing only.
                     const album = messages.length > 1 && messages.map(message => message.message_id);
                     if (result.status === "accepted" || (retained && ids.every((id, i) => {
-                      const row = retained.get(id), proof = row?.inputClaim ?? row?.inputProvenance;
-                      return row && proof && !row.queueHandoff && !row.inputClaim?.handoff &&
-                        proof.recipientBindingKey === ownership.recipientBindingKey &&
-                        proof.owner.instanceId === client.instanceId && proof.owner.sessionGeneration === client.sessionGeneration &&
-                        proof.owner.processId === client.pid && proof.owner.processBirthId === client.processBirthId &&
-                        isDeepStrictEqual(createTelegramUpdateJournalInputSourceDigest(row), selectedDigests[i]) &&
-                        // Compare the IPC projection, not local reply-anchor symbols or omitted undefined fields.
-                        isDeepStrictEqual(proof.executionUpdate, JSON.parse(JSON.stringify({ update_id: id,
-                          message: album ? { ...messages[i], [TELEGRAM_FOLLOWER_ALBUM_FIELD]: album } : messages[i] })));
+                      return matchesAdmittedMessage(retained.get(id), selectedDigests[i]!, client, ownership.recipientBindingKey,
+                        album ? { ...messages[i], [TELEGRAM_FOLLOWER_ALBUM_FIELD]: album } : messages[i]!);
                     }))) {
                       for (const message of routed)
                         recordFollowerMessageOwnership({ follower: client, target, chatId: operator, messageId: message.message_id });

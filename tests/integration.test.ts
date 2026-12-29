@@ -20754,6 +20754,95 @@ test(`Classic Worker retains the DM original during a synchronous host stall and
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
+for (const ack of ["accepted", "lost"] as const)
+test(`Classic DM prioritizes and edits the original queued prompt after a ${ack} forwarding ACK (${artifact})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const bot = { botToken: "123:queue-dm", botId: 123 }, sessionId = "queue-dm";
+  const chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
+  const dm = (id: number, text: string) => ({ update_id: id, message: { message_id: id + 400, chat, from, text } });
+  const first = dm(102, "normal"), second = dm(103, "original");
+  const priority = { update_id: 104, message_reaction: { chat, user: from, message_id: second.message.message_id,
+    date: Math.floor(Date.now() / 1000), old_reaction: [], new_reaction: [{ type: "emoji", emoji: "👍" }] } };
+  const edit = { update_id: 105, edited_message: { ...second.message, text: "revised", edit_date: priority.message_reaction.date } };
+  const foreign = { update_id: 106, edited_message: { ...edit.edited_message, from: { ...from, id: 88 }, text: "foreign" } };
+  const unknown = { update_id: 107, message_reaction: { ...priority.message_reaction, message_id: 999 } };
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir),
+    Journal.createTelegramUpdateJournalBotIdentity(bot));
+  const batches = Array.from({ length: 5 }, () => Promise.withResolvers<Response>());
+  const { offsets, topicCalls, restore } = installWorkerPeerPolling(bot.botId,
+    Object.fromEntries(batches.map((batch, i) => [i + 1, batch.promise])), "classic");
+  const prompts: string[] = [];
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) {
+    prompts.push(getRuntimeHarnessMessageText(content));
+  } });
+  const ctx = createRuntimeExtensionContext({ cwd: join(dir, sessionId), isIdle: () => false, sessionManager: { getSessionId: () => sessionId } });
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  let receipts = 0;
+  const { Socket } = await import("node:net"), write = Socket.prototype.write;
+  t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
+    if (typeof args[0] === "string" && args[0].includes('"kind":"bus.ack"')) {
+      const packet = JSON.parse(args[0]);
+      if (packet.ok && packet.result?.sourceUpdateId === 103 && packet.result.deliveryId) {
+        receipts++;
+        if (ack === "lost") { this.destroy(); return true; }
+      }
+    }
+    return Reflect.apply(write, this, args);
+  });
+  try {
+    await config.write({ ...bot, allowedUserId: 77, lastUpdateId: 101 });
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    for (const [i, input] of [first, second].entries()) {
+      batches[i]!.resolve(createRuntimeTelegramApiResponse([input]));
+      await waitForRuntimeState(t, "separate Classic receipt " + i, () => offsets.length >= i + 2 &&
+        read().entries[i]?.state === "queued" && (!i || receipts > 0));
+    }
+    const original = read().entries;
+    const instance = Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport)?.instanceId;
+    const binding = original[0]!.inputProvenance!.recipientBindingKey;
+    assertClassicReceipt(original[0], instance, binding, first);
+    assertClassicReceipt(original[1], instance, binding, second);
+    assert.notEqual(original[0]!.queueReceiptId, original[1]!.queueReceiptId);
+    // An edit could establish message ownership itself. Prove the reaction first.
+    for (const [i, update] of [priority, edit].entries()) {
+      batches[i + 2]!.resolve(createRuntimeTelegramApiResponse([update]));
+      await waitForRuntimeState(t, "Classic " + (i ? "edit" : "reaction") + " settlement", () => {
+        const file = read();
+        return file.acceptedThroughUpdateId === update.update_id && file.entries.length === 2;
+      });
+      assert.deepEqual(read().entries, original);
+    }
+    batches[4]!.resolve(createRuntimeTelegramApiResponse([foreign, unknown]));
+    await waitForRuntimeState(t, "unowned Classic updates", () => offsets.length >= 6);
+    assert.deepEqual(prompts, []);
+    ctx.isIdle = () => true;
+    const finish = async () => {
+      await handlers.get("agent_end")!({ messages: [] }, ctx);
+      await handlers.get("agent_settled")!({ aborted: false }, ctx);
+    };
+    await finish();
+    await waitForRuntimeState(t, "revised priority prompt", () => prompts.length > 0);
+    assert.deepEqual(prompts, ["[telegram] revised"]);
+    assert.deepEqual(read().entries[0], original[0]);
+    await handlers.get("agent_start")!({}, ctx);
+    await finish();
+    await waitForRuntimeState(t, "original normal prompt", () => prompts.length > 1);
+    assert.deepEqual(prompts, ["[telegram] revised", "[telegram] normal"]);
+    assert.deepEqual(read().entries.map(row => [row.update, row.state, row.inputClaim]),
+      [foreign, unknown].map(update => [update, "pending", undefined]));
+    assert.deepEqual([receipts, offsets, topicCalls, readWorkerWorkspaceBindings(dir)], [1, [102, 103, 104, 105, 106, 108], [], []]);
+  } finally {
+    for (const batch of batches) batch.resolve(createRuntimeTelegramApiResponse([]));
+    try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
+}, 15000);
+
+for (const artifact of ["source", "compiled"] as const)
 for (const profile of ["default", "work"] as const)
 test(`Classic first contact skips Thread sources and survives an unconfirmed pairing notice (${artifact}/${profile})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
