@@ -56,6 +56,7 @@ export interface TelegramSessionLifecycleHooks {
 }
 export interface TelegramConnectionIntent {
     id: string;
+    localNewSource?: string;
     cwd: string;
     profileName?: string;
 }
@@ -78,6 +79,8 @@ export declare function createTelegramConnectionLifecycle(deps: {
     getGeneration(): number;
     isCurrent(ctx: ExtensionContext): boolean;
     getProfileName(): string | undefined;
+    getReplacement?: BusFollower.TelegramBusFollowerSessionRefreshHookDeps<ExtensionContext>["getReplacement"];
+    getLeaderState?: BusFollower.TelegramBusFollowerSessionRefreshHookDeps<ExtensionContext>["getLeaderState"];
     isConnected(): boolean;
     activateProfile(profileName: string | undefined): boolean;
     start(ctx: ExtensionContext, assertAuthority: () => void): Promise<{
@@ -100,6 +103,7 @@ export declare function createTelegramConnectionIntentRuntime(options?: {
         cwd: string;
         targetSessionFile?: string;
         connected: boolean;
+        sourceSessionId?: string;
         profileName?: string;
     }): void;
     resume(input: {

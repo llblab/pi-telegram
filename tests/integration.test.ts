@@ -20824,8 +20824,8 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 for (const artifact of ["source", "compiled"] as const)
 for (const profile of ["default", "work"] as const)
 for (const mode of ["Classic", "Threaded", "peer"] as const)
-for (const local of (profile === "work" && mode !== "Classic" ? ["none", "withdrawn", "interrupted"] : ["none"]))
-test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a cancelled Telegram replacement (${artifact}/${mode}/${local})`
+for (const local of (mode !== "Classic" ? ["none", "withdrawn", "interrupted"] : ["none"]))
+test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a cancelled Telegram replacement (${artifact}/${mode}/${profile === "default" ? "default/" : ""}${local})`
   : profile === "work" ? `Pi SDK carries only the selected named profile across /new (${artifact}/${mode})`
   : mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate Worker host (${artifact})`
   : `Pi SDK replaces the registered Worker host on /new without changing the destination (${artifact}/${mode})`, async t => {
@@ -20853,7 +20853,8 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
       }
     }
     if (typeof args[0] === "string" && /"kind":"follower\.(register|restoreWorkspace)"/.test(args[0])) {
-      const { kind, registration } = JSON.parse(args[0]);
+      const { kind, registration, recoverConnection, demandNewConnection } = JSON.parse(args[0]);
+      if (firstInstance && (recoverConnection || demandNewConnection)) errors.push("unexpected fresh connection");
       firstInstance ??= registration.instanceId;
       registrations.push([kind, registration.sessionId === sourceId, !!firstInstance && registration.previousInstanceId === firstInstance,
         registration.target?.threadId]);
@@ -20996,7 +20997,7 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
     assert.deepEqual(events, ["start:1:startup", "stop:1:new", "start:2:new"]);
     assert.deepEqual([births, switches, topics], [2, 2, peer ? 2 : threaded ? 1 : 0]);
     assert.deepEqual(registrations, [["follower.register", true, false, undefined],
-      [peer && !named ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
+      [peer && !named && local === "none" ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
     assert.deepEqual(publications, commands.map(id => [profile, true, true, id + 1, chat.id, thread.message_thread_id]));
     assert.deepEqual(answers, commands.map(id => String(id + 1)));
     assert.deepEqual(gateways, commands.map(id => [1, id + 1, 0, true]));

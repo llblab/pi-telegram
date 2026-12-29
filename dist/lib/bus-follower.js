@@ -60,7 +60,7 @@ export function setTelegramFollowerSessionHandoff(handoff) {
     else
         store[TELEGRAM_FOLLOWER_SESSION_HANDOFF_KEY] = handoff;
 }
-function isTelegramFollowerSessionHandoffFresh(handoff, options = {}) {
+export function isTelegramFollowerSessionHandoffFresh(handoff, options = {}) {
     if (!handoff)
         return false;
     const pid = options.pid ?? process.pid;

@@ -1966,6 +1966,8 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
     const connectionIntent = Lifecycle.createTelegramConnectionIntentRuntime();
     const connectionLifecycle = Lifecycle.createTelegramConnectionLifecycle({
         intent: connectionIntent,
+        getReplacement: sessionActionAssembly.getReplacement,
+        getLeaderState: lockRuntime.getState,
         getGeneration: telegramSessionContextStore.getGeneration,
         isCurrent: telegramSessionContextStore.isCurrent,
         getProfileName: configStore.getActiveProfileName,

@@ -224,6 +224,18 @@ test("Connection handoff refuses unrelated startup, process, directory, file, ex
   }
 });
 
+test("Only a connected default session carries a local new switch to its exact destination", () => {
+  for (const connected of [false, true]) for (const match of [false, true]) {
+    const store: TelegramConnectionHandoffStore = {};
+    const source = createTelegramConnectionIntentRuntime({ store });
+    source.suspend({ ...shutdown, reason: "new", connected, sourceSessionId: "source" });
+    const successor = createTelegramConnectionIntentRuntime({ store });
+    const next = { ...resume, reason: "new", sessionFile: match ? resume.sessionFile : "/other" };
+    assert.equal(!!successor.resume(next), connected && match);
+    assert.equal(successor.resume(next), undefined);
+  }
+});
+
 test("Connected transport carries intent on resume; disconnected startup never grants it", () => {
   for (const connected of [false, true]) {
     const store: TelegramConnectionHandoffStore = {};

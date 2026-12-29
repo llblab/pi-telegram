@@ -35,7 +35,7 @@ const TELEGRAM_SESSION_REPLACEMENT_REASONS = new Set([
     "fork",
     "reload",
 ]);
-/** Default profiles keep their existing auto-start path; only named profiles need this carry. */
+/** Named profiles also carry in-flight connection selection across replacement. */
 const TELEGRAM_NAMED_SESSION_REPLACEMENT_REASONS = new Set([
     "new",
     "fork",
@@ -68,6 +68,7 @@ export function createTelegramConnectionLifecycle(deps) {
                 cwd: ctx.cwd,
                 targetSessionFile,
                 connected: deps.isConnected(),
+                sourceSessionId: event.reason === "new" ? getExtensionContextSessionId(ctx) : undefined,
                 profileName: deps.getProfileName(),
             });
         },
@@ -81,6 +82,14 @@ export function createTelegramConnectionLifecycle(deps) {
             });
             if (!intent)
                 return undefined;
+            // The exact Telegram successor retains its restore-only path. An independent
+            // local new session has no binding of its own yet and needs ordinary handoff.
+            const source = intent.localNewSource;
+            const prior = source && BusFollower.getTelegramFollowerSessionHandoff();
+            if (source && (deps.getReplacement?.(ctx) || !prior || !prior.target.threadId)) {
+                deps.intent.finish(intent.id);
+                return undefined;
+            }
             const generation = deps.getGeneration();
             const isCurrent = () => deps.intent.isActive(intent.id) &&
                 generation === deps.getGeneration() &&
@@ -95,6 +104,20 @@ export function createTelegramConnectionLifecycle(deps) {
                     if (isCurrent() && deps.activateProfile(intent.profileName) && isCurrent()) {
                         const profile = deps.getProfileName();
                         const isSelected = () => isCurrent() && deps.getProfileName() === profile;
+                        if (prior) {
+                            const leader = deps.getLeaderState?.();
+                            const successor = getExtensionContextSessionId(ctx);
+                            const owner = leader?.kind === "active-elsewhere" || (leader?.kind === "active-here" &&
+                                leader.lock.instanceId === prior.instanceId && leader.lock.pid === prior.pid);
+                            if (!owner || !successor || source === successor || prior.recipient?.sessionId !== source ||
+                                prior.profileName !== profile || BusFollower.getTelegramFollowerSessionHandoff() !== prior ||
+                                !BusFollower.isTelegramFollowerSessionHandoffFresh(prior)) {
+                                if (BusFollower.getTelegramFollowerSessionHandoff() === prior)
+                                    BusFollower.setTelegramFollowerSessionHandoff(undefined);
+                                deps.intent.finish(intent.id);
+                                return undefined;
+                            }
+                        }
                         return async (onConnected) => {
                             try {
                                 if (!isSelected())
@@ -160,12 +183,15 @@ export function createTelegramConnectionIntentRuntime(options = {}) {
             active = undefined;
             const carriesNamedProfile = carriesTelegramNamedConnectionHandoff(input.reason) &&
                 intent?.profileName !== undefined;
+            const localNewSource = input.reason === "new" && input.connected && !intent?.profileName
+                ? input.sourceSessionId : undefined;
             store.pending =
-                (input.reason === "resume" || carriesNamedProfile) &&
+                (input.reason === "resume" || carriesNamedProfile || localNewSource) &&
                     input.targetSessionFile &&
                     intent?.cwd === input.cwd
                     ? {
                         ...intent,
+                        ...(localNewSource ? { localNewSource } : {}),
                         pid,
                         targetSessionFile: input.targetSessionFile,
                         expiresAtMs: now() + 30_000,
@@ -179,6 +205,7 @@ export function createTelegramConnectionIntentRuntime(options = {}) {
                 handoff.pid !== pid ||
                 now() >= handoff.expiresAtMs ||
                 !carriesTelegramConnectionHandoff(input.reason) ||
+                (handoff.localNewSource && input.reason !== "new") ||
                 input.cwd !== handoff.cwd ||
                 input.sessionFile !== handoff.targetSessionFile)
                 return undefined;
@@ -187,7 +214,7 @@ export function createTelegramConnectionIntentRuntime(options = {}) {
                 cwd: handoff.cwd,
                 profileName: handoff.profileName,
             };
-            return { ...active };
+            return { ...active, ...(handoff.localNewSource && { localNewSource: handoff.localNewSource }) };
         },
     };
 }

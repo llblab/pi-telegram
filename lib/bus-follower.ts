@@ -215,7 +215,7 @@ export function setTelegramFollowerSessionHandoff(
   else store[TELEGRAM_FOLLOWER_SESSION_HANDOFF_KEY] = handoff;
 }
 
-function isTelegramFollowerSessionHandoffFresh(
+export function isTelegramFollowerSessionHandoffFresh(
   handoff: TelegramFollowerSessionHandoff | undefined,
   options: { pid?: number; nowMs?: number; ttlMs?: number } = {},
 ): handoff is TelegramFollowerSessionHandoff {
