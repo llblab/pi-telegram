@@ -6939,7 +6939,7 @@ test("Bus follower session refresh re-registers with the handed-off target", asy
   ]);
 });
 
-test("Recreated SDK host preserves only the matching elected replacement for locked startup", async () => {
+test("Recreated SDK host or peer preserves only a matching replacement for locked startup", async () => {
   const target = { chatId: 7, threadId: 42 }, createdAtMs = Date.now();
   const handoff = { pid: process.pid, instanceId: "old", target, createdAtMs, slot: "A",
     recipient: { sessionId: "source", originSessionId: "source", parent: "parent" } };
@@ -6947,7 +6947,9 @@ test("Recreated SDK host preserves only the matching elected replacement for loc
     sourceSessionId: "source", sourceInstanceId: "old", sourceUpdateId: 1, target, slot: "A",
     messageId: 2, createdAtMs, expiresAtMs: createdAtMs + 30000 };
   try {
+    for (const remote of [false, true])
     for (const fault of ["none", "owner", "pid", "profile", "instance", "session", "target", "slot"] as const) {
+      if (remote && (fault === "owner" || fault === "pid")) continue;
       setTelegramFollowerSessionHandoff(handoff);
       await createTelegramBusFollowerSessionRefreshHook({
         instanceId: "new", registrationState: createTelegramBusFollowerRegistrationState(),
@@ -6955,7 +6957,8 @@ test("Recreated SDK host preserves only the matching elected replacement for loc
           async registerWithLeader() { return assert.fail("Locked startup owns registration"); },
           setContext() { assert.fail("Not registered"); },
         },
-        getLeaderState: () => ({ kind: "active-here", lock: { instanceId: fault === "owner" ? "other" : "old",
+        getLeaderState: () => remote ? { kind: "active-elsewhere", lock: { pid: process.pid + 1 } }
+          : ({ kind: "active-here", lock: { instanceId: fault === "owner" ? "other" : "old",
           pid: fault === "pid" ? process.pid + 1 : process.pid } }),
         getReplacement: () => ({ ...intent, ...(fault === "profile" && { profileName: "work" }),
           ...(fault === "session" && { sourceSessionId: "other" }), ...(fault === "instance" && { sourceInstanceId: "other" }),

@@ -2930,6 +2930,20 @@ export function createTelegramBusFollowerSessionRefreshHook<TContext>(
         if (!canRestore || handoff.recipient?.sessionId !== reloadSessionId) setTelegramFollowerSessionHandoff(undefined);
         return;
       }
+      const intent = currentHandoff && deps.getReplacement?.(ctx);
+      if (intent) {
+        // Locked startup is already scheduled. A peer restores the re-keyed binding;
+        // a recreated host must also prove the local election belongs to its predecessor.
+        const owner = lockState.kind === "active-elsewhere"
+          ? intent.continuity === "workspace-thread"
+          : lockState.kind === "active-here" && lockState.lock.pid === handoff.pid &&
+            lockState.lock.instanceId === handoff.instanceId;
+        if (!owner || intent.sourceInstanceId !== handoff.instanceId || intent.sourceSessionId !== handoff.recipient?.sessionId ||
+            intent.profileName !== (handoff.profileName ?? "default") || intent.target.chatId !== handoff.target.chatId ||
+            intent.target.threadId !== handoff.target.threadId || intent.slot !== handoff.slot)
+          setTelegramFollowerSessionHandoff(undefined);
+        return;
+      }
       if (currentHandoff && lockState.kind === "active-elsewhere") {
         try {
           const restored = await deps.registrationRuntime.registerWithLeader(
@@ -2960,16 +2974,7 @@ export function createTelegramBusFollowerSessionRefreshHook<TContext>(
           });
         }
       } else if (handoff) {
-        if (currentHandoff && lockState.kind === "active-here") {
-          if (handoff.instanceId === deps.instanceId) return;
-          // Pi recreates the host extension. Locked startup still needs the old identity
-          // to register the exact SDK successor, not a second connection or a fresh tab.
-          const intent = deps.getReplacement?.(ctx);
-          if (intent && lockState.lock.pid === handoff.pid && lockState.lock.instanceId === handoff.instanceId &&
-              intent.sourceInstanceId === handoff.instanceId && intent.sourceSessionId === handoff.recipient?.sessionId &&
-              intent.profileName === (handoff.profileName ?? "default") && intent.target.chatId === handoff.target.chatId &&
-              intent.target.threadId === handoff.target.threadId && intent.slot === handoff.slot) return;
-        }
+        if (currentHandoff && lockState.kind === "active-here" && handoff.instanceId === deps.instanceId) return;
         setTelegramFollowerSessionHandoff(undefined);
       }
     }

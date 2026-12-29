@@ -20822,24 +20822,27 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const threaded of [false, true])
-test(`Pi SDK replaces the registered Worker host on /new without changing the destination (${artifact}/${threaded ? "Threaded" : "Classic"})`, async t => {
+for (const mode of ["Classic", "Threaded", "peer"] as const)
+test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate Worker host (${artifact})`
+  : `Pi SDK replaces the registered Worker host on /new without changing the destination (${artifact}/${mode})`, async t => {
+  const peer = mode === "peer", threaded = mode !== "Classic";
+  let host: ReturnType<typeof startIndependentWorkerHost> | undefined;
   const sdk = await import("@earendil-works/pi-coding-agent");
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:sdk-new", botId = 123, chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
-  const thread = threaded ? { message_thread_id: 41 } : {};
+  const thread = threaded ? { message_thread_id: peer ? 42 : 41 } : {};
   const initial = sdk.SessionManager.create(dir, join(dir, "sessions")), sourceId = initial.getSessionId();
-  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sourceId, dir),
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(peer ? "independent-host" : sourceId, dir),
     Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId }));
   const events: string[] = [], gateways: unknown[] = [], inputs: unknown[] = [], results: unknown[] = [];
   const registrations: unknown[] = [];
   let firstInstance: string | undefined;
   const { Socket } = await import("node:net"), write = Socket.prototype.write;
   t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
-    if (typeof args[0] === "string" && args[0].includes('"kind":"follower.register"')) {
-      const { registration } = JSON.parse(args[0]);
+    if (typeof args[0] === "string" && /"kind":"follower\.(register|restoreWorkspace)"/.test(args[0])) {
+      const { kind, registration } = JSON.parse(args[0]);
       firstInstance ??= registration.instanceId;
-      registrations.push([registration.sessionId === sourceId, !!firstInstance && registration.previousInstanceId === firstInstance,
+      registrations.push([kind, registration.sessionId === sourceId, !!firstInstance && registration.previousInstanceId === firstInstance,
         registration.target?.threadId]);
     }
     return Reflect.apply(write, this, args);
@@ -20931,6 +20934,13 @@ test(`Pi SDK replaces the registered Worker host on /new without changing the de
     runtime.setRebindSession(bind);
     const original = runtime.session;
     await bind(original);
+    if (peer) {
+      host = startIndependentWorkerHost(t, dir, artifact, 15000, "unified");
+      await host.ready();
+    }
+    const hostOwner = host && readWorkerQueueOwner(dir, host.sessionId);
+    const election = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
+    const epoch = host && election()?.leaderEpoch;
     await original.prompt("/telegram-connect");
     const deliver = async (update: object) => {
       await waitForRuntimeState(t, "SDK /new long poll", () => !!poll);
@@ -20953,8 +20963,9 @@ test(`Pi SDK replaces the registered Worker host on /new without changing the de
     assert.notEqual(successor, sourceId);
     assert.equal(runtime.session === original, false);
     assert.deepEqual(events, ["start:1:startup", "stop:1:new", "start:2:new"]);
-    assert.deepEqual([births, switches, topics], [2, 2, threaded ? 1 : 0]);
-    assert.deepEqual(registrations, [[true, false, undefined], [false, true, thread.message_thread_id]]);
+    assert.deepEqual([births, switches, topics], [2, 2, peer ? 2 : threaded ? 1 : 0]);
+    assert.deepEqual(registrations, [["follower.register", true, false, undefined],
+      [peer ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
     assert.deepEqual(answers, ["103", "105"]);
     assert.deepEqual(gateways, [[1, 103, 0, true], [1, 105, 0, true]]);
     assert.deepEqual(results, ["cancelled", "started"].map(result => [77, thread.message_thread_id, result]));
@@ -20962,11 +20973,18 @@ test(`Pi SDK replaces the registered Worker host on /new without changing the de
       const owner = readWorkerQueueOwner(dir, successor);
       assert.deepEqual([owner.target, owner.slot], [source.target, source.slot]);
       assert.notEqual(owner.instanceId, source.instanceId);
-      assert.deepEqual(workspace().workspaceBindings?.map(row => row.sessionId), [successor]);
+      assert.deepEqual(workspace().workspaceBindings?.map(row => row.sessionId).sort(),
+        host ? [host.sessionId, successor].sort() : [successor]);
+      if (host) {
+        assert.ok(epoch);
+        assert.equal(election()?.leaderEpoch, epoch);
+        assert.deepEqual(readWorkerQueueOwner(dir, host.sessionId), hostOwner);
+      }
     } else assert.deepEqual([workspace().workspaceBindings ?? [], workspace().threads], [[], []]);
     await deliver({ update_id: 106, message: { ...thread, message_id: 106, chat, from, text: "SDK successor only" } });
     await waitForRuntimeState(t, "SDK successor input", () => inputs.length > 0);
-    assert.deepEqual(inputs, [[2, successor, threaded ? "[telegram|thread:A] SDK successor only" : "[telegram] SDK successor only"]]);
+    assert.deepEqual(inputs, [[2, successor, peer ? "[telegram|thread:B] SDK successor only"
+      : threaded ? "[telegram|thread:A] SDK successor only" : "[telegram] SDK successor only"]]);
     const file = read();
     assert.deepEqual([file.acceptedThroughUpdateId, file.entries.length], [106, 0]);
     assert.deepEqual(errors, []);
@@ -20975,7 +20993,10 @@ test(`Pi SDK replaces the registered Worker host on /new without changing the de
     throw error;
   } finally {
     try { await runtime?.dispose(); }
-    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+    finally {
+      try { await host?.stop(); }
+      finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+    }
   }
 }, 15000);
 
