@@ -747,10 +747,10 @@ type TelegramConfirmationAcceptance = Extract<Delivery.TelegramDeliveryConfirmat
 }>;
 export declare function handleTelegramNewConfirmationCallback<TContext>(query: TelegramCompactConfirmationCallbackQuery, deps: TelegramNewConfirmationCallbackDeps<TContext>, confirmation?: TelegramConfirmationAcceptance): Promise<boolean>;
 /** Instance actions publish intent feedback but never run inside the inbound handler. */
-export declare function handleTelegramQuitConfirmationCallback<TContext>(query: TelegramCompactConfirmationCallbackQuery, deps: Pick<TelegramNewConfirmationCallbackDeps<TContext>, "assertCurrent" | "answerCallbackQuery" | "editInteractiveMessage"> & {
+export declare function handleTelegramInstanceConfirmationCallback<TContext>(query: TelegramCompactConfirmationCallbackQuery, deps: Pick<TelegramNewConfirmationCallbackDeps<TContext>, "assertCurrent" | "answerCallbackQuery" | "editInteractiveMessage"> & {
     requestQuit?: () => void;
-    requestReload?: () => void;
-    reloadBusy?: () => boolean;
+    captureReload?: () => (() => void) | undefined;
+    busy: TelegramSessionBusyPorts;
 }, confirmation?: TelegramConfirmationAcceptance): Promise<boolean>;
 export declare function handleTelegramCompactConfirmationCallback<TContext>(query: TelegramCompactConfirmationCallbackQuery, deps: TelegramCompactConfirmationCallbackDeps<TContext>, confirmation?: TelegramConfirmationAcceptance): Promise<boolean>;
 export interface TelegramNewCommandDeps extends TelegramRuntimeEventRecorderPort, TelegramSessionBusyPorts {
@@ -948,7 +948,7 @@ export declare function createTelegramSessionActionRequests(deps: {
     getRegistrationGeneration?: () => string | undefined;
 }): {
     requestNewSession(source: unknown): void;
-    requestReload(source: unknown): void;
+    captureReload(source: unknown): (() => void) | undefined;
     requestQuit(source: unknown): void;
 };
 export declare function createTelegramSessionActionRuntime(deps: TelegramSessionActionRuntimeDeps): TelegramSessionActionRuntime;

@@ -1661,7 +1661,7 @@ export default function (
     bridgeRuntime,
     confirmations: deliveryLifecycleRuntime,
     requestNewSession: sessionActionRequests.requestNewSession,
-    requestReload: sessionActionRequests.requestReload,
+    captureReload: sessionActionRequests.captureReload,
     requestQuit: sessionActionRequests.requestQuit,
     activeTurnRuntime,
     mediaGroupRuntime,

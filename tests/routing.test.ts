@@ -15861,6 +15861,75 @@ test(`Native quit handles busy instances only after exact source removal (Thread
 });
 }
 
+test("Reload refuses foreign taps, busy queues and registration changes across feedback and settlement", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-native-reload-"));
+  const options = { path: join(dir, "journal.json"), botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) };
+  const journal = Journal.createTelegramUpdateJournalStore(options), binding = Journal.createTelegramUpdateJournalBindingKey(options);
+  const ctx = { cwd: "/repo" }, chat = { id: 7, type: "private" as const }, from = { id: 7, is_bot: false };
+  let registration = 1, dialog = 500, data = "", cut = "", issued = 0, scheduled = 0;
+  const feedback: string[] = [];
+  const actions = Commands.createTelegramSessionActionRuntime({
+    sendUserMessage() { issued++; }, notifyResult: async () => assert.fail(),
+  });
+  const requests = Commands.createTelegramSessionActionRequests({
+    getSessionGeneration: () => 1, getProfileName: () => "work", getOperatorId: () => 7,
+    getRegistrationGeneration: () => String(registration),
+    scheduleAfterUpdate(...args) { scheduled++; return actions.scheduleAfterUpdate(...args); },
+  });
+  const harness = createRouteHarness({
+    instanceTarget: { chatId: 7 },
+    async sendInteractiveMessage(_chat, _html, _mode, keyboard) {
+      data = keyboard!.inline_keyboard[0]![0]!.callback_data!;
+      return ++dialog;
+    },
+  });
+  harness.routingDeps.captureReload = requests.captureReload;
+  harness.routingDeps.editInteractiveMessage = async (_chat, _id, html, _mode, keyboard) => {
+    assert.deepEqual(keyboard, { inline_keyboard: [] });
+    feedback.push(html);
+    if (cut === "feedback") registration++;
+  };
+  const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, typeof ctx>({
+    journal, getJournalBindingKey: () => binding, hasAuthority: () => true,
+    getQueueOwnerIdentity: () => ({ instanceId: "reload", processId: process.pid, processBirthId: "fixture", sessionGeneration: 1 }),
+    defaultHandle: (update, context, execution) => harness.routeRuntime.handleUpdate(update, context, execution),
+    onUpdateCompleted(id, _context, key) {
+      if (cut === "settlement") registration++;
+      actions.onUpdateCompleted(id, key);
+    },
+  });
+  const send = async (update: TestUpdate & Journal.TelegramJournaledUpdate) => {
+    journal.appendBatch([update]);
+    worker.signal();
+    await worker.waitForDrain();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(journal.read().entries.map(row => row.updateId), []);
+  };
+  try {
+    worker.start(ctx);
+    let id = 100;
+    for (cut of ["busy", "feedback", "settlement", "current"]) {
+      await send({ update_id: ++id, message: { message_id: id, chat, from, text: "/reload" } });
+      assert.match(data, /^tgconfirm:[a-f0-9]{32}:yes$/);
+      const query = { data, from, message: { message_id: dialog, chat } };
+      feedback.length = issued = scheduled = 0;
+      await send({ update_id: ++id, callback_query: { ...query, id: "foreign", from: { ...from, id: 8 } } });
+      assert.deepEqual([feedback.length, scheduled, issued], [0, 0, 0]);
+      if (cut === "busy") harness.telegramQueueStore.setQueuedItems([{ kind: "prompt", chatId: 7, target: { chatId: 7 },
+        replyToMessageId: 10, queueOrder: 1, queueLane: "default", laneOrder: 1, statusSummary: "waiting", sourceMessageIds: [10],
+        queuedAttachments: [], content: [{ type: "text", text: "waiting" }], historyText: "waiting" }]);
+      await send({ update_id: ++id, callback_query: { ...query, id: "owner" } });
+      if (cut === "busy") {
+        assert.match(feedback[0]!, /empty queue/);
+        assert.equal(harness.telegramQueueStore.getQueuedItems().length, 1);
+        harness.telegramQueueStore.setQueuedItems([]);
+      }
+      await send({ update_id: ++id, callback_query: { ...query, id: "duplicate" } });
+      assert.deepEqual([feedback.length, scheduled, issued], [1, Number(cut === "settlement" || cut === "current"), Number(cut === "current")], cut);
+    }
+  } finally { harness.deliveryRuntime.shutdown(); await worker.stop(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test("Quit refuses a source outside the current instance instead of retargeting its dialog", async () => {
   let sent = 0, requested = 0;
   const harness = createRouteHarness({ instanceTarget: { chatId: 7, threadId: 70 },

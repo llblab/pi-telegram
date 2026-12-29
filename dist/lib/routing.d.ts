@@ -152,7 +152,7 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     sendUserMessage?: (message: string, options?: Queue.TelegramPromptDeliveryOptions) => void;
     hasPendingMessages: (ctx: TContext) => boolean;
     requestNewSession?: (source: unknown) => void;
-    requestReload?: (source: unknown) => void;
+    captureReload?: (source: unknown) => (() => void) | undefined;
     requestQuit?: (source: unknown) => void;
     confirmations?: Delivery.TelegramDeliveryConfirmationPort & Partial<Delivery.TelegramDeliveryChoicePort & Delivery.TelegramDeliveryTaskViewPort>;
     compact: (ctx: TContext, callbacks: {

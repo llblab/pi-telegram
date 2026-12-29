@@ -2907,29 +2907,34 @@ export function handleTelegramNewConfirmationCallback<TContext>(
   });
 }
 
+const RELOAD_BUSY = "<b>🚫 Reload requires an idle Pi and an empty queue.</b>";
+
 /** Instance actions publish intent feedback but never run inside the inbound handler. */
-export function handleTelegramQuitConfirmationCallback<TContext>(
+export function handleTelegramInstanceConfirmationCallback<TContext>(
   query: TelegramCompactConfirmationCallbackQuery,
   deps: Pick<TelegramNewConfirmationCallbackDeps<TContext>, "assertCurrent" | "answerCallbackQuery" | "editInteractiveMessage"> & {
     requestQuit?: () => void;
-    requestReload?: () => void;
-    reloadBusy?: () => boolean;
+    captureReload?: () => (() => void) | undefined;
+    busy: TelegramSessionBusyPorts;
   },
   confirmation?: TelegramConfirmationAcceptance,
 ): Promise<boolean> {
   const reload = confirmation?.callbackData?.startsWith("reload:") === true;
   return runTelegramConfirmationCallback(reload ? "reload" : "quit", query, deps, confirmation, async ({ action, chatId, messageId, perform }) => {
-    const request = reload ? deps.requestReload : deps.requestQuit;
-    if (action === "confirm" && (!request || (reload && deps.reloadBusy?.()))) {
-      await perform(() => deps.answerCallbackQuery(query.id, reload ? "Reload requires an idle Pi and an empty queue" : "Quit is unavailable"));
+    const confirmed = action === "confirm";
+    const busy = confirmed && reload && isTelegramSessionBusy(deps.busy);
+    // Capture the registration before feedback: a new owner cannot inherit this tap.
+    const request = confirmed && !busy ? (reload ? deps.captureReload?.() : deps.requestQuit) : undefined;
+    if (confirmed && !request && !busy) {
+      await perform(() => deps.answerCallbackQuery(query.id, reload ? "Reload is unavailable" : "Quit is unavailable"));
       return;
     }
-    await perform(() => deps.editInteractiveMessage(chatId, messageId,
-      reload ? (action === "cancel" ? "<b>🚫 Reload cancelled.</b>" : "<b>♻️ Reload requested.</b>") :
-      action === "cancel" ? "<b>🚫 Quit cancelled.</b>" : "<b>🚪 Pi is shutting down.</b>",
-      "html", { inline_keyboard: [] }));
+    const text = busy ? RELOAD_BUSY :
+      reload ? (confirmed ? "<b>♻️ Reload requested.</b>" : "<b>🚫 Reload cancelled.</b>") :
+      (confirmed ? "<b>🚪 Pi is shutting down.</b>" : "<b>🚫 Quit cancelled.</b>");
+    await perform(() => deps.editInteractiveMessage(chatId, messageId, text, "html", { inline_keyboard: [] }));
     await perform(() => deps.answerCallbackQuery(query.id));
-    if (action === "confirm") await perform(async () => { request!(); });
+    if (request) await perform(async () => { request(); });
   });
 }
 
@@ -5266,7 +5271,7 @@ export function createTelegramSessionActionAssembly(
       if (reloadScope[reloadKey] || guard.getActiveToolExecutions() || isTelegramSessionBusy({
         ...guard, isIdle: () => ctx.isIdle(), hasPendingMessages: () => ctx.hasPendingMessages(),
       })) {
-        await deps.sendResult(target, "<b>🚫 Reload requires an idle Pi and an empty queue.</b>");
+        await deps.sendResult(target, RELOAD_BUSY);
         return;
       }
       const witness: TelegramReloadWitness = { sessionId, cwd: ctx.cwd, profile: deps.getProfileName() ?? "default",
@@ -5480,8 +5485,8 @@ export function createTelegramSessionActionRequests(deps: {
   getOperatorId: () => number | undefined;
   scheduleAfterUpdate: TelegramSessionActionRuntime["scheduleAfterUpdate"];
   getRegistrationGeneration?: () => string | undefined;
-}): { requestNewSession(source: unknown): void; requestReload(source: unknown): void; requestQuit(source: unknown): void } {
-  const request = (operation: TelegramPendingInternalAction["kind"], source: unknown): void => {
+}): { requestNewSession(source: unknown): void; captureReload(source: unknown): (() => void) | undefined; requestQuit(source: unknown): void } {
+  const capture = (operation: TelegramPendingInternalAction["kind"], source: unknown) => {
     const updateId =
       getTelegramUpdateExecutionFence(source)?.updateId;
     if (updateId === undefined) {
@@ -5519,18 +5524,23 @@ export function createTelegramSessionActionRequests(deps: {
     if (!journalBindingKey) throw new Error("Session action requires an exact source journal binding.");
     const generation = deps.getSessionGeneration();
     const profile = deps.getProfileName(), operatorId = deps.getOperatorId();
-    const registration = deps.getRegistrationGeneration?.();
+    const registration = operation === "reload" ? deps.getRegistrationGeneration?.() : undefined;
     const isCurrent = () => generation === deps.getSessionGeneration() &&
       (operation !== "reload" || (!!registration && registration === deps.getRegistrationGeneration?.() && target.chatId === operatorId)) &&
       profile === deps.getProfileName() && operatorId === deps.getOperatorId();
-    if (!deps.scheduleAfterUpdate(updateId, target, { isCurrent, journalBindingKey }, operation)) {
-      throw new Error("A Telegram session action is already pending.");
-    }
+    if (!isCurrent()) return undefined;
+    return () => {
+      if (!isCurrent()) return;
+      getTelegramUpdateExecutionFence(source)!.assertCurrent();
+      if (!deps.scheduleAfterUpdate(updateId, target, { isCurrent, journalBindingKey }, operation)) {
+        throw new Error("A Telegram session action is already pending.");
+      }
+    };
   };
   return {
-    requestNewSession(source) { request("new", source); },
-    requestReload(source) { request("reload", source); },
-    requestQuit(source) { request("quit", source); },
+    requestNewSession(source) { capture("new", source)?.(); },
+    captureReload(source) { return capture("reload", source); },
+    requestQuit(source) { capture("quit", source)?.(); },
   };
 }
 

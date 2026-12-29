@@ -6353,6 +6353,62 @@ test("Fresh new-session authority cannot be released by a stale journal's equal 
   assert.equal(dispatched.length, 1);
 });
 
+test("Reload rechecks work and registration at issuance; only a successful SDK return releases a current successor notice", async () => {
+  for (const cut of ["idle", "pending", "queue", "active", "dispatch", "compaction", "tools", "owner", "session",
+    "registration", "throw", "no-hook", "same-instance", "wrong-session", "wrong-profile", "replaced", "success"]) {
+    const notices: string[] = [], errors: string[] = [];
+    let command = "", calls = 0, generation = 1;
+    const target = { chatId: 7, threadId: 8, messageId: 9 };
+    const make = (instanceId: string) => createTelegramSessionActionAssembly({
+      sendUserMessage: text => { command = String(text); },
+      sendResult: async () => { notices.push(instanceId); return { ok: true }; },
+      recordRuntimeEvent: category => { errors.push(category); },
+      getProfileName: () => instanceId === "next" && cut === "wrong-profile" ? "other" : "work",
+      getSessionGeneration: () => generation,
+      handoffTtlMs: 30_000, ownsPersistence: () => false,
+      store: {
+        load: async () => assert.fail(), getWorkspaceBindingByTarget: () => assert.fail(),
+        getSessionReplacementIntent: () => assert.fail(), commitSessionReplacementIntent: async () => assert.fail(),
+        removeSessionReplacementIntent: async () => assert.fail(),
+      },
+      follower: {
+        instanceId, isRegisteredFor: t => cut !== "registration" && t.chatId === 7 && t.threadId === 8,
+        requestSessionReplacement: async () => assert.fail(),
+      },
+      reloadGuard: {
+        getOperatorId: () => cut === "owner" ? 9 : 7, getSessionId: () => cut === "session" ? "different" : "current",
+        hasActiveTelegramTurn: () => cut === "active", hasDispatchPending: () => cut === "dispatch",
+        hasQueuedTelegramItems: () => cut === "queue", isCompactionInProgress: () => cut === "compaction",
+        getActiveToolExecutions: () => Number(cut === "tools"),
+      },
+    });
+    const { action } = make("old");
+    assert.ok(action.scheduleAfterUpdate(41, target, undefined, "reload"));
+    action.onUpdateCompleted(41);
+    await Promise.resolve();
+    const ctx = {
+      cwd: "/repo", sessionManager: { getSessionId: () => "current" }, ui: { notify() {} },
+      isIdle: () => cut !== "idle", hasPendingMessages: () => cut === "pending",
+      async reload() {
+        calls++;
+        if (cut !== "no-hook") make(cut === "same-instance" ? "old" : "next").onReload({
+          ...ctx, sessionManager: { getSessionId: () => cut === "wrong-session" ? "other" : "current" },
+        } as unknown as ExtensionCommandContext);
+        assert.deepEqual(notices, []);
+        if (cut === "replaced") generation++;
+        if (cut === "throw") throw new Error("SDK failed after startup");
+      },
+    } as unknown as ExtensionCommandContext;
+    const args = command.split("--internal ")[1]!;
+    await action.handleInternalAction(args, ctx);
+    await action.handleInternalAction(args, ctx);
+    const busy = ["idle", "pending", "queue", "active", "dispatch", "compaction", "tools"].includes(cut);
+    assert.equal(calls, busy || ["owner", "session", "registration"].includes(cut) ? 0 : 1, cut);
+    assert.deepEqual(notices, busy ? ["old"] : cut === "success" ? ["next"] : [], cut);
+    assert.deepEqual(errors, cut === "throw" ? ["reload"] : [], cut);
+  }
+});
+
 test("Reload requires the exact completed source, typed gateway and a live single-use action", async () => {
   const commands: string[] = [], calls: number[] = [];
   let live = true;

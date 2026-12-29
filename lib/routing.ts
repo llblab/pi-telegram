@@ -587,7 +587,7 @@ export interface TelegramInboundRouteRuntimeDeps<
   ) => void;
   hasPendingMessages: (ctx: TContext) => boolean;
   requestNewSession?: (source: unknown) => void;
-  requestReload?: (source: unknown) => void;
+  captureReload?: (source: unknown) => (() => void) | undefined;
   requestQuit?: (source: unknown) => void;
   confirmations?: Delivery.TelegramDeliveryConfirmationPort & Partial<Delivery.TelegramDeliveryChoicePort & Delivery.TelegramDeliveryTaskViewPort>;
   compact: (
@@ -1228,36 +1228,36 @@ function createTelegramRouteCallbackHandler<
       }
       return;
     }
-    if (await Commands.handleTelegramQuitConfirmationCallback(query, {
+    const busy: Commands.TelegramSessionBusyPorts = {
+      isIdle: () => deps.isIdle(ctx),
+      hasPendingMessages: () => deps.hasPendingMessages(ctx),
+      hasActiveTelegramTurn: deps.activeTurnRuntime.has,
+      hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
+      hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
+      isCompactionInProgress: deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+    };
+    const confirmationPorts: Pick<Commands.TelegramNewConfirmationCallbackDeps<typeof ctx>,
+      "assertCurrent" | "answerCallbackQuery" | "editInteractiveMessage"> = {
       assertCurrent: assertCallbackCurrent,
       answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
       editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup,
         { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
-      requestReload: isOwnerTap && query.message?.chat?.type === "private" && deps.requestReload
-        ? () => deps.requestReload!(query) : undefined,
-      reloadBusy: () => !deps.isIdle(ctx) || deps.hasPendingMessages(ctx) || deps.activeTurnRuntime.has() ||
-        deps.bridgeRuntime.lifecycle.hasDispatchPending() || deps.telegramQueueStore.hasQueuedItems() ||
-        deps.bridgeRuntime.lifecycle.isCompactionInProgress(),
+    };
+    if (await Commands.handleTelegramInstanceConfirmationCallback(query, {
+      ...confirmationPorts, busy,
+      captureReload: isOwnerTap && query.message?.chat?.type === "private" && deps.captureReload
+        ? () => deps.captureReload!(query) : undefined,
       requestQuit: deps.requestQuit ? () => deps.requestQuit!(query) : undefined,
     }, ownedConfirmation)) return;
     const handledByNew = await Commands.handleTelegramNewConfirmationCallback(
       query,
       {
         ctx,
-        assertCurrent: assertCallbackCurrent,
-        answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
-        editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup,
-          { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+        ...confirmationPorts,
         deleteMessage: (chat, message) => deps.deleteMessage?.(chat, message, { assertAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
-        runNew: async (newCtx) => {
+        runNew: async () => {
           await Commands.handleTelegramNewCommand({
-            isIdle: () => deps.isIdle(newCtx),
-            hasPendingMessages: () => deps.hasPendingMessages(newCtx),
-            hasActiveTelegramTurn: deps.activeTurnRuntime.has,
-            hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
-            hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
-            isCompactionInProgress:
-              deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+            ...busy,
             requestNewSession: deps.requestNewSession
               ? () => deps.requestNewSession!(query)
               : undefined,
@@ -1285,19 +1285,10 @@ function createTelegramRouteCallbackHandler<
     const handledByCompact =
       await Commands.handleTelegramCompactConfirmationCallback(query, {
         ctx,
-        assertCurrent: assertCallbackCurrent,
-        answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
-        editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup,
-          { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+        ...confirmationPorts,
         runCompact: async (compactCtx, chatId, replyToMessageId, target) => {
           await Commands.handleTelegramCompactCommand({
-            isIdle: () => deps.isIdle(compactCtx),
-            hasPendingMessages: () => deps.hasPendingMessages(compactCtx),
-            hasActiveTelegramTurn: deps.activeTurnRuntime.has,
-            hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
-            hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
-            isCompactionInProgress:
-              deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+            ...busy,
             setCompactionInProgress:
               deps.bridgeRuntime.lifecycle.setCompactionInProgress,
             updateStatus: () => deps.updateStatus(compactCtx),
