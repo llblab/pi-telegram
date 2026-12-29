@@ -8,7 +8,7 @@ import { type TelegramBusWorkerHost, type TelegramBusLeaderRuntimeDeps } from ".
 import type { TelegramBusFollowerRegistrationRuntime, TelegramBusFollowerRegistrationState } from "./bus-follower.ts";
 import { type TelegramGroupHistoryBatchFilterDeps } from "./group-history.ts";
 import { type TelegramConfigStore, type TelegramThreadDisplayMode } from "./config.ts";
-import { TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, createTelegramUpdateJournalReferenceRegistry, type TelegramUnifiedInputJournalView, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalFailureInput, type TelegramUpdateJournalRuntimeBinding } from "./journal.ts";
+import { createTelegramUpdateJournalReferenceRegistry, type TelegramUnifiedInputJournalView, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalRuntimeBinding } from "./journal.ts";
 import { type TelegramLockContext, type TelegramLockEntry, type TelegramLockedPollingRuntime, type TelegramLockRuntime } from "./locks.ts";
 import { createTelegramBusMessageOwnershipRuntime } from "./ownership.ts";
 import { type TelegramBridgePollingState } from "./status.ts";
@@ -30,7 +30,7 @@ export declare function launchTelegramTransportWorker(spawn: (buffer: SharedArra
     stop(): Promise<void>;
 };
 /** Advertise only ports composed in the isolate, never the Pi client's full capability list. */
-export declare function getTelegramTransportWorkerProtocol(unifiedInputVersion?: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION): TelegramBusProtocolIdentity;
+export declare function getTelegramTransportWorkerProtocol(): TelegramBusProtocolIdentity;
 export declare function getTelegramTransportWorkerEntry(): URL;
 interface TelegramTransportWorkerLaunch {
     entry?: URL;
@@ -176,9 +176,6 @@ export declare function createTelegramElectedWorkerConnectionRuntime<TContext ex
     registrationState: Pick<TelegramBusFollowerRegistrationState, "getRelayedThreadCapability" | "isRegistered">;
     threadStore: ReturnType<typeof createTelegramTopicTargetStore>;
     journalReferences: ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>;
-    unifiedInput?: {
-        version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
-    };
     resolveJournalBinding: () => TelegramUpdateJournalRuntimeBinding | undefined;
     getEndpoint: () => string;
     getBindingKey: () => string | undefined;
@@ -232,7 +229,6 @@ export declare function observeTelegramTransportWorkerStop(buffer: SharedArrayBu
     confirmDrain(): void;
 };
 export interface TelegramTransportWorkerBoot {
-    unifiedInputVersion?: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
     /** The exact hosting client identity, used when fresh Bot API evidence selects exclusive Classic access. */
     hostClient: {
         sessionId: string;
@@ -305,14 +301,11 @@ export declare function createTelegramTransportDrain(deps: {
     read: () => readonly TelegramUpdateJournalEntry[];
     select: (entry: TelegramUpdateJournalEntry, wakeAt: (at: number) => void, album?: TelegramUpdateJournalEntry[]) => TelegramTransportAttempt | undefined;
     record: NonNullable<WorkerBus["recordRuntimeEvent"]>;
-} & ({
-    settle: (source: TelegramUpdateJournalEntryDigest, current: () => boolean, failure?: TelegramUpdateJournalFailureInput) => Promise<void>;
-} | {
     completeLocal?: (source: TelegramUpdateJournalEntryDigest, current: () => boolean) => Promise<void>;
     forwarding: Pick<TelegramUnifiedInputJournalView, "reconcileForwarding">;
     journalBindingKey: string;
     journalPhase: <T>(updateId: number, current: () => boolean, commit: () => T) => Promise<T>;
-})): {
+}): {
     signal: () => void;
     stop(): Promise<void>;
 };

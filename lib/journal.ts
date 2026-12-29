@@ -10282,9 +10282,27 @@ function assertUnifiedCursorTransfer(path: string, profile: string, botIdentity:
     throw createJournalError("conflict", path, "polling predecessor requires custody reconciliation");
 }
 
+/** Only the exact canonical v1 header can identify a torn, segmentless predecessor. */
+function assertTornPollingPredecessor(path: string, empty: TelegramUpdateJournalFile, maxBytes: number, error: TelegramUpdateJournalError) {
+  const { profile, botIdentity: expectedIdentity } = empty;
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > maxBytes || realpathSync(path) !== path ||
+      !isTelegramOwnerControlled(stat) ||
+      lstatSync(`${path}.retained`, { throwIfNoEntry: false }) ||
+      readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({
+        path, profileName: profile, botIdentity: expectedIdentity,
+      }), getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256)) throw error;
+  const bytes = readFileSync(path, "utf8");
+  const header = serializeJournalFile(empty).split('"entries": []')[0] + '"entries": [';
+  if (!bytes.startsWith(header) || /"(?:emptyProbeStop|reopenedFrom|operatorDispositions|sourceCompletions|queueOwner|queueHandoff|inputClaim)"\s*:/u.test(bytes))
+    throw error;
+  try { JSON.parse(bytes); throw error; }
+  catch (cause) { if (!(cause instanceof SyntaxError)) throw cause; }
+}
+
 /** Elected polling startup only. Recipients never initialize, convert or repair their source. */
 export function prepareTelegramUnifiedPollingSource(
-  options: TelegramUnifiedInputJournalViewOptions, isCurrent: () => boolean,
+  options: TelegramUnifiedInputJournalViewOptions & Pick<TelegramUpdateJournalStoreOptions, "onRecovery">, isCurrent: () => boolean,
   references?: CursorReferences,
 ): TelegramUnifiedInputJournalView {
   const view = createTelegramUnifiedInputJournalView(options);
@@ -10309,7 +10327,18 @@ export function prepareTelegramUnifiedPollingSource(
   };
   options.withWriterAdmission(() => withSourceSerialization(() => withTelegramJournalFamilyTransaction(path, () => {
     check();
-    inspectUnifiedPredecessors(path, profile, botIdentity, references);
+    try {
+      inspectUnifiedPredecessors(path, profile, botIdentity, references);
+    } catch (error) {
+      if (!(error instanceof TelegramUpdateJournalError) || error.path !== path || error.code !== "io" ||
+          !(error.cause instanceof SyntaxError) || lstatSync(getTelegramUpdateJournalSegmentDirectory(path), { throwIfNoEntry: false }))
+        throw error;
+      const reset: TelegramUpdateJournalFile = { version: TELEGRAM_UPDATE_JOURNAL_VERSION, profile, botIdentity, entries: [] };
+      assertTornPollingPredecessor(path, reset, Math.min(options.maxBytes ?? TELEGRAM_UPDATE_JOURNAL_MAX_BYTES, options.sourceAccess.limits.maxBytes), error);
+      publish(reset);
+      options.onRecovery?.({ kind: "reset", path, deletedPaths: [path], reason: error.message });
+      inspectUnifiedPredecessors(path, profile, botIdentity, references);
+    }
     check();
     const scope = { ...options.sourceAccess, path, profile, botIdentity };
     let previous: JournalSourceAcquisition | undefined;
@@ -11308,19 +11337,7 @@ function openJournalStore(
         // header proves the affected family. Never infer identity from its path.
         if (!snapshotExists || !(error.cause instanceof SyntaxError) || error.path !== path ||
             version !== TELEGRAM_UPDATE_JOURNAL_VERSION) throw error;
-        const stat = lstatSync(path, { bigint: true });
-        if (!stat.isFile() || stat.nlink !== 1n || stat.size > maxBytes || realpathSync(path) !== path ||
-            !isTelegramOwnerControlled(stat) ||
-            lstatSync(`${path}.retained`, { throwIfNoEntry: false }) ||
-            readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({
-              path, profileName: profile, botIdentity: expectedIdentity,
-            }), getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256)) throw error;
-        const bytes = readFileSync(path, "utf8");
-        const header = serializeJournalFile(emptyFile()).split('"entries": []')[0] + '"entries": [';
-        if (!bytes.startsWith(header) || /"(?:emptyProbeStop|reopenedFrom|operatorDispositions|sourceCompletions|queueOwner|queueHandoff|inputClaim)"\s*:/u.test(bytes))
-          throw error;
-        try { JSON.parse(bytes); throw error; }
-        catch (cause) { if (!(cause instanceof SyntaxError)) throw cause; }
+        assertTornPollingPredecessor(path, emptyFile(), maxBytes, error);
         const reset = emptyFile(), serialized = serializeJournalFile(reset);
         const serializedBytes = assertCapacity(reset, serialized);
         writeJournalFile(path, serialized, onPublicationBoundary);

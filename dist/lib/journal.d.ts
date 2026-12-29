@@ -1370,7 +1370,7 @@ export declare class TelegramPollingCutoverRefusal extends TelegramUpdateJournal
     constructor(path: string, detail: string);
 }
 /** Elected polling startup only. Recipients never initialize, convert or repair their source. */
-export declare function prepareTelegramUnifiedPollingSource(options: TelegramUnifiedInputJournalViewOptions, isCurrent: () => boolean, references?: CursorReferences): TelegramUnifiedInputJournalView;
+export declare function prepareTelegramUnifiedPollingSource(options: TelegramUnifiedInputJournalViewOptions & Pick<TelegramUpdateJournalStoreOptions, "onRecovery">, isCurrent: () => boolean, references?: CursorReferences): TelegramUnifiedInputJournalView;
 /** Explicit 0.75.0 unified input view; strict pre-existing family only, no raw mutation surface. */
 export declare function createTelegramUnifiedInputJournalView(options: TelegramUnifiedInputJournalViewOptions): TelegramUnifiedInputJournalView;
 export declare function createTelegramUpdateJournalStore(options: TelegramUpdateJournalStoreOptions): TelegramUpdateJournalStore;

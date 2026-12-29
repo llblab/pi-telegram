@@ -582,6 +582,23 @@ test("Unified polling startup preserves the predecessor window, refuses occupied
     await rm(path);
     assert.deepEqual(await readdir(`${path}.segments`), []);
     await fs.promises.rmdir(`${path}.segments`);
+    const torn = (overrides = {}, tail = '"updateId": 10') =>
+      JSON.stringify({ version: 1, profile: "work", botIdentity: identity, ...overrides, entries: [] }, null, 2)
+        .split('"entries": []')[0] + '"entries": [{ ' + tail;
+    for (const bytes of [torn({ version: converted.version }), torn({ version: "0.76.0" }),
+      torn({ profile: "other" }), torn({ botIdentity: { ...identity, botId: 99999 } }), torn({}, '"queueOwner": {')]) {
+      await writeFile(path, bytes, { mode: 0o600 });
+      assert.throws(prepare);
+      assert.equal(await readFile(path, "utf8"), bytes);
+    }
+    await writeFile(path, torn());
+    await mkdir(`${path}.retained`);
+    assert.throws(prepare);
+    assert.equal(await readFile(path, "utf8"), torn());
+    await fs.promises.rmdir(`${path}.retained`);
+    const recovered = prepare().readSnapshot();
+    assert.deepEqual([recovered.version, recovered.entries, recovered.acceptedThroughUpdateId], [converted.version, [], undefined]);
+    await rm(path);
     const fresh = prepare();
     fresh.assertBootstrap(undefined);
     const pristine = await readFile(path, "utf8");

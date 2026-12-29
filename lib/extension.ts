@@ -65,8 +65,9 @@ import * as WorkspaceRetirement from "./workspace-retirement.ts";
 
 type ActivePiModel = NonNullable<Pi.ExtensionContext["model"]>;
 
-const baseTelegramBusProtocol =
+const telegramBusProtocolIdentity =
   Bus.createTelegramCurrentBusProtocolIdentity([
+    Bus.TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
     Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
     Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
     Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
@@ -101,10 +102,7 @@ export default function (
   pi: Pi.ExtensionAPI,
   createSettingsManager: typeof Pi.createSettingsManager = Pi.createSettingsManager,
   parseFrontmatter = Pi.parsePromptFrontmatter,
-  unifiedInputVersion?: typeof Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
 ) {
-  const telegramBusProtocolIdentity = unifiedInputVersion === undefined ? baseTelegramBusProtocol :
-    Bus.createTelegramCurrentBusProtocolIdentity([...baseTelegramBusProtocol.capabilities, Bus.TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT]);
   Skills.registerTelegramSkillDiscovery(pi);
   const piRuntime = Pi.createExtensionApiRuntimePorts(pi);
   const {
@@ -732,7 +730,7 @@ export default function (
           resolveBinding: resolveTelegramUpdateJournalBinding,
           referenceClass: "polling-cursor",
           operation(binding) {
-            return unifiedInputVersion ? binding.readUnifiedPollingCursor?.() : binding.journal.readPollingCursor();
+            return binding.readUnifiedPollingCursor?.();
           },
         });
       } catch (error) {
@@ -1466,21 +1464,20 @@ export default function (
           ...(forwardedTab ? { forwardedTab } : {}) } } : {}),
     }, telegramJournalReferenceRegistry);
   };
-  const unifiedInput: ReturnType<typeof BusFollower.createTelegramUnifiedInputRuntime<Pi.ExtensionContext>> | undefined =
-    unifiedInputVersion === undefined ? undefined : BusFollower.createTelegramUnifiedInputRuntime<Pi.ExtensionContext>({
+  const unifiedInput: ReturnType<typeof BusFollower.createTelegramUnifiedInputRuntime<Pi.ExtensionContext>> =
+    BusFollower.createTelegramUnifiedInputRuntime<Pi.ExtensionContext>({
     lock: lockRuntime, stateTransaction: Locks.withTelegramRuntimeStateTransaction,
     getOwner(): Journal.TelegramUpdateJournalQueueOwnerIdentity { return updateWorkerOwnerRuntime.getQueueOwnerIdentity(); },
     signal(): void { followerAdmissionLifecycleRuntime.signal(); },
     getJournal() {
-      return { version: unifiedInputVersion, withSourceSerialization: withTelegramJournalSourceSerialization,
+      return { version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, withSourceSerialization: withTelegramJournalSourceSerialization,
         queueRuntimeIdentity: { instanceId: telegramInstanceId, processId: telegramProcessId, processBirthId: telegramQueueProcessBirthId },
         workspaceAdmission: workspaceAdmissionRuntime.resolve(),
         botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: configStore.getBotToken()!, botId: getTelegramBotId() }),
         withWriterAdmission(operation) { return operation(); } };
     },
   });
-  const resolveTelegramFollowerJournalBinding = unifiedInput?.resolveBinding ?? telegramJournalBindingRuntime.resolveFollower;
-  const queueJournal = unifiedInput ?? telegramJournalBindingRuntime;
+  const resolveTelegramFollowerJournalBinding = unifiedInput.resolveBinding;
   const { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority,
     captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient, isPublishedRecipientCurrent } =
     BusFollower.createTelegramBusQueueJournalAuthority({
@@ -1527,7 +1524,7 @@ export default function (
       return telegramInstanceId;
     },
     getAdmissionScope: getTelegramUpdateAdmissionScope,
-    getAdmissionJournalBinding: queueJournal.getActiveRecoveryKey,
+    getAdmissionJournalBinding: unifiedInput.getActiveRecoveryKey,
     captureRecreatedFollowerStartRecipient,
     getCommandReplyTarget(message) {
       if (
@@ -1848,12 +1845,7 @@ export default function (
         return !!ctx && captureAppendAuthority(ctx, generation, {})?.() === true;
       },
       async prepareBinding(binding) {
-        if (unifiedInput) return unifiedInput.recover(function () { return binding.hasAuthority?.() === true; });
-        await telegramJournalBindingRuntime.prepareActiveFollowerSuccession(
-          function () {
-            return binding.hasAuthority?.() === true;
-          },
-        );
+        await unifiedInput.recover(function () { return binding.hasAuthority?.() === true; });
       },
       prepareUpdateForExecution(update) {
         return BusFollower.prepareTelegramBusFollowerJournaledUpdateForExecution(
@@ -1873,16 +1865,6 @@ export default function (
           showStatus: menuActions.sendStatusMessage,
           openModelMenu: menuActions.openModelMenu,
         }),
-    });
-  const followerDurableAdmissionRuntime = unifiedInput?.admission ??
-    BusFollower.createTelegramBusFollowerDurableAdmissionRuntime<Pi.ExtensionContext>({
-      journal: {
-        appendForwarded: followerAdmissionLifecycleRuntime.appendForwarded,
-        needsForwardedWake: followerAdmissionLifecycleRuntime.needsForwardedWake,
-      },
-      signalWorker() {
-        followerAdmissionLifecycleRuntime.signal();
-      },
     });
   const promoteTelegramBusFollowerToLeader: BusFollower.TelegramBusFollowerPromotionHandler<Pi.ExtensionContext> =
     BusFollower.createTelegramBusFollowerPromotionHandler<Pi.ExtensionContext>({
@@ -2125,12 +2107,12 @@ export default function (
         handleLiveRebindSave: followerLiveRebindRuntime.save,
         handleLiveRebindApply: followerLiveRebindRuntime.apply,
         handleLiveRebindSettle: followerLiveRebindRuntime.settle,
-        durableAdmission: followerDurableAdmissionRuntime,
+        durableAdmission: unifiedInput.admission,
         handleQueueHandoff(envelope, ctx, generation) {
           if (generation === undefined || !updateAdmissionRuntimeBinding.attachHandoffSession(
             function () { return BusFollower.createTelegramBusHandoffSession<Pi.ExtensionContext>({
               registry: telegramJournalReferenceRegistry, journals: telegramJournalBindingRuntime,
-              resolveSharedSource: unifiedInput?.resolveBinding,
+              resolveSharedSource: unifiedInput.resolveBinding,
               staging: queueHandoffStagingRuntime, getOwner: updateWorkerOwnerRuntime.getQueueOwnerIdentity,
               getSessionId() { return Pi.getExtensionContextSessionId(telegramSessionContextStore.get()); },
               getAdmissionProfileKey() { return workspaceAdmissionRuntime.resolve()?.getProfileKey(); },
@@ -2183,7 +2165,7 @@ export default function (
         getSessionId: Pi.getExtensionContextSessionId,
         getSessionGeneration: telegramSessionContextStore.getGeneration,
         captureNameRecipient: captureThreadNameRecipientAuthority,
-        captureInputPreparation: unifiedInput && function (endpoint, auth, key): ReturnType<typeof BusFollower.captureTelegramInputPreparation> {
+        captureInputPreparation: function (endpoint, auth, key): ReturnType<typeof BusFollower.captureTelegramInputPreparation> {
           return BusFollower.captureTelegramInputPreparation(telegramWorkerConnectionRuntime.getHandoffLeaderState,
             endpoint, auth, key, unifiedInput.prepare);
         },
@@ -2196,7 +2178,6 @@ export default function (
   const telegramWorkerConnectionRuntime: ReturnType<typeof TransportWorker.createTelegramElectedWorkerConnectionRuntime<Pi.ExtensionContext>> =
     TransportWorker.createTelegramElectedWorkerConnectionRuntime<Pi.ExtensionContext>({
       instanceId: telegramInstanceId,
-      unifiedInput: unifiedInput && { version: unifiedInputVersion! },
       configStore,
       lockRuntime,
       session: telegramSessionContextStore,
@@ -2245,7 +2226,7 @@ export default function (
           Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
         );
       },
-      createRecipientJournalResolver: queueJournal.createRecipientResolver,
+      createRecipientJournalResolver: unifiedInput.createRecipientResolver,
       queueStore: telegramQueueStore,
       admission: updateAdmissionRuntimeBinding,
       createHandoffToken: Journal.createTelegramUpdateQueueHandoffToken,
