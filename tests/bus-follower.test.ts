@@ -278,6 +278,7 @@ import {
   type TelegramBusFollowerView,
   createTelegramBusLocalServer as createRawTelegramBusLocalServer,
   TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
+  TELEGRAM_BUS_CAPABILITY_QUEUE_ACK, telegramQueueAckProof,
   resolveTelegramBusSocketPath,
   sendTelegramBusLocalEnvelope,
   TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
@@ -1145,9 +1146,15 @@ test("Bus follower receiver stages authenticated queue handoff payloads", async 
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-queue-handoff-receiver-"));
   const socketPath = join(dir, "follower.sock");
   const staged: unknown[] = [];
-  let localProtocol = TEST_BUS_PROTOCOL_IDENTITY, leaderProtocol = TEST_BUS_PROTOCOL_IDENTITY;
+  const ackProtocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture",
+    capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_QUEUE_ACK] });
+  let localProtocol = ackProtocol, leaderProtocol = ackProtocol, lifetime = 1;
   const receiver = createTelegramBusForwardedUpdateReceiverRuntime({
     socketPath,
+    captureHandoffRegistration() {
+      const original = lifetime;
+      return { incarnation: "test", apiIncarnation: "test", isCurrent: () => original === lifetime };
+    },
     getLocalProtocol: () => localProtocol,
     getLeaderProtocol: () => leaderProtocol,
     instanceId: "inst-b",
@@ -1201,6 +1208,24 @@ test("Bus follower receiver stages authenticated queue handoff payloads", async 
       },
     );
     assert.deepEqual(staged, [{ envelope, ctx: "ctx" }]);
+    const observe = (patch: Partial<Pick<typeof envelope, "auth" | "donorInstanceId" | "recipientRegistrationGeneration">> & { offerRequestId?: string; offerProof?: string } = {}) =>
+      sendTelegramBusLocalEnvelope({ socketPath, envelope: {
+        kind: "leader.observeQueueHandoff", requestId: "read-only", auth: envelope.auth,
+        recipientInstanceId: envelope.recipientInstanceId, recipientRegistrationGeneration: envelope.recipientRegistrationGeneration,
+        donorInstanceId: envelope.donorInstanceId, offerRequestId: envelope.requestId, offerProof: telegramQueueAckProof(envelope.handoffToken),
+        ...patch,
+      } });
+    for (const patch of [{ auth: "wrong" }, { donorInstanceId: "other" }, { recipientRegistrationGeneration: "old" },
+      { offerRequestId: "missing" }, { offerProof: "0".repeat(64) }]) assert.equal((await observe(patch) as { ok?: boolean })?.ok, false);
+    const recovered = await observe();
+    assert.ok(recovered?.kind === "bus.ack" && recovered.ok);
+    assert.equal((recovered.result as { receiptId: string }).receiptId, "receipt-1");
+    leaderProtocol = TEST_BUS_PROTOCOL_IDENTITY;
+    assert.equal((await observe() as { ok?: boolean })?.ok, false);
+    leaderProtocol = ackProtocol;
+    lifetime++;
+    assert.equal((await observe() as { ok?: boolean })?.ok, false, "A repeated generation cannot revive an earlier ACK");
+    assert.equal(staged.length, 1);
     assert.deepEqual(
       await sendTelegramBusLocalEnvelope({
         socketPath,

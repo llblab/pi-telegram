@@ -46,8 +46,9 @@ import {
   getTelegramBusSocketPath,
   hasTelegramBusCapability,
   parseTelegramBusQueueTarget,
-  telegramQueueRecipientProof,
+  telegramQueueRecipientProof, telegramQueueAckProof,
   TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
+  TELEGRAM_BUS_CAPABILITY_QUEUE_ACK,
   TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
   hasTelegramBusSteerQueueHandoffCapability,
   hasTelegramBusLiveConnectionEvictionCapability,
@@ -1051,6 +1052,7 @@ export interface TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext> {
   getLiveRebindJournalBindingKey?: () => string | undefined;
   durableAdmission: TelegramBusFollowerDurableAdmissionPort<TContext>;
   getContext: () => TContext | undefined;
+  captureHandoffRegistration?: TelegramBusFollowerRegistrationState["capturePublicationRegistration"];
   handleQueueHandoff?: (
     envelope: Extract<
       TelegramBusEnvelope,
@@ -1214,6 +1216,7 @@ export function createTelegramBusFollowerRuntimeAssembly<
   const handleQueueHandoff = ports.receiver.handleQueueHandoff;
   const receiver = createTelegramBusForwardedUpdateReceiverRuntime<TContext>({
     ...ports.receiver,
+    captureHandoffRegistration: ports.registrationState.capturePublicationRegistration,
     handleQueueHandoff: handleQueueHandoff && ((envelope, ctx) => {
       // Pin the prepared Pi generation before delegation can yield or refresh the same context.
       const ready = readyContext;
@@ -2080,7 +2083,7 @@ export function createTelegramBusFollowerClientRuntime<
       recordRuntimeEvent: deps.recordRuntimeEvent,
     }),
     queueHandoff: createTelegramBusFollowerQueueHandoffClient({
-      ...sharedClientDeps,
+      ...sharedClientDeps, getLocalProtocol: deps.getLocalProtocol, getLeaderProtocol: deps.getLeaderProtocol,
       instanceId: deps.instanceId,
       getAuthSecret: deps.getApiAuthSecret,
       getRegistrationGeneration: deps.getRegistrationGeneration,
@@ -2166,16 +2169,30 @@ export function createTelegramBusFollowerQueueHandoffClient(
     const registration = await resolveTelegramBusFollowerRegistration(deps, timeoutMs);
     const socketPath = resolveTelegramBusSocketPath(deps.socketPath);
     const requestId = deps.createRequestId(), auth = deps.getAuthSecret?.(), instanceId = deps.instanceId;
-    const response = await sendTelegramBusOperation(
-      socketPath,
-      registration.remainingTimeoutMs,
-      {
+    const guard = assertRoute && (() => assertRoute(socketPath, auth, instanceId, registration.generation));
+    let issued = false, response: TelegramBusEnvelope | undefined;
+    try {
+      response = await sendTelegramBusOperation(socketPath, registration.remainingTimeoutMs, {
         ...offer, kind: "follower.offerQueueHandoff", requestId, auth, instanceId,
         registrationGeneration: registration.generation, sentAtMs: getNowMs(),
-      },
-      assertRoute && (() => assertRoute(socketPath, auth, instanceId, registration.generation)),
-    );
-    if (response?.requestId !== requestId) throw new Error("Telegram queue handoff acknowledgement mismatch.");
+      }, guard, () => { issued = true; });
+      if (response?.requestId !== requestId) throw new Error("Telegram queue handoff acknowledgement mismatch.");
+      if (response.kind !== "bus.ack" || !response.ok)
+        throw new Error(response.kind === "bus.ack" ? response.message : "Telegram queue handoff was rejected.");
+    } catch (error) {
+      // The recipient may have spent the receipt already. Ask only for its original ACK, never resend the offer.
+      if (!issued || !guard || !auth || !offer.routeProof || ![deps.getLocalProtocol?.(), deps.getLeaderProtocol?.()]
+          .every(peer => hasTelegramBusCapability(peer, TELEGRAM_BUS_CAPABILITY_QUEUE_ACK))) throw error;
+      guard();
+      const correlation = deps.createRequestId();
+      response = await sendTelegramBusOperation(socketPath, Math.min(1000, timeoutMs), {
+        kind: "follower.observeQueueHandoff", requestId: correlation, offerRequestId: requestId, offerProof: telegramQueueAckProof(offer.handoffToken), auth, instanceId,
+        registrationGeneration: registration.generation, routeProof: offer.routeProof,
+        recipientInstanceId: offer.recipientInstanceId, recipientRegistrationGeneration: offer.recipientRegistrationGeneration,
+      }, guard);
+      guard();
+      if (response?.kind !== "bus.ack" || !response.ok || response.requestId !== correlation) throw error;
+    }
     const queueOwner =
       response?.kind === "bus.ack" && isRecord(response.result)
         ? parseTelegramUpdateJournalQueueOwner(response.result.queueOwner)
@@ -5657,6 +5674,17 @@ export function createTelegramBusForwardedUpdateReceiverRuntime<TContext>(
   return createTelegramBusLocalServer({
     socketPath: deps.socketPath,
     shouldDropResponse: deps.shouldDropResponse,
+    captureHandoffAuthority({ recipientInstanceId, recipientRegistrationGeneration, auth }) {
+      const lifetime = deps.captureHandoffRegistration?.();
+      const sessionId = deps.getSessionId?.();
+      const current = () => lifetime?.isCurrent() === true && deps.getSessionId?.() === sessionId &&
+        recipientInstanceId === deps.instanceId && recipientRegistrationGeneration === deps.getRegistrationGeneration() &&
+        !!auth && deps.getAuthSecret?.() === auth &&
+        [deps.getLocalProtocol?.(), deps.getLeaderProtocol?.()].every(peer =>
+          hasTelegramBusCapability(peer, TELEGRAM_BUS_CAPABILITY_QUEUE_ACK) &&
+          hasTelegramBusCapability(peer, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF));
+      return current() ? current : undefined;
+    },
     recordTransportEvent(phase, details) {
       deps.recordRuntimeEvent?.("bus", `Telegram bus ${phase}`, {
         phase: `follower-receiver-${phase}`,

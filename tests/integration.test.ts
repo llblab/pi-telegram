@@ -19012,7 +19012,7 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 
 for (const artifact of ["source", "compiled"] as const)
 for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
-  ["host", "lost ACK"], ["peer", "retained status"], ["peer", "retained model"]] as const)
+  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "retained status"], ["peer", "retained model"]] as const)
 test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${donor} to a separate Pi recipient (${artifact}${mode === "lost ACK" ? "/lost ACK" : ""})`, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pt-queue-route-")));
   try {
@@ -19044,10 +19044,11 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
       const journal = await import(base + "journal" + ext);
       let drops = 0, arrivals = 0, donorExecutions = 0, originalItem;
       const transfer = [];
+      const loseObservation = lost && donor === "peer";
       if (lost && role === "recipient") {
         const path = base + "bus-follower" + ext, follower = await import(path);
         const { sendTelegramBusLocalEnvelope } = await import(base + "bus" + ext);
-        let published;
+        let published, acceptedId;
         mock.module(path, { namedExports: { ...follower,
           createTelegramBusHandoffSession(ports) {
             // Observe the actual publication and wake without taking a second journal loan.
@@ -19075,12 +19076,18 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
               return receiver.handleQueueHandoff(envelope, ...args);
             },
             shouldDropResponse(request, response) {
+              if (request.kind === "leader.observeQueueHandoff") {
+                transfer.push(response?.ok && response.result?.receiptId === published?.receiptId &&
+                  response.result?.queueOwner?.handoffId === acceptedId ? "observed" : "unconfirmed");
+                return loseObservation;
+              }
               if (request.kind !== "leader.offerQueueHandoff" || response.kind !== "bus.ack" || !response.ok) return false;
               // The wake is observable before even this first positive reply can leave the recipient.
               const result = response.result;
               transfer.push(published && result?.receiptId === published.receiptId &&
                 result.sourceUpdateIds?.length === 1 && result.sourceUpdateIds[0] === 101 &&
                 result.queueOwner?.processId === process.pid && result.queueOwner.handoffId ? "recipient-ack" : "mismatch");
+              acceptedId = result?.queueOwner?.handoffId;
               drops++;
               mark("accepted-without-ack");
               return true;
@@ -19232,8 +19239,8 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
         }
         if (!control) await until("submitted");
         if (!control && role === donor) {
-          if (lost) {
-            await until("accepted-without-ack");
+          if (lost) await until("accepted-without-ack");
+          if (loseObservation) {
             const log = ${JSON.stringify(Paths.resolveTelegramRuntimeLogPath(dir))};
             await until("refused donor cancellation", () => existsSync(log) && readFileSync(log, "utf8").split("\\n").some(line => {
               try {
@@ -19252,7 +19259,7 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
         if (!control) await until("settled");
         if (lost && role === "recipient") {
           assert.deepEqual([arrivals, drops], [1, 1]);
-          assert.deepEqual(transfer, ["published", "wake", "recipient-ack"]);
+          assert.deepEqual(transfer, ["published", "wake", "recipient-ack", "observed"]);
         }
         assert.equal(sent.length, role === "recipient" && !steer && !control ? 1 : 0);
         if (role === "host") {
@@ -19266,10 +19273,10 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
         mark("failed"); console.error(error); throw error;
       } finally {
         const stop = handlers.get("session_shutdown")?.({}, ctx);
-        if (lost && role === donor && existsSync(join(dir, "settled"))) {
+        if (loseObservation && role === donor && existsSync(join(dir, "settled"))) {
           await assert.rejects(stop, /queue items could not be discarded durably/);
           assert.equal(queue.getQueuedItems().length, 1);
-          assert.equal(queue.getQueuedItems()[0], originalItem, "Lost ACK leaves the exact donor item frozen");
+          assert.equal(queue.getQueuedItems()[0], originalItem, "Losing both replies leaves the exact donor item frozen");
           assert.equal(sent.length, 0);
         } else await stop;
         if (control) assert.equal(donorExecutions, 0);

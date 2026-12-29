@@ -118,6 +118,8 @@ export const TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION =
   "durable-follower-admission-v3" as const;
 export const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF =
   "queue-handoff-v2" as const;
+/** Read only a prior positive result from the live recipient's bounded IPC ledger. */
+export const TELEGRAM_BUS_CAPABILITY_QUEUE_ACK = "queue-ack-0.75.0" as const;
 /** Private exact-target lookup, independent of the ability to accept an offer. */
 export const TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET = "queue-target-v1" as const;
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
@@ -1175,6 +1177,26 @@ export type TelegramBusEnvelope = (
       sentAtMs: number;
     }
   | {
+      kind: "follower.observeQueueHandoff";
+      requestId: string;
+      offerRequestId: string;
+      offerProof: string;
+      instanceId: string;
+      registrationGeneration: string;
+      recipientInstanceId: string;
+      recipientRegistrationGeneration: string;
+      routeProof: string;
+    }
+  | {
+      kind: "leader.observeQueueHandoff";
+      requestId: string;
+      offerRequestId: string;
+      offerProof: string;
+      donorInstanceId: string;
+      recipientInstanceId: string;
+      recipientRegistrationGeneration: string;
+    }
+  | {
       kind: "follower.resolveQueueTarget";
       requestId: string;
       instanceId: string;
@@ -1557,6 +1579,22 @@ export function parseTelegramBusEnvelope(
         "follower.offerQueueHandoff",
       );
       break;
+    case "follower.observeQueueHandoff":
+    case "leader.observeQueueHandoff": {
+      if (!nonempty(requestId, 512) || !nonempty(value.auth, 512) ||
+          !nonempty(value.offerRequestId, 512) || value.offerRequestId === requestId || !isQueueRouteProof(value.offerProof) ||
+          !nonempty(value.recipientInstanceId, 256) || !nonempty(value.recipientRegistrationGeneration, 512)) break;
+      const fields = { requestId, offerRequestId: value.offerRequestId, offerProof: value.offerProof, recipientInstanceId: value.recipientInstanceId,
+        recipientRegistrationGeneration: value.recipientRegistrationGeneration };
+      if (kind === "leader.observeQueueHandoff") {
+        if (nonempty(value.donorInstanceId, 256) && Object.keys(value).length === 8)
+          envelope = { kind, ...fields, donorInstanceId: value.donorInstanceId };
+      } else if (nonempty(value.instanceId, 256) && nonempty(value.registrationGeneration, 512) &&
+          isQueueRouteProof(value.routeProof) && Object.keys(value).length === 10)
+        envelope = { kind, ...fields, instanceId: value.instanceId, registrationGeneration: value.registrationGeneration,
+          routeProof: value.routeProof };
+      break;
+    }
     case "follower.resolveQueueTarget": {
       const target = parseQueueTarget(value.target);
       if (target && nonempty(requestId, 512) && nonempty(value.instanceId, 256) &&
@@ -1767,6 +1805,9 @@ interface TelegramBusLocalServerDeps {
   requestLedgerMaxEntries?: number;
   /** Worker teardown must also join handlers whose callers disconnected. */
   drainRequestsOnStop?: boolean;
+  captureHandoffAuthority?: (envelope: Extract<TelegramBusEnvelope, {
+    kind: "leader.offerQueueHandoff" | "leader.observeQueueHandoff";
+  }>) => (() => boolean) | undefined;
   /** Artifact-only gate, called before every lookup and again before releasing an ACK. */
   captureArtifactAuthority?: (envelope: Extract<TelegramBusEnvelope, { kind: "follower.callApi" }>) => (() => boolean) | undefined;
   /** Seal the native response path without an ACK when the service loses authority. */
@@ -2814,6 +2855,7 @@ export function createTelegramBusLocalServer(
   type LedgerEntry = {
     fingerprint: string;
     artifactGuard?: () => boolean;
+    handoff?: { donor: string; offer: string; proof: string; current: () => boolean };
     settled: boolean;
     result: Promise<TelegramBusEnvelope | undefined>;
   };
@@ -2837,6 +2879,19 @@ export function createTelegramBusLocalServer(
   const handleEnvelopeOnce = (
     envelope: TelegramBusEnvelope,
   ): Promise<TelegramBusEnvelope | undefined> => {
+    if (envelope.kind === "leader.observeQueueHandoff") {
+      // Observe only the original handler's result. A miss must never enter or recreate an offer.
+      const refused = () => rejectTelegramBusRequest(envelope.requestId, "Telegram queue acknowledgement unavailable.");
+      const guard = deps.captureHandoffAuthority?.(envelope);
+      if (!guard?.()) return Promise.resolve(refused());
+      const key = getRequestLedgerKey({ ...envelope, requestId: envelope.offerRequestId });
+      const entry = requestLedger.get(key), proof = entry?.handoff;
+      if (!entry || !proof || proof.donor !== envelope.donorInstanceId || proof.offer !== envelope.offerRequestId || proof.proof !== envelope.offerProof ||
+          !proof.current()) return Promise.resolve(refused());
+      return entry.result.then(reply => reply?.kind === "bus.ack" && reply.ok &&
+        reply.requestId === proof.offer && requestLedger.get(key) === entry && guard() && proof.current()
+        ? { ...reply, requestId: envelope.requestId } : refused(), refused);
+    }
     const artifact = envelope.kind === "follower.callApi" && envelope.method === "sendArtifactDocument";
     const artifactGuard = artifact ? deps.captureArtifactAuthority?.(envelope) : undefined;
     const refused = () => rejectTelegramBusRequest(envelope.requestId, "Artifact authority is unavailable.");
@@ -2848,7 +2903,7 @@ export function createTelegramBusLocalServer(
     const fingerprint = artifact ? createHash("sha256").update(JSON.stringify(envelope)).digest("hex") : JSON.stringify(envelope);
     const existing = requestLedger.get(key);
     if (existing) {
-      if (existing.fingerprint === fingerprint) {
+      if (existing.fingerprint === fingerprint && envelope.kind !== "follower.observeQueueHandoff") {
         if (artifact && !existing.artifactGuard?.()) return Promise.resolve(refused());
         return release(artifact ? existing.result.then(value => existing.artifactGuard?.() ? value : refused()) : existing.result);
       }
@@ -2875,8 +2930,12 @@ export function createTelegramBusLocalServer(
         error: { code: "ledger-overloaded" },
       });
     }
+    const handoffGuard = envelope.kind === "leader.offerQueueHandoff" && deps.captureHandoffAuthority?.(envelope);
     const entry: LedgerEntry = {
       fingerprint,
+      ...(handoffGuard && envelope.kind === "leader.offerQueueHandoff" ? {
+        handoff: { donor: envelope.donorInstanceId, offer: envelope.requestId, proof: telegramQueueAckProof(envelope.handoffToken), current: handoffGuard },
+      } : {}),
       ...(artifactGuard ? { artifactGuard } : {}),
       settled: false,
       result: artifact
@@ -4069,7 +4128,11 @@ function parseQueueTarget(value: unknown) {
   return { chatId: value.chatId, threadId: value.threadId };
 }
 
-/** A routing candidate, never a registration grant or a source path. */
+/** Observation proves knowledge of this offer without transmitting a usable offer token. */
+export function telegramQueueAckProof(token: string) {
+  return createHash("sha256").update("queue-ack-0.75.0\0").update(token).digest("hex");
+}
+
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
 export function telegramQueueRecipientProof(incarnation: string | undefined, token: string) {
   if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation)) return undefined;

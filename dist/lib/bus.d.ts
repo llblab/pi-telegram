@@ -28,6 +28,8 @@ export declare function createTelegramBusAuthSecret(): string;
 export declare const TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT = "unified-input-0.75.0";
 export declare const TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION: "durable-follower-admission-v3";
 export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF: "queue-handoff-v2";
+/** Read only a prior positive result from the live recipient's bounded IPC ledger. */
+export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_ACK: "queue-ack-0.75.0";
 /** Private exact-target lookup, independent of the ability to accept an offer. */
 export declare const TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET: "queue-target-v1";
 /** Unspent Steer lane codec; independent from baseline receipt handoff support. */
@@ -484,6 +486,24 @@ export type TelegramBusEnvelope = ({
     payload: TelegramQueueHandoffPayload;
     sentAtMs: number;
 } | {
+    kind: "follower.observeQueueHandoff";
+    requestId: string;
+    offerRequestId: string;
+    offerProof: string;
+    instanceId: string;
+    registrationGeneration: string;
+    recipientInstanceId: string;
+    recipientRegistrationGeneration: string;
+    routeProof: string;
+} | {
+    kind: "leader.observeQueueHandoff";
+    requestId: string;
+    offerRequestId: string;
+    offerProof: string;
+    donorInstanceId: string;
+    recipientInstanceId: string;
+    recipientRegistrationGeneration: string;
+} | {
     kind: "follower.resolveQueueTarget";
     requestId: string;
     instanceId: string;
@@ -611,6 +631,9 @@ interface TelegramBusLocalServerDeps {
     requestLedgerMaxEntries?: number;
     /** Worker teardown must also join handlers whose callers disconnected. */
     drainRequestsOnStop?: boolean;
+    captureHandoffAuthority?: (envelope: Extract<TelegramBusEnvelope, {
+        kind: "leader.offerQueueHandoff" | "leader.observeQueueHandoff";
+    }>) => (() => boolean) | undefined;
     /** Artifact-only gate, called before every lookup and again before releasing an ACK. */
     captureArtifactAuthority?: (envelope: Extract<TelegramBusEnvelope, {
         kind: "follower.callApi";
@@ -833,7 +856,8 @@ export interface TelegramBusFollowerRegistry {
 }
 export declare function createTelegramBusForwardOwnershipValidator(registry: Pick<TelegramBusFollowerRegistry, "get">): (ownership: TelegramBusForwardOwnership) => boolean;
 export declare function createTelegramBusFollowerRegistry(): TelegramBusFollowerRegistry;
-/** A routing candidate, never a registration grant or a source path. */
+/** Observation proves knowledge of this offer without transmitting a usable offer token. */
+export declare function telegramQueueAckProof(token: string): string;
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
 export declare function telegramQueueRecipientProof(incarnation: string | undefined, token: string): string | undefined;
 export declare function parseTelegramBusQueueTarget(value: unknown): {

@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { getTelegramBusTransportRetryPolicy } from "./bus-transport.js";
 import { getTelegramTextInputControlId, getTelegramAttachmentControlId, readTelegramTextInputReceiverBotId } from "./delivery.js";
-import { createTelegramBusLocalServer, parseTelegramBusArtifactDocument, TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET, parseTelegramBusQueueTarget, telegramQueueRecipientProof, TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, TELEGRAM_BUS_CAPABILITY_CHANNEL_AUTHORING, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusEnvelopeTrafficClass, getTelegramBusFollowerSocketPath, getTelegramBusProtocolCompatibility, getTelegramBusRegistrationCompatibility, hasTelegramBusCapability, isTelegramBusEnvelopeAuthorized, parseTelegramBusEnvelope, sendTelegramBusLocalEnvelope, stripTelegramBusApiMetadata, getTelegramBusDisplayModeCapability, isTelegramBusGuardedCall, TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, hasTelegramBusSteerQueueHandoffCapability, hasTelegramBusLiveConnectionEvictionCapability, hasTelegramBusBindingEvictionReaderCompatibility, supportsTelegramBusLiveConnectionEviction, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND, TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER, TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER, TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER, TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
+import { createTelegramBusLocalServer, parseTelegramBusArtifactDocument, TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET, TELEGRAM_BUS_CAPABILITY_QUEUE_ACK, parseTelegramBusQueueTarget, telegramQueueRecipientProof, TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, TELEGRAM_BUS_CAPABILITY_CHANNEL_AUTHORING, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusEnvelopeTrafficClass, getTelegramBusFollowerSocketPath, getTelegramBusProtocolCompatibility, getTelegramBusRegistrationCompatibility, hasTelegramBusCapability, isTelegramBusEnvelopeAuthorized, parseTelegramBusEnvelope, sendTelegramBusLocalEnvelope, stripTelegramBusApiMetadata, getTelegramBusDisplayModeCapability, isTelegramBusGuardedCall, TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, hasTelegramBusSteerQueueHandoffCapability, hasTelegramBusLiveConnectionEvictionCapability, hasTelegramBusBindingEvictionReaderCompatibility, supportsTelegramBusLiveConnectionEviction, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND, TELEGRAM_BUS_CAPABILITY_ORPHAN_INTENT_READER, TELEGRAM_BUS_CAPABILITY_ORPHAN_CLEANUP_READER, TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER, TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
 import { TELEGRAM_ARTIFACT_MAX_BYTES } from "./wire.js";
 import { escapeHtml } from "./rendering.js";
 import * as Sync from "./sync.js";
@@ -3776,6 +3776,35 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
                 catch (error) {
                     return registrationRejectionAck(envelope.requestId, error, "Telegram bus follower registration admission failed.");
                 }
+            }
+            case "follower.observeQueueHandoff": {
+                // An observation cannot stage work, refresh either client or reopen a retired route.
+                const refuse = () => rejectTelegramBusRequest(envelope.requestId, "Telegram queue acknowledgement unavailable.");
+                const registry = deps.followerRegistry;
+                const donor = registry.get(envelope.instanceId), peer = registry.get(envelope.recipientInstanceId);
+                if (!deps.authSecret || !donor || !peer || donor.instanceId === peer.instanceId ||
+                    donor.registrationGeneration !== envelope.registrationGeneration ||
+                    peer.registrationGeneration !== envelope.recipientRegistrationGeneration ||
+                    envelope.routeProof !== queueRouteProof(donor, peer) ||
+                    ![deps.protocolIdentity, donor.protocol, peer.protocol].every(protocol => hasTelegramBusCapability(protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF) &&
+                        hasTelegramBusCapability(protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_ACK)))
+                    return refuse();
+                const sender = registry.captureRegistration?.(donor.instanceId, donor.registrationGeneration);
+                const receiver = registry.captureRegistration?.(peer.instanceId, peer.registrationGeneration);
+                const transport = deps.captureHandoffTransport?.();
+                const current = () => sender?.() && receiver?.() && transport?.();
+                if (!current())
+                    return refuse();
+                const reply = await sendTelegramBusLocalEnvelope({
+                    socketPath: peer.busSocketPath ?? getTelegramBusFollowerSocketPath(peer.instanceId),
+                    timeoutMs: deps.timeoutMs, retry: { attempts: 1, delayMs: 0 },
+                    assertAuthority() { if (!current())
+                        throw new Error("Telegram queue acknowledgement route changed."); },
+                    envelope: { kind: "leader.observeQueueHandoff", requestId: envelope.requestId, auth: deps.authSecret,
+                        offerRequestId: envelope.offerRequestId, offerProof: envelope.offerProof, donorInstanceId: donor.instanceId, recipientInstanceId: peer.instanceId,
+                        recipientRegistrationGeneration: peer.registrationGeneration },
+                });
+                return current() && reply?.kind === "bus.ack" && reply.ok && reply.requestId === envelope.requestId ? reply : refuse();
             }
             case "follower.resolveQueueTarget": {
                 // Read-only: neither a heartbeat nor permission to route a later offer.

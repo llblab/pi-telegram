@@ -14,6 +14,7 @@ import {
   createTelegramBusLocalServer,
   parseTelegramBusArtifactDocument,
   TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
+  TELEGRAM_BUS_CAPABILITY_QUEUE_ACK,
   parseTelegramBusQueueTarget,
   telegramQueueRecipientProof,
   TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT,
@@ -5228,6 +5229,33 @@ export function createTelegramBusLeaderEnvelopeHandler(
             "Telegram bus follower registration admission failed.",
           );
         }
+      }
+      case "follower.observeQueueHandoff": {
+        // An observation cannot stage work, refresh either client or reopen a retired route.
+        const refuse = () => rejectTelegramBusRequest(envelope.requestId, "Telegram queue acknowledgement unavailable.");
+        const registry = deps.followerRegistry;
+        const donor = registry.get(envelope.instanceId), peer = registry.get(envelope.recipientInstanceId);
+        if (!deps.authSecret || !donor || !peer || donor.instanceId === peer.instanceId ||
+            donor.registrationGeneration !== envelope.registrationGeneration ||
+            peer.registrationGeneration !== envelope.recipientRegistrationGeneration ||
+            envelope.routeProof !== queueRouteProof(donor, peer) ||
+            ![deps.protocolIdentity, donor.protocol, peer.protocol].every(protocol =>
+              hasTelegramBusCapability(protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF) &&
+              hasTelegramBusCapability(protocol, TELEGRAM_BUS_CAPABILITY_QUEUE_ACK))) return refuse();
+        const sender = registry.captureRegistration?.(donor.instanceId, donor.registrationGeneration);
+        const receiver = registry.captureRegistration?.(peer.instanceId, peer.registrationGeneration);
+        const transport = deps.captureHandoffTransport?.();
+        const current = () => sender?.() && receiver?.() && transport?.();
+        if (!current()) return refuse();
+        const reply = await sendTelegramBusLocalEnvelope({
+          socketPath: peer.busSocketPath ?? getTelegramBusFollowerSocketPath(peer.instanceId),
+          timeoutMs: deps.timeoutMs, retry: { attempts: 1, delayMs: 0 },
+          assertAuthority() { if (!current()) throw new Error("Telegram queue acknowledgement route changed."); },
+          envelope: { kind: "leader.observeQueueHandoff", requestId: envelope.requestId, auth: deps.authSecret,
+            offerRequestId: envelope.offerRequestId, offerProof: envelope.offerProof, donorInstanceId: donor.instanceId, recipientInstanceId: peer.instanceId,
+            recipientRegistrationGeneration: peer.registrationGeneration },
+        });
+        return current() && reply?.kind === "bus.ack" && reply.ok && reply.requestId === envelope.requestId ? reply : refuse();
       }
       case "follower.resolveQueueTarget": {
         // Read-only: neither a heartbeat nor permission to route a later offer.

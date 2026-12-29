@@ -447,6 +447,7 @@ export interface TelegramBusForwardedUpdateReceiverRuntimeDeps<TContext> {
     getLiveRebindJournalBindingKey?: () => string | undefined;
     durableAdmission: TelegramBusFollowerDurableAdmissionPort<TContext>;
     getContext: () => TContext | undefined;
+    captureHandoffRegistration?: TelegramBusFollowerRegistrationState["capturePublicationRegistration"];
     handleQueueHandoff?: (envelope: Extract<TelegramBusEnvelope, {
         kind: "leader.offerQueueHandoff";
     }>, ctx: TContext, preparedGeneration?: number) => Promise<TelegramQueueHandoffStageResult> | TelegramQueueHandoffStageResult;
