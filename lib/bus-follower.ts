@@ -449,6 +449,11 @@ export function createTelegramBusQueueJournalAuthority<TContext, TStamp>(deps: {
             }, purpose === "donor", purpose === "publication" ? "publication" : forwarding));
     };
   }
+  function isPublishedRecipientCurrent(ctx: TContext, target: TelegramTarget): boolean {
+    const generation = registrationState.getGeneration();
+    return !!generation && target.threadId !== undefined &&
+      captureRegistrationAuthority(ctx, generation, target, "append", {})?.() === true;
+  }
   function captureThreadNameRecipientAuthority(target: TelegramTarget, ctx: TContext) {
     const generation = registrationState.getGeneration();
     const current = generation && captureRegistrationAuthority(ctx, generation, target, "publication");
@@ -489,7 +494,7 @@ export function createTelegramBusQueueJournalAuthority<TContext, TStamp>(deps: {
     return () => currentJournal() && currentRecipient();
   }
   return { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority,
-    captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient };
+    captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient, isPublishedRecipientCurrent };
 }
 
 /** Selecting a source does not spend the offer; only accept performs the CAS. */

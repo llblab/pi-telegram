@@ -1482,7 +1482,7 @@ export default function (
   const resolveTelegramFollowerJournalBinding = unifiedInput?.resolveBinding ?? telegramJournalBindingRuntime.resolveFollower;
   const queueJournal = unifiedInput ?? telegramJournalBindingRuntime;
   const { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority,
-    captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient } =
+    captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient, isPublishedRecipientCurrent } =
     BusFollower.createTelegramBusQueueJournalAuthority({
       instanceId: telegramInstanceId,
       registrationState: telegramBusFollowerRegistrationState,
@@ -1727,6 +1727,7 @@ export default function (
     downloadFile: downloadTelegramBridgeFile,
     captureFollowerRegistrationAuthority() { return telegramBusFollowerClients.captureApiAuthority("registration"); },
     getRegisteredFollowerTarget: telegramBusFollowerRegistrationState.getTarget,
+    isPublishedRecipientCurrent,
     resolveTimeLine: timeInjectionRuntime.resolveLine,
     getThinkingLevel,
     setThinkingLevel,

@@ -2531,7 +2531,9 @@ export function createTelegramInboundRouteRuntime(deps) {
             }, operation);
             if (route === "registered") {
                 assertRoutingCurrent();
-                if (!isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget))
+                // Pressure can retire a slot after inspection, before local registration notices.
+                if (!originalTarget || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget) ||
+                    !deps.isPublishedRecipientCurrent?.(ctx, originalTarget))
                     throw new TelegramApi.TelegramApiAuthorityError(false);
                 await textDispatch.handleMessage(message, ctx);
             }

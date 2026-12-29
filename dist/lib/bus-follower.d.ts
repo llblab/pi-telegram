@@ -197,6 +197,7 @@ export declare function createTelegramBusQueueJournalAuthority<TContext, TStamp>
         title: string;
     }) => void) | undefined;
     captureRecreatedFollowerStartRecipient: (source: TelegramFollowerStartSource, ctx: TContext) => "unavailable" | "unchanged" | "unrelated" | (() => boolean);
+    isPublishedRecipientCurrent: (ctx: TContext, target: TelegramTarget) => boolean;
 };
 /** Selecting a source does not spend the offer; only accept performs the CAS. */
 export declare function captureTelegramBusHandoffSource(deps: {

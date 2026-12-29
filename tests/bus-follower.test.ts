@@ -76,6 +76,8 @@ test("Queue journal authority rechecks the published follower binding and the ca
   });
   assert.equal(authority.captureRegistrationAuthority(ctx, metadata.generation, { ...target, threadId: 9 }), undefined);
   assert.equal(authority.captureAppendAuthority(ctx, "old"), undefined);
+  assert.equal(authority.isPublishedRecipientCurrent(ctx, target), true);
+  assert.equal(authority.isPublishedRecipientCurrent(ctx, { ...target, threadId: 9 }), false);
   const append = authority.captureAppendAuthority(ctx, metadata.generation)!;
   const donor = authority.captureDonorAuthority(ctx)!;
   assert.equal(append(), true);
@@ -95,6 +97,7 @@ test("Queue journal authority rechecks the published follower binding and the ca
   assert.equal(captureStart(), "unavailable");
   resolvedJournal = startSource.journalBindingKey;
   published = false;
+  assert.equal(authority.isPublishedRecipientCurrent(ctx, target), false);
   assert.equal(captureStart(), "unavailable");
   assert.equal(typeof recipient === "function" && recipient(), false);
   assert.equal(append(), false);

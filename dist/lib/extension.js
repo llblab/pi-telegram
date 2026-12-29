@@ -1238,7 +1238,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
     });
     const resolveTelegramFollowerJournalBinding = unifiedInput?.resolveBinding ?? telegramJournalBindingRuntime.resolveFollower;
     const queueJournal = unifiedInput ?? telegramJournalBindingRuntime;
-    const { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority, captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient } = BusFollower.createTelegramBusQueueJournalAuthority({
+    const { captureRegistrationAuthority, captureAppendAuthority, captureDonorAuthority, captureThreadNameRecipientAuthority, captureRecreatedFollowerStartRecipient, isPublishedRecipientCurrent } = BusFollower.createTelegramBusQueueJournalAuthority({
         instanceId: telegramInstanceId,
         registrationState: telegramBusFollowerRegistrationState,
         session: telegramSessionContextStore,
@@ -1463,6 +1463,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
         downloadFile: downloadTelegramBridgeFile,
         captureFollowerRegistrationAuthority() { return telegramBusFollowerClients.captureApiAuthority("registration"); },
         getRegisteredFollowerTarget: telegramBusFollowerRegistrationState.getTarget,
+        isPublishedRecipientCurrent,
         resolveTimeLine: timeInjectionRuntime.resolveLine,
         getThinkingLevel,
         setThinkingLevel,

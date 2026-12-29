@@ -6533,7 +6533,7 @@ for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", 
       const persist = t.mock.method(threadStore, "persist", async () => { throw new Error("Leader-only publication"); });
       let epoch = mode.startsWith("host") ? 1 : undefined;
       let released = false;
-      const { routeRuntime, telegramQueueStore } = createRouteHarness({
+      const { routeRuntime, telegramQueueStore, routingDeps } = createRouteHarness({
         threadStore, instanceId: "local", getCurrentLeaderEpoch: () => epoch, getAdmissionJournalBinding: () => binding,
         async runWorkspaceOperation(_, operation) {
           const result = await operation();
@@ -6546,6 +6546,7 @@ for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", 
           if (mode === "promoted") epoch = 1;
         },
       });
+      routingDeps.isPublishedRecipientCurrent = () => true;
       const ctx = { cwd: "/repo" };
       const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
         journal, getJournalBindingKey: () => binding, hasAuthority: () => true, isContextCurrent: value => value === ctx,
@@ -6566,6 +6567,51 @@ for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", 
       } finally { await worker.stop(); }
     });
   });
+
+test("Registered routing refuses a durably retired slot despite an unchanged local registration", async () => {
+  await withTopicStore(async (_, path) => {
+    const lock = createTelegramLockRuntime({ statePath: path, key: "default", instanceId: "leader", pid: process.pid, isProcessAlive: () => true });
+    const ctx = { cwd: "/repo" };
+    assert.ok(lock.acquire(ctx).ok);
+    const open = () => Threads.createTelegramTopicTargetStore({ path, telegramProfile: "default", consolidated: {
+      captureAuthority: () => lock.owns, publishIfOwned: lock.publishStateSectionIfOwned!,
+    } });
+    const writer = open(), reader = open();
+    await writer.load();
+    const target = { chatId: 100, threadId: 42 }, slot = "B", sessionId = "old-session", instanceId = "local";
+    const owner = { kind: "manual-follower" as const, instanceId: "stable", telegramProfile: "default" };
+    const profileKey = Threads.getTelegramThreadOwnerKey(owner);
+    const expected = { instanceId, profileKey, sessionId, cwd: ctx.cwd, target, slot };
+    writer.upsert({ instanceId, profileKey, owner, target, slot, status: "active", createdAtMs: 1, updatedAtMs: 1 });
+    assert.ok(writer.upsertWorkspaceBinding({ ...Threads.createTelegramWorkspaceBindingIdentity(ctx.cwd, 0, sessionId)!, target, slot, updatedAtMs: 1 }));
+    await writer.persist();
+    await reader.load();
+    assert.ok(reader.hasPublishedFollowerBinding(expected));
+    const { routeRuntime, telegramQueueStore, routingDeps } = createRouteHarness({
+      threadStore: reader, instanceId, captureFollowerRegistrationAuthority: () => () => {}, getRegisteredFollowerTarget: () => target,
+      async runWorkspaceOperation(_, inspect) {
+        const result = await inspect();
+        const binding = writer.getWorkspaceBinding(ctx.cwd, "a", sessionId)!;
+        assert.ok(await writer.releaseWorkspaceSlot(binding, writer.getActiveByInstanceId(instanceId), "pressure", "fixture-profile", () => true));
+        assert.ok(writer.upsertWorkspaceBinding({ ...Threads.createTelegramWorkspaceBindingIdentity("/new", 0, "new-session")!,
+          target: { ...target, threadId: 43 }, slot, updatedAtMs: 2 }));
+        await writer.persist();
+        return result;
+      },
+    });
+    let checked = false;
+    routingDeps.isPublishedRecipientCurrent = (_, address) => {
+      assert.deepEqual(address, target);
+      checked = true;
+      return reader.hasPublishedFollowerBinding(expected, false, {});
+    };
+    await assert.rejects(routeRuntime.handleUpdate(unboundTopicUpdate(), ctx), { name: "TelegramApiAuthorityError" });
+    assert.ok(checked);
+    assert.deepEqual(reader.getActiveByInstanceId(instanceId)?.target, target);
+    assert.equal(writer.getWorkspaceBinding("/new", "a", "new-session")?.slot, slot);
+    assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
+  });
+});
 
 test("Routing runtime serves an active leader topic locally", async () => {
   await withTopicStore(async (threadStore) => {

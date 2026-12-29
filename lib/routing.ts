@@ -573,6 +573,7 @@ export interface TelegramInboundRouteRuntimeDeps<
   downloadFile: Media.DownloadTelegramMessageFilesDeps["downloadFile"];
   captureFollowerRegistrationAuthority?: () => (() => void) | undefined;
   getRegisteredFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;
+  isPublishedRecipientCurrent?: (ctx: TContext, target: Queue.TelegramQueueTarget) => boolean;
   resolveTimeLine?: (chatId: number) => string | null;
   getThinkingLevel: () => Model.ThinkingLevel;
   setThinkingLevel: (level: Model.ThinkingLevel) => void;
@@ -3721,7 +3722,9 @@ export function createTelegramInboundRouteRuntime<
       );
       if (route === "registered") {
         assertRoutingCurrent();
-        if (!isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget))
+        // Pressure can retire a slot after inspection, before local registration notices.
+        if (!originalTarget || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget) ||
+            !deps.isPublishedRecipientCurrent?.(ctx, originalTarget))
           throw new TelegramApi.TelegramApiAuthorityError(false);
         await textDispatch.handleMessage(message as TMessage, ctx);
       }
