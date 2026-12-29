@@ -14,7 +14,7 @@ import { buildTelegramCommandAction, getTelegramSelectedMenuName, parseTelegramA
 import { findTelegramImplicitCreation, TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC, recordTelegramRoutingCancellation, matchesTelegramRoutingSource, reconcileTelegramTemporaryExpiry, getTelegramAllInputExpiryView, getTelegramRoutableThreadRecords, TELEGRAM_ROUTING_CHOICE_EXPIRED, publishTelegramReroutedAllInput, editTelegramAllInputChooser, publishTelegramAllInputChooser, TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS, TELEGRAM_ROUTING_CHOOSER_LIMIT } from "./thread-reroute.js";
 import { createTelegramGroupHistoryBatchFilter, createTelegramGroupHistoryBuffer } from "./group-history.js";
 import { createTelegramConfigControls, createTelegramConfigStore, evaluateTelegramSenderAccess, normalizeTelegramChannelTarget, resolveTelegramThreadDisplayMode, setTelegramThreadDisplayMode } from "./config.js";
-import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalInputSourceDigest, TELEGRAM_FOLLOWER_ALBUM_FIELD, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, runTelegramJournalStatePhase, } from "./journal.js";
+import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalInputSourceDigest, TELEGRAM_FOLLOWER_ALBUM_FIELD, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, TelegramUpdateJournalError, runTelegramJournalStatePhase, } from "./journal.js";
 import { claimTelegramElectedWorkerTransport, isSameTelegramLockOwner, resolveTelegramLockKey, runTelegramRuntimeStatePhase, withTelegramRuntimeStateTransaction, TelegramElectedWorkerStopError } from "./locks.js";
 import { createTelegramBusMessageOwnershipRuntime } from "./ownership.js";
 import { resolveAgentDir, resolveTelegramAttachmentsDir, resolveTelegramConfigPath, resolveTelegramTempDir, resolveTelegramRuntimeDir, resolveTelegramSessionsDir, resolveTelegramSessionJournalPath, resolveTelegramStatePath, resolveTelegramRuntimeLogPath, resolveTelegramPreviousSharedRuntimeLogPath } from "./paths.js";
@@ -1080,9 +1080,20 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         source = resolveSource();
         if (!source)
             throw new Error("Telegram Worker polling source is unavailable.");
+        // Reject a converted polling family before publishing mode or provisioning a
+        // Workspace. Use the ordinary elected v1 loader, not a second version parser.
+        if (boot.unifiedInputVersion === undefined)
+            await runTelegramJournalStatePhase(authority.withOwnedTransport, authority.isCurrent, source.journal.readPollingCursor);
     }
     catch (error) {
         authority.seal();
+        if (error instanceof TelegramUpdateJournalError && error.code === "unsupported-version") {
+            // A format refusal before listener or poll startup has no in-flight work.
+            // Acknowledge this isolate's drain so the host can roll back its election.
+            recordRuntimeEvent("recovery", "Polling journal version is incompatible; use a compatible build. Do not downgrade.", { phase: "worker-journal-version" });
+            stop.standDown();
+            return stop.confirmDrain();
+        }
         // A completed getMe may lose authority to the stop cell before the abort microtask runs.
         // No listener or poll exists yet. A transport failure or election loss alone is not a stop.
         if (stop.isRequested() && error instanceof TelegramApiAuthorityError && error.requestIssued &&

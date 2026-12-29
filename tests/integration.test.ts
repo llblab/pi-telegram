@@ -17742,6 +17742,79 @@ test(`Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
   completed = true;
 });
 
+for (const mode of ["classic", "threaded"] as const)
+for (const image of ["v1", "converted", "admitted"] as const)
+test(`Packaged v1 Worker checks polling format before Workspace publication (${mode}/${image})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture(dir);
+  const sessionId = "packaged-format", botToken = "123:packaged-format", botId = 123;
+  const path = Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir), state = Paths.resolveTelegramStatePath(dir);
+  const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId });
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage() { assert.fail("No Pi input expected"); } });
+  const ctx = createRuntimeExtensionContext({ cwd: join(dir, "project"), sessionManager: { getSessionId: () => sessionId } });
+  const notices: string[] = [], methods: string[] = [], offsets: unknown[] = [];
+  ctx.ui.notify = (...args: unknown[]) => { notices.push(String(args[0])); };
+  const restore = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input), ok = createRuntimeTelegramApiResponse;
+    methods.push(method);
+    if (method === "getMe") return ok({ id: botId, is_bot: true, username: "fixture_bot", has_topics_enabled: mode === "threaded" });
+    if (method === "createForumTopic") return ok({ message_thread_id: 41, name: "A" });
+    if (method === "getUpdates") {
+      offsets.push(parseJsonRequestBody(init)?.offset);
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("stop", "AbortError")), { once: true }));
+    }
+    return ok(true);
+  });
+  try {
+    await config.write({ botToken, botId, allowedUserId: 77 });
+    await mkdir(dirname(state), { recursive: true });
+    await writeFile(state, JSON.stringify({ version: 2, profiles: { default: { transport: { journalPath: path } } } }), { mode: 0o600 });
+    await mkdir(dirname(path), { recursive: true });
+    const withSourceSerialization = Journal.createTelegramJournalSourceSerialization(() =>
+      Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
+    const predecessor = Journal.createTelegramUpdateJournalStore({ path, botIdentity, withSourceSerialization });
+    predecessor.appendBatch([], 103);
+    if (image !== "v1") Locks.withTelegramRuntimeStateTransaction(state, () => {
+      const view = Journal.prepareTelegramUnifiedPollingSource({ version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+        path, botIdentity, sourceAccess: Journal.telegramJournalSourceAccess(path), withSourceSerialization,
+        withWriterAdmission: operation => operation() }, () => true);
+      if (image === "admitted") {
+        const update = { update_id: 104, message: { message_id: 4, chat: { id: 77, type: "private" },
+          from: { id: 77, is_bot: false }, text: "retained", ...(mode === "threaded" && { message_thread_id: 41 }) } };
+        view.appendPollingBatch({ updates: [update], expectedCursor: 103, cursor: 104, evidence: [Polling.pollingDigest(update)],
+          isCurrent: () => true, withPairingAdmission: publish => publish(false) });
+      }
+      assert.deepEqual(view.readSnapshot().entries.map(row => row.updateId), image === "admitted" ? [104] : []);
+    });
+    const snapshot = () => fs.readdirSync(dirname(path), { recursive: true, encoding: "utf8" }).sort().flatMap(name => {
+      const file = join(dirname(path), name), stat = fs.lstatSync(file);
+      return stat.isFile() ? [[name, stat.ino, stat.mtimeMs, fs.readFileSync(file)]] : [];
+    });
+    const before = snapshot();
+    if (image === "admitted") assert.ok(before.some(([name]) => String(name).includes(".segments")));
+    const installed = await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href);
+    installed.default(pi);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    if (image === "v1") {
+      await waitForRuntimeState(t, "packaged predecessor poll", () => offsets.length > 0);
+      assert.deepEqual(offsets, [104]);
+      assert.ok(readWorkerState(dir).profiles.default?.workspace);
+    } else {
+      assert.ok(notices.some(value => value.includes("connection failed")));
+      assert.deepEqual(methods, ["getMe"]);
+      const log = await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8");
+      assert.ok(log.includes('"phase":"worker-journal-version"'));
+      const profile = readWorkerState(dir).profiles.default!;
+      assert.equal(profile.workspace, undefined);
+      assert.deepEqual(profile.transport, { journalPath: path });
+      assert.deepEqual(snapshot(), before);
+    }
+  } finally {
+    try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+    finally { restore(); await config.restore(); }
+  }
+}, 15000);
+
 for (const artifact of ["source", "compiled"] as const)
   for (const scenario of [
     { label: "equal", savedCursor: 20, first: 20, last: 21 },

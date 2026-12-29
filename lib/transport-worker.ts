@@ -52,7 +52,7 @@ import {
   createTelegramUpdateJournalInputSourceDigest, TELEGRAM_FOLLOWER_ALBUM_FIELD,
   createTelegramUpdateJournalReferenceRegistry,
   createTelegramUpdateJournalRuntimeBindingResolver,
-  getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, runTelegramJournalStatePhase,
+  getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, TelegramUpdateJournalError, runTelegramJournalStatePhase,
   type TelegramUnifiedInputJournalView, type TelegramUpdateJournalEntry, type TelegramUpdateJournalEntryDigest, type TelegramUpdateJournalFailureInput, type TelegramUpdateJournalRuntimeBinding,
 } from "./journal.ts";
 import { claimTelegramElectedWorkerTransport, isSameTelegramLockOwner, resolveTelegramLockKey,
@@ -1219,8 +1219,20 @@ export async function runTelegramTransportWorker(
     seesGroups = bot.can_read_all_group_messages === true;
     source = resolveSource();
     if (!source) throw new Error("Telegram Worker polling source is unavailable.");
+    // Reject a converted polling family before publishing mode or provisioning a
+    // Workspace. Use the ordinary elected v1 loader, not a second version parser.
+    if (boot.unifiedInputVersion === undefined)
+      await runTelegramJournalStatePhase(authority.withOwnedTransport, authority.isCurrent, source.journal.readPollingCursor);
   } catch (error) {
     authority.seal();
+    if (error instanceof TelegramUpdateJournalError && error.code === "unsupported-version") {
+      // A format refusal before listener or poll startup has no in-flight work.
+      // Acknowledge this isolate's drain so the host can roll back its election.
+      recordRuntimeEvent("recovery", "Polling journal version is incompatible; use a compatible build. Do not downgrade.",
+        { phase: "worker-journal-version" });
+      stop.standDown();
+      return stop.confirmDrain();
+    }
     // A completed getMe may lose authority to the stop cell before the abort microtask runs.
     // No listener or poll exists yet. A transport failure or election loss alone is not a stop.
     if (stop.isRequested() && error instanceof TelegramApiAuthorityError && error.requestIssued &&
