@@ -52,6 +52,7 @@ async function modules(variant: Variant) {
     Bus: await load<typeof import("../../lib/bus.ts")>(variant, "bus"),
     Follower: await load<typeof import("../../lib/bus-follower.ts")>(variant, "bus-follower"),
     Journal: await load<typeof import("../../lib/journal.ts")>(variant, "journal"),
+    Polling: await load<typeof import("../../lib/polling.ts")>(variant, "polling"),
     Locks: await load<typeof import("../../lib/locks.ts")>(variant, "locks"),
     Paths: await load<typeof import("../../lib/paths.ts")>(variant, "paths"),
     Process: await load<typeof import("../../lib/process-identity.ts")>(variant, "process-identity"),
@@ -102,6 +103,7 @@ function recordFailure(category: string, error: unknown, details?: Record<string
 }
 function protocol({ Bus }: Modules) {
   return Bus.createTelegramCurrentBusProtocolIdentity([
+    Bus.TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
     Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
     Bus.TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
     Bus.TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
@@ -137,7 +139,7 @@ function admission({ Process, Workspace }: Modules, boot: Pick<Boot, "path" | "w
   return ledger;
 }
 
-function journal(m: Modules, boot: Pick<Boot, "dir" | "path" | "owner" | "workspace">, client?: Client) {
+function legacyJournal(m: Modules, boot: Pick<Boot, "dir" | "path" | "owner" | "workspace">, client?: Client) {
   const { Journal, Paths } = m;
   const { profileName } = boot.workspace;
   const path = client
@@ -149,6 +151,53 @@ function journal(m: Modules, boot: Pick<Boot, "dir" | "path" | "owner" | "worksp
       Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(boot.dir))),
     workspaceAdmission: admission(m, boot),
   });
+}
+
+function inputOptions(m: Modules, boot: Boot) {
+  const path = boot.owner.journalPath!;
+  return {
+    path, profileName: boot.workspace.profileName, version: m.Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    botIdentity: m.Journal.createTelegramUpdateJournalBotIdentity({ botToken: token }),
+    sourceAccess: m.Journal.telegramJournalSourceAccess(path),
+    withSourceSerialization: m.Journal.createTelegramJournalSourceSerialization(() =>
+      m.Journal.getTelegramJournalSourceMutexPath(m.Paths.resolveTelegramRuntimeDir(boot.dir))),
+    withWriterAdmission<T>(operation: () => T) { return operation(); },
+  } as const;
+}
+
+function journal(m: Modules, boot: Boot) {
+  const view = m.Journal.createTelegramUnifiedInputJournalView(inputOptions(m, boot));
+  // A journal-only observation needs no State loan. Nested source entry is try-only.
+  const read = view.readSnapshot;
+  const recipient = (client: Client) => ({
+    read(snapshot = read()) {
+      const entries = snapshot.entries.filter(row => row.inputClaim?.recipientBindingKey === binding(m, boot, client));
+      return { entries: entries.map(row => ({ ...row, update: row.inputClaim!.executionUpdate! })) };
+    },
+  });
+  return { ...view, read, recipient, readPollingCursor: () => read().acceptedThroughUpdateId };
+}
+
+// Only disposable fixtures seed cold polling packets. Clients never append a copy.
+function seedPolling(m: Modules, boot: Boot, current: () => boolean, clock = Date.now) {
+  const native = Date.now;
+  // Admission and chooser publication must share the same historical clock.
+  const seed = <T>(run: () => T) => {
+    try {
+      Date.now = clock;
+      return m.Locks.withTelegramRuntimeStateTransaction(boot.path, run);
+    } finally { Date.now = native; }
+  };
+  const view = seed(() => m.Journal.prepareTelegramUnifiedPollingSource(inputOptions(m, boot), current));
+  return { ...view, read: view.readSnapshot,
+    appendBatch(updates: readonly import("../../lib/journal.ts").TelegramJournaledUpdate[], cursor: number) {
+      const expectedCursor = view.readSnapshot().acceptedThroughUpdateId;
+      return seed(() => view.appendPollingBatch({
+        updates, cursor, expectedCursor, isCurrent: current, withPairingAdmission: publish => publish(false),
+        evidence: updates.map(m.Polling.pollingDigest),
+      }));
+    },
+  };
 }
 
 async function installLoopback(boot: Boot) {
@@ -336,7 +385,12 @@ async function connect(m: Modules, boot: Boot, client: Client, custody?: {
   const { profileName } = boot.workspace;
   const recipientKey = binding(m, boot, client);
   const endpoint = custody?.endpoint ?? m.Bus.getTelegramBusFollowerSocketPath(client, boot.dir, process.platform, profileName);
-  const inbox = journal(m, boot, client);
+  const source = journal(m, boot), inbox = source.recipient(client);
+  const sessionGeneration = custody?.sessionGeneration ?? 1;
+  const processBirthId = custody?.processBirthId ?? m.Process.getTelegramProcessBirthIdentity(process.pid, sessionGeneration);
+  const lock = m.Locks.createTelegramLockRuntime({ statePath: boot.path, key: boot.profile, instanceId: client });
+  const registeredOwner = { ...boot.owner, busSocketPath: boot.endpoint };
+  const getOwner = () => ({ instanceId: client, processId: process.pid, processBirthId, sessionGeneration });
   const cwd = join(boot.dir, client);
   // Registration sends the native CWD; the published binding retains its canonical Workspace spelling.
   const workspaceCwd = m.Threads.normalizeTelegramWorkspacePath(cwd);
@@ -370,10 +424,11 @@ async function connect(m: Modules, boot: Boot, client: Client, custody?: {
       });
       assert.deepEqual(request.delivery, identity);
       assert.deepEqual(response.result, { sourceUpdateId: id, deliveryId: identity.deliveryId });
-      const original = journal(m, boot).read().entries.find(entry => entry.updateId === id);
-      assert.ok(original, "An exact receipt has not yet been sent for this polling row");
-      if (id === 120) assert.ok(!journal(m, boot).read().entries.some(entry => entry.updateId === 118),
-        "The earlier peer original must be exactly settled before the next peer receipt");
+      const original = source.read().entries.find(entry => entry.updateId === id);
+      assert.ok(original?.inputClaim?.phase === "running");
+      assert.equal(original.inputClaim.owner.processId, process.pid);
+      assert.equal(original.inputClaim.recipientBindingKey, recipientKey);
+      if (id === 120) assert.ok(existsSync(marker(boot.dir, "isolation-ack-118")));
       const carrier = original.update.message;
       assert.ok(carrier && typeof carrier === "object");
       assert.deepEqual(request.message, { ...carrier, pi_telegram_source_update_id: id });
@@ -384,33 +439,31 @@ async function connect(m: Modules, boot: Boot, client: Client, custody?: {
     getAuthSecret: () => auth,
     getRegistrationGeneration: () => registered ? registrationGeneration : undefined,
     getRecipientBindingKey: () => recipientKey, getContext: () => client,
+    getConfirmedRecipientTarget: () => target, getSessionId: () => client,
     captureAppendAuthority: () => () => registered && published(),
-    durableAdmission: m.Follower.createTelegramBusFollowerDurableAdmissionRuntime({
-      journal: { needsForwardedWake(update, current) {
-        const entry = inbox.read().entries.find(row => row.updateId === update.update_id);
-        assert.ok(current());
-        if (!entry) return false;
-        assert.deepEqual(entry.update, update);
-        return entry.state === "pending" || entry.state === "retry-wait";
-      }, async appendForwarded(updates, current) {
-        await inbox.appendAdmitted!(updates, current, () => assert.ok(current()), error => assert.fail(String(error)), undefined, true);
-        const id = updates[0]?.update_id;
-        if (custody?.afterAppend && id !== undefined) await custody.afterAppend(id);
-        if (!custody && client === "host" && id === 104) {
-          const original = journal(m, boot).read().entries.find(entry => entry.updateId === id);
-          assert.ok(original);
-          publish(boot.dir, "host-104-committed", JSON.stringify(original));
-          await until(() => existsSync(marker(boot.dir, "release-host-ack")) || undefined, "release original host receipt");
-        }
-        return current;
-      } },
-      signalWorker() {
-        if (custody) return;
-        const ids = inbox.read().entries.map(entry => entry.updateId);
-        const expected = classic ? [102, 105] : client === "peer" ? [102, 103, 118, 120] : hostAdmissionIds(profileName);
-        assert.deepEqual(ids, expected.slice(0, ids.length));
-        if (client === "peer" ? ids.length === 2 : ids.length === expected.length)
-          publish(boot.dir, `${client}-admitted`, JSON.stringify({ at: now(), ids }));
+    durableAdmission: m.Follower.createTelegramBusFollowerDurableAdmissionRuntime<string>({
+      source: { lock, registeredOwner, stateTransaction: m.Locks.withTelegramRuntimeStateTransaction,
+        journal: inputOptions(m, boot) }, getOwner,
+      async signalWorker(_ctx, wake) {
+        assert.ok(await wake(async ([update], claims) => {
+          const id = update!.update_id;
+          assert.equal(claims[0]!.expectedClaim.phase, "running");
+          assert.equal(claims[0]!.expectedClaim.owner.processBirthId, processBirthId);
+          assert.equal(claims[0]!.expectedClaim.owner.sessionGeneration, sessionGeneration);
+          assert.equal(existsSync(m.Paths.resolveTelegramSessionJournalPath(client, recipientKey, boot.dir, profileName)), false);
+          if (custody) return custody.afterAppend?.(id);
+          if (client === "host" && id === 104) {
+            const original = source.read().entries.find(entry => entry.updateId === id);
+            assert.deepEqual(original?.inputClaim, claims[0]!.expectedClaim);
+            publish(boot.dir, "host-104-committed", JSON.stringify(original));
+            await until(() => existsSync(marker(boot.dir, "release-host-ack")) || undefined, "release original host receipt");
+          }
+          const ids = inbox.read().entries.map(entry => entry.updateId);
+          const expected = classic ? [102, 105] : client === "peer" ? [102, 103, 118, 120] : hostAdmissionIds(profileName);
+          assert.deepEqual(ids, expected.slice(0, ids.length));
+          if (client === "peer" ? ids.length === 2 : ids.length === expected.length)
+            publish(boot.dir, `${client}-admitted`, JSON.stringify({ at: now(), ids }));
+        }));
       },
     }),
   });
@@ -431,7 +484,7 @@ async function connect(m: Modules, boot: Boot, client: Client, custody?: {
       connectedAtMs: Date.now(), profileKey: recipientKey,
       protocol: protocol(m), busSocketPath: endpoint, pid: process.pid, sessionId: client,
       sessionGeneration: custody?.sessionGeneration ?? 1,
-      ...(custody ? { processBirthId: custody.processBirthId } : {}),
+      processBirthId,
     } };
     if (!custody) {
       const refused = await send({ ...register, auth: "wrong" });
@@ -691,14 +744,12 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
   const directPoll = lock.capturePollingOwner({ get: () => ctx, getGeneration: () => 1, isCurrent: () => true });
   assert.ok(directPoll());
   const source = journal(m, boot);
-  if (profileName) {
-    writeFileSync(join(dir, "telegram.json"), JSON.stringify({ activeProfile: profileName, profiles: {
-      [profileName]: { botToken: token, allowedUserId: chatId, access: {
-        groups: [-70, -71].map(id => ({ chatId: id, enabled: true })),
-      } },
-    } }), { mode: 0o600 });
-    source.appendBatch([], 101);
-  }
+  writeFileSync(join(dir, "telegram.json"), JSON.stringify({ activeProfile: profileName, profiles: {
+    [profileName ?? "default"]: { botToken: token, allowedUserId: chatId, access: {
+      groups: [-70, -71].map(id => ({ chatId: id, enabled: true })),
+    } },
+  } }), { mode: 0o600 });
+  if (profileName) legacyJournal(m, boot).appendBatch([], 101);
   const fixture = new URL(import.meta.url);
   const args = ["--experimental-strip-types"];
   const peer = spawn(process.execPath, [...args, fileURLToPath(fixture), "peer", JSON.stringify(boot)], { timeout: 30_000, stdio: ["ignore", "ignore", "inherit"] });
@@ -765,9 +816,9 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
     }, () => `peer durable append (registered=${existsSync(marker(dir, "peer-ready"))}, cursor=${source.readPollingCursor()})`);
     assert.deepEqual(peerAdmission.ids, [102, 103]);
     assert.ok(peerAdmission.at >= stalledAt && peerAdmission.at < resumedAt, "peer admission must commit during the real host stall");
-    assert.equal(host.inbox.read().entries.length, 0, "peer admission cannot touch the host journal");
-    await until(() => source.read().entries.length === 0 && source.readPollingCursor() === 103 || undefined, "exact peer ACK and cursor settlement");
-    const peerInbox = journal(m, boot, "peer");
+    assert.deepEqual(host.inbox.read().entries, [], "peer claims cannot authorize the host");
+    assert.equal(source.readPollingCursor(), 103);
+    const peerInbox = source.recipient("peer");
     const peerEntries = peerInbox.read().entries;
     const positions: [number, string][] = [];
     for (const { update } of peerEntries) m.Follower.prepareTelegramBusFollowerJournaledUpdateForExecution(update,
@@ -788,22 +839,18 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
     for (;;) {
       const snapshot = source.read();
       const remainingIds = new Set(snapshot.entries.map(entry => entry.updateId));
-      const peerIds = peerInbox.read().entries.map(entry => entry.updateId).filter(id => id >= 118);
-      const settled = [118, 120].filter(id => !remainingIds.has(id));
-      for (const id of settled) {
-        assert.ok(peerIds.includes(id) && existsSync(marker(dir, `isolation-ack-${id}`)),
-          "Disappearance from polling requires a durable append and exact native receipt");
-      }
+      const peerIds = peerInbox.read(snapshot).entries.filter(row => row.inputClaim?.phase === "running" && row.updateId >= 118).map(row => row.updateId);
+      const acknowledged = peerIds.filter(id => existsSync(marker(dir, `isolation-ack-${id}`)));
       assert.deepEqual(peerIds, [118, 120].slice(0, peerIds.length), "Peer inputs cannot overtake one another");
       assert.equal(snapshot.acceptedThroughUpdateId, 120);
       assert.deepEqual(snapshot.entries.find(entry => entry.updateId === 104), heldHostOriginal, "The held host attempt has neither settled nor recorded a new failure");
       assert.ok(!existsSync(marker(dir, "isolation-ack-104")));
       assert.ok(remainingIds.has(119), "Later work for the same recipient remains behind its outstanding ACK");
-      assert.deepEqual(host.inbox.read().entries.map(row => row.updateId), [104]);
-      isolation = { peerCommittedBeforeRelease: peerIds, peerSettledBeforeRelease: settled, windowMs: now() - observationStarted };
-      if (settled.length === 2) break;
+      assert.deepEqual(host.inbox.read(snapshot).entries.map(row => row.updateId), [104]);
+      isolation = { peerCommittedBeforeRelease: peerIds, peerAckedBeforeRelease: acknowledged, windowMs: now() - observationStarted };
+      if (acknowledged.length === 2) break;
       assert.ok(now() < observationDeadline,
-        `Peer did not durably settle both originals before releasing host ACK: ${JSON.stringify(isolation)}`);
+        `Peer did not claim and acknowledge both originals before releasing host ACK: ${JSON.stringify(isolation)}`);
       await delay(12);
     }
     const releasedAt = now();
@@ -819,7 +866,7 @@ export async function witness(dir: string, variant: Variant, profileName?: strin
     const held = [108, 112, 113, 115];
     const retained = await until(() => {
       const snapshot = source.read();
-      return snapshot.acceptedThroughUpdateId === 120 && snapshot.entries.map(entry => entry.updateId).join() === held.join() ? snapshot : undefined;
+      return snapshot.acceptedThroughUpdateId === 120 && snapshot.entries.filter(row => !row.inputClaim).map(entry => entry.updateId).join() === held.join() ? snapshot : undefined;
     }, "exact host and peer receipts, retained unsupported sources and group exclusion");
     const allSettledByMsAfterRelease = now() - releasedAt;
     assert.deepEqual(peerInbox.read().entries.map(e => e.updateId), [102, 103, 118, 120]);
@@ -877,8 +924,10 @@ export async function witnessClassicWorker(dir: string, variant: Variant, scenar
     delete boot.workspace.operatorUserId;
     if (scenario === "pairing-stop") boot.holdPairing = true;
     writeFileSync(configPath, unpairedConfig);
+  } else {
+    writeFileSync(configPath, JSON.stringify({ profiles: { classic: { botToken: token, allowedUserId: chatId } } }));
+    legacyJournal(m, boot).appendBatch([], 101);
   }
-  if (!firstContact) source.appendBatch([], 101);
   const message = { message_id: 50, date: 1, chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false }, text: firstContact ? "/start" : "input" };
   const updates = [
     { update_id: 102, message },
@@ -1017,12 +1066,12 @@ export async function witnessClassicWorker(dir: string, variant: Variant, scenar
       return false;
     } });
     writeFileSync(marker(dir, "classic-send"), "send");
-    await until(() => published && source.readPollingCursor() === 106 &&
-      source.read().entries.length === 3 && host!.inbox.read().entries.length === 2 || undefined,
-    "single Classic recipient durable admission and exact original settlement");
+    await until(() => published && existsSync(marker(dir, "host-admitted")) || undefined,
+      "single Classic recipient durable admission and shared original claims");
+    assert.equal(source.readPollingCursor(), 106);
     assert.deepEqual(host.inbox.read().entries.map(row => row.updateId), [102, 105]);
     assert.equal((host.inbox.read().entries[0]?.update.message as { text?: string })?.text, message.text);
-    assert.deepEqual(source.read().entries.map(row => row.update), updates.filter(update => ![102, 105].includes(update.update_id)));
+    assert.deepEqual(source.read().entries.map(row => row.update), updates);
     const allowed = await host.sendMessage("classic proof");
     assert.ok(allowed?.kind === "bus.ack" && allowed.ok);
     const commands = [{ command: "start", description: "Start" }];
@@ -1097,12 +1146,11 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
   let now = publishedAtMs;
   const serialize = m.Journal.createTelegramJournalSourceSerialization(() =>
     m.Journal.getTelegramJournalSourceMutexPath(m.Paths.resolveTelegramRuntimeDir(dir)));
-  const source = m.Journal.createTelegramUpdateJournalStore({ path, botIdentity, getNowMs: () => now,
-    withSourceSerialization: serialize });
+  const source = seedPolling(m, boot, lock.owns, () => now);
   const granted = { isCurrent: lock.owns, operatorUserId: chatId, executor: { instanceId: "previous", leaderEpoch: "old" } };
   const deadline = publishedAtMs + m.Journal.TELEGRAM_ROUTING_INPUT_TTL_MS + 3000;
+  writeFileSync(join(dir, "telegram.json"), JSON.stringify({ profiles: { default: { botToken: token, allowedUserId: chatId } } }));
   if (kind === "siblings") {
-    writeFileSync(join(dir, "telegram.json"), JSON.stringify({ profiles: { default: { botToken: token, allowedUserId: chatId } } }));
     const message = (id: number, threadId: number) => ({ update_id: id, message: { message_id: id, text: "input",
       message_thread_id: threadId, is_topic_message: true, chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false } } });
     // The previous executor committed expiry (1) and Cancel (5) but never published either to Workspace.
@@ -1222,8 +1270,7 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
     const reserved = store.reserveTemporaryThread({ journalBindingKey: key, updateId: id === 5 ? 5 : 3 }, String(id).repeat(32), granted)!;
     controls.push(store.acknowledgeTemporaryThread(reserved.entry, { chatId, threadId: 40 + id }, granted)!);
   }
-  // Recreate the cold boundary left by the lost release ACK integration case. The peer
-  // has queued the original but its reply never authorized donor completion.
+  // A lost release ACK leaves the peer's queued original immune to chooser expiry.
   let checkRestored: ((complete?: boolean) => void) | undefined;
   if (kind === "text") {
     const { publishTelegramAllInputChooser } = await load<typeof import("../../lib/thread-reroute.ts")>(variant, "thread-reroute");
@@ -1259,9 +1306,7 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
     assert.ok(selection.issued);
     assert.equal(selection.entries[0]!.routingInput?.expiresAtMs, deadline);
     const queueOwner = { instanceId: "peer", sessionGeneration: 1, processId: process.pid, processBirthId: m.Process.getTelegramProcessBirthIdentity(process.pid, 1) };
-    const inbox = m.Journal.createTelegramUpdateJournalStore({ path: m.Paths.resolveTelegramSessionJournalPath(sessionId, profileKey, dir),
-      botIdentity, queueRuntimeIdentity: queueOwner, withSourceSerialization: serialize });
-    inbox.appendBatch([original]);
+    const inbox = m.Journal.createTelegramUnifiedInputJournalView({ ...inputOptions(m, boot), queueRuntimeIdentity: queueOwner });
     const moved = await store.commitLiveRebind({ operationId: "restore", binding: threads.getWorkspaceBindingByTarget(targets.peer)!,
       owner: threads.list().find(row => row.instanceId === "peer")!, source: group, target },
       { kind: "follower", instanceId: "peer", sessionId, generation: "registered" }, granted, { holdInput: true });
@@ -1270,17 +1315,24 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
     const issued = store.advanceLiveRebind(released, "issue-input", granted)!;
     assert.equal(issued.inputRelease, "issued");
     const receipt = { queueKind: "prompt" as const, receiptId: "waiting", sourceUpdateIds: [6] };
-    const acquisition = inbox.markQueued({ ...receipt, owner: queueOwner }).queueOwner!;
-    const queued = inbox.read(), bound = threads.getWorkspaceBindingByTarget(target, sessionId);
-    assert.ok(bound && acquisition && queued.entries[0]?.queueReceiptId === receipt.receiptId);
+    const common = { owner: queueOwner, recipientBindingKey: profileKey, isCurrent: lock.owns, nowMs: now };
+    const begun = inbox.beginSelected({ ...common, expectedSource: m.Journal.createTelegramUpdateJournalEntryDigest(selection.entries[0]!),
+      executionUpdate: { update_id: 6, message: { ...original.message, message_id: view.copyId, message_thread_id: target.threadId } } });
+    assert.equal(begun.kind, "begun");
+    const acquisition = inbox.queueInputGroup({ ...common, ...receipt, sources: [{ expectedSource: begun.source, expectedClaim: begun.claim }] });
+    assert.equal(acquisition.kind, "queued");
+    const queued = inbox.readSnapshot().entries.find(row => row.updateId === 6), bound = threads.getWorkspaceBindingByTarget(target, sessionId);
+    assert.ok(bound && queued?.queueReceiptId === receipt.receiptId);
     checkRestored = complete => {
-      assert.equal(source.routingInputs!.inspectExpiry(6)?.journalBindingKey, journalBindingKey);
-      assert.ok(source.read().operatorDispositions!.find(row => row.updateId === 6)!.committedAtMs >= deadline);
+      assert.equal(source.routingInputs.inspectExpiry(6), undefined);
+      assert.ok(!source.read().operatorDispositions?.some(row => row.updateId === 6));
       assert.deepEqual(store.listLiveRebindings(), [issued]);
       assert.deepEqual(threads.getWorkspaceBindingByTarget(target, sessionId), bound);
       assert.ok(!store.listTemporaryThreads().some(tab => tab.target?.threadId === target.threadId));
-      assert.deepEqual(inbox.read(), queued);
-      if (complete) assert.deepEqual(inbox.completeQueued([{ ...receipt, queueOwner: acquisition }]).removedUpdateIds, [6]);
+      assert.deepEqual(inbox.readSnapshot().entries.find(row => row.updateId === 6), queued);
+      if (complete) assert.deepEqual(inbox.settleQueuedInput({ operation: "complete", journalBindingKey,
+        receipt: { ...receipt, queueOwner: acquisition.queueOwner }, owner: queueOwner, isCurrent: () => true }),
+        { kind: "completed", removedUpdateIds: [6] });
     };
   }
   const edits: { message_id: number; text: string; chat_id: number; reply_markup: unknown }[] = [], unexpected: string[] = [];
@@ -1313,14 +1365,25 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
   const address = api.address();
   assert.ok(address && typeof address === "object");
   boot.url = `http://127.0.0.1:${address.port}`;
-  boot.routingPublication = "interrupt";
-  const worker = startWorkspaceWorker(m, boot, lock);
+  // Once paired, resolved temporary tabs can be deleted independently of inactive-Workspace cleanup.
+  // Hold real turn protections across both elections while inspecting the separate journal veto below.
+  const ledger = admission(m, boot);
+  const protections: Array<() => void | Promise<void>> = [];
   try {
+    for (const threadId of [41, 42, 43]) {
+      const turn = ledger.acquireActiveTurn({ chatId, threadId });
+      assert.equal(turn.kind, "acquired");
+      protections.push(turn.release);
+    }
+    boot.routingPublication = "interrupt";
+    const worker = startWorkspaceWorker(m, boot, lock);
     try {
       assert.equal(await worker.ready, "threaded");
       const until = performance.now() + 4500;
-      while (performance.now() < until && (edits.length < 2 || (checkRestored && source.read().entries.some(row => row.updateId === 6))))
-        await delay(10);
+      // The warm expiry edits do not join the independent cold metadata scan.
+      const reconciled = () => m.Locks.withTelegramRuntimeStateTransaction(boot.path, () =>
+        store.listTemporaryThreads().some(tab => tab.source.updateId === 3 && tab.cancelledInputs?.length));
+      while (performance.now() < until && (edits.length < 2 || !reconciled())) await delay(10);
       assert.deepEqual(edits.map(view => [view.chat_id, view.message_id]), [[chatId, 91], [chatId, 92]]);
       assert.match(edits[0]!.text, /not delivered/);
       assert.match(edits[1]!.text, /unconfirmed/);
@@ -1362,11 +1425,11 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
         return serialize(() => m.Journal.isTelegramThreadCleanupJournalNamespaceClear(input), "try");
       };
       if (checkRestored) {
-        assert.equal(clear(41), false, "The peer's queued All original still protects the namespace after donor expiry");
+        assert.equal(clear(41), false, "The peer's queued All original still protects the namespace past the chooser deadline");
         checkRestored(true);
       }
       assert.deepEqual([clear(41), clear(42), clear(43)], [true, true, true]);
-      const sibling = journal(m, next.boot, "peer");
+      const sibling = legacyJournal(m, next.boot, "peer");
       sibling.appendBatch([arrival(8, 42)]);
       const retained = sibling.read();
       assert.deepEqual([clear(41), clear(42), clear(43)], [true, false, true], "Unlisted recipient journal participates");
@@ -1392,8 +1455,11 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
     await threads.load();
     assert.deepEqual(store.listTemporaryThreads().find(tab => tab.source.updateId === 2), committed);
   } finally {
-    api.closeAllConnections(); await new Promise<void>(resolve => api.close(() => resolve()));
-    if (lock.owns()) lock.release();
+    try { await Promise.all(protections.map(async release => release())); }
+    finally {
+      api.closeAllConnections(); await new Promise<void>(resolve => api.close(() => resolve()));
+      if (lock.owns()) lock.release();
+    }
   }
   assert.deepEqual(unexpected, []);
   assert.deepEqual(source.read().entries.map(row => row.update), [late]);
@@ -1479,13 +1545,13 @@ export async function witnessWorkerWorkspaceOperations(dir: string, variant: Var
   await seed.load();
   const retired = { sessionId: "peer", recipientBindingKey: binding(m, boot, "peer") };
   const retiredPath = m.Paths.resolveTelegramSessionJournalPath(retired.sessionId, retired.recipientBindingKey, dir);
-  journal(m, boot, "peer").appendBatch([{ update_id: 42 }], 42);
+  legacyJournal(m, boot, "peer").appendBatch([], 42);
   assert.ok(existsSync(retiredPath));
   const old = m.Threads.createTelegramWorkspaceBindingIdentity(join(dir, "old"), 0, retired.sessionId)!;
   assert.ok(seed.upsertWorkspaceBinding({ ...old, slot: "A", target: { chatId, threadId: 42 },
     threadName: "Old", updatedAtMs: Date.now(), journalSources: [retired], journalBindingsComplete: true }));
   await seed.persist();
-  const polling = journal(m, boot);
+  const polling = seedPolling(m, boot, lock.owns);
   polling.appendBatch([42, 43].map(id => ({ update_id: id, message: { message_id: id, date: 1,
     chat: { id: chatId, type: "private" }, from: { id: chatId, is_bot: false }, message_thread_id: id, text: "pending" } })), 43);
   assert.ok(await seed.releaseWorkspaceSlot(seed.getWorkspaceBindingByTarget({ chatId, threadId: 42 }, retired.sessionId)!,
@@ -1626,7 +1692,7 @@ export async function witnessWorkerWorkspaceOperations(dir: string, variant: Var
 export async function witnessWorkerPollEntry(dir: string, variant: Variant, mode: "release" | "stop" | "epoch") {
   const { m, lock, boot } = await elect(dir, variant);
   const gate = boot.pollEntry = new Int32Array(new SharedArrayBuffer(4));
-  const source = journal(m, boot), original = source.read();
+  const source = journal(m, boot);
   const offsets: number[] = [];
   let webhooks = 0;
   const api = createWorkerFixtureServer(async (req, res) => {
@@ -1672,7 +1738,7 @@ export async function witnessWorkerPollEntry(dir: string, variant: Variant, mode
     assert.equal(webhooks, 1);
     assert.deepEqual(offsets, mode === "release" ? [-1, 102] : []);
     if (mode === "release") assert.equal(source.readPollingCursor(), 101);
-    else assert.deepEqual(source.read(), original);
+    else assert.deepEqual([source.readPollingCursor(), source.read().entries], [undefined, []]);
   } finally {
     if (lifetime.isRunning()) await lifetime.stop().catch(() => {});
     api.closeAllConnections();
@@ -1683,7 +1749,7 @@ export async function witnessWorkerPollEntry(dir: string, variant: Variant, mode
 
 export async function witnessWorkerBootstrap(dir: string, variant: Variant, mode: "cursorless" | "uncertain-bootstrap" | "legacy" | "pre-stopped" | "missing-mode" | "wrong-bot" | "mode-stop" | "pre-mode-stop" | "mode-return-stop" | "mode-return-loss") {
   const { m, lock, boot } = await elect(dir, variant);
-  const source = journal(m, boot);
+  const source = legacyJournal(m, boot);
   if (mode === "cursorless") source.appendBatch([{ update_id: 41, message: { text: "retained" } }]);
   const original = source.read(), stateBefore = readFileSync(boot.path);
   const offsets: number[] = [];
@@ -1758,7 +1824,7 @@ export async function witnessWorkerBootstrap(dir: string, variant: Variant, mode
       assert.match(String(outcome.failure), /requires prior Config-owned cursor cutover/);
       assert.deepEqual(readFileSync(boot.path), stateBefore, "legacy cursor refusal precedes the endpoint claim");
     } else if (mode === "cursorless") {
-      assert.match(String(outcome.failure), /cursor is missing.*journal is non-empty/);
+      assert.equal(outcome.code, 0, "occupied predecessor refuses before polling with confirmed drain");
     } else if (mode === "missing-mode" || mode === "wrong-bot") {
       assert.match(String(outcome.failure), /requires fresh bot identity and private Thread capability/);
     } else {
@@ -1768,7 +1834,10 @@ export async function witnessWorkerBootstrap(dir: string, variant: Variant, mode
     }
     assert.equal(webhook, mode === "uncertain-bootstrap" ? 1 : 0);
     assert.deepEqual(offsets, mode === "uncertain-bootstrap" ? [-1] : []);
-    assert.deepEqual(source.read(), original, "a refused or unconfirmed bootstrap must not write a cursor or consume custody");
+    if (mode === "uncertain-bootstrap") {
+      const snapshot = journal(m, boot).read();
+      assert.deepEqual([snapshot.acceptedThroughUpdateId, snapshot.entries], [undefined, []]);
+    } else assert.deepEqual(source.read(), original, "refusal cannot consume custody");
   } finally {
     await worker?.terminate();
     api.closeAllConnections();
@@ -1796,7 +1865,7 @@ export async function witnessWorkerCursorHandoff(dir: string, variant: Variant,
     const state = lock.getState();
     return state.kind === "active-here" ? state.lock : undefined;
   };
-  const pollingJournal = journal(m, boot);
+  const pollingJournal = legacyJournal(m, boot);
   const references = Journal.createTelegramUpdateJournalReferenceRegistry();
   const ledger = admission(m, boot);
   let generation = 1, preparations = 0;
@@ -1936,7 +2005,7 @@ export async function witnessWorkerCursorHandoff(dir: string, variant: Variant,
     if (mode !== "ready") assert.equal(webhook, 0);
     const saved = JSON.parse(readFileSync(configPath, "utf8"));
     assert.equal(saved.profiles[profileName].lastUpdateId, mode === "journal" ? 75 : undefined);
-    assert.equal(pollingJournal.readPollingCursor(), mode === "journal" ? undefined : 75);
+    assert.equal((["ready", "startup-revoked", "startup-stop"].includes(mode) ? journal(m, boot) : pollingJournal).readPollingCursor(), mode === "journal" ? undefined : 75);
   } finally {
     if (boot.holdStartup) writeFileSync(marker(dir, "startup-release"), "release");
     try { await host.stop().catch(() => {}); }
@@ -2026,7 +2095,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
   const originals = mode === "startup" ? startupOriginals : startupOriginals.slice(0, 1);
   const ids = originals.map(update => update.update_id);
   const cursor = ids.at(-1)!;
-  const source = journal(first.m, first.boot), inbox = journal(first.m, first.boot, "peer");
+  const source = journal(first.m, first.boot), inbox = source.recipient("peer");
   const { Bus, Locks, Threads } = first.m;
   const offsets: number[] = [];
   let provisions = 0, deletions = 0;
@@ -2044,7 +2113,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
           return reply(true);
         case "/getUpdates":
           offsets.push(body.offset);
-          if (mode === "lost-ack" && body.offset === undefined) return reply(originals); // Cold polling-batch probe.
+          if ((mode === "lost-ack" || mode === "startup") && body.offset === undefined) return reply(originals); // Cold polling-batch probe.
           if (mode !== "startup" && body.offset === 102) {
             // Keep both cold starts out of the held-reply window. The replacement listens but cannot register yet.
             while (!res.destroyed && (!existsSync(marker(dir, "startup-peer-1")) ||
@@ -2200,8 +2269,8 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
     const setCleanup = (automaticCleanup: boolean) => writeFileSync(join(dir, "telegram.json"), JSON.stringify({
       profiles: { default: { botToken: token, allowedUserId: chatId } }, threads: { automaticCleanup },
     }));
-    if (mode === "lost-ack") setCleanup(false);
-    source.appendBatch([], 101);
+    setCleanup(false);
+    legacyJournal(first.m, first.boot).appendBatch([], 101);
     if (host) assert.equal((await host.start(first.ctx)).ok, true);
     else startWorker();
     await sample(() => offsets.includes(102) || undefined, "first Worker retained cursor");
@@ -2221,9 +2290,9 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       assert.deepEqual(admission(first.m, first.boot).read().leases, [], "The previous Worker drained its admission before cold seeding");
 
       // Seed cold pending custody through the real journal, with no poller or live recipient.
-      source.appendBatch(originals, cursor);
-      assert.deepEqual(readOriginals(), originals);
       current = await elect(dir, variant);
+      seedPolling(current.m, current.boot, current.lock.owns).appendBatch(originals, cursor);
+      assert.deepEqual(readOriginals(), originals);
       assert.equal(current.boot.owner.journalPath, first.boot.owner.journalPath);
       assert.notEqual(current.boot.owner.leaderEpoch, first.boot.owner.leaderEpoch);
       startWorker();
@@ -2236,7 +2305,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       assert.deepEqual(predecessorSnapshot.entries.map(row => row.updateId), ids);
       assert.equal(source.readPollingCursor(), cursor);
       if (mode === "lost-ack") {
-        await sample(() => source.read().entries[0]?.state === "retry-wait" || undefined, "dropped positive ACK recorded");
+        assert.equal(source.read().entries[0]?.inputClaim?.phase, "running");
         await stopPeer(1);
         // Advance only the roster clock, after the OS child has actually exited.
         publish(dir, "peer-exited", "closed");
@@ -2247,7 +2316,7 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
         setCleanup(true);
         assert.deepEqual(inbox.read(), predecessorSnapshot);
         assert.deepEqual(readOriginals(), originals);
-        assert.equal(source.read().entries[0]?.failure?.attemptCount, 1);
+        assert.equal(source.read().entries[0]?.failure, undefined);
         current = await elect(dir, variant);
         const { boot, lock, m } = current;
         assert.equal(boot.owner.journalPath, first.boot.owner.journalPath);
@@ -2284,11 +2353,12 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
         try {
           assert.equal(successor.slot, old.slot);
           assert.equal(provisions, 2);
-          await sample(() => deletions === 1 && !source.read().entries.length || undefined, "retired retry settled without forwarding");
-          assert.equal(source.readPollingCursor(), cursor);
           assert.equal(await retainedBinding(), undefined);
+          await sample(() => deletions === 1 || undefined, "released Thread cleanup after slot reuse");
         } finally { await successor.stop(); }
         await stopWorker();
+        assert.deepEqual(inbox.read(), predecessorSnapshot, "slot reuse cannot replay or discard begun work");
+        assert.equal(source.readPollingCursor(), cursor);
         if (fixtureError) throw fixtureError;
         await seed.load();
         assert.equal(seed.isRetiredWorkspaceTarget(targets.peer), true);
@@ -2382,30 +2452,35 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       try {
         blocker.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE");
         writeFileSync(marker(dir, "late-ack-release"), "write original response");
-        await sample(() => readMarker("source-contended") === 102 || undefined, "retry record waiting for journal source");
+        await sample(() => readMarker("source-contended") === 102 || undefined, "reconciliation waiting for journal source");
         assert.ok(existsSync(marker(dir, "late-ack-refused")));
-        assert.ok(!existsSync(marker(dir, "startup-committed")), "No re-forward before the failure record commits");
+        assert.ok(!existsSync(marker(dir, "startup-committed")), "No re-forward during acknowledgement reconciliation");
       } finally { blocker.close(); }
       await sample(() => {
         const relayed = readMarker("late-ack-relayed");
         if (!relayed) return undefined;
         assert.deepEqual(relayed, { requestId, ok: true, exactReceipt: true },
           "The relay must write the exact positive ACK, not a timeout or mismatched receipt");
-        return existsSync(marker(dir, "late-ack-refused")) && source.read().entries[0]?.state === "retry-wait" || undefined;
+        return existsSync(marker(dir, "late-ack-refused")) && source.read().entries[0]?.inputClaim?.phase === "running" || undefined;
       }, "old positive reached sender and was rejected by the registration fence");
-      assert.equal(source.read().entries[0]?.failure?.attemptCount, 1);
+      assert.equal(source.read().entries[0]?.failure, undefined);
       assert.deepEqual(readOriginals(), originals, "the former generation's exact positive receipt cannot settle custody");
       assert.deepEqual(inbox.read(), predecessorSnapshot, "old durable recipient custody remains unchanged");
       await stopPeer(1);
+      await stopPeer(2);
+      await stopWorker();
+      assert.deepEqual(inbox.read(), predecessorSnapshot);
+      assert.ok(!existsSync(marker(dir, "startup-committed")));
+      return;
     }
     await sample(() => existsSync(marker(dir, "startup-committed")) || undefined, "first original present in replacement journal before ACK");
     assert.deepEqual(inbox.read().entries.map(row => row.updateId), [102]);
     assert.deepEqual(readOriginals(), originals);
 
-    if (mode === "startup") {
+    {
       assert.deepEqual(source.read().entries.map(row => [row.updateId, row.state]),
         ids.map(id => [id, "pending"]), "Waiting for registration did not spend a delivery attempt");
-      assert.deepEqual(offsets, [102, cursor + 1], "Registration woke the drain without another polling response");
+      assert.deepEqual(offsets, [102, undefined, cursor + 1], "Registration woke the drain without another polling response");
       // Authenticate with the current epoch, but address the original by the real superseded generation.
       const oldRequestId = randomUUID();
       const stale = await Bus.sendTelegramBusLocalEnvelope({ socketPath: replacement.endpoint, timeoutMs: 1800, envelope: {
@@ -2418,16 +2493,16 @@ export async function witnessWorkerCustody(dir: string, variant: Variant, mode: 
       assert.match(stale.message ?? "", /stale.*registration/i);
       assert.deepEqual(inbox.read().entries.map(row => row.updateId), [102]);
       assert.deepEqual(readOriginals(), originals, "neither recipient commit alone nor a stale request settles an original");
-    } else assert.deepEqual(inbox.read(), predecessorSnapshot, "exact retry adds no second durable recipient row");
+    }
 
     writeFileSync(marker(dir, "startup-release-ack"), "release");
-    await sample(() => source.read().entries.length === 0 || undefined, "current exact receipts settle the retained polling rows");
+    await sample(() => ids.every(id => existsSync(marker(dir, `startup-ack-${id}`))) || undefined, "current exact receipts for the retained polling rows");
     assert.equal(source.readPollingCursor(), cursor);
     assert.deepEqual(inbox.read().entries.map(({ update }) => update), originals.map(({ update_id, message }) => ({
       update_id, message: { ...message, pi_telegram_source_update_id: update_id },
     })));
     for (const id of ids) assertReceipt(readMarker(`startup-ack-${id}`), id, replacement.registration);
-    assert.deepEqual(offsets, [102, cursor + 1]);
+    assert.deepEqual(offsets, [102, undefined, cursor + 1]);
     await stopPeer(2);
     await stopWorker();
   } finally {
