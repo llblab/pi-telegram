@@ -17743,8 +17743,11 @@ test(`Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
 });
 
 for (const mode of ["classic", "threaded"] as const)
-for (const image of ["v1", "converted", "admitted"] as const)
-test(`Packaged v1 Worker checks polling format before Workspace publication (${mode}/${image})`, async t => {
+for (const image of ["v1", "converted", "admitted", "drained", "occupied", "independent"] as const)
+test(image === "drained" || image === "occupied" || image === "independent"
+  ? `Explicit unified Worker checks predecessor custody before Workspace publication (${mode}/${image})`
+  : `Packaged v1 Worker checks polling format before Workspace publication (${mode}/${image})`, async t => {
+  const unified = image === "drained" || image === "occupied" || image === "independent";
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture(dir);
   const sessionId = "packaged-format", botToken = "123:packaged-format", botId = 123;
   const path = Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir), state = Paths.resolveTelegramStatePath(dir);
@@ -17773,37 +17776,46 @@ test(`Packaged v1 Worker checks polling format before Workspace publication (${m
       Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
     const predecessor = Journal.createTelegramUpdateJournalStore({ path, botIdentity, withSourceSerialization });
     predecessor.appendBatch([], 103);
-    if (image !== "v1") Locks.withTelegramRuntimeStateTransaction(state, () => {
+    const update = { update_id: 104, message: { message_id: 4, chat: { id: 77, type: "private" },
+      from: { id: 77, is_bot: false }, text: "retained", ...(mode === "threaded" && { message_thread_id: 41 }) } };
+    if (image === "occupied" || image === "independent") {
+      const other = Paths.resolveTelegramSessionJournalPath("prior", "prior-binding", dir);
+      if (image === "independent") await mkdir(dirname(other), { recursive: true });
+      const writer = image === "occupied" ? predecessor : Journal.createTelegramUpdateJournalStore({ path: other, botIdentity, withSourceSerialization });
+      writer.appendBatch([update], 104);
+      assert.deepEqual(writer.read().entries.map(row => [row.updateId, row.state]), [[104, "pending"]]);
+    }
+    if (image === "converted" || image === "admitted") Locks.withTelegramRuntimeStateTransaction(state, () => {
       const view = Journal.prepareTelegramUnifiedPollingSource({ version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
         path, botIdentity, sourceAccess: Journal.telegramJournalSourceAccess(path), withSourceSerialization,
         withWriterAdmission: operation => operation() }, () => true);
       if (image === "admitted") {
-        const update = { update_id: 104, message: { message_id: 4, chat: { id: 77, type: "private" },
-          from: { id: 77, is_bot: false }, text: "retained", ...(mode === "threaded" && { message_thread_id: 41 }) } };
         view.appendPollingBatch({ updates: [update], expectedCursor: 103, cursor: 104, evidence: [Polling.pollingDigest(update)],
           isCurrent: () => true, withPairingAdmission: publish => publish(false) });
       }
       assert.deepEqual(view.readSnapshot().entries.map(row => row.updateId), image === "admitted" ? [104] : []);
     });
-    const snapshot = () => fs.readdirSync(dirname(path), { recursive: true, encoding: "utf8" }).sort().flatMap(name => {
-      const file = join(dirname(path), name), stat = fs.lstatSync(file);
+    const sessions = Paths.resolveTelegramSessionsDir(dir);
+    const snapshot = () => fs.readdirSync(sessions, { recursive: true, encoding: "utf8" }).sort().flatMap(name => {
+      const file = join(sessions, name), stat = fs.lstatSync(file);
       return stat.isFile() ? [[name, stat.ino, stat.mtimeMs, fs.readFileSync(file)]] : [];
     });
     const before = snapshot();
     if (image === "admitted") assert.ok(before.some(([name]) => String(name).includes(".segments")));
-    const installed = await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href);
-    installed.default(pi);
+    if (unified) (await import("../dist/index.js")).default(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    else (await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href)).default(pi);
     await handlers.get("session_start")!({}, ctx);
     await commands.get("telegram-connect")!.handler("", ctx);
-    if (image === "v1") {
-      await waitForRuntimeState(t, "packaged predecessor poll", () => offsets.length > 0);
+    if (image === "v1" || image === "drained") {
+      await waitForRuntimeState(t, "compatible polling source", () => offsets.length > 0);
       assert.deepEqual(offsets, [104]);
+      assert.equal(JSON.parse(await readFile(path, "utf8")).version, unified ? Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION : 1);
       assert.ok(readWorkerState(dir).profiles.default?.workspace);
     } else {
       assert.ok(notices.some(value => value.includes("connection failed")));
       assert.deepEqual(methods, ["getMe"]);
       const log = await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8");
-      assert.ok(log.includes('"phase":"worker-journal-version"'));
+      assert.ok(log.includes(unified ? '"phase":"worker-journal-custody"' : '"phase":"worker-journal-version"'));
       const profile = readWorkerState(dir).profiles.default!;
       assert.equal(profile.workspace, undefined);
       assert.deepEqual(profile.transport, { journalPath: path });

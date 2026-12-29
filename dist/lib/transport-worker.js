@@ -14,7 +14,7 @@ import { buildTelegramCommandAction, getTelegramSelectedMenuName, parseTelegramA
 import { findTelegramImplicitCreation, TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC, recordTelegramRoutingCancellation, matchesTelegramRoutingSource, reconcileTelegramTemporaryExpiry, getTelegramAllInputExpiryView, getTelegramRoutableThreadRecords, TELEGRAM_ROUTING_CHOICE_EXPIRED, publishTelegramReroutedAllInput, editTelegramAllInputChooser, publishTelegramAllInputChooser, TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS, TELEGRAM_ROUTING_CHOOSER_LIMIT } from "./thread-reroute.js";
 import { createTelegramGroupHistoryBatchFilter, createTelegramGroupHistoryBuffer } from "./group-history.js";
 import { createTelegramConfigControls, createTelegramConfigStore, evaluateTelegramSenderAccess, normalizeTelegramChannelTarget, resolveTelegramThreadDisplayMode, setTelegramThreadDisplayMode } from "./config.js";
-import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalInputSourceDigest, TELEGRAM_FOLLOWER_ALBUM_FIELD, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, TelegramUpdateJournalError, runTelegramJournalStatePhase, } from "./journal.js";
+import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalInputSourceDigest, TELEGRAM_FOLLOWER_ALBUM_FIELD, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, TelegramUpdateJournalError, TelegramPollingCutoverRefusal, runTelegramJournalStatePhase, } from "./journal.js";
 import { claimTelegramElectedWorkerTransport, isSameTelegramLockOwner, resolveTelegramLockKey, runTelegramRuntimeStatePhase, withTelegramRuntimeStateTransaction, TelegramElectedWorkerStopError } from "./locks.js";
 import { createTelegramBusMessageOwnershipRuntime } from "./ownership.js";
 import { resolveAgentDir, resolveTelegramAttachmentsDir, resolveTelegramConfigPath, resolveTelegramTempDir, resolveTelegramRuntimeDir, resolveTelegramSessionsDir, resolveTelegramSessionJournalPath, resolveTelegramStatePath, resolveTelegramRuntimeLogPath, resolveTelegramPreviousSharedRuntimeLogPath } from "./paths.js";
@@ -1065,6 +1065,8 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     });
     const { call: callApi } = api;
     let sharedBot = {}, seesGroups = false;
+    const selectedVersion = boot.unifiedInputVersion;
+    let preparedInput;
     try {
         authority.assertCurrent();
         const bot = await callApi("getMe", {}, { signal, maxAttempts: 1 });
@@ -1080,17 +1082,31 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         source = resolveSource();
         if (!source)
             throw new Error("Telegram Worker polling source is unavailable.");
-        // Reject a converted polling family before publishing mode or provisioning a
-        // Workspace. Use the ordinary elected v1 loader, not a second version parser.
-        if (boot.unifiedInputVersion === undefined)
+        // Settle storage compatibility before any Workspace load, publication or provisioning.
+        if (selectedVersion === undefined) {
             await runTelegramJournalStatePhase(authority.withOwnedTransport, authority.isCurrent, source.journal.readPollingCursor);
+        }
+        else {
+            preparedInput = await runTelegramJournalStatePhase(authority.withOwnedTransport, authority.isCurrent, () => prepareTelegramUnifiedPollingSource({
+                version: selectedVersion, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
+                sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
+                withWriterAdmission(operation) { authority.assertCurrent(); return operation(); },
+                // The filter runs only on future polling appends, after group policy is composed.
+                filterEphemeralUpdates: updates => filterEphemeralUpdates(updates),
+            }, authority.isCurrent, references));
+            if (preparedInput.journalBindingKey !== source.recoveryKey)
+                throw new Error("Worker polling source changed.");
+        }
     }
     catch (error) {
         authority.seal();
-        if (error instanceof TelegramUpdateJournalError && error.code === "unsupported-version") {
-            // A format refusal before listener or poll startup has no in-flight work.
-            // Acknowledge this isolate's drain so the host can roll back its election.
-            recordRuntimeEvent("recovery", "Polling journal version is incompatible; use a compatible build. Do not downgrade.", { phase: "worker-journal-version" });
+        if (error instanceof TelegramPollingCutoverRefusal ||
+            (error instanceof TelegramUpdateJournalError && error.code === "unsupported-version")) {
+            // Only a known refusal before publication has no in-flight work to drain.
+            if (error instanceof TelegramPollingCutoverRefusal)
+                recordRuntimeEvent("recovery", "Polling journal cutover blocked by retained custody. Keep incompatible instances stopped.", { phase: "worker-journal-custody" });
+            else
+                recordRuntimeEvent("recovery", "Polling journal version is incompatible; use a compatible build. Do not downgrade.", { phase: "worker-journal-version" });
             stop.standDown();
             return stop.confirmDrain();
         }
@@ -1105,6 +1121,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
             return stop.confirmDrain();
         throw error;
     }
+    const unified = preparedInput;
     const mode = threaded ? "threaded" : "classic", authSecret = threaded ? owner.busSecret : classicClientSecret;
     const sharedConfig = createTelegramConfigStore({ agentDir, configPath: resolveTelegramConfigPath(agentDir) });
     const resolveAutomaticCleanup = threaded
@@ -1234,15 +1251,6 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         const type = (update.message ?? update.edited_message)?.chat?.type;
         return type === "group" || type === "supergroup";
     }) ? filterGroups(updates) : updates;
-    const selectedVersion = boot.unifiedInputVersion;
-    const unified = selectedVersion === undefined ? undefined : await runTelegramJournalStatePhase(authority.withOwnedTransport, authority.isCurrent, () => prepareTelegramUnifiedPollingSource({
-        version: selectedVersion, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
-        sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
-        withWriterAdmission(operation) { authority.assertCurrent(); return operation(); },
-        filterEphemeralUpdates: updates => filterEphemeralUpdates(updates),
-    }, authority.isCurrent, references));
-    if (unified && unified.journalBindingKey !== source.recoveryKey)
-        throw new Error("Worker polling source changed.");
     const readInbox = unified ? unified.readSnapshot : journal.read;
     const routingJournal = unified ?? journal;
     const forward = createTelegramBusForeignOwnedUpdateForwarder({

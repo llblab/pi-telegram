@@ -10228,6 +10228,13 @@ export interface TelegramUnifiedInputJournalView {
 
 type CursorReferences = Pick<ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>, "withReference">;
 
+/** Positive pre-publication refusal, distinct from losing authority during a cutover. */
+export class TelegramPollingCutoverRefusal extends TelegramUpdateJournalError {
+  constructor(path: string, detail: string) {
+    super("conflict", path, `Telegram update journal ${detail}: ${path}`);
+  }
+}
+
 function occupiedPredecessor(file: TelegramUpdateJournalCodecFile) {
   return file.entries.length || file.operatorDispositions?.length || file.sourceCompletions?.length || file.emptyProbeStop;
 }
@@ -10255,7 +10262,7 @@ function inspectUnifiedPredecessors(path: string, profile: string, botIdentity: 
     if (!file || file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION || occupiedPredecessor(file) ||
         (!hasCursor && file.acceptedThroughUpdateId !== undefined && isTelegramPollingJournalPath(other.path, root, profile)) ||
         lstatSync(`${other.path}.retained`, { throwIfNoEntry: false }))
-      throw createJournalError("conflict", other.path, "independent journal requires custody reconciliation");
+      throw new TelegramPollingCutoverRefusal(other.path, "independent journal requires custody reconciliation");
   }
   return polling?.kind === "present" ? polling.file : undefined;
 }
@@ -10317,11 +10324,11 @@ export function prepareTelegramUnifiedPollingSource(
     if (lstatSync(`${path}.retained`, { throwIfNoEntry: false }) ||
         readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity }),
           root, profile, botIdentity.tokenSha256))
-      throw createJournalError("conflict", path, "retained custody or stopped cursor prevents polling cutover");
+      throw new TelegramPollingCutoverRefusal(path, "retained custody or stopped cursor prevents polling cutover");
     const prior = previous?.evidence.kind === "present" ? previous.evidence.file : undefined;
     if (prior && (occupiedPredecessor(prior) || !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
         (prior.botIdentity.botId === undefined && previous?.segments.some(item => item.botId !== undefined))))
-      throw createJournalError("conflict", path, "polling predecessor requires custody reconciliation");
+      throw new TelegramPollingCutoverRefusal(path, "polling predecessor requires custody reconciliation");
     const next = { ...(prior ?? { profile, botIdentity, entries: [] }), version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION } as const;
     parseJournalFile(next, path, next.version);
     if (prior && previous?.segments.length) {
