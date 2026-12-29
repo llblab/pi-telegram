@@ -19012,8 +19012,9 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 
 for (const artifact of ["source", "compiled"] as const)
 for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
-  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "retained status"], ["peer", "retained model"]] as const)
-test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${donor} to a separate Pi recipient (${artifact}${mode === "lost ACK" ? "/lost ACK" : ""})`, async () => {
+  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["peer", "retained status"], ["peer", "retained model"]] as const)
+test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observation after ${mode} (${artifact})` :
+  `Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${donor} to a separate Pi recipient (${artifact}${mode === "lost ACK" ? "/lost ACK" : ""})`, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pt-queue-route-")));
   try {
     await writeFile(join(dir, "telegram.json"), JSON.stringify({ botToken: "123:queue-transfer", botId: 123, allowedUserId: 7,
@@ -19044,8 +19045,11 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
       const journal = await import(base + "journal" + ext);
       let drops = 0, arrivals = 0, donorExecutions = 0, originalItem;
       const transfer = [];
+      const cutoff = ${JSON.stringify(mode.startsWith("queue-") ? mode : null)};
+      const observer = cutoff && role === "host" ?
+        (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff, ${JSON.stringify(artifact)}) : undefined;
       const loseObservation = lost && donor === "peer";
-      if (lost && role === "recipient") {
+      if ((lost || cutoff) && role === "recipient") {
         const path = base + "bus-follower" + ext, follower = await import(path);
         const { sendTelegramBusLocalEnvelope } = await import(base + "bus" + ext);
         let published, acceptedId;
@@ -19073,7 +19077,11 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
                 assert.ok(refused?.kind === "bus.ack" && !refused.ok);
                 assert.match(refused.message, "auth" in change ? /Unauthorized/ : /registration generation/);
               }
-              return receiver.handleQueueHandoff(envelope, ...args);
+              const result = await receiver.handleQueueHandoff(envelope, ...args);
+              // Hold only the reply. The actual wake must permit submission and spending without donor removal.
+              await until("spent-before-ack");
+              transfer.push("spent");
+              return result;
             },
             shouldDropResponse(request, response) {
               if (request.kind === "leader.observeQueueHandoff") {
@@ -19239,8 +19247,14 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
         }
         if (!control) await until("submitted");
         if (!control && role === donor) {
-          if (lost) await until("accepted-without-ack");
-          if (loseObservation) {
+          const assertSpent = () => assert.deepEqual(sourceStore(sourcePath).read().entries, [], "Recipient dispatch must spend the original donor receipt");
+          if (lost || cutoff) {
+            assertSpent();
+            assert.equal(queue.getQueuedItems()[0], originalItem);
+            mark("spent-before-ack");
+            await until("accepted-without-ack");
+          }
+          if (loseObservation || cutoff) {
             const log = ${JSON.stringify(Paths.resolveTelegramRuntimeLogPath(dir))};
             await until("refused donor cancellation", () => existsSync(log) && readFileSync(log, "utf8").split("\\n").some(line => {
               try {
@@ -19252,14 +19266,14 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
             assert.equal(queue.getQueuedItems()[0], originalItem);
           } else await until("donor removal", () => projected && queue.getQueuedItems().length === 0);
           assert.equal(projected, 1);
-          const source = sourceStore(sourcePath);
-          assert.deepEqual(source.read().entries, [], "Recipient dispatch must spend the original donor receipt");
+          if (!lost && !cutoff) assertSpent();
           mark("settled");
         }
         if (!control) await until("settled");
-        if (lost && role === "recipient") {
+        if (observer) assert.deepEqual([observer.read("receiverReplacements"), observer.read("authorityRefusal")], [1, 1]);
+        if ((lost || cutoff) && role === "recipient") {
           assert.deepEqual([arrivals, drops], [1, 1]);
-          assert.deepEqual(transfer, ["published", "wake", "recipient-ack", "observed"]);
+          assert.deepEqual(transfer, ["published", "wake", "spent", "recipient-ack", "observed"]);
         }
         assert.equal(sent.length, role === "recipient" && !steer && !control ? 1 : 0);
         if (role === "host") {
@@ -19269,14 +19283,14 @@ test(`Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${
           if (control) assert.equal(menus, 1);
         }
       } catch (error) {
-        if (lost) console.error(role, { arrivals, drops, transfer });
+        if (lost || cutoff) console.error(role, { arrivals, drops, transfer, cut: observer?.read("receiverReplacements") });
         mark("failed"); console.error(error); throw error;
       } finally {
         const stop = handlers.get("session_shutdown")?.({}, ctx);
-        if (loseObservation && role === donor && existsSync(join(dir, "settled"))) {
+        if ((loseObservation || cutoff) && role === donor && existsSync(join(dir, "settled"))) {
           await assert.rejects(stop, /queue items could not be discarded durably/);
           assert.equal(queue.getQueuedItems().length, 1);
-          assert.equal(queue.getQueuedItems()[0], originalItem, "Losing both replies leaves the exact donor item frozen");
+          assert.equal(queue.getQueuedItems()[0], originalItem, "No usable ACK leaves the exact donor item frozen");
           assert.equal(sent.length, 0);
         } else await stop;
         if (control) assert.equal(donorExecutions, 0);

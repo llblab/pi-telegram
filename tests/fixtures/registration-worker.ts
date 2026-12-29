@@ -246,6 +246,27 @@ if (!Threads.isMainThread) {
   const bus: typeof import("../../lib/bus.ts") = await import(url("bus"));
   let registry: ReturnType<typeof bus.createTelegramBusFollowerRegistry> | undefined;
   mock.module(url("bus"), { namedExports: { ...bus,
+    ...(phase === "queue-prune" || phase === "queue-replace" ? {
+    async sendTelegramBusLocalEnvelope(options: Parameters<typeof bus.sendTelegramBusLocalEnvelope>[0]) {
+      const reply = await bus.sendTelegramBusLocalEnvelope(options);
+      const request = options.envelope;
+      if (request.kind === "leader.observeQueueHandoff" &&
+          reply?.kind === "bus.ack" && reply.ok && reply.requestId === request.requestId) {
+        // Cut the route after the real recipient reply, before the Worker's final authority check.
+        const peer = registry?.get(request.recipientInstanceId);
+        assert.ok(registry && peer?.registrationIncarnation);
+        if (phase === "queue-prune") {
+          registry.heartbeat(peer.instanceId, 1);
+          assert.deepEqual(registry.pruneStale(8002, 8000).map(row => row.instanceId), [peer.instanceId]);
+        } else {
+          registry.register(peer);
+          assert.notEqual(registry.get(peer.instanceId)?.registrationIncarnation, peer.registrationIncarnation);
+        }
+        mark("receiverReplacements");
+      }
+      return reply;
+    },
+    } : {}),
     createTelegramBusFollowerRegistry() {
       registry = bus.createTelegramBusFollowerRegistry();
       if (phase === "restore-gap") {
@@ -305,6 +326,8 @@ if (!Threads.isMainThread) {
         return response;
       },
       shouldDropResponse(request, response) {
+        if (request.kind === "follower.observeQueueHandoff" && response.kind === "bus.ack" && !response.ok &&
+            response.requestId === request.requestId && response.result === undefined) mark("authorityRefusal");
         if (request.kind === "follower.register" && request.registration.instanceId !== host) {
           assert.equal(response.requestId, request.requestId);
           mark("wireReceipts");
