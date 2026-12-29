@@ -8,6 +8,15 @@ import { createTelegramLockRuntime, withTelegramRuntimeStateTransaction } from "
 import { pollingDigest } from "../../lib/polling.ts";
 import { getTelegramProcessBirthIdentity } from "../../lib/process-identity.ts";
 
+// Historical stores lack input provenance. Model the ordinary recipient projection
+// independently of the unfiltered source used for exact handoff acceptance.
+export function ordinaryRecipientView(journal: Journal.TelegramUpdateJournalStore) {
+  return { ...journal, read() {
+    const snapshot = journal.read();
+    return { ...snapshot, entries: snapshot.entries.filter(row => !row.queueOwner?.handoffId) };
+  } };
+}
+
 export function forwardingSource<T>(root: string, instanceId: string, bindingKey: string, signal: () => void,
   generation = () => 1) {
   const dir = mkdtempSync(join(realpathSync(root), "polling-"));

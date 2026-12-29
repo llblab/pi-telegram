@@ -2143,9 +2143,8 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                             entry: selected, message: selected.update.message, journalBindingKey: source.recoveryKey,
                                             execution: { generation: hostClient.sessionGeneration, signal, updateId: selected.updateId, isCurrent, assertCurrent },
                                             read: () => readRoutingSources(ids)[0],
-                                            sharedSource: true,
                                             // Accepted intent, never row absence, spends the donor.
-                                            settle: (_expected, valid, authorize) => authority.withOwnedTransport(() => authorize() && valid()),
+                                            settle: (valid, authorize) => authority.withOwnedTransport(() => authorize() && valid()),
                                         });
                                         const coordinator = await liveRebind.prepareLiveSelection({ record, messages: [message], choice: { kind: "prompt" }, isCurrent: selectionCurrent }, { chatId: operator, threadId: chooser.threadId }, undefined);
                                         if (!coordinator || !authorized() || await coordinator.advance() !== "released") {

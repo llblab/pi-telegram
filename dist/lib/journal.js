@@ -4440,18 +4440,6 @@ export function createTelegramUpdateJournalBindingRuntime(deps) {
             const queueOwner = validateQueuedReceiptObservation(expected, getTelegramUpdateJournalBindingPath(journalBindingKey) ?? "journal");
             return inspectHistoricalSource(journalBindingKey, (file, _originals, path) => inspectJournalQueuedReceipt(file, { ...expected, queueOwner }, path));
         },
-        resolveHandoffSource(source) {
-            const root = deps.getRuntimeDir?.(), profile = deps.base.getProfileName();
-            if (!root || !deps.base.withSourceSerialization?.assertRoot)
-                return undefined;
-            deps.base.withSourceSerialization.assertRoot(root);
-            const expected = sessionRecipientPath(root, profile, source.sessionId, source.recipientBindingKey);
-            if (!expected)
-                return undefined;
-            const binding = createFollowerResolver(source.recipientBindingKey, true, source.sessionId)();
-            return binding?.acceptHandoffForSettlement && getTelegramUpdateJournalBindingPath(binding.recoveryKey) === expected
-                ? binding : undefined;
-        },
         hasQueueHandoffOffer,
         createRecipientResolver: (bindingKey, sessionId) => createFollowerResolver(bindingKey, false, sessionId),
         createLegacyRecipientResolver: (bindingKey) => createFollowerResolver(bindingKey, false, undefined, true),

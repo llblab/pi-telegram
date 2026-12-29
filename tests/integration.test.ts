@@ -19034,7 +19034,7 @@ test(`Worker peer promotes after host process exit with its original waiting rec
 }, 16000);
 
 for (const artifact of ["source", "compiled"] as const)
-test(`Worker brokers a distinct-family donor receipt into the connected Pi host (${artifact})`, async () => {
+test(`Worker sweep preserves historical handoff evidence beside the elected source (${artifact})`, async () => {
   const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pt-broker-")));
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -19060,6 +19060,11 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
   try {
     process.env.PI_CODING_AGENT_DIR = dir;
     await writeFile(join(dir, "telegram.json"), JSON.stringify({ botToken, allowedUserId: 7 }), { mode: 0o600 });
+    extension(pi);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    assert.match(status, /leader$/u);
+    // Seed independent historical evidence only after cutover: occupied predecessors block startup.
     // Observe the actual prune sweep, not just survival while no sweep ran.
     const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken });
     const orphan = Paths.resolveTelegramSessionJournalPath("unbound", "ordinary", dir);
@@ -19102,28 +19107,14 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
     }
     const protectedEntries = offered.read().entries;
     assert.ok(fs.existsSync(orphan), "The unbound orphan journal must exist before the Worker sweep");
-    extension(pi);
-    await handlers.get("session_start")!({}, ctx);
-    await commands.get("telegram-connect")!.handler("", ctx);
-    assert.match(status, /leader$/u);
-    const workerHost = Locks.parseTelegramLockEntry(Locks.readTelegramRuntimeState(Paths.resolveTelegramStatePath(dir)).profiles.default?.transport)?.instanceId;
-    assert.ok(workerHost);
     await waitForCondition(() => !fs.existsSync(orphan));
-    assert.deepEqual(offered.read().entries, protectedEntries);
-    const path = Paths.resolveTelegramSessionJournalPath("donor", "manual:donor", dir);
-    await promisify(execFile)(process.execPath, ["--experimental-strip-types", queueOwnerWorkerPath,
-      path, "brokered-donor", JSON.stringify({ dir, lost: false, workerHost })], { timeout: 6000 });
-    const source = Journal.createTelegramUpdateJournalStore({ path, botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken }) });
-    assert.equal(topics, 1, "Only the host needs provisioning; the donor registers its existing Thread");
-    assert.deepEqual(source.read().entries.map(e => e.queueOwner?.instanceId), [workerHost, workerHost]);
-    assert.match(status, /leader \+1$/u);
     assert.deepEqual(sent, []);
     assert.ok(!fs.existsSync(orphan));
     assert.ok(fs.existsSync(held));
     assert.deepEqual(offered.read().entries, protectedEntries);
     shutdown = true;
     await handlers.get("session_shutdown")!({}, ctx);
-    assert.deepEqual(source.read().entries, [], "Host shutdown settles the exact donor family");
+    assert.deepEqual(offered.read().entries, protectedEntries);
   } finally {
     try { if (!shutdown) await handlers.get("session_shutdown")?.({}, ctx); }
     finally {
@@ -19135,9 +19126,10 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 }, 10000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
+for (const [donor, mode] of [["peer", "host recipient"], ["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
   ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["host", "deadline"], ["host", "revoke"], ["host", "pressure"], ["peer", "retained status"], ["peer", "retained model"]] as const)
-test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds and fences staged custody (${artifact})` :
+test(mode === "host recipient" ? `Worker transfers a queued prompt from peer to the elected Pi host (${artifact})` :
+  mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds and fences staged custody (${artifact})` :
   mode === "revoke" ? `Worker eviction fences staged handoff and recipient auto-restore (${artifact})` :
   mode === "deadline" ? `Worker refuses a late handoff at the State admission deadline (${artifact})` :
   mode === "successor" ? `Worker attaches fresh handoff custody after recipient reload and State contention (${artifact})` :
@@ -19150,7 +19142,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
       // Exercise the durable routing veto itself, not transient exclusion during optional Thread deletion.
       ...(mode === "pressure" ? { threads: { automaticCleanup: false } } : {}),
       lastUpdateId: 100, assistant: { timeInjection: "hidden" } }), { mode: 0o600 });
-    const roles = donor === "host" && mode !== "pressure" ? ["host", "recipient"] : ["host", "peer", "recipient"];
+    const roles = mode === "host recipient" ? ["host", "peer"] : donor === "host" && mode !== "pressure" ? ["host", "recipient"] : ["host", "peer", "recipient"];
     const results = await Promise.allSettled(roles.map(role => runNodeEval(`
       import assert from "node:assert/strict";
       import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -19159,6 +19151,8 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
       import { setTimeout as delay } from "node:timers/promises";
       import { setTestFetch } from "./tests/fixtures/shared.ts";
       const dir = process.env.PI_CODING_AGENT_DIR, role = ${JSON.stringify(role)}, donor = ${JSON.stringify(donor)};
+      const receivingHost = ${mode === "host recipient"}, recipient = receivingHost ? "host" : "recipient";
+      const destinationThread = receivingHost ? 41 : 42, donorThread = donor === "host" ? 41 : receivingHost ? 42 : 43;
       const steer = ${mode === "Steer"}, lost = ${mode === "lost ACK"}, control = ${JSON.stringify(mode.startsWith("retained ") ? mode.slice(9) : null)};
       const checkpoint = name => console.error(role, Math.ceil(performance.now()), name);
       const mark = name => { checkpoint(name); writeFileSync(join(dir, name), ""); };
@@ -19212,7 +19206,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
           return await pending;
         } finally { now.mock.restore(); }
       }
-      if (successor && role === "recipient") {
+      if (successor && role === recipient) {
         const path = base + "bus-follower" + ext, follower = await import(path);
         mock.module(path, { namedExports: { ...follower, createTelegramBusHandoffSession(ports) {
           const generation = ports.getOwner().sessionGeneration;
@@ -19232,7 +19226,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
         } } });
       }
       const loseObservation = lost && donor === "peer";
-      if ((lost || cutoff || cancel) && role === "recipient") {
+      if ((lost || cutoff || cancel) && role === recipient) {
         const path = base + "bus-follower" + ext, follower = await import(path);
         const { sendTelegramBusLocalEnvelope } = await import(base + "bus" + ext);
         let published, acceptedId;
@@ -19345,12 +19339,12 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
           const save = queue.setQueuedItems;
           // Supply a cross-Thread queue item in the requested lane. Receipt, owner, registration and dispatch are real.
           queue.setQueuedItems = items => {
-            for (const item of items) if (item.target.threadId !== 42) {
+            for (const item of items) if (item.target.threadId !== destinationThread) {
               assert.equal(item.kind, control ? "control" : "prompt");
-              assert.equal(item.target.threadId, donor === "host" ? 41 : 43);
+              assert.equal(item.target.threadId, donorThread);
               sourcePath = journal.getTelegramUpdateJournalBindingPath(item.admissionReceipts[0].journalBindingKey);
               if (control) writeFileSync(join(dir, "control-source"), sourcePath);
-              item.target = { chatId: 7, threadId: 42 };
+              item.target = { chatId: 7, threadId: destinationThread };
               if (steer) items = original.applyTelegramQueuePromptReactionDisposition(items, 501,
                 { kind: "reaction-transition", promptLane: "steer" }, 1).items;
               checkpoint("projected");
@@ -19384,10 +19378,10 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
       const { default: extension } = await import(${JSON.stringify(artifact === "source" ? "./index.ts" : "./dist/index.js")});
       const sent = [], { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) { sent.push(content); } });
       const ctx = createRuntimeExtensionContext({ cwd: join(dir, role), sessionManager: { getSessionId: () => role, getEntries: () => [] },
-        isIdle: () => role === "recipient" && !steer });
+        isIdle: () => role === recipient && !steer });
       ctx.ui.setStatus = (_, text) => { status = text; };
       let menus = 0;
-      if (control && role === "recipient") {
+      if (control && role === recipient) {
         const model = { provider: "fixture", id: "recipient-model" };
         Object.assign(ctx, { model, modelRegistry: { refresh() {}, getAvailable: () => [model], isUsingOAuth: () => false },
           getContextUsage: () => undefined });
@@ -19435,16 +19429,16 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
           const abort = () => reject(new DOMException("stop", "AbortError"));
           if (init.signal.aborted) abort(); else init.signal.addEventListener("abort", abort, { once: true });
         });
-        await until("recipient-ready");
+        await until(recipient + "-ready");
         await until(donor + "-ready");
         if (pressure) await until("demand-ready");
         issued = true;
         return ok([{ update_id: 101, message: { message_id: 501, chat: { id: 7, type: "private" },
-          message_thread_id: donor === "host" ? 41 : 43, from: { id: 7, is_bot: false }, text: "transfer-once" } }]);
+          message_thread_id: donorThread, from: { id: 7, is_bot: false }, text: "transfer-once" } }]);
       });
       try {
         if (role !== "host") await until("host-ready");
-        if (role === "peer") await until("recipient-ready");
+        if (role === "peer") await until(recipient + "-ready");
         // Start the competing session only after staging, including its unattended Restore probe.
         if (pressure && role === "peer") {
           mark("demand-ready");
@@ -19458,7 +19452,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
         }
         await commands.get("telegram-connect").handler("", ctx);
         assert.ok(status.endsWith(role === "host" ? "leader" : "follower"), role + ": " + status);
-        if (steer && role === "recipient") {
+        if (steer && role === recipient) {
           await handlers.get("input")({ source: "interactive" }, ctx);
           await handlers.get("agent_start")({}, ctx);
         }
@@ -19492,7 +19486,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
             mark("cancelled");
           } else {
             await until("cancelled");
-            if (role === "recipient") {
+            if (role === recipient) {
               assert.deepEqual([arrivals, drops], [1, 0]);
               if (revoke) {
                 assert.deepEqual(transfer, ["revoked", "unstaged"]);
@@ -19509,7 +19503,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
           await until("menu-started");
           if (role === donor) {
             await until("control donor removal", () => projected === 1 && queue.getQueuedItems().length === 0);
-          } else if (role === "recipient") {
+          } else if (role === recipient) {
             await until("peer-done");
             const path = readFileSync(join(dir, "control-source"), "utf8");
             const source = sourceStore(path), entries = source.read().entries;
@@ -19523,7 +19517,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
             mark("control-accepted");
             await until("control settlement after donor shutdown", () => existsSync(path) && !source.read().entries.length);
           }
-        } else if (role === "recipient") {
+        } else if (role === recipient) {
           if (steer) {
             await until("recipient queue publication", () => status.endsWith("+1"));
             const insertion = await handlers.get("turn_end")({ turnIndex: 1, outcome: "completed", entries: [] }, ctx);
@@ -19555,7 +19549,7 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
         }
         if (!control && !cancel) await until("settled");
         if (successor) {
-          if (role === "recipient") {
+          if (role === recipient) {
             assert.equal(sessions.length, 1);
             await handlers.get("session_shutdown")({ reason: "reload" }, ctx);
             status = "";
@@ -19581,14 +19575,14 @@ test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds an
           mark("restore-refused");
         }
         if (observer) assert.deepEqual([observer.read("receiverReplacements"), observer.read("authorityRefusal")], [1, 1]);
-        if ((lost || cutoff) && role === "recipient") {
+        if ((lost || cutoff) && role === recipient) {
           assert.deepEqual([arrivals, drops], [1, 1]);
           assert.deepEqual(transfer, ["published", "wake", "spent", "recipient-ack", "observed"]);
         }
-        assert.equal(sent.length, role === "recipient" && !steer && !control && !cancel ? (successor ? 2 : 1) : 0);
+        assert.equal(sent.length, role === recipient && !steer && !control && !cancel ? (successor ? 2 : 1) : 0);
         if (role === "host") {
-          assert.equal(topics, donor === "host" && !pressure ? 2 : 3);
-          await until("recipient-done");
+          assert.equal(topics, receivingHost || (donor === "host" && !pressure) ? 2 : 3);
+          if (!receivingHost) await until("recipient-done");
           if (donor === "peer" || pressure) await until("peer-done");
           if (control) assert.equal(menus, 1);
         }
@@ -19736,7 +19730,7 @@ test(`Transport ${family.startsWith("broker") ? "broker" : "takeover"} transfers
     hasPublishedSource: ({ instanceId, profileKey, sessionId, cwd, target, slot }) =>
       !!profileKey && !!sessionId && !!cwd && !!target && !!slot &&
       workspace.hasPublishedFollowerBinding({ instanceId, profileKey, sessionId, cwd, target, slot }, true),
-    getFollowerKey: peer => journals.createRecipientResolver(peer.profileKey!, peer.sessionId)()?.recoveryKey,
+    getFollowerKey: () => journals.createRecipientResolver("manual:donor", "donor")()?.recoveryKey,
   });
   let staleForwards = 0, discoveryRequests = 0;
   const handleRegistration = BusLeader.createTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry,
@@ -19798,7 +19792,7 @@ test(`Transport ${family.startsWith("broker") ? "broker" : "takeover"} transfers
       replaceAfterDrain: family === "replaced",
       statePath,
       journalPath: broker ? brokerPath : journalPath,
-      recipientJournalPath,
+      recipientJournalPath: broker ? brokerPath : recipientJournalPath,
       ownersPath,
       socketPath,
       authSecret: "handoff-secret",
@@ -19868,14 +19862,15 @@ test(`Transport ${family.startsWith("broker") ? "broker" : "takeover"} transfers
         assert.equal(discoveryRequests, 3, "One superseded lookup, then prepared lookup and confirmation");
         assert.equal(staleForwards, family === "broker-pruned" ? 1 : 0);
         const source = Journal.createTelegramUpdateJournalStore({ path: brokerPath, botIdentity });
-        const entries = source.read().entries;
+        const entries = source.read().entries.filter(entry => entry.queueReceiptId === "brokered");
+        assert.deepEqual(source.read().entries.filter(entry => entry.queueReceiptId !== "brokered").map(entry => entry.updateId), completionFault ? [3] : []);
         assert.deepEqual(entries.map(entry => entry.updateId), [1, 2]);
         assert.ok(entries.every(entry => entry.queueOwner?.processId === ready.pid && entry.queueOwner.handoffId && !entry.queueHandoff));
         const stopped = await replacement.stop();
         replacement = undefined;
         assert.deepEqual([stopped.handoffCount, stopped.recipientQueueCount, stopped.recipientEntryCount,
           stopped.donorEntryCount, stopped.droppedHandoffAck], [1, 1, completionFault ? 1 : 0, completionFault === "revoked" ? 2 : 0, family === "broker-lost"]);
-        assert.deepEqual(source.read().entries, completionFault === "revoked" ? entries : []);
+        assert.deepEqual(source.read().entries.filter(entry => entry.queueReceiptId === "brokered"), completionFault === "revoked" ? entries : []);
         if (lost) {
           await writeFile(join(dir, "settled"), "");
           assert.equal((await donor).stdout.trim(), "frozen");

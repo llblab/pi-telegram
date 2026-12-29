@@ -177,7 +177,6 @@ export function captureTelegramBusHandoffSource(deps, envelope) {
     try {
         const lifetime = deps.capturePublicationRegistration();
         if (!lifetime || !envelope.recipientProof ||
-            envelope.recipientProof !== telegramQueueRecipientProof(lifetime.apiIncarnation, envelope.handoffToken) ||
             !lifetime.isCurrent())
             return undefined;
         const [wire] = envelope.payload.admissionReceipts;
@@ -207,19 +206,18 @@ export function captureTelegramBusHandoffSource(deps, envelope) {
                 return undefined;
             if (!instanceId || leaderEpoch === undefined || !busSecret || envelope.auth !== auth ||
                 !isTelegramBusEnvelopeAuthorized(envelope, busSecret) ||
-                deps.getActiveJournalBindingKey() !== destination ||
-                (deps.resolveSharedSource ?? deps.journals.resolveFollower)()?.recoveryKey !== destination)
+                deps.getActiveJournalBindingKey() !== destination)
                 return undefined;
             // Even the hosting Pi must have a published recipient journal; transport ownership is not custody.
             if ((expectedOwner.instanceId === instanceId) !== (expectedOwner.processId === pid))
                 return undefined;
             const origin = deps.resolvePublishedSource(expectedOwner.instanceId);
-            if (!origin)
+            if (!origin || !envelope.recipientProof || envelope.recipientProof !== telegramQueueRecipientProof(lifetime.apiIncarnation, envelope.handoffToken, origin.sessionId, origin.recipientBindingKey))
                 return undefined;
             // On a unified family only the physical key is shared. The published donor,
             // exact recipient, acquired owner and outstanding offer are still distinct.
-            const source = deps.resolveSharedSource ? deps.resolveSharedSource() : deps.journals.resolveHandoffSource(origin);
-            if (!source || (deps.resolveSharedSource ? source.recoveryKey !== destination : source.recoveryKey === destination))
+            const source = deps.resolveSharedSource();
+            if (!source || source.recoveryKey !== destination)
                 return undefined;
             return { source, authority: { pid, instanceId, leaderEpoch, origin, runtimeKey: source.runtimeKey, key: source.recoveryKey } };
         };
@@ -240,7 +238,7 @@ export function captureTelegramBusHandoffSource(deps, envelope) {
             revoked = true;
             return false;
         };
-        const receipt = { ...wire, sourceUpdateIds: [...wire.sourceUpdateIds], journalBindingKey: source.recoveryKey };
+        const receipt = structuredClone(wire);
         const handoffToken = envelope.handoffToken;
         if (!deps.journals.hasQueueHandoffOffer(source.recoveryKey, {
             queueKind: receipt.queueKind, receiptId: receipt.receiptId, sourceUpdateIds: receipt.sourceUpdateIds,

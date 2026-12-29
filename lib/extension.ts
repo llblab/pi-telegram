@@ -1343,10 +1343,7 @@ export default function (
   const liveFollowerPorts = {
     getJournalBindingKey(follower: Bus.TelegramBusFollowerView) {
       if (!follower.profileKey || !follower.sessionId) return undefined;
-      return telegramJournalBindingRuntime.createRecipientResolver(
-        follower.profileKey,
-        follower.sessionId,
-      )()?.recoveryKey;
+      return unifiedInput.getActiveRecoveryKey();
     },
     isSelectedCommandAvailable(
       follower: Readonly<Bus.TelegramBusFollowerView>,

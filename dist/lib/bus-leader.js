@@ -3430,7 +3430,7 @@ export function createTelegramBusLeaderEnvelopeHandler(deps) {
             retry: { attempts: 1, delayMs: 0 },
             envelope: {
                 kind: "leader.offerQueueHandoff",
-                recipientProof: telegramQueueRecipientProof(recipient.registrationIncarnation, envelope.handoffToken),
+                recipientProof: telegramQueueRecipientProof(recipient.registrationIncarnation, envelope.handoffToken, donor.sessionId, donor.profileKey),
                 requestId: envelope.requestId,
                 auth: envelope.auth,
                 recipientInstanceId: recipient.instanceId,

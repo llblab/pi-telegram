@@ -989,9 +989,8 @@ export function bindTelegramPollingRebindPrompt<T extends TelegramUpdateMessage>
   journalBindingKey: string;
   execution: TelegramUpdateExecutionFence;
   read(): TelegramUpdateJournalEntry | undefined;
-  /** Shared custody has already moved at recipient release; only the acknowledged intent remains to verify. */
-  sharedSource?: boolean;
-  settle(expected: TelegramUpdateJournalEntryDigest, current: () => boolean, authorizeUnderState: () => boolean): boolean;
+  /** Release transfers the original. Only the acknowledged intent remains to verify. */
+  settle(current: () => boolean, authorizeUnderState: () => boolean): boolean;
 }) {
   const { entry, execution, journalBindingKey } = input;
   if (!journalBindingKey || entry.state !== "pending" || entry.routingInput?.phase !== "selected" || entry.queueOwner ||
@@ -1016,13 +1015,13 @@ export function bindTelegramPollingRebindPrompt<T extends TelegramUpdateMessage>
         sourceUpdateIds: [entry.updateId], isOwnerCurrent: execution.isCurrent, isCurrent: available,
         confirmSaved: () => available() && exact(), beginRelease: () => false, cancel: () => false,
         settleTransferred(canSettle) {
-          if (!available() || (!input.sharedSource && !exact())) return "protected";
+          if (!available()) return "protected";
           const authorize = () => {
             if (!available() || !canSettle("state-held")) return false;
             spent = true;
             return true;
           };
-          if (!input.settle(digest, () => execution.isCurrent() && isCurrent(), authorize) || !spent) return "unknown";
+          if (!input.settle(() => execution.isCurrent() && isCurrent(), authorize) || !spent) return "unknown";
           transferred?.();
           return "settled";
         },
@@ -8366,7 +8365,8 @@ export function createTelegramUnifiedRecipientBinding(input: {
         const snapshot = view.readSnapshot();
         const entries: TelegramUpdateJournalEntry[] = [];
         for (const row of snapshot.entries) {
-          if (row.state === "queued" && row.inputProvenance?.recipientBindingKey === recipientBindingKey && row.queueOwner &&
+          // A transferred receipt belongs exclusively to its accepted session handle.
+          if (row.state === "queued" && row.inputProvenance?.recipientBindingKey === recipientBindingKey && row.queueOwner && !row.queueOwner.handoffId &&
               isTelegramUpdateJournalQueueOwnerProcess(row.queueOwner, owner) && row.queueOwner.sessionGeneration === owner.sessionGeneration) {
             entries.push({ ...row, update: row.inputProvenance.executionUpdate ?? row.update });
             continue;
@@ -8673,7 +8673,7 @@ export function createTelegramQueueHandoffSourceVerifier(deps: {
       // The wire binding addresses the destination. It must never select the source file.
       if (!deps.hasPublishedSource(donor)) return false;
       const key = deps.getFollowerKey(donor);
-      return !!key && deps.journals.hasQueueHandoffOffer(key, {
+      return key === receipt.journalBindingKey && deps.journals.hasQueueHandoffOffer(key, {
         queueKind: receipt.queueKind, receiptId: receipt.receiptId, sourceUpdateIds: receipt.sourceUpdateIds,
         handoffToken: offer.handoffToken,
         expectedOwner: getTelegramQueueHandoffDonorOwner(offer),

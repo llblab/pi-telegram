@@ -5,6 +5,7 @@
  */
 
 import assert from "node:assert/strict";
+import { ordinaryRecipientView } from "./forwarding-source.ts";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 
@@ -13,8 +14,6 @@ import {
   getTelegramBusSocketPath,
   createTelegramBusFollowerDeliveryIdentity,
   TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
-  TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE,
-  TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
   hasTelegramBusCapability,
   createTelegramBusLocalServer,
   createTelegramBusProtocolIdentity,
@@ -246,7 +245,7 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     resolveBinding: () => ({
       runtimeKey: replaced ? "replacement" : input.recipientJournalPath,
       recoveryKey: recipientJournalBindingKey,
-      journal: recipientJournal,
+      journal: input.agentDir ? ordinaryRecipientView(recipientJournal) : recipientJournal,
     }),
     getQueueOwnerIdentity: () => recipientOwner,
     createWorker(journal) {
@@ -348,9 +347,9 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     connectedAtMs: Date.now(),
   });
   const references = createTelegramUpdateJournalReferenceRegistry();
-  const sibling = { queueKind: "prompt" as const, receiptId: "ordinary", sourceUpdateIds: [1], journalBindingKey: recipientJournalBindingKey };
+  const sibling = { queueKind: "prompt" as const, receiptId: "ordinary", sourceUpdateIds: [3], journalBindingKey: recipientJournalBindingKey };
   if (input.completionFault) {
-    recipientJournal.appendBatch([{ update_id: 1 }]);
+    recipientJournal.appendBatch([{ update_id: 3 }]);
     recipientJournal.markQueued({ ...sibling, owner: recipientOwner });
   }
   let committing = false, inSource = false, faultCount = 0;
@@ -384,10 +383,10 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
         return state.lock.journalPath;
       },
       getFollowerJournalPath: (key, profile, session) => Paths.resolveTelegramSessionJournalPath(session!, key, dir, profile),
-      getActiveFollowerBindingKey: () => input.recipientProfileKey, getActiveFollowerSessionId: () => "recipient",
+      getActiveFollowerBindingKey: () => "manual:donor", getActiveFollowerSessionId: () => "donor",
       isFollowerRegistered: state.isRegistered,
     });
-    return createTelegramBusHandoffSession<string>({ journals, staging, registry: references,
+    return createTelegramBusHandoffSession<string>({ journals, resolveSharedSource: journals.resolveFollower, staging, registry: references,
       getLeaderState: lock.getState, getOwner() {
         if (committing && inSource && input.completionFault === "revoked") {
           faultCount++;
@@ -435,10 +434,10 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
       updateStatus: () => {}, sendTextReply: async () => assert.fail("Unexpected dispatch notice"),
       onPromptDispatchStart() { pending = true; dispatchEvents.push("start"); },
       commitPromptDispatch(item, current) {
-        const source = readSource();
+        const source = readSource().entries.filter(entry => entry.queueReceiptId === "brokered");
         assert.equal(references.list().length, 1);
-        assert.deepEqual(source.entries.map(entry => entry.updateId), item.admissionReceipts?.[0]?.sourceUpdateIds);
-        assert.ok(source.entries.every(entry => entry.queueOwner?.processId === process.pid && entry.queueOwner.handoffId));
+        assert.deepEqual(source.map(entry => entry.updateId), item.admissionReceipts?.[0]?.sourceUpdateIds);
+        assert.ok(source.every(entry => entry.queueOwner?.processId === process.pid && entry.queueOwner.handoffId));
         committing = true;
         try { if (!admission.getSettlement()!.onPromptHandedOff(item, current)) return false; }
         finally { committing = false; }
@@ -627,7 +626,8 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     }
     assert.deepEqual(dispatchEvents, [], "Busy recipient must retain the accepted group");
     const ordinary = { admissionReceipts: [sibling] };
-    const before = recipientJournal.readCursorSource!();
+    const ordinaryEntries = () => recipientJournal.readCursorSource!().entries.filter(entry => entry.queueReceiptId === sibling.receiptId);
+    const before = ordinaryEntries();
     const accepted = replacementJournal.readCursorSource!();
     if (input.completionFault) assert.ok(settlement.isItemReady(ordinary));
     idle = true;
@@ -640,10 +640,10 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     if (input.completionFault) {
       assert.equal(faultCount, 1);
       assert.deepEqual(dispatchEvents, ["start", "refused"]);
-      assert.deepEqual(recipientJournal.readCursorSource!(), before);
+      assert.deepEqual(ordinaryEntries(), before);
       assert.ok(settlement.isItemReady(ordinary));
       if (input.completionFault === "revoked") assert.deepEqual(replacementJournal.readCursorSource!(), accepted);
-      else assert.deepEqual(replacementJournal.readCursorSource!().entries, []);
+      else assert.deepEqual(replacementJournal.readCursorSource!().entries, before);
     } else assert.deepEqual(dispatchEvents, ["start", "settled", "submitted"]);
     await admission.onSessionShutdown(1);
     assert.equal(settlement.isItemReady(ordinary), false);
@@ -656,8 +656,8 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
       phase: "stopped",
       executionCount,
       foreignQueuedCount: replacementForeignQueuedCount,
-      donorEntryCount: replacementJournal.read().entries.length,
-      recipientEntryCount: input.agentDir ? recipientJournal.readCursorSource!().entries.length : lifecycle.getJournalEntryCount(),
+      donorEntryCount: replacementJournal.read().entries.filter(entry => !input.agentDir || entry.queueReceiptId === "brokered").length,
+      recipientEntryCount: input.agentDir ? recipientJournal.readCursorSource!().entries.filter(entry => entry.queueReceiptId === sibling.receiptId).length : lifecycle.getJournalEntryCount(),
       recipientQueueCount: liveStore.getQueuedItems().length,
       handoffCount,
       droppedHandoffAck,
@@ -667,14 +667,13 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
   process.exitCode = 0;
 }
 
-async function sendBrokeredOffer(input: { dir: string; lost: boolean; workerHost?: string }) {
+async function sendBrokeredOffer(input: { dir: string; lost: boolean }) {
   const instanceId = "donor", profileKey = "manual:donor", sessionId = "donor";
   const statePath = Paths.resolveTelegramStatePath(input.dir);
   const lock = createTelegramLockRuntime({ statePath, instanceId });
   const leader = lock.getState();
   assert.ok(leader.kind === "active-elsewhere");
-  if (input.workerHost) assert.equal(leader.lock.instanceId, input.workerHost);
-  else assert.ok(!leader.lock.busSocketPath, "The endpoint-less fixture must exercise profile endpoint resolution");
+  assert.ok(!leader.lock.busSocketPath, "The endpoint-less fixture must exercise profile endpoint resolution");
   const getLeaderSocketPath = () => getTelegramBusSocketPath(input.dir, process.platform, undefined);
   const owner = { instanceId, processId: process.pid, sessionGeneration: 1,
     processBirthId: getTelegramProcessBirthIdentity(process.pid, instanceId) };
@@ -683,8 +682,7 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean; workerHost
   const createRequestId = () => `donor:${++sequence}`;
   const protocolIdentity = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [
     TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
-    TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
-    ...(input.workerHost ? [TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE] : [])] });
+    TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET] });
   const heartbeat = Promise.withResolvers<void>();
   const control = createTelegramBusFollowerControlState();
   const ctx = { cwd: "/donor" }, socketPath = join(input.dir, "donor.sock");
@@ -797,8 +795,7 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean; workerHost
         }
         return candidate;
       },
-      createRecipientJournalResolver: (key, session) => () => ({ recoveryKey: createTelegramUpdateJournalBindingKey({
-        botIdentity, path: Paths.resolveTelegramSessionJournalPath(session, key, input.dir) }) }),
+      createRecipientJournalResolver: () => () => ({ recoveryKey: sourceKey }),
       queueStore: { ...store, setQueuedItems(items) {
         if (!items.includes(item)) removals++;
         store.setQueuedItems(items);
@@ -829,7 +826,7 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean; workerHost
     // Registration and a real heartbeat prove election visibility, not peer routing authority.
     const timeout = setTimeout(() => heartbeat.reject(new Error("Missing donor heartbeat")), 2000);
     try { await heartbeat.promise; } finally { clearTimeout(timeout); }
-    if (!input.workerHost) assert.ok(state.getEligibleElectionSlots().includes("B"));
+    assert.ok(state.getEligibleElectionSlots().includes("B"));
     assert.ok(canHandoffWithLeader());
     assert.ok(captureDonorAuthority(sessionId)?.(sourceKey));
     assert.ok(hasTelegramBusCapability(state.getLeaderProtocol(), TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET));
@@ -853,11 +850,11 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean; workerHost
     assert.ok(trailing);
     await trailing;
     assert.equal(lookups, 3);
-    const accepted = journal.read().entries;
+    const accepted = journal.read().entries.filter(entry => entry.queueReceiptId === group.receiptId);
     assert.equal(accepted.length, 2);
     for (const entry of accepted) {
       assert.equal(entry.queueOwner?.handoffId, offeredId);
-      assert.equal(entry.queueOwner?.instanceId, input.workerHost ?? "recipient-process-b");
+      assert.equal(entry.queueOwner?.instanceId, "recipient-process-b");
       assert.deepEqual(entry.queueOwner, accepted[0]!.queueOwner);
     }
     const check = () => {

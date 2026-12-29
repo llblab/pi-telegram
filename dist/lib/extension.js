@@ -1124,7 +1124,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
         getJournalBindingKey(follower) {
             if (!follower.profileKey || !follower.sessionId)
                 return undefined;
-            return telegramJournalBindingRuntime.createRecipientResolver(follower.profileKey, follower.sessionId)()?.recoveryKey;
+            return unifiedInput.getActiveRecoveryKey();
         },
         isSelectedCommandAvailable(follower, name) {
             return (Bus.hasTelegramBusSharedCapabilities(telegramBusProtocolIdentity, follower.protocol, [

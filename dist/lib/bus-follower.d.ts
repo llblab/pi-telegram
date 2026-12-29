@@ -8,7 +8,7 @@
 import type { TelegramPreparedHeldCommand } from "./commands.ts";
 import type { TelegramTopicTargetStore, TelegramWorkspaceRestoreExecutor } from "./threads.ts";
 import type { TelegramQueueAdmissionSettlementRuntime, TelegramLiveSourceCompletionReadiness, TelegramUpdateAdmissionLifecycleRuntime, TelegramFollowerStartSource } from "./updates.ts";
-import { acceptTelegramHandoffForSettlement, createTelegramUnifiedRecipientBinding } from "./updates.ts";
+import { acceptTelegramHandoffForSettlement } from "./updates.ts";
 import { createTelegramBusLocalServer, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusChannelOperation, type TelegramBusEnvelope, type TelegramBusFollowerDeliveryIdentity, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusFollowerRegistry, type TelegramBusForwardOwnership, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import { type TelegramUpdateJournalBindingRuntime, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUnifiedInputJournalViewOptions, type TelegramUnifiedInputJournalView, type TelegramJournaledUpdate, type TelegramUpdateJournalInputQueueGroupSource } from "./journal.ts";
@@ -207,19 +207,16 @@ export declare function captureTelegramBusHandoffSource(deps: {
     getAdmissionProfileKey: () => string | undefined;
     getActiveJournalBindingKey: () => string | undefined;
     resolvePublishedSource: TelegramTopicTargetStore["resolvePublishedHandoffSource"];
-    journals: Pick<TelegramUpdateJournalBindingRuntime, "resolveHandoffSource" | "resolveFollower" | "hasQueueHandoffOffer">;
-    resolveSharedSource?: () => ReturnType<typeof createTelegramUnifiedRecipientBinding> | undefined;
+    journals: Pick<TelegramUpdateJournalBindingRuntime, "hasQueueHandoffOffer">;
+    resolveSharedSource: () => Parameters<typeof acceptTelegramHandoffForSettlement>[0]["source"] & {
+        runtimeKey: string;
+    } | undefined;
     capturePublicationRegistration: NonNullable<TelegramBusFollowerRegistrationState["capturePublicationRegistration"]>;
     captureRegistration: (generation: string, target: TelegramTarget) => (() => boolean) | undefined;
 }, envelope: Extract<TelegramBusEnvelope, {
     kind: "leader.offerQueueHandoff";
 }>): {
-    receipt: {
-        sourceUpdateIds: number[];
-        journalBindingKey: string;
-        queueKind: import("./queue.ts").TelegramQueueItemKind;
-        receiptId: string;
-    };
+    receipt: import("./queue.ts").TelegramQueueAdmissionReceipt;
     isOfferCurrent: () => boolean;
     accept<TContext>(ports: Pick<Parameters<typeof acceptTelegramHandoffForSettlement<TContext>>[0], "registry" | "isContextCurrent" | "onClose" | "assertActive" | "onReleaseError">): Promise<{
         accepted: import("./journal.ts").TelegramUpdateJournalQueueHandoffAcceptResult;

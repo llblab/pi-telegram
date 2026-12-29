@@ -4136,9 +4136,11 @@ export function telegramQueueAckProof(token: string) {
 }
 
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
-export function telegramQueueRecipientProof(incarnation: string | undefined, token: string) {
-  if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation)) return undefined;
-  return createHash("sha256").update(JSON.stringify(["queue-recipient-v1", incarnation, token])).digest("hex");
+export function telegramQueueRecipientProof(incarnation: string | undefined, token: string,
+  sessionId: string | undefined, recipientBindingKey: string | undefined) {
+  if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation) || !sessionId || !recipientBindingKey) return undefined;
+  // A shared polling key cannot distinguish a replaced donor Workspace binding.
+  return createHash("sha256").update(JSON.stringify(["queue-recipient-0.75.0", incarnation, token, sessionId, recipientBindingKey])).digest("hex");
 }
 
 function isQueueRouteProof(value: unknown): value is string {

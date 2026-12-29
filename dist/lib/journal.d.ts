@@ -1128,11 +1128,6 @@ export interface TelegramUpdateJournalBindingRuntime {
     inspectSourceGroupExpiry: (journalBindingKey: string, updateIds: readonly number[]) => TelegramRoutingInputExpiryEvidence[] | undefined;
     inspectSourceCompletion: (journalBindingKey: string, expected: TelegramUpdateJournalSourceCompletion) => TelegramUpdateJournalSourceCompletion | undefined;
     inspectQueuedReceipt: (journalBindingKey: string, expected: TelegramUpdateJournalQueuedCompletion) => TelegramUpdateJournalQueuedReceiptEvidence | undefined;
-    /** Process-bound recipient view of an exact published source, never a wire path resolver. */
-    resolveHandoffSource: (source: {
-        sessionId: string;
-        recipientBindingKey: string;
-    }) => TelegramUpdateJournalRuntimeBinding | undefined;
     /** Read-only leader routing proof; the key must come from local custody, never the wire receipt. */
     hasQueueHandoffOffer: (localKey: string, input: TelegramUpdateJournalQueueHandoffInput) => boolean;
     createRecipientResolver: (recipientBindingKey: string, sessionId?: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;

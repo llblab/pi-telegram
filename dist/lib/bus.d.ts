@@ -859,7 +859,7 @@ export declare function createTelegramBusFollowerRegistry(): TelegramBusFollower
 /** Observation proves knowledge of this offer without transmitting a usable offer token. */
 export declare function telegramQueueAckProof(token: string): string;
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
-export declare function telegramQueueRecipientProof(incarnation: string | undefined, token: string): string | undefined;
+export declare function telegramQueueRecipientProof(incarnation: string | undefined, token: string, sessionId: string | undefined, recipientBindingKey: string | undefined): string | undefined;
 export declare function parseTelegramBusQueueTarget(value: unknown): {
     target: {
         chatId: number;

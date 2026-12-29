@@ -6807,8 +6807,6 @@ export interface TelegramUpdateJournalBindingRuntime {
     journalBindingKey: string,
     expected: TelegramUpdateJournalQueuedCompletion,
   ) => TelegramUpdateJournalQueuedReceiptEvidence | undefined;
-  /** Process-bound recipient view of an exact published source, never a wire path resolver. */
-  resolveHandoffSource: (source: { sessionId: string; recipientBindingKey: string }) => TelegramUpdateJournalRuntimeBinding | undefined;
   /** Read-only leader routing proof; the key must come from local custody, never the wire receipt. */
   hasQueueHandoffOffer: (localKey: string, input: TelegramUpdateJournalQueueHandoffInput) => boolean;
   createRecipientResolver: (
@@ -7055,16 +7053,6 @@ export function createTelegramUpdateJournalBindingRuntime(deps: {
         (file, _originals, path) =>
           inspectJournalQueuedReceipt(file, { ...expected, queueOwner }, path),
       );
-    },
-    resolveHandoffSource(source) {
-      const root = deps.getRuntimeDir?.(), profile = deps.base.getProfileName();
-      if (!root || !deps.base.withSourceSerialization?.assertRoot) return undefined;
-      deps.base.withSourceSerialization.assertRoot(root);
-      const expected = sessionRecipientPath(root, profile, source.sessionId, source.recipientBindingKey);
-      if (!expected) return undefined;
-      const binding = createFollowerResolver(source.recipientBindingKey, true, source.sessionId)();
-      return binding?.acceptHandoffForSettlement && getTelegramUpdateJournalBindingPath(binding.recoveryKey) === expected
-        ? binding : undefined;
     },
     hasQueueHandoffOffer,
     createRecipientResolver: (bindingKey, sessionId) =>

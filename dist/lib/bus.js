@@ -2761,10 +2761,11 @@ export function telegramQueueAckProof(token) {
     return createHash("sha256").update("queue-ack-0.75.0\0").update(token).digest("hex");
 }
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
-export function telegramQueueRecipientProof(incarnation, token) {
-    if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation))
+export function telegramQueueRecipientProof(incarnation, token, sessionId, recipientBindingKey) {
+    if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation) || !sessionId || !recipientBindingKey)
         return undefined;
-    return createHash("sha256").update(JSON.stringify(["queue-recipient-v1", incarnation, token])).digest("hex");
+    // A shared polling key cannot distinguish a replaced donor Workspace binding.
+    return createHash("sha256").update(JSON.stringify(["queue-recipient-0.75.0", incarnation, token, sessionId, recipientBindingKey])).digest("hex");
 }
 function isQueueRouteProof(value) {
     return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);

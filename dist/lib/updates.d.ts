@@ -322,9 +322,8 @@ export declare function bindTelegramPollingRebindPrompt<T extends TelegramUpdate
     journalBindingKey: string;
     execution: TelegramUpdateExecutionFence;
     read(): TelegramUpdateJournalEntry | undefined;
-    /** Shared custody has already moved at recipient release; only the acknowledged intent remains to verify. */
-    sharedSource?: boolean;
-    settle(expected: TelegramUpdateJournalEntryDigest, current: () => boolean, authorizeUnderState: () => boolean): boolean;
+    /** Release transfers the original. Only the acknowledged intent remains to verify. */
+    settle(current: () => boolean, authorizeUnderState: () => boolean): boolean;
 }): T;
 /** Reuse only live bound deferred originals; raw IDs or cold/adopted input cannot mint this carrier. */
 export declare function prepareTelegramLiveDeferredInput(values: readonly unknown[], isCurrent: () => boolean): TelegramLiveDeferredInputPreparation | undefined;
