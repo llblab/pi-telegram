@@ -6072,7 +6072,7 @@ test("Classic session action publishes chat continuity without a Workspace bindi
   await Promise.resolve();
   await assembly.action.handleInternalAction(
     `new ${getInternalCommandToken(dispatched[0]!)}`, {
-    cwd: "/repo",
+    cwd: "/repo/./",
     sessionManager: { getSessionId: () => "session-old" },
     newSession: async () => ({ cancelled: false }),
   } as unknown as ExtensionCommandContext);
@@ -6086,6 +6086,8 @@ test("Classic session action publishes chat continuity without a Workspace bindi
 
 test("Follower Thread session action publishes and settles through leader-mediated authority", async () => {
   const threadTarget = { chatId: 7, threadId: 8 };
+  const raw = process.platform === "win32" ? "C:\\Users\\Project" : "/repo/./";
+  const canonical = process.platform === "win32" ? "c:/Users/Project" : "/repo";
   const createHarness = (options: {
     registered?: boolean;
     notification?: "replaced" | "throw";
@@ -6105,7 +6107,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
         refresh: async () => { state.refreshes += 1; },
         getWorkspaceBindingByTarget: (_target, sessionId) =>
           sessionId === undefined || sessionId === (state.rekeyed ? "session-new" : "session-old")
-            ? { cwd: "/repo", sessionId: state.rekeyed ? "session-new" : "session-old",
+            ? { cwd: canonical, sessionId: state.rekeyed ? "session-new" : "session-old",
                 slot: "B", threadName: "Beacon", target: threadTarget }
             : undefined,
         getSessionReplacementIntent: () => state.intent,
@@ -6142,14 +6144,14 @@ test("Follower Thread session action publishes and settles through leader-mediat
       handoffTtlMs: 30_000,
       now: () => 1000,
     });
-    const run = async (cancelled = false) => {
+    const run = async (cancelled = false, cwd = raw) => {
       assert.equal(assembly.action.scheduleAfterUpdate(41, { ...threadTarget, messageId: 9 }), true);
       assembly.action.onUpdateCompleted(41);
       await new Promise<void>((resolve) => setImmediate(resolve));
       let newSessions = 0;
       await assembly.action.handleInternalAction(
         `new ${getInternalCommandToken(dispatched.at(-1)!)}`, {
-        cwd: "/repo",
+        cwd,
         sessionManager: { getSessionId: () => "session-old" },
         newSession: async (options?: { setup?: (manager: { getSessionId(): string }) => Promise<void> }) => {
           newSessions++;
@@ -6175,7 +6177,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
   assert.equal(success.state.refreshes, 1);
   assert.deepEqual(success.localCommits, []);
   assert.deepEqual(success.requests, [{ operation: "publish", intent: {
-    continuity: "workspace-thread", cwd: "/repo", profileName: "default",
+    continuity: "workspace-thread", cwd: canonical, profileName: "default",
     sourceSessionId: "session-old", sourceUpdateId: 41, target: threadTarget,
     messageId: 9, slot: "B", threadName: "Beacon", createdAtMs: 1000,
     expiresAtMs: 31_000, sourceInstanceId: "follower-a",
@@ -6191,8 +6193,10 @@ test("Follower Thread session action publishes and settles through leader-mediat
   let delivered!: () => void;
   const delivery = new Promise<void>((resolve) => { delivered = resolve; });
   const sendResultCount = () => success.results.length;
-  success.assembly.settlement.onSessionStart({ cwd: "/repo",
-    sessionManager: { getSessionId: () => "session-new" } } as unknown as ExtensionContext);
+  const successor = (cwd: string) => ({ cwd, sessionManager: { getSessionId: () => "session-new" } } as unknown as ExtensionContext);
+  assert.equal(success.assembly.getReplacement(successor(raw + "/other")), undefined);
+  assert.deepEqual(success.assembly.getReplacement(successor(raw)), intent);
+  success.assembly.settlement.onSessionStart(successor(raw));
   await new Promise<void>((resolve) => setTimeout(resolve, 150));
   assert.equal(success.requests.length, 1);
   success.state.registered = true;
@@ -6205,9 +6209,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
   } finally { clearInterval(poll); if (guard) clearTimeout(guard); }
   assert.deepEqual(success.requests.slice(1), [{ operation: "settle", intent }]);
   // Neither another startup nor a different publication can reuse the setup witness.
-  const startup = (fixture: typeof success) => fixture.assembly.settlement.onSessionStart({
-    cwd: "/repo", sessionManager: { getSessionId: () => "session-new" },
-  } as unknown as ExtensionContext);
+  const startup = (fixture: typeof success) => fixture.assembly.settlement.onSessionStart(successor(raw));
   startup(success);
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(success.requests.length, 2);
@@ -6232,6 +6234,11 @@ test("Follower Thread session action publishes and settles through leader-mediat
     assert.deepEqual(rejected.results, ["<b>⚠️ New session failed.</b>"]);
   }
 
+  for (const cwd of [" ", raw + "/other", canonical.toUpperCase()]) {
+    const mismatch = createHarness();
+    assert.equal(await mismatch.run(false, cwd), 0);
+    assert.deepEqual(mismatch.requests, []);
+  }
   const unregistered = createHarness({ registered: false });
   assert.equal(await unregistered.run(), 0);
   assert.deepEqual(unregistered.requests, []);

@@ -13,6 +13,7 @@ import { createTelegramControlItemBuilder, createTelegramControlQueueController,
 import { escapeHtml } from "./rendering.js";
 import { formatTelegramConnectionFailure, } from "./status.js";
 import { TelegramApiAuthorityError, } from "./telegram-api.js";
+import { normalizeTelegramWorkspacePath } from "./workspace-identity.js";
 import { acquireTelegramUpdateRouting, carryTelegramUpdateExecutionFence, getTelegramUpdateExecutionFence, getTelegramUpdateSourceJournalBinding, inspectTelegramDeferredSource, prepareTelegramDeferredQueueAdmission, reportTelegramQueueAdmission, } from "./updates.js";
 /** Exact singleton operator-private text command original eligible for a held follower plan. */
 export function isTelegramSelectedHeldOriginal(update, target, operator, name) {
@@ -3145,7 +3146,7 @@ export async function settleTelegramSessionReplacement(deps) {
             return "stale";
         if (!intent || intent.sourceSessionId === deps.sessionId)
             return "none";
-        if (intent.profileName !== deps.profileName || intent.cwd !== deps.cwd)
+        if (intent.profileName !== deps.profileName || intent.cwd !== normalizeTelegramWorkspacePath(deps.cwd))
             return "stale";
         if (now() >= intent.expiresAtMs)
             return "expired";
@@ -3262,17 +3263,18 @@ export function createTelegramSessionActionAssembly(deps) {
                 await deps.store.load();
             assertCurrent();
             const sessionId = ctx.sessionManager.getSessionId();
+            const cwd = normalizeTelegramWorkspacePath(ctx.cwd);
             const binding = typeof target.threadId === "number"
                 ? deps.store.getWorkspaceBindingByTarget(target)
                 : undefined;
-            if (typeof target.threadId === "number" &&
-                (!binding || binding.cwd !== ctx.cwd || binding.sessionId !== sessionId)) {
+            if (!cwd || (typeof target.threadId === "number" &&
+                (!binding || binding.cwd !== cwd || binding.sessionId !== sessionId))) {
                 throw new Error("Telegram session replacement binding is unavailable.");
             }
             const createdAtMs = now();
             const intent = {
                 continuity: binding ? "workspace-thread" : "classic-chat",
-                cwd: binding?.cwd ?? ctx.cwd,
+                cwd,
                 profileName: deps.getProfileName() ?? "default",
                 sourceSessionId: sessionId,
                 sourceUpdateId: updateId,
@@ -3383,7 +3385,7 @@ export function createTelegramSessionActionAssembly(deps) {
         getReplacement(ctx) {
             const id = ctx.sessionManager?.getSessionId?.();
             const intent = id && replacementSuccessors().get(id);
-            return intent && intent.cwd === ctx.cwd && intent.expiresAtMs > now() ? intent : undefined;
+            return intent && intent.cwd === normalizeTelegramWorkspacePath(ctx.cwd) && intent.expiresAtMs > now() ? intent : undefined;
         },
     };
 }

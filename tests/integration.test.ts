@@ -21708,7 +21708,7 @@ test(local === "reload" ? `Telegram /reload discovers a new companion in the sam
       assert.equal(services.resourceLoader.getExtensions().errors.length, 0);
       const created = await sdk.createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, noTools: "all" });
       return { ...created, services, diagnostics: services.diagnostics };
-    }, { cwd: dir, agentDir: dir, sessionManager: initial });
+    }, { cwd: local === "none" ? dir + "/." : dir, agentDir: dir, sessionManager: initial });
     const bind = (session: import("@earendil-works/pi-coding-agent").AgentSession) => session.bindExtensions({
       mode: "rpc", uiContext: { notify() {}, setStatus() {} } as unknown as import("@earendil-works/pi-coding-agent").ExtensionUIContext,
       commandContextActions: {
@@ -21759,6 +21759,7 @@ test(local === "reload" ? `Telegram /reload discovers a new companion in the sam
         continue;
       }
       await waitForRuntimeState(t, "SDK command outcome " + i, () => results.length > (reload ? 0 : i));
+      if (local === "none") assert.equal(published?.cwd, Threads.normalizeTelegramWorkspacePath(dir));
       assert.ok(isDeepStrictEqual(workspace().sessionReplacement, local === "interrupted" ? published : undefined));
       if (!i) assert.equal(runtime.session === original, true);
     }

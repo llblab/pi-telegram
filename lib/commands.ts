@@ -49,6 +49,7 @@ import {
 } from "./telegram-api.ts";
 import type { TelegramTarget } from "./target.ts";
 import type { TelegramSessionReplacementIntent } from "./threads.ts";
+import { normalizeTelegramWorkspacePath } from "./workspace-identity.ts";
 import {
   acquireTelegramUpdateRouting,
   carryTelegramUpdateExecutionFence,
@@ -5112,7 +5113,7 @@ export async function settleTelegramSessionReplacement(
     const intent = await deps.getIntent();
     if (deps.isCurrent?.() === false) return "stale";
     if (!intent || intent.sourceSessionId === deps.sessionId) return "none";
-    if (intent.profileName !== deps.profileName || intent.cwd !== deps.cwd)
+    if (intent.profileName !== deps.profileName || intent.cwd !== normalizeTelegramWorkspacePath(deps.cwd))
       return "stale";
     if (now() >= intent.expiresAtMs) return "expired";
     if (!deps.hasSuccessorContinuity(intent)) {
@@ -5301,20 +5302,21 @@ export function createTelegramSessionActionAssembly(
       else await deps.store.load();
       assertCurrent();
       const sessionId = ctx.sessionManager.getSessionId();
+      const cwd = normalizeTelegramWorkspacePath(ctx.cwd);
       const binding =
         typeof target.threadId === "number"
           ? deps.store.getWorkspaceBindingByTarget(target)
           : undefined;
       if (
-        typeof target.threadId === "number" &&
-        (!binding || binding.cwd !== ctx.cwd || binding.sessionId !== sessionId)
+        !cwd || (typeof target.threadId === "number" &&
+        (!binding || binding.cwd !== cwd || binding.sessionId !== sessionId))
       ) {
         throw new Error("Telegram session replacement binding is unavailable.");
       }
       const createdAtMs = now();
       const intent: TelegramSessionReplacementIntent = {
         continuity: binding ? "workspace-thread" : "classic-chat",
-        cwd: binding?.cwd ?? ctx.cwd,
+        cwd,
         profileName: deps.getProfileName() ?? "default",
         sourceSessionId: sessionId,
         sourceUpdateId: updateId,
@@ -5444,7 +5446,7 @@ export function createTelegramSessionActionAssembly(
     getReplacement(ctx) {
       const id = ctx.sessionManager?.getSessionId?.();
       const intent = id && replacementSuccessors().get(id);
-      return intent && intent.cwd === ctx.cwd && intent.expiresAtMs > now() ? intent : undefined;
+      return intent && intent.cwd === normalizeTelegramWorkspacePath(ctx.cwd) && intent.expiresAtMs > now() ? intent : undefined;
     },
   };
 }
