@@ -6117,8 +6117,8 @@ function readWorkerWorkspaceBindings(dir: string) {
   return Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default?.workspace, "default")?.workspaceBindings ?? [];
 }
 
-function readWorkerQueueOwner(dir: string, sessionId: string) {
-  const workspace = Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!;
+function readWorkerQueueOwner(dir: string, sessionId: string, profile = "default") {
+  const workspace = Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles[profile]!.workspace, profile)!;
   const binding = workspace.workspaceBindings?.find(row => row.sessionId === sessionId);
   assert.ok(binding);
   const owner = workspace.threads.find(row => isDeepStrictEqual(row.target, binding.target));
@@ -6127,12 +6127,12 @@ function readWorkerQueueOwner(dir: string, sessionId: string) {
     instanceId: owner.instanceId, profileKey: owner.profileKey };
 }
 
-function unifiedWorkerReader(dir: string, path: string, botIdentity: Journal.TelegramUpdateJournalBotIdentity) {
+function unifiedWorkerReader(dir: string, path: string, botIdentity: Journal.TelegramUpdateJournalBotIdentity, profile = "default") {
   const serialize = Journal.createTelegramJournalSourceSerialization(() =>
     Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
   return (mode?: "try") => serialize(() => {
     const result = Journal.readTelegramUpdateJournalSource({ ...Journal.telegramJournalSourceAccess(path), path,
-      profile: "default", botIdentity, version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
+      profile, botIdentity, version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
     assert.equal(result.kind, "present");
     return result.file;
   }, mode);
@@ -11871,7 +11871,7 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
 }, 30000);
 
 /** Real elected host in a different process. Only its Worker may use the shared synthetic HTTP endpoint. */
-function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-takeover" | "classic-takeover-lost-ack" | "unified" | "restore-gap") {
+function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-takeover" | "classic-takeover-lost-ack" | "unified" | "restore-gap", profile = "default") {
   const sessionId = "independent-host";
   const host = runNodeEval(`
     import assert from "node:assert/strict";
@@ -11925,7 +11925,7 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
     }
     extension(pi, ${runtimeMenuSettings.toString()}, undefined, ${mode === undefined ? "undefined" : JSON.stringify(Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION)});
     await handlers.get("session_start")({}, ctx);
-    await commands.get("telegram-connect").handler("", ctx);
+    await commands.get("telegram-connect").handler(${JSON.stringify(profile === "default" ? "" : profile)}, ctx);
     const send = text => tools.get("telegram_message").execute("check", { chat_id: 77, text });
     if (takeover) await send("incumbent-before");
     writeFileSync(join(dir, "host-ready"), String(process.pid));
@@ -11955,7 +11955,7 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
       const ready = join(dir, "host-ready");
       await Promise.race([waitForRuntimeState(t, "independent Worker host", () => fs.existsSync(ready) && fs.statSync(ready).size > 0),
         host.then(result => assert.fail(result.stderr || "Host stopped before registration"))]);
-      const owner = Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
+      const owner = Locks.parseTelegramLockEntry(readWorkerState(dir).profiles[profile]?.transport);
       assert.equal(owner?.pid, Number(fs.readFileSync(ready, "utf8")));
       assert.notEqual(owner?.pid, process.pid);
     },
@@ -20822,20 +20822,22 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
+for (const profile of ["default", "work"] as const)
 for (const mode of ["Classic", "Threaded", "peer"] as const)
-test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate Worker host (${artifact})`
+test(profile === "work" ? `Pi SDK carries only the selected named profile across /new (${artifact}/${mode})`
+  : mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate Worker host (${artifact})`
   : `Pi SDK replaces the registered Worker host on /new without changing the destination (${artifact}/${mode})`, async t => {
-  const peer = mode === "peer", threaded = mode !== "Classic";
+  const named = profile === "work", peer = mode === "peer", threaded = mode !== "Classic";
   let host: ReturnType<typeof startIndependentWorkerHost> | undefined;
   const sdk = await import("@earendil-works/pi-coding-agent");
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:sdk-new", botId = 123, chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
   const thread = threaded ? { message_thread_id: peer ? 42 : 41 } : {};
   const initial = sdk.SessionManager.create(dir, join(dir, "sessions")), sourceId = initial.getSessionId();
-  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(peer ? "independent-host" : sourceId, dir),
-    Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId }));
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(peer ? "independent-host" : sourceId, dir, profile),
+    Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId }), profile);
   const events: string[] = [], gateways: unknown[] = [], inputs: unknown[] = [], results: unknown[] = [];
-  const registrations: unknown[] = [];
+  const registrations: unknown[] = [], publications: unknown[] = [];
   let firstInstance: string | undefined;
   const { Socket } = await import("node:net"), write = Socket.prototype.write;
   t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
@@ -20854,6 +20856,10 @@ test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate
   BusFollower.setTelegramFollowerSessionHandoff(undefined);
   const restore = setTestFetch(async (input, init) => {
     const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {}, ok = createRuntimeTelegramApiResponse;
+    if (!String(input).includes("/bot" + botToken + "/")) {
+      errors.push("unexpected bot profile");
+      throw new Error("Unexpected bot profile");
+    }
     if (method === "getMe") return ok({ id: botId, is_bot: true, username: "fixture_bot", has_topics_enabled: threaded });
     if (method === "getUpdates") {
       if (body.offset === -1) return ok([]);
@@ -20885,9 +20891,11 @@ test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate
       ...(threaded ? ["editForumTopic"] : [])].includes(method)) errors.push(method);
     return ok(true);
   });
-  const workspace = () => Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!;
+  const workspace = () => Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles[profile]!.workspace, profile)!;
   try {
-    await config.write({ botToken, botId, allowedUserId: chat.id, lastUpdateId: 101 });
+    const bot = { botToken, botId, allowedUserId: chat.id, lastUpdateId: 101 };
+    const sibling = { botToken: "456:other", botId: 456, allowedUserId: 88, lastUpdateId: 901 };
+    await config.write(named ? { profiles: { default: sibling, work: bot } } : bot);
     const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
     runtime = await sdk.createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
       const modelRuntime = await sdk.ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null,
@@ -20901,6 +20909,9 @@ test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate
             pi.on("session_shutdown", event => { events.push("stop:" + birth + ":" + event.reason); });
             pi.on("session_before_switch", event => {
               if (event.reason !== "new") errors.push("unexpected switch");
+              const intent = workspace().sessionReplacement;
+              publications.push([intent?.profileName, intent?.sourceInstanceId === firstInstance,
+                intent?.sourceSessionId === sourceId, intent?.sourceUpdateId, intent?.target.chatId, intent?.target.threadId]);
               return { cancel: ++switches === 1 };
             });
             // End fresh input at the public SDK boundary, before any provider or model work.
@@ -20935,20 +20946,20 @@ test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate
     const original = runtime.session;
     await bind(original);
     if (peer) {
-      host = startIndependentWorkerHost(t, dir, artifact, 15000, "unified");
+      host = startIndependentWorkerHost(t, dir, artifact, 15000, "unified", profile);
       await host.ready();
     }
-    const hostOwner = host && readWorkerQueueOwner(dir, host.sessionId);
-    const election = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
+    const hostOwner = host && readWorkerQueueOwner(dir, host.sessionId, profile);
+    const election = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles[profile]?.transport);
     const epoch = host && election()?.leaderEpoch;
-    await original.prompt("/telegram-connect");
+    await original.prompt(named ? "/telegram-connect work" : "/telegram-connect");
     const deliver = async (update: object) => {
       await waitForRuntimeState(t, "SDK /new long poll", () => !!poll);
       const send = poll!;
       poll = undefined;
       send(createRuntimeTelegramApiResponse([update]));
     };
-    const source = threaded ? readWorkerQueueOwner(dir, sourceId) : undefined;
+    const source = threaded ? readWorkerQueueOwner(dir, sourceId, profile) : undefined;
     for (const [i, id] of [102, 104].entries()) {
       await deliver({ update_id: id, message: { ...thread, message_id: id, chat, from, text: "/new" } });
       await waitForRuntimeState(t, "SDK /new confirmation " + i, () => dialogs.length > i && !read().entries.length);
@@ -20965,12 +20976,13 @@ test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate
     assert.deepEqual(events, ["start:1:startup", "stop:1:new", "start:2:new"]);
     assert.deepEqual([births, switches, topics], [2, 2, peer ? 2 : threaded ? 1 : 0]);
     assert.deepEqual(registrations, [["follower.register", true, false, undefined],
-      [peer ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
+      [peer && !named ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
+    assert.deepEqual(publications, [103, 105].map(id => [profile, true, true, id, chat.id, thread.message_thread_id]));
     assert.deepEqual(answers, ["103", "105"]);
     assert.deepEqual(gateways, [[1, 103, 0, true], [1, 105, 0, true]]);
     assert.deepEqual(results, ["cancelled", "started"].map(result => [77, thread.message_thread_id, result]));
     if (source) {
-      const owner = readWorkerQueueOwner(dir, successor);
+      const owner = readWorkerQueueOwner(dir, successor, profile);
       assert.deepEqual([owner.target, owner.slot], [source.target, source.slot]);
       assert.notEqual(owner.instanceId, source.instanceId);
       assert.deepEqual(workspace().workspaceBindings?.map(row => row.sessionId).sort(),
@@ -20978,7 +20990,7 @@ test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate
       if (host) {
         assert.ok(epoch);
         assert.equal(election()?.leaderEpoch, epoch);
-        assert.deepEqual(readWorkerQueueOwner(dir, host.sessionId), hostOwner);
+        assert.deepEqual(readWorkerQueueOwner(dir, host.sessionId, profile), hostOwner);
       }
     } else assert.deepEqual([workspace().workspaceBindings ?? [], workspace().threads], [[], []]);
     await deliver({ update_id: 106, message: { ...thread, message_id: 106, chat, from, text: "SDK successor only" } });
@@ -20987,6 +20999,15 @@ test(mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate
       : threaded ? "[telegram|thread:A] SDK successor only" : "[telegram] SDK successor only"]]);
     const file = read();
     assert.deepEqual([file.acceptedThroughUpdateId, file.entries.length], [106, 0]);
+    if (named) {
+      assert.equal(election()?.journalPath, Paths.resolveTelegramSessionPollingJournalPath(host?.sessionId ?? sourceId, dir, profile));
+      const other = readWorkerState(dir).profiles.default;
+      assert.deepEqual([!!other?.transport, !!other?.workspace], [false, false]);
+      for (const id of [sourceId, successor, ...(host ? [host.sessionId] : [])])
+        assert.equal(fs.existsSync(Paths.resolveTelegramSessionPollingJournalPath(id, dir)), false);
+      const saved = JSON.parse(await readFile(join(dir, "telegram.json"), "utf8")).profiles.default;
+      assert.ok(Object.entries(sibling).every(([key, value]) => saved[key] === value), "default profile changed");
+    }
     assert.deepEqual(errors, []);
   } catch (error) {
     t.diagnostic(JSON.stringify({ events, gateways, answers, results, births, switches, topics, registrations, errors, phases: workerFailurePhases(dir) }));
