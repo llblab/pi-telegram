@@ -11871,7 +11871,7 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
 }, 30000);
 
 /** Real elected host in a different process. Only its Worker may use the shared synthetic HTTP endpoint. */
-function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-stall-lost-ack" | "classic-takeover" | "classic-takeover-lost-ack" | "unified" | "restore-gap", profile = "default") {
+function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-stall-lost-ack" | "classic-takeover" | "classic-takeover-lost-ack" | "unified" | "dialog-crash" | "restore-gap", profile = "default") {
   const sessionId = "independent-host";
   const host = runNodeEval(`
     import assert from "node:assert/strict";
@@ -11953,6 +11953,8 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
       }
       await delay(10);
     }
+    // Fault injection: lose the elected Worker and its Pi recipient without a shutdown hook.
+    if (${mode === "dialog-crash"}) process.exit(73);
     await handlers.get("session_shutdown")({ reason: "quit" }, ctx);
     if (classic) writeFileSync(join(dir, "host-result"), JSON.stringify({ prompts, receipts, executions }));
   `, { env: { PI_CODING_AGENT_DIR: dir }, timeoutMs, ...(mode === "restore-gap" ? { nodeArgs: ["--experimental-test-module-mocks"] } : {}) });
@@ -11969,7 +11971,7 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
     async stop() {
       await writeFile(join(dir, "stop-host"), "");
       const result = await host;
-      assert.equal(result.code, 0, result.stderr || result.stdout);
+      assert.equal(result.code, mode === "dialog-crash" ? 73 : 0, result.stderr || result.stdout);
     },
   };
 }
@@ -22195,6 +22197,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["confirmations", "routes only literal /new and /compact confirmations from an unfamiliar Thread to a busy peer"],
   ["All reactions", "applies Skip and Priority only to accepted All prompt destinations"],
   ["unknown name", "protects a lost All name dialog response across unified Worker restart"],
+  ["interrupted name", "protects a running All name claim after host death during publication"],
   ["All controls", "routes literal queue controls from All and dispatches the selected continuation before older work"],
   ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
   ["replacement", "completes routed /new once in the selected peer Thread and dispatches to its successor"],
@@ -22249,7 +22252,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
   const firstContact = scenario.startsWith("first "), firstUnfamiliar = scenario.startsWith("first unfamiliar");
   const nameDialog = scenario === "name" || scenario === "first name" ? Promise.withResolvers<void>() : undefined;
-  const lostDialog = scenario === "unknown name" ? Promise.withResolvers<void>() : undefined;
+  const interruptedName = scenario === "interrupted name";
+  const lostDialog = interruptedName || scenario === "unknown name" ? Promise.withResolvers<void>() : undefined;
+  let dialogRequest: AbortSignal | null | undefined, dialogReturns = 0, afterHostExit = false;
+  const lateMethods: string[] = [];
   const replacement = scenario === "replacement";
   const positive = replacement || scenario === "confirmed";
   const confirmations = positive || scenario === "confirmations";
@@ -22297,11 +22303,11 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   // When both recipients are children the parent can host the real Worker itself.
   const restoreModel = restoreMenu || lostDialog ? createRuntimeModel("fixture", "selected-model", true) : undefined;
   let ctx = createRuntimeExtensionContext({
-    cwd: join(dir, sameRecipient ? "host" : "selected"),
+    cwd: join(dir, sameRecipient || interruptedName ? "host" : "selected"),
     ...(restoreModel && {
       model: restoreModel,
       modelRegistry: { refresh() {}, getAvailable: () => [restoreModel], isUsingOAuth: () => false },
-      sessionManager: { getEntries: () => [] },
+      sessionManager: { getEntries: () => [], ...(interruptedName && { getSessionId: () => "independent-host" }) },
       getContextUsage: () => undefined,
     }),
   });
@@ -22313,6 +22319,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const restore = setTestFetch(async (input, init) => {
     const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {};
     const ok = createRuntimeTelegramApiResponse;
+    if (afterHostExit) lateMethods.push(String(method));
     if (method === "getMe") return ok({ id: 123, is_bot: true, username: "fixture_bot", has_topics_enabled: true });
     if (method === "getUpdates") {
       if (bootstrap) { bootstrap = false; return ok([]); }
@@ -22360,8 +22367,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         if (lostDialog && method === "sendMessage" && body.message_thread_id === 41) {
           menuTargets.push([body.chat_id, body.message_thread_id, id]);
           if (actions.includes("thread-name:cancel")) {
+            dialogRequest = init?.signal;
             await lostDialog.promise;
-            throw new Error("Lost name dialog response");
+            dialogReturns++;
+            if (!interruptedName) throw new Error("Lost name dialog response");
           }
         }
         if (menus && method !== "editMessageText" && !actions.some(action => action?.startsWith("reroutemenu:"))) {
@@ -22446,8 +22455,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       await handlers.get("session_start")!({}, ctx);
       await selected.commands.get("telegram-connect")!.handler("", ctx);
     };
-    if (menus || busy || remoteRestore || (media && !sameRecipient)) {
-      host = startIndependentWorkerHost(t, dir, artifact, 15000, scenario === "restore gap" ? "restore-gap" : "unified");
+    if (interruptedName || menus || busy || remoteRestore || (media && !sameRecipient)) {
+      host = startIndependentWorkerHost(t, dir, artifact, 15000, interruptedName ? "dialog-crash" : scenario === "restore gap" ? "restore-gap" : "unified");
       await host.ready();
     } else await connect();
     const hostSession = host?.sessionId ?? ctx.sessionManager.getSessionId();
@@ -22894,24 +22903,53 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       assert.deepEqual(held!.routingInput, { ...clock, phase: "selected" });
       assert.equal(held!.inputClaim?.phase, "running");
       assert.deepEqual(views.get(menuTargets[0]![2]), ["thread-name:cancel"]);
-      lostDialog.resolve();
-      await waitForRuntimeState(t, "terminal name evidence", () => readShared().entries[0]?.state === "failed");
-      const [failed] = readShared().entries;
-      assert.deepEqual([failed!.update, failed!.routingInput, failed!.failure?.attemptCount, failed!.terminalReason,
-        failed!.inputClaim, failed!.nextRetryAtMs], [input, held!.routingInput, 1, "name-dialog:commit-unknown", undefined, undefined]);
-      assert.ok(failed!.terminalFailureId);
-      const epoch = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport)?.leaderEpoch;
+      const transport = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
+      const epoch = () => transport()?.leaderEpoch;
       const previous = epoch();
       assert.ok(previous);
+      if (interruptedName) {
+        assert.ok(host && dialogRequest && !dialogRequest.aborted);
+        assert.equal(held!.inputClaim!.owner.processId, transport()!.pid);
+        assert.equal(dialogReturns, 0);
+        await host.stop();
+        host = undefined;
+        await waitForRuntimeState(t, "dead Worker closed the dialog socket", () => !!dialogRequest?.aborted);
+        assert.deepEqual(readShared().entries, [held]);
+        // Death during send leaves a Workspace lease as well as running custody. Neither
+        // the dead PID nor a late remote success proves the publisher settled that lease.
+        const admission = readWorkerState(dir).profiles.default!.admission as ReturnType<WorkspaceAdmission.TelegramWorkspaceAdmissionLedger["read"]>;
+        assert.ok(admission.leases.some(lease => lease.operationKind === "api.sendMessage" &&
+          lease.owner.processId === held!.inputClaim!.owner.processId));
+        const state = await readFile(Paths.resolveTelegramStatePath(dir));
+        afterHostExit = true;
+        const notices: string[] = [];
+        Object.assign(ctx.ui, { notify(message: string) { notices.push(message); } });
+        await connect();
+        assert.ok(notices.some(message => message.includes("connection failed")));
+        lostDialog.resolve();
+        await waitForRuntimeState(t, "late dialog return after host death", () => dialogReturns === 1);
+        assert.deepEqual(await readFile(Paths.resolveTelegramStatePath(dir)), state);
+        assert.deepEqual(readShared().entries, [held]);
+        assert.deepEqual([lateMethods, menuTargets.length, copies.length, prompts, titled], [[], 1, 2, [], []]);
+        return;
+      }
+      lostDialog.resolve();
+      await waitForRuntimeState(t, "terminal name evidence", () => readShared().entries[0]?.state === "failed");
+      const protectedRow = readShared().entries[0]!;
+      assert.deepEqual([protectedRow.update, protectedRow.routingInput, protectedRow.failure?.attemptCount, protectedRow.terminalReason,
+        protectedRow.inputClaim, protectedRow.nextRetryAtMs], [input, held!.routingInput, 1, "name-dialog:commit-unknown", undefined, undefined]);
+      assert.ok(protectedRow.terminalFailureId);
       await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "reload" }, ctx);
       poll = undefined;
       await handlers.get("session_start")!({ type: "session_start", reason: "reload" }, ctx);
       await waitForRuntimeState(t, "replacement Worker polling", () => !!poll && !!epoch() && epoch() !== previous);
+      assert.equal(transport()?.journalPath, pollingPath);
+      assert.deepEqual(readShared().entries, [protectedRow]);
       await deliver(addressed(4, 41, "/help"));
-      await waitForRuntimeState(t, "fresh menu beside terminal evidence", () => menuTargets.length === 2 &&
+      await waitForRuntimeState(t, "fresh menu beside protected name evidence", () => menuTargets.length === 2 &&
         readShared().acceptedThroughUpdateId === 4 && readShared().entries.length === 1);
       assert.ok(views.get(menuTargets[1]![2])?.some(data => data.startsWith("menu:")));
-      assert.deepEqual(readShared().entries, [failed]);
+      assert.deepEqual(readShared().entries, [protectedRow]);
       assert.deepEqual([copies, menuTargets.map(([chat, thread]) => [chat, thread]), prompts, titled],
         [[[1, 42], [forwardedIds[0], 41]], [[77, 41], [77, 41]], [], []]);
       return;
