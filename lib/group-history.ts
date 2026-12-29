@@ -800,13 +800,15 @@ export function registerTelegramGroupHistoryTool(
           "telegram_group_history is only available during an active Telegram group turn.",
         );
       }
+      const profileName = deps.getActiveProfileName();
+      const { chatId } = turn, threadId = turn.target?.threadId;
       const result = await deps.buffer.query({
-        profileName: deps.getActiveProfileName(),
-        chatId: turn.chatId,
-        threadId: turn.target?.threadId,
-        access: deps.getProfileAccess?.(),
-        params,
+        profileName, chatId, threadId, access: deps.getProfileAccess?.(), params,
       });
+      // A Worker reply can outlive the requesting turn even when registration is unchanged.
+      if (deps.getActiveTurn() !== turn || turn.surface !== "group" || turn.chatId !== chatId ||
+          turn.target?.threadId !== threadId || deps.getActiveProfileName() !== profileName)
+        throw new Error("Telegram group history request is no longer current.");
       return {
         content: [
           {

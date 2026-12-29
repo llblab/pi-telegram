@@ -20770,6 +20770,72 @@ test(`Worker tracks live group subscriptions while a raw host handler holds a so
   }
 }, 15000);
 
+for (const artifact of ["source", "compiled"] as const)
+test(`Worker group history filters edits, topics and revoked senders at query time (${artifact})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const bot = { botToken: "123:history", botId: 123, botUsername: "fixture_bot" }, sessionId = "history";
+  const chat = { id: -200, type: "supergroup", is_forum: true };
+  const message = (message_id: number, text: string, id = 42, message_thread_id = 8) => ({
+    message_id, text, chat, from: { id, is_bot: false }, message_thread_id, is_topic_message: true,
+  });
+  const original = message(10, "superseded"), quoted = message(11, "prior context", 43);
+  const batch = [
+    { update_id: 102, message: original },
+    { update_id: 103, message: quoted },
+    { update_id: 104, message: message(12, "other topic", 42, 9) },
+    { update_id: 105, message: message(13, "blocked", 44) },
+    { update_id: 106, edited_message: { ...original, text: "corrected", edit_date: 100 } },
+    { update_id: 107, message: { ...message(14, "response"), reply_to_message: quoted,
+      quote: { text: "prior context", position: 0, is_manual: true } } },
+    { update_id: 108, message: message(15, "@fixture_bot hello") },
+  ];
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir),
+    Journal.createTelegramUpdateJournalBotIdentity(bot));
+  const { offsets, restore } = installWorkerPeerPolling(bot.botId, { 1: Promise.resolve(createRuntimeTelegramApiResponse(batch)) }, "classic");
+  const ctx = createRuntimeExtensionContext({ sessionManager: { getSessionId: () => sessionId } });
+  const prompts: string[] = [];
+  const { pi, handlers, commands, tools } = createRuntimePiHarness({ sendUserMessage(content) {
+    prompts.push(getRuntimeHarnessMessageText(content));
+  } });
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  try {
+    await config.write({ profiles: { default: { ...bot, allowedUserId: 77, lastUpdateId: 101, access: {
+      groups: [{ chatId: chat.id, enabled: true }], allowUsers: [{ userId: 42 }], denyUsers: [{ userId: 44 }],
+    } } } });
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    await waitForRuntimeState(t, "addressed group dispatch", () => prompts.length > 0 && offsets.length === 2);
+    await handlers.get("agent_start")!({}, ctx);
+    const query = async (params = {}) => {
+      const result = await tools.get("telegram_group_history")!.execute("history", params);
+      return (result as { details: { entries: { text: string; quotedText?: string }[] } }).details.entries;
+    };
+    const entries = await query();
+    assert.deepEqual(entries.map(row => row.text), ["corrected", "prior context", "response", "@fixture_bot hello"]);
+    assert.equal(entries[2]!.quotedText, "prior context");
+    assert.deepEqual(await query({ query: "PRIOR", before_message_id: 14 }), [entries[1]]);
+    // Change the persisted policy without refreshing Pi's cached configuration.
+    const path = join(dir, "telegram.json");
+    const saved = await readFile(path, "utf8");
+    const changed = JSON.parse(saved);
+    changed.profiles.default.access.denyUsers.push({ userId: 43 });
+    await writeFile(path, JSON.stringify(changed));
+    assert.deepEqual(await query({ query: "prior" }), []);
+    await writeFile(path, saved);
+    const remaining = await query();
+    assert.deepEqual(remaining.map(row => row.text), ["corrected", "response", "@fixture_bot hello"]);
+    assert.equal(remaining[1]!.quotedText, undefined);
+    assert.deepEqual([prompts.length, offsets, read().entries], [1, [102, 109], []]);
+    assert.deepEqual(read().pollingBatch, batch.map(update => Polling.pollingDigest(update)));
+  } finally {
+    try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
+}, 15000);
+
 function workerPeerForwardPair() {
   return [102, 103].map(id => ({ update_id: id, message: { message_id: 400 + id, message_thread_id: 42,
     chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: id === 102 ? "comment" : "forwarded",
