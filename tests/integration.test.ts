@@ -20904,15 +20904,17 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 for (const artifact of ["source", "compiled"] as const)
 for (const profile of ["default", "work"] as const)
 for (const mode of ["Classic", "Threaded", "peer"] as const)
-for (const local of (mode !== "Classic" ? ["none", "withdrawn", "interrupted"] : ["none"]))
-test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a cancelled Telegram replacement (${artifact}/${mode}/${profile === "default" ? "default/" : ""}${local})`
+for (const local of (mode !== "Classic" ? ["none", "withdrawn", "interrupted", "reload"] : ["none", "reload"]))
+test(local === "reload" ? `Telegram /reload discovers a new companion in the same SDK session (${artifact}/${mode}/${profile})` : local !== "none" ? `Local SDK /new keeps the Thread without claiming a cancelled Telegram replacement (${artifact}/${mode}/${profile === "default" ? "default/" : ""}${local})`
   : profile === "work" ? `Pi SDK carries only the selected named profile across /new (${artifact}/${mode})`
   : mode === "peer" ? `Pi SDK replaces a Threaded peer on /new under a separate Worker host (${artifact})`
   : `Pi SDK replaces the registered Worker host on /new without changing the destination (${artifact}/${mode})`, async t => {
-  const named = profile === "work", peer = mode === "peer", threaded = mode !== "Classic";
+  const named = profile === "work", peer = mode === "peer", threaded = mode !== "Classic", reload = local === "reload";
   let host: ReturnType<typeof startIndependentWorkerHost> | undefined;
   const sdk = await import("@earendil-works/pi-coding-agent");
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const companion = join(dir, "extensions", "reload-fixture.ts");
+  const companionReplies: unknown[] = [];
   const botToken = "123:sdk-new", botId = 123, chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
   const thread = threaded ? { message_thread_id: peer ? 42 : 41 } : {};
   const initial = sdk.SessionManager.create(dir, join(dir, "sessions")), sourceId = initial.getSessionId();
@@ -20972,7 +20974,9 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
       const markup = body.reply_markup as import("../lib/keyboard.ts").TelegramInlineKeyboardMarkup | undefined;
       const yes = markup?.inline_keyboard.flat().find(cell => cell.callback_data?.endsWith(":yes"))?.callback_data;
       if (yes) dialogs.push({ id, yes });
-      const outcome = String(body.text).match(/New session (started|cancelled|failed)/)?.[1];
+      const outcome = String(body.text).match(/New session (started|cancelled|failed)/)?.[1] ??
+        (String(body.text).includes("Pi resources reloaded") ? "reloaded:" + births : undefined);
+      if (JSON.stringify(body).includes("companion-ready")) companionReplies.push([body.chat_id, body.message_thread_id]);
       if (outcome) results.push([body.chat_id, body.message_thread_id, outcome]);
       if (yes || outcome) {
         if (body.chat_id !== chat.id || body.message_thread_id !== thread.message_thread_id) errors.push("destination");
@@ -20994,7 +20998,7 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
         modelsStorePath: join(dir, "models-cache.json"), allowModelNetwork: false, refreshOnCreate: false });
       const services = await sdk.createAgentSessionServices({ cwd, agentDir, modelRuntime,
         settingsManager: sdk.SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
-        resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        resourceLoaderOptions: { noExtensions: !reload, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
           extensionFactories: [pi => {
             const birth = ++births;
             pi.on("session_start", event => { events.push("start:" + birth + ":" + event.reason); });
@@ -21014,7 +21018,7 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
             });
             pi.on("agent_start", () => { errors.push("unexpected inference"); });
             extension({ ...pi, sendUserMessage(content, options) {
-              if (typeof content === "string" && content.startsWith("/telegram-connect --internal new ")) {
+              if (typeof content === "string" && content.startsWith(`/telegram-connect --internal ${reload ? "reload" : "new"} `)) {
                 const file = read();
                 gateways.push([birth, file.acceptedThroughUpdateId, file.entries.length, options?.expandPromptTemplates]);
               }
@@ -21030,7 +21034,7 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
       mode: "rpc", uiContext: { notify() {}, setStatus() {} } as unknown as import("@earendil-works/pi-coding-agent").ExtensionUIContext,
       commandContextActions: {
         waitForIdle: () => session.waitForIdle(), newSession: options => runtime!.newSession(options),
-        reload: async () => assert.fail("unexpected reload"), fork: async () => assert.fail("unexpected fork"),
+        reload: async () => { assert.ok(reload); await session.reload(); }, fork: async () => assert.fail("unexpected fork"),
         navigateTree: async () => assert.fail("unexpected navigation"), switchSession: async () => assert.fail("unexpected switch"),
       },
       onError: () => { errors.push("SDK extension error"); },
@@ -21053,18 +21057,33 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
       send(createRuntimeTelegramApiResponse([update]));
     };
     const source = threaded ? readWorkerQueueOwner(dir, sourceId, profile) : undefined;
-    const commands = local === "none" ? [102, 104] : [102];
+    if (reload) {
+      // Only the second resource discovery can see this disposable companion.
+      await mkdir(join(dir, "extensions"), { recursive: true });
+      const entry = fileURLToPath(new URL("../dist/api/commands.js", import.meta.url));
+      await writeFile(companion, `import { registerTelegramCommand } from ${JSON.stringify(entry)};
+        export default function(pi) {
+          const dispose = registerTelegramCommand({name: "reload_fixture", handler: ctx => ctx.reply("companion-ready")});
+          pi.on("session_shutdown", () => { dispose(); });
+        }`, { flag: "wx" });
+    }
+    const commands = local === "none" || reload ? [102, 104] : [102];
     for (const [i, id] of commands.entries()) {
-      await deliver({ update_id: id, message: { ...thread, message_id: id, chat, from, text: "/new" } });
+      await deliver({ update_id: id, message: { ...thread, message_id: id, chat, from, text: reload ? "/reload" : "/new" } });
       await waitForRuntimeState(t, "SDK /new confirmation " + i, () => dialogs.length > i && !read().entries.length);
       const dialog = dialogs[i]!;
-      await deliver({ update_id: id + 1, callback_query: { id: String(id + 1), from, data: dialog.yes,
+      await deliver({ update_id: id + 1, callback_query: { id: String(id + 1), from, data: reload && !i ? dialog.yes.replace(/:yes$/, ":no") : dialog.yes,
         message: { ...thread, message_id: dialog.id, chat } } });
-      await waitForRuntimeState(t, "SDK /new outcome " + i, () => results.length > i);
+      if (reload && !i) {
+        await waitForRuntimeState(t, "cancelled reload", () => answers.length === 1 && !read().entries.length);
+        assert.deepEqual([births, gateways.length, results.length], [1, 0, 0]);
+        continue;
+      }
+      await waitForRuntimeState(t, "SDK command outcome " + i, () => results.length > (reload ? 0 : i));
       assert.ok(isDeepStrictEqual(workspace().sessionReplacement, local === "interrupted" ? published : undefined));
       if (!i) assert.equal(runtime.session === original, true);
     }
-    if (local !== "none") {
+    if (!reload && local !== "none") {
       // Same process, cwd and destination, but no Telegram setup witness for this independent SDK switch.
       assert.ok(published);
       assert.equal((await runtime.newSession()).cancelled, false);
@@ -21072,15 +21091,39 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
         !!workspace().workspaceBindings?.some(row => row.sessionId === runtime!.session.sessionManager.getSessionId()));
     }
     const successor = runtime.session.sessionManager.getSessionId();
-    assert.notEqual(successor, sourceId);
-    assert.equal(runtime.session === original, false);
-    assert.deepEqual(events, ["start:1:startup", "stop:1:new", "start:2:new"]);
-    assert.deepEqual([births, switches, topics], [2, 2, peer ? 2 : threaded ? 1 : 0]);
-    assert.deepEqual(registrations, [["follower.register", true, false, undefined],
-      [peer && !named && local === "none" ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
-    assert.deepEqual(publications, commands.map(id => [profile, true, true, id + 1, chat.id, thread.message_thread_id]));
-    assert.deepEqual(answers, commands.map(id => String(id + 1)));
-    assert.deepEqual(gateways, commands.map(id => [1, id + 1, 0, true]));
+    if (reload) {
+      assert.equal(successor, sourceId);
+      assert.equal(runtime.session === original, true);
+      assert.deepEqual(events, ["start:1:startup", "stop:1:reload", "start:2:reload"]);
+      assert.deepEqual([births, switches, topics], [2, 0, peer ? 2 : threaded ? 1 : 0]);
+      assert.deepEqual(gateways, [[1, 105, 0, true]]);
+      assert.deepEqual(operations, []);
+      assert.deepEqual(results, [[77, thread.message_thread_id, "reloaded:2"]]);
+      assert.deepEqual(answers, ["103", "105"]);
+      await deliver({ update_id: 106, message: { ...thread, message_id: 106, chat, from, text: "/reload_fixture" } });
+      await waitForRuntimeState(t, "newly discovered companion reply", () => companionReplies.length > 0 && !read().entries.length);
+      assert.deepEqual(companionReplies, [[77, thread.message_thread_id]]);
+      assert.deepEqual(inputs, []);
+    } else {
+      assert.notEqual(successor, sourceId);
+      assert.equal(runtime.session === original, false);
+      assert.deepEqual(events, ["start:1:startup", "stop:1:new", "start:2:new"]);
+      assert.deepEqual([births, switches, topics], [2, 2, peer ? 2 : threaded ? 1 : 0]);
+      assert.deepEqual(registrations, [["follower.register", true, false, undefined],
+        [peer && !named && local === "none" ? "follower.restoreWorkspace" : "follower.register", false, true, thread.message_thread_id]]);
+      assert.deepEqual(publications, commands.map(id => [profile, true, true, id + 1, chat.id, thread.message_thread_id]));
+      assert.deepEqual(answers, commands.map(id => String(id + 1)));
+      assert.deepEqual(gateways, commands.map(id => [1, id + 1, 0, true]));
+      await deliver({ update_id: 106, message: { ...thread, message_id: 106, chat, from, text: "SDK successor only" } });
+      await waitForRuntimeState(t, "SDK successor input", () => inputs.length > 0);
+      assert.deepEqual(inputs, [[2, successor, peer ? "[telegram|thread:B] SDK successor only"
+        : threaded ? "[telegram|thread:A] SDK successor only" : "[telegram] SDK successor only"]]);
+      const file = read();
+      assert.deepEqual([file.acceptedThroughUpdateId, file.entries.length], [106, 0]);
+      assert.deepEqual(operations, local === "none" ? ["publish", "cancel", "publish", "settle"] : ["publish", "cancel"]);
+      const outcomes = local === "none" ? ["cancelled", "started"] : [local === "interrupted" ? "failed" : "cancelled"];
+      assert.deepEqual(results, outcomes.map(result => [77, thread.message_thread_id, result]));
+    }
     if (source) {
       const owner = readWorkerQueueOwner(dir, successor, profile);
       assert.deepEqual([owner.target, owner.slot], [source.target, source.slot]);
@@ -21093,15 +21136,6 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
         assert.deepEqual(readWorkerQueueOwner(dir, host.sessionId, profile), hostOwner);
       }
     } else assert.deepEqual([workspace().workspaceBindings ?? [], workspace().threads], [[], []]);
-    await deliver({ update_id: 106, message: { ...thread, message_id: 106, chat, from, text: "SDK successor only" } });
-    await waitForRuntimeState(t, "SDK successor input", () => inputs.length > 0);
-    assert.deepEqual(inputs, [[2, successor, peer ? "[telegram|thread:B] SDK successor only"
-      : threaded ? "[telegram|thread:A] SDK successor only" : "[telegram] SDK successor only"]]);
-    const file = read();
-    assert.deepEqual([file.acceptedThroughUpdateId, file.entries.length], [106, 0]);
-    assert.deepEqual(operations, local === "none" ? ["publish", "cancel", "publish", "settle"] : ["publish", "cancel"]);
-    const outcomes = local === "none" ? ["cancelled", "started"] : [local === "interrupted" ? "failed" : "cancelled"];
-    assert.deepEqual(results, outcomes.map(result => [77, thread.message_thread_id, result]));
     assert.ok(isDeepStrictEqual(workspace().sessionReplacement, local === "interrupted" ? published : undefined));
     if (named) {
       assert.equal(election()?.journalPath, Paths.resolveTelegramSessionPollingJournalPath(host?.sessionId ?? sourceId, dir, profile));
@@ -21119,7 +21153,7 @@ test(local !== "none" ? `Local SDK /new keeps the Thread without claiming a canc
   } finally {
     try { await runtime?.dispose(); }
     finally {
-      try { await host?.stop(); }
+      try { await host?.stop(); if (reload) await rm(companion, { force: true }); }
       finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
     }
   }

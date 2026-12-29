@@ -609,6 +609,7 @@ export function createTelegramSessionGenerationFence(
 export interface TelegramBridgeSessionServiceRuntime {
   prepareStorage?: () => Promise<void>;
   connection?: TelegramConnectionLifecycle;
+  onReload?: (ctx: ExtensionContext) => void;
   settleSessionReplacement?: (ctx: ExtensionContext) => void;
   resumeGroupedInput(ctx: ExtensionContext): void;
   suspendGroupedInput(): void;
@@ -687,6 +688,7 @@ export interface TelegramBridgeSessionLifecyclePorts<
     delivery: TelegramBridgeSessionServiceRuntime["delivery"];
     polling: TelegramBridgeSessionServiceRuntime["polling"];
     connection?: TelegramBridgeSessionServiceRuntime["connection"];
+    onReload?: TelegramBridgeSessionServiceRuntime["onReload"];
     settleSessionReplacement?: TelegramBridgeSessionServiceRuntime["settleSessionReplacement"];
     inboundWorker: TelegramBridgeSessionServiceRuntime["inboundWorker"];
     capabilityMonitor: TelegramBridgeSessionServiceRuntime["capabilityMonitor"];
@@ -719,6 +721,7 @@ export function createTelegramBridgeSessionLifecycleDeps<
       delivery: ports.services.delivery,
       polling: ports.services.polling,
       connection: ports.services.connection,
+      onReload: ports.services.onReload,
       settleSessionReplacement: ports.services.settleSessionReplacement,
       inboundWorker: ports.services.inboundWorker,
       capabilityMonitor: ports.services.capabilityMonitor,
@@ -760,6 +763,7 @@ export function createTelegramBridgeSessionLifecycleAssembly<
     async onSessionStart(event, ctx) {
       const generation = deps.contextStore.getGeneration();
       const isCurrent = () => deps.contextStore.isCurrent(ctx, generation);
+      if (event.reason === "reload") deps.services.onReload?.(ctx);
       const selectCarriedProfile = deps.services.connection?.prepare(event, ctx);
       let reconnect: TelegramCarriedReconnect | undefined;
       await queueLifecycle(ctx, generation, selectCarriedProfile ? {

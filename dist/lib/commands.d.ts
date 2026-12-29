@@ -151,6 +151,7 @@ export declare const TELEGRAM_COMMAND_EMOJI: {
     readonly stop: "🟥";
     readonly name: "🏷️";
     readonly new: "🆕";
+    readonly reload: "♻️";
     readonly quit: "🚪";
     readonly allow: "✅";
     readonly revoke: "🚫";
@@ -177,6 +178,10 @@ declare const BUILTIN_COMMANDS: ({
     menuOrder: number;
 } | {
     name: "new";
+    description: string;
+    menuOrder: number;
+} | {
+    name: "reload";
     description: string;
     menuOrder: number;
 } | {
@@ -396,6 +401,7 @@ export interface TelegramCommandActionDeps<TMessage, TContext> {
     handleStop: (message: TMessage, ctx: TContext) => Promise<void>;
     handleName: (message: TMessage, ctx: TContext, name: string) => Promise<void>;
     handleNew: (message: TMessage, ctx: TContext) => Promise<void>;
+    handleReload?: (message: TMessage, ctx: TContext) => Promise<void>;
     handleQuit?: (message: TMessage, ctx: TContext) => Promise<void>;
     handleAbort: (message: TMessage, ctx: TContext) => Promise<void>;
     handleNext: (message: TMessage, ctx: TContext) => Promise<void>;
@@ -740,9 +746,11 @@ type TelegramConfirmationAcceptance = Extract<Delivery.TelegramDeliveryConfirmat
     accepted: true;
 }>;
 export declare function handleTelegramNewConfirmationCallback<TContext>(query: TelegramCompactConfirmationCallbackQuery, deps: TelegramNewConfirmationCallbackDeps<TContext>, confirmation?: TelegramConfirmationAcceptance): Promise<boolean>;
-/** Native quit publishes intent feedback but never terminates inside the inbound handler. */
+/** Instance actions publish intent feedback but never run inside the inbound handler. */
 export declare function handleTelegramQuitConfirmationCallback<TContext>(query: TelegramCompactConfirmationCallbackQuery, deps: Pick<TelegramNewConfirmationCallbackDeps<TContext>, "assertCurrent" | "answerCallbackQuery" | "editInteractiveMessage"> & {
     requestQuit?: () => void;
+    requestReload?: () => void;
+    reloadBusy?: () => boolean;
 }, confirmation?: TelegramConfirmationAcceptance): Promise<boolean>;
 export declare function handleTelegramCompactConfirmationCallback<TContext>(query: TelegramCompactConfirmationCallbackQuery, deps: TelegramCompactConfirmationCallbackDeps<TContext>, confirmation?: TelegramConfirmationAcceptance): Promise<boolean>;
 export interface TelegramNewCommandDeps extends TelegramRuntimeEventRecorderPort, TelegramSessionBusyPorts {
@@ -804,6 +812,7 @@ export declare const TELEGRAM_CONNECT_COMMAND_NAME = "telegram-connect";
 export declare const TELEGRAM_INTERNAL_COMMAND_FLAG = "--internal";
 export declare const TELEGRAM_INTERNAL_MANUAL_USE_MESSAGE = "This internal Telegram action cannot be run manually.";
 export interface TelegramSessionActionRuntimeDeps {
+    reload?: (ctx: Pi.ExtensionCommandContext, target: TelegramPendingInternalAction["target"]) => Promise<void>;
     getQuitContext?: () => Pick<Pi.ExtensionContext, "abort" | "shutdown"> | undefined;
     sendUserMessage: Pi.ExtensionAPI["sendUserMessage"];
     notifyResult: (target: {
@@ -842,6 +851,11 @@ export interface TelegramSessionReplacementSettlementDeps {
 export declare function settleTelegramSessionReplacement(deps: TelegramSessionReplacementSettlementDeps): Promise<"none" | "settled" | "expired" | "failed" | "stale">;
 export interface TelegramSessionActionAssemblyDeps {
     getSessionGeneration?: () => number;
+    reloadGuard?: Pick<TelegramSessionBusyPorts, "hasActiveTelegramTurn" | "hasDispatchPending" | "hasQueuedTelegramItems" | "isCompactionInProgress"> & {
+        getActiveToolExecutions: () => number;
+        getOperatorId: () => number | undefined;
+        getSessionId: () => string | undefined;
+    };
     getQuitContext?: TelegramSessionActionRuntimeDeps["getQuitContext"];
     sendUserMessage: Pi.ExtensionAPI["sendUserMessage"];
     store: {
@@ -893,6 +907,7 @@ export interface TelegramSessionActionAssemblyDeps {
 }
 export declare function createTelegramSessionActionAssembly(deps: TelegramSessionActionAssemblyDeps): {
     action: TelegramSessionActionRuntime;
+    onReload: (ctx: Pi.ExtensionContext) => void;
     settlement: {
         onSessionStart: (ctx: Pi.ExtensionContext) => void;
     };
@@ -902,13 +917,24 @@ interface TelegramSessionActionAuthority {
     isCurrent?: () => boolean;
     journalBindingKey?: string;
 }
+type TelegramPendingInternalAction = {
+    kind: "new" | "reload" | "quit";
+    token: string;
+    updateId: number;
+    authority?: Readonly<TelegramSessionActionAuthority>;
+    target: {
+        chatId: number;
+        threadId?: number;
+        messageId: number;
+    };
+};
 export interface TelegramSessionActionRuntime {
     handleInternalAction: (args: string, ctx: Pi.ExtensionCommandContext) => Promise<void>;
     scheduleAfterUpdate: (updateId: number, target: {
         chatId: number;
         threadId?: number;
         messageId: number;
-    }, authority?: TelegramSessionActionAuthority, operation?: "new" | "quit") => boolean;
+    }, authority?: TelegramSessionActionAuthority, operation?: TelegramPendingInternalAction["kind"]) => boolean;
     onUpdateCompleted: (updateId: number, journalBindingKey?: string) => void;
     hasPending: () => boolean;
     isQuitting: () => boolean;
@@ -919,8 +945,10 @@ export declare function createTelegramSessionActionRequests(deps: {
     getProfileName: () => string | undefined;
     getOperatorId: () => number | undefined;
     scheduleAfterUpdate: TelegramSessionActionRuntime["scheduleAfterUpdate"];
+    getRegistrationGeneration?: () => string | undefined;
 }): {
     requestNewSession(source: unknown): void;
+    requestReload(source: unknown): void;
     requestQuit(source: unknown): void;
 };
 export declare function createTelegramSessionActionRuntime(deps: TelegramSessionActionRuntimeDeps): TelegramSessionActionRuntime;

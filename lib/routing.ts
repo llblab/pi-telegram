@@ -587,6 +587,7 @@ export interface TelegramInboundRouteRuntimeDeps<
   ) => void;
   hasPendingMessages: (ctx: TContext) => boolean;
   requestNewSession?: (source: unknown) => void;
+  requestReload?: (source: unknown) => void;
   requestQuit?: (source: unknown) => void;
   confirmations?: Delivery.TelegramDeliveryConfirmationPort & Partial<Delivery.TelegramDeliveryChoicePort & Delivery.TelegramDeliveryTaskViewPort>;
   compact: (
@@ -863,7 +864,7 @@ function createTelegramRouteCallbackHandler<
         ? deps.confirmations.acceptConfirmation(query, assertExecutionCurrent)
         : Delivery.acceptTelegramConfirmationCallback(query, assertExecutionCurrent);
     const ownedConfirmation = confirmation.handled && confirmation.accepted &&
-      /^(new|compact|quit):(confirm|cancel)$/u.test(confirmation.callbackData ?? "") ? confirmation : undefined;
+      /^(new|compact|quit|reload):(confirm|cancel)$/u.test(confirmation.callbackData ?? "") ? confirmation : undefined;
     const assertCallbackCurrent = () => {
       assertExecutionCurrent();
       if (confirmation.handled && confirmation.accepted) confirmation.assertCurrent();
@@ -1232,6 +1233,11 @@ function createTelegramRouteCallbackHandler<
       answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
       editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup,
         { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+      requestReload: isOwnerTap && query.message?.chat?.type === "private" && deps.requestReload
+        ? () => deps.requestReload!(query) : undefined,
+      reloadBusy: () => !deps.isIdle(ctx) || deps.hasPendingMessages(ctx) || deps.activeTurnRuntime.has() ||
+        deps.bridgeRuntime.lifecycle.hasDispatchPending() || deps.telegramQueueStore.hasQueuedItems() ||
+        deps.bridgeRuntime.lifecycle.isCompactionInProgress(),
       requestQuit: deps.requestQuit ? () => deps.requestQuit!(query) : undefined,
     }, ownedConfirmation)) return;
     const handledByNew = await Commands.handleTelegramNewConfirmationCallback(

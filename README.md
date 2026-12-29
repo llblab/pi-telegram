@@ -176,6 +176,7 @@ Use these in the bot DM.
 | `/start` | Pair when needed and open the main operator menu |
 | `/name [Name]` | Set a manual Thread title immediately, or open rename/reset controls when Name is omitted |
 | `/new` | Start a new Pi session in the current classic chat or Thread after confirming the bridge is idle |
+| `/reload` | Reload Pi resources in the same session after confirmation, for example to activate a new companion extension. Requires an idle Pi and empty queue. Only load trusted code. |
 | `/compact` | Confirm and run session compaction when safe |
 | `/next` | Dispatch the next queued turn, aborting first if needed |
 | `/continue` | Enqueue a continuation in the Control lane, ahead of Steer, Priority, and Normal |

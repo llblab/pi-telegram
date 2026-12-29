@@ -412,6 +412,7 @@ export function createTelegramBridgeSessionLifecycleDeps(ports) {
             delivery: ports.services.delivery,
             polling: ports.services.polling,
             connection: ports.services.connection,
+            onReload: ports.services.onReload,
             settleSessionReplacement: ports.services.settleSessionReplacement,
             inboundWorker: ports.services.inboundWorker,
             capabilityMonitor: ports.services.capabilityMonitor,
@@ -442,6 +443,8 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
         async onSessionStart(event, ctx) {
             const generation = deps.contextStore.getGeneration();
             const isCurrent = () => deps.contextStore.isCurrent(ctx, generation);
+            if (event.reason === "reload")
+                deps.services.onReload?.(ctx);
             const selectCarriedProfile = deps.services.connection?.prepare(event, ctx);
             let reconnect;
             await queueLifecycle(ctx, generation, selectCarriedProfile ? {

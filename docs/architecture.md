@@ -45,6 +45,7 @@ Keep this boundary explicit:
 
 - Do not use raw TTY injection, ANSI terminal clearing, private TUI container mutation, or a shadow `pi` subprocess to simulate interactive commands.
 - Do not treat Telegram as a generic remote shell for every Pi slash command.
+- Owner-confirmed `/reload` shares the exact-source completion gateway with `/new` but never publishes a replacement intent. Recheck idle, queue, session and registration before calling the public command context’s `reload()`. Only a different bridge instance started for reload during that call can report success, after SDK completion and same-session, profile, owner and target reconnection. No cold replay or inference of individual extension health.
 - Commands that require interactive session replacement or TUI rerendering, such as a true Telegram `/new`, need a public Pi API that invokes the same runtime path as the terminal command.
 - A separate PTY supervisor or daemon could choose to own those risks, but that would be a different product mode rather than this extension's runtime contract.
 

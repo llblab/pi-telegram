@@ -143,6 +143,7 @@ export declare function createTelegramSessionGenerationFence(store: TelegramSess
 export interface TelegramBridgeSessionServiceRuntime {
     prepareStorage?: () => Promise<void>;
     connection?: TelegramConnectionLifecycle;
+    onReload?: (ctx: ExtensionContext) => void;
     settleSessionReplacement?: (ctx: ExtensionContext) => void;
     resumeGroupedInput(ctx: ExtensionContext): void;
     suspendGroupedInput(): void;
@@ -194,6 +195,7 @@ export interface TelegramBridgeSessionLifecyclePorts<TQueueItem, TModel = unknow
         delivery: TelegramBridgeSessionServiceRuntime["delivery"];
         polling: TelegramBridgeSessionServiceRuntime["polling"];
         connection?: TelegramBridgeSessionServiceRuntime["connection"];
+        onReload?: TelegramBridgeSessionServiceRuntime["onReload"];
         settleSessionReplacement?: TelegramBridgeSessionServiceRuntime["settleSessionReplacement"];
         inboundWorker: TelegramBridgeSessionServiceRuntime["inboundWorker"];
         capabilityMonitor: TelegramBridgeSessionServiceRuntime["capabilityMonitor"];

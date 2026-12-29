@@ -295,48 +295,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
         },
         captureAuthority: captureTelegramStateAuthority,
     });
-    const sessionActionAssembly = Commands.createTelegramSessionActionAssembly({
-        getSessionGeneration: telegramSessionContextStore.getGeneration,
-        getQuitContext: telegramSessionContextStore.get,
-        sendUserMessage,
-        store: threadStore,
-        getProfileName: configStore.getActiveProfileName,
-        ownsPersistence: lockRuntime.owns,
-        follower: {
-            instanceId: telegramInstanceId,
-            isRegisteredFor(target) {
-                const registered = telegramBusFollowerRegistrationState.getTarget();
-                return (telegramBusFollowerRegistrationState.isRegistered() &&
-                    registered?.chatId === target.chatId &&
-                    registered.threadId === target.threadId);
-            },
-            async requestSessionReplacement(operation, intent) {
-                const request = telegramBusFollowerRegistration.requestSessionReplacement;
-                if (!request)
-                    return false;
-                return await request(operation, intent);
-            },
-        },
-        async sendResult(target, html) {
-            const delivery = await Delivery.sendTelegramView({ text: html, parseMode: "html", replyMarkup: { inline_keyboard: [] } }, { scope: { kind: "target", target } });
-            return delivery.ok
-                ? { ok: true }
-                : {
-                    ok: false,
-                    // Runtime invalidation can follow a committed send. Only target resolution precedes issuance.
-                    retryable: delivery.reason === "target-unavailable",
-                };
-        },
-        handoffTtlMs: Threads.TELEGRAM_LEADER_SESSION_HANDOFF_TTL_MS,
-        recordRuntimeEvent,
-    });
-    const sessionActionsRuntime = sessionActionAssembly.action;
-    const sessionActionRequests = Commands.createTelegramSessionActionRequests({
-        getSessionGeneration: telegramSessionContextStore.getGeneration,
-        getProfileName: getActiveProfileKey,
-        getOperatorId: configStore.getAllowedUserId,
-        scheduleAfterUpdate: sessionActionsRuntime.scheduleAfterUpdate,
-    });
     const getCurrentLeaderEpoch = lockRuntime.getOwnedLeaderEpoch;
     const modelContextAvailabilityRuntime = Prompts.createTelegramModelContextAvailabilityRuntime({
         getActiveTools,
@@ -404,6 +362,58 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
     });
     const planGenerativeAppOutput = Outbound.createTelegramOutboundReplyPlanner(buttonActionStore, configControls.getAssistantRenderingMode, true, true);
     const telegramQueueStore = Queue.createTelegramTransportStampedQueueStore(rawTelegramQueueStore, telegramTransportStampRuntime.getStamp);
+    const sessionActionAssembly = Commands.createTelegramSessionActionAssembly({
+        getSessionGeneration: telegramSessionContextStore.getGeneration,
+        reloadGuard: {
+            getOperatorId: configStore.getAllowedUserId,
+            getSessionId() { return Pi.getExtensionContextSessionId(telegramSessionContextStore.get()); },
+            hasActiveTelegramTurn: activeTurnRuntime.has,
+            hasDispatchPending: lifecycle.hasDispatchPending,
+            hasQueuedTelegramItems: telegramQueueStore.hasQueuedItems,
+            isCompactionInProgress: lifecycle.isCompactionInProgress,
+            getActiveToolExecutions: lifecycle.getActiveToolExecutions,
+        },
+        getQuitContext: telegramSessionContextStore.get,
+        sendUserMessage,
+        store: threadStore,
+        getProfileName: configStore.getActiveProfileName,
+        ownsPersistence: lockRuntime.owns,
+        follower: {
+            instanceId: telegramInstanceId,
+            isRegisteredFor(target) {
+                const registered = telegramBusFollowerRegistrationState.getTarget();
+                return (telegramBusFollowerRegistrationState.isRegistered() &&
+                    registered?.chatId === target.chatId &&
+                    registered.threadId === target.threadId);
+            },
+            async requestSessionReplacement(operation, intent) {
+                const request = telegramBusFollowerRegistration.requestSessionReplacement;
+                if (!request)
+                    return false;
+                return await request(operation, intent);
+            },
+        },
+        async sendResult(target, html) {
+            const delivery = await Delivery.sendTelegramView({ text: html, parseMode: "html", replyMarkup: { inline_keyboard: [] } }, { scope: { kind: "target", target } });
+            return delivery.ok
+                ? { ok: true }
+                : {
+                    ok: false,
+                    // Runtime invalidation can follow a committed send. Only target resolution precedes issuance.
+                    retryable: delivery.reason === "target-unavailable",
+                };
+        },
+        handoffTtlMs: Threads.TELEGRAM_LEADER_SESSION_HANDOFF_TTL_MS,
+        recordRuntimeEvent,
+    });
+    const sessionActionsRuntime = sessionActionAssembly.action;
+    const sessionActionRequests = Commands.createTelegramSessionActionRequests({
+        getSessionGeneration: telegramSessionContextStore.getGeneration,
+        getProfileName: getActiveProfileKey,
+        getOperatorId: configStore.getAllowedUserId,
+        getRegistrationGeneration: telegramBusFollowerRegistrationState.getGeneration,
+        scheduleAfterUpdate: sessionActionsRuntime.scheduleAfterUpdate,
+    });
     const captureCleanupDrain = Lifecycle.createTelegramSessionDrainObserver({
         context: telegramSessionContextStore,
         captureAuthority() {
@@ -1391,6 +1401,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
         bridgeRuntime,
         confirmations: deliveryLifecycleRuntime,
         requestNewSession: sessionActionRequests.requestNewSession,
+        requestReload: sessionActionRequests.requestReload,
         requestQuit: sessionActionRequests.requestQuit,
         activeTurnRuntime,
         mediaGroupRuntime,
@@ -2039,6 +2050,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
             delivery: deliveryLifecycleRuntime,
             polling: lockedPollingRuntime,
             connection: connectionLifecycle,
+            onReload: sessionActionAssembly.onReload,
             settleSessionReplacement: sessionActionAssembly.settlement.onSessionStart,
             inboundWorker: {
                 beginHandoffSession: updateAdmissionRuntimeBinding.beginHandoffSession,

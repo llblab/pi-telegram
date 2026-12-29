@@ -1995,7 +1995,7 @@ test("Command helpers build command actions", () => {
     commandName: "start",
     executionMode: "immediate",
   });
-  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
+  const reserved = ["stop", "name", "new", "reload", "quit", "abort", "next", "continue", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
   assert.deepEqual(TELEGRAM_RESERVED_COMMAND_NAMES, [...reserved, "status"]);
   assert.equal(isTelegramReservedCommandName("status"), true);
   for (const name of reserved) {
@@ -6353,6 +6353,33 @@ test("Fresh new-session authority cannot be released by a stale journal's equal 
   assert.equal(dispatched.length, 1);
 });
 
+test("Reload requires the exact completed source, typed gateway and a live single-use action", async () => {
+  const commands: string[] = [], calls: number[] = [];
+  let live = true;
+  const action = createTelegramSessionActionRuntime({
+    sendUserMessage: text => { commands.push(String(text)); },
+    notifyResult: async () => assert.fail("not a new session"),
+    reload: async (_, target) => { calls.push(target.messageId); },
+  });
+  const ctx = { ui: { notify() {} } } as unknown as Parameters<typeof action.handleInternalAction>[1];
+  for (const id of [1, 2]) {
+    assert.ok(action.scheduleAfterUpdate(id, { chatId: 7, messageId: id }, { isCurrent: () => live, journalBindingKey: "a" }, "reload"));
+    action.onUpdateCompleted(id, "b");
+    await Promise.resolve();
+    assert.equal(commands.length, id - 1);
+    action.onUpdateCompleted(id, "a");
+    await Promise.resolve();
+    const args = commands.at(-1)!.split("--internal ")[1]!;
+    assert.match(args, /^reload /);
+    await action.handleInternalAction(args.replace("reload", "new"), ctx);
+    assert.ok(action.hasPending());
+    if (id === 2) live = false;
+    await action.handleInternalAction(args, ctx);
+    await action.handleInternalAction(args, ctx);
+    assert.deepEqual(calls, [1]);
+  }
+});
+
 test("Quit is reserved and immediate but absent from the bot menu and help", () => {
   assert.equal(isTelegramReservedCommandName("quit"), true);
   assert.deepEqual(buildTelegramCommandAction("quit"), { kind: "quit", executionMode: "immediate" });
@@ -6770,7 +6797,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     "⏹️ /abort — Abort Pi", "🟥 /stop — Abort Pi &amp; Clear queue", "",
     "✅ /allow — Allow user in groups and guest mode", "🚫 /block — Block user from bot access",
     "🔐 /group — Enable or disable group access", "🤖 /model — Choose model",
-    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "🚫 /revoke — Revoke user access",
+    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "♻️ /reload — Reload Pi extensions and resources", "🚫 /revoke — Revoke user access",
     "⚙️ /settings — Open settings", "🧠 /thinking — Set thinking level",
     "☑️ /unblock — Remove user from blocklist", "🚪 /quit — Quit this Pi instance",
   ].join("\n"));
@@ -6794,7 +6821,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     let menuNames: string[] = [];
     await registerTelegramBotCommands({ setMyCommands: async commands => { menuNames = commands.map(command => command.command); } });
     assert.deepEqual(names(blocks[1]!), menuNames, "The first block exactly follows native menu membership and ordering");
-    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "revoke", "settings", "thinking", "unblock", "quit"],
+    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "reload", "revoke", "settings", "thinking", "unblock", "quit"],
       "Quit closes the command block, including after unlisted companion commands");
     assert.deepEqual(names(blocks[3]!), ["fix_tests", "triage"]);
     const unknown = buildTelegramSlashCatalogueHtml({ unknownName: "nope" });
