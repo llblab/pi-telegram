@@ -22207,6 +22207,100 @@ test(variant === "acknowledged"
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
+for (const loss of [false, true])
+test(`Threaded Worker defers authenticated peer acquisition under source contention (${artifact}/${loss ? "reload" : "resume"})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const bot = { botToken: "123:peer-guard", botId: 123 };
+  const batch = Promise.withResolvers<Response>();
+  const { offsets, restore } = installWorkerPeerPolling(bot.botId, { 1: batch.promise });
+  const prompts: string[] = [];
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) { prompts.push(getRuntimeHarnessMessageText(content)); } });
+  const ctx = createRuntimeExtensionContext({ cwd: join(dir, "peer"), isIdle: () => false });
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  let host: ReturnType<typeof startIndependentWorkerHost> | undefined, stopped = false;
+  try {
+    await config.write({ ...bot, allowedUserId: 77, lastUpdateId: 101, threads: { automaticCleanup: false } });
+    host = startIndependentWorkerHost(t, dir, artifact, 15000, "unified");
+    await host.ready();
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler("", ctx);
+    const peer = readWorkerQueueOwner(dir, ctx.sessionManager.getSessionId());
+    assert.deepEqual(peer.target, { chatId: 77, threadId: 42 });
+    const election = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
+    const elected = election()!, path = elected.journalPath!, botIdentity = Journal.createTelegramUpdateJournalBotIdentity(bot);
+    const read = unifiedWorkerReader(dir, path, botIdentity);
+    const original = workerPeerForwardPair()[0]!;
+    const guard = Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir));
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite")!;
+    const blocker = new DatabaseSync(guard), exec = DatabaseSync.prototype.exec;
+    let busy = 0;
+    const proofs = observeForwardSourceProofs(Bus.parseTelegramBusEnvelope, Bus.isTelegramBusEnvelopeAuthorized,
+      () => elected.busSecret, sources => {
+        if (sources?.[0]?.updateId !== 102) return;
+        const row = read().entries[0]!;
+        assert.deepEqual([row.update, row.state, row.inputClaim], [original, "pending", undefined]);
+        assert.deepEqual(sources, [{ ...Journal.createTelegramUpdateJournalEntryDigest(row),
+          journalBindingKey: Journal.createTelegramUpdateJournalBindingKey({ path, botIdentity }) }]);
+        // Reserve the writer without blocking the SQLite mode query before BEGIN.
+        blocker.exec("PRAGMA journal_mode = MEMORY; BEGIN IMMEDIATE");
+      });
+    try {
+      // Only the receiving Pi runs in this isolate. Count native refusals, not socket arrival.
+      DatabaseSync.prototype.exec = function (sql) {
+        try { return exec.call(this, sql); }
+        catch (error) {
+          if (sql === "BEGIN EXCLUSIVE" && this.location() === guard && (error as { errcode?: number }).errcode === 5) busy++;
+          throw error;
+        }
+      };
+      batch.resolve(createRuntimeTelegramApiResponse([original]));
+      try {
+        await waitForCondition(() => busy >= 2 || proofs.failures.length > 0, 850, t.signal);
+      } catch (error) {
+        t.diagnostic(`Peer acquisition: frames=${proofs.frames.length}, busy=${busy}, errors=${proofs.failures.length}, polls=${offsets.length}`);
+        throw error;
+      }
+      assert.deepEqual(proofs.failures, []);
+      assert.equal(proofs.frames.length, 1);
+      assert.equal(Locks.tryTelegramSqliteTransaction(path + ".mutex.sqlite", () => true).acquired, true);
+      assert.equal(Locks.tryTelegramSqliteTransaction(Paths.resolveTelegramStatePath(dir) + ".mutex.sqlite", () => true).acquired, true);
+      if (loss) {
+        await handlers.get("session_shutdown")!({ reason: "reload" }, ctx);
+        stopped = true;
+      }
+    } finally { DatabaseSync.prototype.exec = exec; blocker.close(); proofs.restore(); }
+    await waitForRuntimeState(t, "original recipient disposition", () =>
+      offsets.length >= 2 && read().entries[0]?.state === (loss ? "retry-wait" : "queued"));
+    const snapshot = read(), row = snapshot.entries[0]!;
+    assert.deepEqual([snapshot.acceptedThroughUpdateId, snapshot.entries.length, row.update, row.inputClaim], [102, 1, original, undefined]);
+    assert.ok(Locks.isSameTelegramLockOwner(elected, election()));
+    assert.equal(fs.existsSync(Paths.resolveTelegramSessionJournalPath(peer.sessionId, peer.profileKey, dir)), false);
+    assert.deepEqual(prompts, []);
+    if (loss) {
+      assert.deepEqual([row.failure?.attemptCount, row.inputProvenance, row.queueOwner, row.queueReceiptId], [1, undefined, undefined, undefined]);
+    } else {
+      assert.ok(row.queueReceiptId && row.queueOwner?.acquisitionId);
+      assert.deepEqual([row.queueOwner.instanceId, row.inputProvenance?.recipientBindingKey, row.failure], [peer.instanceId, peer.profileKey, undefined]);
+      ctx.isIdle = () => true;
+      await handlers.get("agent_end")!({ messages: [] }, ctx);
+      await handlers.get("agent_settled")!({ aborted: false }, ctx);
+      await waitForRuntimeState(t, "peer dispatch after source release", () => prompts.length > 0);
+      assert.deepEqual(prompts, ["[telegram|thread:B] comment"]);
+      assert.deepEqual(read().entries, []);
+    }
+  } finally {
+    batch.resolve(createRuntimeTelegramApiResponse([]));
+    try {
+      try { if (!stopped) await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+      finally { await host?.stop(); }
+    } finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
+}, 15000);
+
+for (const artifact of ["source", "compiled"] as const)
 test(`Threaded Worker registers a Pi peer and settles its batch during a synchronous host stall (${artifact})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:stall", botId = 123, botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId });
