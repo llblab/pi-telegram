@@ -20644,12 +20644,19 @@ function createBusyWorkerPeer(t: TestContext, dir: string, artifact: "source" | 
 function installWorkerPeerPolling(botId: number, batches: Record<number, Promise<Response>> = {}, mode: "threaded" | "classic" = "threaded",
   downloads?: string[], retryBody?: () => Response | Promise<Response>) {
   const offsets: unknown[] = [], topicCalls: string[] = [], sends: string[] = [];
+  const menus: { method: string; chat: unknown; id: number; buttons: string[] }[] = [], answers: string[] = [];
+  let published = 900;
   const polls = { thread: 40, active: 0, peak: 0, closed: 0 };
   const restore = setTestFetch(async (input, init) => {
     const method = getRuntimeTelegramApiMethod(input), ok = createRuntimeTelegramApiResponse;
     if (method === "getMe") return ok({ id: botId, username: "fixture_bot", has_topics_enabled: mode === "threaded" });
     const body = parseJsonRequestBody(init);
     if (method.includes("ForumTopic") || body?.message_thread_id !== undefined) topicCalls.push(method);
+    if (method === "answerCallbackQuery") answers.push(String(body?.callback_query_id));
+    const keyboard = (body?.reply_markup as { inline_keyboard?: { callback_data?: string }[][] } | undefined)?.inline_keyboard;
+    const buttons = keyboard?.flatMap(row => row.flatMap(button => button.callback_data ?? [])) ?? [];
+    if (buttons.some(data => data.startsWith("queue:")))
+      menus.push({ method, chat: body?.chat_id, id: Number(body?.message_id ?? published + 1), buttons });
     if (downloads && method === "getFile") {
       downloads.push(String(body?.file_id));
       if (body?.file_id === "missing-current" || body?.file_id === "missing-reply")
@@ -20662,7 +20669,7 @@ function installWorkerPeerPolling(botId: number, batches: Record<number, Promise
     if (method === "sendMessage" || method === "sendRichMessage") {
       const probe = JSON.stringify(body)?.match(/(?:incumbent|challenger)-(?:before|after)/)?.[0];
       if (probe) sends.push(probe);
-      return ok({ message_id: 90 + sends.length, chat: { id: 77, type: "private" } });
+      return ok({ message_id: ++published, chat: { id: 77, type: "private" } });
     }
     if (method !== "getUpdates") return ok(true);
     offsets.push(body?.offset);
@@ -20676,7 +20683,7 @@ function installWorkerPeerPolling(botId: number, batches: Record<number, Promise
       }, { once: true }));
     } finally { polls.active--; }
   });
-  return { offsets, polls, topicCalls, sends, restore };
+  return { offsets, polls, topicCalls, sends, menus, answers, restore };
 }
 
 function workerPeerForwardPair() {
@@ -20868,8 +20875,9 @@ test(`Classic DM progresses during durable file HTTP retries (${artifact}/${outc
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const scenario of ["accepted", "lost", "quoted", "album priority", "album skip"] as const)
-test(scenario === "quoted" ? `Classic DM edits a quoted caption without retrying unavailable attachments after ACK loss (${artifact})`
+for (const scenario of ["accepted", "lost", "quoted", "menu", "album priority", "album skip"] as const)
+test(scenario === "menu" ? `Classic DM prioritizes waiting work only through the owned queue menu after ACK loss (${artifact})`
+  : scenario === "quoted" ? `Classic DM edits a quoted caption without retrying unavailable attachments after ACK loss (${artifact})`
   : scenario.startsWith("album") ? `Classic DM preserves cross-poll ${scenario} after losing the last member ACK (${artifact})`
   : `Classic DM prioritizes and edits the original queued prompt after a ${scenario} forwarding ACK (${artifact})`, async t => {
   const album = scenario.startsWith("album"), downloads: string[] = [];
@@ -20894,13 +20902,17 @@ test(scenario === "quoted" ? `Classic DM edits a quoted caption without retrying
   const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir),
     Journal.createTelegramUpdateJournalBotIdentity(bot));
   const batches = Array.from({ length: 5 }, () => Promise.withResolvers<Response>());
-  const { offsets, topicCalls, restore } = installWorkerPeerPolling(bot.botId,
+  const { offsets, topicCalls, menus, answers, restore } = installWorkerPeerPolling(bot.botId,
     Object.fromEntries(batches.map((batch, i) => [i + 1, batch.promise])), "classic", album || quoted ? downloads : undefined);
   const prompts: string[] = [];
   const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) {
     prompts.push(getRuntimeHarnessMessageText(content));
   } });
-  const ctx = createRuntimeExtensionContext({ cwd: join(dir, sessionId), isIdle: () => false, sessionManager: { getSessionId: () => sessionId } });
+  const model = createRuntimeModel("fixture", "offline");
+  const ctx = createRuntimeExtensionContext({
+    ...(scenario === "menu" && createRuntimeModelContext({ model, availableModels: [model] })),
+    cwd: join(dir, sessionId), isIdle: () => false, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
+  });
   const prior = BusFollower.getTelegramFollowerSessionHandoff();
   BusFollower.setTelegramFollowerSessionHandoff(undefined);
   let receipts = 0;
@@ -20998,22 +21010,60 @@ test(scenario === "quoted" ? `Classic DM edits a quoted caption without retrying
     assertClassicReceipt(original[0], instance, binding, first);
     assertClassicReceipt(original[1], instance, binding, second);
     assert.notEqual(original[0]!.queueReceiptId, original[1]!.queueReceiptId);
-    // An edit could establish message ownership itself. Prove the reaction first.
-    for (const [i, update] of [priority, edit].entries()) {
-      batches[i + 2]!.resolve(createRuntimeTelegramApiResponse([update]));
-      await waitForRuntimeState(t, "Classic " + (i ? "edit" : "reaction") + " settlement", () => {
+    let unowned: unknown[], expectedOffsets: number[];
+    if (scenario === "menu") {
+      const button = (index: number, data: string) => {
+        const value = menus[index]!.buttons.find(candidate => candidate === data);
+        assert.ok(value);
+        return value;
+      };
+      const tap = (update_id: number, data: string, message_id = menus[0]!.id, user = 77) => ({ update_id, callback_query: {
+        id: "tap-" + update_id, from: { ...from, id: user }, data, message: { chat, message_id, from: { id: bot.botId, is_bot: true } },
+      } });
+      batches[2]!.resolve(createRuntimeTelegramApiResponse([dm(104, "/queue")]));
+      const traceMenu = () => t.diagnostic(JSON.stringify({ offsets, views: menus.length, answers: answers.length,
+        rows: read().entries.map(row => [row.updateId, row.state, row.failure?.failureClass]), phases: workerFailurePhases(dir) }));
+      t.signal.addEventListener("abort", traceMenu, { once: true });
+      try {
+        await waitForRuntimeState(t, "Classic queue publication", () => menus.length > 0 && read().entries.length === 2);
+      } finally { t.signal.removeEventListener("abort", traceMenu); }
+      const pick = tap(105, button(0, "queue:pick:77:503"));
+      batches[3]!.resolve(createRuntimeTelegramApiResponse([pick]));
+      await waitForRuntimeState(t, "Classic queue item", () => menus.length > 1 && answers.length > 0 && read().entries.length === 2);
+      const skip = button(1, "queue:skip-set:77:503:skip");
+      const menuId = menus[0]!.id;
+      unowned = [tap(106, skip, 999), tap(107, skip, menuId, 88)];
+      batches[4]!.resolve(createRuntimeTelegramApiResponse([...unowned, tap(108, button(1, "queue:lane-set:77:503:priority"))]));
+      await waitForRuntimeState(t, "Classic queue priority settlement", () => {
         const file = read();
-        return file.acceptedThroughUpdateId === update.update_id && file.entries.length === 2;
+        return offsets.length >= 6 && file.acceptedThroughUpdateId === 108 && file.entries.length === 4 && answers.length >= 2;
       });
-      assert.deepEqual(read().entries, original);
+      assert.deepEqual(answers, ["tap-105", "tap-108"]);
+      assert.deepEqual(menus.map(menu => [menu.method, menu.chat, menu.id]), [
+        ["sendMessage", 77, menuId], ["editMessageText", 77, menuId], ["editMessageText", 77, menuId],
+      ]);
+      assert.deepEqual(read().entries.slice(0, 2), original);
+      expectedOffsets = [102, 103, 104, 105, 106, 109];
+    } else {
+      // An edit could establish message ownership itself. Prove the reaction first.
+      for (const [i, update] of [priority, edit].entries()) {
+        batches[i + 2]!.resolve(createRuntimeTelegramApiResponse([update]));
+        await waitForRuntimeState(t, "Classic " + (i ? "edit" : "reaction") + " settlement", () => {
+          const file = read();
+          return file.acceptedThroughUpdateId === update.update_id && file.entries.length === 2;
+        });
+        assert.deepEqual(read().entries, original);
+      }
+      batches[4]!.resolve(createRuntimeTelegramApiResponse([foreign, unknown]));
+      await waitForRuntimeState(t, "unowned Classic updates", () => offsets.length >= 6);
+      unowned = [foreign, unknown];
+      expectedOffsets = [102, 103, 104, 105, 106, 108];
     }
-    batches[4]!.resolve(createRuntimeTelegramApiResponse([foreign, unknown]));
-    await waitForRuntimeState(t, "unowned Classic updates", () => offsets.length >= 6);
     assert.deepEqual(prompts, []);
     ctx.isIdle = () => true;
     await finish();
-    await waitForRuntimeState(t, "revised priority prompt", () => prompts.length > 0);
-    const expected = quoted
+    await waitForRuntimeState(t, "Classic priority dispatch", () => prompts.length > 0);
+    const expected = scenario === "menu" ? "[telegram] original" : quoted
       ? "[telegram] revised\n\n[attachments]\n- current.pdf (invalid file ID)\n\n[reply]   excerpt only  \n\n[attachments]\n- previous.pdf (invalid file ID)"
       : "[telegram] revised";
     assert.deepEqual(prompts, [expected]);
@@ -21024,8 +21074,8 @@ test(scenario === "quoted" ? `Classic DM edits a quoted caption without retrying
     assert.deepEqual(prompts, [expected, "[telegram] normal"]);
     if (quoted) assert.deepEqual(downloads.sort(), ["missing-current", "missing-reply"]);
     assert.deepEqual(read().entries.map(row => [row.update, row.state, row.inputClaim]),
-      [foreign, unknown].map(update => [update, "pending", undefined]));
-    assert.deepEqual([receipts, offsets, topicCalls, readWorkerWorkspaceBindings(dir)], [1, [102, 103, 104, 105, 106, 108], [], []]);
+      unowned.map(update => [update, "pending", undefined]));
+    assert.deepEqual([receipts, offsets, topicCalls, readWorkerWorkspaceBindings(dir)], [1, expectedOffsets, [], []]);
   } finally {
     for (const batch of batches) batch.resolve(createRuntimeTelegramApiResponse([]));
     try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
