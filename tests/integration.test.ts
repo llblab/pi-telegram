@@ -20651,6 +20651,8 @@ function installWorkerPeerPolling(botId: number, batches: Record<number, Promise
     if (method.includes("ForumTopic") || body?.message_thread_id !== undefined) topicCalls.push(method);
     if (downloads && method === "getFile") {
       downloads.push(String(body?.file_id));
+      if (body?.file_id === "missing-current" || body?.file_id === "missing-reply")
+        return Response.json({ ok: false, error_code: 400, description: "Bad Request: invalid file_id" }, { status: 400 });
       return ok({ file_path: body?.file_id });
     }
     if (downloads && (method === "one.txt" || method === "two.txt")) return new Response(method);
@@ -20795,25 +20797,34 @@ test(lost ? `Classic Worker honors Skip received during a host stall despite los
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const scenario of ["accepted", "lost", "album priority", "album skip"] as const)
-test(scenario.startsWith("album") ? `Classic DM preserves cross-poll ${scenario} after losing the last member ACK (${artifact})`
+for (const scenario of ["accepted", "lost", "quoted", "album priority", "album skip"] as const)
+test(scenario === "quoted" ? `Classic DM edits a quoted caption without retrying unavailable attachments after ACK loss (${artifact})`
+  : scenario.startsWith("album") ? `Classic DM preserves cross-poll ${scenario} after losing the last member ACK (${artifact})`
   : `Classic DM prioritizes and edits the original queued prompt after a ${scenario} forwarding ACK (${artifact})`, async t => {
   const album = scenario.startsWith("album"), downloads: string[] = [];
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const bot = { botToken: "123:queue-dm", botId: 123 }, sessionId = "queue-dm";
   const chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
   const dm = (id: number, text: string) => ({ update_id: id, message: { message_id: id + 400, chat, from, text } });
-  const first = dm(102, "normal"), second = dm(103, "original");
+  const quoted = scenario === "quoted";
+  const first = dm(102, "normal"), second = quoted ? { update_id: 103, message: {
+    message_id: 503, chat, from, caption: "original",
+    document: { file_id: "missing-current", file_name: "current.pdf" },
+    reply_to_message: { message_id: 490, chat, caption: "before  excerpt only  after",
+      document: { file_id: "missing-reply", file_name: "previous.pdf" } },
+    quote: { text: "  excerpt only  ", position: 6, is_manual: true },
+  } } : dm(103, "original");
   const priority = { update_id: 104, message_reaction: { chat, user: from, message_id: second.message.message_id,
     date: Math.floor(Date.now() / 1000), old_reaction: [], new_reaction: [{ type: "emoji", emoji: "👍" }] } };
-  const edit = { update_id: 105, edited_message: { ...second.message, text: "revised", edit_date: priority.message_reaction.date } };
+  const edit = { update_id: 105, edited_message: { ...second.message, ...(quoted ? { caption: "revised" } : { text: "revised" }),
+    edit_date: priority.message_reaction.date } };
   const foreign = { update_id: 106, edited_message: { ...edit.edited_message, from: { ...from, id: 88 }, text: "foreign" } };
   const unknown = { update_id: 107, message_reaction: { ...priority.message_reaction, message_id: 999 } };
   const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir),
     Journal.createTelegramUpdateJournalBotIdentity(bot));
   const batches = Array.from({ length: 5 }, () => Promise.withResolvers<Response>());
   const { offsets, topicCalls, restore } = installWorkerPeerPolling(bot.botId,
-    Object.fromEntries(batches.map((batch, i) => [i + 1, batch.promise])), "classic", album ? downloads : undefined);
+    Object.fromEntries(batches.map((batch, i) => [i + 1, batch.promise])), "classic", album || quoted ? downloads : undefined);
   const prompts: string[] = [];
   const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) {
     prompts.push(getRuntimeHarnessMessageText(content));
@@ -20931,12 +20942,16 @@ test(scenario.startsWith("album") ? `Classic DM preserves cross-poll ${scenario}
     ctx.isIdle = () => true;
     await finish();
     await waitForRuntimeState(t, "revised priority prompt", () => prompts.length > 0);
-    assert.deepEqual(prompts, ["[telegram] revised"]);
+    const expected = quoted
+      ? "[telegram] revised\n\n[attachments]\n- current.pdf (invalid file ID)\n\n[reply]   excerpt only  \n\n[attachments]\n- previous.pdf (invalid file ID)"
+      : "[telegram] revised";
+    assert.deepEqual(prompts, [expected]);
     assert.deepEqual(read().entries[0], original[0]);
     await handlers.get("agent_start")!({}, ctx);
     await finish();
     await waitForRuntimeState(t, "original normal prompt", () => prompts.length > 1);
-    assert.deepEqual(prompts, ["[telegram] revised", "[telegram] normal"]);
+    assert.deepEqual(prompts, [expected, "[telegram] normal"]);
+    if (quoted) assert.deepEqual(downloads.sort(), ["missing-current", "missing-reply"]);
     assert.deepEqual(read().entries.map(row => [row.update, row.state, row.inputClaim]),
       [foreign, unknown].map(update => [update, "pending", undefined]));
     assert.deepEqual([receipts, offsets, topicCalls, readWorkerWorkspaceBindings(dir)], [1, [102, 103, 104, 105, 106, 108], [], []]);
