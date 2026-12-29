@@ -904,6 +904,11 @@ test("Consecutive Live Rebinds can separate a waiting receipt from its original 
     assert.equal(await move(peer, other, old, 3), undefined, "An active cleanup still reserves the old Thread");
     // The ordinary cleanup window ended without a delete, not with an uncertain or protected target.
     assert.ok(store.advanceLiveRebind(accepted, "not-issued", auth));
+    // Ending cleanup frees the store reservation, not the proof needed for an in-place chooser.
+    const inspect = (unboundThreadId: number) => store.inspectTemporaryThreadTarget({ unboundThreadId }, auth)?.kind;
+    assert.equal(inspect(53), "unbound");
+    assert.equal(inspect(old.threadId), "unknown", "Retained Live Rebind history still identifies the old Thread");
+    // The following store-level counterfactual is not an operator-reachable chooser action.
     assert.ok(await move(peer, other, old, 4));
     assert.equal(threads.getWorkspaceBindingByTarget(old)?.sessionId, peer.sessionId);
     assert.equal(threads.getWorkspaceBindingByTarget(request.target)?.sessionId, donor.sessionId);

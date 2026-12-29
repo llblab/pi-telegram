@@ -10997,7 +10997,7 @@ test("Unfamiliar Thread chooser requires an unclaimed target and its own acknowl
     const before = await readFile(path, "utf8");
     let sends = 0;
     const offer = (unboundThreadId: number, patch: object = {}, albumIds?: number[]) => ThreadReroute.publishTelegramAllInputChooser({
-      kind: albumIds ? "attachment" : "text", albumIds, unboundThreadId, store, authority: auth, phase: async run => run(auth), records: threads.list(),
+      kind: albumIds ? "attachment" : "text", albumIds, unboundThreadId, canRestore: true, store, authority: auth, phase: async run => run(auth), records: threads.list(),
       group: { journalBindingKey: startupBindingKey, updateIds: albumIds ? [123, 124] : [123] }, messageId: 60, sourceSha256: "a".repeat(64),
       record() {}, async callApi(method, body) {
         sends++;
@@ -11011,7 +11011,9 @@ test("Unfamiliar Thread chooser requires an unclaimed target and its own acknowl
     await assert.rejects(offer(53, {}, [60, 61]), /not acknowledged/, "The chooser cannot be another album member");
     for (const patch of [{ message_id: 60 }, { chat: { id: 8, type: "private" } }, { message_thread_id: 54 }, { reply_markup: {} }])
       await assert.rejects(offer(53, patch), /not acknowledged/);
-    assert.equal((await offer(53))?.chooser.threadId, 53);
+    const direct = await offer(53);
+    assert.equal(direct?.chooser.threadId, 53);
+    assert.equal(direct?.choices.initialRoot.canRestore, false, "A direct original has no confirmed All copy");
     assert.equal(sends, 6);
     assert.equal(await readFile(path, "utf8"), before, "Offering a route cannot reserve or adopt the tab");
     delete snapshot.syncObservations[0].syncStatus;
