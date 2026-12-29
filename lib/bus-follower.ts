@@ -257,7 +257,7 @@ export interface TelegramBusFollowerRegistrationRuntime<TContext> {
   setThreadDisplayMode?: (mode: TelegramThreadDisplayMode) => Promise<void>;
   /** Leader-mediated durable publication or successor claim; true only after exact commit. */
   requestSessionReplacement?: (
-    operation: "publish" | "settle",
+    operation: "publish" | "cancel" | "settle",
     intent: Threads.TelegramSessionReplacementIntent,
   ) => Promise<boolean>;
   /** True only when the leader acknowledges the current registration generation right now; never changes registration state. */
@@ -4419,7 +4419,7 @@ export function createTelegramBusFollowerRegistrationRuntime<
           kind:
             operation === "publish"
               ? "follower.publishSessionReplacement"
-              : "follower.settleSessionReplacement",
+              : operation === "cancel" ? "follower.cancelSessionReplacement" : "follower.settleSessionReplacement",
           requestId,
           auth: expectedAuthSecret,
           instanceId: deps.instanceId,

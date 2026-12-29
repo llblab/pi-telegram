@@ -147,7 +147,7 @@ export function getTelegramBusDisplayModeCapability(mode: TelegramThreadDisplayM
 export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT =
   "workspace-follower-auto-connect-v1" as const;
 export const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT =
-  "session-replacement-intent-v1" as const;
+  "session-replacement-intent-0.75.0" as const;
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
 export const TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND = "live-rebind-pre-dispatch-reader-v2" as const;
 /** Shared Workspace decoder understands non-creating, unissued cancelled-orphan intents; no execution/deletion grant. */
@@ -1051,6 +1051,7 @@ export type TelegramBusEnvelope = (
   | {
       kind:
         | "follower.publishSessionReplacement"
+        | "follower.cancelSessionReplacement"
         | "follower.settleSessionReplacement";
       requestId: string;
       instanceId: string;
@@ -1401,6 +1402,7 @@ export function parseTelegramBusEnvelope(
       break;
     }
     case "follower.publishSessionReplacement":
+    case "follower.cancelSessionReplacement":
     case "follower.settleSessionReplacement": {
       const intent = normalizeTelegramSessionReplacementIntent(value.intent);
       if (

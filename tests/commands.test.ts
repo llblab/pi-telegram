@@ -6191,8 +6191,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
   const unregistered = createHarness({ registered: false });
   assert.equal(await unregistered.run(), 0);
   assert.deepEqual(unregistered.requests, []);
-  assert.equal(unregistered.localCommits.length, 1);
-  assert.equal(unregistered.localCommits[0]!.sourceInstanceId, undefined);
+  assert.deepEqual(unregistered.localCommits, []);
   assert.deepEqual(unregistered.results, ["<b>⚠️ New session failed.</b>"]);
 });
 

@@ -5052,7 +5052,7 @@ export interface TelegramSessionActionRuntimeDeps {
     updateId: number,
     target: { chatId: number; threadId?: number; messageId: number },
     isCurrent?: () => boolean,
-  ) => Promise<void>;
+  ) => Promise<void | (() => Promise<boolean>)>;
   recordRuntimeEvent?: (category: string, error: unknown) => void;
 }
 
@@ -5165,7 +5165,7 @@ export interface TelegramSessionActionAssemblyDeps {
     instanceId: string;
     isRegisteredFor: (target: { chatId: number; threadId?: number }) => boolean;
     requestSessionReplacement: (
-      operation: "publish" | "settle",
+      operation: "publish" | "cancel" | "settle",
       intent: TelegramSessionReplacementIntent,
     ) => Promise<boolean>;
   };
@@ -5215,12 +5215,9 @@ export function createTelegramSessionActionAssembly(
     async prepareReplacement(ctx, updateId, target, isCurrent = () => true) {
       const assertCurrent = () => { if (!isCurrent()) throw new Error("Session replacement authority is unavailable."); };
       assertCurrent();
-      const follower =
-        !deps.ownsPersistence() &&
-        typeof target.threadId === "number" &&
-        deps.follower?.isRegisteredFor(target)
-          ? deps.follower
-          : undefined;
+      // Hosting the elected Worker does not make Pi the replacement writer.
+      const follower = deps.follower;
+      if (follower && !follower.isRegisteredFor(target)) throw new Error("Telegram session replacement registration is unavailable.");
       // Follower memory is not authority; reread the leader-published snapshot.
       if (follower && deps.store.refresh) await deps.store.refresh();
       else await deps.store.load();
@@ -5265,6 +5262,9 @@ export function createTelegramSessionActionAssembly(
           "Telegram session replacement intent was not persisted.",
         );
       }
+      return () => follower
+        ? follower.requestSessionReplacement("cancel", intent)
+        : deps.store.removeSessionReplacementIntent(intent, () => isCurrent() && deps.ownsPersistence());
     },
     recordRuntimeEvent: deps.recordRuntimeEvent,
   });
@@ -5279,8 +5279,8 @@ export function createTelegramSessionActionAssembly(
             return deps.store.getSessionReplacementIntent();
           },
           hasSuccessorContinuity(intent) {
-            if (intent.continuity === "classic-chat") return true;
             if (
+              intent.continuity === "workspace-thread" &&
               deps.store.getWorkspaceBindingByTarget(intent.target, sessionId)
                 ?.cwd !== intent.cwd
             )
@@ -5288,7 +5288,6 @@ export function createTelegramSessionActionAssembly(
             // A follower successor claims only after its own re-registration is live.
             return (
               intent.sourceInstanceId === undefined ||
-              deps.ownsPersistence() ||
               deps.follower?.isRegisteredFor(intent.target) === true
             );
           },
@@ -5299,10 +5298,7 @@ export function createTelegramSessionActionAssembly(
             );
           },
           async clearIntent(intent) {
-            if (
-              intent.sourceInstanceId === undefined ||
-              deps.ownsPersistence()
-            ) {
+            if (intent.sourceInstanceId === undefined) {
               return deps.store.removeSessionReplacementIntent(
                 intent,
                 deps.ownsPersistence,
@@ -5473,7 +5469,7 @@ export function createTelegramSessionActionRuntime(
       switch (action.kind) {
         case "replace-session":
           try {
-            await deps.prepareReplacement?.(
+            const cancel = await deps.prepareReplacement?.(
               ctx,
               action.updateId,
               action.target,
@@ -5481,8 +5477,11 @@ export function createTelegramSessionActionRuntime(
             );
             if (!isCurrent(action.authority?.isCurrent)) return;
             const result = await ctx.newSession();
-            if (result.cancelled && isCurrent(action.authority?.isCurrent))
-              await deps.notifyResult(action.target, "cancelled");
+            if (result.cancelled && isCurrent(action.authority?.isCurrent)) {
+              // Only explicit SDK cancellation proves the source session survived.
+              if (cancel && !(await cancel())) throw new Error("Telegram session replacement cancellation was not confirmed.");
+              if (isCurrent(action.authority?.isCurrent)) await deps.notifyResult(action.target, "cancelled");
+            }
           } catch (error) {
             reportFailure(error);
             if (isCurrent(action.authority?.isCurrent)) await deps.notifyResult(action.target, "failure");

@@ -815,7 +815,7 @@ export interface TelegramSessionActionRuntimeDeps {
         chatId: number;
         threadId?: number;
         messageId: number;
-    }, isCurrent?: () => boolean) => Promise<void>;
+    }, isCurrent?: () => boolean) => Promise<void | (() => Promise<boolean>)>;
     recordRuntimeEvent?: (category: string, error: unknown) => void;
 }
 export interface TelegramSessionReplacementSettlementDeps {
@@ -872,7 +872,7 @@ export interface TelegramSessionActionAssemblyDeps {
             chatId: number;
             threadId?: number;
         }) => boolean;
-        requestSessionReplacement: (operation: "publish" | "settle", intent: TelegramSessionReplacementIntent) => Promise<boolean>;
+        requestSessionReplacement: (operation: "publish" | "cancel" | "settle", intent: TelegramSessionReplacementIntent) => Promise<boolean>;
     };
     sendResult: (target: {
         chatId: number;

@@ -3160,7 +3160,7 @@ export function createTelegramBusFollowerRegistrationRuntime(deps) {
             const response = await sendTelegramBusOperation(expectedLeaderSocketPath, registrationTimeoutMs, {
                 kind: operation === "publish"
                     ? "follower.publishSessionReplacement"
-                    : "follower.settleSessionReplacement",
+                    : operation === "cancel" ? "follower.cancelSessionReplacement" : "follower.settleSessionReplacement",
                 requestId,
                 auth: expectedAuthSecret,
                 instanceId: deps.instanceId,

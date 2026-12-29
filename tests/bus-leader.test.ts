@@ -9940,6 +9940,7 @@ test("Leader publishes and claims follower session replacement only for exact li
       getNowMs: () => 1000,
       getCurrentLeaderEpoch: () => epoch,
       publishFollowerSessionReplacement: authority.publish,
+      cancelFollowerSessionReplacement: authority.cancel,
       settleFollowerSessionReplacement: authority.settle,
     });
     const intent = { continuity: "workspace-thread" as const, cwd: "/follower",
@@ -9948,7 +9949,7 @@ test("Leader publishes and claims follower session replacement only for exact li
       expiresAtMs: 31_000, sourceInstanceId: "follower" };
     let sequence = 0;
     const send = async (
-      kind: "follower.publishSessionReplacement" | "follower.settleSessionReplacement",
+      kind: "follower.publishSessionReplacement" | "follower.cancelSessionReplacement" | "follower.settleSessionReplacement",
       request: typeof intent | Omit<typeof intent, "sourceInstanceId">,
       registrationGeneration = "follower:1",
       instanceId = "follower",
@@ -9997,6 +9998,13 @@ test("Leader publishes and claims follower session replacement only for exact li
     assert.equal((await send("follower.publishSessionReplacement",
       { ...intent, messageId: 100 })).ok, false);
     assert.equal((await send("follower.settleSessionReplacement", intent)).ok, false);
+    assert.equal((await send("follower.cancelSessionReplacement", intent, "follower:0")).ok, false);
+    assert.equal((await send("follower.cancelSessionReplacement", { ...intent, sourceUpdateId: 42 })).ok, false);
+    assert.deepEqual(await persisted(), intent);
+    assert.equal((await send("follower.cancelSessionReplacement", intent)).ok, true);
+    assert.equal(await persisted(), undefined);
+    assert.equal((await send("follower.cancelSessionReplacement", intent)).ok, false);
+    assert.equal((await send("follower.publishSessionReplacement", intent)).ok, true);
 
     registry.register({ ...source, instanceId: "follower-next",
       previousInstanceId: "follower", sessionId: "session-new",

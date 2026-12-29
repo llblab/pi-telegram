@@ -20822,6 +20822,128 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
+test(`Classic Worker cancels and completes /new once in the same DM (${artifact})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const botToken = "123:replacement", botId = 123, chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
+  let ctx = createRuntimeExtensionContext(), poll: ((response: Response) => void) | undefined;
+  const sourceId = ctx.sessionManager.getSessionId();
+  const read = unifiedWorkerReader(dir, Paths.resolveTelegramSessionPollingJournalPath(sourceId, dir),
+    Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId }));
+  const gateway: string[] = [], atGateway: unknown[] = [], prompts: string[] = [], results: unknown[] = [], violations: string[] = [];
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) {
+    if (typeof content === "string" && content.startsWith("/telegram-connect --internal new ")) {
+      const file = read();
+      atGateway.push([file.acceptedThroughUpdateId, file.entries.length]);
+      gateway.push(content.slice("/telegram-connect ".length));
+    } else prompts.push(getRuntimeHarnessMessageText(content));
+  } });
+  const dialogs: { id: number; yes: string; no: string }[] = [], answers = new Map<string, unknown>();
+  let message = 500, id = 101;
+  const restore = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {}, ok = createRuntimeTelegramApiResponse;
+    if (method.includes("ForumTopic") || body.message_thread_id !== undefined ||
+        (body.chat_id !== undefined && body.chat_id !== chat.id)) violations.push(method);
+    if (method === "getMe") return ok({ id: botId, username: "fixture_bot", has_topics_enabled: false });
+    if (method === "getUpdates") {
+      // A replacement may resume with an offset-free long poll. It carries fresh input too.
+      if (body.offset === -1) return ok([]);
+      return new Promise<Response>((resolve, reject) => {
+        poll = resolve;
+        init?.signal?.addEventListener("abort", () => {
+          if (poll === resolve) poll = undefined;
+          reject(new DOMException("stop", "AbortError"));
+        }, { once: true });
+      });
+    }
+    if (method === "answerCallbackQuery") answers.set(String(body.callback_query_id), body.text);
+    if (method === "sendMessage" || method === "editMessageText") {
+      const mid = Number(body.message_id ?? ++message);
+      const markup = body.reply_markup as import("../lib/keyboard.ts").TelegramInlineKeyboardMarkup | undefined;
+      const data = markup?.inline_keyboard.flat().map(cell => cell.callback_data!);
+      const yes = data?.find(value => value?.startsWith("tgconfirm:") && value.endsWith(":yes"));
+      if (yes) dialogs.push({ id: mid, yes, no: data!.find(value => value?.endsWith(":no"))! });
+      const outcome = String(body.text).match(/New session (started|cancelled|failed)/)?.[1];
+      if (outcome) results.push([method, body.chat_id, outcome]);
+      return ok({ message_id: mid, chat });
+    }
+    return ok(true);
+  });
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  try {
+    await config.write({ botToken, botId, allowedUserId: 77, lastUpdateId: id });
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    await handlers.get("session_start")!({}, ctx);
+    const command = commands.get("telegram-connect")!;
+    await command.handler("", ctx);
+    const intent = () => {
+      const state = Threads.parseTelegramWorkspaceStateSection(readWorkerState(dir).profiles.default!.workspace, "default")!;
+      assert.deepEqual([state.workspaceBindings ?? [], state.threads ?? []], [[], []]);
+      return state.sessionReplacement;
+    };
+    const deliver = async (update: object) => {
+      await waitForRuntimeState(t, "Classic poll before " + id, () => !!poll);
+      const send = poll!;
+      poll = undefined;
+      send(createRuntimeTelegramApiResponse([{ update_id: id, ...update }]));
+      await waitForRuntimeState(t, "Classic settlement " + id, () => {
+        const file = read();
+        return file.acceptedThroughUpdateId === id && !file.entries.length;
+      });
+    };
+    const dm = (text: string) => deliver({ message: { message_id: ++id, chat, from, text } });
+    const tap = async (mid: number, data: string, expected?: string) => {
+      const key = String(++id);
+      await deliver({ callback_query: { id: key, from, data, message: { message_id: mid, chat } } });
+      assert.equal(answers.has(key), true);
+      assert.equal(answers.get(key), expected);
+    };
+    const published: (Threads.TelegramSessionReplacementIntent | undefined)[] = [];
+    for (const [i, outcome] of (["button", "cancelled", "started"] as const).entries()) {
+      await dm("/new");
+      await waitForRuntimeState(t, "Classic confirmation " + i, () => dialogs.length > i);
+      const dialog = dialogs[i]!;
+      await tap(dialog.id, outcome === "button" ? dialog.no : dialog.yes);
+      const sourceUpdateId = id;
+      if (i) await waitForRuntimeState(t, "Classic post-settlement gateway", () => gateway.length >= i);
+      await tap(dialog.id, dialog.yes, "Confirmation expired");
+      assert.equal(gateway.length, i);
+      if (outcome !== "button") {
+        assert.deepEqual(atGateway[i - 1], [sourceUpdateId, 0]);
+        const commandCtx = { ...ctx, async newSession() {
+          published.push(intent());
+          if (outcome === "cancelled") return { cancelled: true };
+          await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "new" }, ctx);
+          ctx = createRuntimeExtensionContext();
+          await handlers.get("session_start")!({ type: "session_start", reason: "new" }, ctx);
+          return { cancelled: false };
+        } };
+        await command.handler(gateway[i - 1]!, commandCtx);
+        await command.handler(gateway[i - 1]!, commandCtx);
+        assert.equal(published.length, i);
+        const row = published[i - 1];
+        assert.deepEqual([row?.continuity, row?.sourceSessionId, row?.sourceUpdateId, row?.target, row?.messageId, row?.slot, row?.threadName],
+          ["classic-chat", sourceId, sourceUpdateId, { chatId: 77 }, dialog.id, undefined, undefined]);
+        assert.ok(row?.sourceInstanceId);
+      }
+      await waitForRuntimeState(t, "Classic result " + outcome, () => results.length > i);
+      assert.equal(intent(), undefined);
+    }
+    assert.notEqual(ctx.sessionManager.getSessionId(), sourceId);
+    await dm("successor only");
+    await waitForRuntimeState(t, "Classic successor prompt", () => prompts.length > 0);
+    assert.deepEqual(prompts, ["[telegram] successor only"]);
+    assert.deepEqual(results, [["editMessageText", 77, "cancelled"], ["sendMessage", 77, "cancelled"], ["sendMessage", 77, "started"]]);
+    assert.deepEqual(violations, []);
+    assert.equal(intent(), undefined);
+  } finally {
+    try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
+}, 15000);
+
+for (const artifact of ["source", "compiled"] as const)
 for (const variant of ["acknowledged", "lost-ack-queued", "lost-ack-spent"] as const)
 test(variant === "acknowledged"
   ? `Classic manual takeover preserves the incumbent queue and transfers only polling authority (${artifact})`
@@ -22157,7 +22279,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
             await waitForRuntimeState(t, "successor prompt", () => prompts.length > 0);
             assert.deepEqual(readShared().entries.map(row => row.update), retained);
             assert.deepEqual(replacementResults, [["sendMessage", 77, destination, true]]);
-          } else await checkTaps("spent replacement", [confirm(replace!)], [expired]);
+          } else {
+            assert.equal(workspace().sessionReplacement, undefined);
+            await checkTaps("spent replacement", [confirm(replace!)], [expired]);
+          }
           assert.deepEqual([compactions, gateway.length, replacements], [1, 1, 1]);
           assert.deepEqual(deleted, [...roots.map(root => ["deleteMessage", 77, root]), ["deleteMessage", 77, replace!.messageId]]);
         } else {
