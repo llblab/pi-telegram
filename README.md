@@ -236,7 +236,7 @@ Queue policy:
 - One yellow terminal counter shows waiting work across all lanes, excluding current or already-dispatched work, Skip and frozen attempts.
 - Dispatched or frozen prompts are inspection-only. An uncertain Steer attempt is not automatically retried.
 - The bot cannot remove your Telegram reactions; changing a menu choice may leave the original reaction visible.
-- A `👎` reaction to your waiting standalone `/continue` cancels it immediately rather than marking it for reversible Skip. Already-running work is unaffected.
+- A `👎` reaction to your waiting standalone `/continue` cancels it immediately rather than marking it for reversible Skip. For a rerouted `/continue`, react to the copy in the destination Thread. Already-running work is unaffected.
 - The queue is session-local. Let it drain before reload or shutdown, or accept losing waiting work.
 
 See [Queue Behavior and Safety](./docs/architecture.md#priority-reactions-keep-and-skip) for reaction precedence, dispatch rules and recovery details.

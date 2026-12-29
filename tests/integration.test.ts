@@ -21787,8 +21787,26 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       await deliver(normal);
       await waitForRuntimeState(t, "older queued prompt", () => readShared().entries.some(row => row.updateId === id && row.state === "queued"));
       const older = readShared().entries[0]!;
-      const next = await route("/continue", 1, 2);
+      const cancelled = await route("/continue", 1, 2);
+      const cancelledAnchor = forwardedIds.at(-1)!;
+      const next = await route("/continue", 2, 2);
       const anchor = forwardedIds.at(-1);
+      const react = async (emoji: string, remaining: number) => {
+        await deliver({ update_id: ++id, message_reaction: {
+          chat, user: from, message_id: cancelledAnchor, date: Math.floor(Date.now() / 1000),
+          old_reaction: [], new_reaction: [{ type: "emoji", emoji }],
+        } });
+        await waitForRuntimeState(t, `destination continuation reaction ${emoji}`, () => {
+          const snapshot = readShared();
+          return snapshot.acceptedThroughUpdateId === id && snapshot.entries.length === remaining;
+        });
+      };
+      await react("👍", 3);
+      assert.deepEqual(readShared().entries, [older, cancelled, next]);
+      await react("👎", 2);
+      assert.deepEqual(readShared().entries, [older, next]);
+      await react("👎", 2);
+      assert.deepEqual(readShared().entries, [older, next]);
       await route("/next", 2, 3);
       assert.deepEqual(readShared().entries, [older, next]);
       ctx.isIdle = () => true;
