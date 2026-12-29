@@ -22194,6 +22194,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["menus", "routes literal menus from an unfamiliar Thread to the selected busy peer"],
   ["confirmations", "routes only literal /new and /compact confirmations from an unfamiliar Thread to a busy peer"],
   ["All reactions", "applies Skip and Priority only to accepted All prompt destinations"],
+  ["unknown name", "protects a lost All name dialog response across unified Worker restart"],
   ["All controls", "routes literal queue controls from All and dispatches the selected continuation before older work"],
   ["controls", "routes literal queue controls to one busy peer from an unfamiliar Thread"],
   ["replacement", "completes routed /new once in the selected peer Thread and dispatches to its successor"],
@@ -22248,6 +22249,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
   const firstContact = scenario.startsWith("first "), firstUnfamiliar = scenario.startsWith("first unfamiliar");
   const nameDialog = scenario === "name" || scenario === "first name" ? Promise.withResolvers<void>() : undefined;
+  const lostDialog = scenario === "unknown name" ? Promise.withResolvers<void>() : undefined;
   const replacement = scenario === "replacement";
   const positive = replacement || scenario === "confirmed";
   const confirmations = positive || scenario === "confirmations";
@@ -22293,7 +22295,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   let host: ReturnType<typeof startIndependentWorkerHost> | undefined;
   const { launchPeer, stopPeer } = createBusyWorkerPeer(t, dir, artifact, "album");
   // When both recipients are children the parent can host the real Worker itself.
-  const restoreModel = restoreMenu ? createRuntimeModel("fixture", "selected-model", true) : undefined;
+  const restoreModel = restoreMenu || lostDialog ? createRuntimeModel("fixture", "selected-model", true) : undefined;
   let ctx = createRuntimeExtensionContext({
     cwd: join(dir, sameRecipient ? "host" : "selected"),
     ...(restoreModel && {
@@ -22355,6 +22357,13 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       if (markup) {
         const actions = markup.inline_keyboard.flat().map(cell => cell.callback_data!);
         views.set(id, actions);
+        if (lostDialog && method === "sendMessage" && body.message_thread_id === 41) {
+          menuTargets.push([body.chat_id, body.message_thread_id, id]);
+          if (actions.includes("thread-name:cancel")) {
+            await lostDialog.promise;
+            throw new Error("Lost name dialog response");
+          }
+        }
         if (menus && method !== "editMessageText" && !actions.some(action => action?.startsWith("reroutemenu:"))) {
           menuTargets.push([body.chat_id, body.message_thread_id, id]);
           if (actions.includes("thread-name:cancel")) await nameDialog?.promise;
@@ -22406,6 +22415,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const shutdown = async () => {
     registration?.resolve();
     nameDialog?.resolve();
+    lostDialog?.resolve();
     restoreMenuGate.resolve();
     try {
       if (restoreMenuIssued > 0) await restoreMenuSettled.promise;
@@ -22431,7 +22441,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
     const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
     const { handlers } = selected;
     const connect = async () => {
-      extension(selected.pi, menus || restoreMenu ? runtimeMenuSettings : undefined, undefined,
+      extension(selected.pi, menus || restoreModel ? runtimeMenuSettings : undefined, undefined,
         Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
       await handlers.get("session_start")!({}, ctx);
       await selected.commands.get("telegram-connect")!.handler("", ctx);
@@ -22861,6 +22871,51 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const input = prompt(id, text);
       return { ...input, message: { ...input.message, message_thread_id: thread, is_topic_message: true, ...fields } };
     };
+    if (lostDialog) {
+      const input = prompt(1, "/name");
+      await deliver(input);
+      await waitForRuntimeState(t, "All name chooser", () => !!readShared().entries[0]?.routingInput?.chooser);
+      const clock = readShared().entries[0]!.routingInput!;
+      const { threadId, messageId } = clock.chooser!;
+      assert.equal(threadId, 42);
+      const tap = (id: number, data: string) => ({ update_id: id, callback_query: { id: `tap-${id}`, from, data,
+        message: { chat, message_id: messageId, message_thread_id: threadId } } });
+      const root = views.get(messageId)!;
+      assert.deepEqual(root.map(value => value.split(":")[0]), ["reroutemenu"]);
+      await deliver(tap(2, root[0]!));
+      await waitForRuntimeState(t, "name destination", () => answers.has("tap-2"));
+      const choice = views.get(messageId)!.find(value => value.startsWith("reroute:") && value.endsWith(":41"));
+      assert.ok(choice);
+      await deliver(tap(3, choice));
+      await waitForRuntimeState(t, "held recipient dialog after selection receipt", () =>
+        answers.get("tap-3") === "Sent" && menuTargets.length === 1 && readShared().entries.length === 1);
+      const [held] = readShared().entries;
+      assert.deepEqual(held!.update, input);
+      assert.deepEqual(held!.routingInput, { ...clock, phase: "selected" });
+      assert.equal(held!.inputClaim?.phase, "running");
+      assert.deepEqual(views.get(menuTargets[0]![2]), ["thread-name:cancel"]);
+      lostDialog.resolve();
+      await waitForRuntimeState(t, "terminal name evidence", () => readShared().entries[0]?.state === "failed");
+      const [failed] = readShared().entries;
+      assert.deepEqual([failed!.update, failed!.routingInput, failed!.failure?.attemptCount, failed!.terminalReason,
+        failed!.inputClaim, failed!.nextRetryAtMs], [input, held!.routingInput, 1, "name-dialog:commit-unknown", undefined, undefined]);
+      assert.ok(failed!.terminalFailureId);
+      const epoch = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport)?.leaderEpoch;
+      const previous = epoch();
+      assert.ok(previous);
+      await handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "reload" }, ctx);
+      poll = undefined;
+      await handlers.get("session_start")!({ type: "session_start", reason: "reload" }, ctx);
+      await waitForRuntimeState(t, "replacement Worker polling", () => !!poll && !!epoch() && epoch() !== previous);
+      await deliver(addressed(4, 41, "/help"));
+      await waitForRuntimeState(t, "fresh menu beside terminal evidence", () => menuTargets.length === 2 &&
+        readShared().acceptedThroughUpdateId === 4 && readShared().entries.length === 1);
+      assert.ok(views.get(menuTargets[1]![2])?.some(data => data.startsWith("menu:")));
+      assert.deepEqual(readShared().entries, [failed]);
+      assert.deepEqual([copies, menuTargets.map(([chat, thread]) => [chat, thread]), prompts, titled],
+        [[[1, 42], [forwardedIds[0], 41]], [[77, 41], [77, 41]], [], []]);
+      return;
+    }
     if (allControls || scenario === "All reactions") {
       const owner = readWorkerQueueOwner(dir, ctx.sessionManager.getSessionId());
       assert.deepEqual(owner.target, { chatId: 77, threadId: 41 });
