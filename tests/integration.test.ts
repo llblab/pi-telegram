@@ -21206,6 +21206,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["album", "routes a cross-batch All album to one busy peer"],
   ["skip album", "skips a whole rerouted All album by its last destination copy"],
   ["lost album ACK", "preserves destination reactions after a lost album ACK without repeating Forward"],
+  ["partial ACK", "refuses reaction ownership for incomplete album evidence after ACK loss"],
   ["skip unfamiliar document", "skips a rerouted document only by its destination copy"],
   ["consume first", "protects the tail after a companion consumes the first rerouted album member"],
   ["consume last", "protects the prefix after a companion consumes the last rerouted album member"],
@@ -21230,8 +21231,9 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const foreignAlbum = scenario === "album foreign", sameRecipient = scenario === "album restart";
   const restartAlbum = foreignAlbum || sameRecipient;
   const unboundMedia = scenario.includes("unfamiliar ");
-  const consumed = scenario === "consume first" ? 5 : scenario === "consume last" ? 6 : undefined;
-  const lostAlbumAck = scenario === "lost album ACK";
+  const partialAck = scenario === "partial ACK";
+  const consumed = scenario === "consume first" ? 5 : scenario === "consume last" || partialAck ? 6 : undefined;
+  const lostAlbumAck = scenario === "lost album ACK" || partialAck;
   const skipMedia = lostAlbumAck || scenario === "skip album" || scenario === "skip unfamiliar document";
   const inPlace = unboundMedia || scenario.startsWith("implicit "), media = skipMedia || inPlace || scenario === "album" || restartAlbum || !!consumed;
   const downloads: unknown[] = [], chooserAnchors: unknown[] = [];
@@ -21625,7 +21627,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         old_reaction: [], new_reaction: [{ type: "emoji", emoji }],
       } });
       const selection = [tap(8, "reroute:"), tap(9, "reroute:")];
-      let dropped = 0;
+      let dropped = 0, heldAck: import("node:net").Socket | undefined;
       if (lostAlbumAck) {
         const { Socket } = await import("node:net"), write = Socket.prototype.write;
         t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
@@ -21633,7 +21635,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
             const ack = JSON.parse(args[0]);
             if (ack.ok && ack.result?.sourceUpdateId === 5 && ack.result.deliveryId) {
               dropped++;
-              this.destroy();
+              if (partialAck) heldAck = this;
+              else this.destroy();
               return true;
             }
           }
@@ -21641,12 +21644,50 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         });
       }
       await deliver(...selection);
+      if (partialAck) {
+        try {
+          await waitForRuntimeState(t, "partial consumption before ACK loss", () =>
+            !!heldAck && intercepted.length === 2 && packet().entries.length === 1);
+          assert.equal(heldAck!.destroyed, false);
+          assertInitialAdmission(admitted);
+          assert.deepEqual(packet().entries, admitted!.entries.slice(0, 1));
+        } finally { heldAck?.destroy(); }
+      }
       if (lostAlbumAck) {
         await waitForRuntimeState(t, "lost album ACK with durable selection", () => dropped === 1 &&
           readShared().entries.some(row => row.updateId === 8 && row.state === "retry-wait"));
         const callbacks = readShared().entries.filter(row => !ids.includes(row.updateId));
         assert.deepEqual(callbacks.map(row => row.update), selection);
         protectedInputs.push(...callbacks);
+      }
+      const assertUnownedReactions = async () => {
+        const denied = forwardedIds.slice(-2).map((destination, i) => reaction(10 + i, destination, "👎"));
+        const observed: number[] = [];
+        t.after(Updates.registerTelegramUpdateHandler((_update, execution) => {
+          if (execution) observed.push(execution.updateId);
+          return "pass";
+        }));
+        await deliver(...denied, { update_id: 12, message: { ...prompt(12, "independent").message, message_thread_id: 42 } });
+        await waitForRuntimeState(t, "fresh recipient acquisition past both reactions", () => readShared().entries.some(row =>
+          row.updateId === 12 && row.state === "queued" && row.inputProvenance?.recipientBindingKey === peer.profileKey));
+        ctx.isIdle = () => true;
+        await handlers.get("agent_end")!({ messages: [] }, ctx);
+        await handlers.get("agent_settled")!({ aborted: false }, ctx);
+        await waitForRuntimeState(t, "fresh recipient dispatch", () => prompts.length > 0);
+        const snapshot = readShared();
+        assert.deepEqual(snapshot.entries.filter(row => row.updateId >= 10).map(row =>
+          [row.update, row.state, row.inputClaim, row.inputProvenance]), denied.map(update => [update, "pending", undefined, undefined]));
+        assert.deepEqual(observed, [12]);
+        assert.deepEqual(prompts, ["[telegram|thread:B] independent"]);
+        assert.deepEqual(downloads, []);
+        assert.deepEqual(copies, [[[5, 6], 43], [forwardedIds.slice(0, 2), 42]]);
+      };
+      if (partialAck) {
+        await assertUnownedReactions();
+        assert.deepEqual(packet().entries, admitted!.entries.slice(0, 1));
+        assert.deepEqual(readShared().entries.filter(row => [8, 9].includes(row.updateId)).map(row => row.update), selection);
+        assert.deepEqual([dropped, intercepted, answers.has("tap-8"), answers.has("tap-9")], [1, [5, 6], false, false]);
+        return;
       }
       if (consumed) {
         await waitForRuntimeState(t, "one consumed member and one held sibling", () =>
@@ -21708,13 +21749,9 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         assert.ok(Locks.isSameTelegramLockOwner(Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default!.transport),
           Locks.parseTelegramLockEntry(election)));
         if (foreignAlbum) {
-          await deliver({ update_id: 10, message: { ...prompt(10, "independent").message, message_thread_id: 42 } });
-          await waitForRuntimeState(t, "independent acquisition", () => readShared().entries.some(row =>
-            row.updateId === 10 && row.state === "queued" && row.inputProvenance?.recipientBindingKey === peer.profileKey));
+          await assertUnownedReactions();
           assert.deepEqual(packet().entries, accepted.entries);
           assert.equal(fs.existsSync(Paths.resolveTelegramSessionJournalPath(sessionId, peer.profileKey, dir)), false);
-          assert.deepEqual([downloads, prompts], [[], []]);
-          assert.deepEqual(copies, [[[5, 6], 43], [forwardedIds.slice(0, 2), 42]]);
           return;
         }
         await waitForRuntimeState(t, "second album handler", () => fs.existsSync(join(dir, "second-entered")));
