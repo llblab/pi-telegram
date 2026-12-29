@@ -19012,8 +19012,9 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 
 for (const artifact of ["source", "compiled"] as const)
 for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
-  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["peer", "retained status"], ["peer", "retained model"]] as const)
-test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observation after ${mode} (${artifact})` :
+  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["peer", "retained status"], ["peer", "retained model"]] as const)
+test(mode === "cancel" ? `Worker cancels only the unaccepted offer after recipient authority loss (${artifact}/${donor})` :
+  mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observation after ${mode} (${artifact})` :
   `Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${donor} to a separate Pi recipient (${artifact}${mode === "lost ACK" ? "/lost ACK" : ""})`, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pt-queue-route-")));
   try {
@@ -19048,8 +19049,9 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
       const cutoff = ${JSON.stringify(mode.startsWith("queue-") ? mode : null)};
       const observer = cutoff && role === "host" ?
         (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff, ${JSON.stringify(artifact)}) : undefined;
+      const cancel = ${mode === "cancel"};
       const loseObservation = lost && donor === "peer";
-      if ((lost || cutoff) && role === "recipient") {
+      if ((lost || cutoff || cancel) && role === "recipient") {
         const path = base + "bus-follower" + ext, follower = await import(path);
         const { sendTelegramBusLocalEnvelope } = await import(base + "bus" + ext);
         let published, acceptedId;
@@ -19057,7 +19059,28 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
           createTelegramBusHandoffSession(ports) {
             // Observe the actual publication and wake without taking a second journal loan.
             return follower.createTelegramBusHandoffSession({ ...ports,
-              staging: { ...ports.staging, accept(receipt) {
+              ...(cancel ? {
+                resolveSharedSource() {
+                  const source = ports.resolveSharedSource();
+                  return source && { ...source, acceptHandoffForSettlement(key, input, ...args) {
+                    assert.ok(ports.staging.hasStaged({ ...input, journalBindingKey: key }));
+                    let admitted = false;
+                    return source.acceptHandoffForSettlement(key, { ...input, isCurrent() {
+                      if (!input.isCurrent()) return false;
+                      // Let Workspace preflight pass, then revoke only at the journal owner swap.
+                      if (admitted) { transfer.push("refused-cas"); return false; }
+                      transfer.push("admitted");
+                      admitted = true;
+                      return true;
+                    } }, ...args);
+                  } };
+                },
+              } : {}),
+              staging: { ...ports.staging, cancel(receipt) {
+                const removed = ports.staging.cancel(receipt);
+                if (removed && !ports.staging.hasStaged(receipt)) transfer.push("unstaged");
+                return removed;
+              }, accept(receipt) {
                 const accepted = ports.staging.accept(receipt);
                 if (accepted) { published = receipt; transfer.push("published"); }
                 return accepted;
@@ -19076,6 +19099,11 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
                   envelope: { ...envelope, ...change, requestId: envelope.requestId + ":" + Object.keys(change)[0] } });
                 assert.ok(refused?.kind === "bus.ack" && !refused.ok);
                 assert.match(refused.message, "auth" in change ? /Unauthorized/ : /registration generation/);
+              }
+              if (cancel) {
+                mark("offered");
+                await until("offer-checked");
+                return receiver.handleQueueHandoff(envelope, ...args);
               }
               const result = await receiver.handleQueueHandoff(envelope, ...args);
               // Hold only the reply. The actual wake must permit submission and spending without donor removal.
@@ -19101,6 +19129,14 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
               return true;
             },
           } });
+        } } });
+      }
+      let offers = 0;
+      if (cancel && role === donor) {
+        const path = base + "bus-follower" + ext, follower = await import(path);
+        mock.module(path, { namedExports: { ...follower, createTelegramBusFollowerClientRuntime(...args) {
+          const clients = follower.createTelegramBusFollowerClientRuntime(...args);
+          return { ...clients, queueHandoff(...input) { offers++; return clients.queueHandoff(...input); } };
         } } });
       }
       if (role === donor) {
@@ -19214,7 +19250,41 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
           await handlers.get("agent_start")({}, ctx);
         }
         mark(role + "-ready");
-        if (control) {
+        const waitForRetention = async cancelled => {
+          const log = ${JSON.stringify(Paths.resolveTelegramRuntimeLogPath(dir))};
+          await until(cancelled ? "exact cancellation" : "refused donor cancellation", () => existsSync(log) && readFileSync(log, "utf8").split("\\n").some(line => {
+            try {
+              const { details } = JSON.parse(line);
+              return details?.phase === "queue-handoff-retained" && details.cancelled === cancelled &&
+                details.receiptId === originalItem.admissionReceipts[0].receiptId;
+            } catch { return false; }
+          }));
+        };
+        if (cancel) {
+          if (role === donor) {
+            await until("offered");
+            const source = sourceStore(sourcePath);
+            const [offered] = source.read().entries;
+            assert.equal(offered.updateId, 101);
+            assert.equal(offered.queueReceiptId, originalItem.admissionReceipts[0].receiptId);
+            assert.equal(offered.queueOwner.processId, process.pid);
+            assert.ok(offered.queueHandoff?.handoffId && offered.queueHandoff.recipientOwner.processId !== process.pid);
+            const { queueHandoff, ...retained } = offered;
+            mark("offer-checked");
+            await waitForRetention(true);
+            assert.deepEqual(source.read().entries, [retained]);
+            assert.equal(queue.getQueuedItems().length, 1);
+            assert.equal(queue.getQueuedItems()[0], originalItem);
+            assert.equal(projected, 1);
+            mark("cancelled");
+          } else {
+            await until("cancelled");
+            if (role === "recipient") {
+              assert.deepEqual([arrivals, drops], [1, 0]);
+              assert.deepEqual(transfer, ["admitted", "refused-cas", "unstaged", "unconfirmed"]);
+            }
+          }
+        } else if (control) {
           await until("menu-started");
           if (role === donor) {
             await until("control donor removal", () => projected === 1 && queue.getQueuedItems().length === 0);
@@ -19245,8 +19315,8 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
           }
           mark("submitted");
         }
-        if (!control) await until("submitted");
-        if (!control && role === donor) {
+        if (!control && !cancel) await until("submitted");
+        if (!control && !cancel && role === donor) {
           const assertSpent = () => assert.deepEqual(sourceStore(sourcePath).read().entries, [], "Recipient dispatch must spend the original donor receipt");
           if (lost || cutoff) {
             assertSpent();
@@ -19255,27 +19325,20 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
             await until("accepted-without-ack");
           }
           if (loseObservation || cutoff) {
-            const log = ${JSON.stringify(Paths.resolveTelegramRuntimeLogPath(dir))};
-            await until("refused donor cancellation", () => existsSync(log) && readFileSync(log, "utf8").split("\\n").some(line => {
-              try {
-                const { details } = JSON.parse(line);
-                return details?.phase === "queue-handoff-retained" && details.cancelled === false &&
-                  details.receiptId === originalItem.admissionReceipts[0].receiptId;
-              } catch { return false; }
-            }));
+            await waitForRetention(false);
             assert.equal(queue.getQueuedItems()[0], originalItem);
           } else await until("donor removal", () => projected && queue.getQueuedItems().length === 0);
           assert.equal(projected, 1);
           if (!lost && !cutoff) assertSpent();
           mark("settled");
         }
-        if (!control) await until("settled");
+        if (!control && !cancel) await until("settled");
         if (observer) assert.deepEqual([observer.read("receiverReplacements"), observer.read("authorityRefusal")], [1, 1]);
         if ((lost || cutoff) && role === "recipient") {
           assert.deepEqual([arrivals, drops], [1, 1]);
           assert.deepEqual(transfer, ["published", "wake", "spent", "recipient-ack", "observed"]);
         }
-        assert.equal(sent.length, role === "recipient" && !steer && !control ? 1 : 0);
+        assert.equal(sent.length, role === "recipient" && !steer && !control && !cancel ? 1 : 0);
         if (role === "host") {
           assert.equal(topics, donor === "host" ? 2 : 3);
           await until("recipient-done");
@@ -19283,7 +19346,7 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
           if (control) assert.equal(menus, 1);
         }
       } catch (error) {
-        if (lost || cutoff) console.error(role, { arrivals, drops, transfer, cut: observer?.read("receiverReplacements") });
+        if (lost || cutoff || cancel) console.error(role, { arrivals, drops, transfer, cut: observer?.read("receiverReplacements") });
         mark("failed"); console.error(error); throw error;
       } finally {
         const stop = handlers.get("session_shutdown")?.({}, ctx);
@@ -19293,6 +19356,11 @@ test(mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observa
           assert.equal(queue.getQueuedItems()[0], originalItem, "No usable ACK leaves the exact donor item frozen");
           assert.equal(sent.length, 0);
         } else await stop;
+        if (cancel && role === donor) {
+          assert.equal(offers, 1, "Restoring the same acquisition must not initiate another offer");
+          assert.equal(queue.getQueuedItems().length, 0);
+          assert.equal(sent.length, 0);
+        }
         if (control) assert.equal(donorExecutions, 0);
         restore(); mark(role + "-done");
       }

@@ -744,7 +744,7 @@ export interface TelegramUpdateWorkerRuntimeDeps<TContext> {
     beforeQueueReceiptPublished?: (receipt: TelegramQueueAdmissionReceiptLike, queueOwner: TelegramUpdateJournalQueueOwner, ctx: TContext, isCurrent: () => boolean) => Promise<void | readonly TelegramQueueSourceCompletion[]> | void | readonly TelegramQueueSourceCompletion[];
     /** Post-ACK hint only; it must not request Pi dispatch or inherit a Workspace admission lease. */
     onQueueReceiptCompleted?: (receipt: TelegramQueueAdmissionReceiptLike, ctx: TContext) => void;
-    onQueueReceiptCommitted?: (receipt: TelegramQueueAdmissionReceiptLike, ctx: TContext) => void;
+    onQueueReceiptCommitted?: (receipt: TelegramQueueAdmissionReceiptLike, ctx: TContext, restoredOffer?: boolean) => void;
     onUpdateCompleted?: (updateId: number, ctx: TContext, journalBindingKey?: string) => void;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
@@ -1271,7 +1271,7 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends Teleg
 }
 export interface TelegramUpdateWorkerOwnerRuntime<TContext> {
     getQueueOwnerIdentity: () => TelegramUpdateJournalQueueOwnerIdentity;
-    onQueueReceiptCommitted: (receipt: TelegramQueueAdmissionReceiptLike, ctx: TContext) => void;
+    onQueueReceiptCommitted: (receipt: TelegramQueueAdmissionReceiptLike, ctx: TContext, restoredOffer?: boolean) => void;
     onUpdateCompleted: (updateId: number, ctx: TContext, journalBindingKey?: string) => void;
 }
 export interface TelegramUpdateWorkerOwnerRuntimeDeps<TContext> {

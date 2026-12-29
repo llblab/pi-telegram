@@ -5593,11 +5593,12 @@ test("Update worker owner runtime owns process/session identity and completion h
   });
   const receipt = { receiptId: "receipt", queueKind: "prompt" as const, sourceUpdateIds: [1, 2], journalBindingKey: "source" };
   runtime.onQueueReceiptCommitted(receipt, "ctx");
+  runtime.onQueueReceiptCommitted(receipt, "ctx", true);
   runtime.onUpdateCompleted(1, "ctx", "source");
   current = false;
   runtime.onQueueReceiptCommitted(receipt, "stale");
   runtime.onUpdateCompleted(2, "stale", "other");
-  assert.deepEqual(calls, ["queued:ctx:source:1,2", "dispatch:ctx", "reconcile:ctx", "dispatch:ctx", "completed:ctx:source:1"]);
+  assert.deepEqual(calls, ["queued:ctx:source:1,2", "dispatch:ctx", "reconcile:ctx", "queued:ctx:source:1,2", "dispatch:ctx", "dispatch:ctx", "completed:ctx:source:1"]);
 });
 
 test("Admission runtime binding owns late leader and follower selection", async () => {

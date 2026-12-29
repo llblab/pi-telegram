@@ -1669,6 +1669,9 @@ export function createTelegramUpdateWorkerRuntime(deps) {
         return pending;
     };
     const committedQueueReceipts = new Map();
+    // Notification history only. An offered group still loses all local readiness and must
+    // pass normal publication checks again; restoring it must not trigger its own next offer.
+    let offeredReceipts = new Map();
     const requiredScopedQueueReceipts = new Set();
     const scopedQueueCompletionAttempts = new Map();
     const unsettledExecutions = new Set();
@@ -1912,7 +1915,8 @@ export function createTelegramUpdateWorkerRuntime(deps) {
             if (sourceCompletions)
                 requiredScopedQueueReceipts.add(receipt.receiptId);
             try {
-                deps.onQueueReceiptCommitted?.(normalizeQueueReceipt(normalized), ctx);
+                const previous = offeredReceipts.get(receipt.receiptId);
+                deps.onQueueReceiptCommitted?.(normalizeQueueReceipt(normalized), ctx, !!previous && areTelegramUpdateJournalQueueOwnersEqual(previous, queueOwner));
             }
             catch (error) {
                 recordRuntimeEvent(error, {
@@ -1992,6 +1996,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
         const availableUpdateIds = new Set();
         const queuedReceiptEntries = new Map();
         const locallyOwnedQueuedUpdateIds = new Set();
+        const offered = new Map();
         let foreignQueuedCount = 0;
         let foreignQueuedOwner;
         let oldestAdmittedAtMs;
@@ -2046,6 +2051,11 @@ export function createTelegramUpdateWorkerRuntime(deps) {
             if (entry.queueHandoff ||
                 !entry.queueOwner ||
                 !isTelegramUpdateJournalQueueOwnerProcess(entry.queueOwner, expectedOwner.queueOwnerIdentity)) {
+                if (entry.queueHandoff && entry.queueOwner) {
+                    const prior = committedQueueReceipts.get(entry.queueReceiptId)?.queueOwner ?? offeredReceipts.get(entry.queueReceiptId);
+                    if (prior && areTelegramUpdateJournalQueueOwnersEqual(prior, entry.queueOwner))
+                        offered.set(entry.queueReceiptId, prior);
+                }
                 foreignQueuedCount += 1;
                 foreignQueuedOwner ??= entry.queueOwner;
                 continue;
@@ -2105,6 +2115,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
                 committedQueueReceipts.delete(receiptId);
             }
         }
+        offeredReceipts = offered;
         state.foreignQueuedCount = foreignQueuedCount;
         if (foreignQueuedOwner)
             state.foreignQueuedOwner = foreignQueuedOwner;
@@ -3254,6 +3265,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
             claims.clear();
             deferredSources.clear();
             committedQueueReceipts.clear();
+            offeredReceipts.clear();
             blocked = false;
             pendingSignal = true;
             state.phase = "idle";
@@ -4387,6 +4399,7 @@ export function createTelegramUpdateWorkerRuntime(deps) {
             claims.clear();
             deferredSources.clear();
             committedQueueReceipts.clear();
+            offeredReceipts.clear();
             blocked = false;
             state.phase = "stopped";
             state.phaseStartedAtMs = getNowMs();
@@ -5776,12 +5789,13 @@ export function createTelegramUpdateWorkerOwnerRuntime(deps) {
                 sessionGeneration: deps.getSessionGeneration(),
             };
         },
-        onQueueReceiptCommitted(receipt, ctx) {
+        onQueueReceiptCommitted(receipt, ctx, restoredOffer) {
             if (!deps.isContextCurrent(ctx))
                 return;
             deps.afterQueueReceiptCommitted?.(receipt, ctx);
             deps.dispatchNext(ctx);
-            deps.requestQueueHandoffReconciliation(ctx);
+            if (!restoredOffer)
+                deps.requestQueueHandoffReconciliation(ctx);
         },
         onUpdateCompleted(updateId, ctx, journalBindingKey) {
             if (!deps.isContextCurrent(ctx))

@@ -2875,6 +2875,7 @@ export interface TelegramUpdateWorkerRuntimeDeps<TContext> {
   onQueueReceiptCommitted?: (
     receipt: TelegramQueueAdmissionReceiptLike,
     ctx: TContext,
+    restoredOffer?: boolean,
   ) => void;
   onUpdateCompleted?: (
     updateId: number,
@@ -3601,6 +3602,9 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
       sourceCompletions?: TelegramQueueSourceCompletion[];
     }
   >();
+  // Notification history only. An offered group still loses all local readiness and must
+  // pass normal publication checks again; restoring it must not trigger its own next offer.
+  let offeredReceipts = new Map<string, TelegramUpdateJournalQueueOwner>();
   const requiredScopedQueueReceipts = new Set<string>();
   const scopedQueueCompletionAttempts = new Map<
     string,
@@ -3960,7 +3964,9 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
       });
       if (sourceCompletions) requiredScopedQueueReceipts.add(receipt.receiptId);
       try {
-        deps.onQueueReceiptCommitted?.(normalizeQueueReceipt(normalized), ctx);
+        const previous = offeredReceipts.get(receipt.receiptId);
+        deps.onQueueReceiptCommitted?.(normalizeQueueReceipt(normalized), ctx,
+          !!previous && areTelegramUpdateJournalQueueOwnersEqual(previous, queueOwner));
       } catch (error) {
         recordRuntimeEvent(error, {
           phase: "queue-receipt-observer",
@@ -4073,6 +4079,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
       }
     >();
     const locallyOwnedQueuedUpdateIds = new Set<number>();
+    const offered = new Map<string, TelegramUpdateJournalQueueOwner>();
     let foreignQueuedCount = 0;
     let foreignQueuedOwner: TelegramUpdateJournalQueueOwner | undefined;
     let oldestAdmittedAtMs: number | undefined;
@@ -4145,6 +4152,10 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
           expectedOwner.queueOwnerIdentity,
         )
       ) {
+        if (entry.queueHandoff && entry.queueOwner) {
+          const prior = committedQueueReceipts.get(entry.queueReceiptId)?.queueOwner ?? offeredReceipts.get(entry.queueReceiptId);
+          if (prior && areTelegramUpdateJournalQueueOwnersEqual(prior, entry.queueOwner)) offered.set(entry.queueReceiptId, prior);
+        }
         foreignQueuedCount += 1;
         foreignQueuedOwner ??= entry.queueOwner;
         continue;
@@ -4222,6 +4233,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
         committedQueueReceipts.delete(receiptId);
       }
     }
+    offeredReceipts = offered;
     state.foreignQueuedCount = foreignQueuedCount;
     if (foreignQueuedOwner) state.foreignQueuedOwner = foreignQueuedOwner;
     else delete state.foreignQueuedOwner;
@@ -5728,6 +5740,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
       claims.clear();
       deferredSources.clear();
       committedQueueReceipts.clear();
+      offeredReceipts.clear();
       blocked = false;
       pendingSignal = true;
       state.phase = "idle";
@@ -7182,6 +7195,7 @@ export function createTelegramUpdateWorkerRuntime<TContext>(
       claims.clear();
       deferredSources.clear();
       committedQueueReceipts.clear();
+      offeredReceipts.clear();
       blocked = false;
       state.phase = "stopped";
       state.phaseStartedAtMs = getNowMs();
@@ -9148,6 +9162,7 @@ export interface TelegramUpdateWorkerOwnerRuntime<TContext> {
   onQueueReceiptCommitted: (
     receipt: TelegramQueueAdmissionReceiptLike,
     ctx: TContext,
+    restoredOffer?: boolean,
   ) => void;
   onUpdateCompleted: (
     updateId: number,
@@ -9187,11 +9202,11 @@ export function createTelegramUpdateWorkerOwnerRuntime<TContext>(
         sessionGeneration: deps.getSessionGeneration(),
       };
     },
-    onQueueReceiptCommitted(receipt, ctx) {
+    onQueueReceiptCommitted(receipt, ctx, restoredOffer) {
       if (!deps.isContextCurrent(ctx)) return;
       deps.afterQueueReceiptCommitted?.(receipt, ctx);
       deps.dispatchNext(ctx);
-      deps.requestQueueHandoffReconciliation(ctx);
+      if (!restoredOffer) deps.requestQueueHandoffReconciliation(ctx);
     },
     onUpdateCompleted(updateId, ctx, journalBindingKey) {
       if (!deps.isContextCurrent(ctx)) return;
