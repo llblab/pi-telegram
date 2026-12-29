@@ -19012,8 +19012,9 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 
 for (const artifact of ["source", "compiled"] as const)
 for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
-  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["peer", "retained status"], ["peer", "retained model"]] as const)
-test(mode === "cancel" ? `Worker cancels only the unaccepted offer after recipient authority loss (${artifact}/${donor})` :
+  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["peer", "retained status"], ["peer", "retained model"]] as const)
+test(mode === "successor" ? `Worker attaches fresh handoff custody after recipient reload and State contention (${artifact})` :
+  mode === "cancel" ? `Worker cancels only the unaccepted offer after recipient authority loss (${artifact}/${donor})` :
   mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observation after ${mode} (${artifact})` :
   `Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${donor} to a separate Pi recipient (${artifact}${mode === "lost ACK" ? "/lost ACK" : ""})`, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pt-queue-route-")));
@@ -19049,7 +19050,49 @@ test(mode === "cancel" ? `Worker cancels only the unaccepted offer after recipie
       const cutoff = ${JSON.stringify(mode.startsWith("queue-") ? mode : null)};
       const observer = cutoff && role === "host" ?
         (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff, ${JSON.stringify(artifact)}) : undefined;
-      const cancel = ${mode === "cancel"};
+      const cancel = ${mode === "cancel"}, successor = ${mode === "successor"};
+      const sessions = [], accepted = [];
+      let busy = 0;
+      if (successor && role === "recipient") {
+        const path = base + "bus-follower" + ext, follower = await import(path);
+        const { DatabaseSync } = await import("node:sqlite");
+        mock.module(path, { namedExports: { ...follower, createTelegramBusHandoffSession(ports) {
+          const generation = ports.getOwner().sessionGeneration;
+          sessions.push(generation);
+          return follower.createTelegramBusHandoffSession({ ...ports, resolveSharedSource() {
+            const source = ports.resolveSharedSource();
+            return source && { ...source, async acceptHandoffForSettlement(key, input, ...args) {
+              assert.ok(ports.staging.hasStaged({ ...input, journalBindingKey: key }));
+              let result;
+              if (sessions.length === 1) result = await source.acceptHandoffForSettlement(key, input, ...args);
+              else {
+                // A real competing connection blocks the successor's first admission, not its journal CAS.
+                const lock = new DatabaseSync(paths.resolveTelegramStatePath(dir) + ".mutex.sqlite");
+                const exec = DatabaseSync.prototype.exec;
+                let pending;
+                try {
+                  lock.exec("BEGIN IMMEDIATE");
+                  DatabaseSync.prototype.exec = function (sql) {
+                    try { return exec.call(this, sql); }
+                    catch (error) {
+                      if (sql === "BEGIN EXCLUSIVE" && error.errcode === 5) busy++;
+                      throw error;
+                    }
+                  };
+                  pending = source.acceptHandoffForSettlement(key, input, ...args);
+                } finally {
+                  DatabaseSync.prototype.exec = exec;
+                  lock.close();
+                }
+                result = await pending;
+              }
+              const owner = result.accepted.queueOwner;
+              accepted.push([generation, owner.sessionGeneration, input.sourceUpdateIds, !!owner.handoffId]);
+              return result;
+            } };
+          } });
+        } } });
+      }
       const loseObservation = lost && donor === "peer";
       if ((lost || cutoff || cancel) && role === "recipient") {
         const path = base + "bus-follower" + ext, follower = await import(path);
@@ -19205,7 +19248,7 @@ test(mode === "cancel" ? `Worker cancels only the unaccepted offer after recipie
             profile: "default", version: journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
             botIdentity: journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:queue-transfer", botId: 123 }) });
           assert.equal(source.kind, "present");
-          assert.equal(source.file.acceptedThroughUpdateId, 101);
+          assert.equal(source.file.acceptedThroughUpdateId, successor && existsSync(join(dir, "successor-ready")) ? 102 : 101);
           return source.file;
         }) };
       };
@@ -19228,6 +19271,12 @@ test(mode === "cancel" ? `Worker cancels only the unaccepted offer after recipie
           return ok({ message_id: 100 + topics });
         }
         if (method !== "getUpdates") return ok(true);
+        if (successor && issued === true) {
+          await until("successor-ready");
+          issued = "second";
+          return ok([{ update_id: 102, message: { message_id: 502, chat: { id: 7, type: "private" },
+            message_thread_id: 41, from: { id: 7, is_bot: false }, text: "transfer-successor" } }]);
+        }
         if (issued) return new Promise((_, reject) => {
           const abort = () => reject(new DOMException("stop", "AbortError"));
           if (init.signal.aborted) abort(); else init.signal.addEventListener("abort", abort, { once: true });
@@ -19333,12 +19382,34 @@ test(mode === "cancel" ? `Worker cancels only the unaccepted offer after recipie
           mark("settled");
         }
         if (!control && !cancel) await until("settled");
+        if (successor) {
+          if (role === "recipient") {
+            assert.equal(sessions.length, 1);
+            await handlers.get("session_shutdown")({ reason: "reload" }, ctx);
+            status = "";
+            await handlers.get("session_start")({ reason: "reload" }, ctx);
+            await until("successor registration", () => status.endsWith("follower"));
+            mark("successor-ready");
+            await until("successor dispatch", () => sent.length === 2);
+            assert.match(JSON.stringify(sent[1]), /transfer-successor/);
+            assert.ok(sessions.length === 2 && sessions[1] > sessions[0]);
+            assert.deepEqual(accepted, sessions.map((generation, i) => [generation, generation, [101 + i], true]));
+            assert.equal(busy, 1);
+            mark("successor-submitted");
+          } else {
+            await until("successor-submitted");
+            await until("second donor removal", () => projected === 2 && queue.getQueuedItems().length === 0);
+            assert.deepEqual(sourceStore(sourcePath).read().entries, []);
+            mark("successor-settled");
+          }
+          await until("successor-settled");
+        }
         if (observer) assert.deepEqual([observer.read("receiverReplacements"), observer.read("authorityRefusal")], [1, 1]);
         if ((lost || cutoff) && role === "recipient") {
           assert.deepEqual([arrivals, drops], [1, 1]);
           assert.deepEqual(transfer, ["published", "wake", "spent", "recipient-ack", "observed"]);
         }
-        assert.equal(sent.length, role === "recipient" && !steer && !control && !cancel ? 1 : 0);
+        assert.equal(sent.length, role === "recipient" && !steer && !control && !cancel ? (successor ? 2 : 1) : 0);
         if (role === "host") {
           assert.equal(topics, donor === "host" ? 2 : 3);
           await until("recipient-done");
@@ -19346,6 +19417,7 @@ test(mode === "cancel" ? `Worker cancels only the unaccepted offer after recipie
           if (control) assert.equal(menus, 1);
         }
       } catch (error) {
+        if (successor) console.error(role, { busy, sessions, accepted, projected, submissions: sent.length });
         if (lost || cutoff || cancel) console.error(role, { arrivals, drops, transfer, cut: observer?.read("receiverReplacements") });
         mark("failed"); console.error(error); throw error;
       } finally {
