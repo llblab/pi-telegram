@@ -19012,8 +19012,9 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 
 for (const artifact of ["source", "compiled"] as const)
 for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
-  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["peer", "retained status"], ["peer", "retained model"]] as const)
-test(mode === "successor" ? `Worker attaches fresh handoff custody after recipient reload and State contention (${artifact})` :
+  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["host", "deadline"], ["peer", "retained status"], ["peer", "retained model"]] as const)
+test(mode === "deadline" ? `Worker refuses a late handoff at the State admission deadline (${artifact})` :
+  mode === "successor" ? `Worker attaches fresh handoff custody after recipient reload and State contention (${artifact})` :
   mode === "cancel" ? `Worker cancels only the unaccepted offer after recipient authority loss (${artifact}/${donor})` :
   mode.startsWith("queue-") ? `Worker suppresses an in-flight handoff observation after ${mode} (${artifact})` :
   `Worker transfers a queued ${mode === "lost ACK" ? "prompt" : mode} from ${donor} to a separate Pi recipient (${artifact}${mode === "lost ACK" ? "/lost ACK" : ""})`, async () => {
@@ -19050,12 +19051,40 @@ test(mode === "successor" ? `Worker attaches fresh handoff custody after recipie
       const cutoff = ${JSON.stringify(mode.startsWith("queue-") ? mode : null)};
       const observer = cutoff && role === "host" ?
         (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff, ${JSON.stringify(artifact)}) : undefined;
-      const cancel = ${mode === "cancel"}, successor = ${mode === "successor"};
+      const expired = ${mode === "deadline"}, cancel = expired || ${mode === "cancel"}, successor = ${mode === "successor"};
       const sessions = [], accepted = [];
       let busy = 0;
+      async function contend(start) {
+        const { DatabaseSync } = await import("node:sqlite");
+        const { AsyncLocalStorage } = await import("node:async_hooks");
+        const clock = new AsyncLocalStorage(), nativeNow = performance.now.bind(performance);
+        const lock = new DatabaseSync(paths.resolveTelegramStatePath(dir) + ".mutex.sqlite");
+        const exec = DatabaseSync.prototype.exec;
+        let elapsed = 0, pending;
+        // Only this admission sees simulated elapsed time. The IPC and fixture deadlines stay native.
+        const now = mock.method(performance, "now", () => clock.getStore() ? elapsed : nativeNow());
+        try {
+          try {
+            lock.exec("BEGIN IMMEDIATE");
+            DatabaseSync.prototype.exec = function (sql) {
+              try { return exec.call(this, sql); }
+              catch (error) {
+                if (sql === "BEGIN EXCLUSIVE" && error.errcode === 5) busy++;
+                throw error;
+              }
+            };
+            pending = clock.run(true, start);
+          } finally {
+            DatabaseSync.prototype.exec = exec;
+            lock.close();
+          }
+          // SQLite is free before the scheduled retry. Only the original deadline can refuse entry.
+          elapsed = expired ? 2000 : 1999;
+          return await pending;
+        } finally { now.mock.restore(); }
+      }
       if (successor && role === "recipient") {
         const path = base + "bus-follower" + ext, follower = await import(path);
-        const { DatabaseSync } = await import("node:sqlite");
         mock.module(path, { namedExports: { ...follower, createTelegramBusHandoffSession(ports) {
           const generation = ports.getOwner().sessionGeneration;
           sessions.push(generation);
@@ -19065,27 +19094,7 @@ test(mode === "successor" ? `Worker attaches fresh handoff custody after recipie
               assert.ok(ports.staging.hasStaged({ ...input, journalBindingKey: key }));
               let result;
               if (sessions.length === 1) result = await source.acceptHandoffForSettlement(key, input, ...args);
-              else {
-                // A real competing connection blocks the successor's first admission, not its journal CAS.
-                const lock = new DatabaseSync(paths.resolveTelegramStatePath(dir) + ".mutex.sqlite");
-                const exec = DatabaseSync.prototype.exec;
-                let pending;
-                try {
-                  lock.exec("BEGIN IMMEDIATE");
-                  DatabaseSync.prototype.exec = function (sql) {
-                    try { return exec.call(this, sql); }
-                    catch (error) {
-                      if (sql === "BEGIN EXCLUSIVE" && error.errcode === 5) busy++;
-                      throw error;
-                    }
-                  };
-                  pending = source.acceptHandoffForSettlement(key, input, ...args);
-                } finally {
-                  DatabaseSync.prototype.exec = exec;
-                  lock.close();
-                }
-                result = await pending;
-              }
+              else result = await contend(() => source.acceptHandoffForSettlement(key, input, ...args));
               const owner = result.accepted.queueOwner;
               accepted.push([generation, owner.sessionGeneration, input.sourceUpdateIds, !!owner.handoffId]);
               return result;
@@ -19107,6 +19116,12 @@ test(mode === "successor" ? `Worker attaches fresh handoff custody after recipie
                   const source = ports.resolveSharedSource();
                   return source && { ...source, acceptHandoffForSettlement(key, input, ...args) {
                     assert.ok(ports.staging.hasStaged({ ...input, journalBindingKey: key }));
+                    if (expired) return contend(() => source.acceptHandoffForSettlement(key, {
+                      ...input, isCurrent() { transfer.push("entered"); return input.isCurrent(); },
+                    }, ...args)).catch(error => {
+                      if (error instanceof locks.TelegramFileTransactionBusyError && busy === 1) transfer.push("expired");
+                      throw error;
+                    });
                     let admitted = false;
                     return source.acceptHandoffForSettlement(key, { ...input, isCurrent() {
                       if (!input.isCurrent()) return false;
@@ -19330,7 +19345,8 @@ test(mode === "successor" ? `Worker attaches fresh handoff custody after recipie
             await until("cancelled");
             if (role === "recipient") {
               assert.deepEqual([arrivals, drops], [1, 0]);
-              assert.deepEqual(transfer, ["admitted", "refused-cas", "unstaged", "unconfirmed"]);
+              assert.deepEqual(transfer, expired ? ["expired", "unstaged", "unconfirmed"] :
+                ["admitted", "refused-cas", "unstaged", "unconfirmed"]);
             }
           }
         } else if (control) {
