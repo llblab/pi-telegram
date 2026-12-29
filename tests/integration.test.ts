@@ -20754,6 +20754,86 @@ test(`Classic Worker retains the DM original during a synchronous host stall and
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
+for (const profile of ["default", "work"] as const)
+test(`Classic first contact skips Thread sources and survives an unconfirmed pairing notice (${artifact}/${profile})`, async t => {
+  const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
+  const bot = { botToken: "123:pair-dm", botId: 123, lastUpdateId: 101 }, sessionId = "pair-dm";
+  const path = Paths.resolveTelegramSessionPollingJournalPath(sessionId, dir, profile);
+  const read = unifiedWorkerReader(dir, path, Journal.createTelegramUpdateJournalBotIdentity(bot), profile);
+  const message = (id: number, user: number) => ({ message_id: id + 400, chat: { id: user, type: "private" },
+    from: { id: user, is_bot: false }, text: "input " + id });
+  const retained = [
+    { update_id: 102, message: { ...message(102, 88), message_thread_id: 41 } },
+    { update_id: 103, edited_message: { ...message(103, 99), message_thread_id: 42, edit_date: 1 } },
+  ];
+  const granting = { update_id: 104, message: message(104, 77) };
+  const foreign = { update_id: 105, message: message(105, 88) };
+  const first = createRuntimeDeferredResponse(), second = createRuntimeDeferredResponse(), notice = createRuntimeDeferredResponse();
+  const offsets: unknown[] = [], notices: unknown[] = [], prompts: string[] = [], violations: string[] = [];
+  const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) { prompts.push(getRuntimeHarnessMessageText(content)); } });
+  const ctx = createRuntimeExtensionContext({ cwd: join(dir, "pair-dm"), sessionManager: { getSessionId: () => sessionId } });
+  const prior = BusFollower.getTelegramFollowerSessionHandoff();
+  BusFollower.setTelegramFollowerSessionHandoff(undefined);
+  const restore = setTestFetch(async (input, init) => {
+    const method = getRuntimeTelegramApiMethod(input), body = parseJsonRequestBody(init) ?? {}, ok = createRuntimeTelegramApiResponse;
+    if (!String(input).includes("/bot" + bot.botToken + "/") || method.includes("ForumTopic") ||
+        body.message_thread_id !== undefined || (body.chat_id !== undefined && body.chat_id !== 77)) violations.push(method);
+    if (method === "getMe") return ok({ id: bot.botId, username: "fixture_bot", has_topics_enabled: false });
+    if (method === "getUpdates") {
+      offsets.push(body.offset);
+      if (offsets.length === 1) return first.promise;
+      if (offsets.length === 2) return second.promise;
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () =>
+        reject(new DOMException("stop", "AbortError")), { once: true }));
+    }
+    if (method === "sendMessage" && body.text === Updates.TELEGRAM_PAIRED_NOTICE) {
+      notices.push([body.chat_id, body.reply_parameters]);
+      return notice.promise;
+    }
+    if (method === "sendMessage" || method === "sendRichMessage") return ok({ message_id: 900, chat: granting.message.chat });
+    return ok(true);
+  });
+  try {
+    await config.write(profile === "default" ? bot : { profiles: { work: bot, default: {
+      botToken: "456:other", botId: 456, allowedUserId: 66, lastUpdateId: 901,
+    } } });
+    const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
+    extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    await handlers.get("session_start")!({}, ctx);
+    await commands.get("telegram-connect")!.handler(profile === "default" ? "" : profile, ctx);
+    first.resolve(createRuntimeTelegramApiResponse([...retained, granting]));
+    await waitForRuntimeState(t, "paired DM notice before forwarding", () => notices.length > 0 && offsets.length >= 2);
+    second.resolve(createRuntimeTelegramApiResponse([foreign]));
+    await waitForRuntimeState(t, "competing DM admitted during held notice", () => offsets.length >= 3);
+    const owners = async () => {
+      const { profiles } = JSON.parse(await readFile(join(dir, "telegram.json"), "utf8"));
+      return [profiles[profile].allowedUserId, profiles.default.allowedUserId];
+    };
+    const expected = [77, profile === "default" ? 77 : 66];
+    assert.deepEqual(await owners(), expected);
+    assert.deepEqual(offsets, [102, 105, 106]);
+    assert.deepEqual(prompts, []);
+    const held = read();
+    assert.deepEqual(held.entries.map(row => row.update), [...retained, granting, foreign]);
+    assert.ok(held.entries.every(row => !row.inputClaim && !row.inputProvenance && !row.queueReceiptId));
+    notice.resolve(createRuntimeTelegramApiErrorResponse(503, "Unconfirmed pairing notice"));
+    await waitForRuntimeState(t, "single granting DM dispatch", () => prompts.length > 0);
+    const spent = read();
+    assert.equal(spent.acceptedThroughUpdateId, 105);
+    assert.deepEqual(spent.entries, held.entries.filter(row => row.updateId !== 104));
+    assert.deepEqual(prompts, ["[telegram] input 104"]);
+    assert.deepEqual(notices, [[77, { message_id: 504, allow_sending_without_reply: true }]]);
+    assert.deepEqual(await owners(), expected);
+    assert.deepEqual(violations, []);
+  } finally {
+    first.resolve(createRuntimeTelegramApiResponse([])); second.resolve(createRuntimeTelegramApiResponse([]));
+    notice.resolve(createRuntimeTelegramApiErrorResponse(503, "Stopped"));
+    try { await handlers.get("session_shutdown")?.({ reason: "quit" }, ctx); }
+    finally { BusFollower.setTelegramFollowerSessionHandoff(prior); restore(); await config.restore(); }
+  }
+}, 15000);
+
+for (const artifact of ["source", "compiled"] as const)
 for (const initial of ["fresh", "torn", "empty sync", "first contact"] as const)
 test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();

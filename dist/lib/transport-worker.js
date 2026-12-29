@@ -1767,7 +1767,9 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                 if ((plan.kind !== "message" && plan.kind !== "edited-message") || !plan.shouldPair)
                     return undefined;
                 const { message } = plan, userId = message.from.id;
-                if (message.chat.type !== "private" || message.chat.id !== userId || !Number.isSafeInteger(userId) || userId <= 0 ||
+                // A retained Thread message or edit cannot grant a Classic DM the Worker could never route.
+                if ((!threaded && message.message_thread_id !== undefined) ||
+                    message.chat.type !== "private" || message.chat.id !== userId || !Number.isSafeInteger(userId) || userId <= 0 ||
                     !Number.isSafeInteger(message.message_id) || message.message_id <= 0 ||
                     "business_connection_id" in message || "direct_messages_topic" in message)
                     return undefined;
