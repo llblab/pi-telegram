@@ -2179,8 +2179,10 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                     // Reactions carry no Thread. Only the accepted destination copy addresses
                                     // the waiting prompt, never its original or the chooser's copy.
                                     const kind = allInputKind(original, operator);
-                                    if (kind === "continue" || kind === "text")
-                                        recordFollowerMessageOwnership({ follower: client, target, chatId: operator, messageId: routed[0].message_id });
+                                    if (kind === "continue" || kind === "text" || kind === "attachment") {
+                                        for (const message of routed)
+                                            recordFollowerMessageOwnership({ follower: client, target, chatId: operator, messageId: message.message_id });
+                                    }
                                     if (unified) {
                                         // The recipient already owns (or has spent) these rows. Never
                                         // convert a destination ACK into permission to erase a claim.

@@ -237,7 +237,7 @@ Queue policy:
 - Dispatched or frozen prompts are inspection-only. An uncertain Steer attempt is not automatically retried.
 - The bot cannot remove your Telegram reactions; changing a menu choice may leave the original reaction visible.
 - A `👎` reaction to your waiting standalone `/continue` cancels it immediately rather than marking it for reversible Skip. Already-running work is unaffected.
-- For rerouted plain text or `/continue`, react to the copy in the destination Thread, not the original or the routing message.
+- For a rerouted prompt or `/continue`, react to the copy in the destination Thread, not the original or the routing message. A reaction on any destination album member applies to the whole queued album.
 - The queue is session-local. Let it drain before reload or shutdown, or accept losing waiting work.
 
 See [Queue Behavior and Safety](./docs/architecture.md#priority-reactions-keep-and-skip) for reaction precedence, dispatch rules and recovery details.

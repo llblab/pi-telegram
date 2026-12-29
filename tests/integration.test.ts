@@ -21203,6 +21203,8 @@ for (const [scenario, title, replaceProtected = false] of [
   ["cancel both", "cleans up after cancelling both siblings"],
   ["cold cancellation", "recovers only the committed sibling cancellation across replacement"],
   ["album", "routes a cross-batch All album to one busy peer"],
+  ["skip album", "skips a whole rerouted All album by its last destination copy"],
+  ["skip unfamiliar document", "skips a rerouted document only by its destination copy"],
   ["consume first", "protects the tail after a companion consumes the first rerouted album member"],
   ["consume last", "protects the prefix after a companion consumes the last rerouted album member"],
   ["album restart", "recovers a cross-batch All album after recipient exit before queue acquisition"],
@@ -21227,7 +21229,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const restartAlbum = foreignAlbum || sameRecipient;
   const unboundMedia = scenario.includes("unfamiliar ");
   const consumed = scenario === "consume first" ? 5 : scenario === "consume last" ? 6 : undefined;
-  const inPlace = unboundMedia || scenario.startsWith("implicit "), media = inPlace || scenario === "album" || restartAlbum || !!consumed;
+  const skipMedia = scenario === "skip album" || scenario === "skip unfamiliar document";
+  const inPlace = unboundMedia || scenario.startsWith("implicit "), media = skipMedia || inPlace || scenario === "album" || restartAlbum || !!consumed;
   const downloads: unknown[] = [], chooserAnchors: unknown[] = [];
   const cancelSibling = scenario === "cancel sibling";
   const cancelFirst = scenario === "final cancel" || scenario === "cancel both";
@@ -21495,7 +21498,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       const sessionId = sameRecipient ? "album-recipient" : ctx.sessionManager.getSessionId();
       if (restartAlbum) await launchPeer(sessionId, true, sameRecipient);
       else if (!firstContact) await connectBusy();
-      const caption = sameRecipient || unboundMedia ? "/queue" : "compare";
+      const caption = sameRecipient || unboundMedia || skipMedia ? "/queue" : "compare";
       const member = (id: number, name: string) => ({ update_id: id, message: { chat, from, message_id: id,
         date: Math.floor(Date.now() / 1000), ...(inPlace && { message_thread_id: 53, is_topic_message: true }),
         ...(album && { media_group_id: "pair" }), document: { file_id: name, file_name: name, file_unique_id: name },
@@ -21614,6 +21617,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       assert.deepEqual(journal.read().entries.filter(row => ids.includes(row.updateId)), rows);
       if (inPlace) assert.deepEqual([thread, copies, deleted], [42, [], []]);
       assert.equal(fs.existsSync(separate), false);
+      const reaction = (update_id: number, message_id: number, emoji: string) => ({ update_id, message_reaction: {
+        chat, user: from, message_id, date: Math.floor(Date.now() / 1000),
+        old_reaction: [], new_reaction: [{ type: "emoji", emoji }],
+      } });
       const selection = [tap(8, "reroute:"), tap(9, "reroute:")];
       await deliver(...selection);
       if (consumed) {
@@ -21622,16 +21629,28 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         assertInitialAdmission(admitted);
         const sibling = admitted!.entries.filter(row => row.updateId !== consumed);
         assert.deepEqual(packet().entries, sibling);
-        await deliver({ update_id: 10, message: { ...prompt(10, "independent").message, message_thread_id: 42 } });
-        await waitForRuntimeState(t, "independent receipt beside held album", () => readShared().entries.some(row =>
-          row.updateId === 10 && row.state === "queued" && row.inputProvenance?.recipientBindingKey === peer.profileKey));
+        const reactions = forwardedIds.slice(-2).map((destination, i) => reaction(11 + i, destination, "👎"));
+        const blocked = reactions[ids.indexOf(sibling[0]!.updateId)]!;
+        await deliver({ update_id: 10, message: { ...prompt(10, "independent").message, message_thread_id: 42 } }, ...reactions);
+        // A consumed member has no queue item. The passed sibling still belongs to
+        // an incomplete media group, so its reaction must wait for the whole packet.
+        await waitForRuntimeState(t, "independent receipt beside held album and deferred reaction", () => {
+          const snapshot = readShared();
+          return snapshot.acceptedThroughUpdateId === 12 && snapshot.entries.length === 3 &&
+            snapshot.entries.some(row => row.updateId === blocked.update_id && row.state === "retry-wait" &&
+              row.inputClaim?.recipientBindingKey === peer.profileKey && row.inputClaim.phase === "running") &&
+            snapshot.entries.some(row => row.updateId === 10 && row.state === "queued" && row.inputProvenance?.recipientBindingKey === peer.profileKey);
+        });
+        assert.deepEqual(packet().entries, sibling);
         ctx.isIdle = () => true;
         await handlers.get("agent_end")!({ messages: [] }, ctx);
         await handlers.get("agent_settled")!({ aborted: false }, ctx);
-        await waitForRuntimeState(t, "independent prompt spent", () => prompts.length > 0 && readShared().entries.length === 1);
+        await waitForRuntimeState(t, "independent prompt spent", () => prompts.length > 0 && readShared().entries.length === 2);
         await waitForTimeout(TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS + 100, undefined, { signal: t.signal });
         assert.deepEqual([intercepted, downloads, prompts], [[5, 6], [], ["[telegram|thread:B] independent"]]);
-        assert.deepEqual(readShared().entries, sibling);
+        const [heldMember, heldReaction] = readShared().entries;
+        assert.deepEqual([heldMember], sibling);
+        assert.deepEqual(heldReaction?.update, blocked);
         assert.deepEqual(copies, [[[5, 6], 43], [forwardedIds.slice(0, 2), 42]]);
         return;
       }
@@ -21693,6 +21712,33 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         ids.map(id => [id, "prompt", queueReceiptId, queueOwner, undefined]));
       assert.equal(prompts.length, 0);
       assert.deepEqual(queued.map(row => (row.inputProvenance?.executionUpdate?.message as import("../lib/telegram-api.ts").TelegramMessage).message_id), forwardedIds.slice(-ids.length));
+      if (skipMedia) {
+        const destinations = forwardedIds.slice(-ids.length);
+        const unowned = [reaction(10, ids[0]!, "👍"), reaction(11, messageId, "👍")];
+        if (album) unowned.push(reaction(12, forwardedIds[0]!, "👍"));
+        await deliver(...unowned, ...(album ? [reaction(13, destinations[0]!, "👍")] : []),
+          reaction(14, destinations.at(-1)!, "👎"),
+          { update_id: 15, message: { ...prompt(15, "independent").message, message_thread_id: 42 } });
+        await waitForRuntimeState(t, "only destination media reactions settled", () => {
+          const snapshot = readShared();
+          return snapshot.acceptedThroughUpdateId === 15 && snapshot.entries.length === protectedInputs.length + ids.length + unowned.length + 1 &&
+            snapshot.entries.at(-1)?.state === "queued";
+        });
+        const retained = readShared().entries.filter(row => row.updateId !== 15 && !ids.includes(row.updateId));
+        assert.deepEqual(retained.slice(0, protectedInputs.length), protectedInputs);
+        assert.deepEqual(retained.slice(protectedInputs.length).map(row => [row.update, row.state, row.inputClaim]),
+          unowned.map(update => [update, "pending", undefined]));
+        assert.deepEqual(packet().entries, queued, "Skip must retain every receipt until dispatch");
+        assert.deepEqual(prompts, []);
+        ctx.isIdle = () => true;
+        await handlers.get("agent_end")!({ messages: [] }, ctx);
+        await handlers.get("agent_settled")!({ aborted: false }, ctx);
+        await waitForRuntimeState(t, "independent prompt after media Skip", () => prompts.length > 0);
+        assert.deepEqual(prompts, ["[telegram|thread:B] independent"]);
+        assert.deepEqual(readShared().entries, retained);
+        assert.deepEqual(downloads.sort(), originals.map(row => row.message.document.file_id));
+        return;
+      }
       if (restartAlbum) {
         await writeFile(join(dir, "dispatch-peer"), "");
         await waitForRuntimeState(t, "whole receipt spent before shutdown", () => {
