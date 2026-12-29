@@ -11871,7 +11871,7 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
 }, 30000);
 
 /** Real elected host in a different process. Only its Worker may use the shared synthetic HTTP endpoint. */
-function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-stall-lost-ack" | "classic-takeover" | "classic-takeover-lost-ack" | "unified" | "dialog-crash" | "restore-gap", profile = "default") {
+function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "source" | "compiled", timeoutMs: number, mode?: "stall" | "classic-stall" | "classic-stall-lost-ack" | "classic-takeover" | "classic-takeover-lost-ack" | "classic-takeover-negative" | "classic-refused-missing" | "classic-refused-negative" | "unified" | "dialog-crash" | "restore-gap", profile = "default") {
   const sessionId = "independent-host";
   const host = runNodeEval(`
     import assert from "node:assert/strict";
@@ -11889,8 +11889,10 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
     installTestWorkerEntries();
     globalThis.fetch = () => assert.fail("Only the Worker can send HTTP");
     let runtimeExtensionContextSequence = 0;
-    const takeover = ${mode === "classic-takeover" || mode === "classic-takeover-lost-ack"};
-    const dropClassicAck = ${mode === "classic-takeover-lost-ack"};
+    const refuseBeforeAdmission = ${mode === "classic-refused-missing" || mode === "classic-refused-negative"};
+    const negative = ${mode === "classic-takeover-negative" || mode === "classic-refused-negative"};
+    const dropClassicAck = ${mode === "classic-takeover-lost-ack" || mode === "classic-takeover-negative"};
+    const takeover = refuseBeforeAdmission || dropClassicAck || ${mode === "classic-takeover"};
     let droppedClassicAck = false;
     const loseStallReceipts = ${mode === "classic-stall-lost-ack"};
     const classic = takeover || loseStallReceipts || ${mode === "classic-stall"}, prompts = [], receipts = [], executions = [];
@@ -11927,6 +11929,30 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
     if (classic) {
       const { registerTelegramUpdateHandler } = await import(${JSON.stringify(artifact === "source" ? "./lib/updates.ts" : "./dist/lib/updates.js")});
       registerTelegramUpdateHandler((_update, execution) => { executions.push(execution.updateId); return "pass"; });
+      const negativeAck = requestId => JSON.stringify({ kind: "bus.ack", requestId, ok: false, message: "fixture refused" }) + "\\n";
+      if (refuseBeforeAdmission) {
+        // Withhold the framed request from the incumbent's handler on every retry.
+        const on = Socket.prototype.on;
+        Socket.prototype.on = function (event, listener) {
+          if (event !== "data" || !this.server) return on.call(this, event, listener);
+          let buffer = "";
+          return on.call(this, event, function (chunk) {
+            buffer += chunk;
+            while (buffer.includes("\\n")) {
+              const end = buffer.indexOf("\\n") + 1, line = buffer.slice(0, end);
+              buffer = buffer.slice(end);
+              const request = JSON.parse(line);
+              if (request.kind !== "leader.forwardMessage" || request.delivery?.sourceUpdateId !== 102) {
+                listener.call(this, line);
+                continue;
+              }
+              writeFileSync(join(dir, "host-dropped-ack"), JSON.stringify({ deliveryId: request.delivery.deliveryId }));
+              if (negative) this.end(negativeAck(request.requestId));
+              else this.destroy();
+            }
+          });
+        };
+      }
       const write = Socket.prototype.write;
       Socket.prototype.write = function (...args) {
         if (typeof args[0] === "string" && args[0].startsWith("{")) {
@@ -11940,6 +11966,7 @@ function startIndependentWorkerHost(t: TestContext, dir: string, artifact: "sour
               typeof packet.result.deliveryId === "string") {
             droppedClassicAck = true;
             writeFileSync(join(dir, "host-dropped-ack"), JSON.stringify({ deliveryId: packet.result.deliveryId }));
+            if (negative) return Reflect.apply(write, this, [negativeAck(packet.requestId), ...args.slice(1)]);
             return true;
           }
           if (packet.kind === "bus.ack" && packet.ok && packet.result?.deliveryId) {
@@ -21857,11 +21884,12 @@ test(scenario === "interrupted" ? `Classic Worker refuses unrelated /new success
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const variant of ["acknowledged", "lost-ack-queued", "lost-ack-spent"] as const)
+for (const variant of ["acknowledged", "lost-ack-queued", "lost-ack-spent", "negative-queued", "negative-spent", "refused-missing", "refused-negative"] as const)
 test(variant === "acknowledged"
   ? `Classic manual takeover preserves the incumbent queue and transfers only polling authority (${artifact})`
-  : `Classic lost forwarding ACK preserves one queue acquisition and fresh delivery (${variant}/${artifact})`, async t => {
-  const lostAck = variant !== "acknowledged", spent = variant === "lost-ack-spent";
+  : variant.startsWith("lost-ack") ? `Classic lost forwarding ACK preserves one queue acquisition and fresh delivery (${variant}/${artifact})`
+  : `Classic takeover distinguishes unaccepted from admitted input despite reply failure (${variant}/${artifact})`, async t => {
+  const failedReply = variant !== "acknowledged", spent = variant.endsWith("-spent"), refused = variant.startsWith("refused-");
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:exclusive", botId = 123, botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId });
   const first = Promise.withResolvers<Response>(), next = Promise.withResolvers<Response>();
@@ -21910,7 +21938,7 @@ test(variant === "acknowledged"
     }), { mode: 0o600 });
     fs.mkdirSync(dirname(path), { recursive: true });
     // Exercise both the released empty v1 predecessor and a previously initialized successor.
-    fs.writeFileSync(path, JSON.stringify({ version: lostAck ? version : 1, profile: "default", botIdentity, revision: 1,
+    fs.writeFileSync(path, JSON.stringify({ version: failedReply ? version : 1, profile: "default", botIdentity, revision: 1,
       acceptedThroughUpdateId: 101, entries: [] }), { flag: "wx", mode: 0o600 });
     const serialize = Journal.createTelegramJournalSourceSerialization(() =>
       Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
@@ -21922,7 +21950,9 @@ test(variant === "acknowledged"
     });
     const extension = artifact === "source" ? await getRuntimeTelegramExtension() : (await import("../dist/index.js")).default;
     extension(pi, runtimeMenuSettings, undefined, version);
-    host = startIndependentWorkerHost(t, dir, artifact, 15000, lostAck ? "classic-takeover-lost-ack" : "classic-takeover");
+    host = startIndependentWorkerHost(t, dir, artifact, 15000,
+      variant === "refused-negative" ? "classic-refused-negative" : variant === "refused-missing" ? "classic-refused-missing" :
+      variant.startsWith("negative") ? "classic-takeover-negative" : failedReply ? "classic-takeover-lost-ack" : "classic-takeover");
     await host.ready();
     const elected = election()!;
     const owner = JSON.parse(await readFile(join(dir, "host-registration"), "utf8"));
@@ -21938,15 +21968,19 @@ test(variant === "acknowledged"
       chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text } });
     const original = dm(102, "waiting here");
     first.resolve(createRuntimeTelegramApiResponse([original]));
-    await waitForRuntimeState(t, lostAck ? "incumbent lost-ACK receipt before confirmation" : "incumbent receipt before confirmation", () =>
-      offsets.length >= 2 && (!lostAck || fs.existsSync(join(dir, "host-dropped-ack"))) &&
-      readSource().entries[0]?.state === "queued");
+    await waitForRuntimeState(t, refused ? "unclaimed polling retry before confirmation" : "incumbent receipt before confirmation", () =>
+      offsets.length >= 2 && (!failedReply || fs.existsSync(join(dir, "host-dropped-ack"))) &&
+      readSource().entries[0]?.state === (refused ? "retry-wait" : "queued"));
     assert.deepEqual(owner, { sessionId: host.sessionId, instanceId: elected.instanceId, profileKey: owner.profileKey });
     const queued = readSource();
     assert.equal(queued.entries.length, 1);
-    assertClassicReceipt(queued.entries[0], elected.instanceId, owner.profileKey, original);
+    if (refused) {
+      const row = queued.entries[0]!;
+      assert.deepEqual([row.update, row.inputClaim, row.inputProvenance, row.queueOwner, row.failure?.attemptCount],
+        [original, undefined, undefined, undefined, 1]);
+    } else assertClassicReceipt(queued.entries[0], elected.instanceId, owner.profileKey, original);
     assert.equal(fs.existsSync(oldInbox), false);
-    if (lostAck) {
+    if (failedReply) {
       const { deliveryId } = Bus.createTelegramBusFollowerDeliveryIdentity({ kind: "leader.forwardMessage", sourceUpdateId: 102, recipientBindingKey: owner.profileKey });
       assert.deepEqual(JSON.parse(await readFile(join(dir, "host-dropped-ack"), "utf8")), { deliveryId });
       assert.deepEqual(readSource().entries.map(row => [row.updateId, row.update]), [[102, original]]);
@@ -21957,7 +21991,6 @@ test(variant === "acknowledged"
     assert.ok(Locks.isSameTelegramLockOwner(elected, election()));
     assert.deepEqual([offsets, polls.active, polls.closed, prompts, registrations.length], [[102, 103], 1, 0, [], 0]);
     assert.deepEqual(readSource(), queued);
-    if (lostAck) assert.deepEqual(readSource().entries.map(row => row.updateId), [102]);
     await connect();
     assert.equal(questions, 2);
     const successor = election()!;
@@ -21965,7 +21998,7 @@ test(variant === "acknowledged"
     assert.notEqual(successor.leaderEpoch, elected.leaderEpoch);
     assert.equal(successor.journalPath, elected.journalPath);
     await waitForRuntimeState(t, "successor poll and incumbent cancellation", () => offsets.length >= 3 && polls.closed > 0);
-    if (!lostAck) assert.deepEqual(readSource(), queued);
+    if (!refused) assert.deepEqual(readSource(), queued);
     assert.deepEqual([offsets, polls.peak], [[102, 103, undefined], 1]);
     await send("challenger-after");
     // The restart probe may include the exact suffix already delivered to the displaced Pi.
@@ -21974,27 +22007,39 @@ test(variant === "acknowledged"
     assert.deepEqual([client.instanceId, client.sessionId, client.slot], [successor.instanceId, ctx.sessionManager.getSessionId(), undefined]);
     assert.ok(client.profileKey && client.profileKey !== owner.profileKey);
     const newInbox = Paths.resolveTelegramSessionJournalPath(client.sessionId!, client.profileKey, dir);
-    if (spent) {
+    if (refused) {
+      await waitForRuntimeState(t, "successor acquires unaccepted original with restart poll still held", () =>
+        readSource().entries[0]?.state === "queued");
+      assertClassicReceipt(readSource().entries[0], successor.instanceId, client.profileKey, original);
+    } else if (spent) {
       await writeFile(join(dir, "dispatch-host"), "go");
       await waitForRuntimeState(t, "displaced host spends incumbent receipt before replay", () => fs.existsSync(join(dir, "host-dispatched")));
       assert.deepEqual(readSource().entries, []);
     }
+    const beforeProbe = readSource();
     const fresh = dm(103, "new owner");
     next.resolve(createRuntimeTelegramApiResponse([original, fresh]));
-    await waitForRuntimeState(t, lostAck ? "successor-only fresh DM receipt" : "successor-only DM receipt", () =>
+    await waitForRuntimeState(t, "successor fresh DM receipt", () =>
       offsets.length >= 4 && readSource().entries.some(row => row.updateId === 103 && row.state === "queued"));
     const recipientSnapshot = readSource();
     assert.equal(recipientSnapshot.acceptedThroughUpdateId, 103);
     assert.deepEqual(recipientSnapshot.entries.map(row => row.updateId), spent ? [103] : [102, 103]);
-    if (!spent) assert.deepEqual(recipientSnapshot.entries[0], queued.entries[0]);
+    if (!spent) assert.deepEqual(recipientSnapshot.entries[0], beforeProbe.entries[0]);
     assertClassicReceipt(recipientSnapshot.entries.at(-1), successor.instanceId, client.profileKey, fresh);
     assert.deepEqual(prompts, []);
     ctx.isIdle = () => true;
     await handlers.get("agent_end")!({ messages: [] }, ctx);
     await handlers.get("agent_settled")!({ aborted: false }, ctx);
     await waitForRuntimeState(t, "successor DM dispatch", () => prompts.length > 0);
-    if (!spent) await writeFile(join(dir, "dispatch-host"), "go");
-    await waitForRuntimeState(t, "displaced host dispatch", () => fs.existsSync(join(dir, "host-dispatched")));
+    if (refused) {
+      await handlers.get("agent_start")!({}, ctx);
+      await handlers.get("agent_end")!({ messages: [] }, ctx);
+      await handlers.get("agent_settled")!({ aborted: false }, ctx);
+      await waitForRuntimeState(t, "fresh dispatch after recovered original", () => prompts.length === 2);
+    } else {
+      if (!spent) await writeFile(join(dir, "dispatch-host"), "go");
+      await waitForRuntimeState(t, "displaced host dispatch", () => fs.existsSync(join(dir, "host-dispatched")));
+    }
     const remaining = readSource().entries;
     assert.equal(fs.existsSync(oldInbox) || fs.existsSync(newInbox), false);
     assert.ok(Locks.isSameTelegramLockOwner(successor, election()));
@@ -22003,7 +22048,8 @@ test(variant === "acknowledged"
     assert.ok(fs.existsSync(join(dir, "host-result")));
     const result = JSON.parse(await readFile(join(dir, "host-result"), "utf8"));
     const promptId = (text: string) => text === "[telegram] waiting here" ? 102 : text === "[telegram] new owner" ? 103 : "unknown";
-    assert.deepEqual([result.executions, result.prompts.map(promptId), prompts.map(promptId)], [[102], [102], [103]]);
+    assert.deepEqual([result.executions, result.prompts.map(promptId), prompts.map(promptId)],
+      refused ? [[], [], [102, 103]] : [[102], [102], [103]]);
     assert.deepEqual(remaining, []);
     assert.deepEqual(sends, ["incumbent-before", "challenger-after"]);
     assert.deepEqual([offsets, topicCalls, polls], [[102, 103, undefined, 104], [], { thread: 40, active: 0, peak: 1, closed: 2 }]);
