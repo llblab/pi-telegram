@@ -244,12 +244,24 @@ if (!Threads.isMainThread) {
     } });
   }
   let evictionStore: import("../../lib/threads.ts").TelegramTopicTargetStore | undefined;
-  if (phase === "queue-revoke") {
+  const pressure = phase === "queue-pressure";
+  const registrationClock = new AsyncLocalStorage<number>();
+  if (phase === "queue-revoke" || pressure) {
     const model: typeof import("../../lib/threads.ts") = await import(url("threads"));
     mock.module(url("threads"), { namedExports: { ...model,
       createTelegramTopicTargetStore(options: Parameters<typeof model.createTelegramTopicTargetStore>[0]) {
         const store = model.createTelegramTopicTargetStore(options);
         if (options.consolidated) evictionStore = store;
+        if (pressure && options.consolidated) {
+          const release = store.releaseWorkspaceSlot;
+          store.releaseWorkspaceSlot = async (...args) => {
+            assert.equal(args[0].target.threadId, 42);
+            assert.ok(existsSync(join(Threads.workerData.agentDir, "recipient-staged")));
+            const released = await release(...args);
+            if (released) mark("receiverReplacements");
+            return released;
+          };
+        }
         return store;
       },
     } });
@@ -345,12 +357,50 @@ if (!Threads.isMainThread) {
           });
         if (request.kind === "bus.probe" && request.requestId.startsWith("demand-probe:") &&
             !request.requestId.startsWith(`demand-probe:${host}:`)) mark("probeReceived");
-        if (phase === "queue-revoke" && (request.kind === "follower.restoreWorkspace" || request.kind === "follower.register") &&
+        if (pressure && request.kind === "follower.register" && request.registration.sessionId === "peer" &&
+            request.demandNewConnection === true) {
+          const store = evictionStore, target = { chatId: 7, threadId: 42 };
+          const victim = registry?.getByTarget(target), binding = store?.getWorkspaceBindingByTarget(target);
+          assert.ok(store && victim && binding?.slot && registry);
+          assert.ok(existsSync(join(Threads.workerData.agentDir, "recipient-staged")));
+          const signal = Math.max(victim.lastHeartbeatMs, binding.lastMeaningfulUseAtMs ?? 0);
+          // Keep the remaining assignments fresh. Only the demand request sees the eligibility clock.
+          if (store.listWorkspaceBindings().length === 2) {
+            const model: typeof import("../../lib/threads.ts") = await import(url("threads"));
+            for (let i = 2; i < 26; i++) {
+              const identity = model.createTelegramWorkspaceBindingIdentity("/occupied-" + i, 0, "occupied-" + i)!;
+              store.upsertWorkspaceBinding({ ...identity, slot: String.fromCharCode(65 + i),
+                target: { chatId: 7, threadId: 100 + i }, updatedAtMs: signal + 24000 });
+            }
+            await store.persist();
+          }
+          assert.equal(new Set(store.listWorkspaceBindings().map(row => row.slot)).size, 26);
+          const boundary = !existsSync(join(Threads.workerData.agentDir, "boundary-refused"));
+          const reply = await registrationClock.run(signal + (boundary ? 24000 : 24001), () => options.handleEnvelope(request));
+          assert.ok(reply?.kind === "bus.ack" && reply.requestId === request.requestId);
+          if (boundary) {
+            assert.ok(!reply.ok && /inactive slot/.test(reply.message ?? ""));
+            assert.equal(registry.getByTarget(target)?.registrationIncarnation, victim.registrationIncarnation);
+            assert.deepEqual(store.getWorkspaceBindingByTarget(target), binding);
+            mkdirSync(join(Threads.workerData.agentDir, "boundary-refused"));
+          } else {
+            assert.ok(reply.ok && store.isRetiredWorkspaceTarget(target));
+            assert.equal(registry.get(victim.instanceId), undefined);
+            const next = registry.get(request.registration.instanceId);
+            assert.equal(next?.slot, binding.slot);
+            assert.equal(next?.target?.threadId, 43);
+            assert.equal(store.listWorkspaceBindings().length, 26);
+            renameSync(join(Threads.workerData.agentDir, "recipient-staged"), join(Threads.workerData.agentDir, "recipient-revoked"));
+          }
+          return reply;
+        }
+        if ((phase === "queue-revoke" || pressure) && (request.kind === "follower.restoreWorkspace" || request.kind === "follower.register") &&
             existsSync(join(Threads.workerData.agentDir, "recipient-revoked"))) {
           const reply = await options.handleEnvelope(request);
           if (reply?.kind === "bus.ack" && !reply.ok && reply.requestId === request.requestId &&
               !registry?.get(request.registration.instanceId) &&
-              evictionStore?.getWorkspaceBindingByTarget({ chatId: 7, threadId: 42 })?.eviction?.revokedWriter)
+              (pressure ? evictionStore?.isRetiredWorkspaceTarget({ chatId: 7, threadId: 42 }) :
+                evictionStore?.getWorkspaceBindingByTarget({ chatId: 7, threadId: 42 })?.eviction?.revokedWriter))
             mark("authorityRefusal");
           return reply;
         }
@@ -375,7 +425,7 @@ if (!Threads.isMainThread) {
         return response;
       },
       shouldDropResponse(request, response) {
-        if (request.kind === "follower.observeQueueHandoff" && response.kind === "bus.ack" && !response.ok &&
+        if (!pressure && request.kind === "follower.observeQueueHandoff" && response.kind === "bus.ack" && !response.ok &&
             response.requestId === request.requestId && response.result === undefined) mark("authorityRefusal");
         if (request.kind === "follower.register" && request.registration.instanceId !== host) {
           assert.equal(response.requestId, request.requestId);
@@ -392,6 +442,15 @@ if (!Threads.isMainThread) {
       mark("leaderReady");
     } };
   } } });
+  if (pressure) {
+    const leader: typeof import("../../lib/bus-leader.ts") = await import(url("bus-leader"));
+    mock.module(url("bus-leader"), { namedExports: { ...leader,
+      createTelegramBusLeaderRuntimeAssembly(options: Parameters<typeof leader.createTelegramBusLeaderRuntimeAssembly>[0]) {
+        return leader.createTelegramBusLeaderRuntimeAssembly({ ...options, runtime: { ...options.runtime,
+          getNowMs: () => registrationClock.getStore() ?? Date.now() } });
+      },
+    } });
+  }
   if (phase === "sdk" || phase === "sdk-refusal" || phase === "os-original") {
     const leader: typeof import("../../lib/bus-leader.ts") = await import(url("bus-leader"));
     const api: typeof import("../../lib/telegram-api.ts") = await import(url("telegram-api"));

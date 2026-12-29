@@ -19012,8 +19012,9 @@ test(`Worker brokers a distinct-family donor receipt into the connected Pi host 
 
 for (const artifact of ["source", "compiled"] as const)
 for (const [donor, mode] of [["host", "prompt"], ["peer", "prompt"], ["host", "Steer"], ["peer", "Steer"],
-  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["host", "deadline"], ["host", "revoke"], ["peer", "retained status"], ["peer", "retained model"]] as const)
-test(mode === "revoke" ? `Worker eviction fences staged handoff and recipient auto-restore (${artifact})` :
+  ["host", "lost ACK"], ["peer", "lost ACK"], ["peer", "queue-prune"], ["peer", "queue-replace"], ["host", "cancel"], ["peer", "cancel"], ["host", "successor"], ["host", "deadline"], ["host", "revoke"], ["host", "pressure"], ["peer", "retained status"], ["peer", "retained model"]] as const)
+test(mode === "pressure" ? `Worker rotates a full pool only beyond 24 seconds and fences staged custody (${artifact})` :
+  mode === "revoke" ? `Worker eviction fences staged handoff and recipient auto-restore (${artifact})` :
   mode === "deadline" ? `Worker refuses a late handoff at the State admission deadline (${artifact})` :
   mode === "successor" ? `Worker attaches fresh handoff custody after recipient reload and State contention (${artifact})` :
   mode === "cancel" ? `Worker cancels only the unaccepted offer after recipient authority loss (${artifact}/${donor})` :
@@ -19022,8 +19023,10 @@ test(mode === "revoke" ? `Worker eviction fences staged handoff and recipient au
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pt-queue-route-")));
   try {
     await writeFile(join(dir, "telegram.json"), JSON.stringify({ botToken: "123:queue-transfer", botId: 123, allowedUserId: 7,
+      // Exercise the durable routing veto itself, not transient exclusion during optional Thread deletion.
+      ...(mode === "pressure" ? { threads: { automaticCleanup: false } } : {}),
       lastUpdateId: 100, assistant: { timeInjection: "hidden" } }), { mode: 0o600 });
-    const roles = donor === "host" ? ["host", "recipient"] : ["host", "peer", "recipient"];
+    const roles = donor === "host" && mode !== "pressure" ? ["host", "recipient"] : ["host", "peer", "recipient"];
     const results = await Promise.allSettled(roles.map(role => runNodeEval(`
       import assert from "node:assert/strict";
       import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -19050,9 +19053,9 @@ test(mode === "revoke" ? `Worker eviction fences staged handoff and recipient au
       let drops = 0, arrivals = 0, donorExecutions = 0, originalItem;
       const transfer = [];
       const cutoff = ${JSON.stringify(mode.startsWith("queue-") ? mode : null)};
-      const revoke = ${mode === "revoke"};
+      const pressure = ${mode === "pressure"}, revoke = pressure || ${mode === "revoke"};
       const observer = (cutoff || revoke) && role === "host" ?
-        (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff || "queue-revoke", ${JSON.stringify(artifact)}) : undefined;
+        (await import("./tests/fixtures/registration-worker.ts")).observeRegistrationWorker(cutoff || (pressure ? "queue-pressure" : "queue-revoke"), ${JSON.stringify(artifact)}) : undefined;
       const expired = ${mode === "deadline"}, cancel = expired || revoke || ${mode === "cancel"}, successor = ${mode === "successor"};
       const sessions = [], accepted = [];
       let busy = 0;
@@ -19310,6 +19313,7 @@ test(mode === "revoke" ? `Worker eviction fences staged handoff and recipient au
         });
         await until("recipient-ready");
         await until(donor + "-ready");
+        if (pressure) await until("demand-ready");
         issued = true;
         return ok([{ update_id: 101, message: { message_id: 501, chat: { id: 7, type: "private" },
           message_thread_id: donor === "host" ? 41 : 43, from: { id: 7, is_bot: false }, text: "transfer-once" } }]);
@@ -19317,8 +19321,17 @@ test(mode === "revoke" ? `Worker eviction fences staged handoff and recipient au
       try {
         if (role !== "host") await until("host-ready");
         if (role === "peer") await until("recipient-ready");
+        // Start the competing session only after staging, including its unattended Restore probe.
+        if (pressure && role === "peer") {
+          mark("demand-ready");
+          await until("recipient-staged");
+        }
         extension(pi, ${runtimeMenuSettings.toString()}, undefined, journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
         await handlers.get("session_start")({}, ctx);
+        if (pressure && role === "peer") {
+          await commands.get("telegram-connect").handler("", ctx);
+          assert.ok(existsSync(join(dir, "boundary-refused")) && !status.endsWith("follower"));
+        }
         await commands.get("telegram-connect").handler("", ctx);
         assert.ok(status.endsWith(role === "host" ? "leader" : "follower"), role + ": " + status);
         if (steer && role === "recipient") {
@@ -19450,9 +19463,9 @@ test(mode === "revoke" ? `Worker eviction fences staged handoff and recipient au
         }
         assert.equal(sent.length, role === "recipient" && !steer && !control && !cancel ? (successor ? 2 : 1) : 0);
         if (role === "host") {
-          assert.equal(topics, donor === "host" ? 2 : 3);
+          assert.equal(topics, donor === "host" && !pressure ? 2 : 3);
           await until("recipient-done");
-          if (donor === "peer") await until("peer-done");
+          if (donor === "peer" || pressure) await until("peer-done");
           if (control) assert.equal(menus, 1);
         }
       } catch (error) {
