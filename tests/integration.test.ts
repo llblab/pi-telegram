@@ -22207,8 +22207,11 @@ test(variant === "acknowledged"
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const loss of [false, true])
-test(`Threaded Worker defers authenticated peer acquisition under source contention (${artifact}/${loss ? "reload" : "resume"})`, async t => {
+for (const scenario of ["resume", "reload", "family"] as const)
+test(scenario === "family"
+  ? `Threaded Worker refuses a busy exact family before retrying peer delivery (${artifact})`
+  : `Threaded Worker defers authenticated peer acquisition under source contention (${artifact}/${scenario})`, async t => {
+  const loss = scenario === "reload", family = scenario === "family";
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const bot = { botToken: "123:peer-guard", botId: 123 };
   const batch = Promise.withResolvers<Response>();
@@ -22233,10 +22236,13 @@ test(`Threaded Worker defers authenticated peer acquisition under source content
     const elected = election()!, path = elected.journalPath!, botIdentity = Journal.createTelegramUpdateJournalBotIdentity(bot);
     const read = unifiedWorkerReader(dir, path, botIdentity);
     const original = workerPeerForwardPair()[0]!;
-    const guard = Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir));
+    const sourceGuard = Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir));
+    const familyGuard = Journal.getTelegramJournalFamilyMutexPath(path);
+    const guard = family ? familyGuard : sourceGuard;
+    const inode = fs.statSync(guard).ino;
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite")!;
     const blocker = new DatabaseSync(guard), exec = DatabaseSync.prototype.exec;
-    let busy = 0;
+    let busy = 0, sourceHeld = false;
     const proofs = observeForwardSourceProofs(Bus.parseTelegramBusEnvelope, Bus.isTelegramBusEnvelopeAuthorized,
       () => elected.busSecret, sources => {
         if (sources?.[0]?.updateId !== 102) return;
@@ -22252,28 +22258,49 @@ test(`Threaded Worker defers authenticated peer acquisition under source content
       DatabaseSync.prototype.exec = function (sql) {
         try { return exec.call(this, sql); }
         catch (error) {
-          if (sql === "BEGIN EXCLUSIVE" && this.location() === guard && (error as { errcode?: number }).errcode === 5) busy++;
+          if (sql === "BEGIN EXCLUSIVE" && this.location() === guard && (error as { errcode?: number }).errcode === 5) {
+            busy++;
+            if (family && busy === 1) {
+              // Verify nested exclusion, then let the independent Worker record the failed attempt.
+              sourceHeld = !Locks.tryTelegramSqliteTransaction(sourceGuard, () => true).acquired;
+              blocker.exec("ROLLBACK");
+            }
+          }
           throw error;
         }
       };
       batch.resolve(createRuntimeTelegramApiResponse([original]));
       try {
-        await waitForCondition(() => busy >= 2 || proofs.failures.length > 0, 850, t.signal);
+        await waitForCondition(() => busy >= (family ? 1 : 2) || proofs.failures.length > 0, 850, t.signal);
       } catch (error) {
         t.diagnostic(`Peer acquisition: frames=${proofs.frames.length}, busy=${busy}, errors=${proofs.failures.length}, polls=${offsets.length}`);
         throw error;
       }
       assert.deepEqual(proofs.failures, []);
       assert.equal(proofs.frames.length, 1);
-      assert.equal(Locks.tryTelegramSqliteTransaction(path + ".mutex.sqlite", () => true).acquired, true);
-      assert.equal(Locks.tryTelegramSqliteTransaction(Paths.resolveTelegramStatePath(dir) + ".mutex.sqlite", () => true).acquired, true);
+      if (family) {
+        assert.ok(sourceHeld);
+        assert.equal(busy, 1);
+      } else {
+        assert.equal(Locks.tryTelegramSqliteTransaction(familyGuard, () => true).acquired, true);
+        assert.equal(Locks.tryTelegramSqliteTransaction(Paths.resolveTelegramStatePath(dir) + ".mutex.sqlite", () => true).acquired, true);
+      }
       if (loss) {
         await handlers.get("session_shutdown")!({ reason: "reload" }, ctx);
         stopped = true;
       }
     } finally { DatabaseSync.prototype.exec = exec; blocker.close(); proofs.restore(); }
+    if (family) {
+      await waitForCondition(() => read().entries[0]?.state === "retry-wait", 850, t.signal);
+      const refused = read().entries[0]!;
+      assert.deepEqual([refused.update, refused.failure?.attemptCount, refused.inputClaim, refused.inputProvenance,
+        refused.queueOwner, refused.queueReceiptId], [original, 1, undefined, undefined, undefined, undefined]);
+      assert.deepEqual(prompts, []);
+      assert.deepEqual(proofs.attemptedAcks, [false], "The peer must explicitly refuse the original delivery");
+    }
     await waitForRuntimeState(t, "original recipient disposition", () =>
       offsets.length >= 2 && read().entries[0]?.state === (loss ? "retry-wait" : "queued"));
+    assert.equal(fs.statSync(guard).ino, inode);
     const snapshot = read(), row = snapshot.entries[0]!;
     assert.deepEqual([snapshot.acceptedThroughUpdateId, snapshot.entries.length, row.update, row.inputClaim], [102, 1, original, undefined]);
     assert.ok(Locks.isSameTelegramLockOwner(elected, election()));
@@ -22287,9 +22314,10 @@ test(`Threaded Worker defers authenticated peer acquisition under source content
       ctx.isIdle = () => true;
       await handlers.get("agent_end")!({ messages: [] }, ctx);
       await handlers.get("agent_settled")!({ aborted: false }, ctx);
-      await waitForRuntimeState(t, "peer dispatch after source release", () => prompts.length > 0);
+      await waitForRuntimeState(t, "peer dispatch after journal release", () => prompts.length > 0);
       assert.deepEqual(prompts, ["[telegram|thread:B] comment"]);
       assert.deepEqual(read().entries, []);
+      assert.deepEqual(offsets, [102, 103]);
     }
   } finally {
     batch.resolve(createRuntimeTelegramApiResponse([]));
