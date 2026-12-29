@@ -8,6 +8,28 @@ import type { TelegramTemporaryThreadEntry, TelegramTopicTargetFile } from "../.
 
 export type BridgeInput = string | URL | Request;
 
+export const pollingLeaseBarrierKey = "pi-telegram:test-polling-lease";
+
+// Pause after the actual append grant closes State. Holding source before the
+// HTTP return would instead block the poll controller's cursor observation.
+function installPollingLeaseBarrier({ state, cells }: { state: string; cells: Int32Array }) {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite")!;
+  const close = DatabaseSync.prototype.close;
+  DatabaseSync.prototype.close = function () {
+    let granted = false;
+    try {
+      if (Atomics.load(cells, 0) === 1 && this.location() === state + ".mutex.sqlite") {
+        const profile = JSON.parse(readFileSync(state, "utf8")).profiles.default;
+        granted = profile.admission?.leases.some((lease: { operationKind: string }) => lease.operationKind === "journal.append");
+      }
+    } finally { close.call(this); }
+    if (!granted) return;
+    DatabaseSync.prototype.close = close;
+    if (Atomics.compareExchange(cells, 0, 1, 2) === 1 && Atomics.wait(cells, 0, 2, 3000) === "timed-out")
+      throw new Error("Polling lease fixture was not released.");
+  };
+}
+
 export const forwardCleanupWorkerConfigKey = "pi-telegram:test-forward-cleanup";
 
 export interface ForwardCleanupBeforeIssue {
@@ -180,6 +202,8 @@ export interface WorkerFetchBridge {
 }
 
 export function createWorkerFetchBridge(beforeIssueResolution?: ForwardCleanupBeforeIssueResolution): WorkerFetchBridge {
+  const barrier = getEnvironmentData(pollingLeaseBarrierKey) as Parameters<typeof installPollingLeaseBarrier>[0] | undefined;
+  if (barrier) installPollingLeaseBarrier(barrier);
   let endpoint: Promise<URL> | undefined;
   const config = getEnvironmentData(forwardCleanupWorkerConfigKey) as ForwardCleanupWorkerConfig | undefined;
   if (config?.beforeIssue) {

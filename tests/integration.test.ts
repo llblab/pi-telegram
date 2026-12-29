@@ -84,7 +84,7 @@ import {
 import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
 import { createTelegramFailureRunLog } from "../lib/logging.ts";
 import { createTestSourceAbandonmentInspector, setTestFetch } from "./fixtures/shared.ts";
-import { forwardCleanupWorkerConfigKey, type ForwardCleanupWorkerConfig } from "./fixtures/worker-fetch-bridge.ts";
+import { forwardCleanupWorkerConfigKey, pollingLeaseBarrierKey, type ForwardCleanupWorkerConfig } from "./fixtures/worker-fetch-bridge.ts";
 
 // Production timers are unref'd so they never hold Pi open; a live Pi process keeps the loop alive. Mirror that so
 // Node 22's runner does not abort runtime tests that await those timers.
@@ -21467,8 +21467,10 @@ test(`Classic first contact skips Thread sources and survives an unconfirmed pai
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const initial of ["fresh", "torn", "empty sync", "first contact"] as const)
-test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, async t => {
+for (const initial of ["fresh", "torn", "empty sync", "first contact", "held source", "changed lease"] as const)
+test(initial === "held source" || initial === "changed lease"
+  ? `Classic Worker rechecks admitted polling leases after source contention (${artifact}/${initial})`
+  : `Classic Worker bootstraps only fresh input (${artifact}/${initial})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const botToken = "123:bootstrap-fixture", botId = 123;
   const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId });
@@ -21486,6 +21488,12 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
   const prior = BusFollower.getTelegramFollowerSessionHandoff();
   BusFollower.setTelegramFollowerSessionHandoff(undefined);
   try {
+    const cells = new Int32Array(new SharedArrayBuffer(4));
+    if (initial === "held source" || initial === "changed lease") {
+      const previous = getEnvironmentData(pollingLeaseBarrierKey);
+      setEnvironmentData(pollingLeaseBarrierKey, { state: Paths.resolveTelegramStatePath(dir), cells });
+      t.after(() => setEnvironmentData(pollingLeaseBarrierKey, previous));
+    }
     await config.write({ botToken, botId, ...(initial === "first contact" ? {} : { allowedUserId: 77 }) });
     if (initial === "torn") {
       await mkdir(Paths.resolveTelegramRuntimeDir(dir), { recursive: true });
@@ -21515,7 +21523,48 @@ test(`Classic Worker bootstraps only fresh input (${artifact}/${initial})`, asyn
       throw error;
     }
     assert.deepEqual(offsets.slice(0, 2), [-1, initial === "empty sync" ? undefined : 102]);
-    if (initial !== "first contact") {
+    if (initial === "held source" || initial === "changed lease") {
+      const read = unifiedWorkerReader(dir, path, botIdentity), before = read();
+      const log = () => fs.readFileSync(Paths.resolveTelegramRuntimeLogPath(dir), "utf8");
+      const blocker = new (process.getBuiltinModule("node:sqlite")!.DatabaseSync)(
+        Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
+      try {
+        try {
+          Atomics.store(cells, 0, 1);
+          first.resolve(createRuntimeTelegramApiResponse([dm(102, "fresh")]));
+          await waitForRuntimeState(t, "published polling lease", () => Atomics.load(cells, 0) === 2);
+          blocker.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE");
+        } finally {
+          Atomics.store(cells, 0, 3);
+          Atomics.notify(cells, 0);
+        }
+        await waitForRuntimeState(t, "native polling source contention", () => log().split("\n").slice(0, -1).some(line => {
+          const { details } = JSON.parse(line);
+          return details?.phase === "transport-settlement-wait" && details.updateId === 102 && details.guard === "source";
+        }));
+        assert.deepEqual(prompts, []);
+        assert.deepEqual(offsets, [-1, 102]);
+        assert.equal(Locks.tryTelegramSqliteTransaction(`${path}.mutex.sqlite`, () => true).acquired, true);
+        if (initial === "changed lease") {
+          // Replace only the lease timestamp in disposable State; scope, operation and owner still match.
+          Locks.mutateTelegramRuntimeStateSection(Paths.resolveTelegramStatePath(dir), "default", "admission", value => {
+            const admission = value as ReturnType<WorkspaceAdmission.TelegramWorkspaceAdmissionLedger["read"]>;
+            const lease = admission.leases.find(item => item.operationKind === "journal.append");
+            assert.ok(lease);
+            return { value: { ...admission, leases: admission.leases.map(item =>
+              item === lease ? { ...item, acquiredAtMs: item.acquiredAtMs + 1 } : item) }, result: undefined };
+          }, { isCurrent: () => true });
+        }
+      } finally { blocker.close(); }
+      if (initial === "changed lease") {
+        await waitForRuntimeState(t, "refused polling grant and exact release", () =>
+          log().includes('"phase":"polling-admission-release"') && offsets.length >= 3);
+        assert.equal(offsets[2], 102);
+        assert.deepEqual(read(), before);
+        assert.deepEqual(prompts, []);
+        return;
+      }
+    } else if (initial !== "first contact") {
       assert.deepEqual(prompts, []);
       first.resolve(createRuntimeTelegramApiResponse([dm(102, "fresh")]));
     }

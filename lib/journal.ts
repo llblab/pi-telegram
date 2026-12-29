@@ -7258,6 +7258,7 @@ export class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyE
 export function runTelegramJournalStatePhase<T>(
   withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T,
   onWait?: (guard: "state" | "source") => void,
+  afterRelease?: (result: T) => void,
 ): T | Promise<T> {
   const deadline = performance.now() + 2_000;
   let reported = false;
@@ -7265,13 +7266,16 @@ export function runTelegramJournalStatePhase<T>(
     if (!current()) throw new Error("Telegram journal disposition authority changed.");
     let entered = false, completed = false;
     try {
-      return withState(() => {
+      const published = withState(() => {
         entered = true;
         if (!current()) throw new Error("Telegram journal disposition authority changed.");
         const result = commit();
         completed = true;
         return result;
       });
+      // Prepare before yielding even on delayed entry. A preparation fault cannot replay the commit.
+      afterRelease?.(published);
+      return published;
     } catch (error) {
       if (completed || !(error instanceof TelegramFileTransactionBusyError) ||
           (entered && !(error instanceof TelegramJournalSourceBusyError))) throw error;
@@ -10087,8 +10091,6 @@ export function telegramJournalAppendAdmission(workspaceAdmission: NonNullable<T
 export interface TelegramUnifiedInputJournalViewOptions {
   workspaceAdmission?: TelegramUpdateJournalStoreOptions["workspaceAdmission"];
   queueRuntimeIdentity?: TelegramUpdateJournalStoreOptions["queueRuntimeIdentity"];
-  /** Trusted polling classifier only. Omission of the port retains the entire fresh packet. */
-  filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
   version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
   path: string;
   profileName?: string;
@@ -10195,6 +10197,8 @@ export interface TelegramUnifiedInputJournalView {
   assertBootstrap(cursor: number | undefined): void;
   bootstrap(cursor: number | undefined, isCurrent: () => boolean): void;
   appendPollingBatch(input: {
+    /** Packet-scoped classification survives pre-entry contention, never a new poll. */
+    filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
     updates: readonly TelegramUpdateJournalInput[];
     expectedCursor: number | undefined;
     cursor: number;
@@ -10499,7 +10503,6 @@ export function createTelegramUnifiedInputJournalView(
       return result;
     });
   const bindingKey = createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity: expectedIdentity });
-  const filterEphemeralUpdates = options.filterEphemeralUpdates;
   const settleQueuedGroup: TelegramUnifiedInputJournalView["settleQueuedGroup"] = input =>
     runUnifiedInputMutation<QueuedInputDisposition>(
       "queued input settlement", input, reason => ({ kind: "refused", reason }),
@@ -10669,8 +10672,8 @@ export function createTelegramUnifiedInputJournalView(
       // Classify only fresh rows. The cursor and replay window describe the full wire response,
       // even when the last row or the entire fresh packet is RAM-only.
       let durable = updates;
-      if (filterEphemeralUpdates) {
-        const retained = filterEphemeralUpdates(structuredClone(updates));
+      if (input.filterEphemeralUpdates) {
+        const retained = input.filterEphemeralUpdates(structuredClone(updates));
         let index = 0;
         durable = updates.filter(row => {
           if (retained[index]?.update_id === row.update_id) { index++; return true; }

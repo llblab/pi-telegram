@@ -1184,7 +1184,7 @@ export declare function createTelegramUpdateJournalBindingRuntime(deps: {
 /** Only a refused source acquisition, never an exception from inside the source loan. */
 export declare class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyError {
 }
-export declare function runTelegramJournalStatePhase<T>(withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T, onWait?: (guard: "state" | "source") => void): T | Promise<T>;
+export declare function runTelegramJournalStatePhase<T>(withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T, onWait?: (guard: "state" | "source") => void, afterRelease?: (result: T) => void): T | Promise<T>;
 type SourceSerializer = NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
 export declare function getTelegramJournalSourceMutexPath(runtimeDir: string): string;
 /**
@@ -1213,8 +1213,6 @@ export declare function telegramJournalAppendAdmission(workspaceAdmission: NonNu
 export interface TelegramUnifiedInputJournalViewOptions {
     workspaceAdmission?: TelegramUpdateJournalStoreOptions["workspaceAdmission"];
     queueRuntimeIdentity?: TelegramUpdateJournalStoreOptions["queueRuntimeIdentity"];
-    /** Trusted polling classifier only. Omission of the port retains the entire fresh packet. */
-    filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
     version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
     path: string;
     profileName?: string;
@@ -1330,6 +1328,8 @@ export interface TelegramUnifiedInputJournalView {
     assertBootstrap(cursor: number | undefined): void;
     bootstrap(cursor: number | undefined, isCurrent: () => boolean): void;
     appendPollingBatch(input: {
+        /** Packet-scoped classification survives pre-entry contention, never a new poll. */
+        filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
         updates: readonly TelegramUpdateJournalInput[];
         expectedCursor: number | undefined;
         cursor: number;

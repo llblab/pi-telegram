@@ -37,7 +37,7 @@ const filterEphemeralUpdates = createTelegramGroupHistoryBatchFilter({
   getAllowedUserId: () => 7, getBotIdentity: () => ({ botId: 99, botUsername: "my_bot" }),
   wantsGroupMessages: chatId => !!groupAccess && chatId === -1001,
 });
-const forwarding = createTelegramUnifiedInputJournalView({ path, version, botIdentity, sourceAccess, filterEphemeralUpdates,
+const forwarding = createTelegramUnifiedInputJournalView({ path, version, botIdentity, sourceAccess,
   onPublicationBoundary(phase) {
     if (interrupt && phase === "after-write-before-rename") authorized = false;
   },
@@ -55,7 +55,7 @@ type Packet = Array<ReturnType<typeof packet>[number] | ReturnType<typeof chatte
 const append = (updates: readonly Packet[number][], expectedCursor: number, cursor: number,
   evidence = updates.map(pollingDigest)) =>
   withTelegramRuntimeStateTransaction(statePath, () => forwarding.appendPollingBatch({
-    updates, expectedCursor, cursor, evidence, isCurrent: () => authorized && current(),
+    updates, expectedCursor, cursor, evidence, filterEphemeralUpdates, isCurrent: () => authorized && current(),
     withPairingAdmission: publish => publish(false),
   }), { attempts: 1 });
 const registry = createTelegramBusFollowerRegistry();

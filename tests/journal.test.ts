@@ -32,7 +32,7 @@ import { createTelegramConfigStore } from "../lib/config.ts";
 import { withTelegramFileTransaction, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction } from "../lib/locks.ts";
 import { sweepFromPeer } from "./fixtures/workspace.ts";
 import { resolveTelegramFollowerJournalPath, resolveTelegramRuntimeDir, resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
-import { createTelegramJournalSourceSerialization, discardRetiredTelegramSessionJournal, TelegramJournalSourceBusyError,
+import { createTelegramJournalSourceSerialization, discardRetiredTelegramSessionJournal, TelegramJournalSourceBusyError, runTelegramJournalStatePhase,
   TELEGRAM_ROUTING_INPUT_TTL_MS,
   canRetainTelegramRoutingText,
   createTelegramUpdateJournalBindingKey,
@@ -4113,6 +4113,28 @@ test(`Journal mutexes exclude another process until native Worker exit (${held})
     assert.equal((await stat(mutex, { bigint: true })).ino, inode);
     assert.equal((await stat(source, { bigint: true })).ino, sourceInode);
   });
+});
+
+test("Delayed journal publication prepares outside State before consumers and cannot replay on preparation failure", async () => {
+  const events: string[] = [];
+  let held = false, attempts = 0;
+  const phase = runTelegramJournalStatePhase(operation => {
+    held = true;
+    try { return operation(); } finally { held = false; }
+  }, () => true, () => {
+    if (!attempts++) throw new TelegramJournalSourceBusyError("source");
+    events.push("publish");
+    queueMicrotask(() => events.push("consume"));
+    return 102;
+  }, undefined, cursor => {
+    assert.equal(held, false);
+    events.push(`prepare:${cursor}`);
+    throw new TelegramJournalSourceBusyError("after publication");
+  });
+  assert.ok(phase instanceof Promise);
+  await assert.rejects(phase, TelegramJournalSourceBusyError);
+  assert.deepEqual(events, ["publish", "prepare:102", "consume"]);
+  assert.equal(attempts, 2);
 });
 
 for (const scenario of ["poll", "forward", "lease-lost", "entered-failure"] as const)

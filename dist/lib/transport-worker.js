@@ -1091,8 +1091,6 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                 version: selectedVersion, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
                 sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
                 withWriterAdmission(operation) { authority.assertCurrent(); return operation(); },
-                // The filter runs only on future polling appends, after group policy is composed.
-                filterEphemeralUpdates: updates => filterEphemeralUpdates(updates),
             }, authority.isCurrent, references));
             if (preparedInput.journalBindingKey !== source.recoveryKey)
                 throw new Error("Worker polling source changed.");
@@ -1474,11 +1472,12 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     };
     // Retry only State/source entry for one synchronous journal transition. Keep
     // Telegram effects, deadlines and any already-entered journal CAS outside retries.
-    const journalPhase = async (updateId, current, commit) => runTelegramJournalStatePhase(operation => authority.withOwnedTransport(operation), current, commit, guard => {
+    const journalPhase = async (updateId, current, commit, afterRelease) => runTelegramJournalStatePhase(operation => authority.withOwnedTransport(operation), current, commit, guard => {
         recordRuntimeEvent("inbound-worker", "Waiting for Telegram journal disposition guard.", {
             phase: "transport-settlement-wait", updateId, guard,
         });
-    });
+    }, afterRelease);
+    const pollingReleaseError = (error) => recordRuntimeEvent("polling", error, { phase: "polling-admission-release" });
     const settle = (input, current, failure) => {
         const batch = Array.isArray(input) ? input : [input], expected = batch[0];
         return journalPhase(expected.updateId, current, () => {
@@ -2468,7 +2467,15 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     await runWithTelegramWorkspaceAdmissionsAsync({
                         ...telegramJournalAppendAdmission(ledger, journalPath, [], cursor),
                         assertCurrent: authority.assertCurrent,
-                        async operation() { await journalPhase(cursor ?? 0, active, () => unified.bootstrap(cursor, active)); },
+                        onReleaseError: pollingReleaseError,
+                        async operation(assertLeasesCurrent) {
+                            if (!assertLeasesCurrent)
+                                throw new Error("Missing Worker bootstrap lease observation.");
+                            await journalPhase(cursor ?? 0, active, () => {
+                                assertLeasesCurrent();
+                                return unified.bootstrap(cursor, active);
+                            });
+                        },
                     });
                 },
                 async append(updates, polling) {
@@ -2477,8 +2484,10 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     if (!ledger || !evidence)
                         throw new Error("Worker polling cursor proof is unavailable.");
                     const isCurrent = () => current() && authority.isCurrent() && (!cutover || cutover.current());
+                    let retained;
                     const append = () => unified.appendPollingBatch({
                         updates, expectedCursor, cursor, evidence, cutover, isCurrent,
+                        filterEphemeralUpdates: packet => retained ??= filterEphemeralUpdates(packet),
                         withPairingAdmission: publish => sharedConfig.withPairingAdmission(profile, tokenDigest, (excluded, operator) => {
                             // Automatic first contact is not the opt-in manual approval policy.
                             // Keep its original eligible for the fenced pairing transaction below.
@@ -2490,13 +2499,18 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     await runWithTelegramWorkspaceAdmissionsAsync({
                         ...telegramJournalAppendAdmission(ledger, journalPath, updates, cursor),
                         assertCurrent: authority.assertCurrent,
-                        async operation() {
+                        onReleaseError: pollingReleaseError,
+                        async operation(assertLeasesCurrent) {
+                            if (!assertLeasesCurrent)
+                                throw new Error("Missing Worker polling lease observation.");
                             if (cutover && (cutover.runtimeKey !== source.runtimeKey || !isCurrent() ||
                                 cutover.clearanceRevision?.() !== cutover.revision))
                                 throw new Error("Worker polling cutover clearance changed.");
-                            const result = await journalPhase(cursor, isCurrent, append);
-                            if (isCurrent())
-                                polling.prepare(result);
+                            await journalPhase(cursor, isCurrent, () => {
+                                assertLeasesCurrent();
+                                return append();
+                            }, result => { if (isCurrent())
+                                polling.prepare(result); });
                         },
                     });
                 },

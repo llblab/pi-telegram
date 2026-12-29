@@ -4597,7 +4597,7 @@ export class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyE
 }
 // Release State before yielding on source contention. Neither an entered mutation
 // nor an ambiguous State close may be repeated.
-export function runTelegramJournalStatePhase(withState, current, commit, onWait) {
+export function runTelegramJournalStatePhase(withState, current, commit, onWait, afterRelease) {
     const deadline = performance.now() + 2_000;
     let reported = false;
     function attempt() {
@@ -4605,7 +4605,7 @@ export function runTelegramJournalStatePhase(withState, current, commit, onWait)
             throw new Error("Telegram journal disposition authority changed.");
         let entered = false, completed = false;
         try {
-            return withState(() => {
+            const published = withState(() => {
                 entered = true;
                 if (!current())
                     throw new Error("Telegram journal disposition authority changed.");
@@ -4613,6 +4613,9 @@ export function runTelegramJournalStatePhase(withState, current, commit, onWait)
                 completed = true;
                 return result;
             });
+            // Prepare before yielding even on delayed entry. A preparation fault cannot replay the commit.
+            afterRelease?.(published);
+            return published;
         }
         catch (error) {
             if (completed || !(error instanceof TelegramFileTransactionBusyError) ||
@@ -6613,7 +6616,6 @@ export function createTelegramUnifiedInputJournalView(options) {
         return result;
     });
     const bindingKey = createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity: expectedIdentity });
-    const filterEphemeralUpdates = options.filterEphemeralUpdates;
     const settleQueuedGroup = input => runUnifiedInputMutation("queued input settlement", input, reason => ({ kind: "refused", reason }), authority => {
         const owner = validateJournalQueueOwnerIdentity(input.owner, path);
         if (!input.receipts.length || (input.operation !== "verify" && input.operation !== "complete"))
@@ -6779,8 +6781,8 @@ export function createTelegramUnifiedInputJournalView(options) {
             // Classify only fresh rows. The cursor and replay window describe the full wire response,
             // even when the last row or the entire fresh packet is RAM-only.
             let durable = updates;
-            if (filterEphemeralUpdates) {
-                const retained = filterEphemeralUpdates(structuredClone(updates));
+            if (input.filterEphemeralUpdates) {
+                const retained = input.filterEphemeralUpdates(structuredClone(updates));
                 let index = 0;
                 durable = updates.filter(row => {
                     if (retained[index]?.update_id === row.update_id) {
