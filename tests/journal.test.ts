@@ -31,7 +31,7 @@ import { getTelegramProcessBirthIdentity } from "../lib/process-identity.ts";
 import { createTelegramConfigStore } from "../lib/config.ts";
 import { withTelegramFileTransaction, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction } from "../lib/locks.ts";
 import { sweepFromPeer } from "./fixtures/workspace.ts";
-import { resolveTelegramFollowerJournalPath, resolveTelegramRuntimeDir, resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
+import { resolveTelegramFollowerJournalPath, resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
 import { createTelegramJournalSourceSerialization, discardRetiredTelegramSessionJournal, TelegramJournalSourceBusyError, runTelegramJournalStatePhase,
   TELEGRAM_ROUTING_INPUT_TTL_MS,
   canRetainTelegramRoutingText,
@@ -44,7 +44,6 @@ import { createTelegramJournalSourceSerialization, discardRetiredTelegramSession
   transitionTelegramUpdateJournalInputQueueGroup,
   type TelegramUpdateJournalInputQueueGroupSource,
   createTelegramUpdateJournalBindingRuntime,
-  TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX,
   createTelegramUpdateJournalBotIdentity,
   TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
   createTelegramUpdateQueueHandoffToken,
@@ -4942,137 +4941,40 @@ for (const queueKind of ["prompt", "control"] as const) {
   });
 }
 
-for (const phase of ["acquire", "release", "lost-release", "stale"] as const) {
-  test(`Session succession waits for exact State admission before the next tombstone (${phase})`, async () => {
-    await withJournalTempDir(async ({ dir }) => {
-      const root = join(dir, "tmp", "pi-telegram"), state = join(root, "state.json"), key = "manual:session";
-      let hold = false, entries = 0, current = true;
-      const blocked = Promise.withResolvers<void>();
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: state, stateProfile: "work",
-        profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
-        owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` }, getProcessLiveness: () => "alive",
-        stateTransaction(path, run, options) {
-          if (hold && entries === (phase === "acquire" || phase === "stale" ? 0 : 1)) {
-            blocked.resolve();
-            return withTelegramRuntimeStateTransaction(path, () => withTelegramRuntimeStateTransaction(path, run, options));
-          }
-          entries++;
-          const result = withTelegramRuntimeStateTransaction(path, run, options);
-          if (phase === "lost-release" && entries === 2 && armed) throw new Error("Lost release ACK");
-          return result;
-        },
-      });
-      let armed = false;
-      const runtime = createTelegramUpdateJournalBindingRuntime({
-        base: { getProfileName: () => "work", getBotToken: () => "fixture", getBotId: () => undefined,
-          getWorkspaceAdmission: () => ledger, withSourceSerialization: createTelegramJournalSourceSerialization(() => join(root, "runtime", "journals.mutex.sqlite")) },
-        getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
-        getFollowerJournalPath: (binding, profile, sid) => resolveTelegramSessionJournalPath(sid!, binding, dir, profile),
-        getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: () => true,
-      });
-      const old = runtime.createRecipientResolver(key, "a")()!, next = runtime.createRecipientResolver(key, "b")()!;
-      const updates = [1, 2].map(update_id => ({ update_id, message: { text: String(update_id) } }));
-      old.journal.appendBatch(updates);
-      const sibling = runtime.createRecipientResolver(key, "orphan")()!;
-      sibling.journal.appendBatch([{ update_id: 3 }]);
-      const lag = await import("../lib/loop-lag.ts");
-      const waits = () => lag.readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
-      const before = waits();
-      hold = armed = true; entries = 0;
-      const adopt = async () => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a",
-        successorSessionId: "b", isCurrent: () => current });
-      const pending = adopt();
-      await Promise.race([blocked.promise, pending.then(() => assert.fail("Missing State contention"), () => {})]);
-      hold = false;
-      if (phase === "stale") current = false;
-      if (waits() !== before) await pending.catch(() => {});
-      assert.equal(waits(), before);
-      assert.equal(runtime.inspectSourceAbandonment(old.recoveryKey, 1)?.operatorAuthorityId, TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX + "b");
-      assert.deepEqual(old.journal.read().entries.map(e => e.updateId), [2]);
-      assert.deepEqual(next.journal.read().entries.map(e => e.update), entries ? updates.slice(0, 1) : []);
-      const removed = sweepFromPeer(root, "work", "fixture", ["b"]);
-      assert.ok(removed.includes(resolveTelegramSessionJournalPath("orphan", key, dir, "work")));
-      assert.ok(runtime.inspectSourceAbandonment(old.recoveryKey, 1), "Peer sweep lost the retained predecessor");
-      if (phase === "stale" || phase === "lost-release") {
-        await assert.rejects(pending);
-        assert.deepEqual(old.journal.read().entries.map(e => e.updateId), [2]);
-        current = true; armed = false;
-        const fresh = await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a",
-          successorSessionId: "c", isCurrent: () => current });
-        assert.deepEqual(fresh.adoptedUpdateIds, [2]);
-        assert.deepEqual(runtime.createRecipientResolver(key, "c")()!.journal.read().entries.map(e => e.update), updates.slice(1));
-        assert.deepEqual(next.journal.read().entries.map(e => e.update), phase === "stale" ? [] : updates.slice(0, 1));
-        assert.deepEqual(sweepFromPeer(root, "work", "fixture", ["c"]).filter(path => path === resolveTelegramSessionJournalPath("a", key, dir, "work")), []);
-      } else {
-        assert.deepEqual((await pending).adoptedUpdateIds, [1, 2]);
-        assert.deepEqual(next.journal.read().entries.map(e => e.update), updates);
-      }
-      assert.deepEqual(ledger.read().leases, []);
-      assert.ok(sweepFromPeer(root, "work", "fixture").includes(resolveTelegramSessionJournalPath("a", key, dir, "work")),
-        "No permanent pin after all named successors leave the keep set");
-    });
-  });
-}
-
-test("Session succession adopts only unclaimed predecessor pending input, committing it away before successor admission", async () => {
+test("Peer sweep preserves historical succession evidence until every named successor leaves", async () => {
   await withJournalTempDir(async ({ dir }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
-    const runtimeIdentity = { instanceId: "same-process", processId: process.pid, processBirthId: "fixture-birth" };
+    const root = join(dir, "tmp", "pi-telegram"), key = "manual:session";
+    const path = (session: string) => resolveTelegramSessionJournalPath(session, key, dir, "work");
     const runtime = createTelegramUpdateJournalBindingRuntime({
-      base: { getProfileName: () => "work", getBotToken: () => "session-adoption-token", getBotId: () => 7,
-        getQueueRuntimeIdentity: () => runtimeIdentity, withSourceSerialization: journalSerialization },
-      getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
-      getFollowerJournalPath: (key, profileName, sid) => resolveTelegramSessionJournalPath(sid!, key, dir, profileName),
-      getActiveFollowerBindingKey: () => "manual:same-process", getActiveFollowerSessionId: () => "session-b",
-      isFollowerRegistered: () => true,
+      base: { getProfileName: () => "work", getBotToken: () => "fixture", getBotId: () => undefined,
+        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(root, "runtime", "journals.mutex.sqlite")) },
+      getLeaderJournalPath: () => join(root, "inbox.work.json"),
+      getFollowerJournalPath: (_, _profile, session) => path(session!),
+      getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: () => true,
     });
-    const key = "manual:same-process";
-    const predecessor = runtime.createRecipientResolver(key, "session-a")()!;
-    const successor = runtime.createRecipientResolver(key, "session-b")()!;
-    const third = runtime.createRecipientResolver(key, "session-c")()!;
-    predecessor.journal.appendBatch([1, 2, 3, 4].map(update_id => ({ update_id, message: { text: `pending-${update_id}` } })));
-    predecessor.journal.markQueued({ queueKind: "prompt", receiptId: "accepted-old-prompt", sourceUpdateIds: [3],
-      owner: { ...runtimeIdentity, sessionGeneration: 1 } });
-    const updates = new Map(predecessor.journal.read().entries.map(entry => [entry.updateId, entry.update]));
-    let current = true;
-    const before = await readJournalFixtureTree(dir);
-    for (const invalid of [{ predecessorSessionId: "session-b" }, { predecessorSessionId: "" }, { isCurrent: () => false }]) {
-      await assert.rejects(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-        successorSessionId: "session-b", isCurrent: () => current, ...invalid }), /Telegram session adoption/);
+    const old = runtime.createRecipientResolver(key, "a")()!;
+    old.journal.appendBatch([{ update_id: 1 }, { update_id: 2 }, { update_id: 3 }]);
+    // Seed the historical wire values independently of the sweep reader.
+    for (const [index, session] of ["b", "c"].entries()) {
+      const entry = old.journal.read().entries.find(row => row.updateId === index + 1)!;
+      old.journal.abandonPending({ journalBindingKey: old.recoveryKey, entry,
+        operatorAuthorityId: "session-successor:" + session, isCurrent: () => true });
     }
-    assert.deepEqual(await readJournalFixtureTree(dir), before, "Refused adoption writes nothing");
-    // Authority loss while writing the private copy leaves the executable source in place, uncommitted.
-    let checks = 0;
-    await assert.rejects(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-b", isCurrent: () => current && ++checks < 4 }), /lost authority/);
-    assert.deepEqual(predecessor.journal.read().entries.map(entry => entry.updateId), [1, 2, 3, 4]);
-    assert.deepEqual(successor.journal.read().entries, []);
-    // Crash after the predecessor commit but before successor admission: preserved privately, never duplicated.
-    const entry4 = predecessor.journal.read().entries.find(entry => entry.updateId === 4)!;
-    predecessor.journal.abandonPending({ journalBindingKey: predecessor.recoveryKey, entry: entry4,
-      operatorAuthorityId: `${TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX}session-b`, isCurrent: () => true });
-    const crashed = runtime.inspectSourceAbandonment(predecessor.recoveryKey, 4)!;
-    assert.equal(crashed.operatorAuthorityId, `${TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX}session-b`);
-    assert.equal(crashed.operatorAuthorityId.startsWith("telegram-owner:"), false, "Owner-cancellation consumers cannot match adoption");
-    const adopted = await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-b", isCurrent: () => current });
-    assert.deepEqual(adopted, { adoptedUpdateIds: [1, 2], retainedUpdateIds: [] }, "Retry reuses the uncommitted private copy");
-    assert.deepEqual(predecessor.journal.read().entries.map(entry => [entry.updateId, entry.state]), [[3, "queued"]],
-      "Accepted queue custody stays with its predecessor owner");
-    assert.deepEqual(successor.journal.read().entries.map(entry => [entry.updateId, entry.state, entry.update]),
-      [[1, "pending", updates.get(1)], [2, "pending", updates.get(2)]]);
-    assert.ok(runtime.inspectSourceAbandonment(predecessor.recoveryKey, 4), "Crash-window original remains privately retained");
-    assert.deepEqual(successor.journal.appendBatch([updates.get(2)!]).duplicateUpdateIds, [2],
-      "A lost-ACK leader retry de-duplicates in the successor journal");
-    assert.deepEqual(await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-b", isCurrent: () => current }), { adoptedUpdateIds: [], retainedUpdateIds: [] });
-    assert.deepEqual(await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-c", isCurrent: () => current }), { adoptedUpdateIds: [], retainedUpdateIds: [] });
-    assert.deepEqual(third.journal.read().entries, [], "A later successor cannot re-adopt committed inputs");
+    runtime.createRecipientResolver(key, "orphan")()!.journal.appendBatch([{ update_id: 4 }]);
+    const before = old.journal.read();
+    for (const session of ["b", "c"]) {
+      const removed = sweepFromPeer(root, "work", "fixture", [session]);
+      if (session === "b") assert.ok(removed.includes(path("orphan")));
+      assert.ok(!removed.includes(path("a")));
+      assert.deepEqual(old.journal.read(), before);
+      assert.equal(runtime.inspectSourceAbandonment(old.recoveryKey, 1)?.operatorAuthorityId, "session-successor:b");
+      assert.equal(runtime.inspectSourceAbandonment(old.recoveryKey, 2)?.operatorAuthorityId, "session-successor:c");
+    }
+    assert.ok(sweepFromPeer(root, "work", "fixture", ["unrelated"]).includes(path("a")));
   });
 });
 
-test("Retired journal data cannot replay on same-session reconnect or be adopted by a successor", async () => {
+test("Retired session evidence remains inspectable without granting replay on reconnect", async () => {
   await withJournalTempDir(async ({ dir }) => {
     const serialize = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     const key = "manual:retired-follower";
@@ -5086,91 +4988,12 @@ test("Retired journal data cannot replay on same-session reconnect or be adopted
     });
     const original = compose();
     original.resolveFollower()!.journal.appendBatch([{ update_id: 7 }]);
-    await original.prepareActiveFollowerSuccession(() => true);
     retired = true;
     assert.equal(compose().resolveFollower(), undefined);
     sessionId = "session-b";
-    assert.deepEqual(await original.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [], retainedUpdateIds: [] });
     assert.deepEqual(original.resolveFollower()!.journal.read().entries, []);
     assert.equal(original.createRecipientResolver(key, "session-a")()!.journal.read().entries[0]?.updateId, 7,
       "Retirement gates execution even while the old file remains available for exact cleanup");
-  });
-});
-
-for (const mode of ["release", "revoke", "replace", "entered"] as const)
-test(`First recipient namespace contends with polling without replaying preparation (${mode})`, async () => {
-  await withJournalTempDir(async ({ dir }) => {
-    const guard = getTelegramJournalSourceMutexPath(resolveTelegramRuntimeDir(dir));
-    const key = "manual:recipient";
-    let session = "original", current = true, entries = 0;
-    const path = resolveTelegramSessionJournalPath(session, key, dir, "work");
-    const runtime = createTelegramUpdateJournalBindingRuntime({
-      base: { getProfileName: () => "work", getBotToken: () => "fixture", getBotId: () => 7,
-        withSourceSerialization: createTelegramJournalSourceSerialization(() => guard) },
-      getLeaderJournalPath: () => resolveTelegramSessionPollingJournalPath("prior", dir, "work"),
-      getFollowerJournalPath: (binding, profile, id) => resolveTelegramSessionJournalPath(id!, binding, dir, profile),
-      getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => session, isFollowerRegistered: () => true,
-      canReplayFollowerSource() {
-        if (++entries === 1 && mode === "entered") throw new TelegramJournalSourceBusyError("inside preparation");
-        return true;
-      },
-    });
-    let preparing!: ReturnType<typeof runtime.prepareActiveFollowerSuccession>;
-    // Keep the source busy through the synchronous first attempt, never across an await.
-    assert.ok(tryTelegramSqliteTransaction(guard, () => {
-      preparing = runtime.prepareActiveFollowerSuccession(() => current);
-      assert.equal(existsSync(dirname(path)), false);
-      if (mode === "revoke") current = false;
-      if (mode === "replace") session = "replacement";
-    }).acquired);
-    if (mode === "release") {
-      assert.equal(await preparing, undefined);
-      assert.ok(existsSync(dirname(path)));
-      assert.equal(existsSync(path), false);
-    } else {
-      await assert.rejects(preparing, mode === "entered" ? /inside preparation/ : /lost successor authority/);
-      assert.equal(existsSync(dirname(path)), false);
-    }
-    assert.equal(entries, mode === "release" || mode === "entered" ? 1 : 0);
-    session = "next";
-    const next = await runtime.prepareActiveFollowerSuccession(() => true);
-    assert.deepEqual(next, mode === "release" ? { adoptedUpdateIds: [], retainedUpdateIds: [] } : undefined);
-  });
-});
-
-test("Active follower succession records the first session and advances only after adoption succeeds", async () => {
-  await withJournalTempDir(async ({ dir }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
-    let sessionId: string | undefined, key = "manual:a";
-    const runtime = createTelegramUpdateJournalBindingRuntime({
-      base: { getProfileName: () => "work", getBotToken: () => "session-succession-token", getBotId: () => 7,
-        withSourceSerialization: journalSerialization },
-      getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
-      getFollowerJournalPath: (bindingKey, profileName, sid) => resolveTelegramSessionJournalPath(sid!, bindingKey, dir, profileName),
-      getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => sessionId, isFollowerRegistered: () => true,
-    });
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "No session identity, no succession");
-    sessionId = "session-a";
-    runtime.createRecipientResolver(key, "session-a")()!.journal.appendBatch([{ update_id: 5, message: { text: "pending" } }]);
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "First preparation only records");
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "Same-session refresh adopts nothing");
-    sessionId = "session-b";
-    await assert.rejects(() => runtime.prepareActiveFollowerSuccession(() => false), /lost successor authority/);
-    assert.deepEqual(runtime.createRecipientResolver(key, "session-a")()!.journal.read().entries.map(entry => entry.updateId), [5]);
-    assert.deepEqual(await runtime.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [5], retainedUpdateIds: [] },
-      "Refused preparation keeps the predecessor and retries");
-    key = "manual:other"; sessionId = "session-c";
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "Another recipient key never adopts");
-    const idle = resolveTelegramSessionJournalPath(sessionId, key, dir, "work");
-    assert.equal(existsSync(idle), false, "Preparation does not manufacture a snapshot");
-    sessionId = "session-d";
-    assert.deepEqual(await runtime.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [], retainedUpdateIds: [] });
-    assert.deepEqual(runtime.createRecipientResolver(key, "session-c")()!.journal.read().entries, []);
-    const missing = dirname(resolveTelegramSessionJournalPath(sessionId, key, dir, "work"));
-    fs.renameSync(missing, `${missing}-moved`);
-    sessionId = "session-e";
-    await assert.rejects(() => runtime.prepareActiveFollowerSuccession(() => true), /missing path component/);
-    assert.equal(existsSync(missing), false, "Succession cannot recreate a lost predecessor");
   });
 });
 

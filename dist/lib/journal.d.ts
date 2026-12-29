@@ -1118,20 +1118,6 @@ export declare function withTelegramResolvedUpdateJournalReference<T>(input: {
     referenceClass: TelegramUpdateJournalReferenceClass;
     operation(binding: TelegramUpdateJournalRuntimeBinding): T;
 }): T | undefined;
-/** Operator-distinct authority: routing never treats it as an owner cancellation. */
-export declare const TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX = "session-successor:";
-export interface TelegramSessionPendingAdoptionInput {
-    recipientBindingKey: string;
-    predecessorSessionId: string;
-    successorSessionId: string;
-    /** Caller proves the successor registration is current and no predecessor worker runs. */
-    isCurrent: () => boolean;
-}
-export interface TelegramSessionPendingAdoptionResult {
-    adoptedUpdateIds: number[];
-    /** Already committed away by an earlier attempt; never re-appended, the private original remains. */
-    retainedUpdateIds: number[];
-}
 export interface TelegramUpdateJournalBindingRuntime {
     resolveLeader: () => TelegramUpdateJournalRuntimeBinding | undefined;
     resolveFollower: () => TelegramUpdateJournalRuntimeBinding | undefined;
@@ -1149,10 +1135,6 @@ export interface TelegramUpdateJournalBindingRuntime {
     }) => TelegramUpdateJournalRuntimeBinding | undefined;
     /** Read-only leader routing proof; the key must come from local custody, never the wire receipt. */
     hasQueueHandoffOffer: (localKey: string, input: TelegramUpdateJournalQueueHandoffInput) => boolean;
-    /** In-process `/new` succession: move unclaimed predecessor pending inputs into the successor session journal. */
-    adoptPredecessorPending: (input: TelegramSessionPendingAdoptionInput) => Promise<TelegramSessionPendingAdoptionResult>;
-    /** Process-local: adopts from the previously prepared session of the same recipient key, then records the active one. */
-    prepareActiveFollowerSuccession: (isCurrent: () => boolean) => Promise<TelegramSessionPendingAdoptionResult | undefined>;
     createRecipientResolver: (recipientBindingKey: string, sessionId?: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;
     createLegacyRecipientResolver: (recipientBindingKey: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;
     createPathResolver: (path: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;

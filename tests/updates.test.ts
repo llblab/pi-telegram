@@ -105,6 +105,7 @@ import {
 } from "../lib/queue.ts";
 import { resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath, resolveTelegramTempDir } from "../lib/paths.ts";
 import { captureTelegramBusHandoffSource, createTelegramBusHandoffSession, createTelegramBusFollowerRegistrationState } from "../lib/bus-follower.ts";
+import { forwardingSource } from "./fixtures/forwarding-source.ts";
 import { delayedWorkspaceAdmission, sweepFromPeer } from "./fixtures/workspace.ts";
 import { createTelegramJournalSourceSerialization, withTelegramJournalFamilyTransaction,
   createTelegramUpdateJournalBindingKey,
@@ -5773,52 +5774,52 @@ test(`Admission runtime assembly fences source I/O on reference admission (${rol
   } finally { await runtimeBinding.onSessionShutdown(); }
 });
 
-for (const phase of ["queued", "acquire", "release"] as const) for (const change of ["registration", "session"] as const)
-test(`Follower adoption fences original ${change} across ${phase} with reused generation`, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "adoption-lifetime-"));
+for (const phase of ["queued", "before begin", "after first begin"] as const) for (const change of ["registration", "session"] as const)
+test(`Shared input recovery fences original ${change} at ${phase} with reused registration generation`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "recovery-lifetime-"));
   const registration = createTelegramBusFollowerRegistrationState(), key = "manual:peer";
-  let generation = 1, armed = false, executions = 0;
+  let generation = 1, preparations = 0, executions = 0;
   const register = () => registration.setRegistered(true, { chatId: 7, threadId: 42 }, { generation: "same", sessionId: "b" });
   register();
   const refs = createTelegramUpdateJournalReferenceRegistry();
   const replace = () => { if (change === "registration") register(); else generation++; };
-  const { admission, attempts } = delayedWorkspaceAdmission(dir, at => {
-    if (at === phase) replace();
-  }, "default", "123:test", () => armed);
-  const journals = createTelegramUpdateJournalBindingRuntime({
-    base: { getBotToken: () => "123:test", getBotId: () => 123, getProfileName: () => undefined,
-      getWorkspaceAdmission: () => admission,
-      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) },
-    getLeaderJournalPath: () => join(resolveTelegramTempDir(dir), "inbox.json"),
-    getFollowerJournalPath: (binding, profile, sid) => resolveTelegramSessionJournalPath(sid!, binding, dir, profile),
-    getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: registration.isRegistered,
-  });
-  const old = journals.createRecipientResolver(key, "a")()!, next = journals.resolveFollower()!;
+  const source = forwardingSource<string>(dir, "peer", key, () => assert.fail("Recovery must not signal before readiness"), () => generation);
   const runtimeBinding = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: registration.isRegistered });
   const follower = createTelegramUpdateAdmissionRuntimeAssembly<TelegramJournaledUpdate & TelegramUpdateFlow, string>({
     runtimeBinding, acquireSourceReference: (_, source) => refs.acquire({ referenceClass: "follower-lifecycle", recoveryKey: source.recoveryKey }),
-    owner: { instanceId: "peer", processId: process.pid, processBirthId: `${process.pid}:peer`, getSessionGeneration: () => generation,
+    owner: { instanceId: "peer", processId: process.pid, processBirthId: source.getOwner().processBirthId, getSessionGeneration: () => generation,
       isContextCurrent: () => true, dispatchNext() {}, requestQueueHandoffReconciliation() {} },
     worker: { async defaultHandle() { executions++; } }, leader: { resolveBinding: () => undefined, hasAuthority: () => false },
-    follower: { resolveBinding: journals.resolveFollower, isRegistered: registration.isRegistered, getGeneration: registration.getGeneration,
+    follower: { resolveBinding: source.input.resolveBinding, isRegistered: registration.isRegistered, getGeneration: registration.getGeneration,
       capturePublicationRegistration: registration.capturePublicationRegistration, prepareUpdateForExecution: update => update,
       async prepareBinding(binding) {
-        await journals.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a", successorSessionId: "b", isCurrent: binding.hasAuthority! });
+        preparations++;
+        assert.deepEqual(refs.list(), [{ referenceClass: "follower-lifecycle", recoveryKey: source.binding.recoveryKey }]);
+        if (phase === "before begin") replace();
+        // Recovery commits one packet synchronously and yields before the next.
+        const recovering = source.input.recover(binding.hasAuthority!);
+        if (phase === "after first begin") {
+          replace();
+          assert.deepEqual(source.read().entries.map(row => row.inputClaim?.phase), ["running", "ready"]);
+        }
+        await recovering;
       } },
   }).follower;
   try {
-    old.journal.appendBatch([{ update_id: 1 }, { update_id: 2 }]);
-    armed = true;
+    source.stageReady([1, 2].map(update_id => ({ update_id, message: { message_id: update_id, text: "pending" } })));
+    const before = source.read();
     const preparation = follower.onTransportChanged(TEST_CONTEXT);
     if (phase === "queued") replace();
-    await assert.rejects(preparation, /superseded|lost successor authority/);
-    assert.equal(attempts(), phase === "release" ? 4 : phase === "queued" ? 0 : 2);
+    await assert.rejects(preparation, /superseded|disposition authority changed|recipient session changed/);
+    assert.equal(preparations, phase === "queued" ? 0 : 1);
     assert.deepEqual(refs.list(), []);
     assert.equal(executions, 0);
-    assert.deepEqual(admission.read().leases, []);
-    assert.deepEqual(old.journal.read().entries.map(e => e.updateId), phase === "queued" ? [1, 2] : [2]);
-    assert.equal(!!journals.inspectSourceAbandonment(old.recoveryKey, 1), phase !== "queued");
-    assert.deepEqual(next.journal.read().entries.map(e => e.updateId), phase === "release" ? [1] : []);
+    const after = source.read();
+    if (phase === "after first begin") {
+      assert.equal(after.entries[0]!.inputClaim?.phase, "running");
+      assert.deepEqual(after.entries[0]!.inputClaim?.owner, before.entries[0]!.inputClaim?.owner);
+      assert.deepEqual(after.entries[1], before.entries[1]);
+    } else assert.deepEqual(after, before);
   } finally { await runtimeBinding.onSessionShutdown(); await rm(dir, { recursive: true, force: true }); }
 });
 

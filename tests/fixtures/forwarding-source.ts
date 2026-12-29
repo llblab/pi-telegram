@@ -42,5 +42,12 @@ export function forwardingSource<T>(root: string, instanceId: string, bindingKey
       withPairingAdmission: commit => commit(false) }));
     return updates.map(row => proof(row.update_id));
   }
-  return { input, prepare, getOwner, publish, proof, read: polling.readSnapshot, binding: input.resolveBinding()! };
+  function stageReady(updates: readonly Journal.TelegramJournaledUpdate[]) {
+    const sources = publish(updates);
+    const result = withTelegramRuntimeStateTransaction(statePath, () => polling.acquireForwarded({
+      sources, updates, owner: getOwner(), recipientBindingKey: bindingKey, nowMs: Date.now(), isCurrent: current,
+    }));
+    assert.equal(result.kind, "acquired");
+  }
+  return { stageReady, input, prepare, getOwner, publish, proof, read: polling.readSnapshot, binding: input.resolveBinding()! };
 }
