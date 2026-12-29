@@ -20596,6 +20596,7 @@ function createBusyWorkerPeer(t: TestContext, dir: string, artifact: "source" | 
       } else {
         // Hold the first handler after atomic append, before even the first media debounce.
         registerTelegramUpdateHandler(async (update, execution) => {
+          if (update.message_reaction) return "pass";
           if ("pi_telegram_album_message_ids" in update.message || Object.getOwnPropertySymbols(update.message).length) process.exit(5);
           if (original) {
             if (update.update_id !== 5 || !execution.isCurrent()) process.exit(4);
@@ -21204,6 +21205,7 @@ for (const [scenario, title, replaceProtected = false] of [
   ["cold cancellation", "recovers only the committed sibling cancellation across replacement"],
   ["album", "routes a cross-batch All album to one busy peer"],
   ["skip album", "skips a whole rerouted All album by its last destination copy"],
+  ["lost album ACK", "preserves destination reactions after a lost album ACK without repeating Forward"],
   ["skip unfamiliar document", "skips a rerouted document only by its destination copy"],
   ["consume first", "protects the tail after a companion consumes the first rerouted album member"],
   ["consume last", "protects the prefix after a companion consumes the last rerouted album member"],
@@ -21229,7 +21231,8 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
   const restartAlbum = foreignAlbum || sameRecipient;
   const unboundMedia = scenario.includes("unfamiliar ");
   const consumed = scenario === "consume first" ? 5 : scenario === "consume last" ? 6 : undefined;
-  const skipMedia = scenario === "skip album" || scenario === "skip unfamiliar document";
+  const lostAlbumAck = scenario === "lost album ACK";
+  const skipMedia = lostAlbumAck || scenario === "skip album" || scenario === "skip unfamiliar document";
   const inPlace = unboundMedia || scenario.startsWith("implicit "), media = skipMedia || inPlace || scenario === "album" || restartAlbum || !!consumed;
   const downloads: unknown[] = [], chooserAnchors: unknown[] = [];
   const cancelSibling = scenario === "cancel sibling";
@@ -21622,7 +21625,29 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         old_reaction: [], new_reaction: [{ type: "emoji", emoji }],
       } });
       const selection = [tap(8, "reroute:"), tap(9, "reroute:")];
+      let dropped = 0;
+      if (lostAlbumAck) {
+        const { Socket } = await import("node:net"), write = Socket.prototype.write;
+        t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
+          if (typeof args[0] === "string" && args[0].includes('"kind":"bus.ack"')) {
+            const ack = JSON.parse(args[0]);
+            if (ack.ok && ack.result?.sourceUpdateId === 5 && ack.result.deliveryId) {
+              dropped++;
+              this.destroy();
+              return true;
+            }
+          }
+          return Reflect.apply(write, this, args);
+        });
+      }
       await deliver(...selection);
+      if (lostAlbumAck) {
+        await waitForRuntimeState(t, "lost album ACK with durable selection", () => dropped === 1 &&
+          readShared().entries.some(row => row.updateId === 8 && row.state === "retry-wait"));
+        const callbacks = readShared().entries.filter(row => !ids.includes(row.updateId));
+        assert.deepEqual(callbacks.map(row => row.update), selection);
+        protectedInputs.push(...callbacks);
+      }
       if (consumed) {
         await waitForRuntimeState(t, "one consumed member and one held sibling", () =>
           intercepted.length >= 2 && packet().entries.length === 1 && readShared().entries.length === 1);
@@ -21712,6 +21737,15 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         ids.map(id => [id, "prompt", queueReceiptId, queueOwner, undefined]));
       assert.equal(prompts.length, 0);
       assert.deepEqual(queued.map(row => (row.inputProvenance?.executionUpdate?.message as import("../lib/telegram-api.ts").TelegramMessage).message_id), forwardedIds.slice(-ids.length));
+      if (sameRecipient) {
+        // A replaced registration may receive a reaction only through the same stable binding.
+        await deliver(reaction(10, forwardedIds.at(-1)!, "👍"));
+        await waitForRuntimeState(t, "recovered destination reaction", () => {
+          const snapshot = readShared();
+          return snapshot.acceptedThroughUpdateId === 10 && !snapshot.entries.some(row => row.updateId === 10);
+        });
+        assert.deepEqual(packet().entries, queued);
+      }
       if (skipMedia) {
         const destinations = forwardedIds.slice(-ids.length);
         const unowned = [reaction(10, ids[0]!, "👍"), reaction(11, messageId, "👍")];
@@ -21736,6 +21770,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
         await waitForRuntimeState(t, "independent prompt after media Skip", () => prompts.length > 0);
         assert.deepEqual(prompts, ["[telegram|thread:B] independent"]);
         assert.deepEqual(readShared().entries, retained);
+        if (lostAlbumAck) {
+          assert.deepEqual([dropped, answers.has("tap-8"), answers.has("tap-9")], [1, false, false]);
+          assert.deepEqual(copies, [[[5, 6], 43], [forwardedIds.slice(0, 2), 42]]);
+        }
         assert.deepEqual(downloads.sort(), originals.map(row => row.message.document.file_id));
         return;
       }

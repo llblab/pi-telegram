@@ -14,7 +14,7 @@ import { buildTelegramCommandAction, getTelegramSelectedMenuName, parseTelegramA
 import { findTelegramImplicitCreation, TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC, recordTelegramRoutingCancellation, matchesTelegramRoutingSource, reconcileTelegramTemporaryExpiry, getTelegramAllInputExpiryView, getTelegramRoutableThreadRecords, TELEGRAM_ROUTING_CHOICE_EXPIRED, publishTelegramReroutedAllInput, editTelegramAllInputChooser, publishTelegramAllInputChooser, TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS, TELEGRAM_ROUTING_CHOOSER_LIMIT } from "./thread-reroute.js";
 import { createTelegramGroupHistoryBatchFilter, createTelegramGroupHistoryBuffer } from "./group-history.js";
 import { createTelegramConfigControls, createTelegramConfigStore, evaluateTelegramSenderAccess, normalizeTelegramChannelTarget, resolveTelegramThreadDisplayMode, setTelegramThreadDisplayMode } from "./config.js";
-import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, runTelegramJournalStatePhase, } from "./journal.js";
+import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalInputSourceDigest, TELEGRAM_FOLLOWER_ALBUM_FIELD, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, runTelegramJournalStatePhase, } from "./journal.js";
 import { claimTelegramElectedWorkerTransport, isSameTelegramLockOwner, resolveTelegramLockKey, runTelegramRuntimeStatePhase, withTelegramRuntimeStateTransaction, TelegramElectedWorkerStopError } from "./locks.js";
 import { createTelegramBusMessageOwnershipRuntime } from "./ownership.js";
 import { resolveAgentDir, resolveTelegramAttachmentsDir, resolveTelegramConfigPath, resolveTelegramTempDir, resolveTelegramRuntimeDir, resolveTelegramSessionsDir, resolveTelegramSessionJournalPath, resolveTelegramStatePath, resolveTelegramRuntimeLogPath, resolveTelegramPreviousSharedRuntimeLogPath } from "./paths.js";
@@ -2174,19 +2174,32 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                         message: messages.length === 1 ? messages[0] : messages,
                                         preparedSources: createForwardSourceProof(source.recoveryKey, selectedDigests) });
                                     assertRecipient();
-                                    if (result.status !== "accepted")
-                                        throw new Error("All destination receipt is unconfirmed.");
-                                    // Reactions carry no Thread. Only the accepted destination copy addresses
-                                    // the waiting prompt, never its original or the chooser's copy.
+                                    const retained = unified && new Map(unified.readSnapshot().entries.map(row => [row.updateId, row]));
                                     const kind = allInputKind(original, operator);
                                     if (kind === "continue" || kind === "text" || kind === "attachment") {
-                                        for (const message of routed)
-                                            recordFollowerMessageOwnership({ follower: client, target, chatId: operator, messageId: message.message_id });
+                                        // A missing ACK can hide durable admission. Require the complete original
+                                        // packet and its exact destination projection for reaction routing only.
+                                        const album = messages.length > 1 && messages.map(message => message.message_id);
+                                        if (result.status === "accepted" || (retained && ids.every((id, i) => {
+                                            const row = retained.get(id), proof = row?.inputClaim ?? row?.inputProvenance;
+                                            return row && proof && !row.queueHandoff && !row.inputClaim?.handoff &&
+                                                proof.recipientBindingKey === ownership.recipientBindingKey &&
+                                                proof.owner.instanceId === client.instanceId && proof.owner.sessionGeneration === client.sessionGeneration &&
+                                                proof.owner.processId === client.pid && proof.owner.processBirthId === client.processBirthId &&
+                                                isDeepStrictEqual(createTelegramUpdateJournalInputSourceDigest(row), selectedDigests[i]) &&
+                                                // Compare the IPC projection, not local reply-anchor symbols or omitted undefined fields.
+                                                isDeepStrictEqual(proof.executionUpdate, JSON.parse(JSON.stringify({ update_id: id,
+                                                    message: album ? { ...messages[i], [TELEGRAM_FOLLOWER_ALBUM_FIELD]: album } : messages[i] })));
+                                        }))) {
+                                            for (const message of routed)
+                                                recordFollowerMessageOwnership({ follower: client, target, chatId: operator, messageId: message.message_id });
+                                        }
                                     }
-                                    if (unified) {
+                                    if (result.status !== "accepted")
+                                        throw new Error("All destination receipt is unconfirmed.");
+                                    if (retained) {
                                         // The recipient already owns (or has spent) these rows. Never
                                         // convert a destination ACK into permission to erase a claim.
-                                        const retained = new Map(unified.readSnapshot().entries.map(row => [row.updateId, row]));
                                         for (const id of ids) {
                                             const row = retained.get(id);
                                             if (row && !row.inputClaim && !row.inputProvenance)
