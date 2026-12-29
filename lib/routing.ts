@@ -2145,8 +2145,10 @@ export function createTelegramInboundRouteRuntime<
       const execution = Updates.getTelegramUpdateExecutionFence(first);
       const assertCurrent = () => {
         follower?.();
-        if (epoch !== deps.getCurrentLeaderEpoch?.() || follower && (target.threadId === undefined ||
-            !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))) throw new TelegramApi.TelegramApiAuthorityError(false);
+        // The Worker host is also a registered recipient, including in a threadless Classic DM.
+        if (epoch !== deps.getCurrentLeaderEpoch?.() ||
+            follower && !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))
+          throw new TelegramApi.TelegramApiAuthorityError(false);
       };
       return { assertCurrent, classify(file, error, reply, exhausted) {
         const source = file.source;

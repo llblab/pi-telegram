@@ -5356,12 +5356,16 @@ for (const [status, caption, outcome] of [
   });
 });
 
-for (const mode of ["current", "wrong-thread", "unbound", "lost-success", "lost-failure"] as const)
-test(`Follower attachment queue requires its exact live registration (${mode})`, async () => {
+for (const classic of [false, true])
+for (const mode of ["current", "wrong-thread", "wrong-chat", "unbound", "lost-success", "lost-failure"] as const)
+test(`Follower attachment queue requires its exact live registration (${classic ? "Classic" : "Threaded"}/${mode})`, async () => {
+  const thread = classic ? {} : { message_thread_id: 42 };
   let current = true, calls = 0;
   const { routeRuntime, telegramQueueStore } = createRouteHarness({
     captureFollowerRegistrationAuthority: () => () => { if (!current) throw new Error("registration lost"); },
-    getRegisteredFollowerTarget: () => mode === "unbound" ? undefined : { chatId: 7, threadId: mode === "wrong-thread" ? 9 : 42 },
+    getRegisteredFollowerTarget: () => mode === "unbound" ? undefined : {
+      chatId: mode === "wrong-chat" ? 8 : 7, ...(mode === "wrong-thread" ? { threadId: 9 } : classic ? {} : { threadId: 42 }),
+    },
     async downloadFile() {
       calls++;
       if (mode.startsWith("lost")) current = false;
@@ -5369,7 +5373,7 @@ test(`Follower attachment queue requires its exact live registration (${mode})`,
       throw new TelegramApi.TelegramFileIdInvalidError();
     },
   });
-  const pending = routeRuntime.handleUpdate({ message: { message_id: 8, message_thread_id: 42, chat: { id: 7, type: "private" },
+  const pending = routeRuntime.handleUpdate({ message: { message_id: 8, ...thread, chat: { id: 7, type: "private" },
     from: { id: 7, is_bot: false }, document: { file_id: "file", file_name: "report.bin" } } }, { cwd: "/repo" });
   if (mode === "current") {
     await pending;
@@ -5378,7 +5382,7 @@ test(`Follower attachment queue requires its exact live registration (${mode})`,
     await assert.rejects(pending);
     assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
   }
-  assert.equal(calls, mode === "unbound" || mode === "wrong-thread" ? 0 : 1);
+  assert.equal(calls, mode === "unbound" || mode.startsWith("wrong-") ? 0 : 1);
 });
 
 for (const reply of [false, true]) test(`Private unavailable document enters the agent queue (reply=${reply})`, async () => {

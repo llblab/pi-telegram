@@ -20641,7 +20641,7 @@ function createBusyWorkerPeer(t: TestContext, dir: string, artifact: "source" | 
   return { launchPeer, checkpoint, release, stopPeer };
 }
 
-function installWorkerPeerPolling(botId: number, batches: Record<number, Promise<Response>> = {}, mode: "threaded" | "classic" = "threaded") {
+function installWorkerPeerPolling(botId: number, batches: Record<number, Promise<Response>> = {}, mode: "threaded" | "classic" = "threaded", downloads?: string[]) {
   const offsets: unknown[] = [], topicCalls: string[] = [], sends: string[] = [];
   const polls = { thread: 40, active: 0, peak: 0, closed: 0 };
   const restore = setTestFetch(async (input, init) => {
@@ -20649,6 +20649,11 @@ function installWorkerPeerPolling(botId: number, batches: Record<number, Promise
     if (method === "getMe") return ok({ id: botId, username: "fixture_bot", has_topics_enabled: mode === "threaded" });
     const body = parseJsonRequestBody(init);
     if (method.includes("ForumTopic") || body?.message_thread_id !== undefined) topicCalls.push(method);
+    if (downloads && method === "getFile") {
+      downloads.push(String(body?.file_id));
+      return ok({ file_path: body?.file_id });
+    }
+    if (downloads && (method === "one.txt" || method === "two.txt")) return new Response(method);
     if (method === "createForumTopic") return ok({ message_thread_id: ++polls.thread });
     if (method === "sendMessage" || method === "sendRichMessage") {
       const probe = JSON.stringify(body)?.match(/(?:incumbent|challenger)-(?:before|after)/)?.[0];
@@ -20790,8 +20795,10 @@ test(lost ? `Classic Worker honors Skip received during a host stall despite los
 }, 15000);
 
 for (const artifact of ["source", "compiled"] as const)
-for (const ack of ["accepted", "lost"] as const)
-test(`Classic DM prioritizes and edits the original queued prompt after a ${ack} forwarding ACK (${artifact})`, async t => {
+for (const scenario of ["accepted", "lost", "album priority", "album skip"] as const)
+test(scenario.startsWith("album") ? `Classic DM preserves cross-poll ${scenario} after losing the last member ACK (${artifact})`
+  : `Classic DM prioritizes and edits the original queued prompt after a ${scenario} forwarding ACK (${artifact})`, async t => {
+  const album = scenario.startsWith("album"), downloads: string[] = [];
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture();
   const bot = { botToken: "123:queue-dm", botId: 123 }, sessionId = "queue-dm";
   const chat = { id: 77, type: "private" }, from = { id: 77, is_bot: false };
@@ -20806,7 +20813,7 @@ test(`Classic DM prioritizes and edits the original queued prompt after a ${ack}
     Journal.createTelegramUpdateJournalBotIdentity(bot));
   const batches = Array.from({ length: 5 }, () => Promise.withResolvers<Response>());
   const { offsets, topicCalls, restore } = installWorkerPeerPolling(bot.botId,
-    Object.fromEntries(batches.map((batch, i) => [i + 1, batch.promise])), "classic");
+    Object.fromEntries(batches.map((batch, i) => [i + 1, batch.promise])), "classic", album ? downloads : undefined);
   const prompts: string[] = [];
   const { pi, handlers, commands } = createRuntimePiHarness({ sendUserMessage(content) {
     prompts.push(getRuntimeHarnessMessageText(content));
@@ -20819,9 +20826,9 @@ test(`Classic DM prioritizes and edits the original queued prompt after a ${ack}
   t.mock.method(Socket.prototype, "write", function (this: import("node:net").Socket, ...args: Parameters<typeof write>) {
     if (typeof args[0] === "string" && args[0].includes('"kind":"bus.ack"')) {
       const packet = JSON.parse(args[0]);
-      if (packet.ok && packet.result?.sourceUpdateId === 103 && packet.result.deliveryId) {
+      if (packet.ok && packet.result?.sourceUpdateId === (album ? 104 : 103) && packet.result.deliveryId) {
         receipts++;
-        if (ack === "lost") { this.destroy(); return true; }
+        if (scenario !== "accepted") { this.destroy(); return true; }
       }
     }
     return Reflect.apply(write, this, args);
@@ -20832,6 +20839,72 @@ test(`Classic DM prioritizes and edits the original queued prompt after a ${ack}
     extension(pi, runtimeMenuSettings, undefined, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
     await handlers.get("session_start")!({}, ctx);
     await commands.get("telegram-connect")!.handler("", ctx);
+    const finish = async () => {
+      await handlers.get("agent_end")!({ messages: [] }, ctx);
+      await handlers.get("agent_settled")!({ aborted: false }, ctx);
+    };
+    if (album) {
+      const skip = scenario === "album skip";
+      const members = ["one.txt", "two.txt"].map((name, i) => ({ update_id: 103 + i, message: {
+        chat, from, message_id: 503 + i, date: priority.message_reaction.date, media_group_id: "direct",
+        document: { file_id: name, file_name: name, file_unique_id: name }, ...(i ? { caption: "compare" } : {}),
+      } }));
+      // Put independent work behind Skip, or ahead of Priority, to prove the reaction changed dispatch.
+      batches[0]!.resolve(createRuntimeTelegramApiResponse(skip ? [members[0]] : [first]));
+      if (!skip) {
+        await waitForRuntimeState(t, "earlier normal receipt", () => offsets.length >= 2 && read().entries[0]?.state === "queued");
+        batches[1]!.resolve(createRuntimeTelegramApiResponse([members[0]]));
+      }
+      const index = skip ? 1 : 2;
+      await waitForRuntimeState(t, "first member admitted in its own poll", () => offsets.length > index &&
+        read().entries.at(-1)?.inputClaim?.phase === "running");
+      assert.deepEqual(downloads, []);
+      const reaction = { update_id: 105, message_reaction: { ...priority.message_reaction, message_id: 504,
+        new_reaction: [{ type: "emoji", emoji: skip ? "👎" : "👍" }] } };
+      batches[index]!.resolve(createRuntimeTelegramApiResponse([members[1], reaction]));
+      const traceAlbum = () => {
+        const snapshot = read();
+        t.diagnostic(JSON.stringify({ offsets, receipts, downloads: downloads.length, cursor: snapshot.acceptedThroughUpdateId,
+          rows: snapshot.entries.map(row => [row.updateId, row.state, row.inputClaim?.phase, row.failure?.failureClass]),
+          phases: workerFailurePhases(dir) }));
+      };
+      t.signal.addEventListener("abort", traceAlbum, { once: true });
+      try {
+        await waitForRuntimeState(t, "one direct album receipt and settled reaction", () => {
+          const snapshot = read();
+          return receipts > 0 && snapshot.acceptedThroughUpdateId === 105 && snapshot.entries.length === index + 1 &&
+            snapshot.entries.every(row => row.state === "queued");
+        });
+      } finally { t.signal.removeEventListener("abort", traceAlbum); }
+      const queued = read().entries, rows = queued.slice(-2);
+      const instance = Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport)?.instanceId;
+      for (const [i, member] of members.entries()) {
+        assertClassicReceipt(rows[i], instance, rows[0]!.inputProvenance!.recipientBindingKey, member);
+        assert.equal(rows[i]!.queueReceiptId, rows[0]!.queueReceiptId);
+        assert.deepEqual(rows[i]!.queueOwner, rows[0]!.queueOwner);
+      }
+      if (skip) {
+        batches[2]!.resolve(createRuntimeTelegramApiResponse([dm(106, "normal")]));
+        await waitForRuntimeState(t, "independent receipt after album", () => read().entries[2]?.state === "queued");
+        assert.deepEqual(read().entries.slice(0, 2), rows);
+      }
+      assert.deepEqual(prompts, []);
+      ctx.isIdle = () => true;
+      await finish();
+      await waitForRuntimeState(t, "first dispatch after album reaction", () => prompts.length > 0);
+      if (!skip) {
+        assert.match(prompts[0]!, /^\[telegram\] compare[\s\S]*one\.txt[\s\S]*two\.txt/);
+        assert.deepEqual(read().entries, [queued[0]]);
+        await handlers.get("agent_start")!({}, ctx);
+        await finish();
+        await waitForRuntimeState(t, "normal dispatch after priority album", () => prompts.length > 1);
+      }
+      assert.equal(prompts.length, skip ? 1 : 2);
+      assert.equal(prompts.at(-1), "[telegram] normal");
+      assert.deepEqual(read().entries, []);
+      assert.deepEqual([receipts, downloads.sort(), topicCalls, readWorkerWorkspaceBindings(dir)], [1, ["one.txt", "two.txt"], [], []]);
+      return;
+    }
     for (const [i, input] of [first, second].entries()) {
       batches[i]!.resolve(createRuntimeTelegramApiResponse([input]));
       await waitForRuntimeState(t, "separate Classic receipt " + i, () => offsets.length >= i + 2 &&
@@ -20856,10 +20929,6 @@ test(`Classic DM prioritizes and edits the original queued prompt after a ${ack}
     await waitForRuntimeState(t, "unowned Classic updates", () => offsets.length >= 6);
     assert.deepEqual(prompts, []);
     ctx.isIdle = () => true;
-    const finish = async () => {
-      await handlers.get("agent_end")!({ messages: [] }, ctx);
-      await handlers.get("agent_settled")!({ aborted: false }, ctx);
-    };
     await finish();
     await waitForRuntimeState(t, "revised priority prompt", () => prompts.length > 0);
     assert.deepEqual(prompts, ["[telegram] revised"]);
