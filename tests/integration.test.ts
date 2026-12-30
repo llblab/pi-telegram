@@ -6102,6 +6102,43 @@ function readWorkerQueueOwner(dir: string, sessionId: string, profile = "default
     instanceId: owner.instanceId, profileKey: owner.profileKey };
 }
 
+function holdWorkerSourceUntil(agentDir: string, expected: Record<string, unknown>) {
+  // Pi also reads the shared source. Its synchronous observation cannot own
+  // the release timer for a guard that the observation itself may need.
+  const probe = new Worker(`
+    const { workerData: { guard, log, expected }, parentPort } = require("node:worker_threads");
+    const db = new (require("node:sqlite").DatabaseSync)(guard);
+    db.exec("PRAGMA journal_mode = MEMORY; BEGIN IMMEDIATE");
+    const start = Date.now();
+    parentPort.postMessage("held");
+    const timer = setInterval(() => {
+      const wait = require("node:fs").readFileSync(log, "utf8").split("\\n").slice(0, -1).map(JSON.parse)
+        .find(({at, details: d}) => at >= start && Object.entries(expected).every(([key, value]) => d?.[key] === value));
+      if (!wait && Date.now() - start < 750) return;
+      clearInterval(timer);
+      db.close();
+      parentPort.postMessage(wait?.at);
+    }, 5);
+  `, { eval: true, execArgv: [], workerData: {
+    expected, guard: Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(agentDir)),
+    log: Paths.resolveTelegramRuntimeLogPath(agentDir),
+  } });
+  const held = Promise.withResolvers<void>();
+  let observedAt: number | undefined;
+  const finished = new Promise<number | undefined>(resolve => {
+    probe.once("error", held.reject);
+    probe.on("message", value => {
+      if (value === "held") held.resolve();
+      else observedAt = value;
+    });
+    probe.once("exit", code => {
+      held.reject(new Error("Source guard exited before acquisition"));
+      resolve(code === 0 ? observedAt : undefined);
+    });
+  });
+  return { held: held.promise, finished, stop: () => probe.terminate() };
+}
+
 function unifiedWorkerReader(dir: string, path: string, botIdentity: Journal.TelegramUpdateJournalBotIdentity, profile = "default") {
   const serialize = Journal.createTelegramJournalSourceSerialization(() =>
     Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
@@ -17324,36 +17361,13 @@ test(`Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
       phase = "hold-chooser-arm";
       await waitForCondition(() => replies.some(body => body.message_thread_id === 42 && body.reply_markup), 750, t.signal);
       assert.deepEqual(journal.read().entries, [pending[0]], "The independently dispatched Thread input cannot settle the All source before chooser ACK");
-      // Pi also reads the shared source. Its synchronous observation cannot own
-      // the release timer for a guard that the observation itself may need.
-      const probe = new Worker(`
-        const { workerData: { guard, log }, parentPort } = require("node:worker_threads");
-        const db = new (require("node:sqlite").DatabaseSync)(guard);
-        db.exec("PRAGMA journal_mode = MEMORY; BEGIN IMMEDIATE");
-        const start = Date.now();
-        parentPort.postMessage("held");
-        const timer = setInterval(() => {
-          const wait = require("node:fs").readFileSync(log, "utf8").split("\\n").slice(0, -1).map(JSON.parse)
-            .find(({at, details: d}) => at >= start && d?.phase === "transport-settlement-wait" && d.guard === "source" && d.updateId === 1);
-          if (!wait && Date.now() - start < 750) return;
-          clearInterval(timer);
-          db.close();
-          parentPort.postMessage(wait?.at);
-        }, 5);
-      `, { eval: true, execArgv: [], workerData: {
-        guard: Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(agentDir)),
-        log: Paths.resolveTelegramRuntimeLogPath(agentDir),
-      } });
+      const probe = holdWorkerSourceUntil(agentDir, { phase: "transport-settlement-wait", guard: "source", updateId: 1 });
       try {
-        await new Promise<void>((resolve, reject) => {
-          probe.on("error", reject);
-          probe.on("message", value => {
-            if (value === "held") chooserAck.resolve();
-            else armBlockedAt = value;
-          });
-          probe.once("exit", code => code === 0 && armBlockedAt ? resolve() : reject(new Error("Chooser did not wait for source entry")));
-        });
-      } finally { await probe.terminate(); }
+        await probe.held;
+        chooserAck.resolve();
+        armBlockedAt = await probe.finished;
+        assert.ok(armBlockedAt, "Chooser did not wait for source entry");
+      } finally { await probe.stop(); }
     }
     phase = "await-routing-tab";
     await waitForCondition(() => (routeOnly && !file ? !!journal.read().entries.find(row => row.updateId === 1)?.routingInput : deletions.length > 0) &&
@@ -24105,7 +24119,7 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
       // Observe the exact busy recipient receipt independently of the Worker answer.
       const original = () => readShared().entries.find(entry => entry.updateId === row.updateId);
       let queued: Journal.TelegramUpdateJournalEntry | undefined;
-      let heldSource: import("node:sqlite").DatabaseSync | undefined;
+      let heldSource: ReturnType<typeof holdWorkerSourceUntil> | undefined;
       if (cancelSibling || firstUnfamiliar) {
         ctx.isIdle = () => false;
         beforeAnswer = async () => {
@@ -24118,9 +24132,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
           assert.deepEqual([projection.message_id, projection.message_thread_id], [forwardedIds[0], before.target.threadId]);
           if (cancelSibling) {
             // Force source contention first. After release the queued original must independently veto cleanup.
-            heldSource = new (process.getBuiltinModule("node:sqlite")!.DatabaseSync)(
-              Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)));
-            heldSource.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE");
+            heldSource = holdWorkerSourceUntil(dir, {
+              phase: "temporary-thread-cleanup", threadId: 42, guard: "source", requestIssued: false,
+            });
+            await heldSource.held;
           }
         };
       }
@@ -24136,10 +24151,10 @@ test(`Paired Worker ${title} (${artifact})`, async t => {
           await deliver(...selection, ...(late ? [late] : []));
           await waitForRuntimeState(t, "All selection answer", () => answers.has(selection[0].callback_query.id));
           if (cancelSibling) {
-            await waitForVeto("source");
-            assert.ok(heldSource?.isTransaction);
+            assert.ok(await heldSource?.finished, "Cleanup must observe the held polling source");
+            assert.deepEqual(deleted, []);
           }
-        } finally { heldSource?.close(); }
+        } finally { await heldSource?.stop(); }
         if (lost) assert.match(String(answers.get(`tap-${updateId - 1}`)), /unconfirmed/i);
         else if (sharedRestore) assert.equal(answers.get(selection[0].callback_query.id), "Restored");
         else assert.equal(answers.get(selection[0].callback_query.id), "Sent");
