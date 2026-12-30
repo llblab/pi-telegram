@@ -6484,6 +6484,9 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(
       readUnifiedPollingCursor() {
         return storage.withSourceSerialization?.(() => {
           storage.assertStorage();
+          // Status can precede elected provisioning. A missing session directory
+          // supplies no cursor; do not create it or relax strict custody reads.
+          if (!lstatSync(dirname(path), { throwIfNoEntry: false })) return undefined;
           const source = readTelegramUpdateJournalSource({ ...sourceAccess, path, profile: profileName, botIdentity,
             version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
           return source.kind === "present" ? source.file.acceptedThroughUpdateId : undefined;

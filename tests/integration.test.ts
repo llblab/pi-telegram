@@ -6052,6 +6052,7 @@ function workerFailurePhases(dir: string) {
       try { event = JSON.parse(line); } catch { return []; }
       const phase = label(event?.details?.phase);
       const message = typeof event?.message === "string" ? event.message : "";
+      if (phase === "worker-transport-ended") return [[phase, label(event.details.reason), event.details.stopRequested === true ? "requested" : "unrequested"]];
       if (phase === "follower-register-rejected") {
         const cause = event.category === "bus" && event.details.source === "leader" ? registration.get(message) : undefined;
         return [[phase, undefined, cause ?? "unknown"]];
@@ -11173,8 +11174,8 @@ void testRoot(`Missing State startup with journal evidence (${evidence})`, { con
       const notices: string[] = [];
       ctx.ui.notify = (...args: unknown[]) => { notices.push(String(args[0])); };
       await h.commands.get("telegram-status")!.handler("--debug", ctx);
-      if (evidence === "flat") assert.match(notices.join("\n"), /last_update_id: 43/);
-      else assert.doesNotMatch(notices.join("\n"), /last_update_id: 42/);
+      assert.match(notices.join("\n"), /last_update_id: null\b/, "Only an active unified source supplies the debug cursor");
+      assert.equal(fs.existsSync(dirname(Paths.resolveTelegramSessionPollingJournalPath("replacement", dir))), false);
       assert.deepEqual(await inventory(), before);
     } else {
       assert.ok(before.length);
@@ -11433,12 +11434,15 @@ for (const profile of [undefined, "work"] as const) for (const boundary of ["rev
       await commands.get("telegram-connect")!.handler(profile ?? "", ctx);
       await waitForCondition(() => !!releaseReview && !!releaseSettingsUpdate);
       const pollingPath = (Locks.readTelegramRuntimeState(Paths.resolveTelegramStatePath(agentDir)).profiles[profile ?? "default"]!.transport as { journalPath: string }).journalPath;
-      const pollingJournal = Journal.createTelegramUpdateJournalStore({ path: pollingPath, profileName: profile ?? "default",
-        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: bot.botToken, botId: bot.botId }) });
+      const readPolling = unifiedWorkerReader(agentDir, pollingPath, Journal.createTelegramUpdateJournalBotIdentity(bot), profile);
+      const drainedAt = (cursor: number) => {
+        const snapshot = readPolling();
+        return snapshot.acceptedThroughUpdateId === cursor && snapshot.entries.length === 0;
+      };
       const completeSettingsMenu = async (expectedCount: number) => {
         await waitForCondition(() => !!releaseSettingsUpdate && !!releaseReview);
         releaseSettingsUpdate!();
-        await waitForAsyncCondition(async () => settingsMenuCount === expectedCount && pollingJournal.read().entries.length === 0);
+        await waitForAsyncCondition(async () => settingsMenuCount === expectedCount && readPolling().entries.length === 0);
         await waitForCondition(() => (Locks.readTelegramRuntimeState(Paths.resolveTelegramStatePath(agentDir)).profiles[profile ?? "default"]!
           .admission as { leases: unknown[] }).leases.length === 0, 8_000);
         await waitForCondition(() => !!releaseReview);
@@ -11575,6 +11579,7 @@ for (const profile of [undefined, "work"] as const) for (const boundary of ["rev
         const successorTransport = Locks.readTelegramRuntimeState(statePath).profiles[profile ?? "default"]!.transport;
         releaseCreation!();
         await followerConnect;
+        phase = "revoked-leader-shutdown";
         await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx);
         await follower.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, followerCtx);
         followerStarted = false;
@@ -11636,7 +11641,7 @@ for (const profile of [undefined, "work"] as const) for (const boundary of ["rev
       assert.equal(work[0]?.entries[0]?.state, "prepared");
       assert.equal(work[0]?.entries[0]?.issuedAtMs, undefined);
       assert.deepEqual(work[0]?.entries[0]?.target, inactiveBinding.target);
-      await waitForCondition(() => pollingJournal.read().acceptedThroughUpdateId === 100 && pollingJournal.read().entries.length === 0);
+      await waitForCondition(() => drainedAt(100));
       assert.equal(dirname(service.path), dirname(cleanupStorage.path));
       assert.deepEqual((await readdir(join(directory, "journals"))).sort(), [basename(service.path), basename(cleanupStorage.path)].sort());
       assert.equal((await readdir(Paths.resolveTelegramRuntimeDir(agentDir))).some(name => name.endsWith(".tmp")), false);
@@ -11665,7 +11670,7 @@ for (const profile of [undefined, "work"] as const) for (const boundary of ["rev
       assert.ok(releaseReview);
       releaseReview();
       await waitForCondition(() => reviewAnswers.filter(answer => answer === "Review prepared. No tabs were deleted").length === 2 &&
-        pollingJournal.read().acceptedThroughUpdateId === 102 && pollingJournal.read().entries.length === 0);
+        drainedAt(102));
       assert.deepEqual(await readFile(cleanupStorage.path), cleanupBeforeRestart, "Repeated production review reuses the same work set without issuance or rewriting");
       assert.deepEqual(ThreadCleanupManager.createTelegramThreadCleanupWorkStore(cleanupOptions).list(), work);
       const workspaceAfterRestart = Threads.parseTelegramWorkspaceStateSection(Locks.readTelegramRuntimeState(Paths.resolveTelegramStatePath(agentDir)).profiles[profile ?? "default"]!.workspace, profile ?? "default")!;
@@ -11681,6 +11686,9 @@ for (const profile of [undefined, "work"] as const) for (const boundary of ["rev
       assert.equal(methods.includes("deleteForumTopic"), false);
       for (const [name, bytes] of Object.entries(oldFiles)) assert.equal(await readFile(join(oldDir, name), "utf8"), bytes);
       assert.deepEqual((await readdir(oldDir)).sort(), Object.keys(oldFiles).sort());
+    } catch (error) {
+      t.diagnostic(JSON.stringify({ phase, events: workerFailurePhases(agentDir) }));
+      throw error;
     } finally {
       phase = `cleanup-after:${phase}`;
       releaseCreation?.();
@@ -15246,8 +15254,9 @@ test(`Production separate OS startup converges through original admission (${art
           // the exact callback's removal, not a Pi routing hook in another isolate.
           await waitForAsyncCondition(async () => observe(() =>
             serializeSource(() => {
-              const evidence = Journal.inspectTelegramUpdateJournalFamily({
+              const evidence = Journal.readTelegramUpdateJournalSource({
                 ...Journal.telegramJournalSourceAccess(journalPath), path: journalPath, profile: selected,
+                version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
                 botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: bot.botToken, botId: bot.botId }),
               });
               return evidence.kind === "present" && evidence.file.acceptedThroughUpdateId === id &&
@@ -24687,6 +24696,12 @@ test("Cancelled threaded startup cannot restart health or overwrite a replacemen
 
 for (const loss of ["ownership", "persistent-conflict"] as const) {
 test(`Extension runtime preserves accepted work and fences delivery after ${loss}`, async t => {
+  // Each harness is a fresh Pi, not a reload inheriting another harness's suspended tool selection.
+  const key = Symbol.for("@llblab/pi-telegram:model-context-suspended-tools");
+  const globals = globalThis as unknown as Record<symbol, unknown>;
+  const previous = globals[key];
+  delete globals[key];
+  t.after(() => { if (previous === undefined) delete globals[key]; else globals[key] = previous; });
   let replacement: Awaited<ReturnType<typeof replacePollingWorkerOwner>> | undefined;
   const telegramConfig = await createRuntimeTelegramConfigFixture();
   const sentMessages: RuntimeHarnessMessage[] = [];
@@ -24775,22 +24790,12 @@ test(`Extension runtime preserves accepted work and fences delivery after ${loss
     // The transport section names the polling journal hosted by the leading session.
     const journalPath = Locks.readTelegramLockJournalPath((await readRuntimeTelegramLocks()).default)!;
     assert.match(journalPath, /sessions[\\/][^\\/]+[\\/]inbox\.json$/u);
-    const directory = dirname(journalPath);
-    const recipients = (await readdir(directory)).filter(name => /^journal\.[a-f0-9]+\.json$/u.test(name));
-    assert.equal(recipients.length, 1, "Only the registered recipient holds queued work");
-    const runtimeJournal = Journal.createTelegramUpdateJournalStore({
-      path: join(directory, recipients[0]!),
-      botIdentity: Journal.createTelegramUpdateJournalBotIdentity({
-        botToken: "123:abc", botId: 123,
-      }),
-    });
-    await waitForAsyncCondition(async () =>
-      runtimeJournal
-        .read()
-        .entries.some(
-          (entry) => entry.updateId === 2 && entry.state === "queued",
-        ),
-    );
+    const readPolling = unifiedWorkerReader(await ensureRuntimeAgentDir(), journalPath,
+      Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:abc" }));
+    const queued = () => readPolling().entries.find(entry => entry.updateId === 2 && entry.state === "queued");
+    await waitForCondition(() => !!queued());
+    const receipt = queued();
+    assert.ok(receipt?.queueReceiptId && receipt.inputProvenance);
     await handlers.get("agent_start")?.({}, ctx);
     if (loss === "ownership") {
       replacement = await replacePollingWorkerOwner();
@@ -24803,7 +24808,7 @@ test(`Extension runtime preserves accepted work and fences delivery after ${loss
       assert.match(notices.at(-1)!, /state: stopped\s+phase: stopped\s+stop_reason: persistent-conflict/u);
       assert.equal(Locks.parseTelegramLockEntry((await readRuntimeTelegramLocks()).default), undefined, "Released: no owner remains");
       assert.equal(Locks.readTelegramLockJournalPath((await readRuntimeTelegramLocks()).default), journalPath, "The pointer keeps polling custody");
-      assert.ok(runtimeJournal.read().entries.some((entry) => entry.updateId === 2 && entry.state === "queued"));
+      assert.deepEqual(queued(), receipt);
     }
     await handlers.get("agent_end")?.(
       {
