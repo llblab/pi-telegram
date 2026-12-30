@@ -68,7 +68,6 @@ const telegramBusProtocolIdentity = Bus.createTelegramCurrentBusProtocolIdentity
     Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_ACK,
     Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_STEER,
     Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY,
-    Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES,
     Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT,
     Bus.TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME,
     Bus.TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE,
@@ -81,9 +80,8 @@ const telegramBusProtocolIdentity = Bus.createTelegramCurrentBusProtocolIdentity
     Bus.TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
     Bus.TELEGRAM_BUS_CAPABILITY_SLOT_JOURNAL_RETIREMENT,
     Bus.TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION,
+    // Worker Restore pins prompts only. Routed commands use ordinary recipient admission.
     ...Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES,
-    Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET,
-    Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
     Bus.TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT,
     Bus.TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY,
     Bus.TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
@@ -1658,32 +1656,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
             capability: Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
         }),
     });
-    const selectedMenuCaller = BusFollower.createTelegramBusFollowerSelectedMenuCaller({
-        client: {
-            socketPath: getTelegramBusSocketPath,
-            instanceId: telegramInstanceId,
-            createRequestId: telegramBusFollowerClients.createRequestId,
-            getAuthSecret: telegramBusFollowerControlState.getActiveAuthSecret,
-            getRegistrationGeneration: telegramBusFollowerRegistrationState.getGeneration,
-        },
-        protocolIdentity: telegramBusProtocolIdentity,
-        recipient: {
-            getContextAuthority: BusFollower.createTelegramBusFollowerTargetContextGetter({
-                ...followerWorkspaceTargetContextPorts,
-                // Wire recipient identity is the registered profile key, not the admission namespace.
-                getProfileBindingKey: getTelegramManualFollowerProfileKey,
-                capability: Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
-            }),
-            getJournalBindingKey: followerAdmissionLifecycleRuntime.getJournalBindingKey,
-            getProcessIdentity() {
-                return {
-                    processId: telegramProcessId,
-                    processBirthId: telegramQueueProcessBirthId,
-                };
-            },
-            registrationState: telegramBusFollowerRegistrationState,
-        },
-    });
     const followerLiveRebindRuntime = BusFollower.createTelegramBusFollowerLiveRebindRuntime({
         getAdmission(ctx) {
             return telegramSessionContextStore.isCurrent(ctx)
@@ -1691,47 +1663,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
                 : undefined;
         },
         applyTarget: followerLiveRebindTarget,
-        getCommandOwner(input, ctx) {
-            if (!Bus.hasTelegramBusCapability(telegramBusProtocolIdentity, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET) ||
-                !Bus.hasTelegramBusCapability(telegramBusProtocolIdentity, Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY) ||
-                !input.selectedCommand ||
-                !telegramSessionContextStore.isCurrent(ctx) ||
-                followerAdmissionLifecycleRuntime.getJournalBindingKey() !==
-                    input.recipientBindingKey)
-                return undefined;
-            const recipient = followerLiveRebindTarget.prepareLiveCommandRecipient({
-                operationId: input.operationId,
-                registrationGeneration: input.recipientRegistrationGeneration,
-                sessionId: input.recipientSessionId,
-                sourceUpdateIds: input.updates.map(function sourceUpdateId(update) {
-                    return update.update_id;
-                }),
-                target: input.selectedCommand.target,
-            }, ctx);
-            return (recipient &&
-                Bindings.createTelegramFollowerSelectedCommandBinding({
-                    ctx,
-                    operationId: input.operationId,
-                    registrationGeneration: input.recipientRegistrationGeneration,
-                    name: input.selectedCommand.name,
-                    target: input.selectedCommand.target,
-                    recipient,
-                    command: inboundRouteRuntime,
-                    menu: menuActionPorts,
-                    recordOwnership: messageOwnershipRuntime.recordLocal,
-                    isCurrentMenuOwnership: messageOwnershipRuntime.store.isCurrent,
-                    deliver(effect, assertAuthority, assertValidatedRecipient) {
-                        return selectedMenuCaller({
-                            ctx,
-                            operationId: input.operationId,
-                            registrationGeneration: input.recipientRegistrationGeneration,
-                            effect,
-                            assertAuthority,
-                            assertValidatedRecipient,
-                        });
-                    },
-                }));
-        },
         observeWork: observeLiveTargetWork,
     });
     const telegramBusFollowerAssembly = BusFollower.createTelegramBusFollowerRuntimeAssembly({
@@ -1768,10 +1699,6 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
             },
             isLiveRebindSettleEnabled() {
                 return Bus.hasTelegramBusCapability(telegramBusProtocolIdentity, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE);
-            },
-            isLiveRebindCommandSetEnabled() {
-                return (Bus.hasTelegramBusCapability(telegramBusProtocolIdentity, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET) &&
-                    Bus.hasTelegramBusCapability(telegramBusProtocolIdentity, Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY));
             },
             handleLiveRebindSave: followerLiveRebindRuntime.save,
             handleLiveRebindApply: followerLiveRebindRuntime.apply,

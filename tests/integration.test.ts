@@ -12610,7 +12610,7 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
 for (const peer of ["legacy", "unpublished", "capable", "start", "status", "abort", "stop", "next", "continue"] as const) test(`Production follower root advertises unified live-rebind capabilities but preserves recipient gates (${peer})`, async () => {
   const extension = await getRuntimeTelegramExtension(), previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pt-live-ports-")));
-  const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "prepared-peer", capabilities: [...REGISTRATION_CAPABILITIES,
+  const protocol = Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "prepared-peer", capabilities: [...REGISTRATION_CAPABILITIES, Bus.TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
     Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
     Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
     Bus.TELEGRAM_BUS_CAPABILITY_BINDING_EVICTION_READER,
@@ -12653,12 +12653,35 @@ for (const peer of ["legacy", "unpublished", "capable", "start", "status", "abor
     process.env.PI_CODING_AGENT_DIR = agentDir;
     await writeFile(join(agentDir, "telegram.json"), JSON.stringify({ botToken: "123:prepared-ports", botId: 123, allowedUserId: 77,
       threads: { automaticCleanup: false }, assistant: { activity: "quiet" } }), { mode: 0o600 });
+    const path = Paths.resolveTelegramSessionPollingJournalPath("fixture-leader", agentDir);
+    const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:prepared-ports", botId: 123 });
+    const selectedCommand = peer === "legacy" || peer === "capable" || peer === "unpublished" ? undefined : { name: peer, target: { chatId: 77, threadId: 42 } };
+    const update = { update_id: 100, message: { message_id: 100, chat: { id: 77, type: "private" },
+      from: { id: 77, is_bot: false }, text: selectedCommand ? `/${selectedCommand.name}` : "not dispatched" } };
+    // Persist the selected original before launching either participant. Save only pins it.
+    const before = Locks.withTelegramRuntimeStateTransaction(Paths.resolveTelegramStatePath(agentDir), () => {
+      const isCurrent = () => !leaderChild;
+      const polling = Journal.prepareTelegramUnifiedPollingSource({ path, botIdentity,
+        version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, sourceAccess: Journal.telegramJournalSourceAccess(path),
+        withWriterAdmission(operation) { assert.ok(isCurrent()); return operation(); },
+        withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() =>
+          Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(agentDir))) }, isCurrent);
+      polling.appendPollingBatch({ updates: [update], expectedCursor: undefined, cursor: 100,
+        evidence: [Polling.pollingDigest(update)], isCurrent, withPairingAdmission: publish => publish(false) });
+      const scope = { journalBindingKey: polling.journalBindingKey, operatorUserId: 77, isCurrent };
+      const entries = polling.routingInputs.arm({ ...scope, entries: polling.readSnapshot().entries,
+        publishedAtMs: Date.now(), chooser: { chatId: 77, threadId: 42, messageId: 102, allStartCopyId: 101 } });
+      polling.routingInputs.select({ ...scope, entries });
+      return polling.readSnapshot();
+    });
+    const read = unifiedWorkerReader(agentDir, path, botIdentity);
     const leaderSource = `
       import * as Leader from ${JSON.stringify(new URL("../lib/bus-leader.ts", import.meta.url).href)};
       import * as Locks from ${JSON.stringify(new URL("../lib/locks.ts", import.meta.url).href)};
       import * as Threads from ${JSON.stringify(new URL("../lib/threads.ts", import.meta.url).href)};
       const owner = Locks.createTelegramLockRuntime({ statePath: ${JSON.stringify(Paths.resolveTelegramStatePath(agentDir))},
-        instanceId: "fixture-leader", busSocketPath: ${JSON.stringify(leaderSocket)}, busSecret: "fixture-secret" });
+        instanceId: "fixture-leader", busSocketPath: ${JSON.stringify(leaderSocket)}, busSecret: "fixture-secret",
+        createJournalPath: () => ${JSON.stringify(path)} });
       if (!owner.acquire({ cwd: "/fixture-leader" }).ok) throw new Error("Leader fixture acquisition failed");
       const store = Threads.createTelegramTopicTargetStore({ path: ${JSON.stringify(Paths.resolveTelegramStatePath(agentDir))}, consolidated: {
         captureAuthority: () => owner.owns, publishIfOwned: owner.publishStateSectionIfOwned,
@@ -12696,53 +12719,39 @@ for (const peer of ["legacy", "unpublished", "capable", "start", "status", "abor
     await commands.get("telegram-connect")!.handler("", ctx);
     const follower = registry.list()[0]; assert.ok(follower?.busSocketPath && follower.profileKey && follower.sessionId && follower.registrationGeneration,
       notices.join("\n") + "\n" + await readFile(Paths.resolveTelegramRuntimeLogPath(agentDir), "utf8"));
-    for (const cap of [Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY,
-      Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET, Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY,
-      Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES]) {
-      assert.equal(Bus.hasTelegramBusCapability(follower.protocol, cap), true, "The actual production registration advertises the unified channel");
-    }
-    const path = Paths.resolveTelegramSessionJournalPath(follower.sessionId, follower.profileKey, agentDir);
-    const bindingKey = Journal.createTelegramUpdateJournalBindingKey({ path, profileName: "default",
-      botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:prepared-ports", botId: 123 }) });
-    const journal = Journal.createTelegramUpdateJournalStore({ path, profileName: "default",
-      botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:prepared-ports", botId: 123 }) });
-    const before = journal.read();
-    const selectedCommand = peer === "legacy" || peer === "capable" ? undefined : { name: peer === "unpublished" ? "start" : peer, target: { chatId: 77, threadId: 42 } };
+    for (const cap of Bus.TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES)
+      assert.equal(Bus.hasTelegramBusCapability(follower.protocol, cap), true);
+    for (const cap of [...Bus.TELEGRAM_BUS_HELD_COMMAND_CAPABILITIES, Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES])
+      assert.equal(Bus.hasTelegramBusCapability(follower.protocol, cap), false, "Prompt custody cannot promise held-command execution");
+    const bindingKey = Journal.createTelegramUpdateJournalBindingKey({ path, profileName: "default", botIdentity });
     const envelope = { requestId: "activated-save", auth: "fixture-secret", recipientInstanceId: follower.instanceId,
       recipientRegistrationGeneration: follower.registrationGeneration, recipientSessionId: follower.sessionId,
       recipientBindingKey: bindingKey, operationId: "unprepared-operation", sentAtMs: 1, ...(selectedCommand ? { selectedCommand } : {}) };
-    let preparedSource: Bus.TelegramBusPreparedCommandSource | undefined;
     for (const kind of ["leader.prepareLiveRebind", "leader.applyLiveRebind", "leader.settleLiveRebind"] as const) {
       const ack = await Bus.sendTelegramBusLocalEnvelope({ socketPath: follower.busSocketPath, timeoutMs: 1000,
-        envelope: { ...envelope, requestId: kind, ...(preparedSource ? { preparedSource } : {}), ...(kind === "leader.prepareLiveRebind"
-          ? { kind, updates: [{ update_id: 100, message: { message_id: 100, chat: { id: 77, type: "private" },
-            from: { id: 77, is_bot: false }, text: selectedCommand ? `/${selectedCommand.name}` : "not dispatched" } }] }
+        envelope: { ...envelope, requestId: kind, ...(kind === "leader.prepareLiveRebind"
+          ? { kind, updates: [update] }
           : kind === "leader.applyLiveRebind" ? { kind, mode: "apply", sourceUpdateIds: [100] }
             : { kind, mode: "release", sourceUpdateIds: [100], registrationIncarnation: follower.registrationIncarnation }) } });
       assert.equal(ack?.kind, "bus.ack");
-      if (peer === "status") {
-        assert.equal(ack.ok, false, "A negotiated peer cannot prepare the retired command");
-        assert.match(ack.message ?? "", /preparation owner is unavailable/iu);
+      if (selectedCommand) {
+        assert.equal(ack.ok, false, "Leader capability alone cannot grant held command preparation");
+        assert.match(ack.message ?? "", /capability/iu);
         break;
       }
-      const saved = peer !== "legacy" && peer !== "unpublished" && kind === "leader.prepareLiveRebind";
-      assert.equal(ack?.kind === "bus.ack" && ack.ok, saved, JSON.stringify(ack));
+      const saved = peer === "capable" && kind === "leader.prepareLiveRebind";
+      assert.equal(ack.ok, saved);
       if (peer === "unpublished" && kind === "leader.prepareLiveRebind") {
         assert.match(ack?.message ?? "", /append authority is unavailable/iu);
-        break; // No prepared command source exists to send to apply or settle.
+        break; // No published recipient exists for apply or settle.
       }
       if (!saved) assert.match(ack?.message ?? "", /capability|authority|operation|binding|released|canonical|retained|context|intent/iu);
       if (saved) {
-        if (selectedCommand) {
-          assert.ok(ack?.kind === "bus.ack" && ack.result && typeof ack.result === "object");
-          preparedSource = Reflect.get(ack.result, "preparedSource");
-          assert.ok(preparedSource?.sourceSha256 && preparedSource.updateId === 100);
-        }
-        assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [100], "A negotiated production save retains its genuine held original");
+        assert.deepEqual(read().entries, before.entries, "Save pins the selected polling original without changing custody");
       }
     }
-    if (peer === "legacy" || peer === "unpublished" || peer === "status") assert.deepEqual(journal.read(), before, "Append requires negotiation, published binding authority and a supported command");
-    else assert.deepEqual(journal.read().entries.map(entry => entry.updateId), [100], "Unprepared apply/release cannot consume the saved source");
+    assert.deepEqual(read().entries, before.entries, "Refusal or unprepared release cannot consume the selected source");
+    assert.equal(fs.existsSync(Paths.resolveTelegramSessionJournalPath(follower.sessionId, follower.profileKey, agentDir)), false);
     assert.deepEqual(registry.get(follower.instanceId)?.target, follower.target);
   } finally {
     await handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, ctx);
@@ -13856,8 +13865,9 @@ test(`Production warm Restore refusal attributes its original reader (${artifact
     throw new Error(`Unexpected warm evidence method ${method}`);
   });
   const changeRestore = (include: boolean) => Locks.mutateTelegramRuntimeStateSection(statePath, "default", "workspace", current => {
-    const section = Threads.parseTelegramWorkspaceStateSection(current, "default"); assert.ok(section);
-    const next = { ...section };
+    // Validate without publishing the reader's derived Thread profile keys back to the wire.
+    assert.ok(Threads.parseTelegramWorkspaceStateSection(current, "default"));
+    const next = { ...current as Record<string, unknown> };
     if (include) next.workspaceRestore = structuredClone(retained); else delete next.workspaceRestore;
     return { value: next, result: undefined };
   }, { isCurrent: () => true }); // Controlled fixture publication/loss, never a production repair grant.
@@ -13874,8 +13884,13 @@ test(`Production warm Restore refusal attributes its original reader (${artifact
     await follower.handlers.get("session_start")?.({}, followerCtx);
     if (origin === "local") changeRestore(false);
     // A concurrent Worker publication can replace State between stat and read.
-    const readWorkspace = () => Locks.withTelegramRuntimeStateTransaction(statePath, () =>
-      Locks.readTelegramRuntimeState(statePath).profiles.default!.workspace);
+    const readWorkspace = () => Locks.withTelegramRuntimeStateTransaction(statePath, () => {
+      const workspace = Locks.readTelegramRuntimeState(statePath).profiles.default!.workspace;
+      assert.ok(Threads.parseTelegramWorkspaceStateSection(workspace, "default"));
+      // Independent Worker publications can renew the timestamp without changing any evidence.
+      const { writtenAtMs: _stamp, ...evidence } = workspace as Record<string, unknown>;
+      return evidence;
+    });
     const before = readWorkspace();
     const pollerCalls = polls, deletionsBefore = deletions;
     await follower.commands.get("telegram-connect")!.handler("", followerCtx);
