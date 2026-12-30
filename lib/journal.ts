@@ -10085,6 +10085,12 @@ function inspectUnifiedPredecessors(path: string, profile: string, botIdentity: 
   for (const other of namespace.sources) {
     if (other.role === "polling") continue;
     const file = other.evidence.kind === "present" ? other.evidence.file : undefined;
+    // Resetting damaged State can orphan a provisioned polling file before its first
+    // nonempty batch. Its format alone is not evidence of input or cursor authority.
+    if (electedStartup && file?.version === TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION &&
+        isTelegramPollingJournalPath(other.path, root, profile) && !occupiedPredecessor(file) &&
+        file.acceptedThroughUpdateId === undefined && !file.pollingBatch &&
+        !lstatSync(`${other.path}.retained`, { throwIfNoEntry: false })) continue;
     // Historical inboxes are never execution sources. Leave their bytes and writer
     // rights alone; covered originals need not prevent starting the elected poller.
     if (!file || file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION ||

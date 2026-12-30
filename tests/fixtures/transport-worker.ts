@@ -1422,7 +1422,8 @@ export async function witnessWorkerChooserExpiry(dir: string, variant: Variant, 
         const input = m.Journal.prepareTelegramThreadCleanupInspection({ directory: m.Paths.resolveTelegramTempDir(dir),
           profile: "default", botIdentity, pollingPath: path, requiredJournalBindingKeys: [journalBindingKey, ...ownInputs.map(row => row.journalBindingKey)],
           cleanup: { target: tab.target, ownInputs } }, references);
-        return serialize(() => m.Journal.isTelegramThreadCleanupJournalNamespaceClear(input), "try");
+        // This observer holds no outer guard. Wait for source entry, never retry the census.
+        return serialize(() => m.Journal.isTelegramThreadCleanupJournalNamespaceClear(input));
       };
       if (checkRestored) {
         assert.equal(clear(41), false, "The peer's queued All original still protects the namespace past the chooser deadline");
