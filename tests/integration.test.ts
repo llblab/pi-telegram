@@ -12098,14 +12098,14 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
   let releaseInbound = () => {}, inboundReturned = 0;
   const inboundBirths: number[] = [], inboundDisposers: Array<() => void> = [];
   let originalExecution: Updates.TelegramUpdateExecutionFence | undefined;
-  const inboundDigests: string[] = [];
+  let heldUpdate: unknown;
   const inboundHold = new Promise<void>(resolve => { releaseInbound = resolve; });
   const questionHold = new Promise<void>(resolve => { releaseQuestion = resolve; });
   let questionOpening: ReturnType<typeof Delivery.openTelegramConfirm> | undefined;
   let questionResult: Awaited<ReturnType<typeof Delivery.openTelegramConfirm>> | undefined;
   let beforeReload: Journal.TelegramUpdateJournalEntry[] | undefined, afterOldShutdown: Journal.TelegramUpdateJournalEntry[] | undefined;
   let session: import("@earendil-works/pi-coding-agent").AgentSession | undefined;
-  // Pin the recipient family to the first registration in both modes, never the polling journal.
+  // Bind observations to the original polling source, even across a Worker election.
   const registrations: Array<Bus.TelegramBusInstanceRegistration & { kind: string }> = [];
   const heartbeats = new Map<string, string | undefined>();
   const { Socket } = await import("node:net"), write = Socket.prototype.write;
@@ -12130,18 +12130,16 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
     return Reflect.apply(write, this, args);
   });
   const elected = () => Locks.parseTelegramLockEntry(readWorkerState(dir).profiles.default?.transport);
-  const inspectJournal = (path: string) => {
-    const evidence = Journal.createTelegramJournalSourceSerialization(() => Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)))(() => Journal.inspectTelegramUpdateJournalFamily({
-      path, directory: dirname(path), profile: "default", botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:fixture-sdk", botId: 123 }),
-      limits: { maxFiles: 256, maxBytes: 8 * 1024 * 1024, maxEntries: 1000, maxWork: 1000000 },
-    }));
-    assert.equal(evidence.kind, "present");
-    return evidence.file.entries;
-  };
+  let readOriginal: ReturnType<typeof unifiedWorkerReader> | undefined;
   const inspectOriginalQueue = () => {
     const [original] = registrations;
     assert.ok(original?.sessionId && original.profileKey);
-    return inspectJournal(Paths.resolveTelegramSessionJournalPath(original.sessionId, original.profileKey, dir));
+    if (!readOriginal) {
+      const path = Paths.resolveTelegramSessionPollingJournalPath(peer ? host!.sessionId : original.sessionId, dir);
+      assert.equal(elected()?.journalPath, path);
+      readOriginal = unifiedWorkerReader(dir, path, Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:fixture-sdk", botId: 123 }));
+    }
+    return readOriginal().entries;
   };
   const incoming = (update: unknown) => {
     updates.push(update);
@@ -12216,11 +12214,12 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
           const off = Updates.registerTelegramUpdateHandler(async (update, execution) => {
             if ((update as { update_id?: number }).update_id !== 5) return "pass";
             inboundBirths.push(birth);
-            const source = inspectOriginalQueue().find(row => row.updateId === 5); assert.ok(source);
-            const digest = Journal.createTelegramUpdateJournalEntryDigest(source).sourceSha256;
-            assert.deepEqual(JSON.parse(JSON.stringify(update)), source.update);
-            inboundDigests.push(digest);
-            if (birth === 1) { originalExecution = execution; await inboundHold; inboundReturned++; }
+            if (birth === 1) {
+              heldUpdate = JSON.parse(JSON.stringify(update));
+              originalExecution = execution;
+              await inboundHold;
+              inboundReturned++;
+            }
             return "consume";
           });
           inboundDisposers.push(off);
@@ -12377,9 +12376,12 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
       assert.deepEqual(queuedSourceIds(), [2, 3, 4]);
       if (heldInbound) {
         incoming({ update_id: 5, message: { ...thread, message_id: 15, chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: "held inbound source" } });
-        await waitForCondition(() => originalExecution !== undefined);
-        assert.equal(originalExecution!.isCurrent(), true);
-        assert.equal(inspectOriginalQueue().find(row => row.updateId === 5)?.state, "pending");
+        await waitForRuntimeState(t, "original SDK inbound handler", () => inboundBirths.length > 0);
+        assert.equal(originalExecution?.isCurrent(), true);
+        // Handler exceptions are isolated by the registry. Assert on the test side of the barrier.
+        const source = inspectOriginalQueue().find(row => row.updateId === 5);
+        assert.ok(source?.inputClaim?.phase === "running");
+        assert.deepEqual(heldUpdate, source.inputClaim.executionUpdate ?? source.update);
       }
       const first = registrations[0], owner = elected();
       assert.equal(registrations.length, 1);
@@ -12396,8 +12398,11 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
       }
       const pollingPath = Paths.resolveTelegramSessionPollingJournalPath(peer ? host!.sessionId : session.sessionManager.getSessionId(), dir);
       assert.equal(owner.journalPath, pollingPath);
-      // The recipient handler can enter before its ACK reaches the Worker.
-      await waitForRuntimeState(t, "Worker settlement of the original polling rows", () => inspectJournal(pollingPath).length === 0);
+      const originalRows = inspectOriginalQueue();
+      assert.deepEqual(originalRows.map(row => row.updateId), heldInbound ? [2, 3, 4, 5] : [2, 3, 4]);
+      for (const row of originalRows)
+        assert.equal((row.inputClaim ?? row.inputProvenance)?.recipientBindingKey, first.profileKey);
+      const retained = originalRows.filter(row => row.updateId === 5);
       if (heldInbound) assert.equal(originalExecution!.isCurrent(), true);
       if (heldPublication) {
         // Await issuance while the tool still owns the run. Once idle, waiting work
@@ -12446,28 +12451,20 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
         assert.ok(oldReply?.kind === "bus.ack" && !oldReply.ok && oldReply.error?.code === "commit-unknown" &&
           oldReply.error.method === "sendMessage", "Late HTTP success cannot return a publication receipt to a replaced peer");
       }
-      // This is documented ordinary reload behavior, not permission for custody-preserving self-healing.
+      assert.deepEqual(afterOldShutdown, retained, "Shutdown disposes queued groups but cannot spend a running handler");
       if (heldInbound) {
-        assert.deepEqual(afterOldShutdown?.map(row => [row.updateId, row.state]), [[5, "pending"]]);
         assert.equal(originalExecution?.signal.aborted, true);
         assert.equal(originalExecution?.isCurrent(), false);
         assert.equal(inboundReturned, 0);
-        const pending = inspectOriginalQueue();
-        assert.deepEqual(pending.map(row => [row.updateId, row.state]), [[5, "pending"]]);
-        assert.equal(Journal.createTelegramUpdateJournalEntryDigest(pending[0]!).sourceSha256, inboundDigests[0]);
-        assert.deepEqual(inboundBirths, [1], "A replacement Root must not re-enter this original source before actual first-handler settlement");
+        assert.deepEqual(inspectOriginalQueue(), retained);
         releaseInbound();
-        await waitForCondition(() => inboundReturned === 1 && inboundBirths.length === 2);
-        await waitForCondition(() => inspectOriginalQueue().length === 0);
-        assert.deepEqual(inboundBirths, [1, 2], "Replay is admitted only after actual original handler settlement");
-        assert.equal(new Set(inboundDigests).size, 1);
-        assert.equal(originalExecution!.isCurrent(), false);
+        await waitForCondition(() => inboundReturned === 1);
         assert.throws(() => originalExecution!.assertCurrent());
-      } else assert.deepEqual(afterOldShutdown, [], "Native graceful shutdown settles the waiting receipt groups before clearing memory");
+      }
       assert.deepEqual(reloadEvents, ["start:1:startup", "command-enter:1", "shutdown-enter:1:reload", "shutdown-return:1", "start:2:reload", "command-return:1"]);
       assert.equal(beforeReload?.filter(row => row.queueOwner !== undefined).length, 3, "Sources held actual durable queued ownership");
       assert.equal(registrations.length, 2, "Reload must not require a second connect command");
-      let retainedCallbacks: ReturnType<typeof inspectJournal> = [];
+      const expectedRows = [...retained];
       if (heldPublication && !peer) {
         assert.equal(questionReturned, 0);
         assert.equal(oldRequest?.aborted, true, "The old Worker closed its request while the remote effect remained uncertain");
@@ -12486,9 +12483,11 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
         incoming(stale);
         if (threaded) {
           // A matching Thread cannot replace the old Worker's missing publication receipt.
-          await waitForRuntimeState(t, "unowned old Thread callback", () => inspectJournal(pollingPath).some(row => row.updateId === stale.update_id));
-          retainedCallbacks = inspectJournal(pollingPath);
-          assert.deepEqual(retainedCallbacks.map(row => [row.update, row.state]), [[stale, "pending"]]);
+          await waitForRuntimeState(t, "unowned old Thread callback", () => inspectOriginalQueue().some(row => row.updateId === stale.update_id));
+          const callbackRow = inspectOriginalQueue().find(row => row.updateId === stale.update_id);
+          assert.ok(callbackRow && callbackRow.state === "pending" && !callbackRow.inputClaim);
+          assert.deepEqual(callbackRow.update, stale);
+          expectedRows.push(callbackRow);
         } else await waitForCondition(() => sdkCallbackAnswers.has("sdk-reload-old"));
         assert.equal(freshSettled, false, "Late old publication/callback cannot answer the successor's fresh question");
         assert.equal(questionResult?.ok, false);
@@ -12514,8 +12513,8 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
       await waitForTimeout(2200);
       assert.equal(dispatches.length, 1, "Reload must not replay disposed queued inputs through the new Root");
       assert.equal(registrations.length, 2);
-      assert.deepEqual(inspectOriginalQueue(), []);
-      assert.deepEqual(inspectJournal(owner.journalPath), retainedCallbacks);
+      assert.deepEqual(inspectOriginalQueue(), expectedRows);
+      assert.deepEqual(inboundBirths, heldInbound ? [1] : [], "A late, fenced return cannot grant replay to the new Root");
       if (heldPublication) assert.deepEqual([questionIssued, questionReturned, oldQuestionEdits], [1, 1, 0], "Late old I/O cannot reissue or acquire cleanup authority");
       for (const text of ["queued fixture A", "queued fixture B", "button fixture"]) assert.equal(session.sessionManager.getEntries().filter(entry =>
         entry.type === "message" && entry.message.role === "user" && JSON.stringify(entry.message.content).includes(text)).length, 0, "Disposed work never entered Pi's conversation");
@@ -12534,8 +12533,9 @@ test(`Real Pi SDK ${settlement === "public-reload" ? "reload disposes waiting cu
         assert.equal(methods.filter(method => method === "createForumTopic").length, peer ? 2 : 1);
         if (peer) assert.equal(methods.filter(method => method === "getMe").length, 1);
         assert.ok(!methods.includes("deleteForumTopic"));
-        await waitForRuntimeState(t, "successor settlement in both original journals", () =>
-          inspectOriginalQueue().length === 0 && isDeepStrictEqual(inspectJournal(pollingPath), retainedCallbacks));
+        await waitForRuntimeState(t, "successor settlement beside protected originals", () =>
+          isDeepStrictEqual(inspectOriginalQueue(), expectedRows));
+        assert.deepEqual(inboundBirths, [1]);
         assert.equal(sdkCallbackAnswers.has("sdk-reload-old"), false);
       }
       assert.equal(toolAborts, 0, "The tool actually finishes before the public reload command");
