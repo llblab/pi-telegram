@@ -528,7 +528,7 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
     readCursorSource?(): TelegramUpdateJournalFile;
     withUnifiedCursorRemoval?(references: CursorReferences, remove: () => void): void;
     assertBootstrap?(cursor: number | undefined): void;
-    appendAdmitted?(updates: readonly TelegramUpdateJournalInput[], isCurrent: () => boolean, assertActive: () => void, onReleaseError: (error: unknown) => void, polling?: TelegramPollingAppend, forwarded?: true): Promise<void>;
+    appendAdmitted?(updates: readonly TelegramUpdateJournalInput[], isCurrent: () => boolean, assertActive: () => void, onReleaseError: (error: unknown) => void, polling?: TelegramPollingAppend): Promise<void>;
     abandonPending(input: TelegramUpdateJournalPendingAbandonmentInput): TelegramUpdateJournalPendingAbandonmentResult;
     /**
      * @param isCurrent Synchronous check of caller-captured authority under append
@@ -566,6 +566,7 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
 export type TelegramUpdateJournalPublicationBoundary = "before-write" | "after-write-before-rename";
 export interface TelegramUpdateJournalRecoveryEvent {
     kind: "repaired" | "reset";
+    discardedEntryCount?: number;
     path: string;
     revision?: number;
     /** Damaged snapshot/segment paths deleted or atomically replaced; nothing is retained for recovery. */
@@ -1118,20 +1119,6 @@ export declare function withTelegramResolvedUpdateJournalReference<T>(input: {
     referenceClass: TelegramUpdateJournalReferenceClass;
     operation(binding: TelegramUpdateJournalRuntimeBinding): T;
 }): T | undefined;
-/** Operator-distinct authority: routing never treats it as an owner cancellation. */
-export declare const TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX = "session-successor:";
-export interface TelegramSessionPendingAdoptionInput {
-    recipientBindingKey: string;
-    predecessorSessionId: string;
-    successorSessionId: string;
-    /** Caller proves the successor registration is current and no predecessor worker runs. */
-    isCurrent: () => boolean;
-}
-export interface TelegramSessionPendingAdoptionResult {
-    adoptedUpdateIds: number[];
-    /** Already committed away by an earlier attempt; never re-appended, the private original remains. */
-    retainedUpdateIds: number[];
-}
 export interface TelegramUpdateJournalBindingRuntime {
     resolveLeader: () => TelegramUpdateJournalRuntimeBinding | undefined;
     resolveFollower: () => TelegramUpdateJournalRuntimeBinding | undefined;
@@ -1142,17 +1129,8 @@ export interface TelegramUpdateJournalBindingRuntime {
     inspectSourceGroupExpiry: (journalBindingKey: string, updateIds: readonly number[]) => TelegramRoutingInputExpiryEvidence[] | undefined;
     inspectSourceCompletion: (journalBindingKey: string, expected: TelegramUpdateJournalSourceCompletion) => TelegramUpdateJournalSourceCompletion | undefined;
     inspectQueuedReceipt: (journalBindingKey: string, expected: TelegramUpdateJournalQueuedCompletion) => TelegramUpdateJournalQueuedReceiptEvidence | undefined;
-    /** Process-bound recipient view of an exact published source, never a wire path resolver. */
-    resolveHandoffSource: (source: {
-        sessionId: string;
-        recipientBindingKey: string;
-    }) => TelegramUpdateJournalRuntimeBinding | undefined;
     /** Read-only leader routing proof; the key must come from local custody, never the wire receipt. */
     hasQueueHandoffOffer: (localKey: string, input: TelegramUpdateJournalQueueHandoffInput) => boolean;
-    /** In-process `/new` succession: move unclaimed predecessor pending inputs into the successor session journal. */
-    adoptPredecessorPending: (input: TelegramSessionPendingAdoptionInput) => Promise<TelegramSessionPendingAdoptionResult>;
-    /** Process-local: adopts from the previously prepared session of the same recipient key, then records the active one. */
-    prepareActiveFollowerSuccession: (isCurrent: () => boolean) => Promise<TelegramSessionPendingAdoptionResult | undefined>;
     createRecipientResolver: (recipientBindingKey: string, sessionId?: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;
     createLegacyRecipientResolver: (recipientBindingKey: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;
     createPathResolver: (path: string) => () => TelegramUpdateJournalRuntimeBinding | undefined;
@@ -1184,7 +1162,7 @@ export declare function createTelegramUpdateJournalBindingRuntime(deps: {
 /** Only a refused source acquisition, never an exception from inside the source loan. */
 export declare class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyError {
 }
-export declare function runTelegramJournalStatePhase<T>(withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T, onWait?: (guard: "state" | "source") => void): T | Promise<T>;
+export declare function runTelegramJournalStatePhase<T>(withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T, onWait?: (guard: "state" | "source") => void, afterRelease?: (result: T) => void): T | Promise<T>;
 type SourceSerializer = NonNullable<TelegramUpdateJournalStoreOptions["withSourceSerialization"]>;
 export declare function getTelegramJournalSourceMutexPath(runtimeDir: string): string;
 /**
@@ -1213,8 +1191,6 @@ export declare function telegramJournalAppendAdmission(workspaceAdmission: NonNu
 export interface TelegramUnifiedInputJournalViewOptions {
     workspaceAdmission?: TelegramUpdateJournalStoreOptions["workspaceAdmission"];
     queueRuntimeIdentity?: TelegramUpdateJournalStoreOptions["queueRuntimeIdentity"];
-    /** Trusted polling classifier only. Omission of the port retains the entire fresh packet. */
-    filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
     version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
     path: string;
     profileName?: string;
@@ -1321,6 +1297,7 @@ export interface TelegramUnifiedInputJournalView {
     }): QueuedInputDisposition;
     settleQueuedGroup(input: {
         receipts: readonly TelegramUpdateJournalQueuedCompletion[];
+        recipientBindingKey?: string;
         owner: TelegramUpdateJournalQueueOwnerIdentity;
         operation: "verify" | "complete";
         isCurrent: () => boolean;
@@ -1330,6 +1307,8 @@ export interface TelegramUnifiedInputJournalView {
     assertBootstrap(cursor: number | undefined): void;
     bootstrap(cursor: number | undefined, isCurrent: () => boolean): void;
     appendPollingBatch(input: {
+        /** Packet-scoped classification survives pre-entry contention, never a new poll. */
+        filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
         updates: readonly TelegramUpdateJournalInput[];
         expectedCursor: number | undefined;
         cursor: number;
@@ -1365,8 +1344,12 @@ export interface TelegramUnifiedInputJournalView {
     completeInput(input: TelegramUnifiedInputJournalCompletionInput): TelegramUpdateJournalInputCompletionResult;
 }
 type CursorReferences = Pick<ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>, "withReference">;
+/** Positive pre-publication refusal, distinct from losing authority during a cutover. */
+export declare class TelegramPollingCutoverRefusal extends TelegramUpdateJournalError {
+    constructor(path: string, detail: string);
+}
 /** Elected polling startup only. Recipients never initialize, convert or repair their source. */
-export declare function prepareTelegramUnifiedPollingSource(options: TelegramUnifiedInputJournalViewOptions, isCurrent: () => boolean, references?: CursorReferences): TelegramUnifiedInputJournalView;
+export declare function prepareTelegramUnifiedPollingSource(options: TelegramUnifiedInputJournalViewOptions & Pick<TelegramUpdateJournalStoreOptions, "onRecovery">, isCurrent: () => boolean, references?: CursorReferences): TelegramUnifiedInputJournalView;
 /** Explicit 0.75.0 unified input view; strict pre-existing family only, no raw mutation surface. */
 export declare function createTelegramUnifiedInputJournalView(options: TelegramUnifiedInputJournalViewOptions): TelegramUnifiedInputJournalView;
 export declare function createTelegramUpdateJournalStore(options: TelegramUpdateJournalStoreOptions): TelegramUpdateJournalStore;

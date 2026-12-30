@@ -425,10 +425,11 @@ test("telegram_group_history tool is read-only, defaultActive:false, locked to a
     },
   } as unknown as ExtensionAPI;
 
+  let profile = "default";
   registerTelegramGroupHistoryTool(fakePi, {
     buffer,
     getActiveTurn: () => activeTurn,
-    getActiveProfileName: () => "default",
+    getActiveProfileName: () => profile,
     getProfileAccess: () => access,
   });
 
@@ -459,6 +460,18 @@ test("telegram_group_history tool is read-only, defaultActive:false, locked to a
   assert.equal(details.chatId, -1001);
   assert.equal(details.threadId, 12);
   assert.deepEqual(details.entries.map((e) => e.text), ["topic 12 msg"]);
+
+  // Even a synchronous buffer crosses the tool's await before returning the result.
+  for (const change of ["replacement", "topic", "profile", "end"]) {
+    activeTurn = { chatId: -1001, target: { chatId: -1001, threadId: 12 }, surface: "group" };
+    const pending = registeredTool.execute("late", {}, undefined, undefined, {} as never);
+    if (change === "replacement") activeTurn = { ...activeTurn };
+    else if (change === "topic") activeTurn.target!.threadId = 99;
+    else if (change === "profile") profile = "work";
+    else activeTurn = undefined;
+    await assert.rejects(pending, /no longer current/);
+    profile = "default";
+  }
 
   // ActiveToolFence activates telegram_group_history for BOTH owner and allowed group turns, and removes it on restore
   let activeTools = ["read", "bash", "edit"];

@@ -158,8 +158,13 @@ export declare function createTelegramBusFollowerSessionReplacementAuthority(dep
     getTelegramProfile?: () => string | undefined;
     getNowMs?: () => number;
     ttlMs?: number;
+    getClassicHost?: () => {
+        instanceId: string;
+        chatId: number | undefined;
+    } | undefined;
 }): {
     publish: TelegramBusFollowerSessionReplacementOperation;
+    cancel: TelegramBusFollowerSessionReplacementOperation;
     settle: TelegramBusFollowerSessionReplacementOperation;
 };
 export interface TelegramBusFollowerConnectionRevocationRegistration {
@@ -464,6 +469,7 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
         threadName: string;
     };
     publishFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
+    cancelFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
     settleFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
     getFollowerDisplayTitle?: (follower: TelegramBusFollowerView) => string | undefined;
     /** The leader's own Thread capability, relayed on heartbeats so followers need not probe Telegram themselves. */

@@ -86,6 +86,7 @@ import { createTelegramActivityPublicationRuntime } from "../lib/activity.ts";
 import { TelegramApiAuthorityError, TelegramApiCommitUnknownError, assertTelegramApiCallAuthority, createDefaultTelegramBridgeApiRuntime, createTelegramApiClient, createTelegramBridgeApiRuntime, type TelegramApiCallOptions } from "../lib/telegram-api.ts";
 import { createTelegramBusAwareApiRuntime, createTelegramSelectedMenuTextApi } from "../lib/bus-api.ts";
 import { withWorkspaceRestoreFixture } from "./fixtures/workspace.ts";
+import { historicalLiveLifecycle, historicalSelection } from "./fixtures/forwarding-source.ts";
 import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerTargetContextGetter, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerLiveRebindTarget, createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { createTelegramBusSelectedMenuDeliveryHandler, createTelegramBusLeaderEnvelopeHandler, createTelegramBusLeaderRuntime, createTelegramBusLeaderApiProxy } from "../lib/bus-leader.ts";
 import { createTelegramBusMessageOwnershipRuntime } from "../lib/ownership.ts";
@@ -1995,7 +1996,7 @@ test("Command helpers build command actions", () => {
     commandName: "start",
     executionMode: "immediate",
   });
-  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
+  const reserved = ["stop", "name", "new", "reload", "quit", "abort", "next", "continue", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
   assert.deepEqual(TELEGRAM_RESERVED_COMMAND_NAMES, [...reserved, "status"]);
   assert.equal(isTelegramReservedCommandName("status"), true);
   for (const name of reserved) {
@@ -2524,6 +2525,27 @@ test("Command helpers defer compact-complete queue dispatch", async () => {
   deferredDispatch?.();
   assert.deepEqual(events.at(-1), "dispatch");
 });
+
+for (const outcome of ["onComplete", "onError"] as const) {
+  test(`Compaction ${outcome} releases the queue once despite an unconfirmed notice`, async () => {
+    const events: unknown[] = [];
+    const failure = new Error("notice ACK lost");
+    let finish!: () => void;
+    await handleTelegramCompactCommand({
+      isIdle: () => true, hasPendingMessages: () => false, hasActiveTelegramTurn: () => false,
+      hasDispatchPending: () => false, hasQueuedTelegramItems: () => false, isCompactionInProgress: () => false,
+      setCompactionInProgress: active => { events.push(active); }, updateStatus() {},
+      compact: hooks => { finish = () => hooks[outcome](new Error("compaction failed")); },
+      dispatchNextQueuedTelegramTurn: () => { events.push("dispatch"); },
+      suppressStartNotice: true,
+      async sendTextReply() { events.push("send"); throw failure; },
+      recordRuntimeEvent(category, error) { if (category === "compact-notice") events.push(error); },
+    });
+    finish();
+    await Promise.resolve();
+    assert.deepEqual(events, [true, false, "dispatch", "send", failure]);
+  });
+}
 
 test("Command helpers report compact errors", async () => {
   const events: string[] = [];
@@ -3395,7 +3417,7 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
       const options = { path: `${w.path}.recipient.json`, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) }, journal = createTelegramUpdateJournalStore(options), key = createTelegramUpdateJournalBindingKey(options);
       let defaults = 0, prepares = 0, getters = 0, appends = 0, removals = 0, menus = 0, applications = 0, available = true, recipientAvailable = true, observingQuery = false;
       let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof f.ctx>>;
-      const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof f.ctx>({ resolveBinding: () => ({ runtimeKey: "status-peer", recoveryKey: key,
+      const lifecycle = historicalLiveLifecycle(f.ctx, { resolveBinding: () => ({ runtimeKey: "status-peer", recoveryKey: key,
         journal: { ...journal, appendBatch(updates) { appends++; return journal.appendBatch(updates); }, removeCompletedExact(...args: Parameters<typeof journal.removeCompletedExact>) {
           removals++; const result = journal.removeCompletedExact(...args); if (mode === "ack-lost" || mode === "ipc-ack-lost") throw new Error("ACK lost"); return result;
         } } }), createWorker(source) {
@@ -3820,10 +3842,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
           if (rootPlan) { const execute = rootPlan.execute; rootPlan.execute = async () => { completed++; return execute(); }; }
           return rootPlan;
         } };
-        const rootAdmission = { prepareLiveInput: worker.prepareLiveInput!, getJournalBindingKey: () => binding,
-          async appendLiveInput(updates: Parameters<typeof journal.appendBatch>[0], current: () => boolean) {
-            journal.appendBatch(updates, undefined, current);
-          } };
+        const rootAdmission = { prepareLiveInput: historicalSelection(worker, journal), getJournalBindingKey: () => binding };
         const peer = rootMode ? createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => rootAdmission, applyTarget: targetOwner!,
           getCommandOwner(input, ctx) {
             rootGetters++;
@@ -6033,6 +6052,16 @@ test("Successor settlement rejects mismatches, expiry, and lost cleanup acknowle
     editSuccess: async () => { deliveredWithoutClaim = true; return { ok: true }; },
     clearIntent: async () => false }), "failed");
   assert.equal(deliveredWithoutClaim, false);
+  for (const cut of ["read", "claim"]) {
+    let current = true, claims = 0;
+    assert.equal(await settleTelegramSessionReplacement({
+      ...base, isCurrent: () => current,
+      getIntent: async () => { current = cut !== "read"; return intent; },
+      clearIntent: async () => { claims++; current = false; return true; },
+      editSuccess: async () => assert.fail("stale successor cannot announce success"),
+    }), "stale");
+    assert.equal(claims, cut === "read" ? 0 : 1);
+  }
 });
 
 test("Classic session action publishes chat continuity without a Workspace binding", async () => {
@@ -6062,7 +6091,7 @@ test("Classic session action publishes chat continuity without a Workspace bindi
   await Promise.resolve();
   await assembly.action.handleInternalAction(
     `new ${getInternalCommandToken(dispatched[0]!)}`, {
-    cwd: "/repo",
+    cwd: "/repo/./",
     sessionManager: { getSessionId: () => "session-old" },
     newSession: async () => ({ cancelled: false }),
   } as unknown as ExtensionCommandContext);
@@ -6151,8 +6180,11 @@ test("Threaded session replacement matches a normalized Workspace binding across
 
 test("Follower Thread session action publishes and settles through leader-mediated authority", async () => {
   const threadTarget = { chatId: 7, threadId: 8 };
+  const raw = process.platform === "win32" ? "C:\\Users\\Project" : "/repo/./";
+  const canonical = process.platform === "win32" ? "c:/Users/Project" : "/repo";
   const createHarness = (options: {
     registered?: boolean;
+    notification?: "replaced" | "throw";
     publish?: (intent: TelegramSessionReplacementIntent) => Promise<boolean>;
   } = {}) => {
     const dispatched: string[] = [];
@@ -6160,7 +6192,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
     const localCommits: TelegramSessionReplacementIntent[] = [];
     const localRemovals: TelegramSessionReplacementIntent[] = [];
     const results: string[] = [];
-    const state = { registered: options.registered ?? true, refreshes: 0, rekeyed: false,
+    const state = { generation: 1, registered: options.registered ?? true, refreshes: 0, rekeyed: false,
       intent: undefined as TelegramSessionReplacementIntent | undefined };
     const assembly = createTelegramSessionActionAssembly({
       sendUserMessage: async (content) => { dispatched.push(content as string); },
@@ -6169,7 +6201,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
         refresh: async () => { state.refreshes += 1; },
         getWorkspaceBindingByTarget: (_target, sessionId) =>
           sessionId === undefined || sessionId === (state.rekeyed ? "session-new" : "session-old")
-            ? { cwd: "/repo", sessionId: state.rekeyed ? "session-new" : "session-old",
+            ? { cwd: canonical, sessionId: state.rekeyed ? "session-new" : "session-old",
                 slot: "B", threadName: "Beacon", target: threadTarget }
             : undefined,
         getSessionReplacementIntent: () => state.intent,
@@ -6193,32 +6225,53 @@ test("Follower Thread session action publishes and settles through leader-mediat
           return true;
         },
       },
-      sendResult: async (_target, html) => { results.push(html); return { ok: true }; },
+      getSessionGeneration: () => state.generation,
+      sendResult: async (_target, html) => {
+        results.push(html);
+        if (results.length === 1 && options.notification) {
+          if (options.notification === "throw") throw new Error("unconfirmed send");
+          state.generation++;
+          return { ok: false, retryable: true };
+        }
+        return { ok: true };
+      },
       handoffTtlMs: 30_000,
       now: () => 1000,
     });
-    const run = async () => {
+    const run = async (cancelled = false, cwd = raw) => {
       assert.equal(assembly.action.scheduleAfterUpdate(41, { ...threadTarget, messageId: 9 }), true);
       assembly.action.onUpdateCompleted(41);
       await new Promise<void>((resolve) => setImmediate(resolve));
       let newSessions = 0;
       await assembly.action.handleInternalAction(
         `new ${getInternalCommandToken(dispatched.at(-1)!)}`, {
-        cwd: "/repo",
+        cwd,
         sessionManager: { getSessionId: () => "session-old" },
-        newSession: async () => { newSessions += 1; return { cancelled: false }; },
+        newSession: async (options?: { setup?: (manager: { getSessionId(): string }) => Promise<void> }) => {
+          newSessions++;
+          if (cancelled) return { cancelled: true };
+          await options?.setup?.({ getSessionId: () => "session-new" });
+          return { cancelled: false };
+        },
       } as unknown as ExtensionCommandContext);
       return newSessions;
     };
     return { assembly, requests, localCommits, localRemovals, results, state, run };
   };
 
+  for (const notification of ["replaced", "throw"] as const) {
+    const cancelled = createHarness({ notification });
+    assert.equal(await cancelled.run(true), 1);
+    assert.deepEqual(cancelled.requests.map(r => r.operation), ["publish", "cancel"]);
+    assert.equal(cancelled.results.length, 1);
+    assert.match(cancelled.results[0]!, /cancelled/);
+  }
   const success = createHarness();
   assert.equal(await success.run(), 1);
   assert.equal(success.state.refreshes, 1);
   assert.deepEqual(success.localCommits, []);
   assert.deepEqual(success.requests, [{ operation: "publish", intent: {
-    continuity: "workspace-thread", cwd: "/repo", profileName: "default",
+    continuity: "workspace-thread", cwd: canonical, profileName: "default",
     sourceSessionId: "session-old", sourceUpdateId: 41, target: threadTarget,
     messageId: 9, slot: "B", threadName: "Beacon", createdAtMs: 1000,
     expiresAtMs: 31_000, sourceInstanceId: "follower-a",
@@ -6227,18 +6280,17 @@ test("Follower Thread session action publishes and settles through leader-mediat
 
   // The successor claims only after the leader re-keyed its binding and its
   // own follower registration is live again.
-  // Successor settlement uses the real clock; publish a live copy of the intent.
-  const liveAtMs = Date.now();
-  const intent = { ...success.requests[0]!.intent,
-    createdAtMs: liveAtMs, expiresAtMs: liveAtMs + 30_000 };
-  success.state.intent = intent;
+  const intent = success.requests[0]!.intent;
+  success.state.intent = { ...intent };
   success.state.registered = false;
   success.state.rekeyed = true;
   let delivered!: () => void;
   const delivery = new Promise<void>((resolve) => { delivered = resolve; });
   const sendResultCount = () => success.results.length;
-  success.assembly.settlement.onSessionStart({ cwd: "/repo",
-    sessionManager: { getSessionId: () => "session-new" } } as unknown as ExtensionContext);
+  const successor = (cwd: string) => ({ cwd, sessionManager: { getSessionId: () => "session-new" } } as unknown as ExtensionContext);
+  assert.equal(success.assembly.getReplacement(successor(raw + "/other")), undefined);
+  assert.deepEqual(success.assembly.getReplacement(successor(raw)), intent);
+  success.assembly.settlement.onSessionStart(successor(raw));
   await new Promise<void>((resolve) => setTimeout(resolve, 150));
   assert.equal(success.requests.length, 1);
   success.state.registered = true;
@@ -6250,6 +6302,19 @@ test("Follower Thread session action publishes and settles through leader-mediat
     })]);
   } finally { clearInterval(poll); if (guard) clearTimeout(guard); }
   assert.deepEqual(success.requests.slice(1), [{ operation: "settle", intent }]);
+  // Neither another startup nor a different publication can reuse the setup witness.
+  const startup = (fixture: typeof success) => fixture.assembly.settlement.onSessionStart(successor(raw));
+  startup(success);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(success.requests.length, 2);
+  const changed = createHarness();
+  assert.equal(await changed.run(), 1);
+  changed.state.intent = { ...intent, sourceUpdateId: 42 };
+  changed.state.rekeyed = true;
+  startup(changed);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(changed.requests.length, 1);
+  assert.deepEqual(changed.results, []);
   assert.deepEqual(success.localRemovals, []);
   assert.deepEqual(success.results, ["<b>🆕 New session started.</b>"]);
 
@@ -6263,11 +6328,15 @@ test("Follower Thread session action publishes and settles through leader-mediat
     assert.deepEqual(rejected.results, ["<b>⚠️ New session failed.</b>"]);
   }
 
+  for (const cwd of [" ", raw + "/other", canonical.toUpperCase()]) {
+    const mismatch = createHarness();
+    assert.equal(await mismatch.run(false, cwd), 0);
+    assert.deepEqual(mismatch.requests, []);
+  }
   const unregistered = createHarness({ registered: false });
   assert.equal(await unregistered.run(), 0);
   assert.deepEqual(unregistered.requests, []);
-  assert.equal(unregistered.localCommits.length, 1);
-  assert.equal(unregistered.localCommits[0]!.sourceInstanceId, undefined);
+  assert.deepEqual(unregistered.localCommits, []);
   assert.deepEqual(unregistered.results, ["<b>⚠️ New session failed.</b>"]);
 });
 
@@ -6383,6 +6452,89 @@ test("Fresh new-session authority cannot be released by a stale journal's equal 
   action.onUpdateCompleted(41, "profile-b");
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(dispatched.length, 1);
+});
+
+test("Reload rechecks work and registration at issuance; only a successful SDK return releases a current successor notice", async () => {
+  for (const cut of ["idle", "pending", "queue", "active", "dispatch", "compaction", "tools", "owner", "session",
+    "registration", "throw", "no-hook", "same-instance", "wrong-session", "wrong-profile", "replaced", "success"]) {
+    const notices: string[] = [], errors: string[] = [];
+    let command = "", calls = 0, generation = 1;
+    const target = { chatId: 7, threadId: 8, messageId: 9 };
+    const make = (instanceId: string) => createTelegramSessionActionAssembly({
+      sendUserMessage: text => { command = String(text); },
+      sendResult: async () => { notices.push(instanceId); return { ok: true }; },
+      recordRuntimeEvent: category => { errors.push(category); },
+      getProfileName: () => instanceId === "next" && cut === "wrong-profile" ? "other" : "work",
+      getSessionGeneration: () => generation,
+      handoffTtlMs: 30_000, ownsPersistence: () => false,
+      store: {
+        load: async () => assert.fail(), getWorkspaceBindingByTarget: () => assert.fail(),
+        getSessionReplacementIntent: () => assert.fail(), commitSessionReplacementIntent: async () => assert.fail(),
+        removeSessionReplacementIntent: async () => assert.fail(),
+      },
+      follower: {
+        instanceId, isRegisteredFor: t => cut !== "registration" && t.chatId === 7 && t.threadId === 8,
+        requestSessionReplacement: async () => assert.fail(),
+      },
+      reloadGuard: {
+        getOperatorId: () => cut === "owner" ? 9 : 7, getSessionId: () => cut === "session" ? "different" : "current",
+        hasActiveTelegramTurn: () => cut === "active", hasDispatchPending: () => cut === "dispatch",
+        hasQueuedTelegramItems: () => cut === "queue", isCompactionInProgress: () => cut === "compaction",
+        getActiveToolExecutions: () => Number(cut === "tools"),
+      },
+    });
+    const { action } = make("old");
+    assert.ok(action.scheduleAfterUpdate(41, target, undefined, "reload"));
+    action.onUpdateCompleted(41);
+    await Promise.resolve();
+    const ctx = {
+      cwd: "/repo", sessionManager: { getSessionId: () => "current" }, ui: { notify() {} },
+      isIdle: () => cut !== "idle", hasPendingMessages: () => cut === "pending",
+      async reload() {
+        calls++;
+        if (cut !== "no-hook") make(cut === "same-instance" ? "old" : "next").onReload({
+          ...ctx, sessionManager: { getSessionId: () => cut === "wrong-session" ? "other" : "current" },
+        } as unknown as ExtensionCommandContext);
+        assert.deepEqual(notices, []);
+        if (cut === "replaced") generation++;
+        if (cut === "throw") throw new Error("SDK failed after startup");
+      },
+    } as unknown as ExtensionCommandContext;
+    const args = command.split("--internal ")[1]!;
+    await action.handleInternalAction(args, ctx);
+    await action.handleInternalAction(args, ctx);
+    const busy = ["idle", "pending", "queue", "active", "dispatch", "compaction", "tools"].includes(cut);
+    assert.equal(calls, busy || ["owner", "session", "registration"].includes(cut) ? 0 : 1, cut);
+    assert.deepEqual(notices, busy ? ["old"] : cut === "success" ? ["next"] : [], cut);
+    assert.deepEqual(errors, cut === "throw" ? ["reload"] : [], cut);
+  }
+});
+
+test("Reload requires the exact completed source, typed gateway and a live single-use action", async () => {
+  const commands: string[] = [], calls: number[] = [];
+  let live = true;
+  const action = createTelegramSessionActionRuntime({
+    sendUserMessage: text => { commands.push(String(text)); },
+    notifyResult: async () => assert.fail("not a new session"),
+    reload: async (_, target) => { calls.push(target.messageId); },
+  });
+  const ctx = { ui: { notify() {} } } as unknown as Parameters<typeof action.handleInternalAction>[1];
+  for (const id of [1, 2]) {
+    assert.ok(action.scheduleAfterUpdate(id, { chatId: 7, messageId: id }, { isCurrent: () => live, journalBindingKey: "a" }, "reload"));
+    action.onUpdateCompleted(id, "b");
+    await Promise.resolve();
+    assert.equal(commands.length, id - 1);
+    action.onUpdateCompleted(id, "a");
+    await Promise.resolve();
+    const args = commands.at(-1)!.split("--internal ")[1]!;
+    assert.match(args, /^reload /);
+    await action.handleInternalAction(args.replace("reload", "new"), ctx);
+    assert.ok(action.hasPending());
+    if (id === 2) live = false;
+    await action.handleInternalAction(args, ctx);
+    await action.handleInternalAction(args, ctx);
+    assert.deepEqual(calls, [1]);
+  }
 });
 
 test("Quit is reserved and immediate but absent from the bot menu and help", () => {
@@ -6802,7 +6954,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     "⏹️ /abort — Abort Pi", "🟥 /stop — Abort Pi &amp; Clear queue", "",
     "✅ /allow — Allow user in groups and guest mode", "🚫 /block — Block user from bot access",
     "🔐 /group — Enable or disable group access", "🤖 /model — Choose model",
-    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "🚫 /revoke — Revoke user access",
+    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "♻️ /reload — Reload Pi extensions and resources", "🚫 /revoke — Revoke user access",
     "⚙️ /settings — Open settings", "🧠 /thinking — Set thinking level",
     "☑️ /unblock — Remove user from blocklist", "🚪 /quit — Quit this Pi instance",
   ].join("\n"));
@@ -6826,7 +6978,7 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     let menuNames: string[] = [];
     await registerTelegramBotCommands({ setMyCommands: async commands => { menuNames = commands.map(command => command.command); } });
     assert.deepEqual(names(blocks[1]!), menuNames, "The first block exactly follows native menu membership and ordering");
-    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "revoke", "settings", "thinking", "unblock", "quit"],
+    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "reload", "revoke", "settings", "thinking", "unblock", "quit"],
       "Quit closes the command block, including after unlisted companion commands");
     assert.deepEqual(names(blocks[3]!), ["fix_tests", "triage"]);
     const unknown = buildTelegramSlashCatalogueHtml({ unknownName: "nope" });

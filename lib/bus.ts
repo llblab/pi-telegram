@@ -147,7 +147,7 @@ export function getTelegramBusDisplayModeCapability(mode: TelegramThreadDisplayM
 export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT =
   "workspace-follower-auto-connect-v1" as const;
 export const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT =
-  "session-replacement-intent-v1" as const;
+  "session-replacement-intent-0.75.0" as const;
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
 export const TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND = "live-rebind-pre-dispatch-reader-v2" as const;
 /** Shared Workspace decoder understands non-creating, unissued cancelled-orphan intents; no execution/deletion grant. */
@@ -1051,6 +1051,7 @@ export type TelegramBusEnvelope = (
   | {
       kind:
         | "follower.publishSessionReplacement"
+        | "follower.cancelSessionReplacement"
         | "follower.settleSessionReplacement";
       requestId: string;
       instanceId: string;
@@ -1401,6 +1402,7 @@ export function parseTelegramBusEnvelope(
       break;
     }
     case "follower.publishSessionReplacement":
+    case "follower.cancelSessionReplacement":
     case "follower.settleSessionReplacement": {
       const intent = normalizeTelegramSessionReplacementIntent(value.intent);
       if (
@@ -4134,9 +4136,11 @@ export function telegramQueueAckProof(token: string) {
 }
 
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
-export function telegramQueueRecipientProof(incarnation: string | undefined, token: string) {
-  if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation)) return undefined;
-  return createHash("sha256").update(JSON.stringify(["queue-recipient-v1", incarnation, token])).digest("hex");
+export function telegramQueueRecipientProof(incarnation: string | undefined, token: string,
+  sessionId: string | undefined, recipientBindingKey: string | undefined) {
+  if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation) || !sessionId || !recipientBindingKey) return undefined;
+  // A shared polling key cannot distinguish a replaced donor Workspace binding.
+  return createHash("sha256").update(JSON.stringify(["queue-recipient-0.75.0", incarnation, token, sessionId, recipientBindingKey])).digest("hex");
 }
 
 function isQueueRouteProof(value: unknown): value is string {

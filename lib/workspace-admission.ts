@@ -733,8 +733,9 @@ function pruneDeadLeases(
   const ownerIndexByKey = new Map<string, number>();
   const ownerIndexByLease: number[] = [];
   for (const [index, lease] of leases.entries()) {
-    // Stopping a process does not resolve a scoped invocation or identify a legacy group.
-    if (lease.operationId.startsWith("admission:")) continue;
+    // Death ends process-local protection, not a scoped invocation or an issued
+    // Bot API request. An unrelated writer cannot establish its remote outcome.
+    if (lease.operationId.startsWith("admission:") || lease.operationKind.startsWith("api.")) continue;
     const key = JSON.stringify([
       lease.owner.processId,
       lease.owner.processBirthId,

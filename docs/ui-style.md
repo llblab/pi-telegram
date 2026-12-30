@@ -44,6 +44,7 @@ Use emoji as stable semantic markers, not decoration. Emoji carry transportable 
 | `🟥` | Destructive stop command | `/stop` command description | Strong warning at the command/action entrypoint; standalone results use the more precise idle or abort state icon. |
 | `🚪` | Quit this Pi instance | `/quit` catalogue entry, confirmation and quit-request feedback | Orderly process exit, not Telegram disconnect, work abort alone, data deletion or force-kill. |
 | `🆕` | New session / fresh start | `/new`, session replacement notices | `/new` replaces the active Pi session while preserving the current classic chat or Thread target; use it only for a real session reset. |
+| `♻️` | Reload Pi resources | `/reload` and its confirmation | Reload extensions and other Pi resources in the current session. |
 | `🔄` | Refresh | Queue refresh row and future refresh buttons | Re-fetch/re-render current surface, not transport reconnect. |
 | `🔀` | Reroute to an existing target | Root `🔀 Reroute: send it to a Pi thread` button, the `🔀 Reroute … to:` submenu heading | Crossing arrows mean the held message branches off to another live thread; its target buttons use `🧵`. |
 | `🔁` | Replace/restore mode | Root `🔁 Restore: move a Pi into this tab` button and the `🔁 Restore a Pi into this tab:` submenu heading | Same marker for the action at both levels, like `🔀` for Reroute; its target buttons use `🧵`. |

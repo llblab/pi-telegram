@@ -45,7 +45,7 @@ export declare const TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE: "thread-displa
 export declare const TELEGRAM_BUS_CAPABILITY_DIRECTORY_DISPLAY_FORMAT: "directory-display-format-v1";
 export declare function getTelegramBusDisplayModeCapability(mode: TelegramThreadDisplayMode): "thread-display-mode-v1" | "directory-display-format-v1";
 export declare const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT: "workspace-follower-auto-connect-v1";
-export declare const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT: "session-replacement-intent-v1";
+export declare const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT: "session-replacement-intent-0.75.0";
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
 export declare const TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND: "live-rebind-pre-dispatch-reader-v2";
 /** Shared Workspace decoder understands non-creating, unissued cancelled-orphan intents; no execution/deletion grant. */
@@ -366,7 +366,7 @@ export type TelegramBusEnvelope = ({
     };
     sentAtMs: number;
 } | {
-    kind: "follower.publishSessionReplacement" | "follower.settleSessionReplacement";
+    kind: "follower.publishSessionReplacement" | "follower.cancelSessionReplacement" | "follower.settleSessionReplacement";
     requestId: string;
     instanceId: string;
     registrationGeneration: string;
@@ -859,7 +859,7 @@ export declare function createTelegramBusFollowerRegistry(): TelegramBusFollower
 /** Observation proves knowledge of this offer without transmitting a usable offer token. */
 export declare function telegramQueueAckProof(token: string): string;
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
-export declare function telegramQueueRecipientProof(incarnation: string | undefined, token: string): string | undefined;
+export declare function telegramQueueRecipientProof(incarnation: string | undefined, token: string, sessionId: string | undefined, recipientBindingKey: string | undefined): string | undefined;
 export declare function parseTelegramBusQueueTarget(value: unknown): {
     target: {
         chatId: number;

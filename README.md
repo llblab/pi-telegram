@@ -59,7 +59,7 @@ Paste the bot token or accept the saved one. If you set a [token environment var
 /telegram-connect
 ```
 
-Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. Confirming takeover in a second Pi moves the connection there. The first Pi keeps its queued work but can no longer send Telegram replies. If delivery to the first Pi went unacknowledged, [takeover can repeat that input](./docs/multi-instance-bus.md#leader-hosted-transport-worker). In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
+Use `/telegram-connect <profile>` for a named bot. Pi completes saved profile names. Classic mode connects one Pi instance per bot. Confirming takeover in a second Pi moves the connection there. The first Pi keeps its queued work but can no longer send Telegram replies. A lost delivery acknowledgement does not make an accepted prompt eligible for a second dispatch. In [Threaded Mode](#threaded-mode-and-multi-instance-bus), connect several instances to the same bot and switch between them in Telegram.
 
 Resume with `pi -c` to return to a remembered Thread. In a connected instance, `/resume` switches to the destination session’s Thread. `/new`, `/fork` and `/reload` keep the active profile for file-backed sessions. For an unrelated new session, connect explicitly.
 
@@ -176,6 +176,7 @@ Use these in the bot DM.
 | `/start` | Pair when needed and open the main operator menu |
 | `/name [Name]` | Set a manual Thread title immediately, or open rename/reset controls when Name is omitted |
 | `/new` | Start a new Pi session in the current classic chat or Thread after confirming the bridge is idle |
+| `/reload` | Reload Pi resources in the same session after confirmation, for example to activate a new companion extension. Requires an idle Pi and empty queue. Only load trusted code. |
 | `/compact` | Confirm and run session compaction when safe |
 | `/next` | Dispatch the next queued turn, aborting first if needed |
 | `/continue` | Enqueue a continuation in the Control lane, ahead of Steer, Priority, and Normal |
@@ -237,6 +238,7 @@ Queue policy:
 - Dispatched or frozen prompts are inspection-only. An uncertain Steer attempt is not automatically retried.
 - The bot cannot remove your Telegram reactions; changing a menu choice may leave the original reaction visible.
 - A `👎` reaction to your waiting standalone `/continue` cancels it immediately rather than marking it for reversible Skip. Already-running work is unaffected.
+- For a rerouted prompt or `/continue`, react to the copy in the destination Thread, not the original or the routing message. A reaction on any destination album member applies to the whole queued album.
 - The queue is session-local. Let it drain before reload or shutdown, or accept losing waiting work.
 
 See [Queue Behavior and Safety](./docs/architecture.md#priority-reactions-keep-and-skip) for reaction precedence, dispatch rules and recovery details.
@@ -274,7 +276,7 @@ Direct sends outside the default destination require an enabled group, a registe
 
 ### Threaded Mode And Multi-Instance Bus
 
-Upgrade all instances sharing the same bot together. Peers with different IPC protocol versions cannot register with each other; no journal conversion is required for IPC v4.
+Stop every Pi instance sharing the agent directory and update them together. Finish any Telegram work you want to keep first. Connection can discard old Telegram input, including waiting work of stopped processes, without replaying it or changing your Pi session history. Resend anything still needed. Live or unverifiable queue owners and unresolved transfers in the polling journal still block conversion. [After conversion, do not downgrade](./docs/architecture.md#unified-worker-input-cutover), even to check status.
 
 In both modes, one running Pi hosts a Worker that polls Telegram and makes Bot API calls for the bot. Each Pi keeps its own queue, tools and replies. If the hosting Pi is busy, the Worker can still receive messages and serve other sessions. It stops with the host process; there is no separate service.
 
@@ -285,7 +287,7 @@ Classic DM connects one session. When Telegram private-chat Threaded Mode is ava
 - Each connected instance gets a Telegram thread target.
 - Queued work for a live follower transfers through authenticated exact-journal handoff rather than replaying under the transport owner.
 - Reopening, resuming, or replacing the process for the same Pi session can restore a retained Thread; distinct sessions in one directory keep independent bindings and letter slots.
-- In an unfamiliar Thread, choose a live session even at first contact. Send plain text, a file or an album (one prompt), or use `/help`, `/model`, `/thinking`, `/queue`, `/settings` or `/name` without arguments. The menu or name dialog opens in the selected session’s Thread. Only plain text offers Cancel routing. The original stays in place. Routing never binds, renames or deletes the source Thread.
+- In an unfamiliar Thread, choose a live session even at first contact. Send plain text, a file or an album (one prompt), or use `/start`, `/help`, `/model`, `/thinking`, `/queue`, `/settings`, `/name`, `/new` or `/compact` without arguments. The menu or dialog opens in the selected session’s Thread. To set a title directly, send `/name Name` in the connected Thread itself. From here or All, `/new` and `/compact` still require confirmation there. Choosing a destination for bare `/continue`, `/abort`, `/next` or `/stop` runs that command immediately in the selected session. `/stop` clears its queue. Only plain text offers Cancel routing. The original stays in place. Routing never binds, renames or deletes the source Thread.
 - The bridge manages 26 `A`–`Z` slots per profile. An explicit new connection takes a free letter first. Only when all letters are occupied or reserved can it replace the oldest eligible nonleader assignment silent for **more than 24 seconds**. At exactly 24 seconds the assignment is still protected. Restore, automatic recovery and silence alone never trigger rotation. The new connection gets a fresh Thread, not the old queue. Pending prompts for the previous assignment are forfeited; already-running Pi work is not cancelled. Automatic Thread cleanup is optional and does not delay reuse. Update all instances sharing the bot together.
 - At capacity, reconnecting can reset a damaged session journal. Pending or retrying messages in that journal may be lost.
 - Eviction releases the slot locally and **can delete the old Telegram Thread and all its messages**. The new connection does not wait for Telegram to confirm cleanup. If the old tab remains, it is no longer connected and the bridge will not retry its deletion. Pi keeps running, with session history and project files intact. Reconnect explicitly for a fresh Thread. See [Demand-Driven Slot Rotation](./docs/multi-instance-bus.md#demand-driven-slot-rotation).
@@ -344,7 +346,7 @@ Stable public entrypoints are documented in [Public API](./docs/public-api.md), 
 
 ## Safety Boundaries
 
-Inbound recovery protects against **process crashes**, not power loss or storage failure. Keep `~/.pi/agent` on reliable storage with appropriate backups. Do not downgrade to a runtime that cannot read the current journal format: it could process already admitted input again. See [Durable Admission and Recovery](./docs/architecture.md#durable-admission-and-recovery).
+Inbound recovery protects against **process crashes**, not power loss or storage failure. Keep `~/.pi/agent` on reliable storage with appropriate backups. Never start an older, incompatible runtime against converted journals, even to check status. Reading the polling cursor can erase pending input or cause duplicate processing. Keep all instances stopped until you can restart with a [compatible runtime](./docs/architecture.md#unified-worker-input-cutover).
 
 If messages stop arriving, check `/telegram-status --debug`. Check polling and the intended session’s queue separately: an active poll does not mean Pi received or ran a prompt. Classic DM can recover automatically after a long idle period. If the bridge cannot safely distinguish new messages from repeats, it pauses polling while accepted work drains. Do not delete journal files to force a restart.
 

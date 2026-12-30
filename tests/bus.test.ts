@@ -1052,6 +1052,7 @@ test("Bus contract parses exact follower session replacement envelopes and rejec
   };
   for (const kind of [
     "follower.publishSessionReplacement",
+    "follower.cancelSessionReplacement",
     "follower.settleSessionReplacement",
   ] as const) {
     const envelope = { kind, requestId: "inst-a:5", instanceId: "inst-a",
@@ -1075,7 +1076,7 @@ test("Bus contract parses exact follower session replacement envelopes and rejec
   }
   assert.equal(
     TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT,
-    "session-replacement-intent-v1",
+    "session-replacement-intent-0.75.0",
   );
 });
 

@@ -64,7 +64,7 @@ export function getTelegramBusDisplayModeCapability(mode) {
         : TELEGRAM_BUS_CAPABILITY_THREAD_DISPLAY_MODE;
 }
 export const TELEGRAM_BUS_CAPABILITY_WORKSPACE_FOLLOWER_AUTO_CONNECT = "workspace-follower-auto-connect-v1";
-export const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT = "session-replacement-intent-v1";
+export const TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT = "session-replacement-intent-0.75.0";
 /** Shared Workspace readers understand independent pre-dispatch input/cleanup state. */
 export const TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND = "live-rebind-pre-dispatch-reader-v2";
 /** Shared Workspace decoder understands non-creating, unissued cancelled-orphan intents; no execution/deletion grant. */
@@ -576,6 +576,7 @@ export function parseTelegramBusEnvelope(line) {
             break;
         }
         case "follower.publishSessionReplacement":
+        case "follower.cancelSessionReplacement":
         case "follower.settleSessionReplacement": {
             const intent = normalizeTelegramSessionReplacementIntent(value.intent);
             if (typeof value.instanceId === "string" &&
@@ -2760,10 +2761,11 @@ export function telegramQueueAckProof(token) {
     return createHash("sha256").update("queue-ack-0.75.0\0").update(token).digest("hex");
 }
 /** Bind a forwarded offer to the recipient's acknowledged registration, not just its reusable generation. */
-export function telegramQueueRecipientProof(incarnation, token) {
-    if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation))
+export function telegramQueueRecipientProof(incarnation, token, sessionId, recipientBindingKey) {
+    if (!incarnation || !/^[a-f0-9]{48}$/u.test(incarnation) || !sessionId || !recipientBindingKey)
         return undefined;
-    return createHash("sha256").update(JSON.stringify(["queue-recipient-v1", incarnation, token])).digest("hex");
+    // A shared polling key cannot distinguish a replaced donor Workspace binding.
+    return createHash("sha256").update(JSON.stringify(["queue-recipient-0.75.0", incarnation, token, sessionId, recipientBindingKey])).digest("hex");
 }
 function isQueueRouteProof(value) {
     return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);

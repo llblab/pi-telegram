@@ -322,9 +322,8 @@ export declare function bindTelegramPollingRebindPrompt<T extends TelegramUpdate
     journalBindingKey: string;
     execution: TelegramUpdateExecutionFence;
     read(): TelegramUpdateJournalEntry | undefined;
-    /** Shared custody has already moved at recipient release; only the acknowledged intent remains to verify. */
-    sharedSource?: boolean;
-    settle(expected: TelegramUpdateJournalEntryDigest, current: () => boolean, authorizeUnderState: () => boolean): boolean;
+    /** Release transfers the original. Only the acknowledged intent remains to verify. */
+    settle(current: () => boolean, authorizeUnderState: () => boolean): boolean;
 }): T;
 /** Reuse only live bound deferred originals; raw IDs or cold/adopted input cannot mint this carrier. */
 export declare function prepareTelegramLiveDeferredInput(values: readonly unknown[], isCurrent: () => boolean): TelegramLiveDeferredInputPreparation | undefined;
@@ -770,7 +769,6 @@ export interface TelegramLiveInputPreparation {
     prepareStatusConsumption?(input: TelegramLiveStatusConsumption): boolean;
     /** Native owner availability before recipient append; not admission or future target activation. */
     canPrepareStatusConsumption?(): boolean;
-    readonly sharedSource?: true;
     release(canRelease: (commit?: (journalBindingKey: string) => void) => boolean, target?: TelegramTarget & {
         threadId: number;
     }): boolean;
@@ -1226,9 +1224,6 @@ export interface TelegramUpdateAdmissionLifecycleRuntime<TContext> extends Teleg
     onSessionStart: (ctx: TContext) => Promise<void>;
     onSessionShutdown: () => Promise<void>;
     onTransportChanged: (ctx?: TContext) => Promise<void>;
-    appendForwarded: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<() => boolean>;
-    needsForwardedWake: (update: TelegramJournaledUpdate, isCurrent: () => boolean) => boolean;
-    appendLiveInput: (updates: readonly TelegramJournaledUpdate[], isCurrent: () => boolean) => Promise<void>;
     capturePollingAppend: (isCurrent: () => boolean) => {
         current: () => boolean;
         assertBootstrap: (cursor: number | undefined) => void;
@@ -1323,10 +1318,11 @@ export declare function captureTelegramUpdateAdmissionAppend(deps: {
     recordRuntimeEvent?: TelegramUpdateAdmissionLifecycleRuntimeDeps<unknown>["recordRuntimeEvent"];
 }): {
     current: () => boolean;
-    append: (updates: readonly TelegramUpdateJournalInput[], polling?: TelegramPollingAppend, forwarded?: true) => Promise<void>;
+    append: (updates: readonly TelegramUpdateJournalInput[], polling: TelegramPollingAppend) => Promise<void>;
     assertBootstrap(cursor: number | undefined): void;
     bootstrap: (cursor: number | undefined) => Promise<void>;
 };
+export declare function recordTelegramDeadQueueOwnerCleanup(record: TelegramUpdateAdmissionLifecycleRuntimeDeps<unknown>["recordRuntimeEvent"], receiptId: string, removedUpdateCount: number): void;
 export declare function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(deps: TelegramUpdateAdmissionLifecycleRuntimeDeps<TContext>): TelegramUpdateAdmissionLifecycleRuntime<TContext>;
 export interface TelegramUpdateAdmissionLifecycleAssembly<TContext> {
     leader: TelegramUpdateAdmissionLifecycleRuntime<TContext>;

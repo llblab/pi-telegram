@@ -35,7 +35,7 @@ const TELEGRAM_SESSION_REPLACEMENT_REASONS = new Set([
     "fork",
     "reload",
 ]);
-/** Default profiles keep their existing auto-start path; only named profiles need this carry. */
+/** Named profiles also carry in-flight connection selection across replacement. */
 const TELEGRAM_NAMED_SESSION_REPLACEMENT_REASONS = new Set([
     "new",
     "fork",
@@ -58,7 +58,7 @@ function getTelegramSessionFile(ctx) {
 }
 export function createTelegramConnectionLifecycle(deps) {
     return {
-        onSessionShutdown(event, ctx) {
+        onSessionShutdown(event, ctx, source) {
             // Reload has no destination event field; its successor keeps the same session file.
             const targetSessionFile = event.reason === "reload"
                 ? (event.targetSessionFile ?? getTelegramSessionFile(ctx))
@@ -68,19 +68,48 @@ export function createTelegramConnectionLifecycle(deps) {
                 cwd: ctx.cwd,
                 targetSessionFile,
                 connected: deps.isConnected(),
+                source,
                 profileName: deps.getProfileName(),
             });
         },
         prepare(event, ctx) {
+            let refused;
             const intent = deps.intent.resume({
+                onRefusedNew: source => { refused = source; },
                 reason: event.reason,
                 cwd: ctx.cwd,
                 sessionFile: carriesTelegramConnectionHandoff(event.reason)
                     ? getTelegramSessionFile(ctx)
                     : undefined,
             });
-            if (!intent)
+            const prior = BusFollower.getTelegramFollowerSessionHandoff();
+            const matchesPrior = (source) => !!prior && BusFollower.getTelegramFollowerSessionHandoff() === prior &&
+                BusFollower.matchesTelegramFollowerSessionHandoff(prior, source);
+            const discardPrior = (source) => {
+                if (matchesPrior(source))
+                    BusFollower.setTelegramFollowerSessionHandoff(undefined);
+            };
+            if (!intent) {
+                if (!refused)
+                    return undefined;
+                discardPrior(refused);
+                return () => undefined; // A rejected destination cannot fall through to automatic registration.
+            }
+            const source = intent.localNewSource;
+            const witness = source && deps.getReplacement?.(ctx);
+            if (source && (source.profileName !== (intent.profileName ?? "default") ||
+                !BusFollower.isTelegramFollowerSessionHandoffFresh(prior) || !matchesPrior(source) ||
+                (witness && !BusFollower.matchesTelegramFollowerSessionHandoff(prior, witness)))) {
+                discardPrior(source);
+                deps.intent.finish(intent.id);
+                return () => undefined;
+            }
+            // Only a default-profile Telegram successor uses scheduled restore. Named
+            // profiles must be selected before any election or registration work.
+            if (witness && !intent.profileName) {
+                deps.intent.finish(intent.id);
                 return undefined;
+            }
             const generation = deps.getGeneration();
             const isCurrent = () => deps.intent.isActive(intent.id) &&
                 generation === deps.getGeneration() &&
@@ -95,14 +124,35 @@ export function createTelegramConnectionLifecycle(deps) {
                     if (isCurrent() && deps.activateProfile(intent.profileName) && isCurrent()) {
                         const profile = deps.getProfileName();
                         const isSelected = () => isCurrent() && deps.getProfileName() === profile;
+                        let handoffOwner;
+                        const successor = source && getExtensionContextSessionId(ctx);
+                        const matchesSource = () => source && successor && successor !== source.sourceSessionId &&
+                            source.profileName === (profile ?? "default") &&
+                            getExtensionContextSessionId(ctx) === successor && matchesPrior(source) &&
+                            BusFollower.isTelegramFollowerSessionHandoffFresh(prior);
+                        if (source) {
+                            const leader = matchesSource() ? deps.getLeaderState?.() : undefined;
+                            const owner = leader?.kind === "active-elsewhere" || (leader?.kind === "active-here" &&
+                                leader.lock.instanceId === source.sourceInstanceId && leader.lock.pid === prior?.pid);
+                            if (!owner) {
+                                discardPrior(source);
+                                deps.intent.finish(intent.id);
+                                return undefined;
+                            }
+                            handoffOwner = leader.lock;
+                        }
                         return async (onConnected) => {
                             try {
                                 if (!isSelected())
                                     return;
+                                if (source && !matchesSource()) {
+                                    discardPrior(source);
+                                    return;
+                                }
                                 const result = await deps.start(ctx, () => {
                                     if (!isSelected())
                                         throw new Error("Telegram carried reconnect was superseded.");
-                                });
+                                }, handoffOwner);
                                 if (!isSelected())
                                     return;
                                 if (!result.ok)
@@ -160,12 +210,14 @@ export function createTelegramConnectionIntentRuntime(options = {}) {
             active = undefined;
             const carriesNamedProfile = carriesTelegramNamedConnectionHandoff(input.reason) &&
                 intent?.profileName !== undefined;
+            const localNewSource = input.reason === "new" && input.connected ? input.source : undefined;
             store.pending =
-                (input.reason === "resume" || carriesNamedProfile) &&
+                (input.reason === "resume" || carriesNamedProfile || localNewSource) &&
                     input.targetSessionFile &&
                     intent?.cwd === input.cwd
                     ? {
                         ...intent,
+                        ...(localNewSource ? { localNewSource } : {}),
                         pid,
                         targetSessionFile: input.targetSessionFile,
                         expiresAtMs: now() + 30_000,
@@ -179,15 +231,19 @@ export function createTelegramConnectionIntentRuntime(options = {}) {
                 handoff.pid !== pid ||
                 now() >= handoff.expiresAtMs ||
                 !carriesTelegramConnectionHandoff(input.reason) ||
+                (handoff.localNewSource && input.reason !== "new") ||
                 input.cwd !== handoff.cwd ||
-                input.sessionFile !== handoff.targetSessionFile)
+                input.sessionFile !== handoff.targetSessionFile) {
+                if (handoff?.localNewSource && input.reason === "new")
+                    input.onRefusedNew?.(handoff.localNewSource);
                 return undefined;
+            }
             active = {
                 id: randomUUID(),
                 cwd: handoff.cwd,
                 profileName: handoff.profileName,
             };
-            return { ...active };
+            return { ...active, ...(handoff.localNewSource && { localNewSource: handoff.localNewSource }) };
         },
     };
 }
@@ -356,6 +412,7 @@ export function createTelegramBridgeSessionLifecycleDeps(ports) {
             delivery: ports.services.delivery,
             polling: ports.services.polling,
             connection: ports.services.connection,
+            onReload: ports.services.onReload,
             settleSessionReplacement: ports.services.settleSessionReplacement,
             inboundWorker: ports.services.inboundWorker,
             capabilityMonitor: ports.services.capabilityMonitor,
@@ -386,6 +443,8 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
         async onSessionStart(event, ctx) {
             const generation = deps.contextStore.getGeneration();
             const isCurrent = () => deps.contextStore.isCurrent(ctx, generation);
+            if (event.reason === "reload")
+                deps.services.onReload?.(ctx);
             const selectCarriedProfile = deps.services.connection?.prepare(event, ctx);
             let reconnect;
             await queueLifecycle(ctx, generation, selectCarriedProfile ? {
@@ -423,6 +482,7 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
                 registrationState: deps.follower.registrationState,
                 registrationRuntime: deps.follower.registrationRuntime,
                 getLeaderState: deps.follower.getLeaderState,
+                getReplacement: event.reason === "new" ? deps.follower.getReplacement : undefined,
                 getActiveProfileName: deps.follower.getActiveProfileName,
                 isSessionActive: isCurrent,
                 updateStatus: deps.follower.updateStatus,
@@ -436,7 +496,13 @@ export function createTelegramBridgeSessionLifecycleAssembly(deps) {
             const isCurrent = () => deps.contextStore.isCurrent(ctx, generation);
             if (!isCurrent())
                 return;
-            deps.services.connection?.onSessionShutdown(event, ctx);
+            const registration = deps.follower.registrationState;
+            const target = event.reason === "new" && registration.isRegistered() ? registration.getTarget() : undefined;
+            const sessionId = target?.threadId && getExtensionContextSessionId(ctx);
+            deps.services.connection?.onSessionShutdown(event, ctx, sessionId && target ? {
+                sourceSessionId: sessionId, sourceInstanceId: deps.follower.instanceId,
+                profileName: deps.follower.getActiveProfileName?.() ?? "default", target: { ...target }, slot: registration.getSlot(),
+            } : undefined);
             const preserveTarget = event.reason !== "resume";
             let preserveThread;
             if (event.reason === "quit") {

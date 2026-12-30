@@ -43,6 +43,7 @@ export function observeForwardSourceProofs(
   const buffers = new WeakMap<Socket, string>();
   const frames: Array<readonly TelegramBusPreparedCommandSource[] | undefined> = [];
   const failures: string[] = [];
+  const attemptedAcks: boolean[] = [];
   const patch = function (this: Socket, event: string | symbol, ...args: unknown[]) {
     try {
       if (event === "data" && typeof args[0] === "string") {
@@ -61,6 +62,18 @@ export function observeForwardSourceProofs(
           }));
           frames.push(sources);
           try {
+            const write = this.write;
+            this.write = function (this: Socket, chunk: unknown, ...args: unknown[]) {
+              const result = Reflect.apply(write, this, [chunk, ...args]);
+              try {
+                const ack = typeof chunk === "string" && parse(chunk);
+                if (ack && ack.kind === "bus.ack" && ack.requestId === envelope.requestId) {
+                  attemptedAcks.push(ack.ok);
+                  this.write = write;
+                }
+              } catch { failures.push("Could not observe forwarding ACK"); }
+              return result;
+            } as typeof write;
             onForward(sources);
           } catch (error) {
             // Assertions outside the callback report failures; native bus delivery stays untouched.
@@ -76,6 +89,7 @@ export function observeForwardSourceProofs(
   Socket.prototype.emit = patch;
   return {
     frames,
+    attemptedAcks,
     failures,
     restore() {
       if (Socket.prototype.emit === patch) Socket.prototype.emit = emit;

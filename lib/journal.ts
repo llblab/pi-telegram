@@ -1038,7 +1038,6 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
     assertActive: () => void,
     onReleaseError: (error: unknown) => void,
     polling?: TelegramPollingAppend,
-    forwarded?: true,
   ): Promise<void>;
   abandonPending(
     input: TelegramUpdateJournalPendingAbandonmentInput,
@@ -1121,6 +1120,7 @@ export type TelegramUpdateJournalPublicationBoundary =
 
 export interface TelegramUpdateJournalRecoveryEvent {
   kind: "repaired" | "reset";
+  discardedEntryCount?: number;
   path: string;
   revision?: number;
   /** Damaged snapshot/segment paths deleted or atomically replaced; nothing is retained for recovery. */
@@ -3833,6 +3833,23 @@ export function inspectTelegramUpdateJournalFamily(input: {
   return acquireTelegramUpdateJournalFamily(input).evidence;
 }
 
+const TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX = "session-successor:";
+
+function isHistoricalPendingInput(entry: TelegramUpdateJournalEntry): boolean {
+  return (
+    entry.state === "pending" &&
+    !entry.inputClaim &&
+    !entry.inputProvenance &&
+    !entry.routingInput &&
+    !entry.queueOwner &&
+    !entry.queueHandoff &&
+    !entry.queueReceiptId &&
+    !entry.queueKind &&
+    !entry.failure &&
+    entry.preApprovalExcluded !== true
+  );
+}
+
 /** Read outside State. Only the metadata recheck may run under the sweep's ordered guards. */
 export function captureTelegramJournalSweepCheck(directory: string, path: string, profile: string,
   botIdentity: TelegramUpdateJournalBotIdentity): ((kept: ReadonlySet<string | undefined>, protectPending: boolean) => boolean) | undefined {
@@ -3843,17 +3860,17 @@ export function captureTelegramJournalSweepCheck(directory: string, path: string
   }, undefined, false, true);
   if (evidence.kind !== "present" || evidence.file.entries.some(entry =>
     entry.queueHandoff !== undefined || entry.queueOwner?.handoffId !== undefined)) return undefined;
-  // Registration can move to the successor before its sequential adoption finishes.
-  // The committed tombstone names the session; a process-local reference cannot protect a peer sweep.
+  // A historical succession tombstone still pins the predecessor while its
+  // named successor is kept. Process-local references cannot protect a peer sweep.
   const successors = new Set<string>();
   for (const disposition of evidence.file.operatorDispositions ?? []) {
     if ("dispositionKind" in disposition && disposition.dispositionKind === "legacy-custody" &&
         disposition.action === "discard" && disposition.operatorAuthorityId.startsWith(TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX))
       successors.add(disposition.operatorAuthorityId.slice(TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX.length));
   }
-  const adoptable = evidence.file.entries.some(isAdoptablePendingEntry);
+  const historicalPending = evidence.file.entries.some(isHistoricalPendingInput);
   return (kept, protectPending) => {
-    if (protectPending && adoptable) return false;
+    if (protectPending && historicalPending) return false;
     for (const session of successors) if (kept.has(session)) return false;
     assertCurrent();
     return true;
@@ -6467,6 +6484,9 @@ export function createTelegramUpdateJournalRuntimeBindingResolver(
       readUnifiedPollingCursor() {
         return storage.withSourceSerialization?.(() => {
           storage.assertStorage();
+          // Status can precede elected provisioning. A missing session directory
+          // supplies no cursor; do not create it or relax strict custody reads.
+          if (!lstatSync(dirname(path), { throwIfNoEntry: false })) return undefined;
           const source = readTelegramUpdateJournalSource({ ...sourceAccess, path, profile: profileName, botIdentity,
             version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION });
           return source.kind === "present" ? source.file.acceptedThroughUpdateId : undefined;
@@ -6769,38 +6789,6 @@ function inspectJournalSourceCompletion(
   return { ...retained };
 }
 
-/** Operator-distinct authority: routing never treats it as an owner cancellation. */
-export const TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX = "session-successor:";
-
-export interface TelegramSessionPendingAdoptionInput {
-  recipientBindingKey: string;
-  predecessorSessionId: string;
-  successorSessionId: string;
-  /** Caller proves the successor registration is current and no predecessor worker runs. */
-  isCurrent: () => boolean;
-}
-
-export interface TelegramSessionPendingAdoptionResult {
-  adoptedUpdateIds: number[];
-  /** Already committed away by an earlier attempt; never re-appended, the private original remains. */
-  retainedUpdateIds: number[];
-}
-
-function isAdoptablePendingEntry(entry: TelegramUpdateJournalEntry): boolean {
-  return (
-    entry.state === "pending" &&
-    !entry.inputClaim &&
-    !entry.inputProvenance &&
-    !entry.routingInput &&
-    !entry.queueOwner &&
-    !entry.queueHandoff &&
-    !entry.queueReceiptId &&
-    !entry.queueKind &&
-    !entry.failure &&
-    entry.preApprovalExcluded !== true
-  );
-}
-
 export interface TelegramUpdateJournalBindingRuntime {
   resolveLeader: () => TelegramUpdateJournalRuntimeBinding | undefined;
   resolveFollower: () => TelegramUpdateJournalRuntimeBinding | undefined;
@@ -6823,18 +6811,8 @@ export interface TelegramUpdateJournalBindingRuntime {
     journalBindingKey: string,
     expected: TelegramUpdateJournalQueuedCompletion,
   ) => TelegramUpdateJournalQueuedReceiptEvidence | undefined;
-  /** Process-bound recipient view of an exact published source, never a wire path resolver. */
-  resolveHandoffSource: (source: { sessionId: string; recipientBindingKey: string }) => TelegramUpdateJournalRuntimeBinding | undefined;
   /** Read-only leader routing proof; the key must come from local custody, never the wire receipt. */
   hasQueueHandoffOffer: (localKey: string, input: TelegramUpdateJournalQueueHandoffInput) => boolean;
-  /** In-process `/new` succession: move unclaimed predecessor pending inputs into the successor session journal. */
-  adoptPredecessorPending: (
-    input: TelegramSessionPendingAdoptionInput,
-  ) => Promise<TelegramSessionPendingAdoptionResult>;
-  /** Process-local: adopts from the previously prepared session of the same recipient key, then records the active one. */
-  prepareActiveFollowerSuccession: (
-    isCurrent: () => boolean,
-  ) => Promise<TelegramSessionPendingAdoptionResult | undefined>;
   createRecipientResolver: (
     recipientBindingKey: string,
     sessionId?: string,
@@ -7017,68 +6995,11 @@ export function createTelegramUpdateJournalBindingRuntime(deps: {
   const resolveActive = () =>
     deps.isFollowerRegistered() ? resolveFollower() : resolveLeader();
   const { inspectHistoricalSource, hasQueueHandoffOffer } = createTelegramJournalSourceInspector(deps);
-  let preparedFollower:
-    { recipientBindingKey: string; sessionId: string } | undefined;
-  const runtime: TelegramUpdateJournalBindingRuntime = {
+  return {
     resolveLeader,
     resolveFollower,
     resolveActive,
     getActiveRecoveryKey: () => resolveActive()?.recoveryKey,
-    async prepareActiveFollowerSuccession(isCurrent) {
-      const recipientBindingKey = deps.getActiveFollowerBindingKey();
-      const sessionId = deps.getActiveFollowerSessionId?.();
-      if (!sessionId) return undefined;
-      const previous = preparedFollower;
-      const result =
-        previous &&
-        previous.recipientBindingKey === recipientBindingKey &&
-        previous.sessionId !== sessionId
-          ? await runtime.adoptPredecessorPending({
-              recipientBindingKey,
-              predecessorSessionId: previous.sessionId,
-              successorSessionId: sessionId,
-              isCurrent,
-            })
-          : undefined;
-      // Only an acknowledged preparation may advance the predecessor.
-      const assertSuccessor = () => {
-        if (previous !== preparedFollower || !isCurrent() || deps.getActiveFollowerBindingKey() !== recipientBindingKey ||
-            deps.getActiveFollowerSessionId?.() !== sessionId)
-          throw new Error("Telegram session adoption lost successor authority.");
-      };
-      assertSuccessor();
-      // An idle recipient can become a predecessor before its first append. Establish its
-      // namespace now, never by creating a missing historical directory during inspection.
-      if (previous?.sessionId !== sessionId || previous.recipientBindingKey !== recipientBindingKey) {
-        const profile = deps.base.getProfileName();
-        const path = deps.getFollowerJournalPath(recipientBindingKey, profile, sessionId);
-        if (isSessionJournal(path) && !lstatSync(dirname(path), { throwIfNoEntry: false })) {
-          const storage = bindJournalStorage(path, deps.base.withSourceSerialization);
-          const token = deps.base.getBotToken(), botId = deps.base.getBotId();
-          const assertPreparing = () => {
-            assertSuccessor();
-            if (deps.base.getProfileName() !== profile || deps.base.getBotToken() !== token || deps.base.getBotId() !== botId ||
-                deps.getFollowerJournalPath(recipientBindingKey, profile, sessionId) !== path)
-              throw new Error("Telegram session adoption lost successor authority.");
-          };
-          const prepare = () => storage.underNamespace(() => {
-            storage.assertStorage();
-            assertPreparing();
-            if (!canReplay(recipientBindingKey, sessionId)) throw new Error("Telegram session adoption lost successor authority.");
-            withTelegramJournalFamilyTransaction(path, storage.assertStorage);
-          }, "try");
-          const serialize = storage.withSourceSerialization, attempt = serialize && rootedSourceAttempts.get(serialize);
-          if (attempt) {
-            const pending = runRootedSourcePhase(attempt, assertPreparing, prepare);
-            if (pending) await pending;
-            assertPreparing();
-          } else if (serialize) serialize(prepare, "try");
-          else prepare();
-        }
-      }
-      preparedFollower = { recipientBindingKey, sessionId };
-      return result;
-    },
     inspectSourceAbandonment(journalBindingKey, updateId) {
       if (!isSafeNonNegativeInteger(updateId))
         throw new Error(
@@ -7137,106 +7058,7 @@ export function createTelegramUpdateJournalBindingRuntime(deps: {
           inspectJournalQueuedReceipt(file, { ...expected, queueOwner }, path),
       );
     },
-    resolveHandoffSource(source) {
-      const root = deps.getRuntimeDir?.(), profile = deps.base.getProfileName();
-      if (!root || !deps.base.withSourceSerialization?.assertRoot) return undefined;
-      deps.base.withSourceSerialization.assertRoot(root);
-      const expected = sessionRecipientPath(root, profile, source.sessionId, source.recipientBindingKey);
-      if (!expected) return undefined;
-      const binding = createFollowerResolver(source.recipientBindingKey, true, source.sessionId)();
-      return binding?.acceptHandoffForSettlement && getTelegramUpdateJournalBindingPath(binding.recoveryKey) === expected
-        ? binding : undefined;
-    },
     hasQueueHandoffOffer,
-    async adoptPredecessorPending(input) {
-      const {
-        recipientBindingKey,
-        predecessorSessionId,
-        successorSessionId,
-        isCurrent,
-      } = input;
-      if (
-        !recipientBindingKey ||
-        !predecessorSessionId ||
-        !successorSessionId ||
-        predecessorSessionId === successorSessionId ||
-        typeof isCurrent !== "function"
-      ) {
-        throw new Error(
-          "Telegram session adoption requires distinct exact session identities.",
-        );
-      }
-      if (!canReplay(recipientBindingKey, predecessorSessionId)) return { adoptedUpdateIds: [], retainedUpdateIds: [] };
-      const sourcesCurrent = () => isCurrent() && canReplay(recipientBindingKey, predecessorSessionId) &&
-        canReplay(recipientBindingKey, successorSessionId);
-      const assertCurrent = () => {
-        if (!sourcesCurrent())
-          throw new Error(
-            "Telegram session adoption lost successor authority.",
-          );
-      };
-      assertCurrent();
-      const predecessor = createFollowerResolver(
-        recipientBindingKey,
-        false,
-        predecessorSessionId,
-      )();
-      const successor = createFollowerResolver(
-        recipientBindingKey,
-        false,
-        successorSessionId,
-      )();
-      if (
-        !predecessor?.readForProtection ||
-        !successor?.readForProtection ||
-        predecessor.recoveryKey === successor.recoveryKey
-      ) {
-        throw new Error(
-          "Telegram session adoption requires exact predecessor and successor journals.",
-        );
-      }
-      const result: TelegramSessionPendingAdoptionResult = {
-        adoptedUpdateIds: [],
-        retainedUpdateIds: [],
-      };
-      // Non-repairing selection; the abandonment CAS rechecks each exact entry under the source lock.
-      const candidates = predecessor
-        .readForProtection()
-        .entries.filter(isAdoptablePendingEntry)
-        .sort((left, right) => left.updateId - right.updateId);
-      for (const entry of candidates) {
-        assertCurrent();
-        // Commit away first: a crash afterwards preserves the private original instead of duplicating execution.
-        const committed = predecessor.journal.abandonPending({
-          journalBindingKey: predecessor.recoveryKey,
-          entry,
-          operatorAuthorityId: `${TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX}${successorSessionId}`,
-          isCurrent: sourcesCurrent,
-        });
-        if (committed.duplicate) {
-          result.retainedUpdateIds.push(entry.updateId);
-          continue;
-        }
-        assertCurrent();
-        if (successor.journal.appendAdmitted) {
-          // A release failure cannot undo publication, but must stop this sequence
-          // before another predecessor entry is committed away.
-          let releaseFailure: { error: unknown } | undefined;
-          await successor.journal.appendAdmitted([entry.update], sourcesCurrent, assertCurrent,
-            error => { releaseFailure = { error }; });
-          if (releaseFailure) throw releaseFailure.error;
-        } else {
-          successor.journal.appendBatch([entry.update], undefined, sourcesCurrent);
-        }
-        assertCurrent();
-        const saved = successor.readForProtection().entries.find(candidate => candidate.updateId === entry.updateId);
-        if (!saved || !isAdoptablePendingEntry(saved) || !isDeepStrictEqual(saved.update, entry.update))
-          throw new Error("Telegram session adoption could not confirm successor custody.");
-        assertCurrent();
-        result.adoptedUpdateIds.push(entry.updateId);
-      }
-      return result;
-    },
     createRecipientResolver: (bindingKey, sessionId) =>
       createFollowerResolver(bindingKey, false, sessionId),
     createLegacyRecipientResolver: (bindingKey) =>
@@ -7247,7 +7069,6 @@ export function createTelegramUpdateJournalBindingRuntime(deps: {
         getJournalPath: () => path,
       }),
   };
-  return runtime;
 }
 
 /** Only a refused source acquisition, never an exception from inside the source loan. */
@@ -7258,6 +7079,7 @@ export class TelegramJournalSourceBusyError extends TelegramFileTransactionBusyE
 export function runTelegramJournalStatePhase<T>(
   withState: <R>(operation: () => R) => R, current: () => boolean, commit: () => T,
   onWait?: (guard: "state" | "source") => void,
+  afterRelease?: (result: T) => void,
 ): T | Promise<T> {
   const deadline = performance.now() + 2_000;
   let reported = false;
@@ -7265,13 +7087,16 @@ export function runTelegramJournalStatePhase<T>(
     if (!current()) throw new Error("Telegram journal disposition authority changed.");
     let entered = false, completed = false;
     try {
-      return withState(() => {
+      const published = withState(() => {
         entered = true;
         if (!current()) throw new Error("Telegram journal disposition authority changed.");
         const result = commit();
         completed = true;
         return result;
       });
+      // Prepare before yielding even on delayed entry. A preparation fault cannot replay the commit.
+      afterRelease?.(published);
+      return published;
     } catch (error) {
       if (completed || !(error instanceof TelegramFileTransactionBusyError) ||
           (entered && !(error instanceof TelegramJournalSourceBusyError))) throw error;
@@ -10087,8 +9912,6 @@ export function telegramJournalAppendAdmission(workspaceAdmission: NonNullable<T
 export interface TelegramUnifiedInputJournalViewOptions {
   workspaceAdmission?: TelegramUpdateJournalStoreOptions["workspaceAdmission"];
   queueRuntimeIdentity?: TelegramUpdateJournalStoreOptions["queueRuntimeIdentity"];
-  /** Trusted polling classifier only. Omission of the port retains the entire fresh packet. */
-  filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
   version: typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
   path: string;
   profileName?: string;
@@ -10186,6 +10009,7 @@ export interface TelegramUnifiedInputJournalView {
   }): QueuedInputDisposition;
   settleQueuedGroup(input: {
     receipts: readonly TelegramUpdateJournalQueuedCompletion[];
+    recipientBindingKey?: string;
     owner: TelegramUpdateJournalQueueOwnerIdentity;
     operation: "verify" | "complete";
     isCurrent: () => boolean;
@@ -10195,6 +10019,8 @@ export interface TelegramUnifiedInputJournalView {
   assertBootstrap(cursor: number | undefined): void;
   bootstrap(cursor: number | undefined, isCurrent: () => boolean): void;
   appendPollingBatch(input: {
+    /** Packet-scoped classification survives pre-entry contention, never a new poll. */
+    filterEphemeralUpdates?: (updates: readonly TelegramJournaledUpdate[]) => readonly TelegramJournaledUpdate[];
     updates: readonly TelegramUpdateJournalInput[];
     expectedCursor: number | undefined;
     cursor: number;
@@ -10228,13 +10054,20 @@ export interface TelegramUnifiedInputJournalView {
 
 type CursorReferences = Pick<ReturnType<typeof createTelegramUpdateJournalReferenceRegistry>, "withReference">;
 
+/** Positive pre-publication refusal, distinct from losing authority during a cutover. */
+export class TelegramPollingCutoverRefusal extends TelegramUpdateJournalError {
+  constructor(path: string, detail: string) {
+    super("conflict", path, `Telegram update journal ${detail}: ${path}`);
+  }
+}
+
 function occupiedPredecessor(file: TelegramUpdateJournalCodecFile) {
   return file.entries.length || file.operatorDispositions?.length || file.sourceCompletions?.length || file.emptyProbeStop;
 }
 
 /** State or Config already fences the caller; inspect under rooted source exclusion without repair. */
 function inspectUnifiedPredecessors(path: string, profile: string, botIdentity: TelegramUpdateJournalBotIdentity,
-  references?: CursorReferences) {
+  references?: CursorReferences, electedStartup = false) {
   const root = getTelegramUpdateJournalRoot(path);
   if (!isTelegramPollingJournalPath(path, root, profile))
     throw createJournalError("conflict", path, "requires a canonical polling source");
@@ -10248,14 +10081,25 @@ function inspectUnifiedPredecessors(path: string, profile: string, botIdentity: 
     }, read)),
   });
   const polling = namespace.sources.find(item => item.role === "polling")?.evidence;
-  const hasCursor = polling?.kind === "present" && polling.file.acceptedThroughUpdateId !== undefined;
+  const cursor = polling?.kind === "present" ? polling.file.acceptedThroughUpdateId : undefined;
   for (const other of namespace.sources) {
     if (other.role === "polling") continue;
     const file = other.evidence.kind === "present" ? other.evidence.file : undefined;
-    if (!file || file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION || occupiedPredecessor(file) ||
-        (!hasCursor && file.acceptedThroughUpdateId !== undefined && isTelegramPollingJournalPath(other.path, root, profile)) ||
+    // Resetting damaged State can orphan a provisioned polling file before its first
+    // nonempty batch. Its format alone is not evidence of input or cursor authority.
+    if (electedStartup && file?.version === TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION &&
+        isTelegramPollingJournalPath(other.path, root, profile) && !occupiedPredecessor(file) &&
+        file.acceptedThroughUpdateId === undefined && !file.pollingBatch &&
+        !lstatSync(`${other.path}.retained`, { throwIfNoEntry: false })) continue;
+    // Historical inboxes are never execution sources. Leave their bytes and writer
+    // rights alone; covered originals need not prevent starting the elected poller.
+    if (!file || file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION ||
+        (occupiedPredecessor(file) && (!electedStartup || cursor === undefined ||
+          file.operatorDispositions?.length || file.sourceCompletions?.length || file.emptyProbeStop ||
+          file.entries.some(entry => entry.updateId > cursor))) ||
+        (cursor === undefined && file.acceptedThroughUpdateId !== undefined && isTelegramPollingJournalPath(other.path, root, profile)) ||
         lstatSync(`${other.path}.retained`, { throwIfNoEntry: false }))
-      throw createJournalError("conflict", other.path, "independent journal requires custody reconciliation");
+      throw new TelegramPollingCutoverRefusal(other.path, "independent journal requires custody reconciliation");
   }
   return polling?.kind === "present" ? polling.file : undefined;
 }
@@ -10271,9 +10115,27 @@ function assertUnifiedCursorTransfer(path: string, profile: string, botIdentity:
     throw createJournalError("conflict", path, "polling predecessor requires custody reconciliation");
 }
 
+/** Only the exact canonical v1 header can identify a torn, segmentless predecessor. */
+function assertTornPollingPredecessor(path: string, empty: TelegramUpdateJournalFile, maxBytes: number, error: TelegramUpdateJournalError) {
+  const { profile, botIdentity: expectedIdentity } = empty;
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size > maxBytes || realpathSync(path) !== path ||
+      !isTelegramOwnerControlled(stat) ||
+      lstatSync(`${path}.retained`, { throwIfNoEntry: false }) ||
+      readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({
+        path, profileName: profile, botIdentity: expectedIdentity,
+      }), getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256)) throw error;
+  const bytes = readFileSync(path, "utf8");
+  const header = serializeJournalFile(empty).split('"entries": []')[0] + '"entries": [';
+  if (!bytes.startsWith(header) || /"(?:emptyProbeStop|reopenedFrom|operatorDispositions|sourceCompletions|queueOwner|queueHandoff|inputClaim)"\s*:/u.test(bytes))
+    throw error;
+  try { JSON.parse(bytes); throw error; }
+  catch (cause) { if (!(cause instanceof SyntaxError)) throw cause; }
+}
+
 /** Elected polling startup only. Recipients never initialize, convert or repair their source. */
 export function prepareTelegramUnifiedPollingSource(
-  options: TelegramUnifiedInputJournalViewOptions, isCurrent: () => boolean,
+  options: TelegramUnifiedInputJournalViewOptions & Pick<TelegramUpdateJournalStoreOptions, "onRecovery">, isCurrent: () => boolean,
   references?: CursorReferences,
 ): TelegramUnifiedInputJournalView {
   const view = createTelegramUnifiedInputJournalView(options);
@@ -10298,7 +10160,18 @@ export function prepareTelegramUnifiedPollingSource(
   };
   options.withWriterAdmission(() => withSourceSerialization(() => withTelegramJournalFamilyTransaction(path, () => {
     check();
-    inspectUnifiedPredecessors(path, profile, botIdentity, references);
+    try {
+      inspectUnifiedPredecessors(path, profile, botIdentity, references, true);
+    } catch (error) {
+      if (!(error instanceof TelegramUpdateJournalError) || error.path !== path || error.code !== "io" ||
+          !(error.cause instanceof SyntaxError) || lstatSync(getTelegramUpdateJournalSegmentDirectory(path), { throwIfNoEntry: false }))
+        throw error;
+      const reset: TelegramUpdateJournalFile = { version: TELEGRAM_UPDATE_JOURNAL_VERSION, profile, botIdentity, entries: [] };
+      assertTornPollingPredecessor(path, reset, Math.min(options.maxBytes ?? TELEGRAM_UPDATE_JOURNAL_MAX_BYTES, options.sourceAccess.limits.maxBytes), error);
+      publish(reset);
+      options.onRecovery?.({ kind: "reset", path, deletedPaths: [path], reason: error.message });
+      inspectUnifiedPredecessors(path, profile, botIdentity, references, true);
+    }
     check();
     const scope = { ...options.sourceAccess, path, profile, botIdentity };
     let previous: JournalSourceAcquisition | undefined;
@@ -10309,7 +10182,7 @@ export function prepareTelegramUnifiedPollingSource(
     } catch (error) {
       if (!(error instanceof TelegramUpdateJournalError) || error.code !== "unsupported-version" || error.path !== path)
         throw error;
-      // Inspection only: an incompatible, occupied or ambiguous predecessor stays untouched.
+      // Only a fully validated v1 family can authorize the one-way cutover.
       previous = acquireTelegramUpdateJournalFamily(scope, TELEGRAM_UPDATE_JOURNAL_VERSION);
       previous.assertCurrent();
       if (previous.evidence.kind !== "present") throw error;
@@ -10317,12 +10190,33 @@ export function prepareTelegramUnifiedPollingSource(
     if (lstatSync(`${path}.retained`, { throwIfNoEntry: false }) ||
         readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({ path, profileName: profile, botIdentity }),
           root, profile, botIdentity.tokenSha256))
-      throw createJournalError("conflict", path, "retained custody or stopped cursor prevents polling cutover");
+      throw new TelegramPollingCutoverRefusal(path, "retained custody or stopped cursor prevents polling cutover");
     const prior = previous?.evidence.kind === "present" ? previous.evidence.file : undefined;
-    if (prior && (occupiedPredecessor(prior) || !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
+    // Only the elected polling cursor can fence discarded v1 input against redelivery.
+    // Seal the original unchanged first; loss takes effect only at the unified rename.
+    const discardedEntryCount = prior?.entries.length ?? 0;
+    const deadOwners = new Set<string>();
+    const blocksCutover = (entry: TelegramUpdateJournalEntry) => {
+      if (prior?.acceptedThroughUpdateId === undefined || entry.updateId > prior.acceptedThroughUpdateId ||
+          entry.queueHandoff || entry.queueOwner?.handoffId || entry.inputClaim || entry.inputProvenance ||
+          entry.privateTextReply) return true;
+      if (!entry.queueOwner) return entry.state === "queued";
+      const { processId, processBirthId } = entry.queueOwner;
+      const key = JSON.stringify([processId, processBirthId]);
+      if (!deadOwners.has(key)) {
+        if (getTelegramProcessLiveness({ processId, processBirthId }) !== "dead") return true;
+        deadOwners.add(key);
+      }
+      return false;
+    };
+    if (prior && (prior.operatorDispositions?.length || prior.sourceCompletions?.length || prior.emptyProbeStop ||
+        prior.entries.some(blocksCutover) ||
+        !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
         (prior.botIdentity.botId === undefined && previous?.segments.some(item => item.botId !== undefined))))
-      throw createJournalError("conflict", path, "polling predecessor requires custody reconciliation");
-    const next = { ...(prior ?? { profile, botIdentity, entries: [] }), version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION } as const;
+      throw new TelegramPollingCutoverRefusal(path, "polling predecessor requires custody reconciliation");
+    const next: TelegramUpdateJournalCodecFile<typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION> = {
+      ...(prior ?? { profile, botIdentity }), entries: [], version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    };
     parseJournalFile(next, path, next.version);
     if (prior && previous?.segments.length) {
       // Seal the validated predecessor first. Every interruption leaves a readable
@@ -10335,6 +10229,8 @@ export function prepareTelegramUnifiedPollingSource(
     }
     publish(next);
     check();
+    if (discardedEntryCount) options.onRecovery?.({ kind: "reset", path, discardedEntryCount,
+      reason: "Discarded v1 polling input during upgrade; polling cursor preserved." });
   }), "try"));
   return view;
 }
@@ -10492,7 +10388,6 @@ export function createTelegramUnifiedInputJournalView(
       return result;
     });
   const bindingKey = createTelegramUpdateJournalBindingKey({ path, profileName: profile, botIdentity: expectedIdentity });
-  const filterEphemeralUpdates = options.filterEphemeralUpdates;
   const settleQueuedGroup: TelegramUnifiedInputJournalView["settleQueuedGroup"] = input =>
     runUnifiedInputMutation<QueuedInputDisposition>(
       "queued input settlement", input, reason => ({ kind: "refused", reason }),
@@ -10503,10 +10398,16 @@ export function createTelegramUnifiedInputJournalView(
         const ids = new Set<number>();
         for (const receipt of input.receipts) {
           const expected = validateQueuedReceiptObservation(receipt, path);
-          if (!isTelegramUpdateJournalQueueOwnerProcess(expected, owner) || expected.sessionGeneration !== owner.sessionGeneration)
+          // Only a current bound scheduler can reconstruct its own earlier ordinary receipts.
+          // The persisted acquisition (including its original generation) must still match in full.
+          const recipient = input.recipientBindingKey;
+          if (!isTelegramUpdateJournalQueueOwnerProcess(expected, owner) ||
+              (recipient === undefined ? expected.sessionGeneration !== owner.sessionGeneration :
+                !recipient || expected.handoffId !== undefined || expected.sessionGeneration > owner.sessionGeneration))
             return { kind: "refused", reason: "conflict" };
           const entries = matchJournalQueuedGroup(authority.entries, receipt);
-          if (!entries || entries.some(row => !row.inputProvenance || row.preApprovalExcluded !== false || ids.has(row.updateId)))
+          if (!entries || entries.some(row => !row.inputProvenance || row.preApprovalExcluded !== false || ids.has(row.updateId) ||
+              (recipient !== undefined && row.inputProvenance.recipientBindingKey !== recipient)))
             return { kind: "refused", reason: "conflict" };
           for (const row of entries) ids.add(row.updateId);
         }
@@ -10662,8 +10563,8 @@ export function createTelegramUnifiedInputJournalView(
       // Classify only fresh rows. The cursor and replay window describe the full wire response,
       // even when the last row or the entire fresh packet is RAM-only.
       let durable = updates;
-      if (filterEphemeralUpdates) {
-        const retained = filterEphemeralUpdates(structuredClone(updates));
+      if (input.filterEphemeralUpdates) {
+        const retained = input.filterEphemeralUpdates(structuredClone(updates));
         let index = 0;
         durable = updates.filter(row => {
           if (retained[index]?.update_id === row.update_id) { index++; return true; }
@@ -10712,7 +10613,7 @@ export function createTelegramUnifiedInputJournalView(
     settleQueuedInput(input) {
       // Dispatch repeats the whole-receipt check under the removal lock. No transport lease is required.
       if (input.journalBindingKey !== bindingKey) return { kind: "refused", reason: "conflict" };
-      return settleQueuedGroup({ ...input, receipts: [input.receipt] });
+      return settleQueuedGroup({ operation: input.operation, owner: input.owner, isCurrent: input.isCurrent, receipts: [input.receipt] });
     },
     reconcileForwarding(input) {
       // An ACK never authorizes removal. Only the exact still-unowned attempt can receive a retry.
@@ -11298,19 +11199,7 @@ function openJournalStore(
         // header proves the affected family. Never infer identity from its path.
         if (!snapshotExists || !(error.cause instanceof SyntaxError) || error.path !== path ||
             version !== TELEGRAM_UPDATE_JOURNAL_VERSION) throw error;
-        const stat = lstatSync(path, { bigint: true });
-        if (!stat.isFile() || stat.nlink !== 1n || stat.size > maxBytes || realpathSync(path) !== path ||
-            !isTelegramOwnerControlled(stat) ||
-            lstatSync(`${path}.retained`, { throwIfNoEntry: false }) ||
-            readLowCursorStopEvidence(getTelegramUpdateJournalLowCursorStopPath({
-              path, profileName: profile, botIdentity: expectedIdentity,
-            }), getTelegramUpdateJournalRoot(path), profile, expectedIdentity.tokenSha256)) throw error;
-        const bytes = readFileSync(path, "utf8");
-        const header = serializeJournalFile(emptyFile()).split('"entries": []')[0] + '"entries": [';
-        if (!bytes.startsWith(header) || /"(?:emptyProbeStop|reopenedFrom|operatorDispositions|sourceCompletions|queueOwner|queueHandoff|inputClaim)"\s*:/u.test(bytes))
-          throw error;
-        try { JSON.parse(bytes); throw error; }
-        catch (cause) { if (!(cause instanceof SyntaxError)) throw cause; }
+        assertTornPollingPredecessor(path, emptyFile(), maxBytes, error);
         const reset = emptyFile(), serialized = serializeJournalFile(reset);
         const serializedBytes = assertCapacity(reset, serialized);
         writeJournalFile(path, serialized, onPublicationBoundary);
@@ -11944,7 +11833,7 @@ function openJournalStore(
       }, "try");
     journal.assertBootstrap = cursor => assertBootstrap(readCursorSource(), cursor);
     const trySource = withSourceSerialization && rootedSourceAttempts.get(withSourceSerialization);
-    journal.appendAdmitted = async (updates, isCurrent, assertActive, onReleaseError, polling, forwarded) => {
+    journal.appendAdmitted = async (updates, isCurrent, assertActive, onReleaseError, polling) => {
       assertStorage();
       if (polling && !("prepare" in polling) && updates.length)
         throw createJournalError("invalid", path, "cursor transfer cannot append history");
@@ -11956,7 +11845,7 @@ function openJournalStore(
       const current = cutover ? () => isCurrent() && cutover.current() : isCurrent;
       const prepared = prepareAppend(poll, updates, poll?.cursor, current, poll?.evidence, cutover);
       const canWaitForSource = !withPairedAdmission && !withPairingAdmission &&
-        (poll ? "prepare" in poll && !cutover : forwarded === true);
+        !!poll && "prepare" in poll && !cutover;
       await runWithTelegramWorkspaceAdmissionsAsync({
         ...prepared.admission()!,
         assertCurrent: assertActive,

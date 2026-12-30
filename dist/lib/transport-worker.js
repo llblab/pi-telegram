@@ -14,7 +14,7 @@ import { buildTelegramCommandAction, getTelegramSelectedMenuName, parseTelegramA
 import { findTelegramImplicitCreation, TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC, recordTelegramRoutingCancellation, matchesTelegramRoutingSource, reconcileTelegramTemporaryExpiry, getTelegramAllInputExpiryView, getTelegramRoutableThreadRecords, TELEGRAM_ROUTING_CHOICE_EXPIRED, publishTelegramReroutedAllInput, editTelegramAllInputChooser, publishTelegramAllInputChooser, TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS, TELEGRAM_ROUTING_CHOOSER_LIMIT } from "./thread-reroute.js";
 import { createTelegramGroupHistoryBatchFilter, createTelegramGroupHistoryBuffer } from "./group-history.js";
 import { createTelegramConfigControls, createTelegramConfigStore, evaluateTelegramSenderAccess, normalizeTelegramChannelTarget, resolveTelegramThreadDisplayMode, setTelegramThreadDisplayMode } from "./config.js";
-import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, runTelegramJournalStatePhase, } from "./journal.js";
+import { createTelegramJournalSourceSerialization, createTelegramJournalSourceInspector, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, prepareTelegramUnifiedPollingSource, telegramJournalSourceAccess, createTelegramUpdateJournalBotIdentity, isTelegramThreadCleanupJournalNamespaceClear, prepareTelegramThreadCleanupInspection, telegramJournalAppendAdmission, canRetainTelegramRoutingText, isTelegramUnquotedAllAttachment, isTelegramUnquotedAllText, createTelegramUpdateJournalEntryDigest, createTelegramUpdateJournalInputSourceDigest, TELEGRAM_FOLLOWER_ALBUM_FIELD, createTelegramUpdateJournalReferenceRegistry, createTelegramUpdateJournalRuntimeBindingResolver, getTelegramJournalSourceMutexPath, TelegramJournalSourceBusyError, TelegramUpdateJournalError, TelegramPollingCutoverRefusal, runTelegramJournalStatePhase, } from "./journal.js";
 import { claimTelegramElectedWorkerTransport, isSameTelegramLockOwner, resolveTelegramLockKey, runTelegramRuntimeStatePhase, withTelegramRuntimeStateTransaction, TelegramElectedWorkerStopError } from "./locks.js";
 import { createTelegramBusMessageOwnershipRuntime } from "./ownership.js";
 import { resolveAgentDir, resolveTelegramAttachmentsDir, resolveTelegramConfigPath, resolveTelegramTempDir, resolveTelegramRuntimeDir, resolveTelegramSessionsDir, resolveTelegramSessionJournalPath, resolveTelegramStatePath, resolveTelegramRuntimeLogPath, resolveTelegramPreviousSharedRuntimeLogPath } from "./paths.js";
@@ -31,7 +31,7 @@ import { createDefaultTelegramBridgeApiRuntime, TelegramApiAuthorityError } from
 import { getTelegramArtifactByteLimit } from "./outbound-attachments.js";
 import { visitTelegramForwardCommentPairs } from "./text-groups.js";
 import { TELEGRAM_ORPHAN_REMOVAL_UNCONFIRMED, createTelegramTopicTargetStore, createTelegramWorkspaceRestoreResolver, getTelegramTemporaryThreadInputs, isTelegramTemporaryThreadFullyResolved, isTelegramTemporaryThreadForwardResolved } from "./threads.js";
-import { TELEGRAM_PAIRED_NOTICE, captureTelegramGroupReplyAddress, getTelegramTopicLifecycleUpdate, bindTelegramPollingRebindPrompt, isWaitingTelegramRoutingInput, buildTelegramUpdateExecutionPlanFromUpdate, captureTelegramUpdateAdmissionAppend, classifyTelegramUpdateExecutionFailure, createTelegramPollingCursorPreparation, createTelegramQueueHandoffSourceVerifier, createTelegramUpdateRetryFailure, selectTelegramRegisteredTransportRoute, getTelegramUpdateHandlerRegistry, hasTelegramGroupInterest, selectTelegramSharedHostRoute, } from "./updates.js";
+import { TELEGRAM_PAIRED_NOTICE, captureTelegramGroupReplyAddress, getTelegramTopicLifecycleUpdate, bindTelegramPollingRebindPrompt, isWaitingTelegramRoutingInput, buildTelegramUpdateExecutionPlanFromUpdate, classifyTelegramUpdateExecutionFailure, createTelegramPollingCursorPreparation, createTelegramQueueHandoffSourceVerifier, createTelegramUpdateRetryFailure, selectTelegramRegisteredTransportRoute, getTelegramUpdateHandlerRegistry, hasTelegramGroupInterest, selectTelegramSharedHostRoute, } from "./updates.js";
 import { adoptTelegramWorkspaceAdmissionIssuer, runWithTelegramWorkspaceAdmissionsAsync, createTelegramWorkspaceAdmissionRuntimeBinding, getTelegramWorkspaceAdmissionIssuer, } from "./workspace-admission.js";
 import { createTelegramWorkspaceOperationRuntime } from "./workspace-retirement.js";
 // The claim witness belongs to this isolate only. It never replaces the durable election or the IPC probe.
@@ -138,9 +138,9 @@ export function launchTelegramTransportWorker(spawn) {
     };
 }
 /** Advertise only ports composed in the isolate, never the Pi client's full capability list. */
-export function getTelegramTransportWorkerProtocol(unifiedInputVersion) {
+export function getTelegramTransportWorkerProtocol() {
     return createTelegramCurrentBusProtocolIdentity([
-        ...(unifiedInputVersion ? [TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT] : []),
+        TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
         TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION,
         ...TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION,
         TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, TELEGRAM_BUS_CAPABILITY_QUEUE_STEER, TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET,
@@ -431,7 +431,7 @@ export function createTelegramElectedWorkerConnectionRuntime(deps) {
     const getLeaderEndpoint = () => resolveTelegramBusSocketPath(deps.getEndpoint());
     const host = createTelegramTransportWorkerHost({
         prepareCursor: createTelegramPollingCursorPreparation({
-            unifiedInput: !!deps.unifiedInput,
+            unifiedInput: true,
             config: configStore,
             references: deps.journalReferences,
             resolveBinding: deps.resolveJournalBinding,
@@ -495,7 +495,6 @@ export function createTelegramElectedWorkerConnectionRuntime(deps) {
         };
         const boot = {
             agentDir, path: resolveTelegramStatePath(agentDir), profile, owner, endpoint,
-            ...(deps.unifiedInput ? { unifiedInputVersion: deps.unifiedInput.version } : {}),
             hostClient: { sessionId, sessionGeneration: generation, bindingKey },
             groupInterest: getTelegramUpdateHandlerRegistry().groupInterest,
             workspace: {
@@ -508,7 +507,7 @@ export function createTelegramElectedWorkerConnectionRuntime(deps) {
         };
         try {
             const worker = await host.start({
-                boot, protocol: getTelegramTransportWorkerProtocol(boot.unifiedInputVersion), timeoutMs: 10_000, replacedUnresponsive,
+                boot, protocol: getTelegramTransportWorkerProtocol(), timeoutMs: 10_000, replacedUnresponsive,
                 currentOwner, isCurrent,
             });
             if (lockRuntime.adoptOwnedEndpoint?.(endpoint) !== true)
@@ -695,10 +694,12 @@ function allInputKind(entry, operator) {
         return;
     if (!message.text.trimStart().startsWith("/"))
         return "text";
-    // Only literal commands. The recipient opens the dialog or menu; arguments are not a routing grant.
+    // Only literal built-ins. The recipient owns queue effects and session confirmations.
     const action = buildTelegramCommandAction(parseTelegramOperatorCommand([message])?.name);
     const name = action.kind === "help" ? action.commandName
-        : action.kind === "name" ? action.kind : getTelegramSelectedMenuName(action);
+        : action.kind === "name" || action.kind === "new" || action.kind === "compact" ||
+            action.kind === "continue" || action.kind === "abort" || action.kind === "next" || action.kind === "stop"
+            ? action.kind : getTelegramSelectedMenuName(action);
     if (name && message.text === `/${name}`)
         return name;
 }
@@ -718,8 +719,19 @@ export function captureTelegramSharedHostRecipient(input) {
     if (current())
         return { ownership, socketPath: follower.busSocketPath, current };
 }
+// A lost forwarding ACK may hide admission. Match the complete wire projection,
+// not local reply-anchor symbols or omitted undefined fields. Never settle from this proof.
+function matchesAdmittedMessage(row, expected, client, binding, message) {
+    const proof = row?.inputClaim ?? row?.inputProvenance;
+    return !!row && !!proof && !row.queueHandoff && !row.inputClaim?.handoff &&
+        proof.recipientBindingKey === binding &&
+        proof.owner.instanceId === client.instanceId && proof.owner.sessionGeneration === client.sessionGeneration &&
+        proof.owner.processId === client.pid && proof.owner.processBirthId === client.processBirthId &&
+        isDeepStrictEqual(createTelegramUpdateJournalInputSourceDigest(row), expected) &&
+        isDeepStrictEqual(proof.executionUpdate, JSON.parse(JSON.stringify({ update_id: expected.updateId, message })));
+}
 /** The registered IPC attempt is independent of whether settlement owns the source or only reconciles it. */
-export function selectTelegramRegisteredTransportAttempt(route, deps) {
+export function selectTelegramRegisteredTransportAttempt(entry, route, deps) {
     const { registry, readyRecipients, forward, messageOwnership } = deps;
     const follower = registry.getByTarget(route.target);
     if (!follower?.registrationIncarnation || readyRecipients.get(follower.instanceId) !== follower.registrationIncarnation)
@@ -751,12 +763,21 @@ export function selectTelegramRegisteredTransportAttempt(route, deps) {
                 : route.kind === "reaction" ? await forward.forwardReaction({ ...common, reactionUpdate: carrier(route.reactionUpdate) })
                     : await (route.kind === "message" ? forward.forwardMessage : forward.forwardEditedMessage)({ ...common, message: carrier(route.message) });
             assertAuthority();
+            if (route.kind === "message" || route.kind === "edited-message") {
+                let admitted = result.status === "accepted";
+                if (!admitted && route.kind === "message" && deps.readAdmittedMessage) {
+                    const row = deps.readAdmittedMessage(expected.updateId);
+                    assertAuthority();
+                    // Retry metadata belongs to the exact forwarding CAS, not to the
+                    // immutable input. Queue acquisition can already have removed it.
+                    admitted = matchesAdmittedMessage(row, createTelegramUpdateJournalInputSourceDigest(entry), follower, ownership.recipientBindingKey, carrier(route.message));
+                }
+                if (admitted)
+                    messageOwnership.recordRouted({ chatId: route.target.chatId, messageId: route.message.message_id,
+                        target: route.target, instanceId: ownership.instanceId });
+            }
             if (result.status !== "accepted")
                 throw new Error(`Transport forwarding did not settle: ${result.failureClass}.`);
-            if (route.kind === "message" || route.kind === "edited-message") {
-                messageOwnership.recordRouted({ chatId: route.target.chatId, messageId: route.message.message_id,
-                    target: route.target, instanceId: ownership.instanceId });
-            }
             return registration;
         },
     };
@@ -786,7 +807,7 @@ export function createTelegramTransportDrain(deps) {
         retry = setTimeout(signal, Math.max(1, at - Date.now()));
         retry.unref?.();
     };
-    const settle = "settle" in deps ? deps.settle : async (source, isCurrent, failure) => {
+    const settle = async (source, isCurrent, failure) => {
         const result = await deps.journalPhase(source.updateId, isCurrent, () => deps.forwarding.reconcileForwarding({
             source: { ...source, journalBindingKey: deps.journalBindingKey }, isCurrent, failure,
         }));
@@ -814,7 +835,7 @@ export function createTelegramTransportDrain(deps) {
         // Never interpret a failed/unknown completion write as a send failure to retry.
         const accepted = receiptCurrent;
         const valid = () => current() && accepted();
-        if (attempt.localDisposition && "forwarding" in deps) {
+        if (attempt.localDisposition) {
             if (!deps.completeLocal)
                 throw new Error("Missing Worker-local disposition authority.");
             await deps.completeLocal(source, valid);
@@ -990,7 +1011,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     const references = createTelegramUpdateJournalReferenceRegistry();
     const { bus, groupIngress } = compose?.({
         current: authority.isCurrent, assertCurrent: authority.assertCurrent, registry, getWorkspaceAdmission,
-    }) ?? { bus: { protocolIdentity: getTelegramTransportWorkerProtocol(boot.unifiedInputVersion) } };
+    }) ?? { bus: { protocolIdentity: getTelegramTransportWorkerProtocol() } };
     const events = createTelegramRuntimeEventRecorder({ getBotToken: () => botToken });
     const log = createTelegramRuntimeJsonlLog({
         path: resolveTelegramRuntimeLogPath(agentDir), previousPath: resolveTelegramPreviousSharedRuntimeLogPath(agentDir),
@@ -1014,9 +1035,6 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         getWorkspaceAdmission() {
             authority.assertCurrent();
             return admissionBinding.resolve();
-        },
-        onRecovery(event) {
-            recordRuntimeEvent("recovery", "Telegram Worker polling journal recovered.", { recoveryKind: event.kind });
         },
     });
     let source, threaded;
@@ -1043,6 +1061,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     });
     const { call: callApi } = api;
     let sharedBot = {}, seesGroups = false;
+    let unified;
     try {
         authority.assertCurrent();
         const bot = await callApi("getMe", {}, { signal, maxAttempts: 1 });
@@ -1051,16 +1070,38 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         if (!Number.isSafeInteger(bot.id) || bot.id <= 0 || bot.is_bot !== true ||
             (botId !== undefined && botId !== bot.id) || threaded === undefined)
             throw new Error("Telegram Worker requires fresh bot identity and private Thread capability.");
-        if (boot.unifiedInputVersion !== undefined && boot.unifiedInputVersion !== TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION)
-            throw new Error("Unsupported Worker input version.");
         sharedBot = { botId: bot.id, botUsername: bot.username ?? botUsername };
         seesGroups = bot.can_read_all_group_messages === true;
         source = resolveSource();
         if (!source)
             throw new Error("Telegram Worker polling source is unavailable.");
+        // Settle storage compatibility before any Workspace load, publication or provisioning.
+        unified = await runTelegramJournalStatePhase(authority.withOwnedTransport, authority.isCurrent, () => prepareTelegramUnifiedPollingSource({
+            version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
+            sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
+            onRecovery(event) {
+                if (event.discardedEntryCount)
+                    recordRuntimeEvent("recovery", "Legacy Telegram input discarded during upgrade. Polling cursor preserved.", { phase: "worker-journal-input-reset", discardedEntryCount: event.discardedEntryCount });
+                else
+                    recordRuntimeEvent("recovery", "Telegram Worker polling journal recovered.", { recoveryKind: event.kind });
+            },
+            withWriterAdmission(operation) { authority.assertCurrent(); return operation(); },
+        }, authority.isCurrent, references));
+        if (unified.journalBindingKey !== source.recoveryKey)
+            throw new Error("Worker polling source changed.");
     }
     catch (error) {
         authority.seal();
+        if (error instanceof TelegramPollingCutoverRefusal ||
+            (error instanceof TelegramUpdateJournalError && error.code === "unsupported-version")) {
+            // Only a known refusal before publication has no in-flight work to drain.
+            if (error instanceof TelegramPollingCutoverRefusal)
+                recordRuntimeEvent("recovery", "Polling journal cutover blocked by retained custody. Keep incompatible instances stopped.", { phase: "worker-journal-custody" });
+            else
+                recordRuntimeEvent("recovery", "Polling journal version is incompatible; use a compatible build. Do not downgrade.", { phase: "worker-journal-version" });
+            stop.standDown();
+            return stop.confirmDrain();
+        }
         // A completed getMe may lose authority to the stop cell before the abort microtask runs.
         // No listener or poll exists yet. A transport failure or election loss alone is not a stop.
         if (stop.isRequested() && error instanceof TelegramApiAuthorityError && error.requestIssued &&
@@ -1165,7 +1206,6 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         },
     };
     let ready = false;
-    const { journal } = source;
     const observeSource = (read) => {
         authority.assertCurrent();
         return references.withReference({ referenceClass: "polling-cursor", recoveryKey: source.recoveryKey }, read);
@@ -1201,17 +1241,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         const type = (update.message ?? update.edited_message)?.chat?.type;
         return type === "group" || type === "supergroup";
     }) ? filterGroups(updates) : updates;
-    const selectedVersion = boot.unifiedInputVersion;
-    const unified = selectedVersion === undefined ? undefined : await runTelegramJournalStatePhase(authority.withOwnedTransport, authority.isCurrent, () => prepareTelegramUnifiedPollingSource({
-        version: selectedVersion, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
-        sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
-        withWriterAdmission(operation) { authority.assertCurrent(); return operation(); },
-        filterEphemeralUpdates: updates => filterEphemeralUpdates(updates),
-    }, authority.isCurrent, references));
-    if (unified && unified.journalBindingKey !== source.recoveryKey)
-        throw new Error("Worker polling source changed.");
-    const readInbox = unified ? unified.readSnapshot : journal.read;
-    const routingJournal = unified ?? journal;
+    const readInbox = unified.readSnapshot;
     const forward = createTelegramBusForeignOwnedUpdateForwarder({
         socketPath: endpoint, createRequestId: randomUUID, getAuthSecret: () => authSecret,
         validateForwardOwnership: createTelegramBusForwardOwnershipValidator(registry),
@@ -1411,7 +1441,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         });
     };
     const readRoutingSources = (ids) => observeSource(() => withSource(() => {
-        const rows = (unified ? unified.readForProtection() : source.readForProtection()).entries;
+        const rows = unified.readForProtection().entries;
         return ids.map(id => rows.find(row => row.updateId === id));
     }));
     const selectRoute = (update, operator) => selectTelegramRegisteredTransportRoute(update, operator, messageOwnership.getForwardOwnership, mode, topicTargetStore.isRetiredWorkspaceTarget);
@@ -1433,32 +1463,17 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     };
     // Retry only State/source entry for one synchronous journal transition. Keep
     // Telegram effects, deadlines and any already-entered journal CAS outside retries.
-    const journalPhase = async (updateId, current, commit) => runTelegramJournalStatePhase(operation => authority.withOwnedTransport(operation), current, commit, guard => {
+    const journalPhase = async (updateId, current, commit, afterRelease) => runTelegramJournalStatePhase(operation => authority.withOwnedTransport(operation), current, commit, guard => {
         recordRuntimeEvent("inbound-worker", "Waiting for Telegram journal disposition guard.", {
             phase: "transport-settlement-wait", updateId, guard,
         });
+    }, afterRelease);
+    const pollingReleaseError = (error) => recordRuntimeEvent("polling", error, { phase: "polling-admission-release" });
+    const completeLocal = (expected, current) => journalPhase(expected.updateId, current, () => {
+        if (!unified.completeTransport(expected, current))
+            throw new Error("Exact local transport disposition was refused.");
+        positions.delete(expected.updateId);
     });
-    const settle = (input, current, failure) => {
-        const batch = Array.isArray(input) ? input : [input], expected = batch[0];
-        return journalPhase(expected.updateId, current, () => {
-            if (unified) {
-                if (failure || batch.length !== 1 || !unified.completeTransport(expected, current))
-                    throw new Error("Exact local transport disposition was refused.");
-                positions.delete(expected.updateId);
-                return;
-            }
-            if (failure) {
-                journal.markExecutionFailure({ ...failure, expectedSourceSha256: expected.sourceSha256 });
-                return;
-            }
-            const ids = batch.map(row => row.updateId);
-            const removed = journal.removeCompletedExact(ids, batch, undefined, current);
-            if (!isDeepStrictEqual(removed.removedUpdateIds, ids))
-                throw new Error("Exact transport source removal was not acknowledged.");
-            for (const id of ids)
-                positions.delete(id);
-        });
-    };
     const scheduleResolvedTabCleanup = (tab, review = false, previousGuard) => {
         const task = cleanupResolvedTab(tab, review, previousGuard).catch(error => recordRuntimeEvent("routing", error, { phase: "temporary-thread-cleanup" }))
             .then(() => {
@@ -1628,6 +1643,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     };
     const registeredTransport = {
         registry, readyRecipients, forward, messageOwnership, protocol: bus.protocolIdentity, journalBindingKey: source.recoveryKey,
+        readAdmittedMessage: id => readRoutingSources([id])[0],
         get pairingNoticeSource() { return pairingNoticeSource; },
         async notifyPairing(chatId, messageId, assertAuthority) {
             // Spend before issuance: neither a lost API response nor an admission retry may repeat the notice.
@@ -1692,7 +1708,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
             return snapshot.entries;
         },
         record: recordRuntimeEvent,
-        ...(unified ? { forwarding: unified, journalBindingKey: source.recoveryKey, journalPhase, completeLocal: settle } : { settle }),
+        forwarding: unified, journalBindingKey: source.recoveryKey, journalPhase, completeLocal,
         select(entry, wakeAt, album) {
             const update = entry.update;
             const chat = (update.callback_query?.message ?? update.message ?? update.edited_message)?.chat;
@@ -1703,7 +1719,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
             const fresh = freshAll.get(entry.updateId);
             const kind = (clock || fresh) && operatorUserId !== undefined ? allInputKind(entry, operatorUserId) : undefined;
             if (clock) {
-                const operator = operatorUserId, routing = routingJournal.routingInputs;
+                const operator = operatorUserId, routing = unified.routingInputs;
                 if (!threaded || !routing || operator === undefined || entry.state !== "pending" || entry.queueOwner ||
                     recorded?.chatId !== operator || !recorded.threadId || !matchesTelegramRoutingSource(entry, update.message, operator) ||
                     !update.message || "business_connection_id" in update.message || "direct_messages_topic" in update.message)
@@ -1765,7 +1781,9 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                 if ((plan.kind !== "message" && plan.kind !== "edited-message") || !plan.shouldPair)
                     return undefined;
                 const { message } = plan, userId = message.from.id;
-                if (message.chat.type !== "private" || message.chat.id !== userId || !Number.isSafeInteger(userId) || userId <= 0 ||
+                // A retained Thread message or edit cannot grant a Classic DM the Worker could never route.
+                if ((!threaded && message.message_thread_id !== undefined) ||
+                    message.chat.type !== "private" || message.chat.id !== userId || !Number.isSafeInteger(userId) || userId <= 0 ||
                     !Number.isSafeInteger(message.message_id) || message.message_id <= 0 ||
                     "business_connection_id" in message || "direct_messages_topic" in message)
                     return undefined;
@@ -1780,7 +1798,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                         // Revalidate the original under State → Config → source before publishing once.
                         await journalPhase(expected.updateId, current, () => {
                             const paired = sharedConfig.publishPairing(profile, tokenDigest, userId, commit => observeSource(() => withSource(() => {
-                                const retained = (unified ? unified.readForProtection() : source.readForProtection()).entries
+                                const retained = unified.readForProtection().entries
                                     .find(row => row.updateId === expected.updateId);
                                 if (!retained || retained.routingInput || retained.state !== entry.state || !isTransportPending(retained) ||
                                     createTelegramUpdateJournalEntryDigest(retained).sourceSha256 !== expected.sourceSha256)
@@ -1822,7 +1840,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                 routingTabs.delete(tabKey);
                             return undefined;
                         }
-                        await settle(expected, current);
+                        await completeLocal(expected, current);
                         delete native.wire;
                         return undefined;
                     },
@@ -1855,7 +1873,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                 const albumIds = album ? inputs.map(row => row.update.message.message_id) : undefined;
                 if (albumIds?.some((id, i) => i > 0 && id <= albumIds[i - 1]))
                     return;
-                const routing = routingJournal.routingInputs;
+                const routing = unified.routingInputs;
                 if (!routing || !store)
                     return undefined;
                 const { records, current: clientsCurrent } = captureRoutingClients(operator);
@@ -1876,7 +1894,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                             await workspaceOperation.run({ operationKind: "workspace.temporary-thread", operationId: randomUUID(),
                                 scopes: [{ kind: "profile" }], assertCurrent }, async () => {
                                 assertCurrent();
-                                const sourceCurrent = () => withRoutingOwner(operator, () => !observeSource(() => inputs.some(row => routingJournal.inspectPendingRetention(row, "current"))));
+                                const sourceCurrent = () => withRoutingOwner(operator, () => !observeSource(() => inputs.some(row => unified.inspectPendingRetention(row, "current"))));
                                 if (!await journalPhase(entry.updateId, isCurrent, sourceCurrent))
                                     return;
                                 const match = revive ? undefined : findTelegramImplicitCreation(routingTabs, message, entry.updateId, tab => !tab.wire && (!tab.token || addressed !== undefined) && tab.target.chatId === operator && !registry.getByTarget(tab.target) &&
@@ -2027,7 +2045,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                             const journalBindingKey = source.recoveryKey, updateId = original.updateId;
                                             // Spend this view before entering the CAS. A staged copy or unknown outcome cannot authorize a second effect.
                                             held.cancellationAttempted = true;
-                                            observeSource(() => routingJournal.abandonPending({ entry: original, expectedCallback: entry, journalBindingKey,
+                                            observeSource(() => unified.abandonPending({ entry: original, expectedCallback: entry, journalBindingKey,
                                                 operatorAuthorityId: `telegram-owner:${operator}`, isCurrent }));
                                             positions.delete(updateId);
                                             return observeSource(() => withSource(() => {
@@ -2099,7 +2117,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                     }
                                     const ownership = getTelegramFollowerTargetOwnership({ target, followers: [client] });
                                     const registered = ownership && registry.captureRegistration?.(ownership.instanceId, ownership.ownerGeneration);
-                                    if (!ownership || !registered || !routingJournal.routingInputs)
+                                    if (!ownership || !registered || !unified.routingInputs)
                                         throw new Error("All destination registration is unavailable.");
                                     const authorized = () => {
                                         const live = registry.getByTarget(target);
@@ -2109,7 +2127,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                     const assertRecipient = () => { if (!authorized() || !stillPaired(operator))
                                         throw new Error("All destination registration changed."); };
                                     assertRecipient();
-                                    const selection = await journalPhase(original.updateId, authorized, () => withRoutingOwner(operator, () => routingJournal.routingInputs.select({
+                                    const selection = await journalPhase(original.updateId, authorized, () => withRoutingOwner(operator, () => unified.routingInputs.select({
                                         journalBindingKey: source.recoveryKey, entries: originals, operatorUserId: operator, isCurrent: authorized
                                     })));
                                     if (!selection)
@@ -2128,17 +2146,8 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                             entry: selected, message: selected.update.message, journalBindingKey: source.recoveryKey,
                                             execution: { generation: hostClient.sessionGeneration, signal, updateId: selected.updateId, isCurrent, assertCurrent },
                                             read: () => readRoutingSources(ids)[0],
-                                            sharedSource: !!unified,
-                                            settle: (expected, valid, authorize) => authority.withOwnedTransport(() => {
-                                                // A confirmed peer release already acquired the original. The
-                                                // canonical accepted intent, never row absence, spends the donor.
-                                                if (!authorize())
-                                                    return false;
-                                                if (unified)
-                                                    return valid();
-                                                const removed = journal.removeCompletedExact([expected.updateId], [expected], undefined, valid);
-                                                return removed.removedUpdateIds.length === 1 && removed.removedUpdateIds[0] === expected.updateId;
-                                            }),
+                                            // Accepted intent, never row absence, spends the donor.
+                                            settle: (valid, authorize) => authority.withOwnedTransport(() => authorize() && valid()),
                                         });
                                         const coordinator = await liveRebind.prepareLiveSelection({ record, messages: [message], choice: { kind: "prompt" }, isCurrent: selectionCurrent }, { chatId: operator, threadId: chooser.threadId }, undefined);
                                         if (!coordinator || !authorized() || await coordinator.advance() !== "released") {
@@ -2172,20 +2181,28 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                                         message: messages.length === 1 ? messages[0] : messages,
                                         preparedSources: createForwardSourceProof(source.recoveryKey, selectedDigests) });
                                     assertRecipient();
-                                    if (result.status !== "accepted")
-                                        throw new Error("All destination receipt is unconfirmed.");
-                                    if (unified) {
-                                        // The recipient already owns (or has spent) these rows. Never
-                                        // convert a destination ACK into permission to erase a claim.
-                                        const retained = new Map(unified.readSnapshot().entries.map(row => [row.updateId, row]));
-                                        for (const id of ids) {
-                                            const row = retained.get(id);
-                                            if (row && !row.inputClaim && !row.inputProvenance)
-                                                throw new Error("All destination custody is unconfirmed.");
+                                    const retained = new Map(unified.readSnapshot().entries.map(row => [row.updateId, row]));
+                                    const kind = allInputKind(original, operator);
+                                    if (kind === "continue" || kind === "text" || kind === "attachment") {
+                                        // A missing ACK can hide durable admission. Require the complete original
+                                        // packet and its exact destination projection for reaction routing only.
+                                        const album = messages.length > 1 && messages.map(message => message.message_id);
+                                        if (result.status === "accepted" || ids.every((id, i) => {
+                                            return matchesAdmittedMessage(retained.get(id), selectedDigests[i], client, ownership.recipientBindingKey, album ? { ...messages[i], [TELEGRAM_FOLLOWER_ALBUM_FIELD]: album } : messages[i]);
+                                        })) {
+                                            for (const message of routed)
+                                                recordFollowerMessageOwnership({ follower: client, target, chatId: operator, messageId: message.message_id });
                                         }
                                     }
-                                    else
-                                        await settle(selectedDigests, authorized);
+                                    if (result.status !== "accepted")
+                                        throw new Error("All destination receipt is unconfirmed.");
+                                    // The recipient already owns (or has spent) these rows. Never
+                                    // convert a destination ACK into permission to erase a claim.
+                                    for (const id of ids) {
+                                        const row = retained.get(id);
+                                        if (row && !row.inputClaim && !row.inputProvenance)
+                                            throw new Error("All destination custody is unconfirmed.");
+                                    }
                                     held.completed = true;
                                     if (issued) {
                                         completedTab = await phase(grant => store.recordTemporaryThreadInputCompletion(issued, group, grant));
@@ -2241,7 +2258,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     async send() { return () => topicTargetStore.isRetiredWorkspaceTarget(route.target); },
                 };
             }
-            return selectTelegramRegisteredTransportAttempt(route, registeredTransport);
+            return selectTelegramRegisteredTransportAttempt(entry, route, registeredTransport);
         },
     });
     const recordFollowerMessageOwnership = record => {
@@ -2263,7 +2280,6 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         canStart: authority.isCurrent,
         hasBotToken: () => true, getConfig: () => ({ botToken }),
         deleteWebhook: api.deleteWebhook, getUpdates: api.getUpdates, recordRuntimeEvent,
-        filterEphemeralUpdates: unified ? undefined : filterEphemeralUpdates,
         captureProbeScope() {
             const operator = operatorUserId;
             if (threaded || !operator)
@@ -2289,19 +2305,16 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                         requiredJournalBindingKeys: [recoveryKey],
                     }, references)))
                         return undefined;
-                    const file = observeSource(() => unified ? unified.readSnapshot() : journal.readCursorSource?.());
+                    const file = observeSource(readInbox);
                     if (!file || file.entries.length || file.sourceCompletions?.length || file.operatorDispositions?.length)
                         return undefined;
                     return file.revision ?? 0;
                 },
                 async withEmptyProbe(run) {
-                    const { readCursorSource, readLowCursorStop, completeEmptyProbe } = unified ? {
-                        readCursorSource: unified.readSnapshot, readLowCursorStop: unified.readLowCursorStop,
-                        completeEmptyProbe: (...args) => authority.withOwnedTransport(() => unified.completeEmptyProbe(...args)),
-                    } : journal;
-                    if (!readCursorSource || !current())
+                    if (!current())
                         return false;
-                    return observeSource(() => run({ readCursorSource, readLowCursorStop, completeEmptyProbe, current }));
+                    return observeSource(() => run({ readCursorSource: readInbox, readLowCursorStop: unified.readLowCursorStop,
+                        completeEmptyProbe: (...args) => authority.withOwnedTransport(() => unified.completeEmptyProbe(...args)), current }));
                 },
             };
         },
@@ -2390,7 +2403,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
         // Pi owns status/presence. Worker startup is not activity and must not emit typing.
         updateStatus() { }, stopTypingLoop() { },
         journal: {
-            capturePollingAppend: current => unified ? {
+            capturePollingAppend: current => ({
                 // The API already checks this same election at every request boundary, including under State.
                 ordinaryGuard: {
                     request: api.getUpdates,
@@ -2412,7 +2425,15 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     await runWithTelegramWorkspaceAdmissionsAsync({
                         ...telegramJournalAppendAdmission(ledger, journalPath, [], cursor),
                         assertCurrent: authority.assertCurrent,
-                        async operation() { await journalPhase(cursor ?? 0, active, () => unified.bootstrap(cursor, active)); },
+                        onReleaseError: pollingReleaseError,
+                        async operation(assertLeasesCurrent) {
+                            if (!assertLeasesCurrent)
+                                throw new Error("Missing Worker bootstrap lease observation.");
+                            await journalPhase(cursor ?? 0, active, () => {
+                                assertLeasesCurrent();
+                                return unified.bootstrap(cursor, active);
+                            });
+                        },
                     });
                 },
                 async append(updates, polling) {
@@ -2421,8 +2442,10 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     if (!ledger || !evidence)
                         throw new Error("Worker polling cursor proof is unavailable.");
                     const isCurrent = () => current() && authority.isCurrent() && (!cutover || cutover.current());
+                    let retained;
                     const append = () => unified.appendPollingBatch({
                         updates, expectedCursor, cursor, evidence, cutover, isCurrent,
+                        filterEphemeralUpdates: packet => retained ??= filterEphemeralUpdates(packet),
                         withPairingAdmission: publish => sharedConfig.withPairingAdmission(profile, tokenDigest, (excluded, operator) => {
                             // Automatic first contact is not the opt-in manual approval policy.
                             // Keep its original eligible for the fenced pairing transaction below.
@@ -2434,31 +2457,32 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
                     await runWithTelegramWorkspaceAdmissionsAsync({
                         ...telegramJournalAppendAdmission(ledger, journalPath, updates, cursor),
                         assertCurrent: authority.assertCurrent,
-                        async operation() {
+                        onReleaseError: pollingReleaseError,
+                        async operation(assertLeasesCurrent) {
+                            if (!assertLeasesCurrent)
+                                throw new Error("Missing Worker polling lease observation.");
                             if (cutover && (cutover.runtimeKey !== source.runtimeKey || !isCurrent() ||
                                 cutover.clearanceRevision?.() !== cutover.revision))
                                 throw new Error("Worker polling cutover clearance changed.");
-                            const result = await journalPhase(cursor, isCurrent, append);
-                            if (isCurrent())
-                                polling.prepare(result);
+                            await journalPhase(cursor, isCurrent, () => {
+                                assertLeasesCurrent();
+                                return append();
+                            }, result => { if (isCurrent())
+                                polling.prepare(result); });
                         },
                     });
                 },
-            } : captureTelegramUpdateAdmissionAppend({
-                source, active: authority.isCurrent, current: () => authority.isCurrent() && current(),
-                acquireSourceReference: () => references.acquire({ referenceClass: "polling-cursor", recoveryKey: source.recoveryKey }),
-                releaseReference: release => release?.(), recordRuntimeEvent,
             }),
             appendBatch() { throw new Error("Telegram Worker polling requires exact admitted append authority."); },
             getPollingSnapshot: () => observeSource(() => {
                 const { acceptedThroughUpdateId, pollingBatch, emptyProbeStop } = readInbox();
                 return { acceptedThroughUpdateId, pollingBatch, emptyProbeStop };
             }),
-            getAcceptedThroughUpdateId: () => observeSource(unified ? () => unified.readSnapshot().acceptedThroughUpdateId : journal.readPollingCursor),
-            readLowCursorStop: () => observeSource(unified ? unified.readLowCursorStop : journal.readLowCursorStop),
+            getAcceptedThroughUpdateId: () => observeSource(() => readInbox().acceptedThroughUpdateId),
+            readLowCursorStop: () => observeSource(unified.readLowCursorStop),
             recordLowCursorStop: evidence => observeSource(() => {
                 const input = { ...evidence, isCurrent: () => authority.isCurrent() && evidence.isCurrent() };
-                return unified ? authority.withOwnedTransport(() => unified.recordLowCursorStop(input)) : journal.recordLowCursorStop(input);
+                return authority.withOwnedTransport(() => unified.recordLowCursorStop(input));
             }),
             getEntryCount: () => observeSource(() => readInbox().entries.length),
             getBootstrapEntryCount: () => observeSource(() => readInbox().entries.length),
@@ -2651,13 +2675,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     const getFollowerKey = (follower) => {
         if (!follower.profileKey || !follower.sessionId)
             return undefined;
-        if (unified)
-            return unified.journalBindingKey;
-        return createTelegramUpdateJournalBindingKey({
-            path: resolveTelegramSessionJournalPath(follower.sessionId, follower.profileKey, agentDir, profileName),
-            profileName: profileName ?? "default",
-            botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
-        });
+        return unified.journalBindingKey;
     };
     const restoreSettlementTasks = new Set();
     const canRestorePrompt = () => threaded && registry.list().every(client => hasTelegramBusSharedCapabilities(bus.protocolIdentity, client.protocol, [...TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES,
@@ -2728,7 +2746,7 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
     const canDrain = () => {
         if (admission.isActive() || cursorStopped)
             return true;
-        if (!observeSource(unified ? unified.readLowCursorStop : journal.readLowCursorStop))
+        if (!observeSource(unified.readLowCursorStop))
             return false;
         cursorStopped = true;
         observation.publish(polling, true);

@@ -99,7 +99,7 @@ for (const variant of ["source", "dist"] as const) for (const mode of ["ready", 
 const custodyScenarios = {
   startup: "preserves startup originals until the replacement process acknowledges them",
   "late-ack": "refuses a late positive ACK from the superseded recipient registration",
-  "lost-ack": "retires an unacknowledged original without replay to the recycled slot",
+  "lost-ack": "preserves begun input after ACK loss without replay to the recycled slot",
   "orderly-stop": "drains an outstanding recipient ACK before locked host stop releases the epoch",
   "stop-refused": "preserves the epoch when locked host stop cannot confirm drain",
 } as const;

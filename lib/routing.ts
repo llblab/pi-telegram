@@ -573,6 +573,7 @@ export interface TelegramInboundRouteRuntimeDeps<
   downloadFile: Media.DownloadTelegramMessageFilesDeps["downloadFile"];
   captureFollowerRegistrationAuthority?: () => (() => void) | undefined;
   getRegisteredFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;
+  isPublishedRecipientCurrent?: (ctx: TContext, target: Queue.TelegramQueueTarget) => boolean;
   resolveTimeLine?: (chatId: number) => string | null;
   getThinkingLevel: () => Model.ThinkingLevel;
   setThinkingLevel: (level: Model.ThinkingLevel) => void;
@@ -587,6 +588,7 @@ export interface TelegramInboundRouteRuntimeDeps<
   ) => void;
   hasPendingMessages: (ctx: TContext) => boolean;
   requestNewSession?: (source: unknown) => void;
+  captureReload?: (source: unknown) => (() => void) | undefined;
   requestQuit?: (source: unknown) => void;
   confirmations?: Delivery.TelegramDeliveryConfirmationPort & Partial<Delivery.TelegramDeliveryChoicePort & Delivery.TelegramDeliveryTaskViewPort>;
   compact: (
@@ -863,7 +865,7 @@ function createTelegramRouteCallbackHandler<
         ? deps.confirmations.acceptConfirmation(query, assertExecutionCurrent)
         : Delivery.acceptTelegramConfirmationCallback(query, assertExecutionCurrent);
     const ownedConfirmation = confirmation.handled && confirmation.accepted &&
-      /^(new|compact|quit):(confirm|cancel)$/u.test(confirmation.callbackData ?? "") ? confirmation : undefined;
+      /^(new|compact|quit|reload):(confirm|cancel)$/u.test(confirmation.callbackData ?? "") ? confirmation : undefined;
     const assertCallbackCurrent = () => {
       assertExecutionCurrent();
       if (confirmation.handled && confirmation.accepted) confirmation.assertCurrent();
@@ -1227,31 +1229,36 @@ function createTelegramRouteCallbackHandler<
       }
       return;
     }
-    if (await Commands.handleTelegramQuitConfirmationCallback(query, {
+    const busy: Commands.TelegramSessionBusyPorts = {
+      isIdle: () => deps.isIdle(ctx),
+      hasPendingMessages: () => deps.hasPendingMessages(ctx),
+      hasActiveTelegramTurn: deps.activeTurnRuntime.has,
+      hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
+      hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
+      isCompactionInProgress: deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+    };
+    const confirmationPorts: Pick<Commands.TelegramNewConfirmationCallbackDeps<typeof ctx>,
+      "assertCurrent" | "answerCallbackQuery" | "editInteractiveMessage"> = {
       assertCurrent: assertCallbackCurrent,
       answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
       editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup,
         { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+    };
+    if (await Commands.handleTelegramInstanceConfirmationCallback(query, {
+      ...confirmationPorts, busy,
+      captureReload: isOwnerTap && query.message?.chat?.type === "private" && deps.captureReload
+        ? () => deps.captureReload!(query) : undefined,
       requestQuit: deps.requestQuit ? () => deps.requestQuit!(query) : undefined,
     }, ownedConfirmation)) return;
     const handledByNew = await Commands.handleTelegramNewConfirmationCallback(
       query,
       {
         ctx,
-        assertCurrent: assertCallbackCurrent,
-        answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
-        editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup,
-          { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+        ...confirmationPorts,
         deleteMessage: (chat, message) => deps.deleteMessage?.(chat, message, { assertAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
-        runNew: async (newCtx) => {
+        runNew: async () => {
           await Commands.handleTelegramNewCommand({
-            isIdle: () => deps.isIdle(newCtx),
-            hasPendingMessages: () => deps.hasPendingMessages(newCtx),
-            hasActiveTelegramTurn: deps.activeTurnRuntime.has,
-            hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
-            hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
-            isCompactionInProgress:
-              deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+            ...busy,
             requestNewSession: deps.requestNewSession
               ? () => deps.requestNewSession!(query)
               : undefined,
@@ -1279,19 +1286,10 @@ function createTelegramRouteCallbackHandler<
     const handledByCompact =
       await Commands.handleTelegramCompactConfirmationCallback(query, {
         ctx,
-        assertCurrent: assertCallbackCurrent,
-        answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
-        editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup,
-          { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+        ...confirmationPorts,
         runCompact: async (compactCtx, chatId, replyToMessageId, target) => {
           await Commands.handleTelegramCompactCommand({
-            isIdle: () => deps.isIdle(compactCtx),
-            hasPendingMessages: () => deps.hasPendingMessages(compactCtx),
-            hasActiveTelegramTurn: deps.activeTurnRuntime.has,
-            hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
-            hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
-            isCompactionInProgress:
-              deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+            ...busy,
             setCompactionInProgress:
               deps.bridgeRuntime.lifecycle.setCompactionInProgress,
             updateStatus: () => deps.updateStatus(compactCtx),
@@ -2148,8 +2146,10 @@ export function createTelegramInboundRouteRuntime<
       const execution = Updates.getTelegramUpdateExecutionFence(first);
       const assertCurrent = () => {
         follower?.();
-        if (epoch !== deps.getCurrentLeaderEpoch?.() || follower && (target.threadId === undefined ||
-            !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))) throw new TelegramApi.TelegramApiAuthorityError(false);
+        // The Worker host is also a registered recipient, including in a threadless Classic DM.
+        if (epoch !== deps.getCurrentLeaderEpoch?.() ||
+            follower && !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))
+          throw new TelegramApi.TelegramApiAuthorityError(false);
       };
       return { assertCurrent, classify(file, error, reply, exhausted) {
         const source = file.source;
@@ -3315,7 +3315,7 @@ export function createTelegramInboundRouteRuntime<
             messageId !== message.message_id || !isDeepStrictEqual(originalTarget, Updates.getTelegramMessageTarget(message)))
           throw new Error("Telegram unbound routing authority changed.");
       };
-      const operation = async (): Promise<void> => {
+      const operation = async (): Promise<"registered" | void> => {
         assertRoutingCurrent();
         if (!deps.threadStore) {
           await textDispatch.handleMessage(message as TMessage, ctx);
@@ -3493,6 +3493,9 @@ export function createTelegramInboundRouteRuntime<
                 (!localInstance || !follower || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target)))
               throw new TelegramApi.TelegramApiAuthorityError(false);
             assertRoutingCurrent();
+            // No Workspace mutation remains for an already registered recipient. Its
+            // semantic work and API calls have their own custody and admission.
+            if (follower) return "registered";
             await textDispatch.handleMessage(message as TMessage, ctx);
             return;
           }
@@ -3708,8 +3711,7 @@ export function createTelegramInboundRouteRuntime<
         await sendUnboundRerouteChooser(message as TMessage, ctx);
         return;
       };
-      if (!deps.runWorkspaceOperation) return operation();
-      return deps.runWorkspaceOperation(
+      const route = !deps.runWorkspaceOperation ? await operation() : await deps.runWorkspaceOperation(
         {
           operationId: `workspace-unbound:${message.chat.id}:${message.message_id}`,
           operationKind: "workspace.route-unbound-thread",
@@ -3718,6 +3720,14 @@ export function createTelegramInboundRouteRuntime<
         },
         operation,
       );
+      if (route === "registered") {
+        assertRoutingCurrent();
+        // Pressure can retire a slot after inspection, before local registration notices.
+        if (!originalTarget || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget) ||
+            !deps.isPublishedRecipientCurrent?.(ctx, originalTarget))
+          throw new TelegramApi.TelegramApiAuthorityError(false);
+        await textDispatch.handleMessage(message as TMessage, ctx);
+      }
     },
   });
   return {

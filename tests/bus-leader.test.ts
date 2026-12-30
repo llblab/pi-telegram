@@ -9866,7 +9866,7 @@ test("Bus leader runtime stops the local server if polling startup fails", async
   }
 });
 
-for (const phase of ["publish", "settle"] as const) {
+for (const phase of ["publish", "cancel", "settle"] as const) {
   test(`Follower replacement ${phase} preserves committed State across delayed acknowledgement`, async () => {
     for (const loss of ["none", "acquire", "release"] as const) {
       const dir = mkdtempSync(join(tmpdir(), "pt-replace-wait-"));
@@ -9890,15 +9890,16 @@ for (const phase of ["publish", "settle"] as const) {
       try {
         store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity("/peer", 0, "old")!, target, slot: "B", threadName: "Beacon", updatedAtMs: 1 });
         await store.persist(); await runtime.startPolling("ctx");
+        if (phase !== "publish") assert.ok(await store.commitSessionReplacementIntent(intent, () => true));
         if (phase === "settle") {
-          assert.ok(await store.commitSessionReplacementIntent(intent, () => true));
           assert.ok(store.claimWorkspaceIdentity("/peer", "next", "peer", { sessionId: "new", existingBindingOnly: true }));
           await store.persist();
         }
-        const live = registry.register(phase === "publish" ? follower : { ...follower, sessionId: "new" });
+        const live = registry.register(phase === "settle" ? { ...follower, sessionId: "new" } : follower);
         armed = true;
         const ack = await sendTelegramBusLocalEnvelope({ socketPath, envelope: {
-          kind: phase === "publish" ? "follower.publishSessionReplacement" : "follower.settleSessionReplacement",
+          kind: phase === "publish" ? "follower.publishSessionReplacement"
+            : phase === "cancel" ? "follower.cancelSessionReplacement" : "follower.settleSessionReplacement",
           requestId: phase, instanceId: live.instanceId, registrationGeneration: "peer:1", intent, sentAtMs: 1000,
         } });
         assert.ok(ack?.kind === "bus.ack"); assert.equal(ack.ok, loss === "none", JSON.stringify(ack));
@@ -9940,6 +9941,7 @@ test("Leader publishes and claims follower session replacement only for exact li
       getNowMs: () => 1000,
       getCurrentLeaderEpoch: () => epoch,
       publishFollowerSessionReplacement: authority.publish,
+      cancelFollowerSessionReplacement: authority.cancel,
       settleFollowerSessionReplacement: authority.settle,
     });
     const intent = { continuity: "workspace-thread" as const, cwd: "/follower",
@@ -9948,7 +9950,7 @@ test("Leader publishes and claims follower session replacement only for exact li
       expiresAtMs: 31_000, sourceInstanceId: "follower" };
     let sequence = 0;
     const send = async (
-      kind: "follower.publishSessionReplacement" | "follower.settleSessionReplacement",
+      kind: "follower.publishSessionReplacement" | "follower.cancelSessionReplacement" | "follower.settleSessionReplacement",
       request: typeof intent | Omit<typeof intent, "sourceInstanceId">,
       registrationGeneration = "follower:1",
       instanceId = "follower",
@@ -9997,6 +9999,13 @@ test("Leader publishes and claims follower session replacement only for exact li
     assert.equal((await send("follower.publishSessionReplacement",
       { ...intent, messageId: 100 })).ok, false);
     assert.equal((await send("follower.settleSessionReplacement", intent)).ok, false);
+    assert.equal((await send("follower.cancelSessionReplacement", intent, "follower:0")).ok, false);
+    assert.equal((await send("follower.cancelSessionReplacement", { ...intent, sourceUpdateId: 42 })).ok, false);
+    assert.deepEqual(await persisted(), intent);
+    assert.equal((await send("follower.cancelSessionReplacement", intent)).ok, true);
+    assert.equal(await persisted(), undefined);
+    assert.equal((await send("follower.cancelSessionReplacement", intent)).ok, false);
+    assert.equal((await send("follower.publishSessionReplacement", intent)).ok, true);
 
     registry.register({ ...source, instanceId: "follower-next",
       previousInstanceId: "follower", sessionId: "session-new",

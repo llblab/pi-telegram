@@ -105,6 +105,7 @@ import {
 } from "../lib/queue.ts";
 import { resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath, resolveTelegramTempDir } from "../lib/paths.ts";
 import { captureTelegramBusHandoffSource, createTelegramBusHandoffSession, createTelegramBusFollowerRegistrationState } from "../lib/bus-follower.ts";
+import { forwardingSource, ordinaryRecipientView } from "./fixtures/forwarding-source.ts";
 import { delayedWorkspaceAdmission, sweepFromPeer } from "./fixtures/workspace.ts";
 import { createTelegramJournalSourceSerialization, withTelegramJournalFamilyTransaction,
   createTelegramUpdateJournalBindingKey,
@@ -4490,7 +4491,10 @@ test("Raw handler group interest controls retention and dispatch without losing 
   await registry.dispatch({ message: { chat: { id: -13, type: "supergroup" } } });
   await registry.dispatch({ callback_query: { message: { chat: { id: -13, type: "group" } } } });
   assert.deepEqual(events, ["group", "callbacks", "group"]);
-  const all = registerTelegramUpdateHandler(() => {});
+  const handler = () => {};
+  const previous = registerTelegramUpdateHandler(handler);
+  const all = registerTelegramUpdateHandler(handler);
+  previous();
   assert.equal(registry.wantsGroupMessages?.(-13), true);
   assert.equal(wants(-13), true);
   all(); scoped();
@@ -5770,52 +5774,52 @@ test(`Admission runtime assembly fences source I/O on reference admission (${rol
   } finally { await runtimeBinding.onSessionShutdown(); }
 });
 
-for (const phase of ["queued", "acquire", "release"] as const) for (const change of ["registration", "session"] as const)
-test(`Follower adoption fences original ${change} across ${phase} with reused generation`, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "adoption-lifetime-"));
+for (const phase of ["queued", "before begin", "after first begin"] as const) for (const change of ["registration", "session"] as const)
+test(`Shared input recovery fences original ${change} at ${phase} with reused registration generation`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "recovery-lifetime-"));
   const registration = createTelegramBusFollowerRegistrationState(), key = "manual:peer";
-  let generation = 1, armed = false, executions = 0;
+  let generation = 1, preparations = 0, executions = 0;
   const register = () => registration.setRegistered(true, { chatId: 7, threadId: 42 }, { generation: "same", sessionId: "b" });
   register();
   const refs = createTelegramUpdateJournalReferenceRegistry();
   const replace = () => { if (change === "registration") register(); else generation++; };
-  const { admission, attempts } = delayedWorkspaceAdmission(dir, at => {
-    if (at === phase) replace();
-  }, "default", "123:test", () => armed);
-  const journals = createTelegramUpdateJournalBindingRuntime({
-    base: { getBotToken: () => "123:test", getBotId: () => 123, getProfileName: () => undefined,
-      getWorkspaceAdmission: () => admission,
-      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) },
-    getLeaderJournalPath: () => join(resolveTelegramTempDir(dir), "inbox.json"),
-    getFollowerJournalPath: (binding, profile, sid) => resolveTelegramSessionJournalPath(sid!, binding, dir, profile),
-    getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: registration.isRegistered,
-  });
-  const old = journals.createRecipientResolver(key, "a")()!, next = journals.resolveFollower()!;
+  const source = forwardingSource<string>(dir, "peer", key, () => assert.fail("Recovery must not signal before readiness"), () => generation);
   const runtimeBinding = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: registration.isRegistered });
   const follower = createTelegramUpdateAdmissionRuntimeAssembly<TelegramJournaledUpdate & TelegramUpdateFlow, string>({
     runtimeBinding, acquireSourceReference: (_, source) => refs.acquire({ referenceClass: "follower-lifecycle", recoveryKey: source.recoveryKey }),
-    owner: { instanceId: "peer", processId: process.pid, processBirthId: `${process.pid}:peer`, getSessionGeneration: () => generation,
+    owner: { instanceId: "peer", processId: process.pid, processBirthId: source.getOwner().processBirthId, getSessionGeneration: () => generation,
       isContextCurrent: () => true, dispatchNext() {}, requestQueueHandoffReconciliation() {} },
     worker: { async defaultHandle() { executions++; } }, leader: { resolveBinding: () => undefined, hasAuthority: () => false },
-    follower: { resolveBinding: journals.resolveFollower, isRegistered: registration.isRegistered, getGeneration: registration.getGeneration,
+    follower: { resolveBinding: source.input.resolveBinding, isRegistered: registration.isRegistered, getGeneration: registration.getGeneration,
       capturePublicationRegistration: registration.capturePublicationRegistration, prepareUpdateForExecution: update => update,
       async prepareBinding(binding) {
-        await journals.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a", successorSessionId: "b", isCurrent: binding.hasAuthority! });
+        preparations++;
+        assert.deepEqual(refs.list(), [{ referenceClass: "follower-lifecycle", recoveryKey: source.binding.recoveryKey }]);
+        if (phase === "before begin") replace();
+        // Recovery commits one packet synchronously and yields before the next.
+        const recovering = source.input.recover(binding.hasAuthority!);
+        if (phase === "after first begin") {
+          replace();
+          assert.deepEqual(source.read().entries.map(row => row.inputClaim?.phase), ["running", "ready"]);
+        }
+        await recovering;
       } },
   }).follower;
   try {
-    old.journal.appendBatch([{ update_id: 1 }, { update_id: 2 }]);
-    armed = true;
+    source.stageReady([1, 2].map(update_id => ({ update_id, message: { message_id: update_id, text: "pending" } })));
+    const before = source.read();
     const preparation = follower.onTransportChanged(TEST_CONTEXT);
     if (phase === "queued") replace();
-    await assert.rejects(preparation, /superseded|lost successor authority/);
-    assert.equal(attempts(), phase === "release" ? 4 : phase === "queued" ? 0 : 2);
+    await assert.rejects(preparation, /superseded|disposition authority changed|recipient session changed/);
+    assert.equal(preparations, phase === "queued" ? 0 : 1);
     assert.deepEqual(refs.list(), []);
     assert.equal(executions, 0);
-    assert.deepEqual(admission.read().leases, []);
-    assert.deepEqual(old.journal.read().entries.map(e => e.updateId), phase === "queued" ? [1, 2] : [2]);
-    assert.equal(!!journals.inspectSourceAbandonment(old.recoveryKey, 1), phase !== "queued");
-    assert.deepEqual(next.journal.read().entries.map(e => e.updateId), phase === "release" ? [1] : []);
+    const after = source.read();
+    if (phase === "after first begin") {
+      assert.equal(after.entries[0]!.inputClaim?.phase, "running");
+      assert.deepEqual(after.entries[0]!.inputClaim?.owner, before.entries[0]!.inputClaim?.owner);
+      assert.deepEqual(after.entries[1], before.entries[1]);
+    } else assert.deepEqual(after, before);
   } finally { await runtimeBinding.onSessionShutdown(); await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -5837,88 +5841,51 @@ test("Admission lifecycle forwards append authority to the journal", async () =>
   });
 });
 
-test("Admission live preparation uses a retained source reference without pausing ordinary work or adopting leader originals", async () => {
-  await withLiveInputWorker(1, async f => {
-    let references = 0;
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => ({ runtimeKey: "live-runtime", recoveryKey: f.scope.binding, journal: f.journal }),
-      acquireSourceReference() { references++; return () => { references--; }; }, createWorker: () => f.worker,
-    });
-    await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain();
-    assert.equal(references, 1);
-    f.setHandler(update => ({ kind: update.update_id === 1 ? "deferred" : "complete" }));
-    lifecycle.appendBatch([{ update_id: 1 }]); lifecycle.signal(); await f.worker.waitForDrain();
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [1]), undefined, "Leader deferred original keeps its original carrier");
-    const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2, 3])!; assert.ok(held);
-    lifecycle.appendBatch([{ update_id: 2 }, { update_id: 3 }, { update_id: 4 }]);
-    assert.equal(held.confirmSaved(), true); lifecycle.signal(); await f.worker.waitForDrain();
-    assert.deepEqual(f.executed, [1, 4]);
-    assert.equal(held.release(() => true), true); await f.worker.waitForDrain();
-    assert.deepEqual(f.executed, [1, 4, 2, 3]);
-    assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [1]);
-    await lifecycle.onSessionShutdown(); assert.equal(references, 0);
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [5]), undefined, "Stopped retained observations cannot grant preparation");
-  });
-});
-
 for (const change of ["runtime", "missing", "authority", "renewal", "shutdown", "resume", "session"] as const) {
-  test(`Admission live preparation refuses old carriers across binding/source lifetime changes (${change})`, async () => {
-    await withLiveInputWorker(1, async f => {
-      let runtimeKey = "live-runtime", present = true, authorized = true, references = 0;
-      const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-        resolveBinding: () => present ? { runtimeKey, recoveryKey: f.scope.binding, journal: f.journal, hasAuthority: () => authorized } : undefined,
-        acquireSourceReference() { references++; return () => { references--; }; }, createWorker: () => f.worker,
-      });
-      await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain();
-      const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2])!;
-      lifecycle.appendBatch([{ update_id: 2 }]); assert.equal(held.confirmSaved(), true);
-      if (change === "runtime") runtimeKey = "replacement";
-      if (change === "missing") present = false;
-      if (change === "authority") authorized = false;
-      // Replace with the very same worker object: old source-reference identity still must not become a grant.
-      if (change === "renewal") { await lifecycle.onTransportChanged(TEST_CONTEXT); await f.worker.waitForDrain(); }
-      if (change === "shutdown") await lifecycle.onSessionShutdown();
-      if (change === "resume") { await lifecycle.onSessionShutdown(); await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain(); }
-      if (change === "session") { await lifecycle.onSessionStart("other-context"); await f.worker.waitForDrain(); }
-      assert.equal(held.confirmSaved(), false);
-      assert.equal(held.release(() => true), false);
-      assert.equal(held.cancelEmpty(), false);
-      assert.equal(held.discardSaved(() => true), "protected");
-      assert.equal(f.getRemovalCount(), 0);
-      assert.deepEqual(f.executed, []);
-      assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [2]);
-      await lifecycle.onSessionShutdown(); assert.equal(references, 0);
+  test(`Admission pins a selected polling original only for the current source lifetime (${change})`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "live-selected-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = forwardingSource<string>(dir, "recipient", "manual:recipient", () => assert.fail("Unexpected wake"));
+    const update = source.select(2), selected = source.read();
+    let runtimeKey = source.binding.runtimeKey, present = true, authorized = true, references = 0;
+    let startupProbe: unknown = "not-probed";
+    const worker = createTelegramUpdateWorkerRuntime<string>({
+      journal: source.binding.journal, getJournalBindingKey: () => source.binding.recoveryKey,
+      getQueueOwnerIdentity: source.getOwner, hasAuthority: () => true,
+      executeUpdate: () => assert.fail("A held original cannot execute"),
     });
+    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+      resolveBinding: () => present ? { ...source.binding, runtimeKey, hasAuthority: () => authorized } : undefined,
+      acquireSourceReference() { references++; return () => { references--; }; },
+      createWorker: () => worker,
+    });
+    const prepare = () => lifecycle.prepareLiveInput!(TEST_CONTEXT, [2], () => true, [update]);
+    const start = worker.start;
+    worker.start = ctx => { start(ctx); startupProbe = prepare(); };
+    assert.equal(prepare(), undefined);
+    await lifecycle.onSessionStart(TEST_CONTEXT); await worker.waitForDrain();
+    assert.equal(startupProbe, undefined);
+    assert.equal(references, 1);
+    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [3], () => true, [update]), undefined);
+    const held = prepare()!;
+    assert.equal(held.confirmSaved(), true);
+    if (change === "runtime") runtimeKey = "replacement";
+    if (change === "missing") present = false;
+    if (change === "authority") authorized = false;
+    // Reusing the worker cannot renew a released source reference.
+    if (change === "renewal") { await lifecycle.onTransportChanged(TEST_CONTEXT); await worker.waitForDrain(); }
+    if (change === "shutdown") await lifecycle.onSessionShutdown();
+    if (change === "resume") { await lifecycle.onSessionShutdown(); await lifecycle.onSessionStart(TEST_CONTEXT); await worker.waitForDrain(); }
+    if (change === "session") { await lifecycle.onSessionStart("other-context"); await worker.waitForDrain(); }
+    assert.equal(held.confirmSaved(), false);
+    assert.equal(held.release(() => assert.fail("Stale release"), { chatId: 7, threadId: 42 }), false);
+    assert.equal(held.discardSaved(() => true), "protected");
+    assert.deepEqual(source.read(), selected);
+    await lifecycle.onSessionShutdown();
+    assert.equal(references, 0);
+    assert.equal(prepare(), undefined);
   });
 }
-
-test("Admission live preparation refuses startup readiness and fences parent binding changes during publication", async () => {
-  await withLiveInputWorker(1, async f => {
-    let runtimeKey = "live-runtime", startupProbe: unknown = "not-probed", workerProbe: unknown = "not-probed";
-    await f.worker.stop();
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => ({ runtimeKey, recoveryKey: f.scope.binding, journal: f.journal }),
-      createWorker: () => ({ ...f.worker, start(ctx) {
-        f.worker.start(ctx);
-        workerProbe = f.worker.prepareLiveInput!(ctx, [2]);
-        startupProbe = lifecycle.prepareLiveInput!(ctx, [2]);
-      } }),
-    });
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [2]), undefined);
-    await lifecycle.onSessionStart(TEST_CONTEXT);
-    assert.equal(workerProbe, undefined, "Initial drain must establish the ordinary startup baseline");
-    assert.equal(startupProbe, undefined, "Starting source has not published execution context yet");
-    await f.worker.waitForDrain();
-    const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2])!;
-    lifecycle.appendBatch([{ update_id: 2 }]); assert.equal(held.confirmSaved(), true);
-    f.setPublicationHook(stage => { if (stage === "after-write-before-rename") runtimeKey = "replacement"; });
-    assert.equal(held.discardSaved(() => true), "unknown");
-    assert.equal(f.getRemovalCount(), 1);
-    assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [2]);
-    assert.equal(held.release(() => true), false);
-    await lifecycle.onSessionShutdown();
-  });
-});
 
 test("Admission lifecycle reuses only the active runtime identity without resetting queued authority", async () => {
   const storage = createTestUpdateWorkerJournal([]);
@@ -6526,13 +6493,13 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     let published = true;
     const verify = createTelegramQueueHandoffSourceVerifier({ journals, getLeaderEpoch: () => 1,
       hasPublishedSource: () => published,
-      getFollowerKey: peer => journals.createRecipientResolver(peer.profileKey!, peer.sessionId)()?.recoveryKey });
+      getFollowerKey: () => journals.resolveActive()?.recoveryKey });
     let source = journals.resolveActive()!.journal;
     source.appendBatch([{ update_id: 1 }, { update_id: 2 }], 2);
     const group = { queueKind: "prompt" as const, receiptId: "group", sourceUpdateIds: [1, 2] };
     const expectedOwner = source.markQueued({ ...group, owner }).queueOwner!;
     const handoffToken = "a".repeat(32), input = { ...group, expectedOwner, recipientOwner, handoffToken };
-    const receipt = { ...group, journalBindingKey: journals.createRecipientResolver(recipient.profileKey, recipient.sessionId)()!.recoveryKey };
+    const receipt = { ...group, journalBindingKey: journals.resolveActive()!.recoveryKey };
     const offer: Parameters<typeof verify>[2] = { requestId: "offer", sentAtMs: 1, recipientInstanceId: recipient.instanceId,
       recipientRegistrationGeneration: "registered", donorInstanceId: donor.instanceId, donorProcessId: donor.pid,
       donorProcessBirthId: donor.processBirthId, donorSessionGeneration: 1, donorAcquisitionId: expectedOwner.acquisitionId,
@@ -6547,7 +6514,7 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     for (const change of [{ handoffToken: "b".repeat(32) }, { donorAcquisitionId: "other" }, { donorSessionGeneration: 2 }])
       assert.equal(verify(donor, recipient, { ...offer, ...change }), false);
     assert.equal(verify(donor, { ...recipient, sessionGeneration: 2 }, offer), false);
-    for (const change of [{ sourceUpdateIds: [1] }, { journalBindingKey: journals.resolveActive()!.recoveryKey }])
+    for (const change of [{ sourceUpdateIds: [1] }, { journalBindingKey: "foreign" }])
       assert.equal(verify(donor, recipient, { ...offer, payload: { ...offer.payload, admissionReceipts: [{ ...receipt, ...change }] } }), false);
     published = false;
     assert.equal(check(), false);
@@ -6560,12 +6527,12 @@ test(`Worker verifies the exact registered ${role} handoff without following the
         withSourceSerialization: createTelegramJournalSourceSerialization(() => join(root, "runtime", "journals.mutex.sqlite")) },
       getRuntimeDir: () => root, getLeaderJournalPath: () => inbox,
       getFollowerJournalPath: (key, profile, session) => resolveTelegramSessionJournalPath(session!, key, dir, profile),
-      getActiveFollowerBindingKey: () => recipient.profileKey, getActiveFollowerSessionId: () => recipient.sessionId,
+      getActiveFollowerBindingKey: () => donor.profileKey, getActiveFollowerSessionId: () => donor.sessionId,
       isFollowerRegistered: () => true,
     });
     const lock = { instanceId: peer ? "host" : donor.instanceId, pid: peer ? 103 : donor.pid,
       leaderEpoch: 5, journalPath: inbox, busSecret: "fixture" };
-    const proof = (token: string) => telegramQueueRecipientProof("a".repeat(48), token);
+    const proof = (token: string) => telegramQueueRecipientProof("a".repeat(48), token, donor.sessionId, donor.profileKey);
     const frame = { ...offer, kind: "leader.offerQueueHandoff" as const, auth: lock.busSecret, recipientProof: proof(handoffToken),
       payload: { ...offer.payload, target: { chatId: 7, threadId: 12 } } };
     const path = join(dir, "state.json");
@@ -6591,7 +6558,7 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     const register = (id: string) => registration.setRegistered(true, frame.payload.target,
       { generation: "registered", apiRegistrationIncarnation: id.repeat(48) });
     register("a");
-    const selection: Parameters<typeof captureTelegramBusHandoffSource>[0] = { journals: local,
+    const selection: Parameters<typeof captureTelegramBusHandoffSource>[0] = { journals: local, resolveSharedSource: local.resolveFollower,
       capturePublicationRegistration: registration.capturePublicationRegistration!,
       getLeaderState: () => ({ kind: "active-elsewhere", lock }), getOwner: () => recipientOwner,
       getSessionId: () => recipient.sessionId, getAdmissionProfileKey: () => admissionProfile,
@@ -6605,11 +6572,13 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     assert.ok(selected && selected.isOfferCurrent());
     assert.equal(selected.receipt.journalBindingKey, journals.resolveActive()!.recoveryKey);
     assert.equal(frame.payload.admissionReceipts[0]!.journalBindingKey, local.resolveFollower()!.recoveryKey);
-    assert.notEqual(selected.receipt.journalBindingKey, receipt.journalBindingKey);
+    assert.deepEqual(selected.receipt, receipt);
     for (const change of [{ auth: "other" }, { donorProcessId: 999 }, { donorProcessBirthId: "foreign" },
       { recipientRegistrationGeneration: "stale" }, { handoffToken: "z".repeat(32) }]) assert.equal(select({ ...frame, ...change }), undefined);
-    assert.equal(select({ ...frame, payload: { ...frame.payload, admissionReceipts: [selected.receipt] } }), undefined);
-    active = selected.receipt.journalBindingKey;
+    assert.equal(select({ ...frame, payload: { ...frame.payload, admissionReceipts: [{ ...receipt, journalBindingKey: "foreign" }] } }), undefined);
+    assert.equal(select({ ...frame, recipientProof: telegramQueueRecipientProof("a".repeat(48), handoffToken,
+      donor.sessionId, "manual:replacement") }), undefined);
+    active = "foreign";
     assert.equal(select(), undefined);
     active = receipt.journalBindingKey;
     await publish("other");
@@ -6645,10 +6614,10 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     await assert.rejects(() => prior.accept(ports), /Stale/);
     assert.deepEqual(registry.list(), []);
     const destination = local.resolveFollower()!;
-    destination.journal.appendBatch([{ update_id: 1 }]);
-    const sibling = { ...receipt, receiptId: "ordinary", sourceUpdateIds: [1] };
+    destination.journal.appendBatch([{ update_id: 3 }], 3);
+    const sibling = { ...receipt, receiptId: "ordinary", sourceUpdateIds: [3] };
     destination.journal.markQueued({ ...sibling, owner: recipientOwner });
-    const worker = createTelegramUpdateWorkerRuntime<string>({ journal: destination.journal,
+    const worker = createTelegramUpdateWorkerRuntime<string>({ journal: ordinaryRecipientView(destination.journal),
       getJournalBindingKey: () => destination.recoveryKey, getQueueOwnerIdentity: () => recipientOwner,
       hasAuthority: () => true, executeUpdate: () => assert.fail("No sibling replay") });
     const ordinary = createTelegramUpdateAdmissionLifecycleRuntime<string>({
@@ -6781,8 +6750,8 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     const accepting = session.receive(freshWire, "peer");
     await Promise.race([releasing.promise, accepting.then(() => assert.fail("Missing release wait"))]);
     const committed = source.read();
-    assert.equal(committed.entries.length, 2);
-    assert.ok(committed.entries.every(entry => entry.queueOwner?.instanceId === recipient.instanceId &&
+    assert.deepEqual(committed.entries.map(e => e.updateId), [1, 2, 3]);
+    assert.ok(committed.entries.slice(0, 2).every(entry => entry.queueOwner?.instanceId === recipient.instanceId &&
       entry.queueOwner.handoffId && !entry.queueHandoff));
     assert.deepEqual(events, []);
     assert.ok(staging.hasStaged(grant.receipt));
@@ -6805,7 +6774,7 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     assert.equal(ordinary.isItemReady(item), false);
     assert.ok(settlement.isItemReady({ admissionReceipts: [sibling] }));
     assert.ok(settlement.isItemReady(item));
-    assert.equal(settlement.isItemReady(frame.payload), false, "Destination identity is not source custody");
+    assert.ok(settlement.isItemReady(frame.payload), "The wire receipt still addresses the original group");
     // No acknowledgement reaches the donor. Transport and the donor binding disappear.
     assert.throws(() => source.cancelQueuedHandoff(fresh), /stale/);
     await rm(path); live = false; lock.leaderEpoch++;
@@ -6850,8 +6819,8 @@ test(`Worker verifies the exact registered ${role} handoff without following the
         live = true; register("a"); await publish();
         await assert.rejects(admissionBinding.receiveHandoff(2, freshWire, "peer"), /source is unavailable/);
         assert.deepEqual(events, ["visible", "wake"]);
-        const next = { ...group, sourceUpdateIds: [3], receiptId: "successor" };
-        source.appendBatch([{ update_id: 3 }], 3);
+        const next = { ...group, sourceUpdateIds: [4], receiptId: "successor" };
+        source.appendBatch([{ update_id: 4 }], 4);
         const acquisition = source.markQueued({ ...next, owner }).queueOwner!;
         source.offerQueuedHandoff({ ...input, ...next, expectedOwner: acquisition, recipientOwner });
         await admissionBinding.receiveHandoff(2, { ...frame, donorAcquisitionId: acquisition.acquisitionId, donorAcquiredAtMs: acquisition.acquiredAtMs,
@@ -6899,7 +6868,7 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     assert.ok(settlement.onPromptHandedOff(item, "peer"));
     assert.deepEqual(registry.list(), []);
     assert.equal(settlement.isItemReady(item), false);
-    assert.deepEqual(source.read().entries, []);
+    assert.deepEqual(source.read().entries.map(e => e.updateId), [3]);
     assert.ok(settlement.isItemReady({ admissionReceipts: [sibling] }));
     assert.ok(settlement.onItemsDiscarded([{ admissionReceipts: [sibling] }], "peer"));
     const removed = sweep();
@@ -6910,7 +6879,7 @@ test(`Worker verifies the exact registered ${role} handoff without following the
     // The re-registered donor gets a new handle; it cannot reopen the swept generation.
     source = journals.resolveActive()!.journal;
     for (const [index, reason] of (["release-close", "release-seal", "session", "profile", "close"] as const).entries()) {
-      const id = index + 3;
+      const id = index + 4;
       source.appendBatch([{ update_id: id }], id);
       const next = { ...group, sourceUpdateIds: [id], receiptId: `group-${id}` };
       const acquisition = source.markQueued({ ...next, owner }).queueOwner!;

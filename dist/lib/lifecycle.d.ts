@@ -5,6 +5,7 @@
  * Transport authority, durable bindings, and queue custody remain with their owners.
  */
 import * as BusFollower from "./bus-follower.ts";
+import type { TelegramLockEntry } from "./locks.ts";
 import type { AgentEndEvent, AgentSettledEvent, AgentStartEvent, AssistantMessageEvent, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionContext, InputEvent, MessageEndEvent, SessionBeforeCompactEvent, SessionCompactEvent, SessionCompactFailedEvent, SessionShutdownEvent, SessionStartEvent, ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent, TurnEndEvent, TurnEndEventResult, UIPromptEndEvent, UIPromptStartEvent } from "./pi.ts";
 import * as Machine from "./machine.ts";
 import * as Queue from "./queue.ts";
@@ -54,8 +55,12 @@ export interface TelegramSessionLifecycleHooks {
     onSessionStart: (event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>;
     onSessionShutdown: (event: SessionShutdownEvent, ctx: ExtensionContext) => Promise<void>;
 }
+type LocalNewSource = BusFollower.TelegramThreadHandoffSource & {
+    sourceInstanceId: string;
+};
 export interface TelegramConnectionIntent {
     id: string;
+    localNewSource?: LocalNewSource;
     cwd: string;
     profileName?: string;
 }
@@ -71,16 +76,18 @@ type TelegramCarriedReconnect = (onConnected: () => void) => Promise<void>;
 export interface TelegramConnectionLifecycle {
     /** Claim now; select from loaded local config before profile-dependent startup. */
     prepare(event: SessionStartEvent, ctx: ExtensionContext): (() => TelegramCarriedReconnect | undefined) | undefined;
-    onSessionShutdown(event: SessionShutdownEvent, ctx: ExtensionContext): void;
+    onSessionShutdown(event: SessionShutdownEvent, ctx: ExtensionContext, source?: LocalNewSource): void;
 }
 export declare function createTelegramConnectionLifecycle(deps: {
     intent: ReturnType<typeof createTelegramConnectionIntentRuntime>;
     getGeneration(): number;
     isCurrent(ctx: ExtensionContext): boolean;
     getProfileName(): string | undefined;
+    getReplacement?: BusFollower.TelegramBusFollowerSessionRefreshHookDeps<ExtensionContext>["getReplacement"];
+    getLeaderState?: BusFollower.TelegramBusFollowerSessionRefreshHookDeps<ExtensionContext>["getLeaderState"];
     isConnected(): boolean;
     activateProfile(profileName: string | undefined): boolean;
-    start(ctx: ExtensionContext, assertAuthority: () => void): Promise<{
+    start(ctx: ExtensionContext, assertAuthority: () => void, handoffOwner?: TelegramLockEntry): Promise<{
         ok: boolean;
         message?: string;
     }>;
@@ -100,9 +107,11 @@ export declare function createTelegramConnectionIntentRuntime(options?: {
         cwd: string;
         targetSessionFile?: string;
         connected: boolean;
+        source?: LocalNewSource;
         profileName?: string;
     }): void;
     resume(input: {
+        onRefusedNew?: (source: LocalNewSource) => void;
         reason: string;
         cwd: string;
         sessionFile?: string;
@@ -134,6 +143,7 @@ export declare function createTelegramSessionGenerationFence(store: TelegramSess
 export interface TelegramBridgeSessionServiceRuntime {
     prepareStorage?: () => Promise<void>;
     connection?: TelegramConnectionLifecycle;
+    onReload?: (ctx: ExtensionContext) => void;
     settleSessionReplacement?: (ctx: ExtensionContext) => void;
     resumeGroupedInput(ctx: ExtensionContext): void;
     suspendGroupedInput(): void;
@@ -185,6 +195,7 @@ export interface TelegramBridgeSessionLifecyclePorts<TQueueItem, TModel = unknow
         delivery: TelegramBridgeSessionServiceRuntime["delivery"];
         polling: TelegramBridgeSessionServiceRuntime["polling"];
         connection?: TelegramBridgeSessionServiceRuntime["connection"];
+        onReload?: TelegramBridgeSessionServiceRuntime["onReload"];
         settleSessionReplacement?: TelegramBridgeSessionServiceRuntime["settleSessionReplacement"];
         inboundWorker: TelegramBridgeSessionServiceRuntime["inboundWorker"];
         capabilityMonitor: TelegramBridgeSessionServiceRuntime["capabilityMonitor"];

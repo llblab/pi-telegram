@@ -1204,7 +1204,7 @@ test("Production journal writers remain scoped or lifecycle-owned", () => {
   const updates = readFileSync(join(PROJECT_ROOT, "lib/updates.ts"), "utf8");
   assert.match(worker, /prepareCursor: createTelegramPollingCursorPreparation\(/u);
   assert.match(updates, /withTelegramResolvedUpdateJournalReference\(\{\s*registry: references, resolveBinding, referenceClass: "polling-cursor",\s*operation\(binding\) \{\s*const transfer = captureTelegramLegacyCursorTransfer\(binding, resolveBinding,[^{}]*deps\.unifiedInput \? references : undefined\);\s*return cutOverTelegramPollingCursor\(\{[^{}]*\.\.\.transfer,\s*async removeLegacyCursor\(confirm\) \{\s*await cursor\.remove\(confirm, transfer\.guardRemoval\)/u);
-  assert.match(source, /appendForwarded: followerAdmissionLifecycleRuntime\.appendForwarded/u);
+  assert.match(source, /durableAdmission: unifiedInput\.admission/u);
   assert.doesNotMatch(source, /createTelegram(?:Input|Update)JournalStore\(/u);
 });
 
@@ -1229,7 +1229,7 @@ test("Production journal resolver reads remain scoped or lifecycle-owned", () =>
   const source = readFileSync(join(PROJECT_ROOT, "lib/extension.ts"), "utf8");
   assert.doesNotMatch(source,
     /resolveTelegram\w*JournalBinding\(\)\?\.journal\.read/u);
-  assert.match(source, /getAcceptedThroughUpdateId\(\) \{\s*try \{\s*return Journal\.withTelegramResolvedUpdateJournalReference\(\{[^{}]*referenceClass: "polling-cursor",\s*operation\(binding\) \{\s*return unifiedInputVersion \? binding\.readUnifiedPollingCursor\?\.\(\) : binding\.journal\.readPollingCursor\(\)/u);
+  assert.match(source, /getAcceptedThroughUpdateId\(\) \{\s*try \{\s*return Journal\.withTelegramResolvedUpdateJournalReference\(\{[^{}]*referenceClass: "polling-cursor",\s*operation\(binding\) \{\s*return binding\.readUnifiedPollingCursor\?\.\(\)/u);
   assert.match(source, /readSourceAdmittedAtMs\(sourceUpdateId\) \{\s*return Journal\.withTelegramResolvedUpdateJournalReference\(\{[^{}]*referenceClass: "private-source-observation",\s*operation\(binding\) \{\s*return binding\.readForProtection/u);
   assert.match(source, /withJournalReference\(binding, operation\)/u);
   assert.match(source, /acquireSourceReference\(role, binding\)/u);

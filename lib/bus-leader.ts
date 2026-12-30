@@ -403,8 +403,10 @@ export function createTelegramBusFollowerSessionReplacementAuthority(deps: {
   getTelegramProfile?: () => string | undefined;
   getNowMs?: () => number;
   ttlMs?: number;
+  getClassicHost?: () => { instanceId: string; chatId: number | undefined } | undefined;
 }): {
   publish: TelegramBusFollowerSessionReplacementOperation;
+  cancel: TelegramBusFollowerSessionReplacementOperation;
   settle: TelegramBusFollowerSessionReplacementOperation;
 } {
   const getNowMs = deps.getNowMs ?? Date.now;
@@ -420,9 +422,13 @@ export function createTelegramBusFollowerSessionReplacementAuthority(deps: {
       ? WorkspaceIdentity.normalizeTelegramSessionId(follower.sessionId)
       : undefined;
     const nowMs = getNowMs();
+    const classic = deps.getClassicHost?.();
     if (
-      intent.continuity !== "workspace-thread" ||
-      typeof intent.target.threadId !== "number" ||
+      (classic
+        ? intent.continuity !== "classic-chat" || intent.target.threadId !== undefined ||
+          follower.instanceId !== classic.instanceId || intent.target.chatId !== classic.chatId ||
+          follower.slot !== undefined || intent.slot !== undefined || intent.threadName !== undefined
+        : intent.continuity !== "workspace-thread" || typeof intent.target.threadId !== "number") ||
       follower.target?.chatId !== intent.target.chatId ||
       follower.target.threadId !== intent.target.threadId ||
       !cwd ||
@@ -454,6 +460,7 @@ export function createTelegramBusFollowerSessionReplacementAuthority(deps: {
       }
       await deps.store.load();
       if (!isCurrent()) return false;
+      if (intent.continuity === "classic-chat") return deps.store.commitSessionReplacementIntent(intent, isCurrent);
       const binding = deps.store.getWorkspaceBindingByTarget(intent.target);
       if (
         !binding ||
@@ -466,12 +473,18 @@ export function createTelegramBusFollowerSessionReplacementAuthority(deps: {
       }
       return deps.store.commitSessionReplacementIntent(intent, isCurrent);
     },
+    async cancel(follower, intent, isCurrent) {
+      const { sessionId } = assertCommon(follower, intent);
+      if (intent.sourceInstanceId !== follower.instanceId || intent.sourceSessionId !== sessionId || !isCurrent()) return false;
+      return deps.store.removeSessionReplacementIntent(intent, isCurrent);
+    },
     async settle(follower, intent, isCurrent) {
       const { sessionId } = assertCommon(follower, intent);
       if (
         !intent.sourceInstanceId ||
         (intent.sourceInstanceId !== follower.instanceId &&
-          intent.sourceInstanceId !== follower.previousInstanceId) ||
+          (intent.sourceInstanceId !== follower.previousInstanceId ||
+            (intent.continuity === "classic-chat" && !Threads.isSameTelegramProcessInstance(intent.sourceInstanceId, follower.instanceId)))) ||
         intent.sourceSessionId === sessionId
       ) {
         throw new Error(
@@ -481,6 +494,7 @@ export function createTelegramBusFollowerSessionReplacementAuthority(deps: {
       await deps.store.load();
       if (!isCurrent()) return false;
       if (
+        intent.continuity === "workspace-thread" &&
         deps.store.getWorkspaceBindingByTarget(intent.target, sessionId)
           ?.cwd !== intent.cwd
       ) {
@@ -1854,9 +1868,11 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
     createTelegramBusFollowerSessionReplacementAuthority({
       store: deps.topicTargetStore,
       getTelegramProfile: deps.getTelegramProfile,
+      getClassicHost: () => deps.getThreadCapability?.() === false
+        ? { instanceId: deps.instanceId, chatId: deps.getAllowedUserId() } : undefined,
       getNowMs: deps.runtime.getNowMs,
     });
-  const replacementOperation = (phase: "publish" | "settle"): TelegramBusFollowerSessionReplacementOperation =>
+  const replacementOperation = (phase: "publish" | "cancel" | "settle"): TelegramBusFollowerSessionReplacementOperation =>
     (follower, intent, isCurrent) => {
       const assertOwner = captureLeaderAuthority();
       const assertCurrent = () => {
@@ -1956,6 +1972,7 @@ export function createTelegramBusLeaderRuntimeAssembly<TContext>(
     },
     resetFollowerThreadName: (follower) => changeFollowerName(follower),
     publishFollowerSessionReplacement: replacementOperation("publish"),
+    cancelFollowerSessionReplacement: replacementOperation("cancel"),
     settleFollowerSessionReplacement: replacementOperation("settle"),
     onFollowerConfirmedDead: async (follower, isDetached) => {
       const assertOwner = captureLeaderAuthority();
@@ -4423,6 +4440,7 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
     follower: TelegramBusFollowerView,
   ) => Promise<{ threadName: string }> | { threadName: string };
   publishFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
+  cancelFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
   settleFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
   getFollowerDisplayTitle?: (
     follower: TelegramBusFollowerView,
@@ -4774,7 +4792,7 @@ export function createTelegramBusLeaderEnvelopeHandler(
       retry: { attempts: 1, delayMs: 0 },
       envelope: {
         kind: "leader.offerQueueHandoff",
-        recipientProof: telegramQueueRecipientProof(recipient.registrationIncarnation, envelope.handoffToken),
+        recipientProof: telegramQueueRecipientProof(recipient.registrationIncarnation, envelope.handoffToken, donor.sessionId, donor.profileKey),
         requestId: envelope.requestId,
         auth: envelope.auth,
         recipientInstanceId: recipient.instanceId,
@@ -4895,6 +4913,7 @@ export function createTelegramBusLeaderEnvelopeHandler(
       case "follower.renameThread":
       case "follower.resetThreadName":
       case "follower.publishSessionReplacement":
+      case "follower.cancelSessionReplacement":
       case "follower.settleSessionReplacement":
       case "follower.offerQueueHandoff":
       case "follower.resolveAgentTarget":
@@ -5346,6 +5365,7 @@ export function createTelegramBusLeaderEnvelopeHandler(
           deps.resetFollowerThreadName,
         );
       case "follower.publishSessionReplacement":
+      case "follower.cancelSessionReplacement":
       case "follower.settleSessionReplacement": {
         const registeredFollower = deps.followerRegistry.get(envelope.instanceId);
         const epoch = deps.getCurrentLeaderEpoch?.(), generation = deps.getSessionGeneration?.();
@@ -5361,7 +5381,8 @@ export function createTelegramBusLeaderEnvelopeHandler(
               envelope.kind === "follower.publishSessionReplacement";
             const operation = publish
               ? deps.publishFollowerSessionReplacement
-              : deps.settleFollowerSessionReplacement;
+              : envelope.kind === "follower.cancelSessionReplacement"
+                ? deps.cancelFollowerSessionReplacement : deps.settleFollowerSessionReplacement;
             const follower = registeredFollower;
             if (
               !follower?.registrationGeneration ||
@@ -6347,6 +6368,7 @@ export function createTelegramBusLeaderRuntime<TContext>(
     renameFollowerThread: deps.renameFollowerThread,
     resetFollowerThreadName: deps.resetFollowerThreadName,
     publishFollowerSessionReplacement: deps.publishFollowerSessionReplacement,
+    cancelFollowerSessionReplacement: deps.cancelFollowerSessionReplacement,
     settleFollowerSessionReplacement: deps.settleFollowerSessionReplacement,
     getFollowerDisplayTitle: deps.getFollowerDisplayTitle,
     getThreadCapability: deps.getThreadCapability,

@@ -43,7 +43,7 @@ The first handler that returns `"consume"` wins; later handlers are not called f
 
 ## Registering a handler
 
-The one-argument registration subscribes to **all groups**, so even background chatter is journaled while that handler is present. Use `registerTelegramUpdateHandler(handler, { groupChatIds: [] })` for a callback-only integration or list exact negative IDs to receive group messages and edits only for those chats. Other update types, including callbacks, are unaffected. The array is copied at registration. This is a subscription, not permission to send or to control Pi.
+The one-argument registration subscribes to **all groups**, so even background chatter is journaled while that handler is present. Use `registerTelegramUpdateHandler(handler, { groupChatIds: [] })` for a callback-only integration or list exact negative IDs to receive group messages and edits only for those chats. Other update types, including callbacks, are unaffected. The array is copied at registration. In the built-in registry, registering the same function again replaces its subscription in place. Only the latest disposer removes it. This is a subscription, not permission to send or to control Pi.
 
 With no interested handler, unaddressed background traffic skips durable storage; polling still validates the whole response and advances through its last ID only on a successful journal transaction. Addressed requests and owner access commands keep ordinary admission. A global v1 registry without `wantsGroupMessages` retains all traffic and cannot accept a scoped registration through the typed helper.
 
