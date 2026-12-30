@@ -8,7 +8,7 @@
 import type { TelegramPreparedHeldCommand } from "./commands.ts";
 import type { TelegramTopicTargetStore, TelegramWorkspaceRestoreExecutor } from "./threads.ts";
 import type { TelegramQueueAdmissionSettlementRuntime, TelegramLiveSourceCompletionReadiness, TelegramUpdateAdmissionLifecycleRuntime, TelegramFollowerStartSource } from "./updates.ts";
-import { acceptTelegramHandoffForSettlement } from "./updates.ts";
+import { acceptTelegramHandoffForSettlement, recordTelegramDeadQueueOwnerCleanup } from "./updates.ts";
 import { createTelegramBusLocalServer, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusAgentMessage, type TelegramBusAgentTargetSelector, type TelegramBusChannelOperation, type TelegramBusEnvelope, type TelegramBusFollowerDeliveryIdentity, type TelegramBusFollowerQueueHandoffOffer, type TelegramBusFollowerRegistry, type TelegramBusForwardOwnership, type TelegramBusLiveRebindApplyObservation, type TelegramBusLiveRebindCommandObservation, type TelegramBusLiveRebindSaveObservation, type TelegramBusLiveRebindSettlementObservation, type TelegramBusLiveRebindWorkObservation, type TelegramBusLiveRebindWorkState, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect, type TelegramBusSocketPathSource } from "./bus.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import { type TelegramUpdateJournalBindingRuntime, type TelegramUpdateJournalQueueOwnerIdentity, type TelegramUnifiedInputJournalViewOptions, type TelegramUnifiedInputJournalView, type TelegramJournaledUpdate, type TelegramUpdateJournalInputQueueGroupSource } from "./journal.ts";
@@ -814,6 +814,7 @@ export declare function createTelegramUnifiedInputRuntime<TContext>(deps: {
     getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
     signal: () => void;
     getJournal: () => WorkerInputSource["journal"];
+    recordRuntimeEvent?: Parameters<typeof recordTelegramDeadQueueOwnerCleanup>[0];
 }): {
     prepare(registeredOwner: TelegramLockEntry, recipientBindingKey: string): void;
     recover(current: () => boolean): Promise<void>;

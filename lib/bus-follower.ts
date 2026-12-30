@@ -25,7 +25,7 @@ import type {
   TelegramFollowerStartSource,
 } from "./updates.ts";
 import { acceptTelegramHandoffForSettlement, bindTelegramFollowerStartSource, createTelegramUnifiedRecipientBinding,
-  getTelegramQueueHandoffDonorOwner, isTelegramFollowerStartCarrier } from "./updates.ts";
+  getTelegramQueueHandoffDonorOwner, isTelegramFollowerStartCarrier, recordTelegramDeadQueueOwnerCleanup } from "./updates.ts";
 
 import {
   classifyTelegramBusTransportError,
@@ -3730,6 +3730,7 @@ export function createTelegramBusFollowerRegistrationRuntime<
   let activeLeaderSocketPath: string | undefined;
   let activeAuthSecret: string | undefined;
   let activeRegistrationGeneration: string | undefined;
+  let refreshInput: ((ctx: TContext) => void) | undefined;
   let registrationAttempt:
     | {
         ctx: TContext;
@@ -3759,6 +3760,7 @@ export function createTelegramBusFollowerRegistrationRuntime<
   };
   const stop = () => {
     registrationAttempt = undefined;
+    refreshInput = undefined;
     stopHeartbeat();
     activeAuthSecret = undefined;
     activeRegistrationGeneration = undefined;
@@ -4315,6 +4317,16 @@ export function createTelegramBusFollowerRegistrationRuntime<
         if (!isCurrentRequest()) { await abandonOwnedRequest(); return false; }
         try {
           prepareInput?.();
+          // Same-session refresh keeps the ACK, not the old generation's journal ports.
+          const publication = deps.registrationState?.capturePublicationRegistration?.();
+          let preparedGeneration = sessionGeneration;
+          refreshInput = prepareInput && publication ? (next) => {
+            const generation = deps.getSessionGeneration?.();
+            if (generation === preparedGeneration || !publication.isCurrent() || !sessionId ||
+                deps.getSessionId?.(next) !== sessionId || deps.isContextActive?.(next) === false) return;
+            prepareInput();
+            preparedGeneration = generation;
+          } : undefined;
           await deps.onRegistered?.(ctx);
         } catch (error) {
           if (!isCurrentRequest()) {
@@ -4355,6 +4367,7 @@ export function createTelegramBusFollowerRegistrationRuntime<
           registrationAttempt.sessionId !== deps.getSessionId?.(ctx))
       )
         registrationAttempt = undefined;
+      refreshInput?.(ctx);
       activeContext = ctx;
     },
     async setThreadDisplayMode(mode) {
@@ -5343,6 +5356,7 @@ export function createTelegramUnifiedInputRuntime<TContext>(deps: {
   getOwner: () => TelegramUpdateJournalQueueOwnerIdentity;
   signal: () => void;
   getJournal: () => WorkerInputSource["journal"];
+  recordRuntimeEvent?: Parameters<typeof recordTelegramDeadQueueOwnerCleanup>[0];
 }) {
   let active: { binding: ReturnType<typeof createTelegramUnifiedRecipientBinding>;
     assertRegistration: () => void;
@@ -5391,9 +5405,11 @@ export function createTelegramUnifiedInputRuntime<TContext>(deps: {
           if (!queueKind || !deadOwner || deadOwner.handoffId || deadOwner.instanceId === owner.instanceId ||
               group.some(row => row.queueHandoff || row.inputProvenance?.recipientBindingKey !== recipientBindingKey ||
                 row.queueKind !== queueKind || !isDeepStrictEqual(row.queueOwner, deadOwner))) continue;
-          await runTelegramJournalStatePhase(authority.acquire, isCurrent, () => view.recoverQueued({
+          const result = await runTelegramJournalStatePhase(authority.acquire, isCurrent, () => view.recoverQueued({
             receiptId, queueKind, deadOwner, recoveryOwner: owner, sourceUpdateIds: group.map(row => row.updateId),
           }, recipientBindingKey, isCurrent));
+          if (result.status === "recovered")
+            recordTelegramDeadQueueOwnerCleanup(deps.recordRuntimeEvent, receiptId, result.recoveredUpdateIds.length);
         }
         const albums = new Map<string, typeof rows>();
         const packets: (typeof rows)[] = [];

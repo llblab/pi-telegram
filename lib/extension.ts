@@ -1464,6 +1464,7 @@ export default function (
   };
   const unifiedInput: ReturnType<typeof BusFollower.createTelegramUnifiedInputRuntime<Pi.ExtensionContext>> =
     BusFollower.createTelegramUnifiedInputRuntime<Pi.ExtensionContext>({
+    recordRuntimeEvent,
     lock: lockRuntime, stateTransaction: Locks.withTelegramRuntimeStateTransaction,
     getOwner(): Journal.TelegramUpdateJournalQueueOwnerIdentity { return updateWorkerOwnerRuntime.getQueueOwnerIdentity(); },
     signal(): void { followerAdmissionLifecycleRuntime.signal(); },

@@ -11713,7 +11713,7 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
   const result = await runNodeEval(`
     import assert from "node:assert/strict";
     import { mkdtemp, realpath, writeFile, rm } from "node:fs/promises";
-    import { join, dirname } from "node:path";
+    import { join } from "node:path";
     import { tmpdir } from "node:os";
     import { mock } from "node:test";
     let runtimeExtensionContextSequence = 0;
@@ -11729,17 +11729,12 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
     const keepAlive = setInterval(() => {}, 60000), responseGate = Promise.withResolvers(), editorEntered = Promise.withResolvers();
     let waitEntered = 0, waitReturned = 0, issued = 0, completed = 0, stopped = false, shutdown, shutdownError, successorGeneration;
     for (const [name, factory, key] of [["outbound", "createTelegramButtonActionStore", "buttons"],
-      ["lifecycle", "createTelegramSessionContextStore", "session"], ["queue", "createTelegramQueueStore", "queue"],
-      ["journal", "createTelegramUpdateJournalBindingRuntime", "journal"], ["locks", "createTelegramLockedPollingRuntime", "polling"]]) {
+      ["lifecycle", "createTelegramSessionContextStore", "session"], ["queue", "createTelegramQueueStore", "queue"]]) {
       checkpoint("import-" + name);
       const url = new URL(base + name + suffix, import.meta.url), original = await import(url.href);
       checkpoint("mock-" + name);
       mock.module(url.href, { namedExports: { ...original, [factory](...args) {
         const value = original[factory](...args); captured[key] = value;
-        if (key === "journal") {
-          const resolve = value.resolveFollower;
-          value.resolveFollower = (...args) => { const binding = resolve(...args); if (binding) captured.originalBinding ??= binding; return binding; };
-        }
         if (key === "buttons") {
           const wait = value.waitForPublicationIdle; assert.equal(typeof wait, "function");
           value.waitForPublicationIdle = async () => { waitEntered++; await wait(); waitReturned++; };
@@ -11791,14 +11786,9 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
     };
     const { setTestFetch } = await import("./tests/fixtures/shared.ts");
     const restoreTestFetch = setTestFetch(respond);
-    const entries = () => Journal.createTelegramJournalSourceSerialization(() => Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir)))(() => {
-      assert.ok(captured.originalBinding, "Inspection requires a positively observed original Root source");
-      const journalPath = Journal.getTelegramUpdateJournalBindingPath(captured.originalBinding.recoveryKey); assert.ok(journalPath);
-      const family = Journal.inspectTelegramUpdateJournalFamily({ path: journalPath, directory: dirname(journalPath), profile: profile ?? "default",
-        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:awaited-shutdown", botId: 123 }),
-        limits: { maxFiles: 256, maxBytes: 8 * 1024 * 1024, maxEntries: 1000, maxWork: 1000000 } });
-      assert.equal(family.kind, "present"); return family.file.entries;
-    });
+    const readPolling = ${unifiedWorkerReader.toString()};
+    let readOriginal;
+    const entries = () => readOriginal().entries;
     const until = async (predicate, phase = "unknown") => {
       const deadline = performance.now() + 4000;
       while (!predicate()) {
@@ -11818,6 +11808,11 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
       await commands.get("telegram-connect").handler(profile ?? "", ctx);
       checkpoint("first-poll");
       await until(() => !!pollReply, "first-poll"); assert.equal(topics, 1);
+      const statePath = Paths.resolveTelegramStatePath(dir);
+      const journalPath = Locks.withTelegramRuntimeStateTransaction(statePath, () =>
+        Locks.readTelegramLockJournalPath(Locks.readTelegramRuntimeState(statePath).profiles[profile ?? "default"].transport));
+      assert.ok(journalPath, "Pin the original polling source before shutdown or replacement");
+      readOriginal = readPolling(dir, journalPath, Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:awaited-shutdown", botId: 123 }), profile);
       console.log("awaited-teardown-ready " + process.pid);
       await tools.get("telegram_message").execute("old-publication", { chat_id: 77, thread_id: 43, text: 'Original shutdown button<!-- telegram_button {▶️ Original|original input} -->' });
       assert.ok(oldMessageId);
@@ -11859,6 +11854,10 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
         await tools.get("telegram_message").execute("fresh-after-drain", { chat_id: 77, thread_id: 43, text: "Successor transport after old drain" });
       }
       console.log("awaited-teardown-passed " + succession);
+    } catch (error) {
+      console.error("awaited-teardown-failure", error.name, error.stack?.split("\\n").find(line => line.includes("[eval1]")),
+        JSON.stringify({ waitEntered, waitReturned, issued, completed, stopped, activePolls, successorGeneration }));
+      throw error;
     } finally {
       responseGate.resolve(); if (shutdown) await shutdown.catch(() => {});
       try {
@@ -11867,12 +11866,14 @@ test(`Production shutdown awaits native button I/O without retiring a successor 
           assert.ok(!shutdown || captured.session.getGeneration() === successorGeneration, "Never retry an uncertain original shutdown");
           // Invoke the actual current owner; only its existing queue/journal ports may dispose of retained receipts.
           await handlers.get("session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
+          assert.deepEqual(entries(), [], "Successor shutdown settles the exact retained receipt without replay");
+          assert.deepEqual(dispatches, []);
         }
-      } finally {
-        restoreTestFetch();
         assert.equal(captured.session.get(), undefined);
         assert.equal(waitReturned, waitEntered, "Every original and successor publication drain has returned");
         assert.equal(activePolls, 0);
+      } finally {
+        restoreTestFetch();
         clearInterval(keepAlive); await rm(dir, { recursive: true, force: true });
       }
     }
@@ -14298,11 +14299,9 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
     instanceId: "native-dead-queue-parent", getSessionId: () => sessionId,
   })();
   const donorSessionId = "native-donor-session", distinctSessionId = "native-recipient-session";
-  const journalPath = Paths.resolveTelegramSessionJournalPath(donorSessionId, resolveBindingKey(donorSessionId), agentDir, profile);
-  const distinctJournalPath = Paths.resolveTelegramSessionJournalPath(distinctSessionId, resolveBindingKey(distinctSessionId), agentDir, profile);
-  assert.notEqual(journalPath, distinctJournalPath, "Distinct session bindings own distinct recipient journals");
-  assert.notEqual(journalPath, Paths.resolveTelegramSessionPollingJournalPath(donorSessionId, agentDir, profile),
-    "Donor custody lives in its recipient binding journal, not the polling journal");
+  const journalPath = Paths.resolveTelegramSessionPollingJournalPath(donorSessionId, agentDir, profile);
+  const donorKey = resolveBindingKey(donorSessionId);
+  assert.notEqual(donorKey, resolveBindingKey(distinctSessionId));
   const childRun = async (role: "donor" | "distinct" | "successor") => {
     const { readFile } = await import("node:fs/promises"), { existsSync } = await import("node:fs");
     const JournalModel: typeof Journal = await import(artifact === "source" ? "./lib/journal.ts" : "./dist/lib/journal.js");
@@ -14322,9 +14321,10 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
       instanceId: `native-queue-${role}`,
       getSessionId: () => sessionId,
     })();
-    const path = Paths.resolveTelegramSessionJournalPath(sessionId, observedBinding, agentDir, profile);
-    const journal = JournalModel.createTelegramUpdateJournalStore({ path, profileName: profile,
-      botIdentity: JournalModel.createTelegramUpdateJournalBotIdentity({ botToken: "123:native-dead-queue", botId: 123 }) });
+    const LocksModel: typeof Locks = await import(artifact === "source" ? "./lib/locks.ts" : "./dist/lib/locks.js");
+    const statePath = Paths.resolveTelegramStatePath(agentDir);
+    const serialize = JournalModel.createTelegramJournalSourceSerialization(() =>
+      JournalModel.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(agentDir)));
     const updates: unknown[] = [];
     let polls = 0, reply: ((response: Response) => void) | undefined;
     // Install the synthetic loopback bridge before session_start/connect can activate the elected Worker.
@@ -14349,8 +14349,17 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
     const stats = async () => {
       const logPath = Paths.resolveTelegramRuntimeLogPath(agentDir);
       const events = existsSync(logPath) ? (await readFile(logPath, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
-      return { pid: process.pid, polls, dispatches: dispatches.length, notices, journalPath: path,
-        entry: existsSync(path) ? journal.read().entries.find(row => row.updateId === 901) : undefined,
+      const path = LocksModel.withTelegramRuntimeStateTransaction(statePath, () =>
+        LocksModel.readTelegramLockJournalPath(LocksModel.readTelegramRuntimeState(statePath).profiles[profile ?? "default"]?.transport));
+      assert.ok(path);
+      const evidence = serialize(() => JournalModel.readTelegramUpdateJournalSource({
+        ...JournalModel.telegramJournalSourceAccess(path), path, profile: profile ?? "default",
+        version: JournalModel.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+        botIdentity: JournalModel.createTelegramUpdateJournalBotIdentity({ botToken: "123:native-dead-queue", botId: 123 }),
+      }));
+      assert.equal(evidence.kind, "present");
+      return { pid: process.pid, polls, dispatches: dispatches.length, notices, journalPath: path, observedBinding,
+        entry: evidence.file.entries.find(row => row.updateId === 901),
         cleanup: events.filter(event => event.kind === "event" && event.details?.phase === "dead-queue-owner-cleanup"),
         resets: events.filter(event => event.kind === "event" && event.details?.phase === "state-reset") };
     };
@@ -14379,7 +14388,7 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
     });
     process.send?.({ id: 0, result: { pid: process.pid } });
   };
-  type Stats = { pid: number; polls: number; dispatches: number; notices: string[]; journalPath: string; entry?: Journal.TelegramUpdateJournalEntry;
+  type Stats = { pid: number; polls: number; dispatches: number; notices: string[]; journalPath: string; observedBinding: string; entry?: Journal.TelegramUpdateJournalEntry;
     cleanup: Array<{ category: string; message: string; at: number; profile: string; details: { phase: string; receiptId: string; removedUpdateCount: number } }>;
     resets: unknown[] };
   const launch = (role: "donor" | "distinct" | "successor") => launchProductionRootFixture<Stats>(`native-queue-${role}`, `
@@ -14399,7 +14408,9 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
     let original: Stats | undefined;
     await waitForAsyncCondition(async () => { original = await donor.request("stats"); return original.entry?.state === "queued"; }, 5000);
     const entry = original!.entry!;
-    assert.equal(original!.journalPath, journalPath, "Donor custody is observed on its exact recipient binding journal");
+    assert.equal(original!.journalPath, journalPath);
+    assert.equal(original!.observedBinding, donorKey);
+    assert.equal(entry.inputProvenance?.recipientBindingKey, donorKey);
     assert.ok(entry.queueOwner && entry.queueReceiptId);
     assert.equal(entry.queueOwner.processId, donor.pid);
     assert.equal(original!.dispatches, 0);
@@ -14408,42 +14419,46 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
     assert.equal(ProcessIdentity.isProcessAlive(entry.queueOwner.processId), true);
     const identity = { instanceId: "native-recovery-observer", processId: process.pid,
       processBirthId: ProcessIdentity.getTelegramProcessBirthIdentity(process.pid, "native-recovery-observer") };
-    const journal = Journal.createTelegramUpdateJournalStore({ path: journalPath, profileName: profile, queueRuntimeIdentity: identity,
-      botIdentity: Journal.createTelegramUpdateJournalBotIdentity(bot) });
-    const protectedResult = journal.recoverDeadQueueOwner({ queueKind: "prompt", receiptId: entry.queueReceiptId,
-      sourceUpdateIds: [901], deadOwner: entry.queueOwner, recoveryOwner: { ...identity, sessionGeneration: 1 } });
+    const journal = Journal.createTelegramUnifiedInputJournalView({ path: journalPath, profileName: profile, queueRuntimeIdentity: identity,
+      version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, sourceAccess: Journal.telegramJournalSourceAccess(journalPath),
+      withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() =>
+        Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(agentDir))),
+      withWriterAdmission: operation => operation(), botIdentity: Journal.createTelegramUpdateJournalBotIdentity(bot) });
+    const protectedResult = journal.recoverQueued({ queueKind: "prompt", receiptId: entry.queueReceiptId,
+      sourceUpdateIds: [901], deadOwner: entry.queueOwner, recoveryOwner: { ...identity, sessionGeneration: 1 } }, donorKey, () => true);
     assert.ok(protectedResult.status === "owner-alive" || protectedResult.status === "owner-unverifiable",
       "A live or unverifiable process retains the exact receipt even after transport release");
     t.diagnostic(`Native owner protection: ${protectedResult.status}`);
-    assert.deepEqual(journal.read().entries, [entry]);
+    assert.deepEqual(journal.readSnapshot().entries, [entry]);
     assert.equal(detached.cleanup.length, 0);
     await donor.request("exit-host"); await donor.waitForExit();
     assert.equal(ProcessIdentity.getTelegramProcessLiveness(entry.queueOwner), "dead",
       "Natural native close and fresh PID/birth proof, not elapsed time, precede replacement recovery");
-    assert.deepEqual(journal.read().entries, [entry], "Host exit alone cannot settle the original source");
-    const donorEvidence = journal.read();
+    assert.deepEqual(journal.readSnapshot().entries, [entry], "Host exit alone cannot settle the original source");
+    const donorEvidence = journal.readSnapshot();
     const distinct = launch("distinct"); roots.push(distinct);
     assert.equal((await distinct.ready).pid, distinct.pid);
     assert.notEqual(distinct.pid, donor.pid);
     const isolated = await distinct.request("connect");
     assert.ok(isolated.polls >= 1, "Distinct-session polling starts independently of donor receipt disposition");
-    assert.equal(isolated.journalPath, distinctJournalPath, "Distinct session observes its own recipient binding journal");
-    assert.notEqual(isolated.journalPath, journalPath);
-    assert.equal(isolated.entry, undefined);
+    assert.equal(isolated.journalPath, journalPath);
+    assert.equal(isolated.observedBinding, resolveBindingKey(distinctSessionId));
+    assert.deepEqual(isolated.entry, entry, "The same polling file exposes evidence, not execution or cleanup authority");
     assert.equal(isolated.dispatches, 0);
     assert.equal(isolated.cleanup.length, 0, "A distinct session binding cannot clean the dead donor receipt");
     assert.equal(isolated.resets.length, 0, "Distinct startup cannot reset the donor journal");
-    assert.deepEqual(journal.read(), donorEvidence,
+    assert.deepEqual(journal.readSnapshot(), donorEvidence,
       "Distinct binding neither replays, discards nor repairs exact grouped donor evidence");
     await distinct.stop();
     assert.equal(distinct.diagnostics().closed, true);
-    assert.deepEqual(journal.read(), donorEvidence, "Joined distinct teardown leaves donor custody unchanged");
+    assert.deepEqual(journal.readSnapshot(), donorEvidence, "Joined distinct teardown leaves donor custody unchanged");
     const recipient = launch("successor"); roots.push(recipient);
     assert.equal((await recipient.ready).pid, recipient.pid);
     assert.notEqual(recipient.pid, donor.pid);
     assert.notEqual(recipient.pid, distinct.pid);
     const recovered = await recipient.request("connect");
-    assert.equal(recovered.journalPath, journalPath, "Same session/cwd/binding selects the donor recipient journal");
+    assert.equal(recovered.journalPath, journalPath);
+    assert.equal(recovered.observedBinding, donorKey);
     assert.ok(recovered.polls >= 1, "Replacement polling starts independently of receipt disposition");
     assert.equal(recovered.entry, undefined);
     assert.equal(recovered.dispatches, 0);
@@ -14456,7 +14471,7 @@ test(`Production dead queue-owner cleanup retains native process and receipt pro
     const debug = await recipient.request("debug");
     assert.ok(debug.notices.some(line => line.includes(new Date(event.at).toISOString()) && line.includes(event.message) && line.includes(entry.queueReceiptId!)));
     assert.equal(debug.resets.length, 0, "Dead queued-owner cleanup is not damaged-envelope reset");
-    assert.deepEqual(journal.read().entries, []);
+    assert.deepEqual(journal.readSnapshot().entries, []);
     const reconnected = await recipient.request("connect");
     assert.deepEqual(reconnected.cleanup, recovered.cleanup, "Healthy reconnect cannot renew the old recovery event");
     assert.equal(reconnected.dispatches, 0, "Terminal dead-owner cleanup never replays the accepted prompt");

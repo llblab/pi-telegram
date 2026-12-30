@@ -6552,10 +6552,16 @@ export function createTelegramUnifiedInputJournalView(options) {
         const ids = new Set();
         for (const receipt of input.receipts) {
             const expected = validateQueuedReceiptObservation(receipt, path);
-            if (!isTelegramUpdateJournalQueueOwnerProcess(expected, owner) || expected.sessionGeneration !== owner.sessionGeneration)
+            // Only a current bound scheduler can reconstruct its own earlier ordinary receipts.
+            // The persisted acquisition (including its original generation) must still match in full.
+            const recipient = input.recipientBindingKey;
+            if (!isTelegramUpdateJournalQueueOwnerProcess(expected, owner) ||
+                (recipient === undefined ? expected.sessionGeneration !== owner.sessionGeneration :
+                    !recipient || expected.handoffId !== undefined || expected.sessionGeneration > owner.sessionGeneration))
                 return { kind: "refused", reason: "conflict" };
             const entries = matchJournalQueuedGroup(authority.entries, receipt);
-            if (!entries || entries.some(row => !row.inputProvenance || row.preApprovalExcluded !== false || ids.has(row.updateId)))
+            if (!entries || entries.some(row => !row.inputProvenance || row.preApprovalExcluded !== false || ids.has(row.updateId) ||
+                (recipient !== undefined && row.inputProvenance.recipientBindingKey !== recipient)))
                 return { kind: "refused", reason: "conflict" };
             for (const row of entries)
                 ids.add(row.updateId);
@@ -6763,7 +6769,7 @@ export function createTelegramUnifiedInputJournalView(options) {
             // Dispatch repeats the whole-receipt check under the removal lock. No transport lease is required.
             if (input.journalBindingKey !== bindingKey)
                 return { kind: "refused", reason: "conflict" };
-            return settleQueuedGroup({ ...input, receipts: [input.receipt] });
+            return settleQueuedGroup({ operation: input.operation, owner: input.owner, isCurrent: input.isCurrent, receipts: [input.receipt] });
         },
         reconcileForwarding(input) {
             // An ACK never authorizes removal. Only the exact still-unowned attempt can receive a retry.

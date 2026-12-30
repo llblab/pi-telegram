@@ -3376,8 +3376,8 @@ test("Follower readiness captures session identity across preparation and reused
       getFollowerBusSocketPath: () => followerSocketPath, createRequestId: () => `ready:${++sequence}`,
       getProfileKey: () => "manual:session-ready", getSessionId: () => sessionId,
       getSessionGeneration: () => sessionGeneration, isContextActive: current => current === ctx,
+      captureInputPreparation: () => () => source.prepare(),
       async onRegistered() {
-        source.prepare();
         if (pausePreparation) { entered.resolve(); await released.promise; }
       },
     },

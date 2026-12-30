@@ -1232,6 +1232,17 @@ test("Unified 0.75.0 view fences begin, queue and exact whole-receipt settlement
         { kind: "refused", reason: "conflict" });
     }
     assert.deepEqual(await fingerprint(), beforeSettlement);
+    const successor = { owner: { ...owner, sessionGeneration: 2 }, recipientBindingKey: binding,
+      receipts: [receipt], isCurrent: () => current };
+    assert.deepEqual(view.settleQueuedGroup({ ...successor, operation: "verify" }), { kind: "ready" });
+    for (const invalid of [
+      { recipientBindingKey: "different-recipient" },
+      { owner: { ...successor.owner, processBirthId: "another-process" } },
+      { receipts: [{ ...receipt, queueOwner: { ...receipt.queueOwner, sessionGeneration: 2 } }] },
+    ]) assert.equal(view.settleQueuedGroup({ ...successor, operation: "complete", ...invalid }).kind, "refused");
+    assert.throws(() => view.settleQueuedGroup({ ...successor, operation: "complete", isCurrent: () => false }),
+      error => isJournalError(error, "conflict"));
+    assert.deepEqual(await fingerprint(), beforeSettlement);
     const complete = () => view.settleQueuedInput({ ...request, operation: "complete" });
     flipBoundary = true;
     assert.throws(complete, error => isJournalError(error, "conflict"));

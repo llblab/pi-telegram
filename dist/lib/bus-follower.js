@@ -10,7 +10,7 @@ import { getTelegramAttachmentControlId, getTelegramTextInputControlId } from ".
 import { basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { bindTelegramForwardedAlbum, bindTelegramReroutedFile, TELEGRAM_REROUTED_FILE_FIELD } from "./media.js";
-import { acceptTelegramHandoffForSettlement, bindTelegramFollowerStartSource, createTelegramUnifiedRecipientBinding, getTelegramQueueHandoffDonorOwner, isTelegramFollowerStartCarrier } from "./updates.js";
+import { acceptTelegramHandoffForSettlement, bindTelegramFollowerStartSource, createTelegramUnifiedRecipientBinding, getTelegramQueueHandoffDonorOwner, isTelegramFollowerStartCarrier, recordTelegramDeadQueueOwnerCleanup } from "./updates.js";
 import { classifyTelegramBusTransportError, getTelegramBusTransportRetryPolicy, TELEGRAM_BUS_REGISTRATION_RETRY, TelegramBusConnectionReadinessExpiredError, } from "./bus-transport.js";
 import { createTelegramBusFollowerDeliveryIdentity, getTelegramBusAlbumSourceIds, createTelegramBusForeignOwnedUpdateForwarder, createTelegramBusLocalServer, createTelegramBusRequestIdFactory, createUnauthorizedBusAck, rejectTelegramBusRequest, getTelegramBusProtocolCompatibility, getTelegramBusRegistrationCompatibility, getTelegramBusSocketPath, hasTelegramBusCapability, parseTelegramBusQueueTarget, telegramQueueRecipientProof, telegramQueueAckProof, TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET, TELEGRAM_BUS_CAPABILITY_QUEUE_ACK, TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF, hasTelegramBusSteerQueueHandoffCapability, hasTelegramBusLiveConnectionEvictionCapability, supportsTelegramBusLiveConnectionEviction, isTelegramBusEnvelopeAuthorized, parseTelegramBusEnvelope, resolveTelegramBusSocketPath, sendTelegramBusLocalEnvelope, getTelegramBusDisplayModeCapability, isTelegramBusGuardedCall, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_APPLY, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SAVE, TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_SETTLE, TELEGRAM_BUS_CAPABILITY_PRE_DISPATCH_REBIND_EXECUTION, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_ARTIFACT_DOCUMENT, TELEGRAM_BUS_CAPABILITY_CHANNEL_AUTHORING, TELEGRAM_BUS_CAPABILITY_SESSION_REPLACEMENT_INTENT, TELEGRAM_BUS_CAPABILITY_WORKSPACE_THREAD_RENAME, TELEGRAM_BUS_HELD_COMMAND_CAPABILITIES, getTelegramBusHeldCommandCapabilities, TELEGRAM_BUS_LIVE_REBIND_CAPABILITIES, TelegramBusLocalAuthorityError, TelegramBusArtifactIpcError, TELEGRAM_BUS_FOLLOWER_API_NOT_ALLOWED_MESSAGE, } from "./bus.js";
 import { parseTelegramUpdateJournalQueueOwner, TelegramUpdateJournalError, createTelegramUnifiedInputJournalView, TELEGRAM_FOLLOWER_ALBUM_FIELD, telegramJournalSourceAccess, runTelegramJournalStatePhase, } from "./journal.js";
@@ -2511,6 +2511,7 @@ export function createTelegramBusFollowerRegistrationRuntime(deps) {
     let activeLeaderSocketPath;
     let activeAuthSecret;
     let activeRegistrationGeneration;
+    let refreshInput;
     let registrationAttempt;
     let activeContext;
     let lastKnownTarget;
@@ -2531,6 +2532,7 @@ export function createTelegramBusFollowerRegistrationRuntime(deps) {
     };
     const stop = () => {
         registrationAttempt = undefined;
+        refreshInput = undefined;
         stopHeartbeat();
         activeAuthSecret = undefined;
         activeRegistrationGeneration = undefined;
@@ -3081,6 +3083,17 @@ export function createTelegramBusFollowerRegistrationRuntime(deps) {
                 }
                 try {
                     prepareInput?.();
+                    // Same-session refresh keeps the ACK, not the old generation's journal ports.
+                    const publication = deps.registrationState?.capturePublicationRegistration?.();
+                    let preparedGeneration = sessionGeneration;
+                    refreshInput = prepareInput && publication ? (next) => {
+                        const generation = deps.getSessionGeneration?.();
+                        if (generation === preparedGeneration || !publication.isCurrent() || !sessionId ||
+                            deps.getSessionId?.(next) !== sessionId || deps.isContextActive?.(next) === false)
+                            return;
+                        prepareInput();
+                        preparedGeneration = generation;
+                    } : undefined;
                     await deps.onRegistered?.(ctx);
                 }
                 catch (error) {
@@ -3118,6 +3131,7 @@ export function createTelegramBusFollowerRegistrationRuntime(deps) {
                     deps.getSessionGeneration?.() ||
                     registrationAttempt.sessionId !== deps.getSessionId?.(ctx)))
                 registrationAttempt = undefined;
+            refreshInput?.(ctx);
             activeContext = ctx;
         },
         async setThreadDisplayMode(mode) {
@@ -3838,9 +3852,11 @@ export function createTelegramUnifiedInputRuntime(deps) {
                             group.some(row => row.queueHandoff || row.inputProvenance?.recipientBindingKey !== recipientBindingKey ||
                                 row.queueKind !== queueKind || !isDeepStrictEqual(row.queueOwner, deadOwner)))
                             continue;
-                        await runTelegramJournalStatePhase(authority.acquire, isCurrent, () => view.recoverQueued({
+                        const result = await runTelegramJournalStatePhase(authority.acquire, isCurrent, () => view.recoverQueued({
                             receiptId, queueKind, deadOwner, recoveryOwner: owner, sourceUpdateIds: group.map(row => row.updateId),
                         }, recipientBindingKey, isCurrent));
+                        if (result.status === "recovered")
+                            recordTelegramDeadQueueOwnerCleanup(deps.recordRuntimeEvent, receiptId, result.recoveredUpdateIds.length);
                     }
                     const albums = new Map();
                     const packets = [];

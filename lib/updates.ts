@@ -8366,7 +8366,7 @@ export function createTelegramUnifiedRecipientBinding(input: {
         for (const row of snapshot.entries) {
           // A transferred receipt belongs exclusively to its accepted session handle.
           if (row.state === "queued" && row.inputProvenance?.recipientBindingKey === recipientBindingKey && row.queueOwner && !row.queueOwner.handoffId &&
-              isTelegramUpdateJournalQueueOwnerProcess(row.queueOwner, owner) && row.queueOwner.sessionGeneration === owner.sessionGeneration) {
+              isTelegramUpdateJournalQueueOwnerProcess(row.queueOwner, owner) && row.queueOwner.sessionGeneration <= owner.sessionGeneration) {
             entries.push({ ...row, update: row.inputProvenance.executionUpdate ?? row.update });
             continue;
           }
@@ -8400,9 +8400,11 @@ export function createTelegramUnifiedRecipientBinding(input: {
           duplicateUpdateIds: result.kind === "duplicate" ? receipt.sourceUpdateIds : [] };
       },
       isQueueReceiptCurrent(receipt, queueOwner) {
-        return receipt.journalBindingKey === recoveryKey && view.settleQueuedInput({ operation: "verify", owner,
-          journalBindingKey: recoveryKey, receipt: { queueKind: receipt.queueKind, receiptId: receipt.receiptId,
-            sourceUpdateIds: receipt.sourceUpdateIds, queueOwner }, isCurrent }).kind === "ready";
+        if (receipt.journalBindingKey !== recoveryKey) return false;
+        const exact = { queueKind: receipt.queueKind, receiptId: receipt.receiptId, sourceUpdateIds: receipt.sourceUpdateIds, queueOwner };
+        if (queueOwner.handoffId) return view.settleQueuedInput({ operation: "verify", owner,
+          journalBindingKey: recoveryKey, receipt: exact, isCurrent }).kind === "ready";
+        return view.settleQueuedGroup({ operation: "verify", owner, recipientBindingKey, receipts: [exact], isCurrent }).kind === "ready";
       },
       completeQueued(receipts) {
         // The scheduler carries the source key alongside each receipt. It is not a persisted receipt field.
@@ -8412,7 +8414,7 @@ export function createTelegramUnifiedRecipientBinding(input: {
           const { queueKind, receiptId, sourceUpdateIds, queueOwner } = receipt;
           return { queueKind, receiptId, sourceUpdateIds, queueOwner };
         });
-        const result = view.settleQueuedGroup({ operation: "complete", owner, receipts: exact, isCurrent });
+        const result = view.settleQueuedGroup({ operation: "complete", owner, recipientBindingKey, receipts: exact, isCurrent });
         if (result.kind !== "completed") throw new Error("Telegram queue completion refused.");
         return result;
       },
@@ -9396,6 +9398,26 @@ export function captureTelegramUpdateAdmissionAppend(deps: {
   };
 }
 
+export function recordTelegramDeadQueueOwnerCleanup(
+  record: TelegramUpdateAdmissionLifecycleRuntimeDeps<unknown>["recordRuntimeEvent"],
+  receiptId: string,
+  removedUpdateCount: number,
+): void {
+  try {
+    record?.(
+      "inbound-worker",
+      "Discarded session-owned queue authority from a confirmed-dead process.",
+      {
+        phase: "dead-queue-owner-cleanup",
+        receiptId,
+        removedUpdateCount,
+      },
+    );
+  } catch {
+    // Diagnostics cannot revoke the committed recovery.
+  }
+}
+
 export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
   deps: TelegramUpdateAdmissionLifecycleRuntimeDeps<TContext>,
 ): TelegramUpdateAdmissionLifecycleRuntime<TContext> {
@@ -9584,19 +9606,7 @@ export function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(
               ? "alive"
               : "unverifiable";
         if (result.status !== "recovered") continue;
-        try {
-          deps.recordRuntimeEvent?.(
-            "inbound-worker",
-            "Discarded session-owned queue authority from a confirmed-dead process.",
-            {
-              phase: "dead-queue-owner-cleanup",
-              receiptId,
-              removedUpdateCount: result.recoveredUpdateIds.length,
-            },
-          );
-        } catch {
-          // Diagnostics cannot revoke the committed recovery.
-        }
+        recordTelegramDeadQueueOwnerCleanup(deps.recordRuntimeEvent, receiptId, result.recoveredUpdateIds.length);
       }
     }
     worker.start(ctx);

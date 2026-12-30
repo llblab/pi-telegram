@@ -1225,6 +1225,7 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
         }, telegramJournalReferenceRegistry);
     };
     const unifiedInput = BusFollower.createTelegramUnifiedInputRuntime({
+        recordRuntimeEvent,
         lock: lockRuntime, stateTransaction: Locks.withTelegramRuntimeStateTransaction,
         getOwner() { return updateWorkerOwnerRuntime.getQueueOwnerIdentity(); },
         signal() { followerAdmissionLifecycleRuntime.signal(); },

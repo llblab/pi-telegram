@@ -1322,6 +1322,7 @@ export declare function captureTelegramUpdateAdmissionAppend(deps: {
     assertBootstrap(cursor: number | undefined): void;
     bootstrap: (cursor: number | undefined) => Promise<void>;
 };
+export declare function recordTelegramDeadQueueOwnerCleanup(record: TelegramUpdateAdmissionLifecycleRuntimeDeps<unknown>["recordRuntimeEvent"], receiptId: string, removedUpdateCount: number): void;
 export declare function createTelegramUpdateAdmissionLifecycleRuntime<TContext>(deps: TelegramUpdateAdmissionLifecycleRuntimeDeps<TContext>): TelegramUpdateAdmissionLifecycleRuntime<TContext>;
 export interface TelegramUpdateAdmissionLifecycleAssembly<TContext> {
     leader: TelegramUpdateAdmissionLifecycleRuntime<TContext>;

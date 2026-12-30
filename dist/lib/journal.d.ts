@@ -1297,6 +1297,7 @@ export interface TelegramUnifiedInputJournalView {
     }): QueuedInputDisposition;
     settleQueuedGroup(input: {
         receipts: readonly TelegramUpdateJournalQueuedCompletion[];
+        recipientBindingKey?: string;
         owner: TelegramUpdateJournalQueueOwnerIdentity;
         operation: "verify" | "complete";
         isCurrent: () => boolean;
