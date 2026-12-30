@@ -6614,7 +6614,7 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
   const workerProbePath = join(dir, "forward-worker-delete-probe.json");
   const workerIssuePath = join(dir, "forward-worker-before-issue.json");
   const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
-  const pollingJournal = Journal.createTelegramUpdateJournalStore({ path: pollingPath, botIdentity });
+  const pollingJournal = { read: unifiedWorkerReader(dir, pollingPath, botIdentity) };
   const serialize = Journal.createTelegramJournalSourceSerialization(() => guard);
   const recipientPath = Paths.resolveTelegramSessionJournalPath(sessionId, "manual:recipient", dir);
   // This fixture has no registered follower. Keep its distinct synthetic recipient family
@@ -6637,9 +6637,25 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
     sessionGeneration: 1,
     processBirthId: ProcessIdentity.getTelegramProcessBirthIdentity(process.pid, "forward-recipient"),
   };
-  const frame = () => Threads.parseTelegramWorkspaceStateSection(
+  // Cleanup publishes the retired frame concurrently with the native delete response.
+  const readFrame = () => Threads.parseTelegramWorkspaceStateSection(
     Locks.readTelegramRuntimeState(statePath).profiles.default?.workspace, "default",
   )?.workspaceRestore?.temporaryThreads?.find(entry => entry.target?.threadId === 42);
+  const frame = () => Locks.withTelegramRuntimeStateTransaction(statePath, readFrame);
+  let busyObservations = 0;
+  const observeFrame = (matches: (tab: ReturnType<typeof readFrame>) => boolean) => {
+    let entered = false;
+    try {
+      return Locks.withTelegramRuntimeStateTransaction(statePath, () => {
+        entered = true;
+        return matches(readFrame());
+      }, { attempts: 1 });
+    } catch (error) {
+      // A busy writer proves neither presence nor retirement. Keep the original wait deadline.
+      if (!entered && error instanceof Locks.TelegramFileTransactionBusyError) { busyObservations++; return false; }
+      throw error;
+    }
+  };
   const runtimeLogEvents = () => fs.existsSync(logPath)
     ? fs.readFileSync(logPath, "utf8").split("\n").flatMap(line => {
       if (!line) return [];
@@ -6647,7 +6663,7 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
     }) : [];
   const temporaryCleanupDeferred = () => runtimeLogEvents().find(event =>
     event.details?.phase === "temporary-thread-cleanup" && event.details.threadId === 42 &&
-    event.details.requestIssued === false);
+    event.details.requestIssued === false && event.details.guard === "journal");
   const rejectedDelete = () => runtimeLogEvents().find(event =>
     event.details?.phase === "temporary-thread-cleanup" && event.details.outcome === "commit-unknown" &&
     event.message.includes("deleteForumTopic"));
@@ -6672,16 +6688,21 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
     import assert from "node:assert/strict";
     import { withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError } from "./lib/locks.ts";
     import { createTelegramJournalSourceSerialization } from "./lib/journal.ts";
-    import { createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalStore } from "./lib/journal.ts";
+    import { createTelegramUpdateJournalBotIdentity, createTelegramUnifiedInputJournalView, telegramJournalSourceAccess, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION } from "./lib/journal.ts";
     const path = ${JSON.stringify(pollingPath)};
     const guard = ${JSON.stringify(guard)};
-    const journal = createTelegramUpdateJournalStore({ path, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: ${JSON.stringify(botToken)}, botId: 123 }) });
+    import { pollingDigest } from "./lib/polling.ts";
+    const journal = createTelegramUnifiedInputJournalView({ path, version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+      sourceAccess: telegramJournalSourceAccess(path), withSourceSerialization: createTelegramJournalSourceSerialization(() => guard),
+      withWriterAdmission: operation => operation(), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: ${JSON.stringify(botToken)}, botId: 123 }) });
     const append = () => {
-      const before = journal.read();
+      const before = journal.readSnapshot();
       assert.equal(before.acceptedThroughUpdateId, 102, "Writer must address the live polling journal");
-      const result = journal.appendBatch([{ update_id: 900, message: { message_id: 900, message_thread_id: 71, chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: "unrelated admitted input" } }], 900);
+      const updates = [{ update_id: 900, message: { message_id: 900, message_thread_id: 71, chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, text: "unrelated admitted input" } }];
+      const result = journal.appendPollingBatch({ updates, expectedCursor: 102, cursor: 900,
+        evidence: updates.map(pollingDigest), isCurrent: () => true, withPairingAdmission: commit => commit(false) });
       assert.deepEqual(result.addedUpdateIds, [900]);
-      assert.ok(journal.read().entries.some(entry => entry.updateId === 900));
+      assert.ok(journal.readSnapshot().entries.some(entry => entry.updateId === 900));
     };
   `;
   const probeScript = scenario === "serialization"
@@ -6867,10 +6888,9 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
       }
       const waitCondition = () => {
         if (scenario === "lost-delete-ack")
-          return deletes === 1 && frame()?.cleanupIssued === true && rejectedDelete() !== undefined;
-        const retained = frame();
-        return !!retained && Threads.isTelegramTemporaryThreadFullyResolved(retained) &&
-          retained.cleanupIssued !== true && temporaryCleanupDeferred() !== undefined;
+          return deletes === 1 && rejectedDelete() !== undefined && observeFrame(tab => tab?.cleanupIssued === true);
+        return temporaryCleanupDeferred() !== undefined && observeFrame(tab => !!tab &&
+          Threads.isTelegramTemporaryThreadFullyResolved(tab) && tab.cleanupIssued !== true);
       };
       await waitForCondition(waitCondition, 5000)
         .catch(async cause => {
@@ -6916,7 +6936,7 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
         assert.deepEqual(recipient.read().entries, []);
         await handlers.get("agent_end")?.({ messages: [] }, ctx);
         await handlers.get("agent_settled")?.({ aborted: false }, ctx);
-        await waitForCondition(() => deletes > 0 && !frame(), 5000).catch(cause => {
+        await waitForCondition(() => deletes > 0 && observeFrame(tab => !tab), 5000).catch(cause => {
           const sample = <T>(read: () => T) => {
             try { return read(); }
             catch (error) { return { readError: error instanceof Error ? error.message.slice(0, 200) : "Unknown read error" }; }
@@ -6938,7 +6958,8 @@ test(`Production Forward ${scenario === "serialization" ? "holds ownership and j
                 requestIssued: event.details?.requestIssued, outcome: event.details?.outcome }] : [];
           }).slice(-8));
           throw new Error(`A proved unsent request must allow the first delete after fresh clearance: ${JSON.stringify({
-            scenario, family, dispatches, forwards, deletes,
+            scenario, family, dispatches, forwards, deletes, busyObservations,
+            observation: cause instanceof Error ? cause.constructor.name : "unknown",
             tab: retained ? { phase: retained.phase, resolved: Threads.isTelegramTemporaryThreadFullyResolved(retained),
               cleanupIssued: retained.cleanupIssued === true } : { phase: "absent" },
             recipientEntries: sample(() => recipient?.read().entries.length ?? 0),
@@ -7434,7 +7455,6 @@ test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-c
       botId: 123,
       botUsername: "test_bot",
       allowedUserId: 77,
-      lastUpdateId: 0,
       threads: { automaticCleanup: true },
     });
     await writeRuntimeTelegramLocks({});
@@ -7460,6 +7480,12 @@ test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-c
         },
       },
     ]);
+    // Keep the historical flat input inert beside a named cursor that covers it.
+    const electedPath = Paths.resolveTelegramSessionPollingJournalPath("prior-leader", runtimeAgentPath);
+    await mkdir(dirname(electedPath), { recursive: true });
+    Journal.createTelegramUpdateJournalStore({ path: electedPath,
+      botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:abc", botId: 123 }) }).appendBatch([], 1);
+    await writeRuntimeTelegramLocks({ default: { journalPath: electedPath } });
     (await getRuntimeTelegramExtension())(pi);
     const ctx = createRuntimeExtensionContext({ cwd: "/repo/graceful-leader" });
     await handlers.get("session_start")?.({}, ctx);
@@ -7467,7 +7493,9 @@ test("v0.27.12 artifacts and graceful tab cleanup preserve same-directory auto-c
     await waitForCondition(
       () => methods.some((entry) => entry.method === "createForumTopic"),
       10_000,
-    );
+    ).catch(cause => {
+      throw new Error(`Legacy startup stopped after ${methods.map(entry => entry.method).join(", ")}: ${JSON.stringify(workerFailurePhases(runtimeAgentPath))}`, { cause });
+    });
     assert.deepEqual(
       journal.read().entries.map((entry) => entry.updateId),
       [1],
