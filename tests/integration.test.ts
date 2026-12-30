@@ -17811,11 +17811,25 @@ test(`Packaged Worker checks polling custody before Workspace publication (${mod
     const before = snapshot();
     (await import(new URL("../dist/pi-telegram/index.js", import.meta.url).href)).default(pi);
     await handlers.get("session_start")!({}, ctx);
+    for (const detail of ["", "full", "--debug"]) {
+      const count = notices.length;
+      await commands.get("telegram-status")!.handler(detail, ctx);
+      assert.equal(notices.length, count + 1);
+      const report = notices.at(-1)!;
+      if (detail) assert.match(report, image === "converted" ? /last_update_id: 103\b/ : /last_update_id: null\b/);
+      else assert.doesNotMatch(report, /last_update_id/);
+    }
+    assert.deepEqual(methods, []);
+    assert.deepEqual(snapshot(), before);
     await commands.get("telegram-connect")!.handler("", ctx);
-    if (image === "converted" || image === "drained") {
+    if (image === "converted" || image === "drained" || image === "occupied") {
       await waitForRuntimeState(t, "compatible polling source", () => offsets.length > 0);
-      assert.deepEqual(offsets, [104]);
-      assert.equal(JSON.parse(await readFile(path, "utf8")).version, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+      assert.deepEqual(offsets, [image === "occupied" ? 105 : 104]);
+      const converted = JSON.parse(await readFile(path, "utf8"));
+      assert.equal(converted.version, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+      assert.deepEqual(converted.entries, []);
+      const log = await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8");
+      assert.equal(log.includes('"phase":"worker-journal-pending-reset"'), image === "occupied");
       assert.ok(readWorkerState(dir).profiles.default?.workspace);
     } else {
       assert.ok(notices.some(value => value.includes("connection failed")));

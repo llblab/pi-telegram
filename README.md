@@ -276,7 +276,7 @@ Direct sends outside the default destination require an enabled group, a registe
 
 ### Threaded Mode And Multi-Instance Bus
 
-Before upgrading, finish all outstanding Telegram work on the original version. If you cannot, defer the upgrade. Stop every Pi instance sharing the agent directory and update them together. The first connection converts eligible drained journals. [After conversion, do not downgrade](./docs/architecture.md#unified-worker-input-cutover), even to check status.
+Before upgrading, finish all outstanding Telegram work on the original version. If you cannot, defer the upgrade. Stop every Pi instance sharing the agent directory and update them together. The first connection automatically discards unclaimed pending messages in the old polling journal and keeps the polling position. Resend anything still needed. Queued work and unresolved transfers block conversion. [After conversion, do not downgrade](./docs/architecture.md#unified-worker-input-cutover), even to check status.
 
 In both modes, one running Pi hosts a Worker that polls Telegram and makes Bot API calls for the bot. Each Pi keeps its own queue, tools and replies. If the hosting Pi is busy, the Worker can still receive messages and serve other sessions. It stops with the host process; there is no separate service.
 

@@ -532,7 +532,36 @@ test("Unified 0.75.0 candidate codec reads combined snapshot/segments while acti
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("Unified polling startup preserves the predecessor window, refuses occupied families and fences bootstrap", async () => {
+test("Elected v1 cutover drops only plain pending input at the final rename and preserves the polling window", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    const store = createStore(path);
+    const updates = Array.from({ length: 10 }, (_, i) => ({ update_id: i + 1 }));
+    store.appendBatch(updates.slice(0, 8), 8);
+    const window = [9, 10].map(updateId => ({ updateId, sourceSha256: "a".repeat(64) }));
+    store.appendBatch(updates.slice(8), 10, undefined, window);
+    const before = store.read(), counts: number[] = [];
+    let writes = 0, current = true;
+    const prepare = () => prepareTelegramUnifiedPollingSource({
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 30, maxWork: 100 } },
+      withSourceSerialization, withWriterAdmission: operation => operation(),
+      onRecovery(event) { counts.push(event.discardedPendingCount!); },
+      onPublicationBoundary(phase) { if (phase === "after-write-before-rename" && ++writes === 2) current = false; },
+    }, () => current);
+    assert.throws(prepare, { code: "conflict" });
+    assert.deepEqual(store.read(), before);
+    assert.deepEqual(counts, []);
+    current = true;
+    const next = prepare().readSnapshot();
+    assert.deepEqual([next.entries, next.acceptedThroughUpdateId, next.pollingBatch], [[], 10, window]);
+    assert.deepEqual(prepare().readSnapshot(), next);
+    assert.deepEqual(counts, [10]);
+  });
+});
+
+test("Unified polling startup preserves the predecessor window, refuses queue custody and fences bootstrap", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
     await mkdir(join(dir, "runtime"), { recursive: true });
     const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
@@ -546,8 +575,6 @@ test("Unified polling startup preserves the predecessor window, refuses occupied
     const store = createStore(path);
     store.appendBatch([{ update_id: 10 }], 10);
     const occupied = await readFile(path);
-    assert.throws(prepare, { code: "conflict" });
-    assert.deepEqual(await readFile(path), occupied);
     const group = { queueKind: "prompt" as const, receiptId: "predecessor", sourceUpdateIds: [10] };
     const queueOwner = store.markQueued({ ...group, owner: queueOwnerIdentity }).queueOwner!;
     const handoff = { ...group, handoffToken: createTelegramUpdateQueueHandoffToken(), expectedOwner: queueOwner,
@@ -562,6 +589,7 @@ test("Unified polling startup preserves the predecessor window, refuses occupied
     assert.deepEqual(await segments(), protectedSegments);
     assert.deepEqual(store.read(), protectedGroup);
     store.cancelQueuedHandoff(handoff);
+    assert.throws(prepare, { code: "conflict" });
     store.completeQueued([{ ...group, queueOwner }]);
     const window = [{ updateId: 11, sourceSha256: "a".repeat(64) }];
     store.appendBatch([], 11, undefined, window);

@@ -1120,6 +1120,7 @@ export type TelegramUpdateJournalPublicationBoundary =
 
 export interface TelegramUpdateJournalRecoveryEvent {
   kind: "repaired" | "reset";
+  discardedPendingCount?: number;
   path: string;
   revision?: number;
   /** Damaged snapshot/segment paths deleted or atomically replaced; nothing is retained for recovery. */
@@ -10166,7 +10167,7 @@ export function prepareTelegramUnifiedPollingSource(
     } catch (error) {
       if (!(error instanceof TelegramUpdateJournalError) || error.code !== "unsupported-version" || error.path !== path)
         throw error;
-      // Inspection only: an incompatible, occupied or ambiguous predecessor stays untouched.
+      // Only a fully validated v1 family can authorize the one-way cutover.
       previous = acquireTelegramUpdateJournalFamily(scope, TELEGRAM_UPDATE_JOURNAL_VERSION);
       previous.assertCurrent();
       if (previous.evidence.kind !== "present") throw error;
@@ -10176,10 +10177,18 @@ export function prepareTelegramUnifiedPollingSource(
           root, profile, botIdentity.tokenSha256))
       throw new TelegramPollingCutoverRefusal(path, "retained custody or stopped cursor prevents polling cutover");
     const prior = previous?.evidence.kind === "present" ? previous.evidence.file : undefined;
-    if (prior && (occupiedPredecessor(prior) || !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
+    // Only the elected polling cursor can fence discarded v1 input against redelivery.
+    // Seal the original unchanged first; loss takes effect only at the unified rename.
+    const discardedPendingCount = prior?.entries.length ?? 0;
+    if (prior && (prior.operatorDispositions?.length || prior.sourceCompletions?.length || prior.emptyProbeStop ||
+        prior.entries.some(entry => !isHistoricalPendingInput(entry) ||
+          prior.acceptedThroughUpdateId === undefined || entry.updateId > prior.acceptedThroughUpdateId) ||
+        !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
         (prior.botIdentity.botId === undefined && previous?.segments.some(item => item.botId !== undefined))))
       throw new TelegramPollingCutoverRefusal(path, "polling predecessor requires custody reconciliation");
-    const next = { ...(prior ?? { profile, botIdentity, entries: [] }), version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION } as const;
+    const next: TelegramUpdateJournalCodecFile<typeof TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION> = {
+      ...(prior ?? { profile, botIdentity }), entries: [], version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    };
     parseJournalFile(next, path, next.version);
     if (prior && previous?.segments.length) {
       // Seal the validated predecessor first. Every interruption leaves a readable
@@ -10192,6 +10201,8 @@ export function prepareTelegramUnifiedPollingSource(
     }
     publish(next);
     check();
+    if (discardedPendingCount) options.onRecovery?.({ kind: "reset", path, discardedPendingCount,
+      reason: "Discarded pending v1 polling input during upgrade; polling cursor preserved." });
   }), "try"));
   return view;
 }

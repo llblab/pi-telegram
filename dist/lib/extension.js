@@ -607,9 +607,10 @@ export default function (pi, createSettingsManager = Pi.createSettingsManager, p
                 });
             }
             catch (error) {
-                // A debug report can omit an unavailable cursor; it never rebinds a spent reader.
+                // Status may precede cutover. Never reopen an incompatible journal with a writable reader.
                 if (error instanceof Locks.TelegramRuntimeStateError ||
-                    (error instanceof Journal.TelegramUpdateJournalError && error.code === "conflict"))
+                    (error instanceof Journal.TelegramUpdateJournalError &&
+                        (error.code === "conflict" || error.code === "unsupported-version")))
                     return undefined;
                 throw error;
             }
