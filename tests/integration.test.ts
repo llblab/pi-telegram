@@ -10911,7 +10911,7 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
             if (args[1].message_id === 500) unownedStarts.push(args[1].message_thread_id);
             if (args[1].message_id === 501) {
               handlersEntered++; sourceTargets.push(args[1].message_thread_id);
-              sourceCopies.push(structuredClone(sourceJournal.read().entries.find(entry => entry.updateId === 901)?.update));
+              sourceCopies.push(structuredClone(sourceJournal.read().entries.find(entry => entry.updateId === 901)));
             }
           }
           return actual(...args);
@@ -10943,6 +10943,7 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
     const server = Bus.createTelegramBusLocalServer({ socketPath, handleEnvelope: BusLeader.createTelegramBusLeaderEnvelopeHandler({
       followerRegistry: followers, authSecret: "fixture-secret",
       protocolIdentity: Bus.createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [
+        Bus.TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
         Bus.TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, Bus.TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY,
         Bus.TELEGRAM_BUS_CAPABILITY_DURABLE_FOLLOWER_ADMISSION, Bus.TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF,
         Bus.TELEGRAM_BUS_CAPABILITY_CONNECT_RECOVERY, Bus.TELEGRAM_BUS_CAPABILITY_LIVE_CONNECTION_EVICTION,
@@ -11005,12 +11006,23 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
     try {
       await writeFile(join(dir, "telegram.json"), JSON.stringify({ botToken: "123:reply-recipient", botId: 123, allowedUserId: 77,
         threads: { automaticCleanup: false }, assistant: { activity: "quiet", timeInjection: "hidden" } }), { mode: 0o600 });
+      const journalPath = Paths.resolveTelegramSessionPollingJournalPath("fixture-leader", dir);
+      const journalIdentity = { path: journalPath, profileName: "default",
+        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:reply-recipient", botId: 123 }) };
       const leaderSource = [
+        "import * as Journal from " + JSON.stringify(new URL("lib/journal.js", base).href) + ";",
+        "import { pollingDigest } from " + JSON.stringify(new URL("lib/polling.js", base).href) + ";",
+        "const identity = " + JSON.stringify(journalIdentity) + ";",
         "import * as Leader from " + JSON.stringify(new URL("lib/bus-leader.js", base).href) + ";",
         "import * as Locks from " + JSON.stringify(new URL("lib/locks.js", base).href) + ";",
         "import * as Threads from " + JSON.stringify(new URL("lib/threads.js", base).href) + ";",
-        "const owner = Locks.createTelegramLockRuntime({ statePath: " + JSON.stringify(Paths.resolveTelegramStatePath(dir)) + ", instanceId: 'fixture-leader', busSocketPath: " + JSON.stringify(socketPath) + ", busSecret: 'fixture-secret' });",
+        "const statePath = " + JSON.stringify(Paths.resolveTelegramStatePath(dir)) + ";",
+        "const owner = Locks.createTelegramLockRuntime({ statePath, instanceId: 'fixture-leader', createJournalPath: () => identity.path, busSocketPath: " + JSON.stringify(socketPath) + ", busSecret: 'fixture-secret' });",
         "if (!owner.acquire({ cwd: '/reply-leader' }).ok) throw new Error('Leader fixture acquisition failed');",
+        "const mutex = " + JSON.stringify(Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(dir))) + ";",
+        "const polling = owner.withOwnedTransport(() => Journal.prepareTelegramUnifiedPollingSource({ ...identity, version: Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,",
+        "  sourceAccess: Journal.telegramJournalSourceAccess(identity.path), withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() => mutex),",
+        "  withWriterAdmission: operation => operation() }, () => true));",
         "const store = Threads.createTelegramTopicTargetStore({ path: " + JSON.stringify(Paths.resolveTelegramStatePath(dir)) + ", consolidated: { captureAuthority: () => owner.owns, publishIfOwned: owner.publishStateSectionIfOwned } });",
         "await store.load(); store.setBotState({ threadMode: 'enabled' }); await store.persist();",
         "let syncState = {}, nextThread, previousTarget;",
@@ -11020,8 +11032,13 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
         "    if (notice.target.threadId !== nextThread) throw Object.assign(new Error('message thread not found'), { status: 400 });",
         "  },",
         "  async callApi(method) { return method === 'createForumTopic' ? { message_thread_id: nextThread } : true; }, recordRuntimeEvent() {}, });",
-        "process.on('message', async ({ registration, options, currentThread }) => {",
+        "process.on('message', async ({ registration, options, currentThread, update }) => {",
         "  try {",
+        "    if (update) {",
+        "      if (!owner.withOwnedTransport(() => polling.appendPollingBatch({ updates: [update], expectedCursor: polling.readSnapshot().acceptedThroughUpdateId,",
+        "        cursor: update.update_id, evidence: [pollingDigest(update)], isCurrent: () => true, withPairingAdmission: commit => commit(false) }))) throw new Error('Fixture election lost');",
+        "      process.send({ published: true }); return;",
+        "    }",
         "    nextThread = currentThread;",
         "    if (previousTarget && previousTarget.threadId !== nextThread) {",
         "      store.markStaleByTarget(previousTarget, 'deleted', 'message thread not found'); await store.persist();",
@@ -11049,10 +11066,16 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
       const firstRegistration = followers.list()[0];
       assert.equal(firstRegistration.target.threadId, 43);
       assert.ok(firstRegistration.sessionId && firstRegistration.profileKey);
-      const journalPath = Paths.resolveTelegramSessionJournalPath(firstRegistration.sessionId, firstRegistration.profileKey, dir);
-      const journalIdentity = { path: journalPath, profileName: "default",
-        botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:reply-recipient", botId: 123 }) };
-      sourceJournal = Journal.createTelegramUpdateJournalStore(journalIdentity);
+      sourceJournal = { read: (${unifiedWorkerReader.toString()})(dir, journalPath, journalIdentity.botIdentity) };
+      const publish = async update => {
+        await new Promise((resolve, reject) => {
+          leaderChild.once("message", result => result.published ? resolve() : reject(new Error(result.error)));
+          leaderChild.send({ update });
+        });
+        const row = sourceJournal.read().entries.find(entry => entry.updateId === update.update_id);
+        assert.deepEqual(row.update, update);
+        return { ...Journal.createTelegramUpdateJournalEntryDigest(row), journalBindingKey: Journal.createTelegramUpdateJournalBindingKey(journalIdentity) };
+      };
       const message = { message_id: 501, chat: { id: 77, type: "private" },
         from: { id: 77, is_bot: false }, message_thread_id: ${sourceThreadId}, text: "/start", pi_telegram_source_update_id: 901 };
       const original = { update_id: 901, message };
@@ -11069,7 +11092,9 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
             live?.target.chatId === 77 && live?.target.threadId === 43;
         },
       });
-      const settlement = await forwarder.forwardMessage({ message, ctx: followerCtx,
+      const wire = structuredClone(original);
+      delete wire.message.pi_telegram_source_update_id;
+      const settlement = await forwarder.forwardMessage({ message, ctx: followerCtx, preparedSources: [await publish(wire)],
         ownership: { instanceId: firstRegistration.instanceId, ownerGeneration: firstRegistration.registrationGeneration,
           recipientBindingKey: firstRegistration.profileKey },
       });
@@ -11077,7 +11102,9 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
       assert.equal(heldSignals, 1);
       const accepted = sourceJournal.read().entries.find(entry => entry.updateId === 901);
       assert.equal(accepted?.state, "pending");
-      const persisted = structuredClone(accepted.update);
+      assert.equal(accepted.inputClaim?.phase, "running");
+      assert.deepEqual(accepted.update, wire);
+      const persisted = accepted.inputClaim.executionUpdate;
       const { pi_telegram_follower_start_source: proof, ...carrier } = persisted;
       assert.deepEqual(carrier, original, "Admission leaves the command message untouched");
       assert.deepEqual(proof, { sessionId: firstRegistration.sessionId,
@@ -11096,18 +11123,18 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
       const raw = { update_id: 902, message: { message_id: 500, chat: message.chat, from: message.from,
         message_thread_id: 41, text: "/start", pi_telegram_source_update_id: 902,
         pi_telegram_follower_start_source: { ...proof, threadId: 41, updateId: 902 } } };
-      sourceJournal.appendBatch([raw]);
+      await publish(raw);
+      const untouched = sourceJournal.read().entries.find(entry => entry.updateId === 902);
+      assert.equal(untouched.inputClaim, undefined);
       holdSignal = false;
       followerAdmission.signal();
-      await until(() => !sourceJournal.read().entries.some(entry => entry.updateId === 902));
-      assert.deepEqual(unownedStarts, [], "Raw input from never-owned Thread 41 cannot authorize /start");
       await until(() => menuErrors.length || (!handlersEntered && !sourceJournal.read().entries.some(entry => entry.updateId === 901)) ||
         sends.length && menus[0]?.getState(sends[0].messageId, 77));
       assert.equal(sends.length, 1, JSON.stringify({ menuErrors, handlersEntered, sourceTargets, sourceReplies }));
       assert.deepEqual(replyAttempts, [[44, undefined]], "One ordinary authorized send, not a cross-target permission or refused-send retry");
       assert.deepEqual([handlersEntered, effects], [1, 1], "The cold source executes exactly once");
       assert.deepEqual(sourceTargets, [${sourceThreadId}], "Command input retains its original target");
-      assert.deepEqual(sourceCopies, [persisted], "Replay must not rewrite the journaled update or its source proof");
+      assert.deepEqual(sourceCopies, [accepted], "Re-registration must preserve the original and the existing execution grant");
       const sent = sends[0], target = { chatId: 77, threadId: 44 };
       assert.equal(sent.body.message_thread_id, 44);
       assert.equal(sent.body.reply_parameters, undefined, "No stale reply anchor in the replacement Thread");
@@ -11119,7 +11146,8 @@ for (const sourceThreadId of [43, 41]) test(`Cold journaled start ${sourceThread
         "Leader and follower message ownership must agree with the actual menu destination");
       assert.deepEqual(menuErrors, []);
       await until(() => !sourceJournal.read().entries.some(entry => entry.updateId === 901));
-      assert.deepEqual(sourceJournal.read().entries, [], "The successfully handled original is no longer stuck in retry");
+      assert.deepEqual(unownedStarts, [], "Raw input from never-owned Thread 41 cannot authorize /start");
+      assert.deepEqual(sourceJournal.read().entries, [untouched], "Only the acquired original is settled");
       console.log(JSON.stringify({ handlersEntered, effects, replyThread: sent.body.message_thread_id, menuThread: state.threadId }));
     } finally {
       if (followerStarted) await follower.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "reload" }, followerCtx);
