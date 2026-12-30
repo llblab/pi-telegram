@@ -2526,6 +2526,27 @@ test("Command helpers defer compact-complete queue dispatch", async () => {
   assert.deepEqual(events.at(-1), "dispatch");
 });
 
+for (const outcome of ["onComplete", "onError"] as const) {
+  test(`Compaction ${outcome} releases the queue once despite an unconfirmed notice`, async () => {
+    const events: unknown[] = [];
+    const failure = new Error("notice ACK lost");
+    let finish!: () => void;
+    await handleTelegramCompactCommand({
+      isIdle: () => true, hasPendingMessages: () => false, hasActiveTelegramTurn: () => false,
+      hasDispatchPending: () => false, hasQueuedTelegramItems: () => false, isCompactionInProgress: () => false,
+      setCompactionInProgress: active => { events.push(active); }, updateStatus() {},
+      compact: hooks => { finish = () => hooks[outcome](new Error("compaction failed")); },
+      dispatchNextQueuedTelegramTurn: () => { events.push("dispatch"); },
+      suppressStartNotice: true,
+      async sendTextReply() { events.push("send"); throw failure; },
+      recordRuntimeEvent(category, error) { if (category === "compact-notice") events.push(error); },
+    });
+    finish();
+    await Promise.resolve();
+    assert.deepEqual(events, [true, false, "dispatch", "send", failure]);
+  });
+}
+
 test("Command helpers report compact errors", async () => {
   const events: string[] = [];
   const recordRuntimeEvent = (category: string, error: unknown): void => {

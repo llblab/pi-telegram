@@ -1706,6 +1706,15 @@ export async function handleTelegramCompactCommand(deps) {
     deps.setCompactionInProgress(true);
     deps.updateStatus();
     deps.startTypingLoop?.();
+    // Pi does not await completion callbacks. A lost notice ACK cannot undo compaction or justify a resend.
+    const notify = async (text) => {
+        try {
+            await deps.sendTextReply(text, { parseMode: "HTML" });
+        }
+        catch (error) {
+            deps.recordRuntimeEvent?.("compact-notice", error);
+        }
+    };
     try {
         deps.compact({
             onComplete: () => {
@@ -1713,9 +1722,7 @@ export async function handleTelegramCompactCommand(deps) {
                 deps.setCompactionInProgress(false);
                 deps.updateStatus();
                 dispatchNextQueuedTelegramTurnAfterCompact(deps);
-                void deps.sendTextReply(TELEGRAM_COMPACTION_COMPLETED_TEXT, {
-                    parseMode: "HTML",
-                });
+                void notify(TELEGRAM_COMPACTION_COMPLETED_TEXT);
             },
             onError: (error) => {
                 deps.stopTypingLoop?.();
@@ -1723,7 +1730,7 @@ export async function handleTelegramCompactCommand(deps) {
                 deps.updateStatus();
                 dispatchNextQueuedTelegramTurnAfterCompact(deps);
                 deps.recordRuntimeEvent?.("compact", error);
-                void deps.sendTextReply(formatTelegramInformationHeading("⚠️", formatTelegramCompactionFailure(error)), { parseMode: "HTML" });
+                void notify(formatTelegramInformationHeading("⚠️", formatTelegramCompactionFailure(error)));
             },
         });
     }
