@@ -14945,14 +14945,33 @@ test(`Production separate OS startup converges through original admission (${art
       slot: "Z", target: { chatId: 77, threadId: 900 }, updatedAtMs: 1 };
     if (relocating) {
       const root = Paths.resolveTelegramTempDir(agentDir), old = join(root, "state.json");
-      const journal = Journal.createTelegramUpdateJournalStore({ path: prior, profileName: profile, botIdentity });
-      journal.appendBatch([{ update_id: 41 }, { update_id: 42 }], 42);
-      journal.markQueued({ queueKind: "prompt", receiptId: "before-relocation", sourceUpdateIds: [41, 42],
-        owner: { instanceId: "live-parent", processId: process.pid, sessionGeneration: 1,
-          processBirthId: ProcessIdentity.getTelegramProcessBirthIdentity(process.pid, "live-parent") } });
-      journal.appendBatch([], 43);
+      // Relocation must preserve live custody; a live v1 writer would instead forbid format cutover.
+      const owner = { instanceId: "live-parent", processId: process.pid, sessionGeneration: 1,
+        processBirthId: ProcessIdentity.getTelegramProcessBirthIdentity(process.pid, "live-parent") };
+      const version = Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+      const entries = [41, 42].map(updateId => ({ updateId, update: { update_id: updateId },
+        preApprovalExcluded: false, admittedAtMs: 1, state: "pending" as const }));
+      await mkdir(dirname(prior), { recursive: true, mode: 0o700 });
+      await writeFile(prior, JSON.stringify({ version, profile: profile ?? "default", botIdentity,
+        revision: 1, acceptedThroughUpdateId: 43, entries }), { mode: 0o600 });
+      const journal = Journal.createTelegramUnifiedInputJournalView({ path: prior, profileName: profile, botIdentity,
+        version, queueRuntimeIdentity: owner, sourceAccess: Journal.telegramJournalSourceAccess(prior),
+        withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() =>
+          Journal.getTelegramJournalSourceMutexPath(Paths.resolveTelegramRuntimeDir(agentDir))),
+        withWriterAdmission: operation => operation() });
+      const scope = { owner, recipientBindingKey: "prior-recipient", isCurrent: () => true };
+      const ready = journal.acquireForwarded({ ...scope, nowMs: 10,
+        sources: entries.map(row => ({ journalBindingKey: journal.journalBindingKey, ...Journal.createTelegramUpdateJournalEntryDigest(row) })),
+        updates: entries.map(row => ({ ...row.update, message: { message_id: row.updateId, chat: { id: 77, type: "private" },
+          message_thread_id: 900, media_group_id: "prior", pi_telegram_album_message_ids: [41, 42] } })) });
+      assert.equal(ready.kind, "acquired");
+      const begun = journal.beginForwarded({ ...scope, ready: ready.entries });
+      assert.equal(begun.kind, "begun");
+      assert.equal(journal.queueInputGroup({ ...scope, queueKind: "prompt", receiptId: "before-relocation",
+        sourceUpdateIds: [41, 42], sources: begun.sources, nowMs: 20 }).kind, "queued");
+      // An inert historical recipient cannot advance the named polling cursor.
       Journal.createTelegramUpdateJournalStore({ path: recipient, profileName: profile, botIdentity })
-        .appendBatch([{ update_id: 60 }]);
+        .appendBatch([{ update_id: 40 }]);
       retained = census();
       assert.deepEqual(retained.map(({ role, path, file }) => [role, path, file.entries.map(row => row.state)]),
         [["polling", prior, ["queued", "queued"]], ["session", recipient, ["pending"]]]);
