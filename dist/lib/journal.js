@@ -6279,7 +6279,7 @@ function occupiedPredecessor(file) {
     return file.entries.length || file.operatorDispositions?.length || file.sourceCompletions?.length || file.emptyProbeStop;
 }
 /** State or Config already fences the caller; inspect under rooted source exclusion without repair. */
-function inspectUnifiedPredecessors(path, profile, botIdentity, references) {
+function inspectUnifiedPredecessors(path, profile, botIdentity, references, electedStartup = false) {
     const root = getTelegramUpdateJournalRoot(path);
     if (!isTelegramPollingJournalPath(path, root, profile))
         throw createJournalError("conflict", path, "requires a canonical polling source");
@@ -6293,13 +6293,18 @@ function inspectUnifiedPredecessors(path, profile, botIdentity, references) {
         }, read)),
     });
     const polling = namespace.sources.find(item => item.role === "polling")?.evidence;
-    const hasCursor = polling?.kind === "present" && polling.file.acceptedThroughUpdateId !== undefined;
+    const cursor = polling?.kind === "present" ? polling.file.acceptedThroughUpdateId : undefined;
     for (const other of namespace.sources) {
         if (other.role === "polling")
             continue;
         const file = other.evidence.kind === "present" ? other.evidence.file : undefined;
-        if (!file || file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION || occupiedPredecessor(file) ||
-            (!hasCursor && file.acceptedThroughUpdateId !== undefined && isTelegramPollingJournalPath(other.path, root, profile)) ||
+        // Historical inboxes are never execution sources. Leave their bytes and writer
+        // rights alone; covered originals need not prevent starting the elected poller.
+        if (!file || file.version !== TELEGRAM_UPDATE_JOURNAL_VERSION ||
+            (occupiedPredecessor(file) && (!electedStartup || cursor === undefined ||
+                file.operatorDispositions?.length || file.sourceCompletions?.length || file.emptyProbeStop ||
+                file.entries.some(entry => entry.updateId > cursor))) ||
+            (cursor === undefined && file.acceptedThroughUpdateId !== undefined && isTelegramPollingJournalPath(other.path, root, profile)) ||
             lstatSync(`${other.path}.retained`, { throwIfNoEntry: false }))
             throw new TelegramPollingCutoverRefusal(other.path, "independent journal requires custody reconciliation");
     }
@@ -6363,7 +6368,7 @@ export function prepareTelegramUnifiedPollingSource(options, isCurrent, referenc
     options.withWriterAdmission(() => withSourceSerialization(() => withTelegramJournalFamilyTransaction(path, () => {
         check();
         try {
-            inspectUnifiedPredecessors(path, profile, botIdentity, references);
+            inspectUnifiedPredecessors(path, profile, botIdentity, references, true);
         }
         catch (error) {
             if (!(error instanceof TelegramUpdateJournalError) || error.path !== path || error.code !== "io" ||
@@ -6373,7 +6378,7 @@ export function prepareTelegramUnifiedPollingSource(options, isCurrent, referenc
             assertTornPollingPredecessor(path, reset, Math.min(options.maxBytes ?? TELEGRAM_UPDATE_JOURNAL_MAX_BYTES, options.sourceAccess.limits.maxBytes), error);
             publish(reset);
             options.onRecovery?.({ kind: "reset", path, deletedPaths: [path], reason: error.message });
-            inspectUnifiedPredecessors(path, profile, botIdentity, references);
+            inspectUnifiedPredecessors(path, profile, botIdentity, references, true);
         }
         check();
         const scope = { ...options.sourceAccess, path, profile, botIdentity };
@@ -6399,10 +6404,26 @@ export function prepareTelegramUnifiedPollingSource(options, isCurrent, referenc
         const prior = previous?.evidence.kind === "present" ? previous.evidence.file : undefined;
         // Only the elected polling cursor can fence discarded v1 input against redelivery.
         // Seal the original unchanged first; loss takes effect only at the unified rename.
-        const discardedPendingCount = prior?.entries.length ?? 0;
+        const discardedEntryCount = prior?.entries.length ?? 0;
+        const deadOwners = new Set();
+        const blocksCutover = (entry) => {
+            if (prior?.acceptedThroughUpdateId === undefined || entry.updateId > prior.acceptedThroughUpdateId ||
+                entry.queueHandoff || entry.queueOwner?.handoffId || entry.inputClaim || entry.inputProvenance ||
+                entry.privateTextReply)
+                return true;
+            if (!entry.queueOwner)
+                return entry.state === "queued";
+            const { processId, processBirthId } = entry.queueOwner;
+            const key = JSON.stringify([processId, processBirthId]);
+            if (!deadOwners.has(key)) {
+                if (getTelegramProcessLiveness({ processId, processBirthId }) !== "dead")
+                    return true;
+                deadOwners.add(key);
+            }
+            return false;
+        };
         if (prior && (prior.operatorDispositions?.length || prior.sourceCompletions?.length || prior.emptyProbeStop ||
-            prior.entries.some(entry => !isHistoricalPendingInput(entry) ||
-                prior.acceptedThroughUpdateId === undefined || entry.updateId > prior.acceptedThroughUpdateId) ||
+            prior.entries.some(blocksCutover) ||
             !isDeepStrictEqual(prior.botIdentity, botIdentity) ||
             (prior.botIdentity.botId === undefined && previous?.segments.some(item => item.botId !== undefined))))
             throw new TelegramPollingCutoverRefusal(path, "polling predecessor requires custody reconciliation");
@@ -6421,9 +6442,9 @@ export function prepareTelegramUnifiedPollingSource(options, isCurrent, referenc
         }
         publish(next);
         check();
-        if (discardedPendingCount)
-            options.onRecovery?.({ kind: "reset", path, discardedPendingCount,
-                reason: "Discarded pending v1 polling input during upgrade; polling cursor preserved." });
+        if (discardedEntryCount)
+            options.onRecovery?.({ kind: "reset", path, discardedEntryCount,
+                reason: "Discarded v1 polling input during upgrade; polling cursor preserved." });
     }), "try"));
     return view;
 }

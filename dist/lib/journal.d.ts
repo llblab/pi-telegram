@@ -566,7 +566,7 @@ export interface TelegramUpdateJournalStore<V extends TelegramUpdateJournalFile[
 export type TelegramUpdateJournalPublicationBoundary = "before-write" | "after-write-before-rename";
 export interface TelegramUpdateJournalRecoveryEvent {
     kind: "repaired" | "reset";
-    discardedPendingCount?: number;
+    discardedEntryCount?: number;
     path: string;
     revision?: number;
     /** Damaged snapshot/segment paths deleted or atomically replaced; nothing is retained for recovery. */

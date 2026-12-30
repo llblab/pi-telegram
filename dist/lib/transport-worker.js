@@ -1080,8 +1080,8 @@ export async function runTelegramTransportWorker(boot, stop, compose) {
             version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path: journalPath, profileName, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken, botId }),
             sourceAccess: telegramJournalSourceAccess(journalPath), withSourceSerialization: withSource,
             onRecovery(event) {
-                if (event.discardedPendingCount)
-                    recordRuntimeEvent("recovery", "Pending legacy Telegram input discarded during upgrade. Polling cursor preserved.", { phase: "worker-journal-pending-reset", discardedPendingCount: event.discardedPendingCount });
+                if (event.discardedEntryCount)
+                    recordRuntimeEvent("recovery", "Legacy Telegram input discarded during upgrade. Polling cursor preserved.", { phase: "worker-journal-input-reset", discardedEntryCount: event.discardedEntryCount });
                 else
                     recordRuntimeEvent("recovery", "Telegram Worker polling journal recovered.", { recoveryKind: event.kind });
             },

@@ -532,7 +532,7 @@ test("Unified 0.75.0 candidate codec reads combined snapshot/segments while acti
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("Elected v1 cutover drops only plain pending input at the final rename and preserves the polling window", async () => {
+test("Elected v1 cutover discards obsolete input only at the final rename and preserves the polling window", async () => {
   await withJournalTempDir(async ({ dir, path }) => {
     await mkdir(join(dir, "runtime"), { recursive: true });
     const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
@@ -541,13 +541,22 @@ test("Elected v1 cutover drops only plain pending input at the final rename and 
     store.appendBatch(updates.slice(0, 8), 8);
     const window = [9, 10].map(updateId => ({ updateId, sourceSha256: "a".repeat(64) }));
     store.appendBatch(updates.slice(8), 10, undefined, window);
+    for (const [updateId, disposition] of [[1, "failed"], [2, "retry-wait"]] as const)
+      store.markExecutionFailure({ updateId, disposition, expectedAttemptCount: 0, failedAtMs: 1000,
+        failureClass: "fixture", summary: "fixture",
+        ...(disposition === "failed" ? { terminalReason: "fixture" } : { nextRetryAtMs: 2000 }) });
+    const departed = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(departed.status, 0);
+    const owner = { ...queueOwnerIdentity, processId: departed.pid, processBirthId: `${departed.pid}:departed` };
+    createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity: identity, queueRuntimeIdentity: owner })
+      .markQueued({ queueKind: "prompt", receiptId: "departed", sourceUpdateIds: [3, 4], owner });
     const before = store.read(), counts: number[] = [];
     let writes = 0, current = true;
     const prepare = () => prepareTelegramUnifiedPollingSource({
       version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity: identity,
       sourceAccess: { directory: dir, limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 30, maxWork: 100 } },
       withSourceSerialization, withWriterAdmission: operation => operation(),
-      onRecovery(event) { counts.push(event.discardedPendingCount!); },
+      onRecovery(event) { counts.push(event.discardedEntryCount!); },
       onPublicationBoundary(phase) { if (phase === "after-write-before-rename" && ++writes === 2) current = false; },
     }, () => current);
     assert.throws(prepare, { code: "conflict" });
@@ -572,11 +581,12 @@ test("Unified polling startup preserves the predecessor window, refuses queue cu
       withSourceSerialization, withWriterAdmission: operation => operation(),
       onPublicationBoundary(phase) { if (interrupt && phase === "after-write-before-rename") current = false; },
     }, () => current);
-    const store = createStore(path);
+    const owner = { ...queueOwnerIdentity, processBirthId: getTelegramProcessBirthIdentity(process.pid, "live-cutover") };
+    const store = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity: identity, queueRuntimeIdentity: owner });
     store.appendBatch([{ update_id: 10 }], 10);
     const occupied = await readFile(path);
     const group = { queueKind: "prompt" as const, receiptId: "predecessor", sourceUpdateIds: [10] };
-    const queueOwner = store.markQueued({ ...group, owner: queueOwnerIdentity }).queueOwner!;
+    const queueOwner = store.markQueued({ ...group, owner }).queueOwner!;
     const handoff = { ...group, handoffToken: createTelegramUpdateQueueHandoffToken(), expectedOwner: queueOwner,
       recipientOwner: { instanceId: "next", processId: 301, processBirthId: "next-birth", sessionGeneration: 2 } };
     store.offerQueuedHandoff(handoff);
@@ -689,7 +699,7 @@ test("Unified startup preserves independent custody before bootstrap, named cuto
     assert.equal(fs.existsSync(path), false, "Do not bootstrap beside an unresolved polling cursor");
     const window = [{ updateId: 19, sourceSha256: "b".repeat(64) }];
     await write(path, { ...base, acceptedThroughUpdateId: 19, pollingBatch: window });
-    await write(flat, { ...base, acceptedThroughUpdateId: 80, entries: [pending] });
+    await write(flat, { ...base, acceptedThroughUpdateId: 80, entries: [{ ...pending, updateId: 20, update: { update_id: 20 } }] });
     await refuse([flat, path]);
     await write(flat, { ...base, acceptedThroughUpdateId: 80 });
     await write(recipient, base);
@@ -697,12 +707,15 @@ test("Unified startup preserves independent custody before bootstrap, named cuto
     await mkdir(dirname(segment));
     await write(segment, { version: 1, profile, botIdentity: identity, revision: 2, previousRevision: 1,
       upsertedEntries: [pending], removedUpdateIds: [] });
-    await refuse([path, recipient, segment]);
-    await rm(segment);
+    const original = await readFile(segment);
     const active = prepare().readSnapshot();
+    assert.deepEqual(active.entries, []);
+    assert.deepEqual(prepare().readSnapshot(), active);
+    assert.deepEqual(await readFile(segment), original);
+    await rm(segment);
     assert.deepEqual([active.acceptedThroughUpdateId, active.pollingBatch], [19, window]);
     assert.equal(JSON.parse(await readFile(flat, "utf8")).acceptedThroughUpdateId, 80);
-    for (const evidence of [{ ...base, entries: [pending] }, { ...base, version: "0.76.0" },
+    for (const evidence of [{ ...base, entries: [{ ...pending, updateId: 20, update: { update_id: 20 } }] }, { ...base, version: "0.76.0" },
       { ...base, botIdentity: { ...identity, botId: 99 } }]) {
       await write(recipient, evidence);
       await refuse([path, recipient]);

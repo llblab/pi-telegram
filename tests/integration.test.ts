@@ -17754,7 +17754,7 @@ test(`Extension runtime polls, pairs, and dispatches an inbound Telegram turn in
 });
 
 for (const mode of ["classic", "threaded"] as const)
-for (const image of ["converted", "drained", "occupied", "independent", "newer"] as const)
+for (const image of ["converted", "drained", "occupied", "covered", "independent", "newer"] as const)
 test(`Packaged Worker checks polling custody before Workspace publication (${mode}/${image})`, async t => {
   const dir = await ensureRuntimeAgentDir(), config = await createRuntimeTelegramConfigFixture(dir);
   const sessionId = "packaged-format", botToken = "123:packaged-format", botId = 123;
@@ -17786,9 +17786,10 @@ test(`Packaged Worker checks polling custody before Workspace publication (${mod
     predecessor.appendBatch([], 103);
     const update = { update_id: 104, message: { message_id: 4, chat: { id: 77, type: "private" },
       from: { id: 77, is_bot: false }, text: "retained", ...(mode === "threaded" && { message_thread_id: 41 }) } };
-    if (image === "occupied" || image === "independent") {
+    if (image === "occupied" || image === "independent" || image === "covered") {
       const other = Paths.resolveTelegramSessionJournalPath("prior", "prior-binding", dir);
-      if (image === "independent") await mkdir(dirname(other), { recursive: true });
+      if (image !== "occupied") await mkdir(dirname(other), { recursive: true });
+      if (image === "covered") predecessor.appendBatch([], 104);
       const writer = image === "occupied" ? predecessor : Journal.createTelegramUpdateJournalStore({ path: other, botIdentity, withSourceSerialization });
       writer.appendBatch([update], 104);
       assert.deepEqual(writer.read().entries.map(row => [row.updateId, row.state]), [[104, "pending"]]);
@@ -17822,14 +17823,19 @@ test(`Packaged Worker checks polling custody before Workspace publication (${mod
     assert.deepEqual(methods, []);
     assert.deepEqual(snapshot(), before);
     await commands.get("telegram-connect")!.handler("", ctx);
-    if (image === "converted" || image === "drained" || image === "occupied") {
+    if (image === "converted" || image === "drained" || image === "occupied" || image === "covered") {
       await waitForRuntimeState(t, "compatible polling source", () => offsets.length > 0);
-      assert.deepEqual(offsets, [image === "occupied" ? 105 : 104]);
+      assert.deepEqual(offsets, [image === "occupied" || image === "covered" ? 105 : 104]);
+      if (image === "covered") {
+        const historical = before.filter(row => String(row[0]).startsWith("prior"));
+        assert.ok(historical.length > 0);
+        assert.deepEqual(snapshot().filter(row => String(row[0]).startsWith("prior")), historical);
+      }
       const converted = JSON.parse(await readFile(path, "utf8"));
       assert.equal(converted.version, Journal.TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
       assert.deepEqual(converted.entries, []);
       const log = await readFile(Paths.resolveTelegramRuntimeLogPath(dir), "utf8");
-      assert.equal(log.includes('"phase":"worker-journal-pending-reset"'), image === "occupied");
+      assert.equal(log.includes('"phase":"worker-journal-input-reset"'), image === "occupied");
       assert.ok(readWorkerState(dir).profiles.default?.workspace);
     } else {
       assert.ok(notices.some(value => value.includes("connection failed")));
@@ -19078,7 +19084,7 @@ test(`Worker sweep preserves historical handoff evidence beside the elected sour
     await handlers.get("session_start")!({}, ctx);
     await commands.get("telegram-connect")!.handler("", ctx);
     assert.match(status, /leader$/u);
-    // Seed independent historical evidence only after cutover: occupied predecessors block startup.
+    // Seed independent historical evidence after cutover to isolate sweep protection.
     // Observe the actual prune sweep, not just survival while no sweep ran.
     const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken });
     const orphan = Paths.resolveTelegramSessionJournalPath("unbound", "ordinary", dir);
