@@ -60,9 +60,12 @@ export type TelegramLockState = {
     lock: TelegramLockEntry;
 };
 interface TelegramLockAcquireOptions {
+    handoffOwner?: TelegramLockEntry;
     force?: boolean;
     expectedOwner?: TelegramLockEntry;
     election?: boolean;
+    /** A registered operator explicitly chose this Pi, not a stale-owner observation. */
+    operatorTransfer?: boolean;
     /** Automatic resume may replace only this absent/dead observation, never a quiet live PID. */
     automaticResume?: boolean;
     /** Bus-proven unresponsive owner: treated as stale only while it is still exactly the current owner. */
@@ -72,6 +75,7 @@ type TelegramLockAcquireResult = {
     ok: true;
     lock: TelegramLockEntry;
     replacedStale: boolean;
+    replacedUnresponsive?: true;
 } | {
     ok: false;
     lock: TelegramLockEntry;
@@ -89,7 +93,7 @@ export interface TelegramLockRuntime<TContext extends TelegramLockContext> {
     captureRelease?: () => (isCurrent: () => boolean) => Promise<TelegramLockState>;
     getState: () => TelegramLockState;
     /** Read-only original foreign owner/profile/endpoint scope; never polling acquisition or takeover authority. */
-    captureFollowerRegistrationScope: (owner: TelegramLockEntry) => () => boolean;
+    captureFollowerRegistrationScope: (owner: TelegramLockEntry, workerEndpoint?: string) => (afterDrain?: TelegramLockEntry) => boolean;
     /** Selected consolidated storage coordinates; undefined for the independent legacy owners file. */
     getStorageScope: () => {
         path: string;
@@ -98,6 +102,10 @@ export interface TelegramLockRuntime<TContext extends TelegramLockContext> {
     getStatusLabel: () => string;
     getOwnedLeaderEpoch: () => number | string | undefined;
     owns: (ctx?: TelegramLockContext) => boolean;
+    /** Accept the exact endpoint just published by this owner's elected Worker for local section writes. */
+    adoptOwnedEndpoint?: (endpoint: string) => boolean;
+    /** Capture the exact delegated epoch before stop; usable only after the caller joins confirmed drain. */
+    captureWorkerElectionRenewal?: () => ((ctx: TContext, owner: TelegramLockEntry, isCurrent: () => boolean) => TelegramLockEntry | undefined | Promise<TelegramLockEntry | undefined>) | undefined;
     commitIfOwned: (commit: () => void) => boolean;
     /** Holds the exact owner transaction for the operation's synchronous prefix, not a returned promise's lifetime. */
     withOwnedTransport: <T>(operation: () => T, mode?: "try") => T | undefined;
@@ -106,12 +114,6 @@ export interface TelegramLockRuntime<TContext extends TelegramLockContext> {
     refresh: (ctx?: TelegramLockContext) => boolean;
     /** The retained polling journal for this profile, with or without a transport owner. */
     getJournalPath: () => string | undefined;
-}
-interface TelegramLockOwnershipGuard<TContext extends TelegramLockContext> {
-    ownsContext: (ctx: TContext) => boolean;
-}
-interface TelegramLockContextStore<TContext extends TelegramLockContext> {
-    get: () => TContext | undefined;
 }
 interface TelegramLockRuntimeOptions {
     key?: string | (() => string | undefined);
@@ -122,6 +124,8 @@ interface TelegramLockRuntimeOptions {
     statePublication?: Pick<TelegramRuntimeStatePublicationOptions, "onPublicationBoundary" | "publishRename">;
     /** Read-only ownership file of releases that used another directory; a live fresh owner there blocks acquisition. */
     legacyLocksPath?: string;
+    /** Read-only veto only. This namespace shares no custody with the Worker. */
+    preWorkerStatePath?: string;
     pid?: number;
     isProcessAlive?: (pid: number) => boolean;
     readProcessWitness?: (pid: number) => string | undefined;
@@ -245,7 +249,13 @@ export interface TelegramRuntimeStateTransaction {
     /** Reads, including cache hits, must cross the same storage boundary as writers. */
     assertReady?: (path: string) => void;
 }
-export declare function runTelegramRuntimeStatePhase(transact: TelegramRuntimeStateTransaction, path: string, operation: (loan: TelegramRuntimeStateTransaction) => void, shouldEnter: () => boolean, options?: Pick<TelegramRuntimeStateTransactionOptions, "recoverAbandoned">): void | Promise<void>;
+export declare function runTelegramRuntimeStatePhase(transact: TelegramRuntimeStateTransaction, path: string, operation: (loan: TelegramRuntimeStateTransaction, sourceUnavailable: () => void) => void, shouldEnter: () => boolean, options?: Pick<TelegramRuntimeStateTransactionOptions, "recoverAbandoned">): void | Promise<void>;
+/** One synchronous overlap allowance shared by the observations of a single command.
+ * Never yield into another Pi turn between semantic effects or retry an entered callback. */
+export declare class TelegramCommandStateWindow {
+    #private;
+    observe<T>(transact: TelegramRuntimeStateTransaction, path: string, operation: () => T): T;
+}
 /** Synchronous callers can absorb ordinary overlap, but never wait under another mutex. */
 export declare function withTelegramSynchronousSqliteTransaction<T>(mutex: string, operation: () => T, contention: string, options?: {
     mode?: "try";
@@ -259,12 +269,14 @@ interface TelegramRuntimeStateFile {
     version: 2;
     profiles: Record<string, TelegramRuntimeStateProfile>;
 }
-type TelegramRuntimeStateReadCondition = "device-mismatch" | "inode-mismatch" | "opened-links" | "opened-type" | "opened-mode" | "post-read-device-mismatch" | "post-read-inode-mismatch" | "post-read-size-mismatch" | "post-read-mtime-mismatch" | "post-read-ctime-mismatch";
+type TelegramRuntimeStateReadCondition = "initial-unlinked" | "initial-replaced" | "device-mismatch" | "inode-mismatch" | "opened-links" | "opened-type" | "opened-mode" | "post-read-device-mismatch" | "post-read-inode-mismatch" | "post-read-size-mismatch" | "post-read-mtime-mismatch" | "post-read-ctime-mismatch";
 export declare class TelegramRuntimeStateError extends Error {
     readonly code: "invalid" | "authority-changed" | "publication-unknown";
     readonly readCondition: TelegramRuntimeStateReadCondition | undefined;
+    readonly observedReplacement: boolean;
     constructor(code: TelegramRuntimeStateError["code"], message: string, options?: ErrorOptions & {
         readCondition?: TelegramRuntimeStateReadCondition;
+        detachedReplacement?: boolean;
     });
 }
 /** Strict, observational envelope read; section owners validate their own payloads. Legacy state is never adopted here. */
@@ -321,6 +333,17 @@ export declare function retireTelegramOfflineLegacyTransportOwner(path: string, 
     instanceId: string;
     leaderEpoch: string;
 }): boolean;
+/** Pin the published Worker of an authenticated registration, not a path supplied by a delivery. */
+export declare function captureTelegramWorkerInputSource(lock: Pick<TelegramLockRuntime<TelegramLockContext>, "getStorageScope" | "captureFollowerRegistrationScope">, registeredOwner: TelegramLockEntry, transact: TelegramRuntimeStateTransaction): {
+    journalPath: string;
+    profile: string;
+    assertCurrent: () => void;
+    acquire<T>(operation: () => T): T;
+};
+/** Only an observed local stop can turn Worker startup cancellation into a drain receipt. */
+export declare class TelegramElectedWorkerStopError extends Error {
+    constructor();
+}
 /** Claim one Worker endpoint for an already elected epoch, never elect or release an owner. */
 export declare function claimTelegramElectedWorkerTransport(input: {
     path: string;
@@ -329,11 +352,28 @@ export declare function claimTelegramElectedWorkerTransport(input: {
     endpoint: string;
     isBootCurrent: () => boolean;
 }): Promise<{
+    replaceMode(): {
+        isCurrent: () => boolean;
+        assertCurrent: () => void;
+        seal(): {
+            reason: "owner-absent" | "owner-mismatch" | "owner-replaced" | "transport-mismatch" | "state-interrupted" | "state-invalid" | "state-unavailable";
+            observations: number;
+            stateReadCondition?: TelegramRuntimeStateReadCondition;
+        } | undefined;
+        withOwnedTransport: <T>(operation: () => T, mode?: "try") => T;
+        withRequestIssuance: (operation: () => Promise<Response>, mode?: "try") => Promise<Response>;
+        publishIfOwned<T>(section: "workspace" | "runtime", mutate: TelegramRuntimeStateSectionReducer<T>, publication: TelegramOwnedStatePublicationOptions): TelegramOwnedStatePublicationResult<T>;
+        commitEndpointPublication(commit: () => void): Promise<boolean>;
+    };
     isCurrent: () => boolean;
     assertCurrent: () => void;
-    seal(): void;
-    withOwnedTransport: <T>(operation: () => T) => T;
-    withRequestIssuance: (operation: () => Promise<Response>) => Promise<Response>;
+    seal(): {
+        reason: "owner-absent" | "owner-mismatch" | "owner-replaced" | "transport-mismatch" | "state-interrupted" | "state-invalid" | "state-unavailable";
+        observations: number;
+        stateReadCondition?: TelegramRuntimeStateReadCondition;
+    } | undefined;
+    withOwnedTransport: <T>(operation: () => T, mode?: "try") => T;
+    withRequestIssuance: (operation: () => Promise<Response>, mode?: "try") => Promise<Response>;
     publishIfOwned<T>(section: "workspace" | "runtime", mutate: TelegramRuntimeStateSectionReducer<T>, publication: TelegramOwnedStatePublicationOptions): TelegramOwnedStatePublicationResult<T>;
     commitEndpointPublication(commit: () => void): Promise<boolean>;
 }>;
@@ -341,12 +381,8 @@ export declare function createTelegramLockRuntime<TContext extends TelegramLockC
     capturePollingOwner(session: TelegramOwnedStateSessionPort<TContext>): () => boolean;
     commitEndpointPublication(commit: () => void): Promise<boolean>;
 };
-export declare function createTelegramLockOwnershipGuard<TContext extends TelegramLockContext>(lock: TelegramLockRuntime<TContext>): TelegramLockOwnershipGuard<TContext>;
-export declare function createTelegramDirectDeliveryOwnershipChecker<TContext extends TelegramLockContext>(deps: {
-    lock: TelegramLockRuntime<TContext>;
-    contextStore: TelegramLockContextStore<TContext>;
-}): () => boolean;
 interface TelegramLockedPollingStartOptions {
+    handoffOwner?: TelegramLockEntry;
     assertAuthority?: () => void;
     force?: boolean;
     forceFreshLeaderThread?: boolean;
@@ -356,6 +392,7 @@ interface TelegramLockedPollingStartOptions {
     election?: {
         expectedOwner?: TelegramLockEntry;
         unresponsive?: boolean;
+        operatorTransfer?: () => boolean;
     };
     onAcquired?: () => Promise<void> | void;
 }
@@ -390,7 +427,10 @@ export interface TelegramLockedPollingRuntime<TContext extends TelegramLockConte
     captureTransportAuthority: (ctx: TContext) => (() => boolean) | undefined;
     /** Capture the owner's real startup context without lending it to a caller; observed loss is terminal. */
     captureCurrentTransportAuthority: () => (() => boolean) | undefined;
-    onPersistentConflict: (ctx: TContext, count: number) => Promise<void>;
+    onPersistentConflict: (ctx: TContext, count: number, worker?: {
+        owner: TelegramLockEntry;
+        assertCurrent: () => void;
+    }) => Promise<void>;
     onSessionStart: (_event: unknown, ctx: TContext) => Promise<void>;
     registerFollowerWithOwner?: (ctx: TContext, owner: TelegramLockEntry, options?: TelegramFollowerRegistrationOptions) => TelegramFollowerRegistrationResult | Promise<TelegramFollowerRegistrationResult>;
     restoreFollowerWithOwner?: (ctx: TContext, owner: TelegramLockEntry) => boolean | undefined | Promise<boolean | undefined>;
@@ -402,7 +442,9 @@ interface TelegramLockedPollingRuntimeDeps<TContext extends TelegramLockContext>
     resetDamagedState?: (assertCurrent: () => void, profiles: TelegramConnectionProfiles) => boolean | Promise<boolean>;
     /** Observe admission without granting reset or cleanup authority on automatic starts. */
     assertConnectionAdmission?: (path: string, profiles: TelegramConnectionProfiles) => void;
-    captureConfigScope?: (profile?: string) => () => boolean;
+    captureConfigScope?: (profile?: string, options?: {
+        allowCursorCutover: true;
+    }) => () => boolean;
     captureStorageScope?: (expected?: {
         path: string;
         profile: string;
@@ -418,7 +460,7 @@ interface TelegramLockedPollingRuntimeDeps<TContext extends TelegramLockContext>
     /** Actual session identity from the host owner; captured at polling startup, never synthesized by Delivery. */
     getSessionId?: (ctx: TContext) => string | undefined;
     formatStartBlockedMessage?: (ctx: TContext) => string;
-    startPolling: (ctx: TContext, options?: TelegramLockedPollingStartOptions) => void | Promise<void>;
+    startPolling: (ctx: TContext, options?: TelegramLockedPollingStartOptions, replacedUnresponsive?: boolean) => void | Promise<void>;
     stopPolling: () => Promise<void>;
     registerFollowerWithOwner?: (ctx: TContext, owner: TelegramLockEntry, options?: TelegramFollowerRegistrationOptions) => TelegramFollowerRegistrationResult | Promise<TelegramFollowerRegistrationResult>;
     restoreFollowerWithOwner?: (ctx: TContext, owner: TelegramLockEntry) => boolean | undefined | Promise<boolean | undefined>;

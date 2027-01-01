@@ -6,6 +6,7 @@ import * as Media from "../../lib/media.ts";
 import * as Menu from "../../lib/menu.ts";
 import * as Model from "../../lib/model.ts";
 import * as Outbound from "../../lib/outbound.ts";
+import * as PromptTemplates from "../../lib/prompt-templates.ts";
 import * as Queue from "../../lib/queue.ts";
 import * as Routing from "../../lib/routing.ts";
 import * as Runtime from "../../lib/runtime.ts";
@@ -199,6 +200,7 @@ export interface RouteHarnessOptions {
 }
 
 export function createRouteHarness(options: RouteHarnessOptions = {}) {
+  const getCommands = options.getCommands ?? (() => []);
   const events: string[] = [];
   const model: TestModel = { provider: "test", id: "model" };
   const bridgeRuntime = Runtime.createTelegramBridgeRuntime();
@@ -367,7 +369,10 @@ export function createRouteHarness(options: RouteHarnessOptions = {}) {
     validateThreadName: options.validateThreadName,
     renameCurrentThread: options.renameCurrentThread,
     resetCurrentThreadName: options.resetCurrentThreadName,
-    getCommands: options.getCommands ?? (() => []),
+    getCommands,
+    getPromptTemplateMenuEntries: PromptTemplates.createTelegramPromptTemplateMenuGetter({
+      getCommands, getReservedCommandNames: Commands.getTelegramReservedCommandNames,
+    }),
     downloadFile:
       options.downloadFile ??
       (async (_fileId, fileName) => `/tmp/${fileName}`),

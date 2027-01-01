@@ -29,7 +29,9 @@ Use emoji as stable semantic markers, not decoration. Emoji carry transportable 
 | `🧠` | Model thinking controls | Thinking menus and status rows | Thinking activity quotes omit this icon and their header entirely to minimize chat height. |
 | `📎` | Attachment | Attachment summaries, queue rows for attachment-only turns | Not for thread binding. |
 | `👁` | Read-only inspection | State/detail viewers and inspection entrypoints | Opens evidence without mutating the inspected object; do not use for edit or refresh actions. |
-| `🔐` | Access control / permissions | Access settings row/card and `/group` command | Owns profile allowlist, blocklist, and opt-in group controls; never grants transport authority. |
+| `🔐` | Access control / permissions | Access entry, overview, user card heading and `/access` command | Use `⚙️` for navigation to the full permission settings, not another lock. |
+| `👤` | Guest Mode | Guest Mode settings row and heading | Distinguishes guest access from the active group (`👥`). |
+| `🔑` | Allowed users | Allowlist row and heading | A grant is not operator or transport authority. |
 
 ### Command And Control Actions
 
@@ -42,8 +44,12 @@ Use emoji as stable semantic markers, not decoration. Emoji carry transportable 
 | `🛑` | Terminal agent failure | Private operator notice after Pi settles without recovery | Never for a manual abort, intermediate retry, tool failure or ordinary refusal. Use a bold fixed heading with an optional filtered diagnostic in a separate code span. |
 | `⏹️` | Abort current Pi work | `/abort` command description and active `/stop` result | Stops active work; accompanying copy states separately when queued work is cleared. |
 | `🟥` | Destructive stop command | `/stop` command description | Strong warning at the command/action entrypoint; standalone results use the more precise idle or abort state icon. |
+| `👑` | Telegram leadership | `/leader` and confirmed leadership status | Use `📡` for connectivity, not leadership. |
+| `👥` | Group access | `/group`, group list and policy card | Group policy is independent of profile-wide user grants. |
+| `➖` | Remove allowlist access | Revoke access and successful revocation | Does not block the user; `🚫` marks Block user. |
 | `🚪` | Quit this Pi instance | `/quit` catalogue entry, confirmation and quit-request feedback | Orderly process exit, not Telegram disconnect, work abort alone, data deletion or force-kill. |
 | `🆕` | New session / fresh start | `/new`, session replacement notices | `/new` replaces the active Pi session while preserving the current classic chat or Thread target; use it only for a real session reset. |
+| `🔃` | Reload Pi resources | `/reload` and its confirmation | Reload extensions and other Pi resources in the current session. |
 | `🔄` | Refresh | Queue refresh row and future refresh buttons | Re-fetch/re-render current surface, not transport reconnect. |
 | `🔀` | Reroute to an existing target | Root `🔀 Reroute: send it to a Pi thread` button, the `🔀 Reroute … to:` submenu heading | Crossing arrows mean the held message branches off to another live thread; its target buttons use `🧵`. |
 | `🔁` | Replace/restore mode | Root `🔁 Restore: move a Pi into this tab` button and the `🔁 Restore a Pi into this tab:` submenu heading | Same marker for the action at both levels, like `🔀` for Reroute; its target buttons use `🧵`. |

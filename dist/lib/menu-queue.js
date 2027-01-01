@@ -192,7 +192,8 @@ async function handleTelegramQueueMenuCallback(callbackQueryId, data, replyChatI
     }
     const guestPickMatch = data.match(/^queue:guest-pick:(\d+)$/);
     if (guestPickMatch) {
-        await handleTelegramGuestQueueMenuPick(callbackQueryId, replyChatId, replyMessageId, Number(guestPickMatch[1]), deps);
+        const queueOrder = Number(guestPickMatch[1]);
+        await showTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps.findGuestItem(queueOrder), deps, { guestOrder: queueOrder });
         return true;
     }
     const guestSkipMatch = data.match(/^queue:guest-skip:(\d+)$/);
@@ -213,22 +214,22 @@ async function handleTelegramQueueMenuCallback(callbackQueryId, data, replyChatI
     }
     const pickMatch = data.match(/^queue:pick:(-?\d+):(\d+)$/);
     if (pickMatch) {
-        await handleTelegramQueueMenuPick(callbackQueryId, replyChatId, replyMessageId, Number(pickMatch[1]), Number(pickMatch[2]), deps);
+        await showTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps.findItem(Number(pickMatch[1]), Number(pickMatch[2])), deps);
         return true;
     }
     const prioSetMatch = data.match(/^queue:(?:lane-set|prio-set):(-?\d+):(\d+):(steer|priority|normal)$/);
     if (prioSetMatch) {
-        await handleTelegramQueueMenuLaneSet(callbackQueryId, replyChatId, replyMessageId, Number(prioSetMatch[1]), Number(prioSetMatch[2]), prioSetMatch[3] === "normal" ? "default" : prioSetMatch[3], ctx, deps);
+        await changeTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, Number(prioSetMatch[1]), Number(prioSetMatch[2]), { lane: prioSetMatch[3] === "normal" ? "default" : prioSetMatch[3] }, ctx, deps);
         return true;
     }
     const prioMatch = data.match(/^queue:prio:(-?\d+):(\d+)$/);
     if (prioMatch) {
-        await handleTelegramQueueMenuPriority(callbackQueryId, replyChatId, replyMessageId, Number(prioMatch[1]), Number(prioMatch[2]), ctx, deps);
+        await changeTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, Number(prioMatch[1]), Number(prioMatch[2]), "toggle-priority", ctx, deps);
         return true;
     }
     const skipSetMatch = data.match(/^queue:skip-set:(-?\d+):(\d+):(skip|keep)$/);
     if (skipSetMatch) {
-        await handleTelegramQueueMenuSkipSet(callbackQueryId, replyChatId, replyMessageId, Number(skipSetMatch[1]), Number(skipSetMatch[2]), skipSetMatch[3] === "skip", ctx, deps);
+        await changeTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, Number(skipSetMatch[1]), Number(skipSetMatch[2]), { skipped: skipSetMatch[3] === "skip" }, ctx, deps);
         return true;
     }
     return false;
@@ -248,83 +249,48 @@ async function updateTelegramQueueMenuList(callbackQueryId, replyChatId, replyMe
 async function refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps) {
     await updateTelegramQueueMenuList(callbackQueryId, replyChatId, replyMessageId, deps, "Item no longer in queue");
 }
-async function handleTelegramGuestQueueMenuPick(callbackQueryId, replyChatId, replyMessageId, queueOrder, deps) {
-    const item = deps.findGuestItem(queueOrder);
+async function showTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, item, deps, presentation = "silent") {
     if (!item) {
         return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
     }
-    await deps.updateQueueMessage(replyChatId, replyMessageId, getTelegramQueueMenuItemText(item), item.dispatchProtected || item.attemptFrozen
-        ? buildTelegramQueueItemSubmenuReplyMarkup(item)
-        : buildTelegramGuestQueueItemSubmenuReplyMarkup(queueOrder));
-    await deps.answerCallbackQuery(callbackQueryId);
+    await deps.updateQueueMessage(replyChatId, replyMessageId, getTelegramQueueMenuItemText(item), typeof presentation === "object" && !item.dispatchProtected && !item.attemptFrozen
+        ? buildTelegramGuestQueueItemSubmenuReplyMarkup(presentation.guestOrder)
+        : buildTelegramQueueItemSubmenuReplyMarkup(item));
+    if (presentation === "lane") {
+        await deps.answerCallbackQuery(callbackQueryId, item.queueLane === "steer" ? "Steer selected" : item.queueLane === "priority" ? "Prioritized" : "Normal priority");
+    }
+    else {
+        await deps.answerCallbackQuery(callbackQueryId);
+    }
 }
-async function handleTelegramQueueMenuPick(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, deps) {
+async function changeTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, selection, ctx, deps) {
     const item = deps.findItem(chatId, msgId);
     if (!item) {
         return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
     }
-    await deps.updateQueueMessage(replyChatId, replyMessageId, getTelegramQueueMenuItemText(item), buildTelegramQueueItemSubmenuReplyMarkup(item));
-    await deps.answerCallbackQuery(callbackQueryId);
-}
-async function handleTelegramQueueMenuPriority(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, ctx, deps) {
-    const item = deps.findItem(chatId, msgId);
-    if (!item) {
-        return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
-    }
-    await updateTelegramQueueMenuLane(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, item.queueLane === "priority" ? "default" : "priority", ctx, deps);
-}
-async function handleTelegramQueueMenuLaneSet(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, lane, ctx, deps) {
-    const item = deps.findItem(chatId, msgId);
-    if (!item) {
-        return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
-    }
-    await updateTelegramQueueMenuLane(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, lane, ctx, deps);
-}
-async function updateTelegramQueueMenuLane(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, lane, ctx, deps) {
-    if (!deps.setLane(chatId, msgId, lane)) {
+    const flags = selection === "toggle-priority"
+        ? { lane: item.queueLane === "priority" ? "default" : "priority" }
+        : selection;
+    if (!deps.setFlags(chatId, msgId, flags)) {
         await deps.answerCallbackQuery(callbackQueryId, "Queue item is protected");
         return;
     }
     deps.updateStatus(ctx);
-    const updated = deps.findItem(chatId, msgId);
-    if (!updated) {
-        return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
-    }
-    await deps.updateQueueMessage(replyChatId, replyMessageId, getTelegramQueueMenuItemText(updated), buildTelegramQueueItemSubmenuReplyMarkup(updated));
-    await deps.answerCallbackQuery(callbackQueryId, updated.queueLane === "steer" ? "Steer selected" : updated.queueLane === "priority" ? "Prioritized" : "Normal priority");
-}
-async function handleTelegramQueueMenuSkipSet(callbackQueryId, replyChatId, replyMessageId, chatId, msgId, skipped, ctx, deps) {
-    const item = deps.findItem(chatId, msgId);
-    if (!item) {
-        return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
-    }
-    if (!deps.setSkipped(chatId, msgId, skipped)) {
-        await deps.answerCallbackQuery(callbackQueryId, "Queue item is protected");
-        return;
-    }
-    deps.updateStatus(ctx);
-    const updated = deps.findItem(chatId, msgId);
-    if (!updated) {
-        return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
-    }
-    await deps.updateQueueMessage(replyChatId, replyMessageId, getTelegramQueueMenuItemText(updated), buildTelegramQueueItemSubmenuReplyMarkup(updated));
-    await deps.answerCallbackQuery(callbackQueryId);
+    await showTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps.findItem(chatId, msgId), deps, flags.lane === undefined ? "silent" : "lane");
 }
 export function createTelegramQueueMenuRuntime(deps) {
-    const sendQueueMenuMessage = createQueueMenuSendMessageAdapter(deps.sendInteractiveMessage);
     const editQueueMenuMessage = createQueueMenuEditMessageAdapter(deps.editInteractiveMessage);
     return {
-        openQueueMenu: (chatId, replyToMessageId, ctx, threadId, options) => {
+        async openQueueMenu(chatId, _replyToMessageId, ctx, threadId, options) {
             const delivery = createTelegramMenuDelivery({ chatId, threadId }, options, deps);
-            return createOpenQueueMenu({
-                getQueuedItems: deps.telegramQueueStore.getQueuedItems,
-                hasPendingDispatch: deps.hasPendingDispatch,
-                getModelMenuState: (chat, context) => deps.getModelMenuState(chat, context, threadId),
-                storeModelMenuState: delivery.storeModelMenuState,
-                sendInteractiveMessage: delivery.assertAuthority
-                    ? createQueueMenuSendMessageAdapter(delivery.sendInteractiveMessage)
-                    : sendQueueMenuMessage,
-            })(chatId, replyToMessageId, ctx);
+            const state = await deps.getModelMenuState(chatId, ctx, threadId);
+            const items = toTelegramQueueMenuItems(deps.telegramQueueStore.getQueuedItems(), deps.hasPendingDispatch?.());
+            const messageId = await delivery.sendInteractiveMessage(chatId, getTelegramQueueMenuListText(items), "html", buildTelegramQueueMenuReplyMarkup(items));
+            if (messageId === undefined)
+                return;
+            state.messageId = messageId;
+            state.mode = "queue";
+            await delivery.storeModelMenuState(state);
         },
         handleCallbackQuery: createQueueMenuCallbackHandler({
             hasPendingDispatch: deps.hasPendingDispatch,
@@ -337,19 +303,6 @@ export function createTelegramQueueMenuRuntime(deps) {
             updateStatus: deps.updateStatus,
             dismissGuestPlaceholder: deps.dismissGuestPlaceholder,
         }),
-    };
-}
-function createOpenQueueMenu(deps) {
-    return async (chatId, replyToMessageId, ctx) => {
-        const state = await deps.getModelMenuState(chatId, ctx);
-        const menuItems = toTelegramQueueMenuItems(deps.getQueuedItems(), deps.hasPendingDispatch?.());
-        const text = getTelegramQueueMenuListText(menuItems);
-        const messageId = await deps.sendInteractiveMessage(chatId, replyToMessageId, text, buildTelegramQueueMenuReplyMarkup(menuItems));
-        if (messageId === undefined)
-            return;
-        state.messageId = messageId;
-        state.mode = "queue";
-        deps.storeModelMenuState(state);
     };
 }
 function createQueueMenuCallbackHandler(deps) {
@@ -403,8 +356,7 @@ function createQueueMenuCallbackHandler(deps) {
                     dismissGuestPlaceholder: deps.dismissGuestPlaceholder,
                 });
             },
-            setLane: (cId, rId, lane) => applyQueuedTelegramPromptMenuFlags(cId, rId, ctx, flagDeps, () => ({ lane })),
-            setSkipped: (cId, rId, skipped) => applyQueuedTelegramPromptMenuFlags(cId, rId, ctx, flagDeps, () => ({ skipped })),
+            setFlags: (cId, rId, flags) => applyQueuedTelegramPromptMenuFlags(cId, rId, ctx, flagDeps, flags),
             updateQueueMessage: deps.editInteractiveMessage,
             answerCallbackQuery: deps.answerCallbackQuery,
             updateStatus: deps.updateStatus,
@@ -429,10 +381,9 @@ async function skipQueuedTelegramGuestPrompt(queueOrder, ctx, deps) {
     return true;
 }
 /** Each menu selection changes one dimension through the existing Queue owner. */
-function applyQueuedTelegramPromptMenuFlags(chatId, replyToMessageId, ctx, deps, chooseFlags) {
+function applyQueuedTelegramPromptMenuFlags(chatId, replyToMessageId, ctx, deps, flags) {
     const item = findTelegramQueueItem(deps.getQueueSnapshot(), chatId, replyToMessageId);
-    const flags = item ? chooseFlags(item) : undefined;
-    if (!item || item.kind !== "prompt" || !flags)
+    if (!item || item.kind !== "prompt")
         return false;
     const view = findTelegramQueueItem(toTelegramQueueMenuItems(deps.getQueueSnapshot(), deps.hasPendingDispatch?.()), chatId, replyToMessageId);
     if (!view || (flags.lane !== undefined && !view.canSelectLane) || (flags.skipped !== undefined && !view.canSelectDisposition))
@@ -447,11 +398,6 @@ function applyQueuedTelegramPromptMenuFlags(chatId, replyToMessageId, ctx, deps,
     return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx, { chatId }) ||
         ((flags.lane === undefined || flags.lane === item.queueLane) &&
             (flags.skipped === undefined || flags.skipped === (item.reactionSuppressionEmoji !== undefined)));
-}
-function createQueueMenuSendMessageAdapter(sendInteractiveMessage) {
-    return (chatId, _replyToMessageId, text, replyMarkup) => {
-        return sendInteractiveMessage(chatId, text, "html", replyMarkup);
-    };
 }
 function createQueueMenuEditMessageAdapter(editInteractiveMessage) {
     return (chatId, messageId, text, replyMarkup) => {

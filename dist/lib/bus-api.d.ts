@@ -4,6 +4,7 @@
  * Wraps the direct Telegram Bot API runtime so follower instances can route outbound calls through the bus leader
  */
 import { type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDeliveryObservation, type TelegramBusSelectedMenuTextEffect } from "./bus.ts";
+import type { TelegramTarget } from "./target.ts";
 import type { TelegramButtonPublicationObserver, TelegramButtonPublicationEditor } from "./outbound-buttons.ts";
 import type { TelegramApiCallOptions, TelegramBridgeApiRuntime } from "./telegram-api.ts";
 export type TelegramBusApiCall = (method: string, args: unknown[], localOptions?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<unknown>;
@@ -16,10 +17,8 @@ export interface TelegramBusAwareApiRuntimeDeps {
     getQuestionBotId?: () => number | undefined;
     ownsDirect: () => boolean;
     callFollowerApi: TelegramBusApiCall;
-    getDefaultTarget?: () => {
-        chatId: number;
-        threadId?: number;
-    } | undefined;
+    getDefaultTarget?: () => TelegramTarget | undefined;
+    getFollowerTarget?: () => TelegramTarget | undefined;
     captureDirectArtifactAuthority?: () => (() => boolean) | undefined;
     captureFollowerArtifactRegistration?: () => {
         incarnation: string;

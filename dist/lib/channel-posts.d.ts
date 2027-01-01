@@ -145,7 +145,7 @@ export declare function publishTelegramChannelPost(input: {
         username?: string;
         title?: string;
     }>;
-    send(channel: TelegramChannelPostAddress, markdown: string): Promise<{
+    send(channel: TelegramChannelPostAddress, markdown: string, channelId: number): Promise<{
         messageId: number;
         chat: {
             id: number;
@@ -168,6 +168,26 @@ export declare function registerTelegramChannelPostListTool(pi: ExtensionAPI, de
 export declare function openTelegramChannelPostJournalStore(input: {
     profileName: string;
     botToken: string;
+    agentDir?: string;
 }): TelegramChannelPostJournalStore;
+/** Render retained authored Markdown with the same Telegram HTML contract as publication. */
+export declare function renderTelegramChannelPostMarkdown(markdown: string): string;
+export interface TelegramChannelPostMutationOperation {
+    kind: "editText" | "editCaption" | "delete";
+    operationId: string;
+    mutationId: string;
+    channelId: number;
+    messageId: number;
+    text?: string;
+    caption?: string;
+}
+/** Verify one retained mutation fence against the exact requested operation. */
+export declare function verifyTelegramChannelPostMutation(record: TelegramChannelPostRecord | undefined, operation: TelegramChannelPostMutationOperation): {
+    requestedChannel: TelegramChannelPostAddress;
+    channelId: number;
+    messageId: number;
+    text?: string;
+    caption?: string;
+};
 export declare function createTelegramChannelPostJournalStore(options: TelegramChannelPostJournalStoreOptions): TelegramChannelPostJournalStore;
 export {};

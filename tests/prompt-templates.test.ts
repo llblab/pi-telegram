@@ -42,6 +42,22 @@ test("Both menus rank explicit metadata without exposing Pi's first-line fallbac
   assert.ok(large.length <= 3800 && large.endsWith("Status"));
 });
 
+test("Prompt menu metadata accepts literal markup but never aliases, partial or ambiguous headers", t => {
+  const dir = mkdtempSync(join(tmpdir(), "prompt-header-")), path = join(dir, "test.md");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const entry = (header: string) => {
+    writeFileSync(path, "---\n" + header + "\n---\nPrivate body");
+    return telegramPromptTemplateMenuEntry({ command: "test", path, description: "Private fallback" });
+  };
+  assert.deepEqual(entry("emoji: '🧩'\ndescription: >-\n  Parse & check\n  *literal*"),
+    { command: "test", emoji: "🧩", description: "Parse & check *literal*" });
+  assert.deepEqual(entry("---custom: ok\ndescription: !!str 0123\nemoji: 🔍"),
+    { command: "test", emoji: "🔍", description: "0123" });
+  for (const header of ["hidden: &label Private\ndescription: *label", "description: !custom Private", "description: A\ndescription: B",
+    "description: Private\n---incomplete\nbad: [", "description: " + "x".repeat(16384)])
+    assert.deepEqual(entry(header), { command: "test" });
+});
+
 function createCommand(
   name: string,
   source: PiSlashCommandInfo["source"],

@@ -7,8 +7,13 @@
 import { createHash } from "node:crypto";
 import { posix, resolve } from "node:path";
 
+declare const workspacePathBrand: unique symbol;
+
+/** Canonical Workspace identity, not a filesystem access path or a realpath proof. */
+export type TelegramWorkspacePath = string & { readonly [workspacePathBrand]: true };
+
 export interface TelegramWorkspaceBindingIdentity {
-  cwd: string;
+  cwd: TelegramWorkspacePath;
   workspaceKey: string;
   /** Exact durable Pi session identity; absent only on legacy cwd-only bindings. */
   sessionId?: string;
@@ -46,7 +51,7 @@ export function createTelegramSessionKey(
 
 export function normalizeTelegramWorkspacePath(
   cwd: string,
-): string | undefined {
+): TelegramWorkspacePath | undefined {
   const trimmed = cwd.trim();
   if (!trimmed) return undefined;
   const normalized = trimmed.startsWith("/")
@@ -54,12 +59,12 @@ export function normalizeTelegramWorkspacePath(
     : resolve(trimmed).replaceAll("\\", "/");
   const withoutTrailingSeparators =
     normalized.length > 1 ? normalized.replace(/\/+$/u, "") : normalized;
-  return process.platform === "win32"
+  return (process.platform === "win32"
     ? withoutTrailingSeparators.replace(
         /^([A-Z]):/u,
         (_, drive: string) => `${drive.toLowerCase()}:`,
       )
-    : withoutTrailingSeparators;
+    : withoutTrailingSeparators) as TelegramWorkspacePath;
 }
 
 export function createTelegramWorkspaceDirectoryKey(
@@ -95,7 +100,7 @@ function createTelegramWorkspaceInstanceSlot(
 }
 
 export function createTelegramWorkspaceBindingIdentityWithKey(
-  cwd: string,
+  cwd: TelegramWorkspacePath,
   workspaceKey: string,
   ordinal: number,
   sessionId?: string,

@@ -17,30 +17,6 @@ export class TelegramWorkspaceSlotUnavailableError extends Error {
 function isSlot(slot) {
     return /^[a-z]$/u.test(slot);
 }
-function isValidTarget(value) {
-    if (!value || typeof value !== "object")
-        return false;
-    const target = value;
-    return (typeof target.chatId === "number" &&
-        Number.isFinite(target.chatId) &&
-        (target.threadId === undefined ||
-            (typeof target.threadId === "number" &&
-                Number.isFinite(target.threadId))));
-}
-function sameTarget(left, right) {
-    return left.chatId === right.chatId && left.threadId === right.threadId;
-}
-function isValidLeaderIdentity(value) {
-    if (!value || typeof value !== "object")
-        return false;
-    const leader = value;
-    const bindingKeyValid = leader.bindingKey === undefined ||
-        (typeof leader.bindingKey === "string" && leader.bindingKey.length > 0);
-    const targetValid = leader.target === undefined || isValidTarget(leader.target);
-    return (bindingKeyValid &&
-        targetValid &&
-        (leader.bindingKey !== undefined || leader.target !== undefined));
-}
 function isValidSnapshot(bindings, reservedSlots, nowMs) {
     if (!Number.isFinite(nowMs) || nowMs < 0)
         return false;
@@ -95,19 +71,7 @@ export function compareTelegramWorkspaceEligibleVictims(left, right) {
                 ? 1
                 : 0));
 }
-function eligibleByInactivity(bindings, reservedSlots, nowMs) {
-    const reserved = new Set(reservedSlots);
-    return bindings
-        .filter((binding) => {
-        const inactiveSinceMs = confirmedInactiveSinceMs(binding.inactiveSinceMs);
-        return (binding.protection === "eligible" &&
-            !reserved.has(binding.slot) &&
-            inactiveSinceMs !== undefined &&
-            inactiveSinceMs <= nowMs);
-    })
-        .sort(compareTelegramWorkspaceEligibleVictims);
-}
-/** Caller must recheck exact ownership and protected work before retirement. */
+/** Only the leader may turn full occupancy into an assignment release. */
 export function planTelegramWorkspaceSlotAllocation(input) {
     const { bindings, reservedSlots, nowMs } = input;
     if (!isValidSnapshot(bindings, reservedSlots, nowMs)) {
@@ -121,25 +85,5 @@ export function planTelegramWorkspaceSlotAllocation(input) {
         if (!occupied.has(slot))
             return { kind: "free", slot };
     }
-    const eligible = eligibleByInactivity(bindings, reservedSlots, nowMs);
-    const candidate = eligible.find((binding) => !binding.pressureDeferred);
-    return candidate
-        ? { kind: "reclaim", candidate: { ...candidate } }
-        : { kind: "blocked", reason: eligible.length ? "recent-activity" : "protected-capacity" };
-}
-/** Keep the leader in occupancy, but never let it win the shared allocation policy. */
-export function selectTelegramWorkspaceMixedSlot(input) {
-    const { candidates, reservedSlots, leader, nowMs } = input;
-    if (!isValidLeaderIdentity(leader) || candidates.some(candidate => (candidate.kind !== "detached" && candidate.kind !== "pruned-follower") ||
-        !isValidTarget(candidate.target)))
-        return { kind: "blocked", reason: "invalid-state" };
-    const bindings = candidates.map(candidate => candidate.bindingKey === leader.bindingKey || (leader.target && sameTarget(candidate.target, leader.target))
-        ? { ...candidate, protection: "protected" }
-        : candidate);
-    const result = planTelegramWorkspaceSlotAllocation({ bindings, reservedSlots, nowMs });
-    if (result.kind !== "reclaim")
-        return result;
-    const { bindingKey, slot, inactiveSinceMs } = result.candidate;
-    const { kind, target } = candidates.find(row => row.bindingKey === bindingKey);
-    return { kind, bindingKey, slot, inactiveSinceMs: inactiveSinceMs, target: { ...target } };
+    return { kind: "blocked", reason: "full" };
 }

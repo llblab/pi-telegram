@@ -239,12 +239,7 @@ interface TelegramQueueMenuCallbackDeps<Context = unknown> {
   ) => TelegramQueueMenuItem | undefined;
   findGuestItem: (queueOrder: number) => TelegramQueueMenuItem | undefined;
   skipGuest: (queueOrder: number, ctx: Context) => Promise<boolean>;
-  setLane: (chatId: number, replyToMessageId: number, lane: Exclude<Queue.TelegramQueueLane, "control">) => boolean;
-  setSkipped: (
-    chatId: number,
-    replyToMessageId: number,
-    skipped: boolean,
-  ) => boolean;
+  setFlags: (chatId: number, replyToMessageId: number, flags: TelegramQueueMenuFlags) => boolean;
   updateQueueMessage: (
     chatId: number,
     messageId: number,
@@ -294,12 +289,9 @@ async function handleTelegramQueueMenuCallback<Context>(
   }
   const guestPickMatch = data.match(/^queue:guest-pick:(\d+)$/);
   if (guestPickMatch) {
-    await handleTelegramGuestQueueMenuPick(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      Number(guestPickMatch[1]),
-      deps,
+    const queueOrder = Number(guestPickMatch[1]);
+    await showTelegramQueueMenuItem(
+      callbackQueryId, replyChatId, replyMessageId, deps.findGuestItem(queueOrder), deps, { guestOrder: queueOrder },
     );
     return true;
   }
@@ -332,12 +324,9 @@ async function handleTelegramQueueMenuCallback<Context>(
   }
   const pickMatch = data.match(/^queue:pick:(-?\d+):(\d+)$/);
   if (pickMatch) {
-    await handleTelegramQueueMenuPick(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      Number(pickMatch[1]),
-      Number(pickMatch[2]),
+    await showTelegramQueueMenuItem(
+      callbackQueryId, replyChatId, replyMessageId,
+      deps.findItem(Number(pickMatch[1]), Number(pickMatch[2])),
       deps,
     );
     return true;
@@ -346,13 +335,13 @@ async function handleTelegramQueueMenuCallback<Context>(
     /^queue:(?:lane-set|prio-set):(-?\d+):(\d+):(steer|priority|normal)$/,
   );
   if (prioSetMatch) {
-    await handleTelegramQueueMenuLaneSet(
+    await changeTelegramQueueMenuItem(
       callbackQueryId,
       replyChatId,
       replyMessageId,
       Number(prioSetMatch[1]),
       Number(prioSetMatch[2]),
-      prioSetMatch[3] === "normal" ? "default" : prioSetMatch[3] as "steer" | "priority",
+      { lane: prioSetMatch[3] === "normal" ? "default" : prioSetMatch[3] as "steer" | "priority" },
       ctx,
       deps,
     );
@@ -360,12 +349,13 @@ async function handleTelegramQueueMenuCallback<Context>(
   }
   const prioMatch = data.match(/^queue:prio:(-?\d+):(\d+)$/);
   if (prioMatch) {
-    await handleTelegramQueueMenuPriority(
+    await changeTelegramQueueMenuItem(
       callbackQueryId,
       replyChatId,
       replyMessageId,
       Number(prioMatch[1]),
       Number(prioMatch[2]),
+      "toggle-priority",
       ctx,
       deps,
     );
@@ -373,13 +363,13 @@ async function handleTelegramQueueMenuCallback<Context>(
   }
   const skipSetMatch = data.match(/^queue:skip-set:(-?\d+):(\d+):(skip|keep)$/);
   if (skipSetMatch) {
-    await handleTelegramQueueMenuSkipSet(
+    await changeTelegramQueueMenuItem(
       callbackQueryId,
       replyChatId,
       replyMessageId,
       Number(skipSetMatch[1]),
       Number(skipSetMatch[2]),
-      skipSetMatch[3] === "skip",
+      { skipped: skipSetMatch[3] === "skip" },
       ctx,
       deps,
     );
@@ -432,196 +422,61 @@ async function refreshStaleTelegramQueueMenuItem<Context>(
   );
 }
 
-async function handleTelegramGuestQueueMenuPick<Context>(
+async function showTelegramQueueMenuItem<Context>(
   callbackQueryId: string,
   replyChatId: number,
   replyMessageId: number,
-  queueOrder: number,
+  item: TelegramQueueMenuItem | undefined,
   deps: TelegramQueueMenuCallbackDeps<Context>,
+  presentation: "silent" | "lane" | { guestOrder: number } = "silent",
 ): Promise<void> {
-  const item = deps.findGuestItem(queueOrder);
   if (!item) {
-    return refreshStaleTelegramQueueMenuItem(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      deps,
-    );
+    return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
   }
   await deps.updateQueueMessage(
     replyChatId,
     replyMessageId,
     getTelegramQueueMenuItemText(item),
-    item.dispatchProtected || item.attemptFrozen
-      ? buildTelegramQueueItemSubmenuReplyMarkup(item)
-      : buildTelegramGuestQueueItemSubmenuReplyMarkup(queueOrder),
+    typeof presentation === "object" && !item.dispatchProtected && !item.attemptFrozen
+      ? buildTelegramGuestQueueItemSubmenuReplyMarkup(presentation.guestOrder)
+      : buildTelegramQueueItemSubmenuReplyMarkup(item),
   );
-  await deps.answerCallbackQuery(callbackQueryId);
-}
-
-async function handleTelegramQueueMenuPick<Context>(
-  callbackQueryId: string,
-  replyChatId: number,
-  replyMessageId: number,
-  chatId: number,
-  msgId: number,
-  deps: TelegramQueueMenuCallbackDeps<Context>,
-): Promise<void> {
-  const item = deps.findItem(chatId, msgId);
-  if (!item) {
-    return refreshStaleTelegramQueueMenuItem(
+  if (presentation === "lane") {
+    await deps.answerCallbackQuery(
       callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      deps,
+      item.queueLane === "steer" ? "Steer selected" : item.queueLane === "priority" ? "Prioritized" : "Normal priority",
     );
+  } else {
+    await deps.answerCallbackQuery(callbackQueryId);
   }
-  await deps.updateQueueMessage(
-    replyChatId,
-    replyMessageId,
-    getTelegramQueueMenuItemText(item),
-    buildTelegramQueueItemSubmenuReplyMarkup(item),
-  );
-  await deps.answerCallbackQuery(callbackQueryId);
 }
 
-async function handleTelegramQueueMenuPriority<Context>(
+async function changeTelegramQueueMenuItem<Context>(
   callbackQueryId: string,
   replyChatId: number,
   replyMessageId: number,
   chatId: number,
   msgId: number,
+  selection: TelegramQueueMenuFlags | "toggle-priority",
   ctx: Context,
   deps: TelegramQueueMenuCallbackDeps<Context>,
 ): Promise<void> {
   const item = deps.findItem(chatId, msgId);
   if (!item) {
-    return refreshStaleTelegramQueueMenuItem(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      deps,
-    );
+    return refreshStaleTelegramQueueMenuItem(callbackQueryId, replyChatId, replyMessageId, deps);
   }
-  await updateTelegramQueueMenuLane(
-    callbackQueryId,
-    replyChatId,
-    replyMessageId,
-    chatId,
-    msgId,
-    item.queueLane === "priority" ? "default" : "priority",
-    ctx,
-    deps,
-  );
-}
-
-async function handleTelegramQueueMenuLaneSet<Context>(
-  callbackQueryId: string,
-  replyChatId: number,
-  replyMessageId: number,
-  chatId: number,
-  msgId: number,
-  lane: Exclude<Queue.TelegramQueueLane, "control">,
-  ctx: Context,
-  deps: TelegramQueueMenuCallbackDeps<Context>,
-): Promise<void> {
-  const item = deps.findItem(chatId, msgId);
-  if (!item) {
-    return refreshStaleTelegramQueueMenuItem(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      deps,
-    );
-  }
-  await updateTelegramQueueMenuLane(
-    callbackQueryId,
-    replyChatId,
-    replyMessageId,
-    chatId,
-    msgId,
-    lane,
-    ctx,
-    deps,
-  );
-}
-
-async function updateTelegramQueueMenuLane<Context>(
-  callbackQueryId: string,
-  replyChatId: number,
-  replyMessageId: number,
-  chatId: number,
-  msgId: number,
-  lane: Exclude<Queue.TelegramQueueLane, "control">,
-  ctx: Context,
-  deps: TelegramQueueMenuCallbackDeps<Context>,
-): Promise<void> {
-  if (!deps.setLane(chatId, msgId, lane)) {
+  const flags: TelegramQueueMenuFlags = selection === "toggle-priority"
+    ? { lane: item.queueLane === "priority" ? "default" : "priority" }
+    : selection;
+  if (!deps.setFlags(chatId, msgId, flags)) {
     await deps.answerCallbackQuery(callbackQueryId, "Queue item is protected");
     return;
   }
   deps.updateStatus(ctx);
-  const updated = deps.findItem(chatId, msgId);
-  if (!updated) {
-    return refreshStaleTelegramQueueMenuItem(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      deps,
-    );
-  }
-  await deps.updateQueueMessage(
-    replyChatId,
-    replyMessageId,
-    getTelegramQueueMenuItemText(updated),
-    buildTelegramQueueItemSubmenuReplyMarkup(updated),
+  await showTelegramQueueMenuItem(
+    callbackQueryId, replyChatId, replyMessageId, deps.findItem(chatId, msgId), deps,
+    flags.lane === undefined ? "silent" : "lane",
   );
-  await deps.answerCallbackQuery(
-    callbackQueryId,
-    updated.queueLane === "steer" ? "Steer selected" : updated.queueLane === "priority" ? "Prioritized" : "Normal priority",
-  );
-}
-
-async function handleTelegramQueueMenuSkipSet<Context>(
-  callbackQueryId: string,
-  replyChatId: number,
-  replyMessageId: number,
-  chatId: number,
-  msgId: number,
-  skipped: boolean,
-  ctx: Context,
-  deps: TelegramQueueMenuCallbackDeps<Context>,
-): Promise<void> {
-  const item = deps.findItem(chatId, msgId);
-  if (!item) {
-    return refreshStaleTelegramQueueMenuItem(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      deps,
-    );
-  }
-  if (!deps.setSkipped(chatId, msgId, skipped)) {
-    await deps.answerCallbackQuery(callbackQueryId, "Queue item is protected");
-    return;
-  }
-  deps.updateStatus(ctx);
-  const updated = deps.findItem(chatId, msgId);
-  if (!updated) {
-    return refreshStaleTelegramQueueMenuItem(
-      callbackQueryId,
-      replyChatId,
-      replyMessageId,
-      deps,
-    );
-  }
-  await deps.updateQueueMessage(
-    replyChatId,
-    replyMessageId,
-    getTelegramQueueMenuItemText(updated),
-    buildTelegramQueueItemSubmenuReplyMarkup(updated),
-  );
-  await deps.answerCallbackQuery(callbackQueryId);
 }
 
 interface TelegramQueueMenuCallbackQuery {
@@ -678,29 +533,21 @@ export function createTelegramQueueMenuRuntime<
   updateStatus: (ctx: Context) => void;
   dismissGuestPlaceholder?: (inlineMessageId: string) => Promise<void>;
 }): TelegramQueueMenuRuntime<Context> {
-  const sendQueueMenuMessage = createQueueMenuSendMessageAdapter(
-    deps.sendInteractiveMessage,
-  );
   const editQueueMenuMessage = createQueueMenuEditMessageAdapter(
     deps.editInteractiveMessage,
   );
   return {
-    openQueueMenu: (chatId, replyToMessageId, ctx, threadId, options) => {
-      const delivery = createTelegramMenuDelivery(
-        { chatId, threadId },
-        options,
-        deps,
+    async openQueueMenu(chatId, _replyToMessageId, ctx, threadId, options) {
+      const delivery = createTelegramMenuDelivery({ chatId, threadId }, options, deps);
+      const state = await deps.getModelMenuState(chatId, ctx, threadId);
+      const items = toTelegramQueueMenuItems(deps.telegramQueueStore.getQueuedItems(), deps.hasPendingDispatch?.());
+      const messageId = await delivery.sendInteractiveMessage(
+        chatId, getTelegramQueueMenuListText(items), "html", buildTelegramQueueMenuReplyMarkup(items),
       );
-      return createOpenQueueMenu<Context, TModel>({
-        getQueuedItems: deps.telegramQueueStore.getQueuedItems,
-        hasPendingDispatch: deps.hasPendingDispatch,
-        getModelMenuState: (chat, context) =>
-          deps.getModelMenuState(chat, context, threadId),
-        storeModelMenuState: delivery.storeModelMenuState,
-        sendInteractiveMessage: delivery.assertAuthority
-          ? createQueueMenuSendMessageAdapter(delivery.sendInteractiveMessage)
-          : sendQueueMenuMessage,
-      })(chatId, replyToMessageId, ctx);
+      if (messageId === undefined) return;
+      state.messageId = messageId;
+      state.mode = "queue";
+      await delivery.storeModelMenuState(state);
     },
     handleCallbackQuery: createQueueMenuCallbackHandler<Context, TModel>({
       hasPendingDispatch: deps.hasPendingDispatch,
@@ -713,45 +560,6 @@ export function createTelegramQueueMenuRuntime<
       updateStatus: deps.updateStatus,
       dismissGuestPlaceholder: deps.dismissGuestPlaceholder,
     }),
-  };
-}
-
-function createOpenQueueMenu<
-  Context,
-  TModel extends MenuModel = MenuModel,
->(deps: {
-  getQueuedItems: () => Queue.TelegramQueueItem<Context>[];
-  hasPendingDispatch?: () => boolean;
-  getModelMenuState: (
-    chatId: number,
-    ctx: Context,
-  ) => Promise<TelegramModelMenuState<TModel>>;
-  storeModelMenuState: (state: TelegramModelMenuState<TModel>) => void;
-  sendInteractiveMessage: (
-    chatId: number,
-    replyToMessageId: number,
-    text: string,
-    replyMarkup: TelegramQueueMenuReplyMarkup,
-  ) => Promise<number | undefined>;
-}) {
-  return async (
-    chatId: number,
-    replyToMessageId: number,
-    ctx: Context,
-  ): Promise<void> => {
-    const state = await deps.getModelMenuState(chatId, ctx);
-    const menuItems = toTelegramQueueMenuItems(deps.getQueuedItems(), deps.hasPendingDispatch?.());
-    const text = getTelegramQueueMenuListText(menuItems);
-    const messageId = await deps.sendInteractiveMessage(
-      chatId,
-      replyToMessageId,
-      text,
-      buildTelegramQueueMenuReplyMarkup(menuItems),
-    );
-    if (messageId === undefined) return;
-    state.messageId = messageId;
-    state.mode = "queue";
-    deps.storeModelMenuState(state);
   };
 }
 
@@ -848,10 +656,8 @@ function createQueueMenuCallbackHandler<
             dismissGuestPlaceholder: deps.dismissGuestPlaceholder,
           });
         },
-        setLane: (cId, rId, lane) =>
-          applyQueuedTelegramPromptMenuFlags(cId, rId, ctx, flagDeps, () => ({ lane })),
-        setSkipped: (cId, rId, skipped) =>
-          applyQueuedTelegramPromptMenuFlags(cId, rId, ctx, flagDeps, () => ({ skipped })),
+        setFlags: (cId, rId, flags) =>
+          applyQueuedTelegramPromptMenuFlags(cId, rId, ctx, flagDeps, flags),
         updateQueueMessage: deps.editInteractiveMessage,
         answerCallbackQuery: deps.answerCallbackQuery,
         updateStatus: deps.updateStatus,
@@ -890,10 +696,9 @@ async function skipQueuedTelegramGuestPrompt<Context>(
   return true;
 }
 
-interface TelegramQueueMenuFlags {
-  lane?: Exclude<Queue.TelegramQueueLane, "control">;
-  skipped?: boolean;
-}
+type TelegramQueueMenuFlags =
+  | { lane: Exclude<Queue.TelegramQueueLane, "control">; skipped?: never }
+  | { skipped: boolean; lane?: never };
 
 /** Each menu selection changes one dimension through the existing Queue owner. */
 function applyQueuedTelegramPromptMenuFlags<Context>(
@@ -905,15 +710,14 @@ function applyQueuedTelegramPromptMenuFlags<Context>(
     queueMutationRuntime: Queue.TelegramQueueMutationController<Context>;
     hasPendingDispatch?: () => boolean;
   },
-  chooseFlags: (item: Queue.TelegramQueueItem<Context>) => TelegramQueueMenuFlags | undefined,
+  flags: TelegramQueueMenuFlags,
 ): boolean {
   const item = findTelegramQueueItem(
     deps.getQueueSnapshot(),
     chatId,
     replyToMessageId,
   );
-  const flags = item ? chooseFlags(item) : undefined;
-  if (!item || item.kind !== "prompt" || !flags) return false;
+  if (!item || item.kind !== "prompt") return false;
   const view = findTelegramQueueItem(toTelegramQueueMenuItems(deps.getQueueSnapshot(), deps.hasPendingDispatch?.()), chatId, replyToMessageId);
   if (!view || (flags.lane !== undefined && !view.canSelectLane) || (flags.skipped !== undefined && !view.canSelectDisposition)) return false;
   const disposition: Extract<Queue.TelegramQueueReactionDisposition, { kind: "reaction-transition" }> = { kind: "reaction-transition" };
@@ -925,24 +729,6 @@ function applyQueuedTelegramPromptMenuFlags<Context>(
   return deps.queueMutationRuntime.applyReactionByMessageId(replyToMessageId, disposition, ctx, { chatId }) ||
     ((flags.lane === undefined || flags.lane === item.queueLane) &&
       (flags.skipped === undefined || flags.skipped === (item.reactionSuppressionEmoji !== undefined)));
-}
-
-function createQueueMenuSendMessageAdapter(
-  sendInteractiveMessage: (
-    chatId: number,
-    text: string,
-    mode: "html",
-    replyMarkup: TelegramQueueMenuReplyMarkup,
-  ) => Promise<number | undefined>,
-) {
-  return (
-    chatId: number,
-    _replyToMessageId: number,
-    text: string,
-    replyMarkup: TelegramQueueMenuReplyMarkup,
-  ): Promise<number | undefined> => {
-    return sendInteractiveMessage(chatId, text, "html", replyMarkup);
-  };
 }
 
 function createQueueMenuEditMessageAdapter(

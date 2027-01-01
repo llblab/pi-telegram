@@ -36,6 +36,17 @@ export function sweepFromPeer(dir: string, profile = "work", botToken = "123:fix
   return JSON.parse(result.stdout) as string[];
 }
 
+/** A prior leader already chose A. Recovery must finish that exact intent before allocation. */
+export async function persistRetainedRetirement(store: TelegramTopicTargetStore) {
+  const binding = store.listWorkspaceBindings().find(row => row.slot === "A");
+  assert.ok(binding);
+  assert.ok(store.upsertWorkspaceRetirementIntent({
+    id: "retained:a", reason: "pressure", profileKey: "default", binding, leaderEpoch: 1, requestedAtMs: Date.now(),
+  }));
+  await store.persist();
+  return binding;
+}
+
 export function delayedWorkspaceAdmission(dir: string, onWait: (phase: "acquire" | "release") => void,
   profileName = "default", botToken = "123:test", enabled = () => true) {
   let attempts = 0;

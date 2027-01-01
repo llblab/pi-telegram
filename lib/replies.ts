@@ -227,6 +227,8 @@ export interface TelegramReplyOwnershipRecorder {
 }
 
 export interface TelegramReplyDeliveryDeps<TReplyMarkup> {
+  /** Exact selected-command send preflight only; never wraps transport or ownership writes. */
+  selectedSend?: { assertAuthority: () => void; observe: (assertCurrent: () => void) => void | Promise<void> };
   recordOwnership?: TelegramReplyOwnershipRecorder["record"];
   sendMessage: (
     body: {
@@ -331,6 +333,7 @@ export async function sendTelegramRenderedChunks<TReplyMarkup>(
         callOptions,
       ),
     selectedMenu,
+    deps.selectedSend,
   );
 }
 
@@ -355,8 +358,11 @@ async function sendTelegramChunkSequence<TChunk, TReplyMarkup>(
     callOptions: TelegramApiUiAuthorityOptions | undefined,
   ) => Promise<TelegramSentMessage>,
   selectedMenu?: TelegramSelectedMenuOwnershipPublication,
+  selectedSend?: TelegramReplyDeliveryDeps<TReplyMarkup>["selectedSend"],
 ): Promise<number | undefined> {
-  const authorityOptions = captureTelegramUiAuthorityOptions(options);
+  const captured = captureTelegramUiAuthorityOptions(options);
+  const authorityOptions = chatId < 0 && replyToMessageId !== undefined
+    ? { ...captured, groupReplySourceId: replyToMessageId } : captured;
   const target = options?.target && { ...options.target },
     assertAuthority = getTelegramUiAuthorityAssertion(authorityOptions),
     replyMarkup = options?.replyMarkup;
@@ -366,7 +372,19 @@ async function sendTelegramChunkSequence<TChunk, TReplyMarkup>(
   assertTelegramInlineKeyboardCallbackData(replyMarkup);
   let lastMessageId: number | undefined;
   for (const [index, chunk] of chunks.entries()) {
-    assertTelegramApiCallAuthority(assertAuthority, false);
+    if (chunks.length === 1 && selectedSend && authorityOptions?.assertAuthority === selectedSend.assertAuthority) {
+      try {
+        let observed = false;
+        const proof = selectedSend.observe(() => {
+          assertAuthority!();
+          observed = true;
+        });
+        if (proof) await proof;
+        if (!observed) throw new TelegramApiAuthorityError(false);
+      } catch {
+        throw new TelegramApiAuthorityError(false);
+      }
+    } else assertTelegramApiCallAuthority(assertAuthority, false);
     const sent = await withTelegramReplyParameters(
       chatId,
       index === 0 ? replyToMessageId : undefined,
@@ -945,6 +963,7 @@ export function createTelegramRenderedMessageDeliveryRuntime<TReplyMarkup>(
   selectedMenu?: TelegramSelectedMenuOwnershipPublication,
 ): TelegramRenderedMessageDeliveryRuntime<TReplyMarkup> {
   const ports = {
+    selectedSend: deps.selectedSend,
     recordOwnership: deps.recordOwnership,
     sendMessage: deps.sendMessage,
     editMessage: deps.editMessage,
@@ -1279,11 +1298,7 @@ export function buildTelegramGuestPlaceholderFrame(step: number): string {
   return frames[index]!;
 }
 
-export interface TelegramGuestPlaceholderRuntimeDeps {
-  editGuestInlineMessage: (
-    inlineMessageId: string,
-    content: { text: string; parseMode: "HTML" },
-  ) => Promise<void>;
+interface TelegramPlaceholderRotationDeps {
   recordRuntimeEvent?: (
     category: string,
     error: unknown,
@@ -1300,6 +1315,13 @@ export interface TelegramGuestPlaceholderRuntimeDeps {
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
+export interface TelegramGuestPlaceholderRuntimeDeps extends TelegramPlaceholderRotationDeps {
+  editGuestInlineMessage: (
+    inlineMessageId: string,
+    content: { text: string; parseMode: "HTML" },
+  ) => Promise<void>;
+}
+
 export interface TelegramGuestPlaceholderRuntime {
   /** Starts the frame loop on an answered guest inline message. */
   start: (inlineMessageId: string) => void;
@@ -1311,16 +1333,13 @@ export interface TelegramGuestPlaceholderRuntime {
   dismiss: (inlineMessageId: string) => Promise<void>;
 }
 
-interface TelegramGuestPlaceholderSession {
-  step: number;
+interface TelegramPlaceholderSession {
   stopped: boolean;
-  startedAtMs: number;
-  finished: boolean;
   timer?: ReturnType<typeof setTimeout>;
   inflight?: Promise<void>;
 }
 
-function getTelegramGuestPlaceholderRetryDelayMs(
+function getTelegramPlaceholderRetryDelayMs(
   error: unknown,
   fallbackMs: number,
 ): number {
@@ -1332,9 +1351,10 @@ function getTelegramGuestPlaceholderRetryDelayMs(
     : fallbackMs;
 }
 
-export function createTelegramGuestPlaceholderRuntime(
-  deps: TelegramGuestPlaceholderRuntimeDeps,
-): TelegramGuestPlaceholderRuntime {
+function createTelegramPlaceholderRotation(
+  deps: TelegramPlaceholderRotationDeps,
+  surface: "guest" | "group",
+) {
   const intervalMs = deps.intervalMs ?? TELEGRAM_GUEST_PLACEHOLDER_FRAME_MS;
   const minMs = deps.minMs ?? TELEGRAM_GUEST_PLACEHOLDER_MIN_MS;
   const maxMs = deps.maxMs ?? TELEGRAM_GUEST_PLACEHOLDER_MAX_MS;
@@ -1346,122 +1366,104 @@ export function createTelegramGuestPlaceholderRuntime(
   const clearTimer =
     deps.clearTimer ??
     ((timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer));
-  const sessions = new Map<string, TelegramGuestPlaceholderSession>();
+  const sessions = new Map<string, TelegramPlaceholderSession>();
 
-  const finishRotation = (
-    session: TelegramGuestPlaceholderSession,
-    elapsedMs: number,
-  ): void => {
-    if (session.finished) return;
-    session.finished = true;
-    deps.recordRuntimeEvent?.(
-      "guest",
-      "Guest placeholder rotation reached its bound",
-      {
-        phase: "guest-placeholder-capped",
-        minMs,
-        maxMs,
-        elapsedMs,
-        step: session.step,
-      },
-    );
-  };
+  function cancel(session: TelegramPlaceholderSession) {
+    session.stopped = true;
+    if (session.timer !== undefined) clearTimer(session.timer);
+  }
 
-  const scheduleFrame = (
-    inlineMessageId: string,
-    session: TelegramGuestPlaceholderSession,
-    delayMs: number,
-  ): void => {
-    if (session.stopped) return;
-    const elapsedMs = now() - session.startedAtMs;
-    const frameCount = TELEGRAM_GUEST_PLACEHOLDER_FRAMES.length;
-    const cycleComplete =
-      session.step > 0 && session.step % frameCount === frameCount - 1;
-    if (cycleComplete && elapsedMs >= minMs) {
-      finishRotation(session, elapsedMs);
-      return;
+  function start(
+    key: string,
+    edit: (text: string, assertAuthority: () => void) => Promise<unknown>,
+    reportFailure: (error: unknown, retryAfterMs: number) => void,
+  ) {
+    const existing = sessions.get(key);
+    if (existing) cancel(existing);
+    const session: TelegramPlaceholderSession = { stopped: false };
+    const startedAtMs = now();
+    let step = 0;
+    let finished = false;
+    sessions.set(key, session);
+
+    function assertAuthority() {
+      if (session.stopped || sessions.get(key) !== session)
+        throw new TelegramApiAuthorityError(false);
     }
-    if (elapsedMs + delayMs > maxMs) {
-      finishRotation(session, elapsedMs);
-      return;
-    }
-    const timer = setTimer(() => {
-      session.timer = undefined;
-      runFrame(inlineMessageId, session);
-    }, delayMs);
-    timer.unref?.();
-    session.timer = timer;
-  };
 
-  const runFrame = (
-    inlineMessageId: string,
-    session: TelegramGuestPlaceholderSession,
-  ): void => {
-    if (session.stopped) return;
-    session.step += 1;
-    let nextDelayMs = intervalMs;
-    session.inflight = (async () => {
+    function schedule(delayMs: number) {
+      if (session.stopped || finished) return;
+      const elapsedMs = now() - startedAtMs;
+      const frameCount = TELEGRAM_GUEST_PLACEHOLDER_FRAMES.length;
+      const cycleComplete = step > 0 && step % frameCount === frameCount - 1;
+      if ((cycleComplete && elapsedMs >= minMs) || elapsedMs + delayMs > maxMs) {
+        finished = true;
+        if (surface === "group") sessions.delete(key);
+        else deps.recordRuntimeEvent?.("guest", "Guest placeholder rotation reached its bound", {
+          phase: "guest-placeholder-capped", minMs, maxMs, elapsedMs, step,
+        });
+        return;
+      }
+      const timer = setTimer(() => {
+        session.timer = undefined;
+        if (!session.stopped) session.inflight = runFrame();
+      }, delayMs);
+      timer.unref?.();
+      session.timer = timer;
+    }
+
+    async function runFrame() {
+      let nextDelayMs = intervalMs;
       try {
-        await deps.editGuestInlineMessage(inlineMessageId, {
-          text: buildTelegramGuestPlaceholderFrame(session.step),
-          parseMode: "HTML",
-        });
+        await edit(buildTelegramGuestPlaceholderFrame(++step), assertAuthority);
       } catch (error) {
-        nextDelayMs = getTelegramGuestPlaceholderRetryDelayMs(
-          error,
-          intervalMs,
-        );
-        deps.recordRuntimeEvent?.("guest", error, {
-          phase: "guest-placeholder-edit",
-          retryAfterMs: nextDelayMs,
-        });
+        nextDelayMs = getTelegramPlaceholderRetryDelayMs(error, intervalMs);
+        reportFailure(error, nextDelayMs);
       } finally {
         session.inflight = undefined;
-        scheduleFrame(inlineMessageId, session, nextDelayMs);
+        schedule(nextDelayMs);
       }
-    })();
-  };
+    }
 
-  const stop = async (inlineMessageId: string): Promise<void> => {
-    const session = sessions.get(inlineMessageId);
-    if (!session) return;
-    sessions.delete(inlineMessageId);
-    session.stopped = true;
-    if (session.timer !== undefined) {
-      clearTimer(session.timer);
-      session.timer = undefined;
-    }
-    try {
-      await session.inflight;
-    } catch {
-      // Frame failures are reported as runtime events; stopping stays fail-open.
-    }
-  };
+    schedule(intervalMs);
+  }
 
   return {
-    start(inlineMessageId) {
-      const existing = sessions.get(inlineMessageId);
-      if (existing) {
-        existing.stopped = true;
-        if (existing.timer !== undefined) clearTimer(existing.timer);
+    start,
+    async stop(key: string) {
+      const session = sessions.get(key);
+      if (!session) return;
+      sessions.delete(key);
+      cancel(session);
+      try {
+        await session.inflight;
+      } catch {
+        // Frame failures are diagnostics; final delivery still proceeds.
       }
-      const session: TelegramGuestPlaceholderSession = {
-        step: 0,
-        stopped: false,
-        startedAtMs: now(),
-        finished: false,
-      };
-      sessions.set(inlineMessageId, session);
-      scheduleFrame(inlineMessageId, session, intervalMs);
     },
-    stop,
     stopAll() {
-      for (const session of sessions.values()) {
-        session.stopped = true;
-        if (session.timer !== undefined) clearTimer(session.timer);
-      }
+      for (const session of sessions.values()) cancel(session);
       sessions.clear();
     },
+  };
+}
+
+export function createTelegramGuestPlaceholderRuntime(
+  deps: TelegramGuestPlaceholderRuntimeDeps,
+): TelegramGuestPlaceholderRuntime {
+  const { start, stop, stopAll } = createTelegramPlaceholderRotation(deps, "guest");
+  return {
+    start(inlineMessageId) {
+      start(
+        inlineMessageId,
+        text => deps.editGuestInlineMessage(inlineMessageId, { text, parseMode: "HTML" }),
+        (error, retryAfterMs) => deps.recordRuntimeEvent?.("guest", error, {
+          phase: "guest-placeholder-edit", retryAfterMs,
+        }),
+      );
+    },
+    stop,
+    stopAll,
     async dismiss(inlineMessageId) {
       await stop(inlineMessageId);
       try {
@@ -1478,7 +1480,7 @@ export function createTelegramGuestPlaceholderRuntime(
   };
 }
 
-export interface TelegramGroupPlaceholderRuntimeDeps {
+export interface TelegramGroupPlaceholderRuntimeDeps extends TelegramPlaceholderRotationDeps {
   editMessageText: (
     body: {
       chat_id: number;
@@ -1490,17 +1492,6 @@ export interface TelegramGroupPlaceholderRuntimeDeps {
     options?: Pick<TelegramApiCallOptions, "assertAuthority">,
   ) => Promise<unknown>;
   deleteMessage?: (chatId: number, messageId: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
-  intervalMs?: number;
-  minMs?: number;
-  maxMs?: number;
-  now?: () => number;
-  setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
-  clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
-  recordRuntimeEvent?: (
-    category: string,
-    error: unknown,
-    details?: Record<string, unknown>,
-  ) => void;
 }
 
 export interface TelegramGroupPlaceholderRuntime {
@@ -1517,128 +1508,27 @@ export interface TelegramGroupPlaceholderRuntime {
 export function createTelegramGroupPlaceholderRuntime(
   deps: TelegramGroupPlaceholderRuntimeDeps,
 ): TelegramGroupPlaceholderRuntime {
-  const intervalMs = deps.intervalMs ?? TELEGRAM_GUEST_PLACEHOLDER_FRAME_MS;
-  const minMs = deps.minMs ?? TELEGRAM_GUEST_PLACEHOLDER_MIN_MS;
-  const maxMs = deps.maxMs ?? TELEGRAM_GUEST_PLACEHOLDER_MAX_MS;
-  const now = deps.now ?? Date.now;
-  const setTimer =
-    deps.setTimer ??
-    ((callback: () => void, ms: number): ReturnType<typeof setTimeout> =>
-      setTimeout(callback, ms));
-  const clearTimer =
-    deps.clearTimer ??
-    ((timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer));
-  const sessions = new Map<string, TelegramGuestPlaceholderSession>();
-
-  const sessionKey = (chatId: number, messageId: number): string =>
-    `${chatId}:${messageId}`;
-
-  const scheduleFrame = (
-    chatId: number,
-    messageId: number,
-    target: TelegramTarget | undefined,
-    session: TelegramGuestPlaceholderSession,
-    delayMs: number,
-  ): void => {
-    if (session.stopped) return;
-    const elapsedMs = now() - session.startedAtMs;
-    const frameCount = TELEGRAM_GUEST_PLACEHOLDER_FRAMES.length;
-    const cycleComplete =
-      session.step > 0 && session.step % frameCount === frameCount - 1;
-    if ((cycleComplete && elapsedMs >= minMs) || elapsedMs + delayMs > maxMs) {
-      session.finished = true;
-      sessions.delete(sessionKey(chatId, messageId));
-      return;
-    }
-    const timer = setTimer(() => {
-      session.timer = undefined;
-      runFrame(chatId, messageId, target, session);
-    }, delayMs);
-    timer.unref?.();
-    session.timer = timer;
-  };
-
-  const runFrame = (
-    chatId: number,
-    messageId: number,
-    target: TelegramTarget | undefined,
-    session: TelegramGuestPlaceholderSession,
-  ): void => {
-    if (session.stopped) return;
-    session.step += 1;
-    let nextDelayMs = intervalMs;
-    session.inflight = (async () => {
-      try {
-        await deps.editMessageText({
+  const rotation = createTelegramPlaceholderRotation(deps, "group");
+  const sessionKey = (chatId: number, messageId: number) => `${chatId}:${messageId}`;
+  const stop = (chatId: number, messageId: number) => rotation.stop(sessionKey(chatId, messageId));
+  return {
+    start(chatId, messageId, target) {
+      rotation.start(
+        sessionKey(chatId, messageId),
+        (text, assertAuthority) => deps.editMessageText({
           chat_id: chatId,
           message_id: messageId,
           ...(target ? getTelegramTargetThreadParams(target) : {}),
-          text: buildTelegramGuestPlaceholderFrame(session.step),
+          text,
           parse_mode: "HTML",
-        }, { assertAuthority() {
-          if (session.stopped || sessions.get(sessionKey(chatId, messageId)) !== session)
-            throw new TelegramApiAuthorityError(false);
-        } });
-      } catch (error) {
-        nextDelayMs = getTelegramGuestPlaceholderRetryDelayMs(
-          error,
-          intervalMs,
-        );
-        deps.recordRuntimeEvent?.("group", error, {
-          phase: "group-placeholder-edit",
-          chatId,
-          messageId,
-          retryAfterMs: nextDelayMs,
-        });
-      } finally {
-        session.inflight = undefined;
-        scheduleFrame(chatId, messageId, target, session, nextDelayMs);
-      }
-    })();
-  };
-
-  const stop = async (chatId: number, messageId: number): Promise<void> => {
-    const key = sessionKey(chatId, messageId);
-    const session = sessions.get(key);
-    if (!session) return;
-    sessions.delete(key);
-    session.stopped = true;
-    if (session.timer !== undefined) {
-      clearTimer(session.timer);
-      session.timer = undefined;
-    }
-    try {
-      await session.inflight;
-    } catch {
-      // Frame failures are recorded as diagnostics; stopping stays fail-open.
-    }
-  };
-
-  return {
-    start(chatId, messageId, target) {
-      const key = sessionKey(chatId, messageId);
-      const existing = sessions.get(key);
-      if (existing) {
-        existing.stopped = true;
-        if (existing.timer !== undefined) clearTimer(existing.timer);
-      }
-      const session: TelegramGuestPlaceholderSession = {
-        step: 0,
-        stopped: false,
-        startedAtMs: now(),
-        finished: false,
-      };
-      sessions.set(key, session);
-      scheduleFrame(chatId, messageId, target, session, intervalMs);
+        }, { assertAuthority }),
+        (error, retryAfterMs) => deps.recordRuntimeEvent?.("group", error, {
+          phase: "group-placeholder-edit", chatId, messageId, retryAfterMs,
+        }),
+      );
     },
     stop,
-    stopAll() {
-      for (const session of sessions.values()) {
-        session.stopped = true;
-        if (session.timer !== undefined) clearTimer(session.timer);
-      }
-      sessions.clear();
-    },
+    stopAll: rotation.stopAll,
     async dismiss(chatId, messageId, isCurrent = () => true) {
       await stop(chatId, messageId);
       if (!deps.deleteMessage || !isCurrent()) return;

@@ -87,7 +87,7 @@ export interface TelegramMenuMessageRuntimeDeps {
 export interface TelegramMenuPublicationProof {
     assertAuthority: () => void;
     isCurrent: () => boolean;
-    observe: () => void | Promise<void>;
+    observe: (check?: () => void) => void | Promise<void>;
 }
 /** Per-open delivery lifetime; never retain this guard in stored callback state. */
 export declare function createTelegramMenuDelivery<TModel extends MenuModel>(target: TelegramTarget, options: Pick<TelegramApiCallOptions, "assertAuthority"> | undefined, deps: Pick<TelegramMenuMessageRuntimeDeps, "sendInteractiveMessage"> & {

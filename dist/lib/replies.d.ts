@@ -46,6 +46,11 @@ export interface TelegramReplyOwnershipRecorder {
     }) => void;
 }
 export interface TelegramReplyDeliveryDeps<TReplyMarkup> {
+    /** Exact selected-command send preflight only; never wraps transport or ownership writes. */
+    selectedSend?: {
+        assertAuthority: () => void;
+        observe: (assertCurrent: () => void) => void | Promise<void>;
+    };
     recordOwnership?: TelegramReplyOwnershipRecorder["record"];
     sendMessage: (body: {
         chat_id: number;
@@ -205,11 +210,7 @@ export declare const TELEGRAM_GUEST_PLACEHOLDER_MAX_MS = 26000;
 export declare const TELEGRAM_GUEST_PLACEHOLDER_FRAMES: readonly ["<b>🌎 Working on it.</b>", "<b>🌍 Working on it.</b>", "<b>🌏 Working on it..</b>", "<b>🌎 Working on it..</b>", "<b>🌍 Working on it...</b>", "<b>🌏 Working on it...</b>"];
 export declare const TELEGRAM_DISMISSED_GUEST_PLACEHOLDER_TEXT = "\u2063";
 export declare function buildTelegramGuestPlaceholderFrame(step: number): string;
-export interface TelegramGuestPlaceholderRuntimeDeps {
-    editGuestInlineMessage: (inlineMessageId: string, content: {
-        text: string;
-        parseMode: "HTML";
-    }) => Promise<void>;
+interface TelegramPlaceholderRotationDeps {
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
     intervalMs?: number;
     minMs?: number;
@@ -217,6 +218,12 @@ export interface TelegramGuestPlaceholderRuntimeDeps {
     now?: () => number;
     setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
     clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+}
+export interface TelegramGuestPlaceholderRuntimeDeps extends TelegramPlaceholderRotationDeps {
+    editGuestInlineMessage: (inlineMessageId: string, content: {
+        text: string;
+        parseMode: "HTML";
+    }) => Promise<void>;
 }
 export interface TelegramGuestPlaceholderRuntime {
     /** Starts the frame loop on an answered guest inline message. */
@@ -229,7 +236,7 @@ export interface TelegramGuestPlaceholderRuntime {
     dismiss: (inlineMessageId: string) => Promise<void>;
 }
 export declare function createTelegramGuestPlaceholderRuntime(deps: TelegramGuestPlaceholderRuntimeDeps): TelegramGuestPlaceholderRuntime;
-export interface TelegramGroupPlaceholderRuntimeDeps {
+export interface TelegramGroupPlaceholderRuntimeDeps extends TelegramPlaceholderRotationDeps {
     editMessageText: (body: {
         chat_id: number;
         message_id: number;
@@ -238,13 +245,6 @@ export interface TelegramGroupPlaceholderRuntimeDeps {
         parse_mode?: "HTML";
     }, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<unknown>;
     deleteMessage?: (chatId: number, messageId: number, options?: Pick<TelegramApiCallOptions, "assertAuthority">) => Promise<void>;
-    intervalMs?: number;
-    minMs?: number;
-    maxMs?: number;
-    now?: () => number;
-    setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
-    clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
-    recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
 export interface TelegramGroupPlaceholderRuntime {
     start: (chatId: number, messageId: number, target?: TelegramTarget) => void;

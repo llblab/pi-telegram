@@ -25,12 +25,23 @@ type PollingDigest = {
     updateId: number;
     sourceSha256: string;
 };
+type PollingAdmissionReceipt = {
+    nonExcludedUpdateIds: readonly number[];
+    addedUpdateIds?: readonly number[];
+};
 type DisjointCutover = ProbeScope & {
     revision: number;
     previous: PollingDigest[];
     offset: undefined;
 };
-type PollingBootstrap = {
+type PollingGrant = {
+    current: () => boolean;
+    /** This exact port independently fences transport on ordinary polls only.
+     * Bootstrap and low-cursor probes always retain their full local proof. */
+    readonly ordinaryGuard?: {
+        request: TelegramPollLoopTransportPorts<TelegramUpdate>["getUpdates"];
+        assertGeneration: () => void;
+    };
     assertBootstrap: (cursor: number | undefined) => void;
     bootstrap: (cursor: number | undefined) => Promise<void>;
 };
@@ -39,22 +50,16 @@ type PollingSnapshot = {
     pollingBatch?: PollingDigest[];
     emptyProbeStop?: TelegramPollingLowCursorStop;
 };
+export declare function pollingDigest(update: TelegramUpdate): PollingDigest;
 type MaybePromise<T> = T | Promise<T>;
-/**
- * Structural port for run-collapsing diagnostics: a repeated identical failure extends its run instead of logging
- * again, and the closing success records one outcome. The composition root owns the collapsed implementation.
- */
-export interface TelegramRepeatedFailureLogPort {
-    record: (error: unknown, details?: Record<string, unknown>) => void;
-    settled: () => void;
-    reset: () => void;
-}
 export interface TelegramPollingConfig {
     botToken?: string;
 }
 export interface TelegramUpdate {
     update_id: number;
 }
+export declare const TELEGRAM_THREAD_CAPABILITY_MONITOR_INTERVAL_MS = 4000;
+export declare const TELEGRAM_THREAD_CAPABILITY_DISABLED_CONFIRMATION_PROBES = 2;
 export declare const TELEGRAM_GET_UPDATES_CONFLICT_STOP_LIMIT = 10;
 export declare const TELEGRAM_ALLOWED_UPDATES: readonly ["message", "edited_message", "callback_query", "message_reaction", "guest_message"];
 export declare function buildTelegramInitialSyncRequest(): {
@@ -148,26 +153,21 @@ export interface TelegramDurablePollingRuntimeAssembly<TContext> {
     controller: TelegramPollingController<TContext>;
     admission: TelegramPollingAdmissionRuntime<TContext>;
 }
-export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUpdate, TContext> = Omit<TelegramPollingControllerRuntimeDeps<TUpdate, TContext>, "appendUpdateBatch" | "getJournalEntryCount" | "signalUpdateWorker"> & {
+export type TelegramDurablePollingRuntimeAssemblyDeps<TUpdate extends TelegramUpdate, TContext> = Omit<TelegramPollingControllerRuntimeDeps<TUpdate, TContext>, "appendUpdateBatch" | "capturePollingAdmission" | "getJournalEntryCount" | "signalUpdateWorker"> & {
     canStart?: (ctx: TContext) => boolean;
     /** Optional ephemeral pre-journal filter (e.g. RAM-only group background chatter); monotonic cursor still advances. */
     filterEphemeralUpdates?: (updates: readonly TUpdate[]) => readonly TUpdate[];
-    prepareUpdateBatch?: (updates: readonly TUpdate[]) => void;
+    /** A duplicate can be prepared for grouping, but cannot confer fresh first-contact authority. */
+    prepareUpdateBatch?: (updates: readonly TUpdate[], addedUpdateIds?: readonly number[]) => void;
     journal: {
-        appendBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, pollingBatch?: PollingDigest[], cutover?: DisjointCutover) => {
-            nonExcludedUpdateIds: readonly number[];
-        };
-        capturePollingAppend?: (current: () => boolean) => PollingBootstrap & {
-            current: () => boolean;
+        capturePollingAppend: (current: () => boolean) => PollingGrant & {
             append: (updates: readonly TUpdate[], polling: {
                 expectedCursor: number | undefined;
                 cursor: number;
                 evidence?: PollingDigest[];
                 cutover?: DisjointCutover;
                 preventRetry: () => void;
-                prepare: (result: {
-                    nonExcludedUpdateIds: readonly number[];
-                }) => void;
+                prepare: (result: PollingAdmissionReceipt) => void;
             }) => Promise<void>;
         };
         getPollingSnapshot?: () => PollingSnapshot;
@@ -200,90 +200,12 @@ export declare function startTelegramPollingRuntime<TContext>(ctx: TContext, dep
 export interface TelegramRuntimeEventRecorderPort {
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
 }
-export type TelegramThreadCapabilityMode = "enabled" | "disabled" | "unknown";
-export interface TelegramThreadCapabilityState {
-    threadMode?: TelegramThreadCapabilityMode;
-    updatedAtMs?: number;
-    lastSlot?: string;
-    lastReconcileAction?: string;
-}
-export interface TelegramThreadCapabilityRecordView {
-    status?: string;
-    target?: {
-        chatId?: number;
-        threadId?: number;
-    };
-}
-export interface TelegramThreadCapabilityStore {
-    load: () => Promise<void>;
-    refresh?: () => Promise<void>;
-    persist: () => Promise<void>;
-    getBotState: () => TelegramThreadCapabilityState;
-    setBotState: (state: TelegramThreadCapabilityState) => void;
-    list?: () => TelegramThreadCapabilityRecordView[];
-}
-export interface TelegramThreadCapabilityReaderDeps {
-    observeGroupVisibility?: (canReadAll: boolean) => void;
-    getAllowedUserId: () => number | undefined;
-    callApi: <TResponse>(method: string, body: Record<string, unknown>) => Promise<TResponse>;
-}
-interface TelegramThreadCapabilityLifecycle {
-    capture: () => () => boolean;
-    invalidate: () => void;
-}
-export interface TelegramStartupThreadCapabilityProbeDeps extends TelegramThreadCapabilityReaderDeps {
-    topicTargetStore: TelegramThreadCapabilityStore;
-    recordEvent: (category: string, message: unknown, details?: Record<string, unknown>) => void;
-    setTopicModeUnavailable: (unavailable: boolean) => void;
-    getNowMs?: () => number;
-}
-export interface TelegramThreadCapabilityRuntimeDeps<TContext> extends TelegramThreadCapabilityReaderDeps {
-    /** Collapses one sustained probe failure run; the caller supplies its owner. */
-    failureLog: TelegramRepeatedFailureLogPort;
-    lifecycle?: TelegramThreadCapabilityLifecycle;
-    topicTargetStore: TelegramThreadCapabilityStore;
-    ownsLock: (ctx: TContext) => boolean;
-    isFollowerRegistered?: () => boolean;
-    /** Fresh capability relayed by the leader; a registered follower consults it before probing Telegram itself. */
-    getRelayedThreadCapability?: () => boolean | undefined;
-    getPollingStartedWithTelegramBus: () => boolean;
-    setPollingStartedWithTelegramBus: (started: boolean) => void;
-    setTopicModeUnavailable: (unavailable: boolean) => void;
-    suspendLiveThreadTarget?: () => void;
-    stopFollowerRegistration: () => void;
-    startClassicPolling: (ctx: TContext) => MaybePromise<void>;
-    stopClassicPolling: () => MaybePromise<void>;
-    startBusPolling: (ctx: TContext) => MaybePromise<void>;
-    stopBusPolling: () => MaybePromise<void>;
-    startLeaderHealth: () => void;
-    stopLeaderHealth: () => void;
-    isTopicModeUnavailableError?: (error: unknown) => boolean;
-    updateStatus: (ctx: TContext) => void;
-    recordEvent: (category: string, message: unknown, details?: Record<string, unknown>) => void;
-    getNowMs?: () => number;
-    intervalMs?: number;
-}
-export interface TelegramThreadCapabilityMonitor<TContext> {
-    start: (ctx: TContext) => void;
-    stop: () => void;
-}
 export interface TelegramThreadCapabilityStateRuntime {
     isBusPollingStarted(): boolean;
     setBusPollingStarted(started: boolean): void;
-    isTopicModeUnavailable(): boolean;
     setTopicModeUnavailable(unavailable: boolean): void;
     isBusRuntimeEnabled(): boolean;
-    shouldForceFreshLeaderThread(): boolean;
-    setForceFreshLeaderThread(forceFresh: boolean): void;
-    getRequestedThreadName(): string | undefined;
-    setRequestedThreadName(threadName: string | undefined): void;
 }
-export type TelegramThreadTargetObservationHandler<TContext> = (ctx: TContext) => Promise<void>;
-export interface TelegramThreadTargetObservationBinding<TContext> {
-    handle: TelegramThreadTargetObservationHandler<TContext>;
-    set(handler: TelegramThreadTargetObservationHandler<TContext>): void;
-}
-export declare function createTelegramThreadTargetObservationBinding<TContext>(): TelegramThreadTargetObservationBinding<TContext>;
 /** Local registration observation: pending capability is neither classic fallback nor acknowledged membership. */
 export type TelegramFollowerRegistrationResult = boolean | undefined | "pending" | "readiness-expired";
 /** One original observation/connection budget; never applies to an issued request's ACK. */
@@ -301,71 +223,19 @@ export interface TelegramFollowerRegistrationOptions {
 export declare class TelegramFollowerRegistrationCancelledError extends Error {
     constructor();
 }
+/** A compatible Classic Worker refused the demand probe before registration. */
+export declare class TelegramClassicOnlyError extends Error {
+    constructor();
+}
 /** A native pre-issuance deadline is not membership failure or takeover proof. */
 export declare class TelegramFollowerReadinessExpiredError extends Error {
     constructor();
 }
 export type TelegramAutomaticStartup = "same-cwd" | "exact-thread";
-interface TelegramPollingStartOptions {
-    forceFreshLeaderThread?: boolean;
-    automaticStartup?: TelegramAutomaticStartup;
-}
-export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
-    startPolling: (ctx: TContext, options?: TelegramPollingStartOptions) => Promise<void>;
-    stopPolling: () => Promise<void>;
-    canAutoStartSession: (ctx: TContext, mode?: TelegramAutomaticStartup) => Promise<boolean>;
-    registerFollowerWithOwner: (ctx: TContext, owner: TOwner, options?: TelegramFollowerRegistrationOptions) => Promise<TelegramFollowerRegistrationResult>;
-    restoreFollowerWithOwner: (ctx: TContext, owner: TOwner) => Promise<boolean | undefined>;
-    stopFollowerRegistration: () => void;
-}
-/** Classic/leader polling and follower registration controls that thread-aware polling switches between. */
-export interface TelegramThreadAwarePollingControls<TContext, TOwner> {
-    startClassicPolling: (ctx: TContext) => MaybePromise<void>;
-    stopClassicPolling: () => Promise<void>;
-    startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void>;
-    stopBusLeaderPolling: () => Promise<void>;
-    startLeaderHealth: () => void;
-    stopLeaderHealth: () => void;
-    registerFollowerWithLeader: (ctx: TContext, owner: TOwner, options?: {
-        recoverConnection?: boolean;
-        assertAuthority?: () => void;
-        connectionReadiness?: TelegramFollowerReadiness;
-    }) => Promise<boolean | undefined>;
-    restoreFollowerWithLeader?: (ctx: TContext, owner: TOwner) => Promise<boolean | undefined>;
-    hasRememberedWorkspaceBinding?: (ctx: TContext) => boolean;
-    stopFollowerRegistration: () => void;
-    isBusRuntimeEnabled: () => boolean;
-    isTopicModeUnavailableError: (error: unknown) => boolean;
-}
-export interface TelegramThreadAwarePollingDeps<TContext, TOwner> extends TelegramStartupThreadCapabilityProbeDeps, TelegramThreadAwarePollingControls<TContext, TOwner> {
-    lifecycle?: TelegramThreadCapabilityLifecycle;
-    getPollingStartedWithTelegramBus: () => boolean;
-    setPollingStartedWithTelegramBus: (started: boolean) => void;
-    setForceFreshLeaderThreadOnNextStart: (forceFresh: boolean) => void;
-}
-export interface TelegramThreadCapabilityOrchestrationDeps<TContext, TOwner> extends TelegramThreadCapabilityReaderDeps, TelegramThreadAwarePollingControls<TContext, TOwner> {
-    /** Collapses one sustained probe failure run; the composition root supplies its owner. */
-    failureLog: TelegramRepeatedFailureLogPort;
-    state: TelegramThreadCapabilityStateRuntime;
-    topicTargetStore: TelegramThreadCapabilityStore;
-    ownsLock: (ctx: TContext) => boolean;
-    isFollowerRegistered?: () => boolean;
-    getRelayedThreadCapability?: () => boolean | undefined;
-    suspendLiveThreadTarget?: () => void;
-    updateStatus: (ctx: TContext) => void;
-    recordEvent: (category: string, message: unknown, details?: Record<string, unknown>) => void;
-}
-export interface TelegramThreadCapabilityOrchestration<TContext, TOwner> {
-    monitor: TelegramThreadCapabilityMonitor<TContext>;
-    observeTarget: TelegramThreadTargetObservationHandler<TContext>;
-    pollingPorts: TelegramThreadAwarePollingPorts<TContext, TOwner>;
-}
 export declare function createTelegramThreadCapabilityStateRuntime(): TelegramThreadCapabilityStateRuntime;
-export declare function createTelegramThreadCapabilityOrchestration<TContext, TOwner>(deps: TelegramThreadCapabilityOrchestrationDeps<TContext, TOwner>): TelegramThreadCapabilityOrchestration<TContext, TOwner>;
-export declare function applyTelegramThreadCapability<TContext>(ctx: TContext, threadModeEnabled: boolean, phase: string, deps: TelegramThreadCapabilityRuntimeDeps<TContext>, isCurrent?: () => boolean): Promise<void>;
-export declare function createTelegramThreadAwarePollingPorts<TContext, TOwner>(deps: TelegramThreadAwarePollingDeps<TContext, TOwner>): TelegramThreadAwarePollingPorts<TContext, TOwner>;
-export declare function canProbeTelegramThreadCapability<TContext>(ctx: TContext, deps: Pick<TelegramThreadCapabilityRuntimeDeps<TContext>, "ownsLock" | "isFollowerRegistered">): boolean;
-export declare function createTelegramThreadCapabilityMonitor<TContext>(deps: TelegramThreadCapabilityRuntimeDeps<TContext>): TelegramThreadCapabilityMonitor<TContext>;
+export declare function getTelegramPrivateThreadCapability(bot: {
+    has_topics_enabled?: unknown;
+}): boolean | undefined;
 export declare class TelegramPollingBatchValidationError extends Error {
     constructor(message: string);
 }
@@ -459,8 +329,7 @@ export interface TelegramPollLoopTransportPorts<TUpdate extends TelegramUpdate> 
     /** @internal Opt-in, synchronous and fail-closed; runs before response/cursor/phase/append callbacks. No scope may escape. */
     onFirstUpdateBatch?: (scope: Readonly<TelegramPollingFirstObservation<TUpdate>>) => void;
     appendUpdateBatch: (updates: readonly TUpdate[], acceptedThroughUpdateId?: number, evidence?: PollingDigest[]) => MaybePromise<unknown>;
-    capturePollingAdmission?: (current: () => boolean) => PollingBootstrap & {
-        current: () => boolean;
+    capturePollingAdmission?: (current: () => boolean) => PollingGrant & {
         append: (updates: readonly TUpdate[], cursor: number, expectedCursor: number | undefined, evidence: PollingDigest[] | undefined, preventRetry: () => void, cutover?: DisjointCutover) => Promise<void>;
     };
     getPollingSnapshot?: () => PollingSnapshot;

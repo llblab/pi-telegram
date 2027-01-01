@@ -40,11 +40,27 @@ export function createTelegramMenuDelivery(target, options, deps, publication) {
         assertCurrent,
         assertAuthority,
         sendInteractiveMessage: async (...args) => {
-            assertCurrent();
-            const [chatId, text, mode, replyMarkup, sendOptions] = args;
-            const messageId = await sendInteractiveMessage(assertAuthority ? capturedTarget.chatId : chatId, text, mode, replyMarkup, assertAuthority
-                ? { ...sendOptions, target: { ...capturedTarget }, assertAuthority }
-                : sendOptions);
+            if (selected) {
+                // Rendering can yield. Observe the original guard inside State, then send outside it.
+                let observed = false;
+                try {
+                    const ready = selected.observe(() => {
+                        assertCurrent();
+                        observed = true;
+                    });
+                    if (ready)
+                        await ready;
+                }
+                catch (cause) {
+                    throw new TelegramApiAuthorityError(requestIssued, { cause });
+                }
+                if (!observed || !selected.isCurrent())
+                    throw new TelegramApiAuthorityError(requestIssued);
+            }
+            else
+                assertCurrent();
+            const [, text, mode, replyMarkup, sendOptions] = args;
+            const messageId = await sendInteractiveMessage(capturedTarget.chatId, text, mode, replyMarkup, { ...sendOptions, target: { ...capturedTarget }, ...(assertAuthority ? { assertAuthority } : {}) });
             requestIssued = true;
             const waiting = observePublished();
             if (waiting)

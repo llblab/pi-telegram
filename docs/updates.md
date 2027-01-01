@@ -39,11 +39,11 @@ Each handler returns one of:
 - `"consume"` — `pi-telegram` skips its default routing for this update.
 - `"pass"` or `void` / `undefined` — `pi-telegram` routes the update normally. Other handlers registered after this one still run for the same update. For ordinary private messages and edits, interceptors share a detached view; changing it cannot strip or replace the original address or forwarded content used by built-in routing.
 
-The first handler that returns `"consume"` wins; later handlers are not called for that update. An [opt-in group reply](./delivery.md#replies-to-a-group-message) that claims its original update suppresses default routing even if the companion returns `"pass"`.
+The first handler that returns `"consume"` wins; later handlers are not called for that update. For a [rerouted album](./multi-instance-bus.md#leader-hosted-transport-worker), handle all members consistently. Consuming only some members prevents the entire Pi prompt; passed siblings remain held, not dispatched separately. An [opt-in group reply](./delivery.md#replies-to-a-group-message) that claims its original update suppresses default routing even if the companion returns `"pass"`.
 
 ## Registering a handler
 
-The one-argument registration subscribes to **all groups**, so even background chatter is journaled while that handler is present. Use `registerTelegramUpdateHandler(handler, { groupChatIds: [] })` for a callback-only integration or list exact negative IDs to receive group messages and edits only for those chats. Other update types, including callbacks, are unaffected. The array is copied at registration. This is a subscription, not permission to send or to control Pi.
+The one-argument registration subscribes to **all groups**, so even background chatter is journaled while that handler is present. Use `registerTelegramUpdateHandler(handler, { groupChatIds: [] })` for a callback-only integration or list exact negative IDs to receive group messages and edits only for those chats. Other update types, including callbacks, are unaffected. The array is copied at registration. In the built-in registry, registering the same function again replaces its subscription in place. Only the latest disposer removes it. This is a subscription, not permission to send or to control Pi.
 
 With no interested handler, unaddressed background traffic skips durable storage; polling still validates the whole response and advances through its last ID only on a successful journal transaction. Addressed requests and owner access commands keep ordinary admission. A global v1 registry without `wantsGroupMessages` retains all traffic and cannot accept a scoped registration through the typed helper.
 

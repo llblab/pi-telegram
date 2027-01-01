@@ -4,6 +4,7 @@
  * Normalizes inbound Telegram messages into reusable file, text, id, history, and media-group metadata
  */
 import * as Machine from "./machine.ts";
+export declare const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 export interface TelegramPhotoSize {
     file_id: string;
     file_size?: number;
@@ -126,7 +127,19 @@ export interface TelegramMediaMessage {
     animation?: TelegramAnimation;
     sticker?: TelegramSticker;
 }
+export declare const TELEGRAM_REROUTED_FILE_FIELD = "pi_telegram_rerouted_file";
+declare const forwardedAlbum: unique symbol;
+declare const reroutedFile: unique symbol;
+export declare function bindTelegramReroutedFile<T extends object>(message: T): T & {
+    [reroutedFile]: boolean;
+};
+export declare function isTelegramReroutedMedia(message: object): boolean;
+export declare function bindTelegramForwardedAlbum<T extends object>(message: T, ids: unknown): T & Record<"media_group_id", unknown> & {
+    [forwardedAlbum]: readonly number[];
+    message_id: unknown;
+};
 export interface TelegramMediaGroupMessage {
+    readonly [forwardedAlbum]?: readonly number[];
     message_id: number;
     chat: {
         id: number;
@@ -226,6 +239,9 @@ export declare function guessMediaType(path: string): string | undefined;
 export declare function extractTelegramMessageText(message: Pick<TelegramMediaMessage, "rich_message" | "text" | "caption">): string;
 /** An explicit selection travels as text, never as an old Thread's anchor or file source. */
 export declare function stripCrossTabTelegramReplyContext<TMessage extends object>(message: TMessage): TMessage;
+/** A human-readable label without the numeric identity used by access commands. */
+export declare function formatTelegramUserLabel(user: TelegramMessageUser): string | undefined;
+export declare function formatTelegramSenderLabel(user: TelegramMessageUser | undefined): string | undefined;
 export declare function formatTelegramExternalReplyOrigin(externalReply: TelegramExternalReplyInfo | undefined, options?: {
     formatUser?: (user: TelegramMessageUser | undefined) => string | undefined;
 }): {
@@ -251,6 +267,8 @@ export interface TelegramPendingGroup<TMessage, TContext, TMeta = undefined> {
     /** Domain data carried with the group, such as a text group's forward-comment pairing side. */
     readonly meta?: TMeta;
     readonly timerId: number | null;
+    /** A known whole batch cannot dispatch a prefix, even on an explicit flush. */
+    readonly expectedIds?: readonly number[];
     /** The batch in flight; its messages leave the group only once that exact dispatch succeeds. */
     readonly dispatch: {
         readonly id: number;
@@ -276,6 +294,7 @@ export type TelegramPendingGroupsEvent<TMessage, TContext, TMeta> = {
     message: TMessage;
     context?: TContext;
     meta?: TMeta;
+    expectedIds?: readonly number[];
     delayMs: number;
     /** `always` restarts the debounce; `ifIdle` arms it only when no timer, dispatch or suspension holds it. */
     rearm: "always" | "ifIdle";

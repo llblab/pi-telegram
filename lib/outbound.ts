@@ -784,13 +784,6 @@ export {
   registerTelegramVoiceSynthesisProvider,
   registerTelegramVoiceTranscriptionProvider,
   shouldSuppressPreviewForVoice,
-  type TelegramVoiceReplyMode,
-  type TelegramVoiceSynthesisProvider,
-  type TelegramVoiceSynthesisProviderResult,
-  type TelegramVoiceTranscriptionFile,
-  type TelegramVoiceTranscriptionProvider,
-  type TelegramVoiceTranscriptionProviderResult,
-  type TelegramVoiceTurnView,
 } from "./voice.ts";
 
 export function createTelegramVoiceReplySender(
@@ -824,13 +817,9 @@ export {
   markTelegramButtonSelected,
   planTelegramButtonReply,
   type TelegramButtonActionStore,
-  type TelegramButtonCallbackHandlerDeps,
-  type TelegramButtonCallbackQuery,
-  type TelegramButtonReplyPlan,
   type TelegramOutboundButtonAction,
   type TelegramOutboundButtonBinding,
   type TelegramOutboundButtonMarkup,
-  type TelegramOutboundButtonStoredAction,
 } from "./outbound-buttons.ts";
 
 /** @internal Private optional deadline normalization; not root/shared-lifetime activation. */

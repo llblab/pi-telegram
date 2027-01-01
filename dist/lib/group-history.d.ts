@@ -4,7 +4,7 @@
  * Owns bounded in-memory group message buffering, deny-list filtering, privacy-mode inference, and turn-locked history queries
  */
 import { type TelegramProfileAccessConfig } from "./config.ts";
-import { type TelegramExternalReplyInfo, type TelegramTextQuote } from "./media.ts";
+import { type TelegramMessageUser, type TelegramExternalReplyInfo, type TelegramTextQuote } from "./media.ts";
 import type { ExtensionAPI } from "./pi.ts";
 export declare const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_MESSAGES = 512;
 export declare const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_AGE_MS: number;
@@ -51,13 +51,7 @@ export interface TelegramGroupHistoryMessageLike extends TelegramGroupMessageAdd
         type?: string;
         title?: string;
     };
-    from?: {
-        id?: number;
-        is_bot?: boolean;
-        username?: string;
-        first_name?: string;
-        last_name?: string;
-    };
+    from?: TelegramMessageUser;
     reply_to_message?: {
         message_id?: number;
         from?: {
@@ -167,7 +161,9 @@ export declare function createTelegramGroupHistoryBatchFilter(deps: TelegramGrou
     edited_message?: TelegramGroupHistoryMessageLike;
 }>(updates: readonly TUpdate[]) => readonly TUpdate[];
 export interface TelegramGroupHistoryToolDeps {
-    buffer: Pick<TelegramGroupHistoryBuffer, "query">;
+    buffer: {
+        query(input: Parameters<TelegramGroupHistoryBuffer["query"]>[0]): TelegramGroupHistoryQueryResult | Promise<TelegramGroupHistoryQueryResult>;
+    };
     getActiveTurn: () => {
         chatId: number;
         target?: {

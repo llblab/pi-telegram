@@ -1812,6 +1812,193 @@ for (const mode of ["synchronous", "deferred", "duplicate"] as const) {
   });
 }
 
+test("A polling phase alone is not transport authority", async () => {
+  let calls = 0;
+  const restore = setTestFetch(async () => { calls++; return createApiJsonResponse([]); });
+  try {
+    await assert.rejects(callTelegram("123:synthetic", "getUpdates", { offset: -1 }, undefined, issue => issue()),
+      { name: "TelegramApiAuthorityError", requestIssued: false });
+    assert.equal(calls, 0);
+  } finally { restore(); }
+});
+
+for (const mode of ["release", "revoke", "close-error", "issued"] as const)
+test(`Temporary routing releases every guard before deferring source entry (${mode})`, async () => {
+  const { runTelegramRuntimeStatePhase, TelegramFileTransactionBusyError } = await import("../lib/locks.ts");
+  let current = true, inside = false, calls = 0, phases = 0, grants = 0;
+  let previous: (() => void) | undefined;
+  const api = createDefaultTelegramBridgeApiRuntime({
+    getBotToken: () => "123:synthetic", recordRuntimeEvent() {},
+    requestAuthority: {
+      assertAuthority() {},
+      withRequestIssuance() { assert.fail("Unexpected ordinary issuance"); },
+      runStateIssuance(issue) {
+        const waiting = runTelegramRuntimeStatePhase((_path, run) => {
+          assert.equal(inside, false);
+          inside = true;
+          phases++;
+          try {
+            const result = run();
+            if (mode === "close-error") throw new TelegramFileTransactionBusyError("after callback");
+            return result;
+          } finally { inside = false; }
+        }, "state", issue, () => current);
+        if (mode === "revoke") current = false;
+        return waiting;
+      },
+    },
+  });
+  const restore = setTestFetch(async () => {
+    calls++;
+    assert.ok(inside);
+    return createApiJsonResponse({ message_id: 42 });
+  });
+  try {
+    const request = api.call("forwardMessage", { chat_id: 77, from_chat_id: 77, message_id: 1 }, {
+      maxAttempts: 1, retrySafety: "non-idempotent",
+      issueTemporaryRouting(_loan, issue) {
+        grants++;
+        if (previous) assert.throws(previous, { name: "TelegramApiAuthorityError", requestIssued: false });
+        previous = issue;
+        if (mode === "issued" || grants === 2) issue();
+        return "source-busy";
+      },
+    });
+    const success = mode === "release" || mode === "issued";
+    if (success) await request;
+    else await assert.rejects(request, { name: "TelegramApiAuthorityError", requestIssued: false });
+    assert.equal(phases, mode === "release" ? 2 : 1);
+    assert.equal(grants, phases);
+    assert.equal(calls, success ? 1 : 0);
+  } finally { restore(); }
+});
+
+test("Temporary routing rejects unrelated methods before State admission", async () => {
+  let phases = 0;
+  const api = createDefaultTelegramBridgeApiRuntime({
+    getBotToken: () => "123:synthetic", recordRuntimeEvent() {},
+    requestAuthority: {
+      assertAuthority() {},
+      withRequestIssuance() { assert.fail("Unexpected ordinary issuance"); },
+      async runStateIssuance() { phases++; },
+    },
+  });
+  await assert.rejects(api.call("sendMessage", { chat_id: 77, text: "test" }, {
+    maxAttempts: 1, retrySafety: "non-idempotent", issueTemporaryRouting() { assert.fail("Unexpected grant"); },
+  }), { name: "TelegramApiAuthorityError", requestIssued: false });
+  await assert.rejects(api.call("deleteMessage", { chat_id: 77, message_id: 1 }, {
+    signal: new AbortController().signal, maxAttempts: 1, retrySafety: "non-idempotent",
+    issueRoutingAnswer() { assert.fail("Unexpected answer grant"); },
+  }), { name: "TelegramApiAuthorityError", requestIssued: false });
+  assert.equal(phases, 0);
+});
+
+for (const guard of ["issueWorkspaceProvision", "issueTemporaryRouting", "issueRoutingAnswer"] as const)
+for (const mode of ["current", "stale", "cancel", "after-entry"] as const)
+test(`${guard === "issueRoutingAnswer" ? "All chooser answer" : guard === "issueWorkspaceProvision" ? "Workspace creation" : "Temporary routing creation"} issues once under the original guard after State entry (${mode})`, async () => {
+  const waiting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  let inside = false, calls = 0, current = true, phases = 0;
+  const api = createDefaultTelegramBridgeApiRuntime({
+    getBotToken: () => "123:synthetic", recordRuntimeEvent() {},
+    requestAuthority: {
+      assertAuthority() {},
+      withRequestIssuance() { assert.fail("Prepared creation bypassed State admission"); },
+      async runStateIssuance(issue) {
+        phases++;
+        waiting.resolve();
+        await release.promise;
+        inside = true;
+        try {
+          issue((_path, run) => run());
+          if (mode === "after-entry") throw new Error("Unconfirmed State release");
+        } finally { inside = false; }
+      },
+    },
+  });
+  const restore = setTestFetch(async () => {
+    calls++;
+    assert.ok(inside);
+    await Promise.resolve();
+    assert.ok(!inside);
+    return createApiJsonResponse({ message_thread_id: 41 });
+  });
+  try {
+    const grant: NonNullable<TelegramApiCallOptions[typeof guard]> = (loan, issue) =>
+      loan("state", () => { if (current) issue(); });
+    const answer = guard === "issueRoutingAnswer";
+    const request = api.call(answer ? "answerCallbackQuery" : "createForumTopic",
+      answer ? { callback_query_id: "tap" } : { chat_id: 77, name: "A" }, {
+      maxAttempts: 1, signal: abort.signal,
+      ...(guard !== "issueWorkspaceProvision" ? { retrySafety: "non-idempotent" as const } : {}),
+      [guard]: grant,
+    });
+    await Promise.race([waiting.promise, request.then(() => assert.fail("Issued before admission"))]);
+    assert.equal(calls, 0);
+    if (mode === "cancel") abort.abort();
+    if (mode === "stale") current = false;
+    release.resolve();
+    if (mode === "current") assert.deepEqual(await request, { message_thread_id: 41 });
+    else await assert.rejects(request, { name: "TelegramApiAuthorityError", requestIssued: mode === "after-entry" });
+    assert.equal(calls, mode === "current" || mode === "after-entry" ? 1 : 0);
+    assert.equal(phases, 1);
+  } finally { release.resolve(); restore(); }
+});
+
+for (const mode of ["release", "cancel", "cursor", "duplicate", "after-entry", "no-entry"] as const)
+test(`Polling State entry holds only native issuance and cannot replay getUpdates (${mode})`, async () => {
+  const pending = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  let current = true, inside = false, calls = 0, entries = 0, ordinary = 0;
+  let late: (() => void) | undefined;
+  const api = createDefaultTelegramBridgeApiRuntime({
+    getBotToken: () => "123:synthetic", recordRuntimeEvent() {},
+    requestAuthority: {
+      assertAuthority() {},
+      withRequestIssuance(issue) { ordinary++; return issue(); },
+      async runStateIssuance(issue, signal) {
+        entries++;
+        late = issue;
+        pending.resolve();
+        await release.promise;
+        assert.strictEqual(signal, abort.signal);
+        if (mode === "no-entry") return;
+        inside = true;
+        try {
+          issue();
+          if (mode === "duplicate") issue();
+          if (mode === "after-entry") throw new Error("Unconfirmed State release");
+        } finally { inside = false; }
+      },
+    },
+  });
+  const restore = setTestFetch(async input => {
+    if (new URL(String(input)).pathname.endsWith("/deleteWebhook")) return createApiJsonResponse(true);
+    calls++;
+    assert.ok(inside);
+    await Promise.resolve();
+    assert.ok(!inside);
+    return createApiJsonResponse([]);
+  });
+  try {
+    await api.deleteWebhook();
+    const request = api.getUpdates({ offset: -1 }, abort.signal, () => { if (!current) throw new Error("Cursor changed"); });
+    await pending.promise;
+    assert.equal(calls, 0);
+    if (mode === "cancel") abort.abort();
+    if (mode === "cursor") current = false;
+    release.resolve();
+    const issued = mode === "release" || mode === "duplicate" || mode === "after-entry";
+    if (mode === "release") assert.deepEqual(await request, []);
+    else await assert.rejects(request, { name: "TelegramApiAuthorityError", requestIssued: issued });
+    current = true;
+    assert.throws(late!);
+    assert.equal(calls, issued ? 1 : 0);
+    assert.equal(entries, 1);
+    assert.equal(ordinary, 1, "Only deleteWebhook uses the ordinary synchronous guard");
+  } finally { release.resolve(); restore(); }
+});
+
 for (const loss of ["none", "before-content", "after-content"] as const) {
   test(`Transport issuance fences both file requests (${loss})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "pt-api-file-epoch-"));
@@ -3262,7 +3449,7 @@ test("Default Telegram bridge API runtime keeps exact typing actions RAM-only an
 test("Default Telegram bridge API runtime honors PI_CODING_AGENT_DIR for temp files", async () => {
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   const agentDir = await mkdtemp(join(tmpdir(), "pi-telegram-agent-dir-"));
-  const tempDir = resolve(agentDir, "tmp", "pi-telegram", "attachments");
+  const tempDir = resolve(agentDir, "tmp", "tg-0.75.0", "attachments");
   process.env.PI_CODING_AGENT_DIR = agentDir;
   try {
     const runtime = createDefaultTelegramBridgeApiRuntime({

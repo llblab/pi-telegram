@@ -142,6 +142,9 @@ export interface TelegramRichMessage {
 
 export interface TelegramMessage {
   message_id: number;
+  message_thread_id?: number;
+  is_topic_message?: true;
+  date?: number;
   chat: TelegramChat;
   from?: TelegramUser;
   forward_origin?: TelegramMessageForwardOrigin;
@@ -417,6 +420,8 @@ class TelegramArtifactObserverError extends AggregateError {
   }
 }
 
+type TelegramGuardedIssuance = (loan: import("./locks.ts").TelegramRuntimeStateTransaction, issue: () => void) => void;
+
 export interface TelegramApiCallOptions {
   artifactReservation?: TelegramArtifactReservation;
   /** Local per-call effect authority; independent of source completion and transport ownership. */
@@ -424,6 +429,14 @@ export interface TelegramApiCallOptions {
   signal?: AbortSignal;
   /** Origin-local synchronous guard around request issuance only, not the response lifetime. */
   withRequestIssuance?: (issue: () => Promise<Response>) => Promise<Response>;
+  /** Worker-only: finalize a one-shot permit under the elected State loan at native issuance. */
+  issueTemporaryDelete?: TelegramGuardedIssuance;
+  /** Local, one-shot Workspace registration only. Temporary chooser creation never borrows this grant. */
+  issueWorkspaceProvision?: TelegramGuardedIssuance;
+  issueRoutingAnswer?: TelegramGuardedIssuance;
+  issueTemporaryRouting?: (...args: Parameters<TelegramGuardedIssuance>) => "source-busy" | void;
+  /** Local one-shot binding of the initial chooser's exact wire body to its confirmed copy. */
+  initialRoutingChooser?: (encoded: string) => TelegramApiCallOptions["issueTemporaryRouting"];
   /** Origin-local observation at the actual HTTP boundary; never transported as authority. */
   onRequestIssued?: () => void;
   /** Private origin-local positive identity observation before late authority checks. */
@@ -457,6 +470,7 @@ export function assertTelegramApiCallAuthority(
   try {
     assertAuthority?.();
   } catch {
+    // Only an observed API failure is a cause; an expired caller is not a transport outcome.
     throw new TelegramApiAuthorityError(requestIssued, errorOptions);
   }
 }
@@ -466,7 +480,11 @@ interface TelegramGetFileResult {
   file_size?: number;
 }
 
-type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">>;
+/** Only the elected transport may lend State through synchronous native issuance. */
+type TelegramStateIssuance = (issue: (loan?: import("./locks.ts").TelegramRuntimeStateTransaction, sourceUnavailable?: () => void) => void, signal?: AbortSignal) => void | Promise<void>;
+type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">> & {
+  runStateIssuance?: TelegramStateIssuance;
+};
 
 export interface TelegramFileDownloadOptions extends Pick<TelegramApiCallOptions, "signal" | "assertAuthority" | "withRequestIssuance"> {
   maxFileSizeBytes?: number;
@@ -893,6 +911,8 @@ export type TelegramApiUiAuthorityOptions = (
   | { assertAuthority?: TelegramApiCallOptions["assertAuthority"]; assertLocalAuthority?: never }
   | { assertAuthority?: never; assertLocalAuthority: NonNullable<TelegramApiCallOptions["assertAuthority"]> }
 ) & {
+  /** @internal Original group source, independent of visible reply-header deduplication. */
+  groupReplySourceId?: number;
   /** @internal Data from this original native edit only, never a publication or execution grant. */
   onNativeEditResult?: (result: unknown) => void;
 };
@@ -1263,6 +1283,11 @@ export function isTelegramStaleTargetHttpError(error: unknown): boolean {
   return /^Telegram API \w+ failed: HTTP 400: Bad Request: (message thread not found|thread not found|topic not found|topic deleted|topic closed|thread closed|forum topic closed|message thread closed|topic_id_invalid|topic_closed)$/i.test(
     error.message,
   );
+}
+
+/** Reconstitute only a method-bound negative ACK from the guarded shared-host broker. */
+export function telegramSharedRequestRejection(method: "editMessageText" | "editMessageMedia" | "sendMessage", message: string): Error {
+  return new TelegramApiHttpError(message, undefined, undefined, method);
 }
 
 /** Only a parsed Telegram rejection of this method proves a request had no effect. */
@@ -1802,14 +1827,17 @@ function withTelegramTransportDiagnostics(
   return transport ? { ...details, transport } : details;
 }
 
-function createTelegramApiRequestIssuer(options: TelegramApiCallOptions | undefined) {
+function createTelegramApiRequestIssuer(
+  options: TelegramApiCallOptions | undefined, statePhase?: TelegramStateIssuance,
+) {
   const assertAuthority = options?.assertAuthority;
   const withRequestIssuance = options?.withRequestIssuance;
+  if (statePhase && (!withRequestIssuance || !assertAuthority)) throw new TelegramApiAuthorityError(false);
   let issuedRequest = false;
   const assertCurrent = (cause?: unknown) => assertTelegramApiCallAuthority(
     assertAuthority, issuedRequest, cause === undefined ? undefined : { cause },
   );
-  const issueRequest = (issue: () => Promise<Response>): Promise<Response> => {
+  const issueRequest = async (issue: () => Promise<Response>): Promise<Response> => {
     assertCurrent();
     const issueNow = () => {
       issuedRequest = true;
@@ -1818,12 +1846,38 @@ function createTelegramApiRequestIssuer(options: TelegramApiCallOptions | undefi
     };
     if (!withRequestIssuance) return issueNow();
     let open = true, entered = false, issued: Promise<Response> | undefined;
+    const enter = () => {
+      if (!open || entered) throw new TelegramApiAuthorityError(issuedRequest);
+      entered = true;
+      if (statePhase) {
+        // Recheck the original cursor and signal after waiting, immediately before native issuance.
+        options?.signal?.throwIfAborted();
+        assertCurrent();
+      }
+      return issued = issueNow();
+    };
     try {
-      const returned = withRequestIssuance(() => {
-        if (!open || entered) throw new TelegramApiAuthorityError(issuedRequest);
-        entered = true;
-        return issued = issueNow();
-      });
+      if (statePhase) {
+        const waiting = statePhase((loan, sourceUnavailable) => {
+          const guarded = options?.issueTemporaryDelete ?? options?.issueWorkspaceProvision ?? options?.issueRoutingAnswer;
+          if (options?.issueTemporaryRouting) {
+            if (!loan) return;
+            let active = true;
+            try {
+              const result = options.issueTemporaryRouting(loan, () => {
+                if (!active) throw new TelegramApiAuthorityError(issuedRequest);
+                enter();
+              });
+              if (result === "source-busy" && !entered) sourceUnavailable?.();
+            } finally { active = false; }
+          } else if (!guarded) enter();
+          else if (loan) guarded(loan, () => { enter(); });
+        }, options?.signal);
+        if (waiting) await waiting;
+        if (!issued) throw new TelegramApiAuthorityError(issuedRequest);
+        return issued;
+      }
+      const returned = withRequestIssuance(enter);
       if (!issued || returned !== issued) {
         void Promise.resolve(returned).catch(() => {});
         throw new TelegramApiAuthorityError(issuedRequest);
@@ -1844,8 +1898,31 @@ async function callTelegramWithRetry<TResponse>(
     issueRequest: (issue: () => Promise<Response>) => Promise<Response>,
   ) => Promise<Response>,
   options: TelegramApiCallOptions | undefined,
+  statePhase?: TelegramStateIssuance,
+  encodedChooser?: string,
 ): Promise<TResponse> {
-  const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options);
+  if (options?.issueRoutingAnswer && (method !== "answerCallbackQuery" || !statePhase || !options.signal ||
+      options.maxAttempts !== 1 || options.retrySafety !== "non-idempotent"))
+    throw new TelegramApiAuthorityError(false);
+  const chooser = options?.initialRoutingChooser;
+  if (chooser !== undefined && (typeof chooser !== "function" || method !== "sendMessage" || options?.issueTemporaryRouting))
+    throw new TelegramApiAuthorityError(false);
+  if ((chooser || options?.issueTemporaryRouting) && (!statePhase || options?.issueTemporaryDelete || options?.issueWorkspaceProvision ||
+      options?.maxAttempts !== 1 || options.retrySafety !== "non-idempotent" ||
+      (!chooser && !["createForumTopic", "forwardMessage", "forwardMessages"].includes(method))))
+    throw new TelegramApiAuthorityError(false);
+  if (options?.issueTemporaryDelete && (method !== "deleteForumTopic" || !statePhase || options.maxAttempts !== 1))
+    throw new TelegramApiAuthorityError(false);
+  if (options?.issueWorkspaceProvision && (method !== "createForumTopic" || !statePhase || options.maxAttempts !== 1))
+    throw new TelegramApiAuthorityError(false);
+  if (chooser) {
+    const grant = encodedChooser !== undefined && chooser(encodedChooser);
+    if (!grant) throw new TelegramApiAuthorityError(false);
+    options = { ...options, issueTemporaryRouting: grant };
+  }
+  const { issueRequest, assertCurrent } = createTelegramApiRequestIssuer(options,
+    method === "getUpdates" || options?.issueTemporaryDelete || options?.issueWorkspaceProvision ||
+      options?.issueTemporaryRouting || options?.issueRoutingAnswer ? statePhase : undefined);
   const retrySafe =
     options?.retrySafety === "safe" ||
     (options?.retrySafety !== "non-idempotent" &&
@@ -1984,13 +2061,15 @@ export async function callTelegram<TResponse>(
   method: string,
   body: Record<string, unknown>,
   options?: TelegramApiCallOptions,
+  statePhase?: TelegramStateIssuance,
 ): Promise<TResponse> {
   const configuredBotToken = assertTelegramBotTokenConfigured(botToken);
   try {
+    const encodedChooser = options?.initialRoutingChooser ? JSON.stringify(body) : undefined;
     return await callTelegramWithRetry(
       method,
       async (family, issueRequest) => {
-        const encodedBody = JSON.stringify(body);
+        const encodedBody = encodedChooser ?? JSON.stringify(body);
         return issueRequest(() => telegramFetch(
           `${TELEGRAM_API_BASE}/bot${configuredBotToken}/${method}`,
           {
@@ -2002,7 +2081,7 @@ export async function callTelegram<TResponse>(
           family,
         ));
       },
-      options,
+      options, statePhase, encodedChooser,
     );
   } catch (error) {
     attachTelegramApiRequestTarget(error, body);
@@ -2958,7 +3037,7 @@ export function createTelegramApiClient(
         return await callTelegram<TResponse>(token, method, body, {
           ...(isDraft ? { ...options, maxAttempts: 1 } : options),
           ...retryWaitOptions,
-        });
+        }, transport?.runStateIssuance);
       } catch (error) {
         if (draftKey && isRetryableTelegramApiError(error)) {
           draftRetryNotBeforeByTarget.set(

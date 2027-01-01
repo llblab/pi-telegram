@@ -165,84 +165,14 @@ export function createTelegramManualThreadDisconnectHandler(deps) {
     };
     const operation = async () => {
         assertCurrent();
-        const currentRecord = deps.getCurrentThreadRecord();
-        let cleanupPending = false;
+        const target = deps.getRegisteredTarget();
         let followerThreadKept = false;
-        if (currentRecord?.target.threadId) {
-            const isManualFollower = currentRecord.owner?.kind === "manual-follower";
-            const leaderEpoch = deps.getCurrentLeaderEpoch?.();
-            const ownsLeader = deps.getCurrentLeaderEpoch
-                ? leaderEpoch !== undefined
-                : !isManualFollower;
-            if (isManualFollower && !ownsLeader) {
-                if (deps.disconnectFollowerThread) {
-                    const disconnected = await deps.disconnectFollowerThread();
-                    assertCurrent();
-                    // Without a live leader the Thread cannot be deleted; still stop locally and never claim deletion.
-                    followerThreadKept = !disconnected;
-                }
-            }
-            else {
-                const target = currentRecord.target;
-                const runtimeGeneration = currentRecord.instanceId ?? deps.instanceId;
-                const intent = {
-                    id: `cleanup:${deps.instanceId}:${runtimeGeneration}:${target.chatId}:${target.threadId}`,
-                    owner: isManualFollower ? "manual-follower" : "leader",
-                    instanceId: deps.instanceId,
-                    runtimeGeneration,
-                    ...(currentRecord.profileKey
-                        ? { profileKey: currentRecord.profileKey }
-                        : {}),
-                    target,
-                    requestedAtMs: (deps.getNowMs ?? Date.now)(),
-                };
-                const departingRecord = deps.topicTargetStore
-                    .list()
-                    .find((record) => record.instanceId === currentRecord.instanceId &&
-                    record.target.chatId === target.chatId &&
-                    record.target.threadId === target.threadId);
-                const isCleanupTargetProtected = createTelegramCleanupTargetProtection(deps.topicTargetStore, departingRecord);
-                deps.topicTargetStore.upsertPendingCleanup(intent);
-                await deps.topicTargetStore.persist();
-                assertCurrent();
-                const cleanupPlan = ThreadReconciler.planThreadReconciliation({
-                    nowMs: (deps.getNowMs ?? Date.now)(),
-                    currentLeaderEpoch: leaderEpoch,
-                    records: [],
-                    pendingCleanups: [intent],
-                });
-                const cleanup = await ThreadReconciler.applyThreadReconciliationPlan(cleanupPlan, {
-                    isCleanupTargetProtected,
-                    callApi(method, body) {
-                        assertCurrent();
-                        return deps.callApi(method, body);
-                    },
-                    markStaleByTarget(targetToMark, syncStatus, lastSyncError) {
-                        assertCurrent();
-                        return deps.topicTargetStore.markStaleByTarget(targetToMark, syncStatus, lastSyncError);
-                    },
-                    removeCleanupIntentById(id) {
-                        assertCurrent();
-                        return deps.topicTargetStore.removePendingCleanup(id);
-                    },
-                    persist() {
-                        assertCurrent();
-                        return deps.topicTargetStore.persist();
-                    },
-                    getCurrentLeaderEpoch: deps.getCurrentLeaderEpoch,
-                    recordRuntimeEvent: deps.recordRuntimeEvent,
-                });
-                assertCurrent();
-                if (cleanupPlan.actions.some((action) => isCleanupTargetProtected(action.target, action))) {
-                    return "Thread disconnect superseded by a new binding.";
-                }
-                cleanupPending = Boolean(cleanup.incompleteActions?.length);
-            }
-            const leaderTarget = deps.getLeaderTarget();
-            if (leaderTarget?.chatId === currentRecord.target.chatId &&
-                leaderTarget.threadId === currentRecord.target.threadId) {
-                deps.clearLeaderTarget();
-            }
+        if (target?.threadId) {
+            // The elected host is also a registered client. Only the Worker can reconcile
+            // its current Workspace without overwriting registrations made since connect.
+            assertCurrent();
+            followerThreadKept = !(await deps.disconnectFollowerThread?.());
+            assertCurrent();
             deps.setSyncState(markTelegramSyncSliceFresh(deps.getSyncState(), "target-bindings", {
                 nowMs: (deps.getNowMs ?? Date.now)(),
                 action: "manual-disconnect",
@@ -252,9 +182,7 @@ export function createTelegramManualThreadDisconnectHandler(deps) {
         const stopped = await deps.stopPolling();
         if (followerThreadKept)
             return "Telegram bridge disconnected. Thread kept: no live leader could delete it.";
-        return cleanupPending
-            ? `${stopped} Telegram thread cleanup remains pending for the next leader.`
-            : stopped;
+        return stopped;
     };
     return () => deps.runWorkspaceOperation({
         operationId: createTelegramWorkspaceAdmissionOperationId(),
@@ -263,98 +191,7 @@ export function createTelegramManualThreadDisconnectHandler(deps) {
         scopes: [{ kind: "profile" }],
     }, operation);
 }
-export function createTelegramLeaderHealthRuntime(deps) {
-    const intervalMs = deps.intervalMs ?? 60_000;
-    const getNowMs = deps.getNowMs ?? Date.now;
-    let interval;
-    let generation = 0;
-    let tickPromise;
-    const markFresh = () => {
-        let state = markTelegramSyncSliceFresh(deps.getSyncState(), "transport-health", { nowMs: getNowMs(), action: "leader-health-tick" });
-        state = markTelegramSyncSliceFresh(state, "bot-identity", {
-            nowMs: getNowMs(),
-            action: "leader-health-tick",
-        });
-        deps.setSyncState(state);
-    };
-    const markSuspect = (error) => {
-        deps.setSyncState(markTelegramSyncSliceSuspect(deps.getSyncState(), "transport-health", {
-            nowMs: getNowMs(),
-            reason: String(error),
-            action: "leader-health-tick",
-        }));
-        try {
-            deps.recordEvent("telegram", error, { phase: "leader-health-tick" });
-        }
-        catch {
-            // Health diagnostics cannot create an unhandled timer rejection.
-        }
-    };
-    const stop = () => {
-        generation += 1;
-        if (interval)
-            clearInterval(interval);
-        interval = undefined;
-        tickPromise = undefined;
-    };
-    const requestTick = () => {
-        if (tickPromise)
-            return tickPromise;
-        const expectedGeneration = generation;
-        let tracked;
-        tracked = Promise.resolve()
-            .then(deps.callGetMe)
-            .then(() => {
-            if (generation !== expectedGeneration)
-                return;
-            try {
-                markFresh();
-            }
-            catch (stateError) {
-                try {
-                    deps.recordEvent("telegram", stateError, {
-                        phase: "leader-health-state",
-                    });
-                }
-                catch {
-                    // State and diagnostic failure remain contained by this owner.
-                }
-            }
-        }, (error) => {
-            if (generation !== expectedGeneration)
-                return;
-            try {
-                markSuspect(error);
-            }
-            catch (stateError) {
-                try {
-                    deps.recordEvent("telegram", stateError, {
-                        phase: "leader-health-state",
-                    });
-                }
-                catch {
-                    // State and diagnostic failure remain contained by this owner.
-                }
-            }
-        })
-            .finally(() => {
-            if (tickPromise === tracked)
-                tickPromise = undefined;
-        });
-        tickPromise = tracked;
-        return tracked;
-    };
-    return {
-        start() {
-            stop();
-            interval = setInterval(() => {
-                void requestTick();
-            }, intervalMs);
-            interval.unref?.();
-        },
-        stop,
-    };
-}
+export const TELEGRAM_LEADER_HEALTH_INTERVAL_MS = 60_000;
 export function captureTelegramStaleTargetRequestRecovery(body, deps) {
     const target = getTelegramTargetFromApiBody(body);
     const epoch = deps.getCurrentLeaderEpoch();
@@ -831,6 +668,21 @@ export const TELEGRAM_SYNC_SLICES = [
     "reservations",
     "transport-health",
 ];
+/** Status only: a later local signal wins, and a failed probe does not erase the last verified identity. */
+export function projectTelegramLeaderHealth(state, sample) {
+    if (!sample)
+        return state;
+    const { verifiedAtMs, failedAtMs } = sample;
+    const action = "leader-health-tick";
+    const newer = (slice, time) => time > Math.max(state[slice]?.updatedAtMs ?? 0, state[slice]?.suspectAtMs ?? 0);
+    if (newer("bot-identity", verifiedAtMs))
+        state = markTelegramSyncSliceFresh(state, "bot-identity", { nowMs: verifiedAtMs, action });
+    if (newer("transport-health", verifiedAtMs))
+        state = markTelegramSyncSliceFresh(state, "transport-health", { nowMs: verifiedAtMs, action });
+    if (newer("transport-health", failedAtMs))
+        state = markTelegramSyncSliceSuspect(state, "transport-health", { nowMs: failedAtMs, action, reason: "getMe failed" });
+    return state;
+}
 export function createUnknownTelegramSyncState() {
     return Object.fromEntries(TELEGRAM_SYNC_SLICES.map((slice) => [slice, { status: "unknown" }]));
 }

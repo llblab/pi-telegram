@@ -173,6 +173,19 @@ jobs:
             cat npm-existing.err >&2
             exit "$status"
           fi
+      - name: Check Worker entrypoints in the package before publication
+        if: steps.npm-state.outputs.publish == 'true'
+        run: |
+          npm pack --dry-run --json --ignore-scripts=false > "$RUNNER_TEMP/package-preview.json"
+          node --input-type=module <<'NODE'
+          import { readFileSync } from "node:fs";
+          const [preview] = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP}/package-preview.json`, "utf8"));
+          for (const path of ["dist/lib/transport-worker.js", "dist/lib/generative-app-worker.mjs"]) {
+            if (!preview.files.some(file => file.path === path && file.size > 0)) {
+              throw new Error(`Missing or empty Worker entrypoint: ${path}`);
+            }
+          }
+          NODE
       - name: Publish npm package through Trusted Publisher
         if: steps.npm-state.outputs.publish == 'true'
         run: npm publish --access public --provenance --tag ${{ contains(github.ref_name, '-') && 'next' || 'latest' }}
@@ -203,6 +216,7 @@ jobs:
           if (packed?.name !== process.env.PACKAGE_NAME || packed?.version !== process.env.VERSION ||
               !paths.has("dist/index.js") || !paths.has("dist/index.d.ts") ||
               !paths.has("dist/pi-telegram/index.js") ||
+              !paths.has("dist/lib/transport-worker.js") || !paths.has("dist/lib/generative-app-worker.mjs") ||
               !paths.has("dist/skills/telegram-bridge/SKILL.md") ||
               !paths.has("dist/skills/generative-apps/SKILL.md") ||
               paths.has("dist/skills/semantic-atlas/SKILL.md") || paths.has("vendor/semantic-atlas/SKILL.md") || !paths.has("package.json")) {

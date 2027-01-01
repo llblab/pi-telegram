@@ -68,6 +68,9 @@ export interface TelegramRichMessage {
 }
 export interface TelegramMessage {
     message_id: number;
+    message_thread_id?: number;
+    is_topic_message?: true;
+    date?: number;
     chat: TelegramChat;
     from?: TelegramUser;
     forward_origin?: TelegramMessageForwardOrigin;
@@ -302,6 +305,7 @@ export interface TelegramApiRetryWait {
 export interface TelegramArtifactReservation {
     release: () => void;
 }
+type TelegramGuardedIssuance = (loan: import("./locks.ts").TelegramRuntimeStateTransaction, issue: () => void) => void;
 export interface TelegramApiCallOptions {
     artifactReservation?: TelegramArtifactReservation;
     /** Local per-call effect authority; independent of source completion and transport ownership. */
@@ -309,6 +313,14 @@ export interface TelegramApiCallOptions {
     signal?: AbortSignal;
     /** Origin-local synchronous guard around request issuance only, not the response lifetime. */
     withRequestIssuance?: (issue: () => Promise<Response>) => Promise<Response>;
+    /** Worker-only: finalize a one-shot permit under the elected State loan at native issuance. */
+    issueTemporaryDelete?: TelegramGuardedIssuance;
+    /** Local, one-shot Workspace registration only. Temporary chooser creation never borrows this grant. */
+    issueWorkspaceProvision?: TelegramGuardedIssuance;
+    issueRoutingAnswer?: TelegramGuardedIssuance;
+    issueTemporaryRouting?: (...args: Parameters<TelegramGuardedIssuance>) => "source-busy" | void;
+    /** Local one-shot binding of the initial chooser's exact wire body to its confirmed copy. */
+    initialRoutingChooser?: (encoded: string) => TelegramApiCallOptions["issueTemporaryRouting"];
     /** Origin-local observation at the actual HTTP boundary; never transported as authority. */
     onRequestIssued?: () => void;
     /** Private origin-local positive identity observation before late authority checks. */
@@ -329,7 +341,11 @@ export declare class TelegramApiAuthorityError extends Error {
 }
 /** Recheck caller authority, classifying refusal by whether a Bot API request was already issued. */
 export declare function assertTelegramApiCallAuthority(assertAuthority: (() => void) | undefined, requestIssued: boolean, errorOptions?: ErrorOptions): void;
-type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">>;
+/** Only the elected transport may lend State through synchronous native issuance. */
+type TelegramStateIssuance = (issue: (loan?: import("./locks.ts").TelegramRuntimeStateTransaction, sourceUnavailable?: () => void) => void, signal?: AbortSignal) => void | Promise<void>;
+type TelegramApiRequestAuthority = Required<Pick<TelegramApiCallOptions, "assertAuthority" | "withRequestIssuance">> & {
+    runStateIssuance?: TelegramStateIssuance;
+};
 export interface TelegramFileDownloadOptions extends Pick<TelegramApiCallOptions, "signal" | "assertAuthority" | "withRequestIssuance"> {
     maxFileSizeBytes?: number;
 }
@@ -437,6 +453,8 @@ export type TelegramApiUiAuthorityOptions = ({
     assertAuthority?: never;
     assertLocalAuthority: NonNullable<TelegramApiCallOptions["assertAuthority"]>;
 }) & {
+    /** @internal Original group source, independent of visible reply-header deduplication. */
+    groupReplySourceId?: number;
     /** @internal Data from this original native edit only, never a publication or execution grant. */
     onNativeEditResult?: (result: unknown) => void;
 };
@@ -576,6 +594,8 @@ export declare function getTelegramApiErrorRequestTarget(error: unknown): {
     threadId: number;
 } | undefined;
 export declare function isTelegramStaleTargetHttpError(error: unknown): boolean;
+/** Reconstitute only a method-bound negative ACK from the guarded shared-host broker. */
+export declare function telegramSharedRequestRejection(method: "editMessageText" | "editMessageMedia" | "sendMessage", message: string): Error;
 /** Only a parsed Telegram rejection of this method proves a request had no effect. */
 export declare function isTelegramApiRequestRejected(error: unknown, method: string): boolean;
 export declare function isTelegramMessageNotModifiedError(error: unknown): boolean;
@@ -594,7 +614,7 @@ declare function telegramHttpsFetch(input: string | URL | Request, init: Request
 export declare function setTelegramApiHttpsFetchForTesting(fetchImpl: typeof telegramHttpsFetch | undefined): () => void;
 export declare function cleanupTelegramTempFiles(tempDir: string, maxAgeMs: number, now?: number): Promise<number>;
 export declare function prepareTelegramTempDir(tempDir: string, maxAgeMs: number): Promise<number>;
-export declare function callTelegram<TResponse>(botToken: string | undefined, method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions): Promise<TResponse>;
+export declare function callTelegram<TResponse>(botToken: string | undefined, method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions, statePhase?: TelegramStateIssuance): Promise<TResponse>;
 export type TelegramBotIdentityResponse = Pick<TelegramApiResponse<TelegramUser>, "ok" | "result" | "description">;
 export declare function fetchTelegramBotIdentity(botToken: string, fetchImpl?: typeof fetch): Promise<TelegramBotIdentityResponse>;
 /**

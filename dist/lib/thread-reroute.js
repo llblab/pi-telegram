@@ -4,7 +4,7 @@
  * Owns the pending reroute chooser, temporary-tab lifecycle and cleanup, cancellation and historical-input review and reroute callbacks
  * Excludes command, prompt, guest and topic-lifecycle routing, which stay in the inbound route
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as Bus from "./bus.js";
 import * as Commands from "./commands.js";
@@ -165,7 +165,7 @@ function buildTelegramUnboundRerouteChooserMarkup(rerouteId, records, options) {
         rows.push([
             {
                 text: "⛔️ Cancel routing",
-                callback_data: `${TELEGRAM_UNBOUND_REROUTE_CANCEL_CALLBACK_PREFIX}${rerouteId}`,
+                callback_data: `${TELEGRAM_UNBOUND_REROUTE_CANCEL_CALLBACK_PREFIX}${options.cancelId ?? rerouteId}`,
             },
         ]);
     return { inline_keyboard: rows };
@@ -189,6 +189,89 @@ function formatTelegramUnboundRerouteRestoreChooserText(command) {
     const subject = command ? ` for ${formatTelegramRouteSubject(command)}` : "";
     return `<b>🔁 Restore a Pi into this tab${subject}:</b>`;
 }
+function getTelegramRerouteMenuView(parsed, activeRecords, options) {
+    const replyMarkup = parsed.root
+        ? buildTelegramUnboundRerouteChooserMarkup(parsed.rerouteId, activeRecords, options)
+        : parsed.restore
+            ? buildTelegramUnboundRerouteRestoreChooserMarkup(options.choiceId ?? parsed.rerouteId, activeRecords, options.getDisplayTitle)
+            : {
+                inline_keyboard: activeRecords.map((record) => [
+                    {
+                        text: `🧵 ${getTelegramThreadRecordLabel(record, options.getDisplayTitle)}`,
+                        callback_data: formatTelegramUnboundRerouteCallbackData(options.choiceId ?? parsed.rerouteId, record.target.threadId),
+                    },
+                ]),
+            };
+    const chooserText = parsed.root
+        ? options.rootText ?? formatTelegramTemporaryThreadChooserText(options.command)
+        : parsed.restore
+            ? formatTelegramUnboundRerouteRestoreChooserText(options.command)
+            : formatTelegramUnboundRerouteChooserText(options.command);
+    if (!parsed.root)
+        replyMarkup.inline_keyboard.unshift([
+            {
+                text: "⬆️ Back",
+                callback_data: `${TELEGRAM_UNBOUND_REROUTE_ROOT_CALLBACK_PREFIX}${parsed.rerouteId}`,
+            },
+        ]);
+    return { chooserText, replyMarkup };
+}
+/** Navigation belongs to the chooser; destination and cancellation belong to one acknowledged view. */
+function createAllInputChoices(token, command, canCancel = false, canRestore = false) {
+    // Keep the chooser prefix for stale-tap disposal, but never restart a view counter at one.
+    const prefix = token.slice(0, 16);
+    const viewId = () => prefix + randomBytes(11).toString("hex");
+    let cancelId = canCancel ? viewId() : undefined;
+    let pending;
+    let displayed;
+    return {
+        initialRoot: { canRestore, canCancel, cancelId },
+        matchesCommandRestore(data, name, threadId, incarnation) {
+            return canRestore && command === name && displayed?.restore === true &&
+                displayed.recipients.get(threadId) === incarnation &&
+                data === formatTelegramUnboundRerouteNewSlotCallbackData(displayed.id, threadId);
+        },
+        parse(data) {
+            const cancel = data.match(/^reroutecancel:([a-f0-9]{38})$/)?.[1];
+            if (cancel?.startsWith(prefix))
+                return { cancel: cancel === cancelId };
+            const menu = parseTelegramUnboundRerouteRestoreMenuCallbackData(data);
+            if (menu && (!menu.restore || canRestore) && menu.rerouteId === token)
+                return { menu };
+            const choice = parseTelegramUnboundRerouteCallbackData(data);
+            if (!choice || !choice.rerouteId.startsWith(prefix) || !/^[a-f0-9]{38}$/.test(choice.rerouteId))
+                return;
+            return { choice, incarnation: displayed?.id === choice.rerouteId && displayed.restore === choice.useNewSlot
+                    ? displayed.recipients.get(choice.threadId) : undefined };
+        },
+        prepare(menu, records, registry, getDisplayTitle) {
+            // Invalidate before the edit: an unknown Telegram outcome cannot preserve an old dispatch grant.
+            displayed = undefined;
+            cancelId = undefined;
+            const choiceId = viewId();
+            pending = choiceId;
+            const recipients = new Map();
+            if (!menu.root)
+                for (const { target, instanceId } of records) {
+                    const live = registry.getByTarget(target);
+                    if (!live?.registrationIncarnation || live.instanceId !== instanceId)
+                        throw new Error("Routing recipient changed.");
+                    recipients.set(target.threadId, live.registrationIncarnation);
+                }
+            return {
+                ...getTelegramRerouteMenuView(menu, records, { canRestore, canCancel, cancelId: choiceId, command, choiceId, getDisplayTitle }),
+                acknowledge() {
+                    if (pending !== choiceId)
+                        return;
+                    if (!menu.root)
+                        displayed = { id: choiceId, restore: menu.restore, recipients };
+                    else if (canCancel)
+                        cancelId = choiceId;
+                },
+            };
+        },
+    };
+}
 function formatTelegramUnboundTopicGuidance() {
     return [
         "<b>⚠️ New thread is not a Pi instance.</b>",
@@ -203,12 +286,13 @@ export function formatTelegramTargetKey(target) {
     return `${target.chatId}:${target.threadId ?? "all"}`;
 }
 export const TELEGRAM_ALL_TAB_COMMAND_MAX_AGE_MS = 60 * 60_000;
+export const TELEGRAM_ROUTING_CHOOSER_LIMIT = 100;
 /** The toast for expired or previous-process routing controls; the chooser notice is written separately. */
 export const TELEGRAM_ROUTING_CHOICE_EXPIRED = "Routing choice expired";
 /** Every temporary routing tab carries this name, whether the bot created it or adopted Telegram's native tab. */
 const TELEGRAM_TEMPORARY_THREAD_NAME = "🚦 Routing";
 /** A mobile client's native tab creation precedes the All input it is named after by about a second. */
-const TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC = 10;
+export const TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC = 10;
 function isPendingRerouteUntouched(pending) {
     return pending.phase.kind === "waiting" && !pending.dispatching;
 }
@@ -238,6 +322,17 @@ function captureRoutingAdmission(deps, ctx) {
     return () => assertRoutingAdmission(deps.getCurrentLeaderEpoch?.() === epoch && deps.getSessionGeneration?.() === generation &&
         deps.getAdmissionScope?.() === scope && deps.getCurrentInstanceId?.() === instance &&
         deps.configStore.getAllowedUserId() === operator && deps.isContextActive?.(ctx) !== false);
+}
+export function matchesTelegramRoutingSource(entry, message, operator) {
+    const lifetime = entry.routingInput;
+    return lifetime?.operatorUserId === operator && message?.chat?.type === "private" &&
+        message.chat.id === lifetime.chooser?.chatId && message.from?.id === operator && message.from.is_bot === false &&
+        Object.keys(entry.update).every(key => key === "update_id" || key === "message");
+}
+function formatTelegramRoutingExpiryNotice(unissued) {
+    return unissued
+        ? "<b>⏰ Routing expired; input was not delivered.</b>"
+        : "<b>⏰ Routing expired; delivery is unconfirmed.</b>\nPreviously accepted work may continue.";
 }
 function isSameTelegramTarget(left, right) {
     return !!left && !!right && left.chatId === right.chatId &&
@@ -278,6 +373,51 @@ function isAutoCleanupEligibleTemporaryForward(pending, entry) {
         !!entry.forwardedInputs?.some((issued) => issued.journalBindingKey === entry.source.journalBindingKey &&
             issued.updateIds.length === sourceUpdateIds.length &&
             sourceUpdateIds.every((id) => issued.updateIds.includes(id))));
+}
+/** Reconcile only the known group. Neither expiry nor executor adoption grants deletion. */
+export function reconcileTelegramTemporaryExpiry(initial, cap, inspectGroup) {
+    const { store } = cap, { token } = initial;
+    const owner = `telegram-owner:${cap.operatorUserId}`;
+    if (!cap.isCurrent() || initial.phase !== "created" || !initial.target || initial.cleanupIssued ||
+        initial.operatorUserId !== cap.operatorUserId || initial.source.journalBindingKey !== cap.journalBindingKey)
+        return;
+    let entry = initial;
+    for (const group of Threads.getTelegramTemporaryThreadInputs(entry)) {
+        if ([
+            ...(entry.cancelledInputs ?? []),
+            ...(entry.completedInputs ?? []),
+        ].some((value) => isDeepStrictEqual(value, group)))
+            continue;
+        if (group.journalBindingKey !== cap.journalBindingKey)
+            continue;
+        const inspect = (id) => inspectGroup(group)?.find(value => value.updateId === id && value.journalBindingKey === group.journalBindingKey && value.operatorAuthorityId === owner);
+        if (!group.updateIds.every(id => inspect(id)))
+            continue;
+        entry = cap.adopt(entry);
+        if (!entry || !cap.isCurrent())
+            return;
+        let recorded, failure;
+        try {
+            recorded = store.recordTemporaryThreadInputExpiry(entry, group, cap.authority, inspect);
+        }
+        catch (error) {
+            failure = error;
+        }
+        if (!cap.isCurrent())
+            return;
+        const retained = store
+            .listTemporaryThreads()
+            .find((value) => value.token === token);
+        // A lost publication ACK may already have recorded the group or retired a bound tab's temporary frame.
+        if (!retained)
+            return;
+        if (!recorded &&
+            !retained.cancelledInputs?.some((value) => isDeepStrictEqual(value, group)))
+            throw (failure ??
+                new Error("Chooser expiry metadata was not confirmed."));
+        entry = retained;
+    }
+    return entry;
 }
 function createTelegramTemporaryThreadCleanup(context) {
     const { captureTemporaryThreadAuthority, deps, hasPendingRerouteForTemporaryCleanup, retireSpentTemporaryReroutes, isRerouteTargetProtected, closeReroutedUnboundTopic, cancelTemporaryThreadCleanup, temporaryCleanupTimers, restoreSettlementTasks, } = context;
@@ -387,39 +527,9 @@ function createTelegramTemporaryThreadCleanup(context) {
             }
             const owner = `telegram-owner:${cap.operatorUserId}`;
             if (reconcileExpiry && deps.inspectRoutingInputGroupExpiry) {
-                for (const group of Threads.getTelegramTemporaryThreadInputs(entry)) {
-                    if ([
-                        ...(entry.cancelledInputs ?? []),
-                        ...(entry.completedInputs ?? []),
-                    ].some((value) => isDeepStrictEqual(value, group)))
-                        continue;
-                    const inspect = (id) => deps.inspectRoutingInputGroupExpiry(group)?.find((value) => value.updateId === id);
-                    if (!group.updateIds.every((id) => inspect(id)?.operatorAuthorityId === owner))
-                        continue;
-                    entry = cap.adopt(entry);
-                    if (!entry || !cap.isCurrent())
-                        return;
-                    let recorded, failure;
-                    try {
-                        recorded = store.recordTemporaryThreadInputExpiry(entry, group, cap.authority, inspect);
-                    }
-                    catch (error) {
-                        failure = error;
-                    }
-                    if (!cap.isCurrent())
-                        return;
-                    const retained = store
-                        .listTemporaryThreads()
-                        .find((value) => value.token === token);
-                    // A lost publication ACK may already have recorded the group or retired a bound tab's temporary frame.
-                    if (!retained)
-                        return;
-                    if (!recorded &&
-                        !retained.cancelledInputs?.some((value) => isDeepStrictEqual(value, group)))
-                        throw (failure ??
-                            new Error("Chooser expiry metadata was not confirmed."));
-                    entry = retained;
-                }
+                entry = reconcileTelegramTemporaryExpiry(entry, cap, deps.inspectRoutingInputGroupExpiry);
+                if (!entry)
+                    return;
             }
             if (!Threads.isTelegramTemporaryThreadFullyResolved(entry) ||
                 hasPendingRerouteForTemporaryCleanup(target, entry))
@@ -488,7 +598,7 @@ function createTelegramTemporaryThreadCleanup(context) {
             reportCancellationOutcome = false;
             try {
                 deps.recordRuntimeEvent?.("routing", retained.cleanupIssued
-                    ? "Routing cancelled; Thread removal is unconfirmed and will not be retried."
+                    ? Threads.TELEGRAM_ORPHAN_REMOVAL_UNCONFIRMED
                     : "Routing cancelled; Thread cleanup is blocked by work protection or unavailable proof.", {
                     phase: "orphan-cancel-cleanup-outcome",
                     outcome: retained.cleanupIssued ? "unconfirmed" : "retained",
@@ -878,16 +988,8 @@ function createTelegramHistoricalRoutingInput(context) {
      */
     const canReviveRoutingChooser = async (entry, message, ctx, signal) => {
         const lifetime = entry.routingInput, chooser = lifetime?.chooser, operator = deps.configStore.getAllowedUserId();
-        if (!Updates.isRevivableTelegramRoutingInput(entry, Date.now()) ||
-            !chooser ||
-            !deps.threadStore ||
-            operator === undefined ||
-            lifetime.operatorUserId !== operator ||
-            message?.chat?.type !== "private" ||
-            message.chat.id !== chooser.chatId ||
-            message.from?.id !== operator ||
-            message.from.is_bot !== false ||
-            Object.keys(entry.update).some((key) => key !== "update_id" && key !== "message"))
+        if (!chooser || !deps.threadStore || operator === undefined ||
+            !Updates.isRevivableTelegramRoutingInput(entry, Date.now()) || !matchesTelegramRoutingSource(entry, message, operator))
             return false;
         const current = captureHistoricalRoutingGuard(ctx, signal);
         if (!current())
@@ -1025,9 +1127,7 @@ function createTelegramHistoricalRoutingInput(context) {
                     });
                 removePendingReroute(id);
             }
-            const notice = unissued
-                ? "<b>⏰ Routing expired; input was not delivered.</b>"
-                : "<b>⏰ Routing expired; delivery is unconfirmed.</b>\nPreviously accepted work may continue.";
+            const notice = formatTelegramRoutingExpiryNotice(unissued);
             const noticeKey = `${source.journalBindingKey}:${source.original.routingInput?.expiresAtMs}:${chooser ? `${chooser.chatId}:${chooser.messageId}` : source.original.updateId}`;
             if (runtimeCurrent() && !expiredRoutingViews.has(noticeKey)) {
                 if (expiredRoutingViews.size >= 100)
@@ -1382,6 +1482,323 @@ function createTelegramHistoricalRoutingInput(context) {
         forgetPreviousWorld,
     };
 }
+/** Mobile may name the tab after the input; generic names need an immediately following update. */
+export function findTelegramImplicitCreation(observations, message, updateId, current, onAdopt) {
+    const text = (message.text ?? message.caption ?? "").trim();
+    let match;
+    for (const [key, implicit] of observations) {
+        const matches = message.message_thread_id !== undefined
+            ? implicit.target.threadId === message.message_thread_id
+            : ((implicit.name && text.startsWith(implicit.name)) || implicit.updateId === updateId - 1) &&
+                implicit.createdAtSec > 0 && message.date !== undefined && message.date >= implicit.createdAtSec &&
+                message.date - implicit.createdAtSec <= TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC;
+        if (matches && implicit.updateId < updateId && (!match || implicit.updateId > match.implicit.updateId) && current(implicit))
+            match = { key, implicit };
+    }
+    if (!match)
+        return;
+    const { key, implicit } = match;
+    return {
+        target: implicit.target,
+        addressed: message.message_thread_id !== undefined,
+        current: () => observations.get(key) === implicit,
+        consume(token) {
+            if (observations.get(key) !== implicit)
+                return;
+            if (onAdopt)
+                onAdopt(implicit, token);
+            else
+                observations.delete(key);
+        },
+    };
+}
+/** Under profile admission, only a new durable reservation may issue the single creation request. */
+async function openTelegramRoutingTab(store, group, authority, callApi, record, phase, native, freshGuard) {
+    const { operatorUserId, isCurrent } = authority;
+    if (native) {
+        const adopt = (grant) => store.registerImplicitTemporaryThread(group, native.target, randomBytes(16).toString("hex"), { ...grant, isCurrent: () => grant.isCurrent() && native.current() });
+        const entry = phase ? await phase(adopt) : adopt(authority);
+        if (entry) {
+            if (!isCurrent() || !native.current())
+                return { entry, openedNow: false };
+            native.consume(entry.token);
+            try {
+                await callApi("editForumTopic", { chat_id: operatorUserId, message_thread_id: native.target.threadId,
+                    name: TELEGRAM_TEMPORARY_THREAD_NAME }, { maxAttempts: 1, assertAuthority: () => assertRoutingAdmission(isCurrent()) });
+            }
+            catch (error) {
+                record?.("routing", error, { phase: "temporary-thread-name" });
+            }
+            return { entry, openedNow: true };
+        }
+    }
+    if (native?.addressed)
+        return { entry: undefined, openedNow: false };
+    const source = { journalBindingKey: group.journalBindingKey, updateId: group.updateIds[0] };
+    const reserve = (scope) => store.reserveTemporaryThread(source, randomBytes(16).toString("hex"), scope, group);
+    const reservation = phase ? await phase(reserve) : reserve(authority);
+    const held = { entry: reservation?.entry, openedNow: false };
+    if (!reservation?.reserved || !isCurrent())
+        return held;
+    let created;
+    try {
+        created = await callApi("createForumTopic", { chat_id: operatorUserId, name: TELEGRAM_TEMPORARY_THREAD_NAME }, { maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: () => assertRoutingAdmission(isCurrent()),
+            ...freshGuard?.(reservation.entry) });
+    }
+    catch (error) {
+        record?.("routing", error, { phase: "temporary-thread-create" });
+        return held;
+    }
+    const threadId = created?.message_thread_id;
+    if (!isCurrent() || typeof threadId !== "number" || !Number.isSafeInteger(threadId) || threadId <= 0)
+        return held;
+    const acknowledge = (scope) => store.acknowledgeTemporaryThread(reservation.entry, { chatId: operatorUserId, threadId }, scope);
+    const entry = phase ? await phase(acknowledge) : acknowledge(authority);
+    return entry ? { entry, openedNow: true, copyGuard: freshGuard?.(entry) } : held;
+}
+async function copyTelegramAllInput(target, messageIds, isCurrent, callApi, record, guard) {
+    const copyTarget = { ...target };
+    const route = {
+        chat_id: copyTarget.chatId,
+        message_thread_id: copyTarget.threadId,
+        from_chat_id: target.chatId,
+        disable_notification: true,
+    };
+    const options = {
+        maxAttempts: 1,
+        retrySafety: "non-idempotent",
+        assertAuthority() {
+            if (!isCurrent())
+                throw new Error("Temporary Thread source forwarding authority changed.");
+        },
+        ...guard,
+    };
+    try {
+        // An album moves as one album; forwardMessages skips what it cannot forward, so a short reply is not a move.
+        const copies = messageIds.length === 1
+            ? [
+                await callApi("forwardMessage", { ...route, message_id: messageIds[0] }, options),
+            ]
+            : await callApi("forwardMessages", { ...route, message_ids: messageIds }, options);
+        if (!isCurrent())
+            return;
+        const copyIds = Array.isArray(copies)
+            ? copies.map((copy) => copy?.message_id)
+            : [];
+        if (copyIds.length !== messageIds.length ||
+            !copyIds.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0) ||
+            new Set(copyIds).size !== copyIds.length)
+            return;
+        return copyIds;
+    }
+    catch (error) {
+        if (isCurrent())
+            record?.("routing", error, { phase: "temporary-thread-source-forward" });
+        // An ordinary copy failure can leave a route-only chooser. A rejected grant cannot authorize publication.
+        if (guard && error instanceof TelegramApi.TelegramApiAuthorityError)
+            throw error;
+        return;
+    }
+}
+/** A donor tombstone permits no UI in a bound or unidentifiable former routing tab. */
+export async function getTelegramAllInputExpiryView(store, phase, journalBindingKey, entry) {
+    const clock = entry.routingInput, chooser = clock?.chooser;
+    if (!store || !chooser?.threadId || chooser.chatId !== clock?.operatorUserId)
+        return;
+    const tab = store.listTemporaryThreads().find(value => value.source.journalBindingKey === journalBindingKey &&
+        value.source.updateId === entry.updateId && value.operatorUserId === chooser.chatId &&
+        value.target?.chatId === chooser.chatId && value.target.threadId === chooser.threadId);
+    if (!tab || await phase(grant => store.inspectTemporaryThreadTarget(tab, grant)?.kind) !== "temporary")
+        return;
+    const unissued = clock.phase === "waiting" && tab.forwardProtocol === "one-shot-v1" &&
+        !tab.forwardedInputs?.length && !tab.completedInputs?.length;
+    return { chat_id: chooser.chatId, message_id: chooser.messageId, parse_mode: "HTML",
+        text: formatTelegramRoutingExpiryNotice(unissued), reply_markup: { inline_keyboard: [] } };
+}
+/** Redraw needs an untouched single-source tab. A verified discard only needs its own untouched group. */
+function adoptWaitingRoutingGroup(store, grant, threadId, group, purpose, matchesToken) {
+    const chatId = grant.operatorUserId;
+    const matches = store.listTemporaryThreads().filter(tab => tab.target?.chatId === chatId && tab.target.threadId === threadId);
+    const tab = matches[0];
+    if (matches.length !== 1 || !tab || (matchesToken && !matchesToken(tab.token)) ||
+        tab.phase !== "created" || tab.operatorUserId !== chatId || tab.cleanupIssued ||
+        tab.forwardProtocol !== "one-shot-v1" || tab.source.journalBindingKey !== group.journalBindingKey ||
+        (purpose === "redraw" && (tab.source.updateId !== group.updateIds[0] || !isDeepStrictEqual(tab.inputs, [group]))) ||
+        !tab.inputs?.some(value => isDeepStrictEqual(value, group)) ||
+        [tab.forwardedInputs, tab.completedInputs, tab.cancelledInputs].some(list => list?.some(value => isDeepStrictEqual(value, group))) ||
+        store.inspectTemporaryThreadTarget(tab, grant)?.kind !== "temporary")
+        return;
+    return isDeepStrictEqual(tab.executor, grant.executor) ? tab : store.adoptTemporaryThread(tab, grant);
+}
+/** Consume a verified journal disposition while its source is still locked. Warm callers cannot adopt a replacement. */
+export function recordTelegramRoutingCancellation(store, grant, proof, expected) {
+    if (proof.chatId !== grant.operatorUserId)
+        return;
+    const group = { journalBindingKey: proof.journalBindingKey, updateIds: [proof.updateId] };
+    const tab = expected ?? adoptWaitingRoutingGroup(store, grant, proof.threadId, group, "cancel");
+    if (!tab || tab.target?.chatId !== proof.chatId || tab.target.threadId !== proof.threadId)
+        return;
+    const recorded = store.recordTemporaryThreadInputCancellation(tab, group, grant, id => id === proof.updateId ? proof : undefined);
+    if (!recorded || !recorded.cancelledInputs?.some(value => isDeepStrictEqual(value, group)) ||
+        !store.listTemporaryThreads().some(row => isDeepStrictEqual(row, recorded)))
+        throw new Error("All cancellation metadata was not confirmed.");
+    return recorded;
+}
+/** A successful edit of a non-inline chooser returns its Message. Never infer a new grant from the request. */
+export async function editTelegramAllInputChooser(callApi, chooser, view, options) {
+    const edited = await callApi("editMessageText", {
+        chat_id: chooser.chatId, message_id: chooser.messageId, parse_mode: "HTML",
+        text: view.chooserText, reply_markup: view.replyMarkup,
+    }, { ...options, maxAttempts: 1, retrySafety: "non-idempotent" });
+    options.assertAuthority();
+    if (edited?.message_id !== chooser.messageId || edited.chat?.id !== chooser.chatId || edited.chat.type !== "private" ||
+        (edited.message_thread_id !== undefined && edited.message_thread_id !== chooser.threadId) ||
+        !isDeepStrictEqual(edited.reply_markup, view.replyMarkup))
+        throw new Error("All chooser redraw was not acknowledged.");
+}
+/** Publish an All chooser without transferring its polling custody to a Pi client. */
+export async function publishTelegramAllInputChooser(input) {
+    const { store, authority, group, records, messageId, callApi, record } = input;
+    const { isCurrent, operatorUserId: chatId } = authority;
+    if (!records.length || !isCurrent())
+        return;
+    const options = { maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: () => assertRoutingAdmission(isCurrent()) };
+    const attachment = input.kind === "attachment";
+    const command = input.kind === "text" || attachment ? undefined : input.kind;
+    const addressed = input.unboundThreadId !== undefined || !!input.sibling || input.native?.addressed;
+    const start = input.kind === "start", canCancel = input.canCancel && (addressed ? input.kind === "text" : start);
+    // Bind the copy and the chooser to the same original, clock and physical tab. Executor adoption changes none of them.
+    const textProof = (token, chooser, copyId, publishedAtMs) => createHash("sha256").update(JSON.stringify([group.journalBindingKey, input.sourceSha256, token,
+        chooser.chatId, chooser.threadId, chooser.messageId, copyId, publishedAtMs])).digest("hex");
+    if (input.recorded) {
+        const { chooser: recorded, publishedAtMs } = input.recorded;
+        if (recorded?.chatId !== chatId || !recorded.threadId)
+            return;
+        const text = recorded.allText === true ? undefined : recorded.allText;
+        if (start ? recorded.allStartCopyId === undefined : !text || text.copyId === messageId)
+            return;
+        const entry = await input.phase(grant => adoptWaitingRoutingGroup(store, grant, recorded.threadId, group, "redraw", text && (token => text.proofSha256 === textProof(token, recorded, text.copyId, publishedAtMs))));
+        if (!entry || !isCurrent())
+            return;
+        // A new route nonce forces an observable edit even if the route-only chooser already showed its root.
+        const route = start ? entry.token : entry.token.slice(0, 16) + randomBytes(8).toString("hex");
+        const choices = createAllInputChoices(route, command, canCancel);
+        try {
+            await editTelegramAllInputChooser(callApi, recorded, {
+                chooserText: formatTelegramTemporaryThreadChooserText(command),
+                replyMarkup: buildTelegramUnboundRerouteChooserMarkup(route, records, choices.initialRoot),
+            }, options);
+            return { entry, choices, publishedAtMs, chooser: recorded, copyId: text?.copyId ?? recorded.allStartCopyId ?? undefined };
+        }
+        catch (error) {
+            // An unchanged root can still navigate, but cannot acknowledge a fresh Cancel nonce.
+            if (!start || !TelegramApi.isTelegramApiRequestRejected(error, "editMessageText") || !TelegramApi.isTelegramMessageNotModifiedError(error))
+                throw error;
+            options.assertAuthority();
+            return { entry, choices: createAllInputChoices(entry.token, command), publishedAtMs, chooser: recorded, copyId: recorded.allStartCopyId ?? undefined };
+        }
+    }
+    const sibling = input.sibling;
+    let entry;
+    const unboundThreadId = input.unboundThreadId;
+    let copyGuard;
+    const ids = input.albumIds ?? [messageId];
+    if (unboundThreadId !== undefined) {
+        // Bind one in-place chooser to the whole polling group without creating a temporary owner.
+        if (input.native || sibling || ids.length !== group.updateIds.length || ids[0] !== messageId ||
+            (input.albumIds && (!attachment || ids.length < 2 || ids.length > 10)) ||
+            await input.phase(grant => store.inspectTemporaryThreadTarget({ unboundThreadId }, grant)?.kind) !== "unbound")
+            return;
+    }
+    else if (sibling) {
+        const native = input.native;
+        if (native && (!native.addressed || !isDeepStrictEqual(sibling.target, native.target)))
+            return;
+        entry = await input.phase(grant => {
+            if ((native && !native.current()) || store.inspectTemporaryThreadTarget(sibling, grant)?.kind !== "temporary")
+                return;
+            const current = isDeepStrictEqual(sibling.executor, grant.executor) ? sibling : store.adoptTemporaryThread(sibling, grant);
+            return current && store.recordTemporaryThreadInput(current, group, grant);
+        });
+    }
+    else {
+        const opened = await openTelegramRoutingTab(store, group, authority, callApi, record, input.phase, input.native, input.freshGuard);
+        if (!opened.openedNow)
+            return;
+        if ("copyGuard" in opened)
+            copyGuard = opened.copyGuard;
+        entry = opened.entry;
+    }
+    const target = unboundThreadId !== undefined ? { chatId, threadId: unboundThreadId } : entry?.target;
+    if (!target || !isCurrent())
+        return;
+    const copies = addressed ? undefined : await copyTelegramAllInput(target, ids, isCurrent, callApi, record, copyGuard);
+    options.assertAuthority();
+    const route = entry && !sibling ? entry.token : randomBytes(16).toString("hex");
+    const choices = createAllInputChoices(route, command, canCancel, !!copies &&
+        ((input.kind === "text" || attachment) ? input.canRestore : input.restoreCommand === input.kind));
+    const markup = buildTelegramUnboundRerouteChooserMarkup(route, records, choices.initialRoot);
+    const body = {
+        chat_id: chatId, message_thread_id: target.threadId, parse_mode: "HTML",
+        text: formatTelegramTemporaryThreadChooserText(command), reply_markup: markup,
+        ...(copies || addressed ? { reply_parameters: { message_id: copies?.[0] ?? messageId, allow_sending_without_reply: true } } : {}),
+    };
+    // Only a confirmed copy in this newly created tab can anchor a guarded first publication.
+    let publication = options;
+    if (copyGuard && entry?.target && copies?.every(id => !ids.includes(id))) {
+        const { issueTemporaryRouting, signal, assertAuthority } = copyGuard;
+        const expected = JSON.stringify(body);
+        let used = false;
+        publication = { ...options, signal, assertAuthority, initialRoutingChooser(encoded) {
+                if (used || encoded !== expected)
+                    return;
+                used = true;
+                return issueTemporaryRouting;
+            } };
+    }
+    const result = await callApi("sendMessage", body, publication);
+    options.assertAuthority();
+    // Outside a temporary tab only the bot's own chooser may be edited or removed.
+    if (!Number.isSafeInteger(result?.message_id) || result.message_id <= 0 ||
+        (!entry && (ids.includes(result.message_id) || result.chat?.id !== chatId || result.chat.type !== "private" ||
+            result.message_thread_id !== target.threadId || !isDeepStrictEqual(result.reply_markup, markup))))
+        throw new Error("Routing chooser publication was not acknowledged.");
+    const copyId = copies?.[0], publishedAtMs = Date.now();
+    const chooser = { chatId, threadId: target.threadId, messageId: result.message_id };
+    if (start && !addressed)
+        chooser.allStartCopyId = copyId ?? null;
+    // Direct originals and album mappings have no single-copy redraw proof.
+    else
+        chooser.allText = entry && !input.albumIds && copyId && copyId !== messageId && copyId !== chooser.messageId
+            ? { copyId, proofSha256: textProof(entry.token, chooser, copyId, publishedAtMs) } : true;
+    return { entry, choices, copyId, albumCopies: input.albumIds && copies, chooser, publishedAtMs,
+        async afterArm() {
+            if (!copies || (!start && !attachment) || copies.some(id => ids.includes(id) || id === chooser.messageId))
+                return;
+            for (const id of ids) {
+                if (!isCurrent())
+                    return;
+                try {
+                    await callApi("deleteMessage", { chat_id: chatId, message_id: id }, options);
+                }
+                catch (error) {
+                    record("routing", error, { phase: "all-tab-source-delete", chatId, messageId: id });
+                }
+            }
+        } };
+}
+/** A selected destination receives a copy, never the temporary tab's message or reply context. */
+export async function publishTelegramReroutedAllInput(originals, copyIds, target, current, callApi, record) {
+    const copies = await copyTelegramAllInput(target, copyIds ?? originals.map(message => message.message_id), current, callApi, record);
+    if (!copies || copies.length !== originals.length || !current())
+        throw new Error("Reroute destination copy was not confirmed.");
+    return originals.map((original, index) => Turns.withTelegramTurnReplyAnchor(Media.stripCrossTabTelegramReplyContext({
+        ...original, message_id: copies[index], message_thread_id: target.threadId,
+        // Album admission already records membership. A single file needs the same prompt-only
+        // restriction across IPC and recipient restart, without changing its native caption.
+        ...(originals.length === 1 && original.text === undefined && { [Media.TELEGRAM_REROUTED_FILE_FIELD]: true }),
+    })));
+}
 function createTelegramRerouteChooserPublication(context) {
     const { deps, captureTemporaryThreadAuthority, cancelTemporaryThreadCleanup, guidedUnboundTopicKeys, storePendingUnboundReroute, pendingUnboundReroutes, rememberRerouteChooser, pendingUnboundRerouteMediaGroups, reservedCommandNames, getPromptTemplateCommands, moveAllTabSourceIntoTab, removePendingReroute, reportHeldRoutingInput, } = context;
     const notifiedHolds = new Set();
@@ -1635,33 +2052,6 @@ function createTelegramRerouteChooserPublication(context) {
         return undefined;
     };
     /**
-     * A fresh implicit native tab observed just before the All input in the same exact scope: mobile names it after
-     * the input, while other clients may use a generic name, so the immediately preceding creation also qualifies.
-     */
-    const findImplicitCreationForAllInput = (message, updateId, cap, ctx) => {
-        const text = (message.text ?? message.caption ?? "").trim();
-        let match;
-        for (const [key, implicit] of implicitThreadCreations) {
-            if (((implicit.name && text.startsWith(implicit.name)) ||
-                implicit.updateId === updateId - 1) &&
-                implicit.updateId < updateId &&
-                implicit.createdAtSec > 0 &&
-                message.date !== undefined &&
-                message.date >= implicit.createdAtSec &&
-                message.date - implicit.createdAtSec <=
-                    TELEGRAM_IMPLICIT_ALL_INPUT_WINDOW_SEC &&
-                implicit.ctx === ctx &&
-                implicit.operatorUserId === cap.operatorUserId &&
-                implicit.journalBindingKey === cap.journalBindingKey &&
-                isDeepStrictEqual(implicit.executor, cap.authority.executor) &&
-                implicit.generation === deps.getSessionGeneration?.() &&
-                implicit.scope === deps.getAdmissionScope?.() &&
-                (!match || implicit.updateId > match.implicit.updateId))
-                match = { key, implicit };
-        }
-        return match;
-    };
-    /**
      * An All input gets one source-bound tab. The original stays deferred in All until explicit routing,
      * and an existing entry is reused on replay, so restart never creates a second tab or retries an unknown one.
      */
@@ -1695,7 +2085,6 @@ function createTelegramRerouteChooserPublication(context) {
             !cap.isCurrent())
             return false;
         const { store, operatorUserId, journalBindingKey, epoch, authority } = cap, current = cap.isCurrent;
-        const source = { journalBindingKey, updateId };
         const group = { journalBindingKey, updateIds };
         const find = () => store
             .listTemporaryThreads()
@@ -1722,62 +2111,10 @@ function createTelegramRerouteChooserPublication(context) {
                 entry = found;
                 return;
             }
-            // Mobile clients sending from All first create a native tab named after the input, then deliver
-            // the input itself to All: adopt that tab rather than leaving it behind next to a second one.
-            const native = findImplicitCreationForAllInput(message, updateId, cap, ctx);
-            if (native) {
-                const adopted = store.registerImplicitTemporaryThread(group, native.implicit.target, randomBytes(16).toString("hex"), {
-                    ...authority,
-                    isCurrent: () => current() &&
-                        implicitThreadCreations.get(native.key) === native.implicit,
-                });
-                if (adopted && current()) {
-                    implicitThreadCreations.delete(native.key);
-                    entry = adopted;
-                    openedNow = true;
-                    // Adopted native tabs share the routing name; a failed rename never blocks routing.
-                    try {
-                        await deps.callApi("editForumTopic", {
-                            chat_id: native.implicit.target.chatId,
-                            message_thread_id: native.implicit.target.threadId,
-                            name: TELEGRAM_TEMPORARY_THREAD_NAME,
-                        });
-                    }
-                    catch (error) {
-                        deps.recordRuntimeEvent?.("routing", error, {
-                            phase: "temporary-thread-name",
-                        });
-                    }
-                    return;
-                }
-            }
-            const reservation = store.reserveTemporaryThread(source, randomBytes(16).toString("hex"), authority, group);
-            entry = reservation?.entry;
-            if (!reservation?.reserved || !current())
-                return;
-            let created;
-            try {
-                // The single creation attempt; any failure leaves `creating` as an unknown outcome, never a retry.
-                created = await deps.callApi("createForumTopic", {
-                    chat_id: operatorUserId,
-                    name: TELEGRAM_TEMPORARY_THREAD_NAME,
-                }, { maxAttempts: 1, retrySafety: "non-idempotent", assertAuthority: () => assertRoutingAdmission(current()) });
-            }
-            catch (error) {
-                deps.recordRuntimeEvent?.("routing", error, {
-                    phase: "temporary-thread-create",
-                });
-                return;
-            }
-            const threadId = created?.message_thread_id;
-            if (!current() ||
-                typeof threadId !== "number" ||
-                !Number.isSafeInteger(threadId) ||
-                threadId <= 0)
-                return;
-            const acknowledged = store.acknowledgeTemporaryThread(reservation.entry, { chatId: operatorUserId, threadId }, authority);
-            openedNow = !!acknowledged;
-            entry = acknowledged ?? entry;
+            const native = findTelegramImplicitCreation(implicitThreadCreations, message, updateId, implicit => implicit.ctx === ctx && implicit.operatorUserId === cap.operatorUserId &&
+                implicit.journalBindingKey === cap.journalBindingKey && isDeepStrictEqual(implicit.executor, cap.authority.executor) &&
+                implicit.generation === deps.getSessionGeneration?.() && implicit.scope === deps.getAdmissionScope?.());
+            ({ entry, openedNow } = await openTelegramRoutingTab(store, group, authority, deps.callApi, deps.recordRuntimeEvent, undefined, native));
         });
         if (!current() || !entry)
             throw new Error("Temporary Thread authority changed; the input remains retryable.");
@@ -2386,54 +2723,12 @@ function createTelegramTemporaryThreadTabs(context) {
         const messageIds = [...(pending.allTabCopies ?? [])].sort((a, b) => a - b);
         if (messageIds.length === 0 || !deps.callApi || !isCurrent())
             return;
-        const copyTarget = { ...target };
-        const route = {
-            chat_id: copyTarget.chatId,
-            message_thread_id: copyTarget.threadId,
-            from_chat_id: pending.sourceTarget.chatId,
-            disable_notification: true,
-        };
-        const options = {
-            maxAttempts: 1,
-            retrySafety: "non-idempotent",
-            assertAuthority() {
-                if (!isCurrent())
-                    throw new Error("Temporary Thread source forwarding authority changed.");
-            },
-        };
-        try {
-            // An album moves as one album; forwardMessages skips what it cannot forward, so a short reply is not a move.
-            const copies = messageIds.length === 1
-                ? [
-                    await deps.callApi("forwardMessage", { ...route, message_id: messageIds[0] }, options),
-                ]
-                : await deps.callApi("forwardMessages", { ...route, message_ids: messageIds }, options);
-            if (!isCurrent())
-                return;
-            const copyIds = Array.isArray(copies)
-                ? copies.map((copy) => copy?.message_id)
-                : [];
-            if (copyIds.length !== messageIds.length ||
-                !copyIds.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0) ||
-                new Set(copyIds).size !== copyIds.length)
-                return;
-            pending.allTabCopiesForwarded = {
-                target: copyTarget,
-                sourceMessageIds: messageIds,
-                messageIds: copyIds,
-            };
-            await deleteAllTabCopies(pending, isCurrent);
-            if (!isCurrent())
-                return;
-            return pending.allTabCopiesForwarded.messageIds[0];
-        }
-        catch (error) {
-            if (isCurrent())
-                deps.recordRuntimeEvent?.("routing", error, {
-                    phase: "temporary-thread-source-forward",
-                });
+        const copyIds = await copyTelegramAllInput(target, messageIds, isCurrent, deps.callApi, deps.recordRuntimeEvent);
+        if (!copyIds || !isCurrent())
             return;
-        }
+        pending.allTabCopiesForwarded = { target: { ...target }, sourceMessageIds: messageIds, messageIds: copyIds };
+        await deleteAllTabCopies(pending, isCurrent);
+        return isCurrent() ? copyIds[0] : undefined;
     };
     /** Read original source addresses, not warm target rewrites; unknown copy provenance never grants a Reroute. */
     const resolvePendingRerouteForwardSource = (pending) => {
@@ -2620,7 +2915,7 @@ export function createTelegramThreadRerouteRuntime(deps, links) {
     };
     const storePendingUnboundReroute = (messages, dispatchKind = "prompt", presentationTarget) => {
         prunePendingCommandReroutes();
-        if (pendingUnboundReroutes.size >= 100) {
+        if (pendingUnboundReroutes.size >= TELEGRAM_ROUTING_CHOOSER_LIMIT) {
             throw new Error("Telegram route chooser capacity reached; source remains retryable.");
         }
         nextUnboundRerouteId += 1;
@@ -3307,34 +3602,13 @@ export function createTelegramThreadRerouteRuntime(deps, links) {
         await deps.threadStore.load();
         assertExecutionCurrent();
         const activeRecords = getTelegramRoutableThreadRecords(deps.threadStore.list(), deps.getLiveThreadTargets?.());
-        const replyMarkup = parsed.root
-            ? buildTelegramUnboundRerouteChooserMarkup(parsed.rerouteId, activeRecords, {
-                canRestore: pending.sourceTarget.threadId !== undefined,
-                canCancel: !!pending.abandonment,
-                getDisplayTitle: deps.getDisplayTitle,
-            })
-            : parsed.restore
-                ? buildTelegramUnboundRerouteRestoreChooserMarkup(parsed.rerouteId, activeRecords, deps.getDisplayTitle)
-                : {
-                    inline_keyboard: activeRecords.map((record) => [
-                        {
-                            text: `🧵 ${getTelegramThreadRecordLabel(record, deps.getDisplayTitle)}`,
-                            callback_data: formatTelegramUnboundRerouteCallbackData(parsed.rerouteId, record.target.threadId),
-                        },
-                    ]),
-                };
-        const chooserText = parsed.root
-            ? pending.rootChooserText
-            : parsed.restore
-                ? formatTelegramUnboundRerouteRestoreChooserText(getPendingRerouteCommandName(pending))
-                : formatTelegramUnboundRerouteChooserText(getPendingRerouteCommandName(pending));
-        if (!parsed.root)
-            replyMarkup.inline_keyboard.unshift([
-                {
-                    text: "⬆️ Back",
-                    callback_data: `${TELEGRAM_UNBOUND_REROUTE_ROOT_CALLBACK_PREFIX}${parsed.rerouteId}`,
-                },
-            ]);
+        const { chooserText, replyMarkup } = getTelegramRerouteMenuView(parsed, activeRecords, {
+            canRestore: pending.sourceTarget.threadId !== undefined,
+            canCancel: !!pending.abandonment,
+            getDisplayTitle: deps.getDisplayTitle,
+            rootText: pending.rootChooserText,
+            command: getPendingRerouteCommandName(pending),
+        });
         if (deps.editInteractiveMessage) {
             await deps.editInteractiveMessage(chatId, messageId, chooserText, "html", replyMarkup);
         }

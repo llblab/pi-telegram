@@ -5,6 +5,7 @@
  */
 
 import assert from "node:assert/strict";
+import { ordinaryRecipientView } from "./forwarding-source.ts";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 
@@ -36,7 +37,7 @@ import { createTelegramFailureRunLog } from "../../lib/logging.ts";
 import { createTelegramBusFollowerRegistrationState, createTelegramBusFollowerControlState, createTelegramBusQueueJournalAuthority,
   createTelegramBusFollowerQueueTargetClient, createTelegramBusFollowerQueueHandoffClient, createTelegramBusFollowerRuntimeAssembly,
   createTelegramBusForwardedUpdateReceiverRuntime, createTelegramBusHandoffSession } from "../../lib/bus-follower.ts";
-import { createTelegramTopicTargetStore } from "../../lib/threads.ts";
+import { createTelegramTopicTargetStore, normalizeTelegramWorkspacePath } from "../../lib/threads.ts";
 import * as Paths from "../../lib/paths.ts";
 import { createTelegramLockRuntime } from "../../lib/locks.ts";
 import { areTelegramTargetsEqual } from "../../lib/target.ts";
@@ -244,7 +245,7 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     resolveBinding: () => ({
       runtimeKey: replaced ? "replacement" : input.recipientJournalPath,
       recoveryKey: recipientJournalBindingKey,
-      journal: recipientJournal,
+      journal: input.agentDir ? ordinaryRecipientView(recipientJournal) : recipientJournal,
     }),
     getQueueOwnerIdentity: () => recipientOwner,
     createWorker(journal) {
@@ -263,12 +264,9 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     },
   });
   const liveStore = createTelegramQueueStore<string>();
-  const controlExecutions: string[] = [];
   const staging = createTelegramQueueHandoffStagingRuntime({
     liveStore,
-    createControlExecution: (payload) => async () => {
-      controlExecutions.push(payload.controlType);
-    },
+    createControlExecution: () => assert.fail("Expected a prompt handoff"),
   });
   let handoffCount = 0;
   const acceptQueueHandoff = createTelegramQueueHandoffRecipientRuntime<string>({
@@ -349,9 +347,9 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     connectedAtMs: Date.now(),
   });
   const references = createTelegramUpdateJournalReferenceRegistry();
-  const sibling = { queueKind: "prompt" as const, receiptId: "ordinary", sourceUpdateIds: [1], journalBindingKey: recipientJournalBindingKey };
+  const sibling = { queueKind: "prompt" as const, receiptId: "ordinary", sourceUpdateIds: [3], journalBindingKey: recipientJournalBindingKey };
   if (input.completionFault) {
-    recipientJournal.appendBatch([{ update_id: 1 }]);
+    recipientJournal.appendBatch([{ update_id: 3 }]);
     recipientJournal.markQueued({ ...sibling, owner: recipientOwner });
   }
   let committing = false, inSource = false, faultCount = 0;
@@ -385,10 +383,10 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
         return state.lock.journalPath;
       },
       getFollowerJournalPath: (key, profile, session) => Paths.resolveTelegramSessionJournalPath(session!, key, dir, profile),
-      getActiveFollowerBindingKey: () => input.recipientProfileKey, getActiveFollowerSessionId: () => "recipient",
+      getActiveFollowerBindingKey: () => "manual:donor", getActiveFollowerSessionId: () => "donor",
       isFollowerRegistered: state.isRegistered,
     });
-    return createTelegramBusHandoffSession<string>({ journals, staging, registry: references,
+    return createTelegramBusHandoffSession<string>({ journals, resolveSharedSource: journals.resolveFollower, staging, registry: references,
       getLeaderState: lock.getState, getOwner() {
         if (committing && inSource && input.completionFault === "revoked") {
           faultCount++;
@@ -413,9 +411,7 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     });
   }
   const admission = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: state.isRegistered });
-  admission.bind({ follower: lifecycle, leader: createTelegramUpdateAdmissionLifecycleRuntime<string>({
-    resolveBinding: () => undefined, createWorker: () => assert.fail("No polling worker on recipient"),
-  }) });
+  admission.bind(lifecycle);
   let failPreparation = true, attachments = 0, readyCalls = 0, staleAttachment = true;
   let ordinaryProbes = 0, attached = false;
   const preparing = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
@@ -436,10 +432,10 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
       updateStatus: () => {}, sendTextReply: async () => assert.fail("Unexpected dispatch notice"),
       onPromptDispatchStart() { pending = true; dispatchEvents.push("start"); },
       commitPromptDispatch(item, current) {
-        const source = readSource();
+        const source = readSource().entries.filter(entry => entry.queueReceiptId === "brokered");
         assert.equal(references.list().length, 1);
-        assert.deepEqual(source.entries.map(entry => entry.updateId), item.admissionReceipts?.[0]?.sourceUpdateIds);
-        assert.ok(source.entries.every(entry => entry.queueOwner?.processId === process.pid && entry.queueOwner.handoffId));
+        assert.deepEqual(source.map(entry => entry.updateId), item.admissionReceipts?.[0]?.sourceUpdateIds);
+        assert.ok(source.every(entry => entry.queueOwner?.processId === process.pid && entry.queueOwner.handoffId));
         committing = true;
         try { if (!admission.getSettlement()!.onPromptHandedOff(item, current)) return false; }
         finally { committing = false; }
@@ -540,7 +536,8 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
       message: { message_id: 99, chat: { id: input.target.chatId, type: "private" },
         message_thread_id: input.target.threadId, text: "ordinary" }, sentAtMs: Date.now(),
     } });
-    assert.ok(probe?.kind === "bus.ack" && !probe.ok && probe.message?.includes("Ordinary admission reached"));
+    assert.ok(probe?.kind === "bus.ack" && !probe.ok && !probe.message?.includes("Ordinary admission reached"),
+      "Refusal must not expose the recipient's native error");
     assert.equal(ordinaryProbes, 1);
     staleAttachment = false;
     holdPreparation = true;
@@ -594,16 +591,7 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     process.stdin.once("data", (chunk) => {
       const command = String(chunk).trim();
       if (command === "stop") resolve();
-      else if (command === "execute-control") {
-        const item = liveStore.getQueuedItems()[0];
-        if (!item || item.kind !== "control") {
-          reject(new Error("recipient has no live control to execute"));
-          return;
-        }
-        void item.execute("recipient-context").then(() => resolve(), reject);
-      } else {
-        reject(new Error(`unknown queue owner worker command: ${command}`));
-      }
+      else reject(new Error(`unknown queue owner worker command: ${command}`));
     });
     process.stdin.once("error", reject);
   });
@@ -636,7 +624,8 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     }
     assert.deepEqual(dispatchEvents, [], "Busy recipient must retain the accepted group");
     const ordinary = { admissionReceipts: [sibling] };
-    const before = recipientJournal.readCursorSource!();
+    const ordinaryEntries = () => recipientJournal.readCursorSource!().entries.filter(entry => entry.queueReceiptId === sibling.receiptId);
+    const before = ordinaryEntries();
     const accepted = replacementJournal.readCursorSource!();
     if (input.completionFault) assert.ok(settlement.isItemReady(ordinary));
     idle = true;
@@ -649,10 +638,10 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
     if (input.completionFault) {
       assert.equal(faultCount, 1);
       assert.deepEqual(dispatchEvents, ["start", "refused"]);
-      assert.deepEqual(recipientJournal.readCursorSource!(), before);
+      assert.deepEqual(ordinaryEntries(), before);
       assert.ok(settlement.isItemReady(ordinary));
       if (input.completionFault === "revoked") assert.deepEqual(replacementJournal.readCursorSource!(), accepted);
-      else assert.deepEqual(replacementJournal.readCursorSource!().entries, []);
+      else assert.deepEqual(replacementJournal.readCursorSource!().entries, before);
     } else assert.deepEqual(dispatchEvents, ["start", "settled", "submitted"]);
     await admission.onSessionShutdown(1);
     assert.equal(settlement.isItemReady(ordinary), false);
@@ -665,11 +654,10 @@ async function runTransportHandoff(input: TransportHandoffInput): Promise<void> 
       phase: "stopped",
       executionCount,
       foreignQueuedCount: replacementForeignQueuedCount,
-      donorEntryCount: replacementJournal.read().entries.length,
-      recipientEntryCount: input.agentDir ? recipientJournal.readCursorSource!().entries.length : lifecycle.getJournalEntryCount(),
+      donorEntryCount: replacementJournal.read().entries.filter(entry => !input.agentDir || entry.queueReceiptId === "brokered").length,
+      recipientEntryCount: input.agentDir ? recipientJournal.readCursorSource!().entries.filter(entry => entry.queueReceiptId === sibling.receiptId).length : lifecycle.getJournalEntryCount(),
       recipientQueueCount: liveStore.getQueuedItems().length,
       handoffCount,
-      controlExecutions,
       droppedHandoffAck,
     })}\n`,
   );
@@ -682,7 +670,8 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean }) {
   const statePath = Paths.resolveTelegramStatePath(input.dir);
   const lock = createTelegramLockRuntime({ statePath, instanceId });
   const leader = lock.getState();
-  assert.ok(leader.kind === "active-elsewhere" && !leader.lock.busSocketPath);
+  assert.ok(leader.kind === "active-elsewhere");
+  assert.ok(!leader.lock.busSocketPath, "The endpoint-less fixture must exercise profile endpoint resolution");
   const getLeaderSocketPath = () => getTelegramBusSocketPath(input.dir, process.platform, undefined);
   const owner = { instanceId, processId: process.pid, sessionGeneration: 1,
     processBirthId: getTelegramProcessBirthIdentity(process.pid, instanceId) };
@@ -773,24 +762,21 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean }) {
     let stages = 0, removals = 0, retained = 0, offers = 0;
     let offeredId: string | undefined;
     const admission = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: state.isRegistered });
-    admission.bind({ follower: lifecycle, leader: createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => undefined, createWorker: () => assert.fail("No leader worker in the donor"),
-    }) });
+    admission.bind(lifecycle);
     const { captureDonorAuthority } = createTelegramBusQueueJournalAuthority({
       instanceId, registrationState: state, session: { getGeneration: () => 1,
         isCurrent: (ctx: string, generation) => ctx === sessionId && generation === 1 },
       transport: { getStamp: () => 1, isActive: stamp => stamp === 1 },
-      getSessionId: () => sessionId, getWorkspaceCwd: () => "/donor", getFollowerProfileKey: () => profileKey,
+      getSessionId: () => sessionId, getWorkspaceCwd: () => normalizeTelegramWorkspacePath("/donor"), getFollowerProfileKey: () => profileKey,
       getAdmissionProfileKey: () => createTelegramWorkspaceAdmissionProfileKey({ profileName: "default", botToken }),
       getCurrentLeaderEpoch: () => undefined, hasPublishedFollowerBinding: workspace.hasPublishedFollowerBinding,
-      getDonorJournalKey: role => role === "follower" ? lifecycle.getJournalBindingKey() : undefined,
+      getDonorJournalKey: lifecycle.getJournalBindingKey,
     });
     const canHandoffWithLeader = () => !!assembly.getReadySessionId() && hasTelegramBusCapability(state.getLeaderProtocol(), TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF);
     let lookups = 0, trailing: Promise<void> | undefined;
     const captured = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
     const reconcile = createTelegramQueueHandoffReconciliationRuntimeAssembly<string>({
-      donorInstanceId: instanceId, createRequestId, ownsDirect: () => false, isFollowerRegistered: state.isRegistered,
-      isBusEnabled: () => true, listFollowers: () => assert.fail("Follower must not rely on a local roster"),
+      donorInstanceId: instanceId, isFollowerRegistered: state.isRegistered, isBusEnabled: () => true,
       canHandoffWithLeader, captureDonorAuthority, admission,
       async discoverTarget(address, current) {
         lookups++;
@@ -805,14 +791,12 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean }) {
         }
         return candidate;
       },
-      createRecipientJournalResolver: (key, session) => () => ({ recoveryKey: createTelegramUpdateJournalBindingKey({
-        botIdentity, path: Paths.resolveTelegramSessionJournalPath(session, key, input.dir) }) }),
+      createRecipientJournalResolver: () => () => ({ recoveryKey: sourceKey }),
       queueStore: { ...store, setQueuedItems(items) {
         if (!items.includes(item)) removals++;
         store.setQueuedItems(items);
       } },
       createHandoffToken: () => { offers++; return "b".repeat(32); },
-      routeThroughLeader: async () => assert.fail("Follower expected"),
       async stageThroughFollower(wire, assertRoute) {
         assert.ok(assertRoute);
         stages++;
@@ -840,7 +824,7 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean }) {
     try { await heartbeat.promise; } finally { clearTimeout(timeout); }
     assert.ok(state.getEligibleElectionSlots().includes("B"));
     assert.ok(canHandoffWithLeader());
-    assert.ok(captureDonorAuthority(sessionId, "follower")?.(sourceKey));
+    assert.ok(captureDonorAuthority(sessionId)?.(sourceKey));
     assert.ok(hasTelegramBusCapability(state.getLeaderProtocol(), TELEGRAM_BUS_CAPABILITY_QUEUE_TARGET));
     let triggered: Promise<void> | undefined;
     binding.set(current => triggered = reconcile(current));
@@ -862,7 +846,7 @@ async function sendBrokeredOffer(input: { dir: string; lost: boolean }) {
     assert.ok(trailing);
     await trailing;
     assert.equal(lookups, 3);
-    const accepted = journal.read().entries;
+    const accepted = journal.read().entries.filter(entry => entry.queueReceiptId === group.receiptId);
     assert.equal(accepted.length, 2);
     for (const entry of accepted) {
       assert.equal(entry.queueOwner?.handoffId, offeredId);

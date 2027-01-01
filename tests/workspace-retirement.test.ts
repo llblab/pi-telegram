@@ -7,7 +7,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import fs, { writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtemp, mkdir, realpath, rm, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, basename, join } from "node:path";
@@ -16,7 +17,6 @@ import test from "node:test";
 import {
   createTelegramTopicTargetStore,
   createTelegramWorkspaceBindingIdentity,
-  type TelegramTopicTargetStore,
   type TelegramWorkspaceExternalProtectionEvidence,
   type TelegramWorkspaceThreadBinding,
 } from "../lib/threads.ts";
@@ -33,23 +33,18 @@ import {
   createTelegramWorkspaceOperationRuntime,
   createTelegramWorkspaceSlotRotation,
   executeTelegramWorkspaceRetirement,
-  prepareTelegramWorkspaceRetirement,
   pruneTelegramWorkspaceJournalEvidence,
   resolveTelegramWorkspaceAcceptedWorkProtection,
-  runTelegramWorkspaceRetirementLifecycle,
 } from "../lib/workspace-retirement.ts";
 import {
   createDefaultTelegramBridgeApiRuntime,
   setTelegramApiHttpsFetchForTesting,
 } from "../lib/telegram-api.ts";
-import {
-  compareTelegramWorkspaceEligibleVictims,
-  TelegramWorkspaceSlotUnavailableError,
-} from "../lib/workspace-slots.ts";
 import { resolveTelegramSessionJournalPath, resolveTelegramFollowerJournalPath, resolveTelegramSessionPollingJournalPath, resolveTelegramTempDir } from "../lib/paths.ts";
-import { createTelegramWorkspaceAdmissionLedger } from "../lib/workspace-admission.ts";
-import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
-import { tryTelegramSqliteTransaction, TelegramFileTransactionBusyError } from "../lib/locks.ts";
+import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey, TelegramWorkspaceAdmissionError } from "../lib/workspace-admission.ts";
+import { TelegramWorkspaceSlotUnavailableError } from "../lib/workspace-slots.ts";
+import { delayedWorkspaceAdmission, persistRetainedRetirement } from "./fixtures/workspace.ts";
+import { mutateTelegramRuntimeStateSection, tryTelegramSqliteTransaction, TelegramFileTransactionBusyError, TelegramRuntimeStateError } from "../lib/locks.ts";
 import {
   createTelegramUpdateJournalBotIdentity,
   createTelegramUpdateJournalBindingKey,
@@ -68,7 +63,7 @@ import {
 for (const state of ["empty", "untracked-pending", "committed-original", "uncommitted-original", "missing-original", "corrupt-session", "retained-only", "missing-resolver"] as const) {
   test(`Production protection requires fresh strict session namespace evidence (${state})`, { skip: process.platform === "win32" }, async () => {
     const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-namespace-protection-")));
-    const directory = join(agentDir, "tmp", "pi-telegram");
+    const directory = join(agentDir, "tmp", "tg-0.75.0");
     const sessionDir = join(directory, "sessions", "session");
     const path = join(sessionDir, "journal.aaaaaaaaaaaaaaaa.json");
     const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture:namespace-protection", botId: 7 });
@@ -364,35 +359,6 @@ for (const scope of ["binding", "shared", "discovered"] as const) for (const ava
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 }
-
-for (const loss of ["none", "acquire", "release"] as const)
-test(`Pressure recovery retains originating session across State waits (${loss})`, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pt-pressure-wait-"));
-  try {
-    let generation = 1, resets = 0, allocations = 0;
-    const delayed = delayedWorkspaceAdmission(dir, phase => { if (phase === loss) generation++; });
-    const gate = createTelegramWorkspaceOperationGate();
-    const rotate = createTelegramWorkspaceSlotRotation({
-      store: createTelegramTopicTargetStore({ path: join(dir, "workspace.json") }),
-      getAdmission: () => delayed.admission, getLeaderEpoch: () => 1, getSessionGeneration: () => generation,
-      runExclusive: gate.runExclusive, getExternalProtection: clearExternalProtection, recordEvent() {},
-      async recoverDamagedJournal(current) {
-        assert.ok(current());
-        assert.deepEqual(delayed.admission.read().leases.map(row => row.scope), [{ kind: "profile" }]);
-        resets++;
-        return true;
-      },
-      async selectAndRevokePrunedWriter() { throw new Error("reached selection"); },
-      async deleteThread() { assert.fail("unexpected deletion"); },
-    });
-    await assert.rejects(rotate(async () => { allocations++; throw new TelegramWorkspaceSlotUnavailableError(); }),
-      loss === "none" ? /reached selection/ : /lost leader authority/);
-    assert.equal(allocations, 1);
-    assert.equal(resets, loss === "acquire" ? 0 : 1);
-    assert.equal(delayed.attempts(), resets ? 4 : 2);
-    assert.deepEqual(delayed.admission.read().leases, []);
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
 
 const clearExternalProtection = () => ({
   liveOwner: "clear" as const,
@@ -778,7 +744,7 @@ for (const scenario of ["subset", "late-pending", "unavailable", "corrupt", "wro
         return journal;
       });
       if (scenario === "corrupt") await writeFile(paths[2]!, "{broken");
-      const sourceImage = async () => Promise.all((await readdir(join(dir, "tmp", "pi-telegram"), { recursive: true, withFileTypes: true }))
+      const sourceImage = async () => Promise.all((await readdir(join(dir, "tmp", "tg-0.75.0"), { recursive: true, withFileTypes: true }))
         .filter(entry => entry.isFile()).sort((left, right) => join(left.parentPath, left.name).localeCompare(join(right.parentPath, right.name)))
         .map(async entry => [join(entry.parentPath, entry.name), await readFile(join(entry.parentPath, entry.name))]));
       let expectedImage = sourceImage();
@@ -1128,52 +1094,7 @@ test("Successor leader adopts only the exact protected intent and persistence fa
   }
 });
 
-test("Explicit pressure respects the last-signal boundary across repeated allocations", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-lifecycle-"));
-  try {
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
-    const admission = createRetirementAdmission(join(dir, "admission.json"));
-    for (let index = 1; index < 26; index++) addBinding(store, index, 100);
-    let nowMs = 60_099;
-    const deletes: number[] = [];
-    const run = () => runTelegramWorkspaceRetirementLifecycle({
-      store, getExternalProtection: (binding) => binding.slot === "A"
-        ? clearExternalProtection() : protectedEvidence(),
-      getLeaderEpoch: () => 1, getProfileKey: () => "default",
-      getNowMs: () => nowMs,
-      runExclusive: async (operation) => operation(),
-      admission,
-      async deleteForumTopic(permit, body, options) {
-        assert.equal(permit.slot, "A");
-        assert.deepEqual(options, { maxAttempts: 1 });
-        deletes.push(body.message_thread_id);
-      },
-    });
-    for (const threadId of [40, 80]) {
-      assert.deepEqual(await run(), { kind: "not-needed", reason: "free-capacity" });
-      const inactiveSinceMs = nowMs - 23_999;
-      const binding = {
-        ...createTelegramWorkspaceBindingIdentity("/repo/0", 0)!,
-        target: { chatId: 7, threadId }, slot: "A", threadName: "Workspace0",
-        inactiveSinceMs: nowMs, lastMeaningfulUseAtMs: inactiveSinceMs, updatedAtMs: nowMs,
-      };
-      assert.ok(store.upsertWorkspaceBinding(binding));
-      const before = deletes.length;
-      assert.deepEqual(await run(), {
-        kind: "blocked", stage: "preparation", reason: "recent-activity",
-      });
-      assert.equal(deletes.length, before);
-      assert.equal(store.listWorkspaceRetirementIntents().length, 0);
-      nowMs++;
-      assert.deepEqual(await run(), { kind: "retired", bindingKey: binding.bindingKey, slot: "A" });
-    }
-    assert.deepEqual(deletes, [40, 80]);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("Pressure rotation reclaims exact queued custody only after native dead-owner proof", async (t) => {
+test("Native dead-owner recovery settles only the exact admitted follower receipt", async (t) => {
   if (process.platform === "win32") {
     t.skip("Strict no-follow journal-family inspection is unavailable on Windows.");
     return;
@@ -1183,7 +1104,7 @@ test("Pressure rotation reclaims exact queued custody only after native dead-own
     const admission = createRetirementAdmission(join(dir, "admission.json"));
     const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"),
       getExternalReservedSlots: admission.listReservedSlots });
-    for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
+    addBinding(store, 0, 1);
     const initial = store.getWorkspaceBinding("/repo/0")!;
     const journalBindingKey = "manual-follower:dead-fixture";
     assert.ok(store.commitWorkspaceJournalEvidence(initial, [journalBindingKey], true));
@@ -1230,50 +1151,37 @@ test("Pressure rotation reclaims exact queued custody only after native dead-own
       createFollowerJournalResolver: key => () => key === journalBindingKey ? follower : undefined,
       getJournalWriterProtection: () => "clear", getDeliveryAuthorityProtection: () => "clear",
     });
-    const getProtection = (binding: TelegramWorkspaceThreadBinding): TelegramWorkspaceExternalProtectionEvidence =>
-      binding.bindingKey === initial.bindingKey ? capture(binding) : {
-        liveOwner: "protected", acceptedWork: "clear", deliveryAuthority: "clear",
-      };
+    const queued = follower.readForProtection().entries;
+    assert.deepEqual(queued.map(entry => entry.updateId), [1]);
+    let verified = false;
     const reclaim = createTelegramWorkspaceDeadOwnerQueueReclaimer({
-      getExternalProtection: getProtection, getActiveTurnTarget: () => undefined,
+      getExternalProtection: capture, getActiveTurnTarget: () => undefined,
       getQueuedItems: () => [], resolveLeaderJournal: () => leader,
       createFollowerJournalResolver: key => () => key === journalBindingKey ? follower : undefined,
       getRecoveryOwner: () => recoveryOwner,
-      getQueueOwnerLiveness: candidate => candidate.processId === deadOwner.processId ? "dead" : "alive",
-      isBindingCurrent: binding => store.listWorkspaceBindings().some(candidate =>
-        candidate.bindingKey === binding.bindingKey && candidate.updatedAtMs === binding.updatedAtMs),
+      getQueueOwnerLiveness: candidate => verified && candidate.processId === deadOwner.processId ? "dead" : "unverifiable",
+      isBindingCurrent: binding => isCurrentTelegramWorkspaceBinding(store, binding),
     });
-    assert.deepEqual(getProtection(store.getWorkspaceBinding("/repo/0")!), {
+    assert.deepEqual(capture(store.getWorkspaceBinding("/repo/0")!), {
       liveOwner: "clear", acceptedWork: "protected", deliveryAuthority: "clear",
     });
-    let deletions = 0;
-    let effects = 0;
-    const reclamations: unknown[] = [];
+    const binding = store.getWorkspaceBinding("/repo/0")!;
     const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => admission });
-    const rotation = createTelegramWorkspaceSlotRotation({
-      store, getAdmission: () => admission, getLeaderEpoch: () => 1,
-      runExclusive: operations.runExclusive,
-      getExternalProtection: getProtection, recordEvent() {},
-      async reclaimDeadOwnerQueuedWork(binding, isCurrent) {
-        assert.deepEqual(admission.read().leases.map(row => row.scope), [{ kind: "target", target: binding.target }]);
-        const result = await reclaim(binding, isCurrent);
-        reclamations.push(result);
-        return result;
-      },
-      async deleteThread(authorize) { authorize(); deletions++; },
+    const target = { kind: "target" as const, target: binding.target };
+    const result = await operations.run({
+      operationId: "native-dead-receipt", operationKind: "workspace.reclaim-dead-owner-queue", scopes: [target],
+    }, async () => {
+      assert.deepEqual(admission.read().leases.map(row => row.scope), [target]);
+      assert.deepEqual(await reclaim(binding, () => true), { kind: "blocked", reason: "owner-unverifiable" });
+      assert.deepEqual(follower.readForProtection().entries, queued);
+      verified = true;
+      return reclaim(binding, () => true);
     });
-    const slot = await rotation(async () => {
-      const claimed = store.claimWorkspaceIdentity("/fresh", "fresh");
-      if (!claimed) throw new TelegramWorkspaceSlotUnavailableError();
-      effects++;
-      return claimed.slot;
-    });
-    assert.equal(slot, "A", JSON.stringify(reclamations));
-    assert.equal(deletions, 1);
-    assert.equal(effects, 1, "The failed allocation must not execute its effect before reclamation");
-    assert.deepEqual(reclamations, [{ kind: "recovered", receipts: 1, updateIds: [1] }]);
+    assert.deepEqual(result, { kind: "recovered", receipts: 1, updateIds: [1] });
     assert.deepEqual(follower.journal.read().entries, []);
-    assert.equal(store.listWorkspaceBindings().length, 25);
+    assert.deepEqual(capture(binding), clearExternalProtection());
+    assert.deepEqual(store.getWorkspaceBinding("/repo/0"), binding);
+    assert.deepEqual(admission.read().leases, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1281,17 +1189,17 @@ test("Pressure rotation reclaims exact queued custody only after native dead-own
 
 for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "epoch-loss", "no-pressure",
   "missing-folder", "missing-file", "missing-late-write", "missing-with-pending", "missing-live-writer", "missing-unknown-writer", "missing-incomplete", "missing-ambiguous"] as const) {
-  test(`Pressure metadata pruning uses the shared native observer without deletion grants (${scenario})`, { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  test(`Native journal pruning preserves custody and binding ownership (${scenario})`, { skip: process.platform === "win32", timeout: 15_000 }, async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-pressure-metadata-")));
     try {
       const admission = createRetirementAdmission(join(dir, "admission.json"));
       const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"), getExternalReservedSlots: admission.listReservedSlots });
-      for (let i = 0; i < (scenario === "no-pressure" ? 25 : 26); i++) addBinding(store, i, i + 1);
+      for (let i = 0; i < (scenario === "no-pressure" ? 25 : 1); i++) addBinding(store, i, i + 1);
       const initial = store.getWorkspaceBinding("/repo/0")!, key = "manual:metadata-fixture";
       const addresses = ["old", "new"].map(sessionId => ({ sessionId, recipientBindingKey: key }));
       if (scenario !== "missing-incomplete") assert.ok(store.commitWorkspaceJournalEvidence(initial, [], true, []));
       store.upsertWorkspaceBinding({ ...initial, journalSources: addresses }); await store.persist();
-      // Slotless means no letter to free, so its journal evidence is never a capacity candidate.
+      // Sharing journal addresses does not grant mutation of another binding.
       store.upsertWorkspaceBinding({
         ...createTelegramWorkspaceBindingIdentity("/repo/slotless", 0, "old")!,
         target: { chatId: 7, threadId: 999 }, inactiveSinceMs: 1, updatedAtMs: 2, journalSources: addresses,
@@ -1304,7 +1212,6 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       const pollingPath = resolveTelegramSessionPollingJournalPath("host", dir, "work");
       const paths = [pollingPath, ...addresses.map(source => resolveTelegramSessionJournalPath(source.sessionId, key, dir, "work"))];
       const missing = scenario.startsWith("missing-");
-      const reclaimedSlot = scenario === "queued" || scenario === "missing-folder" || scenario === "missing-file";
       const open = (path: string) => createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity, queueRuntimeIdentity: deadOwner });
       const journals = paths.map((path, i) => {
         const journal = open(path);
@@ -1333,11 +1240,13 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
           : resolveTelegramFollowerJournalPath(recipient, dir, profile),
         getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "new", isFollowerRegistered: () => false,
       });
-      let epoch = 1, inGate = false, observingPrune = false, captures = 0, prunes = 0, reclaimed = 0, deletions = 0, allocations = 0;
+      const binding = store.getWorkspaceBinding("/repo/0")!;
+      const scope = { kind: "target" as const, target: binding.target };
+      let epoch = 1, inGate = false, observingPrune = false, captures = 0;
       const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => admission });
       const gate = async <T>(operation: () => Promise<T>): Promise<T> => {
         assert.equal(inGate, false, "no nested non-reentrant gate");
-        if (observingPrune) assert.equal(admission.read().leases.length, 1, "admission precedes the shared gate");
+        assert.deepEqual(admission.read().leases.map(row => row.scope), [scope], "target admission precedes the shared gate");
         return operations.runExclusive(async () => { inGate = true; try { return await operation(); } finally { inGate = false; } });
       };
       const observer = createTelegramWorkspaceProtectionObserver({
@@ -1366,6 +1275,24 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
           assert.equal(await publish(expected, isCurrent), true); epoch = 2; return true;
         };
       }
+      if (scenario === "no-pressure") {
+        const rotate = createTelegramWorkspaceSlotRotation({
+          store, getAdmission: () => admission, getLeaderEpoch: () => epoch, runExclusive: operations.runExclusive,
+          getExternalProtection: observer.capture, recordEvent() {},
+          async releaseInactiveAssignment() { assert.fail("A free letter does not authorize retirement"); },
+          async deleteThread() { assert.fail(); },
+        });
+        assert.equal(await rotate(async () => store.claimWorkspaceIdentity("/fresh", "fresh")?.slot), "Z");
+        const cold = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
+        await cold.load();
+        assert.deepEqual(cold.getWorkspaceBinding("/repo/0"), binding);
+        assert.deepEqual(cold.listWorkspaceBindings().find(row => row.cwd === "/repo/slotless")?.journalSources, addresses);
+        assert.deepEqual(journals[2]!.read().entries.map(entry => entry.updateId), [44]);
+        assert.deepEqual(await readFile(paths[1]!), oldImage);
+        assert.deepEqual(references.list(), []);
+        assert.deepEqual(admission.read().leases, []);
+        return;
+      }
       const prune = createTelegramWorkspaceJournalEvidencePruner({ store, getAdmission: () => admission, getLeaderEpoch: () => epoch,
         runExclusive: gate, protection: observer });
       const reclaim = createTelegramWorkspaceDeadOwnerQueueReclaimer({ getExternalProtection: observer.capture,
@@ -1373,27 +1300,6 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
         createFollowerJournalResolver: bindings.createLegacyRecipientResolver, createSessionJournalResolver: bindings.createRecipientResolver,
         getRecoveryOwner: () => recoveryOwner, getQueueOwnerLiveness: () => "dead",
         isBindingCurrent: binding => isCurrentTelegramWorkspaceBinding(store, binding),
-      });
-      const rotation = createTelegramWorkspaceSlotRotation({ store, getAdmission: () => admission, getLeaderEpoch: () => epoch,
-        runExclusive: gate, getExternalProtection: observer.capture, recordEvent() {},
-        async pruneJournalEvidence(binding, isCurrent) {
-          prunes++;
-          if (scenario === "missing-late-write") open(paths[1]!).appendBatch([{ update_id: 99 }]);
-          observingPrune = true; try { return await prune(binding, isCurrent); } finally { observingPrune = false; }
-        },
-        async reclaimDeadOwnerQueuedWork(binding, isCurrent) {
-          reclaimed++;
-          assert.deepEqual(binding.journalSources, [addresses[1]], "reclamation receives the acknowledged current metadata frame");
-          assert.ok(inGate);
-          assert.equal(admission.read().leases.length, 1);
-          return reclaim(binding, isCurrent);
-        },
-        async deleteThread(authorize) { assert.deepEqual(authorize(), initial.target); deletions++; },
-      });
-      const attempt = () => rotation(async () => {
-        const claim = store.claimWorkspaceIdentity("/fresh", "fresh");
-        if (!claim) throw new TelegramWorkspaceSlotUnavailableError();
-        allocations++; return claim.slot;
       });
       if (missing) {
         const cold = { ...store.getWorkspaceBinding("/repo/0")!, inactiveSinceMs: undefined };
@@ -1404,27 +1310,46 @@ for (const scenario of ["queued", "pending", "delivery-protected", "corrupt", "e
       }
       if (missing) assert.notEqual(observer.capture(store.getWorkspaceBinding("/repo/0")!).acceptedWork, "clear",
         "ordinary read-only protection does not clear a missing source");
-      if (reclaimedSlot || scenario === "no-pressure") assert.equal(await attempt(), reclaimedSlot ? "A" : "Z");
-      else if (scenario === "epoch-loss") await assert.rejects(attempt(), /lost leader authority/);
-      else await assert.rejects(attempt(), /rotation blocked \(protected-capacity\)/);
-      const expectedPrunes = !missing
-        ? Number(scenario !== "no-pressure" && scenario !== "corrupt")
-        : Number(reclaimedSlot || scenario === "missing-with-pending" || scenario === "missing-late-write");
-      assert.equal(prunes, expectedPrunes); assert.equal(captures, prunes);
-      assert.equal(deletions, Number(reclaimedSlot));
-      assert.equal(allocations, Number(reclaimedSlot || scenario === "no-pressure"));
-      assert.equal(reclaimed, scenario === "queued" ? 1 : 0,
-        "only supported dead-owner custody reaches fresh reclamation admission");
-      const cold = createTelegramTopicTargetStore({ path: join(dir, "state.json") }); await cold.load();
-      assert.deepEqual(cold.listWorkspaceBindings().find(binding => binding.cwd === "/repo/slotless")?.journalSources, addresses,
-        "Slotless evidence never becomes a retirement candidate");
-      if (reclaimedSlot) assert.equal(cold.getWorkspaceBinding("/repo/0"), undefined);
-      else if (scenario !== "no-pressure") {
-        assert.equal(cold.getWorkspaceBinding("/repo/0")?.slot, "A", "protected capacity refuses without stripping the letter");
-        assert.deepEqual(cold.getWorkspaceBinding("/repo/0")?.target, initial.target, "the retained binding keeps its Thread");
+      if (scenario === "missing-late-write") {
+        assert.ok(observer.captureJournalSources(binding).sources.some(source => source.kind === "missing-session"));
+        open(paths[1]!).appendBatch([{ update_id: 99 }]);
       }
-      if (!reclaimedSlot) assert.deepEqual(cold.getWorkspaceBinding("/repo/0")?.journalSources,
-        expectedPrunes === 0 ? addresses : scenario === "delivery-protected" ? undefined :
+      observingPrune = true;
+      const attempt = prune(binding, () => epoch === 1);
+      const blocked = ["corrupt", "missing-live-writer", "missing-unknown-writer", "missing-incomplete", "missing-ambiguous"].includes(scenario);
+      if (scenario === "epoch-loss") await assert.rejects(attempt, /lost leader authority/);
+      else {
+        const result = await attempt;
+        assert.equal(result.kind, blocked ? "blocked" : "committed");
+        if (result.kind === "blocked") assert.equal(result.reason,
+          scenario === "missing-live-writer" || scenario === "missing-unknown-writer" ? "writer-not-quiescent" : "incomplete-evidence");
+        observingPrune = false;
+        if (result.kind === "committed" && scenario === "delivery-protected")
+          assert.equal(observer.capture(result.binding).deliveryAuthority, "protected");
+        if (result.kind === "committed" && (scenario === "pending" || scenario === "missing-with-pending"))
+          assert.equal(observer.capture(result.binding).acceptedWork, "protected");
+        if (result.kind === "committed" && scenario === "queued") {
+          assert.deepEqual(result.binding.journalSources, [addresses[1]]);
+          assert.equal(observer.capture(result.binding).acceptedWork, "protected");
+          const recovery = createTelegramWorkspaceOperationRuntime({ gate: { runExclusive: gate }, getWorkspaceAdmission: () => admission });
+          assert.deepEqual(await recovery.run({
+            operationId: "native-pruned-receipt", operationKind: "workspace.reclaim-dead-owner-queue", scopes: [scope],
+          }, async () => {
+            assert.ok(inGate);
+            assert.deepEqual(admission.read().leases.map(row => row.scope), [scope]);
+            return reclaim(result.binding, () => epoch === 1);
+          }), { kind: "recovered", receipts: 1, updateIds: [44] });
+          assert.deepEqual(observer.capture(result.binding), clearExternalProtection());
+        }
+      }
+      assert.equal(captures, 1);
+      const cold = createTelegramTopicTargetStore({ path: join(dir, "state.json") }); await cold.load();
+      assert.deepEqual(cold.listWorkspaceBindings().find(row => row.cwd === "/repo/slotless")?.journalSources, addresses);
+      const current = cold.getWorkspaceBinding("/repo/0")!;
+      assert.equal(current.slot, "A");
+      assert.deepEqual(current.target, initial.target);
+      assert.deepEqual(current.journalSources, blocked ? addresses :
+        ["delivery-protected", "missing-folder", "missing-file"].includes(scenario) ? undefined :
           scenario === "missing-late-write" ? [addresses[0]] : [addresses[1]]);
       if (scenario === "missing-late-write") assert.deepEqual(open(paths[1]!).read().entries.map(entry => entry.updateId), [99]);
       else if (missing) await assert.rejects(readFile(paths[1]!), { code: "ENOENT" });
@@ -2027,7 +1952,7 @@ test("Slot release does not depend on Telegram cleanup or permit a second attemp
         const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"), getNowMs: () => 1000,
           getExternalReservedSlots: admission.listReservedSlots });
         for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-        await store.persist();
+        const { target } = await persistRetainedRetirement(store);
         const api = createDefaultTelegramBridgeApiRuntime({
           getBotToken: () => "123:fixture", recordRuntimeEvent() {}, workspaceAdmission: admission,
         });
@@ -2043,12 +1968,7 @@ test("Slot release does not depend on Telegram cleanup or permit a second attemp
             return api.deleteWorkspaceThread(authorize);
           },
         });
-        const target = store.listWorkspaceBindings().find(binding => binding.slot === "A")!.target;
-        assert.equal(await rotation(async () => {
-          const claim = store.claimWorkspaceIdentity("/fresh", "fresh");
-          if (!claim) throw new TelegramWorkspaceSlotUnavailableError();
-          return claim.slot;
-        }), "A");
+        assert.equal(await rotation(async () => store.claimWorkspaceIdentity("/fresh", "fresh")?.slot), "A");
         assert.equal(await cleanup.promise, outcome === "rejected" || outcome === "missing-private" ? "rejected" : "unconfirmed");
         assert.equal(admission.read().fence, undefined);
         assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
@@ -2066,6 +1986,125 @@ test("Slot release does not depend on Telegram cleanup or permit a second attemp
   }
 });
 
+test("Slot preflight can finish one interrupted State observation, never replay allocation", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-slot-state-")), path = join(dir, "state.json");
+  const admission = createTelegramWorkspaceAdmissionLedger({ path, stateProfile: "work",
+    profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
+    owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` } });
+  let epoch = 1, publications = 0, allocations = 0;
+  const publish = () => mutateTelegramRuntimeStateSection(path, "work", "runtime",
+    () => ({ value: { revision: ++publications }, result: undefined }), { isCurrent: () => true });
+  const rotate = createTelegramWorkspaceSlotRotation({
+    store: createTelegramTopicTargetStore({ path: join(dir, "workspace.json") }), getAdmission: () => admission,
+    runExclusive: createTelegramWorkspaceOperationGate().runExclusive, getLeaderEpoch: () => epoch,
+    getExternalProtection: clearExternalProtection, recordEvent() {}, async deleteThread() { assert.fail(); },
+  });
+  const stat = fs.lstatSync;
+  let remaining = 0, replacing = false, loseOwner = false;
+  const lookup = t.mock.method(fs, "lstatSync", (file: fs.PathLike, options?: fs.StatOptions) => {
+    const result = stat(file, options);
+    if (file === path && !replacing && remaining > 0) {
+      remaining--; replacing = true;
+      try { publish(); if (loseOwner) epoch++; } finally { replacing = false; }
+    }
+    return result;
+  });
+  try {
+    publish();
+    syncBuiltinESMExports();
+    const interrupted = (error: unknown) => error instanceof TelegramWorkspaceAdmissionError &&
+      error.cause instanceof TelegramRuntimeStateError && error.cause.readCondition === "inode-mismatch";
+    remaining = 1;
+    assert.throws(admission.read, interrupted, "Ordinary reads stay strict");
+    remaining = 1;
+    assert.equal(await rotate(async () => ++allocations), 1);
+    assert.equal(remaining, 0);
+    remaining = 2;
+    await assert.rejects(rotate(async () => ++allocations), interrupted);
+    assert.equal(remaining, 0);
+    remaining = 1;
+    loseOwner = true;
+    await assert.rejects(rotate(async () => ++allocations), /lost leader authority/);
+    assert.equal(allocations, 1);
+    loseOwner = false;
+    await assert.rejects(rotate(async () => {
+      allocations++;
+      remaining = 1;
+      return admission.read();
+    }), interrupted);
+    assert.equal(allocations, 2, "An interruption inside the operation cannot authorize another attempt");
+  } finally {
+    lookup.mock.restore(); syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const fault of ["none", "withdrawn", "replacement", "orphan", "lost-fence", "new-fence", "mismatch", "manual"] as const)
+test(`Retained slot recovery requires the exact preflight operation (${fault})`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pt-slot-recovery-"));
+  try {
+    const path = join(dir, "state.json");
+    const admission = createRetirementAdmission(join(dir, "admission.json"));
+    const open = () => createTelegramTopicTargetStore({ path, getExternalReservedSlots: admission.listReservedSlots });
+    const store = open();
+    // A would win fresh selection, but only B has a prior retirement decision.
+    for (let i = 0; i < 26; i++) addBinding(store, i, i + 1);
+    const binding = store.listWorkspaceBindings().find(row => row.slot === "B")!;
+    const intent = { id: "past:b", reason: "pressure" as const, profileKey: "default", binding, leaderEpoch: 1, requestedAtMs: 5 };
+    if (fault !== "orphan") assert.ok(store.upsertWorkspaceRetirementIntent(intent));
+    await store.persist();
+    const acquire = (operationId: string) => {
+      const scope = { operationId, bindingKey: binding.bindingKey, slot: "B", target: binding.target, leaderEpoch: 1 };
+      const result = fault === "manual"
+        ? admission.acquireThreadCleanupFence({ ...scope, cleanupWorkSetId: intent.id, cleanupRequestedAtMs: 5 })
+        : admission.acquireRetirementFence({ ...scope, retirementIntentId: intent.id, retirementRequestedAtMs: fault === "mismatch" ? 6 : 5 });
+      if (result.kind !== "acquired") assert.fail();
+      return result.fence;
+    };
+    let expectedFence = fault === "withdrawn" || fault === "replacement" ? undefined : acquire("previous");
+    let expectedIntents = store.listWorkspaceRetirementIntents();
+    const gate = createTelegramWorkspaceOperationGate();
+    const issued: number[] = [];
+    let entries = 0, allocations = 0;
+    const rotate = createTelegramWorkspaceSlotRotation({
+      store, getAdmission: () => admission, getLeaderEpoch: () => 2,
+      getExternalProtection: clearExternalProtection, recordEvent() {},
+      async runExclusive(action) {
+        // Another gate owner can finish or replace the operation after preflight.
+        if (++entries === 2) await gate.runExclusive(async () => {
+          if (fault === "lost-fence" || fault === "new-fence") {
+            admission.releaseUnissuedRetirementFence(expectedFence!);
+            expectedFence = fault === "new-fence" ? acquire("replacement") : undefined;
+          }
+          if (fault === "withdrawn" || fault === "replacement") {
+            const other = open();
+            await other.load();
+            assert.ok(other.removeWorkspaceRetirementIntent(intent));
+            if (fault === "replacement") assert.ok(other.upsertWorkspaceRetirementIntent({ ...intent, requestedAtMs: 6 }));
+            await other.persist();
+            expectedIntents = other.listWorkspaceRetirementIntents();
+          }
+        });
+        return gate.runExclusive(action);
+      },
+      async releaseInactiveAssignment() { assert.fail("Recovery cannot initiate fresh pressure"); },
+      async deleteThread(authorize) { issued.push(authorize().threadId); },
+    });
+    const attempt = rotate(async () => ++allocations);
+    const recovered = fault === "none";
+    if (recovered) assert.equal(await attempt, 1);
+    else await assert.rejects(attempt, /stale-intent|fence-conflict/);
+    const cold = open();
+    await cold.load();
+    assert.equal(entries, 2);
+    assert.deepEqual(issued, recovered ? [41] : []);
+    assert.deepEqual(cold.listWorkspaceRetirementIntents(), recovered ? [] : expectedIntents);
+    assert.deepEqual(admission.read().fence, recovered ? undefined : expectedFence);
+    assert.equal(cold.listWorkspaceBindings().length, recovered ? 25 : 26);
+    assert.equal(allocations, Number(recovered));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test("A retained rejection prefix closes without consuming new cleanup authority", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-telegram-rejection-recovery-"));
   try {
@@ -2073,13 +2112,9 @@ test("A retained rejection prefix closes without consuming new cleanup authority
     const ledger = createRetirementAdmission(admissionPath);
     const store = createTelegramTopicTargetStore({ path });
     for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-    const prepared = await prepareTelegramWorkspaceRetirement({
-      store, getExternalProtection: clearExternalProtection, getLeaderEpoch: () => 1,
-      getProfileKey: () => "default",
-    });
-    assert.equal(prepared.kind, "ready");
-    if (prepared.kind !== "ready") return;
-    const { intent } = prepared;
+    await persistRetainedRetirement(store);
+    const [intent] = store.listWorkspaceRetirementIntents();
+    assert.ok(intent);
     const acquired = ledger.acquireRetirementFence({
       operationId: "past-attempt", retirementIntentId: intent.id, bindingKey: intent.binding.bindingKey,
       slot: intent.binding.slot!, target: intent.binding.target, leaderEpoch: 1, retirementRequestedAtMs: intent.requestedAtMs,
@@ -2097,6 +2132,11 @@ test("A retained rejection prefix closes without consuming new cleanup authority
       async deleteThread() { assert.fail("Cannot reissue a retained attempt"); },
     });
     assert.equal(await rotation(async () => "restored binding"), "restored binding");
+    // Resolving a rejection gives no authority to retire another assignment.
+    const exhausted = new TelegramWorkspaceSlotUnavailableError();
+    let attempts = 0;
+    await assert.rejects(rotation(async () => { attempts++; throw exhausted; }), error => error === exhausted);
+    assert.equal(attempts, 1);
     assert.equal(successor.read().fence, undefined);
     assert.deepEqual(reopened.listWorkspaceRetirementIntents(), []);
     assert.deepEqual(reopened.listWorkspaceBindings(), store.listWorkspaceBindings());
@@ -2111,7 +2151,7 @@ test("Slot rotation recovers a committed binding removal before fence completion
     const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => admission });
     const store = createTelegramTopicTargetStore({ path, getExternalReservedSlots: admission.listReservedSlots });
     for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-    await store.persist();
+    await persistRetainedRetirement(store);
     let deletions = 0;
     const rotation = createTelegramWorkspaceSlotRotation({
       store, getAdmission: () => ({ ...admission, completeReleasedSlot() { throw new Error("interrupted completion"); } }),
@@ -2119,7 +2159,7 @@ test("Slot rotation recovers a committed binding removal before fence completion
       getExternalProtection: clearExternalProtection, recordEvent() {},
       async deleteThread(authorize) { authorize(); deletions++; },
     });
-    await assert.rejects(rotation(async () => { throw new TelegramWorkspaceSlotUnavailableError(); }), /fence-release-unconfirmed/);
+    await assert.rejects(rotation(async () => assert.fail("allocation before fence completion")), /fence-release-unconfirmed/);
     assert.equal(deletions, 1);
     assert.equal(store.listWorkspaceBindings().length, 25);
     assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
@@ -2152,7 +2192,7 @@ test("Slot rotation refuses to resurrect a retired target while its cleanup is u
     const admission = createRetirementAdmission(admissionPath);
     const store = createTelegramTopicTargetStore({ path, getExternalReservedSlots: admission.listReservedSlots });
     for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-    await store.persist();
+    await persistRetainedRetirement(store);
     let deletions = 0;
     const first = createTelegramWorkspaceSlotRotation({
       store, getAdmission: () => admission,
@@ -2165,11 +2205,7 @@ test("Slot rotation refuses to resurrect a retired target while its cleanup is u
           status: "active", slot: "A", createdAtMs: 1, updatedAtMs: 2 });
       },
     });
-    assert.equal(await first(async () => {
-      const claim = store.claimWorkspaceIdentity("/fresh", "new");
-      if (!claim) throw new TelegramWorkspaceSlotUnavailableError();
-      return claim.slot;
-    }), "A");
+    assert.equal(await first(async () => store.claimWorkspaceIdentity("/fresh", "new")?.slot), "A");
     assert.equal(deletions, 1, "confirmed deletion must not replay");
     assert.equal(store.list().some((record) => record.target.threadId === 40), false);
     assert.equal(store.listWorkspaceBindings().some((binding) => binding.slot === "A"), false);
@@ -2234,7 +2270,8 @@ test("Slot rotation validates leader authority again at deletion issuance", asyn
     });
     await assert.rejects(rotate(async () => { throw new Error("unrelated failure"); }), /unrelated failure/);
     assert.equal(admission.read().fence, undefined);
-    await assert.rejects(rotate(async () => { throw new TelegramWorkspaceSlotUnavailableError(); }), /authority-changed/);
+    await persistRetainedRetirement(store);
+    await assert.rejects(rotate(async () => assert.fail("allocation after authority loss")), /authority-changed/);
     assert.equal(issued, 0);
     assert.equal(store.listWorkspaceBindings().length, 25);
     assert.equal(admission.read().fence?.phase, "deletion-issued");
@@ -2419,8 +2456,7 @@ test("A held cleanup ACK cannot block a new allocation or mutate its replacement
     const admission = createRetirementAdmission(join(dir, "admission.json"));
     const store = createTelegramTopicTargetStore({ path, getExternalReservedSlots: admission.listReservedSlots });
     for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-    await store.persist();
-    const previous = store.listWorkspaceBindings().find(binding => binding.slot === "A")!;
+    const previous = await persistRetainedRetirement(store);
     let epoch = 1, calls = 0, authorized: unknown, cleanupReports = 0;
     let check: (() => { chatId: number; threadId: number }) | undefined;
     const rotate = createTelegramWorkspaceSlotRotation({
@@ -2436,7 +2472,7 @@ test("A held cleanup ACK cannot block a new allocation or mutate its replacement
     });
     const replacement = await rotate(async () => {
       const identity = store.claimWorkspaceIdentity("/fresh", "fresh");
-      if (!identity) throw new TelegramWorkspaceSlotUnavailableError();
+      assert.ok(identity);
       const next = store.upsertWorkspaceBinding({ ...identity, target: { chatId: 7, threadId: 901 }, updatedAtMs: 99 }, "fresh");
       await store.persist();
       return next;
@@ -2581,102 +2617,6 @@ test("Failed retirement publication retains the slot and never starts or replays
   }
 });
 
-test("Pressure preparation persists the oldest eligible exact intent and resumes it idempotently", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-pressure-"));
-  const path = join(dir, "state.json");
-  try {
-    const store = createTelegramTopicTargetStore({ path, getNowMs: () => 1000 });
-    for (let index = 0; index < 26; index++) {
-      addBinding(store, index, index === 5 ? 10 : 20 + index,
-        index === 5 ? "session-a" : undefined);
-    }
-    await store.persist();
-    const deps = {
-      store,
-      getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => "leader:1",
-      getProfileKey: () => "default",
-      getNowMs: () => 61_000,
-    };
-    const prepared = await prepareTelegramWorkspaceRetirement(deps);
-    assert.equal(prepared.kind, "ready");
-    if (prepared.kind !== "ready") return;
-    assert.equal(prepared.intent.binding.cwd, "/repo/5");
-    assert.equal(prepared.intent.binding.slot, "F");
-    assert.equal(prepared.intent.binding.inactiveSinceMs, 10);
-    assert.equal(prepared.intent.binding.sessionId, "session-a");
-    assert.equal(prepared.intent.profileKey, "default");
-    assert.equal(prepared.intent.leaderEpoch, "leader:1");
-    assert.deepEqual(await prepareTelegramWorkspaceRetirement(deps), prepared);
-    assert.equal(store.listWorkspaceRetirementIntents().length, 1);
-    const restored = createTelegramTopicTargetStore({ path });
-    await restored.load();
-    assert.deepEqual(restored.listWorkspaceRetirementIntents(), [prepared.intent]);
-    assert.equal(restored.getWorkspaceBinding("/repo/5"), undefined);
-    assert.equal(restored.getWorkspaceBinding(
-      "/repo/5", "a", "session-a")?.slot, "F");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("Pressure preparation counts standalone reservations", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-pressure-reservation-"));
-  try {
-    const capacity = createTelegramTopicTargetStore({ path: join(dir, "capacity.json"), getNowMs: () => 1000 });
-    for (let index = 0; index < 25; index++) addBinding(capacity, index, index + 1);
-    capacity.reserveThread({ target: { chatId: 7, threadId: 99 }, slot: "Z",
-      reason: "leader-reload", createdAtMs: 1, updatedAtMs: 1 });
-    const pressure = await prepareTelegramWorkspaceRetirement({
-      store: capacity,
-      getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => 1,
-      getProfileKey: () => "default",
-      getNowMs: () => 61_000,
-    });
-    assert.equal(pressure.kind, "ready");
-    if (pressure.kind === "ready") assert.equal(pressure.intent.binding.slot, "A");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("Preparation withdraws an unpersisted intent if leadership or the age proof changes", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-retirement-fence-"));
-  try {
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"), getNowMs: () => 1000 });
-    for (let index = 0; index < 26; index++) addBinding(store, index, index + 1);
-    let epoch = 1;
-    let observations = 0;
-    await assert.rejects(prepareTelegramWorkspaceRetirement({
-      store,
-      getExternalProtection() {
-        observations++;
-        if (observations === 27) epoch = 2;
-        return clearExternalProtection();
-      },
-      getLeaderEpoch: () => epoch,
-      getProfileKey: () => "default",
-      getNowMs: () => 61_000,
-    }), /lost leader authority/);
-    assert.equal(store.listWorkspaceRetirementIntents().length, 0);
-
-    let nowMs = 24_001;
-    assert.deepEqual(await prepareTelegramWorkspaceRetirement({
-      store,
-      getExternalProtection: clearExternalProtection,
-      getLeaderEpoch: () => epoch,
-      getProfileKey: () => "default",
-      getNowMs: () => nowMs--,
-    }), { kind: "blocked", reason: "state-changed" });
-    assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-// --- Protected-capacity refusal ---
-
 const protectedEvidence = (): TelegramWorkspaceExternalProtectionEvidence => ({
   liveOwner: "protected", acceptedWork: "protected", deliveryAuthority: "protected",
 });
@@ -2685,303 +2625,10 @@ const unknownEvidence = (): TelegramWorkspaceExternalProtectionEvidence => ({
   liveOwner: "unknown", acceptedWork: "unknown", deliveryAuthority: "unknown",
 });
 
-function addReuseBinding(store: TelegramTopicTargetStore, index: number, inactiveSinceMs?: number): void {
-  store.upsertWorkspaceBinding({
-    ...createTelegramWorkspaceBindingIdentity(`/repo/${index}`, 0)!,
-    target: { chatId: 7, threadId: 40 + index },
-    slot: String.fromCharCode("A".charCodeAt(0) + index),
-    threadName: `Workspace${index}`,
-    ...(inactiveSinceMs === undefined ? {} : { inactiveSinceMs }),
-    updatedAtMs: 100,
-  });
-}
-
-async function withFullPool<T>(
-  run: (context: {
-    dir: string; store: TelegramTopicTargetStore; deletions: () => number;
-    rotation: ReturnType<typeof createTelegramWorkspaceSlotRotation>;
-    claim: () => string | undefined; reserved: { slots: string[] }; epoch: { value: number };
-  }) => Promise<T>,
-  options: {
-    protection?: () => TelegramWorkspaceExternalProtectionEvidence;
-  } = {},
-): Promise<T> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-slot-refusal-")));
-  try {
-    const admission = createRetirementAdmission(join(dir, "admission.json"), "reuse");
-    const reserved = { slots: [] as string[] };
-    const store = createTelegramTopicTargetStore({
-      path: join(dir, "state.json"),
-      getExternalReservedSlots: () => [...admission.listReservedSlots(), ...reserved.slots],
-    });
-    for (let index = 0; index < 26; index++) addReuseBinding(store, index, index + 1);
-    await store.persist();
-    let deletions = 0;
-    const epoch = { value: 1 };
-    const rotation = createTelegramWorkspaceSlotRotation({
-      store, getAdmission: () => admission, getLeaderEpoch: () => epoch.value,
-      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
-      getExternalProtection: options.protection ?? protectedEvidence,
-      recordEvent: () => {},
-      async deleteThread() { deletions++; },
-    });
-    const claim = () => {
-      const claimed = store.claimWorkspaceIdentity("/fresh", "fresh");
-      if (!claimed) throw new TelegramWorkspaceSlotUnavailableError();
-      return claimed.slot;
-    };
-    return await run({ dir, store, deletions: () => deletions, rotation, claim, reserved, epoch });
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}
-
-test("Rotation reports recent activity only for otherwise clear saturated capacity", async (t) => {
-  t.mock.method(Date, "now", () => 24_000);
-  await withFullPool(async ({ rotation, claim, deletions, store }) => {
-    await assert.rejects(rotation(async () => claim()), /retry after 24 seconds without activity on an eligible slot/);
-    assert.equal(deletions(), 0);
-    assert.deepEqual(store.listWorkspaceRetirementIntents(), []);
-  }, { protection: clearExternalProtection });
-});
-
-test("Live slot revocation pins retirement and permits retry only after exact retirement", async () => {
-  for (const scenario of ["exact", "changed", "free"] as const) {
-    const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-slot-pin-")));
-    try {
-      const admission = createRetirementAdmission(join(dir, "admission.json"), "pin");
-      const gate = createTelegramWorkspaceOperationGate();
-      const reserved = ["b"];
-      const store = createTelegramTopicTargetStore({
-        path: join(dir, "state.json"),
-        getExternalReservedSlots: () => [...admission.listReservedSlots(), ...reserved],
-      });
-      for (let index = 0; index < 26; index++) {
-        if (index !== 1) addReuseBinding(store, index, index + 1);
-      }
-      await store.persist();
-      const victim = {
-        ...createTelegramWorkspaceBindingIdentity("/repo/1", 0)!,
-        slot: "B",
-        target: { chatId: 7, threadId: 41 },
-        threadName: "Workspace1",
-        updatedAtMs: 100,
-        lastMeaningfulUseAtMs: 0,
-      };
-      let attempts = 0;
-      let revocations = 0;
-      const deleted: number[] = [];
-      const rotation = createTelegramWorkspaceSlotRotation({
-        store, getAdmission: () => admission, getLeaderEpoch: () => 1,
-        runExclusive: gate.runExclusive,
-        getExternalProtection: clearExternalProtection,
-        recordEvent() {},
-        async deleteThread(readPermit) { deleted.push(readPermit().threadId!); },
-        selectAndRevokePrunedWriter: (isCurrent) => gate.runExclusive(async () => {
-          assert.equal(attempts, 1);
-          assert.equal(isCurrent(), true);
-          revocations++;
-          reserved.pop();
-          if (scenario !== "free") {
-            store.upsertWorkspaceBinding({
-              ...victim,
-              lastMeaningfulUseAtMs: scenario === "changed" ? 50 : 0,
-              inactiveSinceMs: 100,
-            });
-            await store.persist();
-          }
-          return { bindingKey: victim.bindingKey, slot: victim.slot, target: victim.target };
-        }),
-      });
-      const allocation = rotation(() => gate.runExclusive(async () => {
-        attempts++;
-        const claim = store.claimWorkspaceIdentity("/fresh", "fresh");
-        if (!claim) throw new TelegramWorkspaceSlotUnavailableError();
-        return claim.slot;
-      }));
-      if (scenario === "exact") {
-        assert.equal(await allocation, "B");
-        assert.deepEqual(deleted, [victim.target.threadId]);
-        assert.equal(attempts, 2);
-      } else {
-        await assert.rejects(allocation, scenario === "changed" ? /state-changed/ : /did not complete \(not-needed\)/);
-        assert.deepEqual(deleted, []);
-        assert.equal(attempts, 1);
-      }
-      assert.equal(revocations, 1);
-      assert.equal(store.listWorkspaceRetirementIntents().length, 0);
-    } finally { await rm(dir, { recursive: true, force: true }); }
-  }
-});
-
-test("A full protected pool refuses attributably without metadata reuse, deletion or display edits", async () => {
-  await withFullPool(async ({ dir, store, deletions, rotation, claim }) => {
-    const before = store.listWorkspaceBindings();
-    await assert.rejects(rotation(async () => claim()), /rotation blocked \(protected-capacity\)/);
-    assert.equal(deletions(), 0, "protected capacity never deletes a Thread");
-    assert.deepEqual(store.listWorkspaceBindings(), before);
-    assert.equal(store.listWorkspaceBindings().filter((binding) => binding.slot).length, 26);
-    assert.equal(store.listWorkspaceRetirementIntents().length, 0);
-    const cold = createTelegramTopicTargetStore({ path: join(dir, "state.json") });
-    await cold.load();
-    assert.deepEqual(cold.listWorkspaceBindings(), before, "refusal publishes no slot stripping or target change");
-  });
-});
-
-test("Unknown protection is treated as protected capacity without evasion", async () => {
-  await withFullPool(async ({ store, deletions, rotation, claim }) => {
-    const before = store.listWorkspaceBindings();
-    await assert.rejects(rotation(async () => claim()), /rotation blocked \(protected-capacity\)/);
-    assert.equal(deletions(), 0);
-    assert.deepEqual(store.listWorkspaceBindings(), before);
-  }, { protection: unknownEvidence });
-});
-
-test("Two full rotations recover the oldest slot before a younger ready victim", async () => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-slot-cycles-")));
-  try {
-    const admission = createRetirementAdmission(join(dir, "admission.json"), "cycles");
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"),
-      getExternalReservedSlots: admission.listReservedSlots });
-    for (let i = 0; i < 26; i++) addReuseBinding(store, i, i + 1);
-    await store.persist();
-    let pending = true;
-    const deleted: number[] = [];
-    const rotation = createTelegramWorkspaceSlotRotation({
-      store, getAdmission: () => admission, getLeaderEpoch: () => 1,
-      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
-      getExternalProtection: binding => ({ liveOwner: "clear", deliveryAuthority: "clear",
-        acceptedWork: pending && binding.slot === "A" ? "protected" : "clear" }),
-      async reclaimDeadOwnerQueuedWork(binding) {
-        assert.equal(binding.slot, "A");
-        pending = false;
-        return { kind: "recovered", receipts: 1, updateIds: [1] };
-      },
-      recordEvent() {}, async deleteThread(permit) { deleted.push(permit().threadId!); },
-    });
-    for (let i = 0; i < 52; i++) {
-      await rotation(async () => {
-        if (store.listWorkspaceBindings().length === 26) throw new TelegramWorkspaceSlotUnavailableError();
-        assert.equal(deleted[i], 40 + i);
-        store.upsertWorkspaceBinding({ ...createTelegramWorkspaceBindingIdentity(`/repo/${26 + i}`, 0)!,
-          target: { chatId: 7, threadId: 66 + i }, slot: String.fromCharCode(65 + i % 26),
-          threadName: `Workspace${26 + i}`, inactiveSinceMs: 27 + i, updatedAtMs: 100 });
-        await store.persist();
-      });
-    }
-    assert.equal(deleted.length, 52);
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test("Protected-capacity prefilter returns sorted useful candidates and continues after a known block", async () => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-pressure-prefilter-")));
-  try {
-    const admission = createRetirementAdmission(join(dir, "admission.json"), "prefilter");
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"),
-      getExternalReservedSlots: admission.listReservedSlots });
-    for (let index = 0; index < 26; index++) addReuseBinding(store, index, index + 1);
-    await store.persist();
-    let snapshotSessions = 0, activeSnapshots = 0, evidenceReads = 0, reclamations = 0;
-    const observed: string[] = [];
-    const protection = Object.assign(
-      (): TelegramWorkspaceExternalProtectionEvidence => {
-        evidenceReads++;
-        return { liveOwner: "clear", acceptedWork: "protected", deliveryAuthority: "clear" };
-      },
-      {
-        withSnapshot<T>(capture: () => T): T {
-          if (!activeSnapshots) snapshotSessions++;
-          activeSnapshots++;
-          try { return capture(); } finally { activeSnapshots--; }
-        },
-      },
-    );
-    const rotation = createTelegramWorkspaceSlotRotation({
-      store, getAdmission: () => admission, getLeaderEpoch: () => 1,
-      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
-      getExternalProtection: protection, recordEvent() {},
-      async reclaimDeadOwnerQueuedWork(binding) {
-        reclamations++;
-        observed.push(binding.bindingKey);
-        if (reclamations === 1)
-          return { kind: "blocked", reason: "unsupported-custody" };
-        return { kind: "recovered", receipts: 1, updateIds: [] };
-      },
-      async deleteThread() { assert.fail("Protected capacity never deletes"); },
-    });
-    await assert.rejects(rotation(async () => {
-      const claimed = store.claimWorkspaceIdentity("/fresh", "fresh");
-      if (!claimed) throw new TelegramWorkspaceSlotUnavailableError();
-      return claimed.slot;
-    }), /rotation blocked \(protected-capacity\)/);
-    const ordered = store.listWorkspaceBindings().sort(compareTelegramWorkspaceEligibleVictims);
-    assert.deepEqual(observed, ordered.slice(0, 2).map((binding) => binding.bindingKey),
-      "a known blocked first candidate continues to the next sorted candidate and stops after success");
-    assert.equal(reclamations, 2);
-    assert.equal(snapshotSessions, 2, "one read-only preselection snapshot plus the fresh lifecycle refusal snapshot");
-    assert.ok(evidenceReads <= 26 * 3 + 2, "snapshot and selection read each candidate without preselection short-circuiting");
-    assert.equal(store.listWorkspaceBindings().length, 26);
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test("Protected-capacity prefilter skips recent and future detachment and ranks ties by identity", async () => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-pressure-prefilter-order-")));
-  try {
-    const admission = createRetirementAdmission(join(dir, "admission.json"), "prefilter-order");
-    const store = createTelegramTopicTargetStore({ path: join(dir, "state.json"),
-      getExternalReservedSlots: admission.listReservedSlots });
-    for (let index = 0; index < 26; index++)
-      addReuseBinding(store, index, index === 0 ? Date.now() + 60_000 : index === 3 ? Date.now() : index <= 2 ? 10 : index + 100);
-    await store.persist();
-    const eligible = store.listWorkspaceBindings()
-      .filter((binding) => binding.cwd !== "/repo/0" && binding.cwd !== "/repo/3")
-      .sort(compareTelegramWorkspaceEligibleVictims);
-    const observed: string[] = [];
-    const protection = Object.assign(
-      (): TelegramWorkspaceExternalProtectionEvidence => ({
-        liveOwner: "clear", acceptedWork: "protected", deliveryAuthority: "clear",
-      }),
-      { withSnapshot<T>(capture: () => T): T { return capture(); } },
-    );
-    const rotation = createTelegramWorkspaceSlotRotation({
-      store, getAdmission: () => admission, getLeaderEpoch: () => 1,
-      runExclusive: createTelegramWorkspaceOperationGate().runExclusive,
-      getExternalProtection: protection, recordEvent() {},
-      async reclaimDeadOwnerQueuedWork(binding) {
-        observed.push(binding.bindingKey);
-        return { kind: "blocked", reason: "unsupported-custody" };
-      },
-      async deleteThread() { assert.fail("Protected capacity never deletes"); },
-    });
-    await assert.rejects(rotation(async () => {
-      const claimed = store.claimWorkspaceIdentity("/fresh", "fresh");
-      if (!claimed) throw new TelegramWorkspaceSlotUnavailableError();
-      return claimed.slot;
-    }), /rotation blocked \(protected-capacity\)/);
-    assert.deepEqual(observed, eligible.map((binding) => binding.bindingKey),
-      "recent and future detachments are skipped; older blocked candidates are reached in victim order");
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test("A pool with every letter externally held still refuses without changing any binding", async () => {
-  await withFullPool(async ({ store, rotation, claim, reserved }) => {
-    reserved.slots.push(...Array.from("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
-    await assert.rejects(rotation(async () => claim()), /rotation blocked/);
-    assert.equal(store.listWorkspaceBindings().filter((binding) => binding.slot).length, 26);
-  });
-});
-
-test("Restore-only claims never evict another assignment", async () => {
-  await withFullPool(async ({ store }) => {
-    const before = store.listWorkspaceBindings().map((binding) => binding.slot);
-    assert.equal(store.claimWorkspaceIdentity("/other", "other", undefined, { existingBindingOnly: true, sessionId: "restored" }), undefined);
-    assert.deepEqual(store.listWorkspaceBindings().map((binding) => binding.slot), before);
-  });
-});
-
-test("Lost leader authority never reassigns a letter", async () => {
-  await withFullPool(async ({ store, rotation, claim, epoch }) => {
-    await assert.rejects(rotation(async () => { epoch.value = 2; return claim(); }), /lost leader authority|rotation blocked/);
-    assert.equal(store.getWorkspaceBinding("/repo/0")?.slot, "A");
-  });
+test("Restore-only claims never evict another assignment", () => {
+  const store = createTelegramTopicTargetStore({ path: "/unused/state.json" });
+  for (let i = 0; i < 26; i++) addBinding(store, i, i + 1);
+  const before = store.listWorkspaceBindings();
+  assert.equal(store.claimWorkspaceIdentity("/other", "other", undefined, { existingBindingOnly: true, sessionId: "restored" }), undefined);
+  assert.deepEqual(store.listWorkspaceBindings(), before);
 });

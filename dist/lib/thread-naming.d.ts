@@ -15,8 +15,8 @@ export interface TelegramThreadNameDialogCandidate {
     expiresAtMs: number;
 }
 export interface TelegramThreadNameDialogLifetime {
-    /** Independent recipient effect authority; never the input handle's deadline or ownership. */
-    readonly assertAuthority?: () => void;
+    /** Check effect ports within the recipient proof, independent of the input handle's deadline or ownership. */
+    readonly assertAuthority?: (effectPortsCurrent?: () => boolean) => void;
     isCurrent(): boolean;
     publish(dialogMessageId: number, assertPublicationCurrent?: () => void): TelegramThreadNameDialogCandidate | undefined;
     select(action: TelegramThreadNameDialogAction): {
@@ -39,7 +39,7 @@ export declare function createTelegramThreadNameDialogRuntime(options?: {
         scope: string;
         target: TelegramTarget;
         isCurrent?: () => boolean;
-        assertAuthority?: () => void;
+        assertAuthority?: TelegramThreadNameDialogLifetime["assertAuthority"];
     }): TelegramThreadNameDialogLifetime | undefined;
     capture(input: {
         scope: string;

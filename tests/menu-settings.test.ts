@@ -686,7 +686,12 @@ test("Settings menu renders Access summary and handles revoke, unblock, and grou
   };
 
   assert.equal(await handleTelegramSettingsMenuCallbackAction("q1", "settings:open:access", deps), true);
-  const page = buildAccessSettingsPage(access);
+  assert.match(JSON.stringify(edits.at(-1)?.markup), /settings:access:allowed/u);
+  const overview = buildAccessSettingsPage(access);
+  const icons = [overview.text.replace(/^<b>/u, ""), ...overview.markup.inline_keyboard.flat().map(cell => cell.text)]
+    .map(label => label.split(" ")[0]);
+  assert.equal(new Set(icons).size, icons.length, "Each Access destination has a distinct marker");
+  const page = buildAccessSettingsPage(access, 42);
   assert.match(page.text, /@bob.*42/u);
   assert.ok(
     page.markup.inline_keyboard.some((row) =>
@@ -695,13 +700,14 @@ test("Settings menu renders Access summary and handles revoke, unblock, and grou
   );
   assert.equal(await handleTelegramSettingsMenuCallbackAction("q2", "settings:access:revoke:42:1:0", deps), true);
   assert.equal(await handleTelegramSettingsMenuCallbackAction("q3", "settings:access:unblock:99:2:0", deps), true);
-  const disable = "settings:access:off:-1001:0:0";
+  const disable = buildAccessSettingsPage(access, -1001).markup.inline_keyboard.flat()
+    .find(cell => cell.callback_data.startsWith("settings:access:off:"))!.callback_data;
   await assert.rejects(handleTelegramSettingsMenuCallbackAction("q4", disable, {
     ...deps, updateSettingsMessage: async () => { throw new Error("feedback interrupted"); },
   }), /feedback interrupted/);
   assert.equal(access.groups[0]?.enabled, false);
   assert.equal(await handleTelegramSettingsMenuCallbackAction("q4", disable, deps), true);
-  assert.deepEqual(answers, [undefined, "User access revoked", "User unblocked", "Group disabled"]);
+  assert.deepEqual(answers, [undefined, "User access revoked", "User unblocked", "Access changed. Review the refreshed card"]);
   assert.equal(access.allowUsers.length, 0);
   assert.equal(access.denyUsers.length, 0);
   assert.equal(access.groups[0]?.enabled, false);
@@ -709,10 +715,10 @@ test("Settings menu renders Access summary and handles revoke, unblock, and grou
   access.groups = Array.from({ length: 13 }, (_, index) => ({
     ...access.groups[0]!, chatId: -1001 - index, label: "room".repeat(32),
   }));
-  await handleTelegramSettingsMenuCallbackAction("q5", "settings:access:page:1", deps);
-  assert.match(edits.at(-1)!.text, /-1013/u);
-  assert.match(JSON.stringify(edits.at(-1)!.markup), /settings:access:on:-1013:0:1/u);
-  await assert.rejects(handleTelegramSettingsMenuCallbackAction("q6", "settings:access:on:-1013:0:1", {
+  await handleTelegramSettingsMenuCallbackAction("q5", "settings:access:groups:1", deps);
+  assert.match(edits.at(-1)!.text, /Page 2 of 2/u);
+  assert.match(JSON.stringify(edits.at(-1)!.markup), /settings:access:view:-1013:1/u);
+  await assert.rejects(handleTelegramSettingsMenuCallbackAction("q6", "settings:access:list:-1013:0:1", {
     ...deps, assertCurrent() { throw new Error("replaced"); },
   }), /replaced/);
   assert.equal(access.groups[12]!.enabled, false);
@@ -743,7 +749,7 @@ test("Settings menu renders Access summary and handles revoke, unblock, and grou
     const journal = Journal.createTelegramUpdateJournalStore({ ...options, getNowMs: () => now });
     if (!replay) {
       await controls.allowAccessUser({ userId: 42, scope: "groups", autoEnableGroup: { chatId: -1001 } });
-      original = buildAccessSettingsPage(controls.getProfileAccess()).markup.inline_keyboard.flat()
+      original = buildAccessSettingsPage(controls.getProfileAccess(), -1001).markup.inline_keyboard.flat()
         .find(cell => cell.callback_data?.startsWith("settings:access:off:"))!.callback_data!;
       journal.appendBatch([{ update_id: 1, callback_query: { id: "retry", data: original, from: { id: 7, is_bot: false } } }], 1);
     }
@@ -779,7 +785,7 @@ test("Settings menu renders Access summary and handles revoke, unblock, and grou
       } else {
         assert.deepEqual(journal.read().entries, []);
         assert.equal(journal.read().acceptedThroughUpdateId, 1);
-        const refreshed = buildAccessSettingsPage(controls.getProfileAccess()).markup;
+        const refreshed = buildAccessSettingsPage(controls.getProfileAccess(), -1001).markup;
         assert.deepEqual(edits.at(-1)?.markup, refreshed);
         assert.ok(!refreshed.inline_keyboard.flat().some(cell => cell.callback_data === original));
       }

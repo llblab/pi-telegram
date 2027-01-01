@@ -82,8 +82,7 @@ export declare function createTelegramQueueBindingRuntime<TContext>(deps: {
     deferredDispatch: Pick<Queue.TelegramDeferredQueueDispatchRuntime<TContext>, "isBound" | "getGeneration" | "isGenerationActive">;
     promptDispatch: Runtime.TelegramPromptDispatchRuntime<TContext>;
     followerTurnProtection?: {
-        ownsDirect: () => boolean;
-        captureRegistrationAuthority: (target: TelegramTarget) => (() => boolean) | undefined;
+        captureRegistrationAuthority: (target: TelegramTarget, prompts: readonly Queue.PendingTelegramTurn[]) => (() => boolean) | undefined;
         getLedger: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireActiveTurn"> | undefined;
     };
     isIdle: (ctx: TContext) => boolean;
@@ -270,15 +269,16 @@ interface TelegramCommandsAndToolsBindingDeps {
     isContextCurrent: (ctx: Pi.ExtensionContext) => boolean;
     getSessionGeneration: () => number;
     connectionIntent: NonNullable<Commands.TelegramBridgeCommandRegistrationDeps["connectionIntent"]>;
+    leadership?: Pick<Commands.TelegramBridgeCommandRegistrationDeps, "isConnected" | "requestLeadership">;
     connectThreadName?: Commands.TelegramBridgeCommandRegistrationDeps["connectThreadName"];
     groupHistory?: {
-        buffer: GroupHistory.TelegramGroupHistoryBuffer;
+        buffer: GroupHistory.TelegramGroupHistoryToolDeps["buffer"];
         getActiveProfileName: () => string | undefined;
         getProfileAccess?: () => Config.TelegramProfileAccessConfig | undefined;
     };
     recordRuntimeEvent: TelegramRuntimeEventRecorder;
 }
-export declare function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isStorageReady, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, groupHistory, }: TelegramCommandsAndToolsBindingDeps): void;
+export declare function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isStorageReady, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, leadership, groupHistory, }: TelegramCommandsAndToolsBindingDeps): void;
 interface TelegramLifecycleBindingDeps {
     pi: Pi.ExtensionAPI;
     publicationRuntime: TelegramBridgePublicationRuntime;

@@ -100,6 +100,20 @@ export class TelegramWorkspaceAdmissionError extends Error {
         this.code = code;
     }
 }
+// Only read-only allocation checks can resample a replaced inode.
+// A decoded fence, a second interruption or any mutation outcome is final.
+export function readTelegramWorkspaceAllocationFence(ledger, assertCurrent) {
+    try {
+        return ledger.read().fence;
+    }
+    catch (error) {
+        if (!(error instanceof TelegramWorkspaceAdmissionError && error.code === "invalid-state" &&
+            error.cause instanceof TelegramRuntimeStateError && error.cause.observedReplacement))
+            throw error;
+        assertCurrent();
+        return ledger.read().fence;
+    }
+}
 const admissionPhase = Symbol("workspace-admission-phase");
 // Only the exact ledger CAS can wait. Neither permit issuance nor external work is a settlement.
 export async function settleTelegramWorkspaceFence(ledger, method, expected, isCurrent) {
@@ -292,8 +306,18 @@ function cloneLease(lease) {
         owner: { ...lease.owner },
     };
 }
-const scopedAdmissionIssuer = randomUUID();
+let scopedAdmissionIssuer = randomUUID();
+const scopedAdmissionIssuerPattern = /^[a-f0-9-]{36}$/u;
 const scopedAdmissionId = /^admission:v2:([a-zA-Z0-9_-]{43}):([a-f0-9-]{36}):([a-f0-9-]{36}):(0|[1-9][0-9]*)$/u;
+/** The elected transport Worker shares its hosting module's issuer so same-generation leases stay process-local. */
+export function getTelegramWorkspaceAdmissionIssuer() {
+    return scopedAdmissionIssuer;
+}
+export function adoptTelegramWorkspaceAdmissionIssuer(issuer) {
+    if (typeof issuer !== "string" || !scopedAdmissionIssuerPattern.test(issuer))
+        throw new Error("Telegram Workspace admission issuer is invalid.");
+    scopedAdmissionIssuer = issuer;
+}
 function assertScopedAdmissionIssuer(operationId) {
     const member = scopedAdmissionId.exec(operationId);
     if (operationId.startsWith("admission:") && member?.[2] !== scopedAdmissionIssuer) {
@@ -307,8 +331,9 @@ function pruneDeadLeases(leases, getProcessLiveness, getProcessLivenessBatch) {
     const ownerIndexByKey = new Map();
     const ownerIndexByLease = [];
     for (const [index, lease] of leases.entries()) {
-        // Stopping a process does not resolve a scoped invocation or identify a legacy group.
-        if (lease.operationId.startsWith("admission:"))
+        // Death ends process-local protection, not a scoped invocation or an issued
+        // Bot API request. An unrelated writer cannot establish its remote outcome.
+        if (lease.operationId.startsWith("admission:") || lease.operationKind.startsWith("api."))
             continue;
         const key = JSON.stringify([
             lease.owner.processId,
@@ -1639,8 +1664,10 @@ export function createTelegramWorkspaceAdmissionLedger(options) {
         getOwner: () => ({
             ...(stateProfile === undefined ? options.owner : boundOwner),
         }),
-        listReservedSlots: () => {
-            const fence = read().fence;
+        listReservedSlots: assertAllocationCurrent => {
+            const fence = assertAllocationCurrent
+                ? readTelegramWorkspaceAllocationFence({ read }, assertAllocationCurrent)
+                : read().fence;
             return fence && isTelegramWorkspaceRetirementFence(fence) && fence.slot !== null
                 ? [fence.slot]
                 : [];

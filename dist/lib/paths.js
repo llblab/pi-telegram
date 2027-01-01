@@ -48,8 +48,8 @@ export function requireTelegramStoragePathReference(path, expectedPath) {
     return path;
 }
 /** Telegram bridge configuration file (<agentDir>/telegram.json). */
-export function resolveTelegramConfigPath() {
-    return join(resolveAgentDir(), "telegram.json");
+export function resolveTelegramConfigPath(agentDir = resolveAgentDir()) {
+    return join(agentDir, "telegram.json");
 }
 /**
  * Resolve symlinks in the longest existing prefix of `path` and keep the missing suffix. Strict journal reads require
@@ -75,9 +75,9 @@ function canonicalizeExistingPrefix(path) {
         }
     }
 }
-/** Telegram bridge temporary directory (<agentDir>/tmp/pi-telegram); releases before 0.52.0 used `tmp/telegram`. */
+/** Stable storage generation, not the running package version. Never reuse the pre-Worker root. */
 export function resolveTelegramTempDir(agentDir = resolveAgentDir()) {
-    return join(canonicalizeExistingPrefix(agentDir), "tmp", "pi-telegram");
+    return join(canonicalizeExistingPrefix(agentDir), "tmp", "tg-0.75.0");
 }
 /** Consolidated-root service artifacts (transaction guards, staging and IPC), never session custody. */
 export function resolveTelegramRuntimeDir(agentDir = resolveAgentDir()) {
@@ -92,15 +92,19 @@ export function resolveTelegramArtifactDirectory(path) {
 export function resolveTelegramStatePath(agentDir = resolveAgentDir()) {
     return join(resolveTelegramRuntimeDir(agentDir), "state.json");
 }
-/** Flat attachment scratch directory (<agentDir>/tmp/pi-telegram/attachments). */
+/** Flat attachment scratch directory (<agentDir>/tmp/tg-0.75.0/attachments). */
 export function resolveTelegramAttachmentsDir(agentDir = resolveAgentDir()) {
     return join(resolveTelegramTempDir(agentDir), "attachments");
+}
+/** A coordinated upgrade can still encounter a running pre-Worker poller. */
+export function resolvePreWorkerTelegramStatePath(agentDir = resolveAgentDir()) {
+    return join(canonicalizeExistingPrefix(agentDir), "tmp", "pi-telegram", "runtime", "state.json");
 }
 /** Read-only pre-0.52.0 ownership file, consulted only to refuse a second poller beside a live older leader. */
 export function resolveLegacyTelegramOwnersPath(agentDir = resolveAgentDir()) {
     return join(agentDir, "tmp", "telegram", "owners.json");
 }
-/** Telegram transport ownership store (<agentDir>/tmp/pi-telegram/owners.json). */
+/** Telegram transport ownership store (<agentDir>/tmp/tg-0.75.0/owners.json). */
 export function resolveTelegramOwnersPath() {
     return join(resolveTelegramTempDir(), "owners.json");
 }
@@ -162,7 +166,7 @@ export function resolveTelegramThreadCleanupWorkPath(agentDir = resolveAgentDir(
 export function resolveTelegramChannelPostJournalPath(agentDir = resolveAgentDir(), profileName) {
     return resolveTelegramProfileTempFilePath("channel-posts", "json", agentDir, profileName);
 }
-/** Durable inbound update journal (<agentDir>/tmp/pi-telegram/inbox[.<profile>].json). */
+/** Durable inbound update journal (<agentDir>/tmp/tg-0.75.0/inbox[.<profile>].json). */
 export function resolveTelegramUpdateJournalPath(agentDir = resolveAgentDir(), profileName) {
     return resolveTelegramProfileTempFilePath("inbox", "json", agentDir, profileName);
 }
@@ -231,11 +235,11 @@ export function decodeTelegramSessionDirectoryName(name) {
         ? decoded
         : undefined;
 }
-/** Root of every session folder (<agentDir>/tmp/pi-telegram/sessions). */
+/** Root of every session folder (<agentDir>/tmp/tg-0.75.0/sessions). */
 export function resolveTelegramSessionsDir(agentDir = resolveAgentDir()) {
     return join(resolveTelegramTempDir(agentDir), "sessions");
 }
-/** One session's folder (<agentDir>/tmp/pi-telegram/sessions/<session id>). */
+/** One session's folder (<agentDir>/tmp/tg-0.75.0/sessions/<session id>). */
 export function resolveTelegramSessionDir(sessionId, agentDir = resolveAgentDir()) {
     const name = encodeTelegramSessionDirectoryName(sessionId);
     if (!name)

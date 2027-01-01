@@ -33,8 +33,8 @@ function cloneCandidate(
 }
 
 export interface TelegramThreadNameDialogLifetime {
-  /** Independent recipient effect authority; never the input handle's deadline or ownership. */
-  readonly assertAuthority?: () => void;
+  /** Check effect ports within the recipient proof, independent of the input handle's deadline or ownership. */
+  readonly assertAuthority?: (effectPortsCurrent?: () => boolean) => void;
   isCurrent(): boolean;
   publish(
     dialogMessageId: number,
@@ -58,7 +58,7 @@ export function createTelegramThreadNameDialogRuntime(options?: {
     scope: string;
     target: TelegramTarget;
     isCurrent?: () => boolean;
-    assertAuthority?: () => void;
+    assertAuthority?: TelegramThreadNameDialogLifetime["assertAuthority"];
   }): TelegramThreadNameDialogLifetime | undefined;
   capture(input: {
     scope: string;
@@ -95,7 +95,7 @@ export function createTelegramThreadNameDialogRuntime(options?: {
     phase: "delivery" | "input" | "consumed";
     expiresAtMs: number;
     isCurrent?: () => boolean;
-    assertAuthority?: () => void;
+    assertAuthority?: TelegramThreadNameDialogLifetime["assertAuthority"];
     consumedBy?: object;
   }
   const candidates = new Map<string, Entry>();

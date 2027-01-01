@@ -154,6 +154,10 @@ export function createTelegramFollowerSelectedCommandBinding<
   const rendered =
     Replies.createTelegramRenderedMessageDeliveryRuntime<Menu.TelegramReplyMarkup>(
       {
+        selectedSend: boundedRecipient && {
+          assertAuthority: assertRecipientCurrent,
+          observe: assertCurrent => boundedRecipient(undefined, assertCurrent),
+        },
         sendMessage: api.sendMessage,
         editMessage: api.editMessageText,
         recordOwnership,
@@ -199,11 +203,11 @@ export function createTelegramFollowerSelectedCommandBinding<
     }, boundedRecipient ? {
       assertAuthority: assertRecipientCurrent,
       isCurrent: current,
-      observe: boundedRecipient,
+      observe: check => boundedRecipient(undefined, check),
     } : undefined);
   const effects: Commands.TelegramHeldCommandEffects<TContext> = {
     sendTextReply: rendered.sendTextReply,
-    ...(menus ? { showStatus: menus.sendStatusMessage, assertStatusPublicationCurrent: boundedRecipient } : {}),
+    ...(menus ? { showStatus: menus.sendStatusMessage, observeStatusRecipient: boundedRecipient } : {}),
   };
   if (!canPrepare.call(command, name, effects) || !current()) return undefined;
   return {
@@ -300,8 +304,7 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
   >;
   promptDispatch: Runtime.TelegramPromptDispatchRuntime<TContext>;
   followerTurnProtection?: {
-    ownsDirect: () => boolean;
-    captureRegistrationAuthority: (target: TelegramTarget) => (() => boolean) | undefined;
+    captureRegistrationAuthority: (target: TelegramTarget, prompts: readonly Queue.PendingTelegramTurn[]) => (() => boolean) | undefined;
     getLedger: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireActiveTurn"> | undefined;
   };
   isIdle: (ctx: TContext) => boolean;
@@ -351,15 +354,29 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
     updateStatus: deps.updateStatus,
     recordRuntimeEvent: deps.recordRuntimeEvent,
   });
-  const acquireActiveTurnProtection: Queue.TelegramAcquireActiveTurnProtection = (target) => {
+  const capturePacketAuthority = (target: TelegramTarget, prompts: readonly Queue.PendingTelegramTurn[]) => {
     const ports = deps.followerTurnProtection;
-    if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target) || ports.ownsDirect()) return;
-    const isRegistrationCurrent = ports.captureRegistrationAuthority(target);
-    const ledger = ports.getLedger();
-    if (!ledger || !isRegistrationCurrent) {
+    if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target)) return;
+    const isRegistrationCurrent = ports.captureRegistrationAuthority(target, prompts);
+    if (!isRegistrationCurrent) throw new Error("Telegram active turn requires exact follower registration.");
+    return {
+      target,
+      assertCurrent() {
+        if (!isRegistrationCurrent()) {
+          throw new Error("Telegram follower registration is no longer published for the active turn.");
+        }
+      },
+    };
+  };
+  const acquireActiveTurnProtection: Queue.TelegramAcquireActiveTurnProtection = (target, prompts) => {
+    const authority = capturePacketAuthority(target, prompts);
+    if (!authority) return;
+    const { assertCurrent } = authority;
+    const ledger = deps.followerTurnProtection?.getLedger();
+    if (!ledger) {
       throw new Error("Telegram active turn requires exact follower registration and Workspace admission.");
     }
-    const admission = ledger.acquireActiveTurn(target);
+    const admission = ledger.acquireActiveTurn(authority.target);
     if (admission.kind !== "acquired") {
       throw new Error(`Telegram Workspace admission refused active-turn protection: ${admission.reason}.`);
     }
@@ -370,11 +387,6 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
     const release = () => {
       try { void admission.release()?.catch(reportRelease); }
       catch (error) { reportRelease(error); }
-    };
-    const assertCurrent = () => {
-      if (!isRegistrationCurrent()) {
-        throw new Error("Telegram follower registration is no longer published for the active turn.");
-      }
     };
     try { assertCurrent(); }
     catch (error) {
@@ -444,6 +456,7 @@ export function createTelegramQueueBindingRuntime<TContext>(deps: {
   const steer = Queue.createTelegramSteerBoundaryRuntime({
     ...deps.store,
     acquireActiveTurnProtection,
+    capturePacketAuthority: (target, packet) => capturePacketAuthority(target, packet)?.assertCurrent,
     getGeneration: deps.deferredDispatch.getGeneration,
     isContextCurrent: (ctx: TContext) => !deps.isShutdownRequested?.() && deps.isContextCurrent?.(ctx) === true,
     isBlocked: (ctx: TContext) =>
@@ -1098,9 +1111,10 @@ interface TelegramCommandsAndToolsBindingDeps {
   connectionIntent: NonNullable<
     Commands.TelegramBridgeCommandRegistrationDeps["connectionIntent"]
   >;
+  leadership?: Pick<Commands.TelegramBridgeCommandRegistrationDeps, "isConnected" | "requestLeadership">;
   connectThreadName?: Commands.TelegramBridgeCommandRegistrationDeps["connectThreadName"];
   groupHistory?: {
-    buffer: GroupHistory.TelegramGroupHistoryBuffer;
+    buffer: GroupHistory.TelegramGroupHistoryToolDeps["buffer"];
     getActiveProfileName: () => string | undefined;
     getProfileAccess?: () => Config.TelegramProfileAccessConfig | undefined;
   };
@@ -1143,6 +1157,7 @@ export function registerTelegramCommandsAndTools({
   getSessionGeneration,
   connectionIntent,
   connectThreadName,
+  leadership,
   groupHistory,
 }: TelegramCommandsAndToolsBindingDeps): void {
   GenerativeApps.registerTelegramBindTool(pi, {
@@ -1326,6 +1341,7 @@ export function registerTelegramCommandsAndTools({
     isContextCurrent,
     getSessionGeneration,
     connectionIntent,
+    ...leadership,
     ...(connectThreadName ? { connectThreadName } : {}),
     getProfileNames: () =>
       Config.getTelegramProfileNames(configStore.getStoredConfig()),

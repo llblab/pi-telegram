@@ -3,6 +3,7 @@
  * Covers slash-command normalization, bot suffix stripping, arguments, and non-command input
  */
 
+import { normalizeTelegramWorkspacePath } from "../lib/workspace-identity.ts";
 import assert from "node:assert/strict";
 import { parse as parseYaml } from "yaml";
 import {
@@ -86,14 +87,21 @@ import { createTelegramActivityPublicationRuntime } from "../lib/activity.ts";
 import { TelegramApiAuthorityError, TelegramApiCommitUnknownError, assertTelegramApiCallAuthority, createDefaultTelegramBridgeApiRuntime, createTelegramApiClient, createTelegramBridgeApiRuntime, type TelegramApiCallOptions } from "../lib/telegram-api.ts";
 import { createTelegramBusAwareApiRuntime, createTelegramSelectedMenuTextApi } from "../lib/bus-api.ts";
 import { withWorkspaceRestoreFixture } from "./fixtures/workspace.ts";
-import { createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerTargetContextGetter, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerLiveRebindTarget, createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
+import { unregisteredForwardingSource, historicalLiveLifecycle, historicalSelection } from "./fixtures/forwarding-source.ts";
+import { captureTelegramInputPreparation, createTelegramBusFollowerRegistrationRuntime, createTelegramBusFollowerSelectedMenuCaller, createTelegramBusFollowerTargetContextGetter, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerLiveRebindTarget, createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { createTelegramBusSelectedMenuDeliveryHandler, createTelegramBusLeaderEnvelopeHandler, createTelegramBusLeaderRuntime, createTelegramBusLeaderApiProxy } from "../lib/bus-leader.ts";
 import { createTelegramBusMessageOwnershipRuntime } from "../lib/ownership.ts";
-import { createTelegramFollowerApiCallAuthorizer, createTelegramBusFollowerRegistry, createTelegramBusProtocolIdentity, createTelegramBusLocalServer, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusPreparedCommandSource, createTelegramBusLiveRebindController, getTelegramBusFollowerSocketPath, type TelegramBusEnvelope } from "../lib/bus.ts";
-import { createTelegramWorkspaceAdmissionLedger } from "../lib/workspace-admission.ts";
+import { TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
+  createTelegramFollowerApiCallAuthorizer, createTelegramBusFollowerRegistry, createTelegramBusProtocolIdentity, createTelegramBusLocalServer, TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, type TelegramBusPreparedCommandSource, createTelegramBusLiveRebindController, getTelegramBusFollowerSocketPath, type TelegramBusEnvelope } from "../lib/bus.ts";
+import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } from "../lib/workspace-admission.ts";
 import { createTelegramWorkspaceOperationRuntime } from "../lib/workspace-retirement.ts";
-import { createTelegramJournalSourceSerialization, createTelegramUpdateJournalStore, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalRuntimeBindingResolver, type TelegramJournaledUpdate } from "../lib/journal.ts";
+import { createTelegramWorkerRestorePolicy, getTelegramTransportWorkerProtocol } from "../lib/transport-worker.ts";
+import { publishTelegramAllInputChooser, editTelegramAllInputChooser } from "../lib/thread-reroute.ts";
+import { createTelegramLiveRebindRuntime, type TelegramPollingRebindChooser, type TelegramRoutedMessage } from "../lib/thread-live-rebind.ts";
+import { runTelegramRuntimeStatePhase, TelegramFileTransactionBusyError, withTelegramRuntimeStateTransaction } from "../lib/locks.ts";
+import { createTelegramUpdateJournalEntryDigest, createTelegramJournalSourceSerialization, createTelegramUpdateJournalStore, createTelegramUpdateJournalBotIdentity, createTelegramUpdateJournalBindingKey, createTelegramUpdateJournalRuntimeBindingResolver, type TelegramJournaledUpdate } from "../lib/journal.ts";
 import {
+  bindTelegramPollingRebindPrompt,
   bindTelegramUpdateAdmissionSource,
   reportTelegramUpdateCompleted,
   reportTelegramUpdateDeferred,
@@ -986,7 +994,7 @@ test("Command helpers register pi setup and status commands", async () => {
     [
       "<profile> — Configure Telegram bot token",
       "Show Telegram bridge status [full]",
-      "<profile> [--name <Thread name>] — Start Telegram bridge",
+      "[profile] [--leader] [--name <Thread name>] — Start Telegram bridge",
       "Stop Telegram and delete current thread in Threaded Mode",
     ],
   );
@@ -1042,6 +1050,46 @@ test("Connect rejects legacy as= Thread naming and points to --name", async () =
     "Use --name <Thread name> to name the Telegram Thread.",
     "Use --name <Thread name> to name the Telegram Thread.",
   ]);
+});
+
+test("Connect --leader reuses the requested connection or connects once before requesting leadership", async () => {
+  const harness = createCommandRegistrationApiHarness(), events: string[] = [], notices: string[] = [];
+  let connected = true, refused = false;
+  const ctx = createBridgeCommandContext(message => notices.push(message), () => assert.fail("Unexpected takeover"));
+  registerTelegramBridgeCommands(harness.api, {
+    promptForConfig: async () => assert.fail(), getStatusLines: () => [], hasBotToken: () => true,
+    reloadConfig: async () => { events.push("default"); }, stopPolling: async () => {}, updateStatus() {},
+    activateProfileConfig: async (_, name) => { events.push(name); return true; },
+    isConnected: (_, name) => connected && name === "work",
+    startPolling: () => { events.push("start"); return { ok: !refused, canTakeover: refused }; },
+    connectThreadName: { cancel() {}, validate: () => undefined, request: (_, name) => events.push(name) },
+    requestLeadership: async current => { assert.equal(current, ctx); events.push("leader"); return "Already leader."; },
+  });
+  const connect = getRequiredCommand(harness.commands, "telegram-connect");
+  await connect.handler("work --leader --name My --leader", ctx);
+  assert.deepEqual(events.splice(0), ["My --leader", "leader"]);
+  assert.equal(notices.at(-1), "Already leader.");
+  connected = false;
+  for (const prefix of ["", "default ", "work "]) {
+    await connect.handler(prefix + "--leader", ctx);
+    assert.deepEqual(events.splice(0), [prefix.trim() || "default", "start", "leader"]);
+  }
+  refused = true;
+  await connect.handler("--leader", ctx);
+  assert.deepEqual(events.splice(0), ["default", "start"]);
+  await connect.handler("--leader --leader", ctx);
+  assert.deepEqual(events, []);
+});
+
+test("Connect --leader without transfer support refuses before activation", async () => {
+  const harness = createCommandRegistrationApiHarness(), notices: string[] = [];
+  registerTelegramBridgeCommands(harness.api, {
+    promptForConfig: async () => assert.fail(), getStatusLines: () => [], hasBotToken: () => true,
+    reloadConfig: async () => assert.fail(), stopPolling: async () => {}, updateStatus() {},
+    startPolling: () => assert.fail(),
+  });
+  await getRequiredCommand(harness.commands, "telegram-connect").handler("--leader", createBridgeCommandContext(m => notices.push(m)));
+  assert.match(notices.join(" "), /unavailable/i);
 });
 
 test("Connect --name arguments keep the profile prefix and consume the rest of the line", () => {
@@ -1995,7 +2043,7 @@ test("Command helpers build command actions", () => {
     commandName: "start",
     executionMode: "immediate",
   });
-  const reserved = ["stop", "name", "new", "quit", "abort", "next", "continue", "queue", "compact", "model", "thinking", "settings", "allow", "revoke", "block", "unblock", "group", "help", "start"];
+  const reserved = ["stop", "name", "new", "leader", "reload", "quit", "abort", "next", "continue", "queue", "compact", "model", "thinking", "settings", "group", "access", "allow", "revoke", "block", "unblock", "help", "start"];
   assert.deepEqual(TELEGRAM_RESERVED_COMMAND_NAMES, [...reserved, "status"]);
   assert.equal(isTelegramReservedCommandName("status"), true);
   for (const name of reserved) {
@@ -2385,7 +2433,7 @@ test("Command helpers open compact confirmation and handle callbacks", async t =
     updateStatus() {}, dispatchNextQueuedTelegramTurn() {}, compact() {}, enqueueContinueTurn: async () => {},
     enqueueControlItem() {}, showStatus: async () => {}, openModelMenu: async () => {},
     openThinkingMenu: async () => {}, openQueueMenu: async () => {}, getAllowedUserId: () => 42,
-    persistAllowedUserId: async () => true, registerBotCommands: async () => {}, sendTextReply: async () => {},
+    registerBotCommands: async () => {}, sendTextReply: async () => {},
     confirmations: fixture.confirmations,
     sendInteractiveMessage: async (chatId, text, mode, markup, options) => {
       events.push(`${chatId}:${mode}:${text}`, JSON.stringify(markup.inline_keyboard), JSON.stringify(options));
@@ -2524,6 +2572,27 @@ test("Command helpers defer compact-complete queue dispatch", async () => {
   deferredDispatch?.();
   assert.deepEqual(events.at(-1), "dispatch");
 });
+
+for (const outcome of ["onComplete", "onError"] as const) {
+  test(`Compaction ${outcome} releases the queue once despite an unconfirmed notice`, async () => {
+    const events: unknown[] = [];
+    const failure = new Error("notice ACK lost");
+    let finish!: () => void;
+    await handleTelegramCompactCommand({
+      isIdle: () => true, hasPendingMessages: () => false, hasActiveTelegramTurn: () => false,
+      hasDispatchPending: () => false, hasQueuedTelegramItems: () => false, isCompactionInProgress: () => false,
+      setCompactionInProgress: active => { events.push(active); }, updateStatus() {},
+      compact: hooks => { finish = () => hooks[outcome](new Error("compaction failed")); },
+      dispatchNextQueuedTelegramTurn: () => { events.push("dispatch"); },
+      suppressStartNotice: true,
+      async sendTextReply() { events.push("send"); throw failure; },
+      recordRuntimeEvent(category, error) { if (category === "compact-notice") events.push(error); },
+    });
+    finish();
+    await Promise.resolve();
+    assert.deepEqual(events, [true, false, "dispatch", "send", failure]);
+  });
+}
 
 test("Command helpers report compact errors", async () => {
   const events: string[] = [];
@@ -2764,14 +2833,13 @@ test("Command handler target runtime binds command targets into command handling
       calls.push("name-dialog");
     },
     getAllowedUserId: () => 7,
-    persistAllowedUserId: async () => true,
     setMyCommands: async () => {},
     sendTextReply: async (_chatId, _replyToMessageId, text) => {
       calls.push(`reply:${text}`);
     },
   });
   assert.equal(
-    await handleCommand("start", { chat: { id: 7 }, message_id: 11 }, "ctx"),
+    await handleCommand("start", { chat: { id: 7, type: "private" }, message_id: 11, from: { id: 7 } }, "ctx"),
     true,
   );
   assert.equal(
@@ -3063,6 +3131,35 @@ for (const mode of ["unregistered", "duplicate", "bad-path", "reserved", "extens
   });
 }
 
+test("/leader schedules only the exact private human operator command without confirmation", async t => {
+  const f = createFencedCommandTargetFixture();
+  t.after(() => f.confirmationRuntime.shutdown());
+  const message = Object.assign(f.message, { text: "/leader" });
+  let operator: number | undefined = 7;
+  f.deps.getAllowedUserId = () => operator;
+  f.deps.requestLeadership = (source, ctx) => {
+    assert.equal(source, message);
+    assert.equal(ctx, f.ctx);
+    f.effects.push("scheduled");
+    return true;
+  };
+  const handle = createTelegramCommandHandlerTargetRuntime(f.deps);
+  assert.equal(await handle("leader", message, f.ctx), true);
+  assert.deepEqual(f.effects.splice(0), ["scheduled"]);
+  for (const change of [{ chat: { id: 7, type: "group" } }, { from: { id: 8, is_bot: false } },
+    { from: { id: 7, is_bot: true } }, { message_thread_id: 0 }, { text: "/leader extra" },
+    { guest_bot_caller_user: { id: 7 } }, { guest_query_id: "query" }, { edit_date: 1 }, { caption: "/leader" }]) {
+    const original = { ...message };
+    Object.assign(message, change);
+    await handle("leader", message, f.ctx);
+    Object.assign(message, original);
+    for (const key of Object.keys(change)) if (!(key in original)) Reflect.deleteProperty(message, key);
+  }
+  operator = undefined;
+  await handle("leader", message, f.ctx);
+  assert.deepEqual(f.effects, []);
+});
+
 function createFencedCommandTargetFixture() {
   const confirmation = commandConfirmationFixture(7, 41);
   const message = { chat: { id: 7, type: "private" }, message_id: 11, message_thread_id: 41, from: { id: 7, is_bot: false } };
@@ -3103,7 +3200,6 @@ function createFencedCommandTargetFixture() {
     openThinkingMenu: async () => { effects.push("thinking"); },
     openQueueMenu: async () => { effects.push("queue"); },
     getAllowedUserId: () => 7,
-    persistAllowedUserId: async () => assert.fail("An already paired command cannot pair again"),
     setMyCommands: async () => { effects.push("bot-sync"); },
     sendTextReply: async (chat, reply, _text, options) => {
       assert.deepEqual([chat, reply, options?.target?.threadId], [7, 11, 41]);
@@ -3392,12 +3488,12 @@ for (const mode of ["current", "save-retry", "no-owner", "no-native", "wrong-com
     await withWorkspaceRestoreFixture(async w => {
       w.request.source.updateIds = [100];
       const f = createFencedCommandTargetFixture(), registration = createTelegramBusFollowerRegistrationState();
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1"] });
       registration.setRegistered(true, w.request.binding.target, { slot: "A", generation: "registration", leaderProtocol: protocol });
       const options = { path: `${w.path}.recipient.json`, botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) }, journal = createTelegramUpdateJournalStore(options), key = createTelegramUpdateJournalBindingKey(options);
       let defaults = 0, prepares = 0, getters = 0, appends = 0, removals = 0, menus = 0, applications = 0, available = true, recipientAvailable = true, observingQuery = false;
       let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof f.ctx>>;
-      const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof f.ctx>({ resolveBinding: () => ({ runtimeKey: "status-peer", recoveryKey: key,
+      const lifecycle = historicalLiveLifecycle(f.ctx, { resolveBinding: () => ({ runtimeKey: "status-peer", recoveryKey: key,
         journal: { ...journal, appendBatch(updates) { appends++; return journal.appendBatch(updates); }, removeCompletedExact(...args: Parameters<typeof journal.removeCompletedExact>) {
           removals++; const result = journal.removeCompletedExact(...args); if (mode === "ack-lost" || mode === "ipc-ack-lost") throw new Error("ACK lost"); return result;
         } } }), createWorker(source) {
@@ -3568,6 +3664,735 @@ test("Held control registry refuses incomplete semantic ports before source obse
   assert.deepEqual(f.effects, []);
 });
 
+for (const [name, idle, semantics, delivery] of [
+  ["start", false, [], "menu"],
+  ["abort", false, ["clear-model", "cancel-next", "fold:true", "abort", "update"], "reply"],
+  ["continue", false, ["enqueue"], undefined],
+  ["stop", false, ["clear-model", "cancel-next", "clear-queue", "fold:false", "abort", "update"], "reply"],
+  ["next", false, ["clear-model", "fold:false", "announce-dispatch", "announce-abort", "abort", "update"], undefined],
+  ["next", true, ["clear-model", "announce-dispatch", "dispatch", "update"], undefined],
+] as const) {
+  // The key, target and reattachment fences are shared; exercise those cuts once.
+  const faults = name === "abort" ? ["none", "bind-busy", "semantic-busy", "semantic-busy-replaced", "semantic-busy-entered", "semantic-busy-revoked", "execute-busy", "execute-busy-replaced", "reply-busy", "reply-busy-replaced", "reply-busy-lost", "release-ack", "completion-ack", "completion-refused", "wrong-target", "wrong-key", "wrong-secret", "stale-registration", "still-held"]
+    : name === "continue" ? ["none", "release-ack", "completion-ack", "completion-refused"]
+    : ["none", "release-ack", "completion-ack"];
+  if (!idle) faults.push("coordinator");
+  if (name === "continue") faults.push("coordinator-busy-observation", "coordinator-late-withdrawn", "coordinator-busy-admission", "coordinator-late-superseded", "coordinator-late-stale", "coordinator-late-timeout", "coordinator-late-drift");
+  if (name === "abort") faults.push("coordinator-source", "coordinator-donor-busy", "coordinator-donor-lost", "coordinator-release-ack", "coordinator-apply-read", "coordinator-proof-rebound", "coordinator-proof-release", "coordinator-proof-issue-input", "coordinator-proof-stale", "coordinator-ack-busy", "coordinator-after-ack-busy", "coordinator-replaced", "coordinator-expired", "coordinator-drift", "coordinator-redraw");
+  for (const fault of faults) test(`Held /${name} consumes the selected polling original once (${idle ? "idle/" : ""}${fault})`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), "held-command-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const f = createFencedCommandTargetFixture(), target = { chatId: 7, threadId: 42 };
+    let proofBusy = false, refusedEntries = 0, invalidateProof: (() => void) | undefined;
+    const leaderTransaction: typeof withTelegramRuntimeStateTransaction = (path, operation, options) => {
+      if (proofBusy) {
+        proofBusy = false;
+        invalidateProof?.();
+        refusedEntries++;
+        throw new TelegramFileTransactionBusyError("Telegram State SQLite mutex is busy.");
+      }
+      return withTelegramRuntimeStateTransaction(path, operation, options);
+    };
+    const source = unregisteredForwardingSource<typeof f.ctx>(dir, "old", "manual:owner", () => assert.fail("Unexpected forward"),
+      undefined, leaderTransaction);
+    const update = source.select(100, !fault.startsWith("coordinator"), `/${name}`);
+    let before = source.read(), proof = source.proof(100);
+    const recoveryKey = proof.journalBindingKey;
+    const deliveries: unknown[] = [];
+    f.deps.isIdle = () => idle;
+    f.deps.hasActiveTelegramTurn = () => !idle;
+    f.deps.hasQueuedTelegramItems = () => true;
+    f.deps.setFoldQueuedPromptsIntoHistory = fold => {
+      f.effects.push(`fold:${fold}`);
+      if (fault.startsWith("semantic-busy")) blockEntry = true;
+    };
+    f.deps.cancelNextTransitionAnnouncements = () => { f.effects.push("cancel-next"); };
+    f.deps.requestNextDispatchAnnouncement = () => { f.effects.push("announce-dispatch"); };
+    f.deps.markActiveTurnNextAbortAnnouncement = () => { f.effects.push("announce-abort"); return true; };
+    let ordinary = 0, releases = 0;
+    let blockEntry = false, ackReads = 0;
+    if (fault.startsWith("semantic-busy")) {
+      const abort = f.deps.abortCurrentTurn;
+      f.deps.abortCurrentTurn = () => {
+        withTelegramRuntimeStateTransaction(source.statePath, () => {}, { attempts: 1 });
+        abort();
+      };
+      if (fault === "semantic-busy-revoked") f.deps.getAllowedUserId = () => refusedEntries ? undefined : 7;
+    }
+    const replyGate = Promise.withResolvers<void>(), replyDone = Promise.withResolvers<"settled" | "unconfirmed">();
+    if (fault.startsWith("reply-busy")) {
+      resetTransportReplyDedup();
+      t.after(resetTransportReplyDedup);
+      f.deps.beginCommandEffectWork = () => ({ settle: replyDone.resolve });
+    }
+    const removalAttempts: string[][] = [];
+    let item: Queue.PendingTelegramTurn | undefined;
+    if (name === "continue") {
+      f.deps.enqueueContinueTurn = async () => assert.fail("Ordinary continue admission");
+      f.deps.heldTurn = { async enqueue(message, ctx, kind, admission) {
+        admission.assertCurrent();
+        assert.equal(ctx, f.ctx);
+        assert.equal(kind, "continue");
+        f.effects.push("enqueue");
+        const turn = await Turns.buildTelegramPromptTurnRuntime({ messages: [message], telegramPrefix: "[telegram]", queueOrder: 1,
+          rawText: "continue", files: [], inferImageMimeType: () => undefined, admissionScope: "held-continue", admissionJournalBinding: recoveryKey });
+        admission.assertCurrent();
+        item = { ...turn, queueLane: "control", laneOrder: 1, statusSummary: "continue" };
+        admission.report(item.admissionReceipts ?? []);
+      } };
+    }
+    f.deps.assertExecutionCurrent = assertTelegramUpdateExecutionCurrent;
+    const commands = createTelegramCommandHandlerTargetRuntime(f.deps);
+    let worker!: ReturnType<typeof createTelegramUpdateWorkerRuntime<typeof f.ctx>>;
+    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof f.ctx>({
+      resolveBinding: source.input.resolveBinding,
+      createWorker(journal): typeof worker {
+        if (name === "continue") {
+          const dispose = journal.completeQueuedExact!;
+          journal.completeQueuedExact = (...args) => {
+            removalAttempts.push([...f.effects]);
+            // The pre-release digest cannot spend the now-queued original.
+            if (fault === "completion-refused") return dispose(args[0], [{ ...args[1][0]!, sourceSha256: proof.sourceSha256 }]);
+            const result = dispose(...args);
+            if (fault === "completion-ack") throw new Error("Queue completion ACK lost");
+            return result;
+          };
+        }
+        const remove = journal.removeCompletedExact!;
+        journal.removeCompletedExact = (...args) => {
+          removalAttempts.push([...f.effects]);
+          if (fault === "completion-refused") throw new Error("Removal unavailable");
+          const result = remove(...args);
+          if (fault === "completion-ack") throw new Error("Removal ACK lost");
+          return result;
+        };
+        return worker = createTelegramUpdateAdmissionWorkerRuntime<TelegramJournaledUpdate, typeof f.ctx>({
+          journal, getJournalBindingKey: () => recoveryKey, getQueueOwnerIdentity: source.getOwner,
+          hasAuthority: () => true, isContextCurrent: ctx => ctx === f.ctx,
+          prepareUpdateForExecution(update) {
+            if (fault === "bind-busy") blockEntry = true;
+            return update;
+          },
+          beforeQueueReceiptPublished: (...args) => commands.prepareHeldQueueReceipt(...args),
+          async defaultHandle() { ordinary++; assert.fail("Command escaped into ordinary dispatch"); },
+        });
+      },
+    });
+    await lifecycle.onSessionStart(f.ctx);
+    t.after(() => lifecycle.onSessionShutdown());
+    assert.equal(lifecycle.getJournalBindingKey(), undefined);
+    const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: [
+      TELEGRAM_BUS_CAPABILITY_GUARDED_API_AUTHORITY, TELEGRAM_BUS_CAPABILITY_API_REGISTRATION_AUTHORITY, TELEGRAM_BUS_CAPABILITY_UNIFIED_INPUT,
+      "live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2",
+      "live-thread-rebind-command-set-v1", "selected-menu-delivery-v1", "held-menu-aliases-v1", "live-rebind-pre-dispatch-reader-v2", "live-rebind-pre-dispatch-v1"] });
+    const { statePath, leader, owner } = source;
+    const auth = { executor: { instanceId: owner.instanceId!, leaderEpoch: String(owner.leaderEpoch) },
+      operatorUserId: 7, isCurrent: () => leader.owns() };
+    const storage = { path: statePath, telegramProfile: "default", getNowMs: () => 1000 };
+    let appliedRead = false, verifiedRead = false;
+    const writer = createTelegramTopicTargetStore({ ...storage, consolidated: {
+      captureAuthority: () => auth.isCurrent, publishIfOwned: leader.publishStateSectionIfOwned!, stateTransaction: leaderTransaction,
+    } });
+    const reader = createTelegramTopicTargetStore({ ...storage, canPersist: () => false, consolidated: {
+      captureAuthority: () => undefined, publishIfOwned() { assert.fail("Follower cannot publish Workspace"); },
+      stateTransaction(path, operation, options) {
+        if (blockEntry) {
+          blockEntry = false;
+          refusedEntries++;
+          if (fault === "semantic-busy-entered") withTelegramRuntimeStateTransaction(path, operation, options);
+          if (fault === "semantic-busy-replaced" || fault === "execute-busy-replaced" || fault === "reply-busy-replaced") registration.setRegistered(true, target, { slot: "A", generation: "new", leaderProtocol: protocol });
+          throw new TelegramFileTransactionBusyError("Telegram State SQLite mutex is busy.");
+        }
+        return withTelegramRuntimeStateTransaction(path, operation, options);
+      },
+    } });
+    const restore = { profileName: "default", tokenSha256: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }).tokenSha256, getNowMs: storage.getNowMs };
+    await writer.load();
+    await withWorkspaceRestoreFixture(async w => {
+      writer.upsert(w.request.owner);
+      writer.upsertWorkspaceBinding(w.request.binding);
+      await writer.persist();
+      await writer.load();
+    }, "follower");
+    await reader.load();
+    const workspace = writer.workspaceRestore(restore), intents = reader.workspaceRestore(restore);
+    if (fault === "coordinator-proof-rebound") {
+      const commit = workspace.commitLiveRebind;
+      workspace.commitLiveRebind = async (...args) => {
+        const intent = await commit.apply(workspace, args);
+        if (intent?.phase === "rebound") proofBusy = true;
+        return intent;
+      };
+    } else if (fault.startsWith("coordinator-proof-")) {
+      const advance = workspace.advanceLiveRebind;
+      workspace.advanceLiveRebind = (intent, step, grant) => {
+        const next = advance.call(workspace, intent, step, grant);
+        if (next && (fault === "coordinator-proof-" + step || (step === "issue-input" && fault === "coordinator-proof-stale"))) proofBusy = true;
+        return next;
+      };
+    }
+    if (fault === "coordinator-apply-read") {
+      const list = workspace.listLiveRebindings;
+      workspace.listLiveRebindings = () => {
+        if (appliedRead) {
+          appliedRead = false;
+          // A concurrent State writer must not enter between the intent read and registration rotation.
+          assert.throws(() => withTelegramRuntimeStateTransaction(statePath, () => {}, { attempts: 1 }),
+            TelegramFileTransactionBusyError);
+          verifiedRead = true;
+        }
+        return list.call(workspace);
+      };
+    }
+    const binding = writer.listWorkspaceBindings()[0]!, oldTarget = binding.target, record = writer.list()[0]!;
+    const operationId = "restore", instanceId = record.instanceId, sessionId = binding.sessionId;
+    assert.ok(instanceId && sessionId);
+    const socketPath = getTelegramBusFollowerSocketPath(instanceId, dir);
+    const registry = createTelegramBusFollowerRegistry(), registration = createTelegramBusFollowerRegistrationState();
+    const identity = { ...source.getOwner(), cwd: binding.cwd };
+    let activeSecret: string | undefined;
+    const ledger = createTelegramWorkspaceAdmissionLedger({ path: statePath, stateProfile: "default",
+      profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "default", botToken: "fixture" }),
+      owner: { processId: process.pid, processBirthId: identity.processBirthId }, getProcessLiveness: () => "alive" });
+    const targetOwner = createTelegramBusFollowerLiveRebindTarget<typeof f.ctx>({ instanceId,
+      getContextAuthority: createTelegramBusFollowerTargetContextGetter({ capability: "live-thread-rebind-apply-v1",
+        isContextCurrent: ctx => ctx === f.ctx, getSessionId: () => sessionId, getCwd: () => identity.cwd,
+        getGeneration: () => identity.sessionGeneration, getProfileBindingKey: ledger.getProfileKey, getOperatorUserId: () => 7,
+        getAuthenticatedSecret: () => activeSecret, getLeaderProtocol: registration.getLeaderProtocol,
+        getLeaderState: leader.getState, ownsWorkerEndpoint: lock => leader.owns() && lock.busSocketPath === owner.busSocketPath }),
+      readLiveRebindIntent: id => intents.listLiveRebindings().find(intent => intent.request.operationId === id),
+      topicTargetStore: reader, registrationState: registration, getWorkspaceAdmission: () => ledger });
+    const samples: unknown[] = [];
+    const peer = createTelegramBusFollowerLiveRebindRuntime<typeof f.ctx>({
+      getAdmission: () => lifecycle,
+      observeWork(previous) {
+        samples.push(previous);
+        return { sessionBusy: true, targetWork: false, deliveryPending: false, unknown: false };
+      },
+      getCommandOwner(input, context) {
+        const recipient = targetOwner.prepareLiveCommandRecipient({ operationId: input.operationId,
+          registrationGeneration: input.recipientRegistrationGeneration, sessionId: input.recipientSessionId,
+          sourceUpdateIds: input.updates.map(value => value.update_id), target: input.selectedCommand!.target }, context);
+        assert.ok(recipient);
+        if (fault.startsWith("reply-busy")) return createTelegramFollowerSelectedCommandBinding({
+          name, ctx: context, target, operationId, registrationGeneration: input.recipientRegistrationGeneration, recipient,
+          command: {
+            canPrepareHeldCommand: commands.canPrepareHeldCommand,
+            prepareHeldCommand(command, readiness, ctx, admission, effects) {
+              const send = effects!.sendTextReply!;
+              return commands.prepareHeldCommand(command, readiness, ctx, admission, {
+                async sendTextReply(...args) {
+                  await replyGate.promise;
+                  blockEntry = true;
+                  return send(...args);
+                },
+              });
+            },
+          },
+          async deliver(effect, assertAuthority) {
+            assertAuthority();
+            assert.equal(effect.kind, "send-text");
+            deliveries.push(["reply", target, effect.replyToMessageId]);
+            if (fault === "reply-busy-lost") throw new TelegramApiCommitUnknownError("sendMessage", new Error("lost reply"));
+            return { operationId, registrationGeneration: input.recipientRegistrationGeneration, effect: effect.kind,
+              recipient: { sessionId, sessionGeneration: identity.sessionGeneration, processId: identity.processId,
+                processBirthId: identity.processBirthId, profileKey: record.profileKey, journalBindingKey: recoveryKey, target },
+              messageId: 123 };
+          },
+          recordOwnership() {},
+        });
+        return { ...recipient,
+          prepare(readiness, ctx, admission) {
+            const plan = commands.prepareHeldCommand(name, readiness, ctx, admission, {
+              async showStatus(chatId, anchor, context, threadId, options) {
+                options!.assertAuthority!();
+                deliveries.push(["menu", { chatId, threadId }, anchor, context]);
+              },
+              async sendTextReply(_chatId, anchor, _text, options) {
+                options.assertAuthority();
+                deliveries.push(["reply", options.target, anchor]);
+              },
+            });
+            if (plan && fault.startsWith("execute-busy")) {
+              const execute = plan.execute;
+              plan.execute = () => {
+                blockEntry = true;
+                return execute.call(plan);
+              };
+            }
+            if (plan && fault === "coordinator-after-ack-busy") {
+              const inspect = plan.inspectCompletion;
+              plan.inspectCompletion = () => {
+                const ack = inspect.call(plan);
+                ackReads++;
+                blockEntry = true;
+                return ack;
+              };
+            }
+            return plan;
+          },
+        };
+      },
+      async applyTarget(input, context) {
+        const release = input.liveRebind.release;
+        if (release) releases++;
+        if (release && fault === "wrong-target")
+          input.liveRebind.release = (grant, actual) => release(grant, { ...actual, threadId: 43 });
+        const result = await targetOwner(input, context);
+        if (fault === "coordinator-ack-busy" && input.mode === "inspect" && !release && !input.liveRebind.observeWork)
+          blockEntry = true;
+        if (release && (fault === "release-ack" || fault === "coordinator-release-ack")) throw new Error("Release ACK lost");
+        return result;
+      },
+    });
+    const failures: string[] = [];
+    const silent = Promise.withResolvers<void>();
+    let observationsReceived = 0;
+    const receiver = createTelegramBusForwardedUpdateReceiverRuntime({ socketPath, instanceId,
+      getAuthSecret: () => activeSecret, getRegistrationGeneration: registration.getGeneration,
+      getRecipientBindingKey: () => record.profileKey, getLiveRebindJournalBindingKey: lifecycle.getJournalBindingKey,
+      getSessionId: () => sessionId, getContext: () => f.ctx, getLeaderProtocol: registration.getLeaderProtocol,
+      getLocalProtocol: () => protocol, isLiveRebindSaveEnabled: () => true, isLiveRebindApplyEnabled: () => true,
+      isLiveRebindSettleEnabled: () => true, isLiveRebindCommandSetEnabled: () => true,
+      handleLiveRebindSave: peer.save, handleLiveRebindApply: peer.apply,
+      async handleLiveRebindSettle(envelope, ctx, current) {
+        if (fault === "coordinator-late-timeout" && envelope.mode === "observe-command" && ++observationsReceived === 3)
+          await silent.promise;
+        return peer.settle(envelope, ctx, current);
+      },
+      recordRuntimeEvent(_domain, error) { failures.push(String(error)); },
+      durableAdmission: { async admit() { assert.fail("Ordinary forwarding"); } } });
+    const server = createTelegramBusLocalServer({ socketPath: owner.busSocketPath!,
+      handleEnvelope: createTelegramBusLeaderEnvelopeHandler({ followerRegistry: registry, protocolIdentity: protocol,
+        authSecret: owner.busSecret, async provisionFollowerTarget(candidate) {
+          assert.equal(candidate.profileKey, record.profileKey);
+          assert.equal(candidate.sessionId, binding.sessionId);
+          assert.equal(source.input.resolveBinding(), undefined);
+          return { ...oldTarget, slot: binding.slot };
+        } }) });
+    let request = 0, secret = owner.busSecret;
+    const client = createTelegramBusFollowerRegistrationRuntime({
+      instanceId, registrationState: registration, protocolIdentity: protocol, followerBusSocketPath: socketPath,
+      getSessionId: () => binding.sessionId, getSessionGeneration: () => identity.sessionGeneration,
+      getProcessBirthId: () => identity.processBirthId, getProfileKey: () => record.profileKey,
+      createRequestId: () => `client-${++request}`,
+      setActiveAuthSecret(value) { activeSecret = value; }, startReceiving: () => receiver.start(),
+      captureInputPreparation: (endpoint, auth, key) =>
+        captureTelegramInputPreparation(leader.getState, endpoint, auth, key, source.input.prepare),
+      onRegistered: () => lifecycle.onTransportChanged(f.ctx),
+    });
+    t.after(async () => { silent.resolve(); client.stop(); await receiver.stop(); await server.stop(); });
+    await server.start();
+    assert.ok(await client.registerWithLeader({ cwd: identity.cwd }, owner));
+    await worker.waitForDrain();
+    const prior = registry.get(instanceId)!;
+    const generation = registration.getGeneration();
+    assert.ok(generation);
+    assert.equal(prior.registrationGeneration, generation);
+    assert.deepEqual(registration.getTarget(), oldTarget);
+    assert.equal(lifecycle.getJournalBindingKey(), recoveryKey);
+    const capture = registration.capturePublicationRegistration;
+    assert.ok(capture);
+    const oldPublication = capture()!;
+    assert.ok(oldPublication.isCurrent());
+    assert.equal(oldPublication.apiIncarnation, prior.registrationIncarnation);
+    const control = createTelegramBusLiveRebindController({ getFollower: registry.get, localProtocolIdentity: protocol,
+      getAuthSecret: () => secret, createRequestId: () => String(++request) });
+    if (fault.startsWith("coordinator")) {
+      const operations = createTelegramWorkspaceOperationRuntime({ getWorkspaceAdmission: () => ledger });
+      let buttons: string[] = [];
+      const api = async <T>(method: string, body: Record<string, unknown>, options?: TelegramApiCallOptions) => {
+        options?.assertAuthority?.();
+        if (method === "createForumTopic") return { message_thread_id: target.threadId } as T;
+        if (method === "forwardMessage") {
+          assert.equal(body.message_id, update.message.message_id);
+          return { message_id: 7 } as T;
+        }
+        assert.ok(method === "sendMessage" || method === "editMessageText");
+        const markup = body.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+        buttons = markup.inline_keyboard.flat().map(button => button.callback_data);
+        return { chat: { id: 7, type: "private" }, message_id: 8, message_thread_id: target.threadId, reply_markup: markup } as T;
+      };
+      const policy = createTelegramWorkerRestorePolicy(true, protocol, registry);
+      const production = createTelegramWorkerRestorePolicy(true, getTelegramTransportWorkerProtocol(), registry);
+      assert.equal(production.offer(name), undefined);
+      assert.equal(policy.offer("help"), undefined);
+      assert.equal(policy.offer(name), name);
+      const publication = await operations.run({ operationId: "publish", operationKind: "workspace.temporary-thread",
+        scopes: [{ kind: "profile" }] }, () => publishTelegramAllInputChooser({
+        kind: name, restoreCommand: policy.offer(name), store: workspace, authority: auth, phase: async run => run(auth),
+        group: { journalBindingKey: recoveryKey, updateIds: [100] }, records: [record], messageId: update.message.message_id,
+        sourceSha256: proof.sourceSha256, callApi: api, record: (_domain, error) => assert.fail(String(error)),
+      }));
+      assert.ok(publication && publication.copyId === 7);
+      const { chooser, choices } = publication;
+      const publishedSource = proof;
+      const select = source.armChoice(100, chooser, publication.publishedAtMs);
+      const root = buttons;
+      const navigate = async (restore: boolean) => {
+        const menu = choices.parse(root.find(data => data.startsWith(restore ? "rerouterestore:" : "reroutemenu:"))!)?.menu;
+        assert.ok(menu && menu.restore === restore);
+        const view = choices.prepare(menu, [record], registry, () => undefined);
+        await editTelegramAllInputChooser(api, chooser, view, { assertAuthority() { assert.ok(auth.isCurrent()); } });
+        const data = buttons.find(value => value.startsWith(restore ? "reroutenew:" : "reroute:"));
+        assert.ok(data);
+        assert.equal(choices.parse(data)?.incarnation, undefined);
+        view.acknowledge();
+        assert.equal(choices.parse(data)?.incarnation, prior.registrationIncarnation);
+        return data;
+      };
+      const superseded = await navigate(true);
+      const waiting = source.read().entries[0]!;
+      const pending = policy.prepare(waiting, 7, publication, superseded, prior);
+      assert.ok(pending);
+      assert.ok(pending.current());
+      const reroute = await navigate(false);
+      const forged = reroute.replace("reroute:", "reroutenew:");
+      assert.equal(choices.parse(forged)?.incarnation, undefined);
+      const pollingCallback = await navigate(true);
+      const tap = choices.parse(pollingCallback);
+      assert.ok(tap?.choice?.useNewSlot && tap.choice.threadId === oldTarget.threadId && tap.incarnation);
+      assert.ok(choices.matchesCommandRestore(pollingCallback, name, tap.choice.threadId, tap.incarnation));
+      assert.equal(choices.matchesCommandRestore(pollingCallback, name, tap.choice.threadId, "stale"), false);
+      assert.equal(choices.matchesCommandRestore(pollingCallback, name === "stop" ? "abort" : "stop", tap.choice.threadId, tap.incarnation), false);
+      assert.throws(() => select(pending.current), /routing input lifetime authority ended/);
+      assert.equal(waiting.routingInput?.phase, "waiting");
+      assert.deepEqual(waiting.routingInput.chooser, chooser);
+      assert.equal(createTelegramUpdateJournalEntryDigest({ ...waiting, routingInput: undefined }).sourceSha256, publishedSource.sourceSha256);
+      const invalid = [undefined, superseded, reroute, forged, pollingCallback.replace("reroutenew:", "reroute:")];
+      for (const data of invalid) assert.equal(policy.prepare(waiting, 7, publication, data, prior), undefined);
+      assert.equal(production.prepare(waiting, 7, publication, pollingCallback, prior), undefined);
+      assert.equal(policy.prepare(waiting, 7, { ...publication, copyId: 99 }, pollingCallback, prior), undefined);
+      assert.equal(policy.prepare(waiting, 7, publication, pollingCallback, { ...prior, registrationIncarnation: "stale" }), undefined);
+      assert.deepEqual(source.read().entries, [waiting]);
+      const restorePlan = policy.prepare(waiting, 7, publication, pollingCallback, prior);
+      assert.ok(restorePlan?.choice.kind === "follower" && restorePlan.current());
+      assert.equal(restorePlan.choice.command.name, name);
+      assert.ok(select(restorePlan.current)?.issued);
+      before = source.read();
+      proof = source.proof(100);
+      const entry = before.entries[0]!;
+      const held: TelegramPollingRebindChooser = { ...publication, selected: tap.choice.threadId, sources: [publishedSource] };
+      const slot = { expiresAtMs: entry.routingInput!.expiresAtMs, view: held };
+      const pollingChoosers = new Map([[chooser.messageId, slot]]);
+      if (fault === "coordinator-proof-stale") invalidateProof = () => { slot.expiresAtMs = 0; };
+      let settlements = 0, available = false, donorCurrent = true, donorEntries = 0;
+      const deferredDonor = fault.startsWith("coordinator-donor-");
+      const message = bindTelegramPollingRebindPrompt({
+        entry, sourceUpdateIds: [entry.updateId], message: entry.update.message as TelegramRoutedMessage, journalBindingKey: recoveryKey,
+        execution: { generation: 1, signal: t.signal, updateId: entry.updateId, isCurrent: () => donorCurrent && auth.isCurrent(),
+          assertCurrent() { assert.ok(donorCurrent && auth.isCurrent()); } },
+        read: () => source.read().entries[0],
+        settle(current, authorize) {
+          settlements++;
+          if (!deferredDonor) return leader.withOwnedTransport(() => authorize() && current()) === true;
+          proofBusy = true;
+          if (fault === "coordinator-donor-lost") invalidateProof = () => { donorCurrent = false; };
+          let confirmed = false;
+          const wait = runTelegramRuntimeStatePhase(leaderTransaction, statePath, () => {
+            donorEntries++;
+            confirmed = authorize() && current();
+          }, current);
+          assert.ok(wait);
+          return wait.then(() => confirmed);
+        },
+      });
+      const calls: string[] = [];
+      let late = false;
+      const runtime = createTelegramLiveRebindRuntime<undefined, TelegramRoutedMessage>({
+        configStore: { getAllowedUserId: () => 7 }, threadStore: writer, getWorkspaceRestoreStore: () => workspace,
+        getAdmissionScope: ledger.getProfileKey, getAdmissionJournalBinding: () => recoveryKey,
+        getCurrentInstanceId: () => owner.instanceId, getSessionGeneration: () => 1,
+        getCurrentLeaderEpoch: leader.getOwnedLeaderEpoch, hasWorkspaceLiveRebindAuthority: auth.isCurrent,
+        isContextActive: auth.isCurrent, canUsePreDispatchRebind: policy.canRestore,
+        enterState: (commit, current) => runTelegramRuntimeStatePhase(leaderTransaction, statePath, commit, current),
+        runWorkspaceOperation: (input, run) => operations.run(input, async () => {
+          if (input.operationKind === "workspace.live-rebind-command-ack" &&
+              (fault === "coordinator-busy-admission" || fault === "coordinator-late-superseded")) {
+            proofBusy = true;
+            if (fault === "coordinator-late-superseded") invalidateProof = () => pollingChoosers.clear();
+          }
+          return run();
+        }),
+        liveRebindCleanupSchedule: { delaysMs: [1], intervalMs: 1000, windowMs: 5000 },
+        async callApi<T>(method: string) { calls.push(method); return true as T; },
+        recordRuntimeEvent(_domain, error) { failures.push(String(error)); },
+        workspaceRestoreRecipient: {
+          getSessionId: () => "host", getCwd: () => owner.cwd, getLeaderIdentity: () => undefined,
+          followerRegistry: registry, liveFollower: {
+            getJournalBindingKey: () => recoveryKey,
+            isSelectedCommandAvailable: (client, command) => available && policy.isSelectedCommandAvailable(client, command),
+            async run(action) {
+              calls.push("mode" in action ? action.mode : "save");
+              if (late) {
+                assert.ok("mode" in action && action.mode === "observe-command");
+                assert.equal(ledger.read().leases.length, 0);
+              }
+              if ("mode" in action && action.mode === "observe-held") {
+                assert.deepEqual(held.commandReference, { operationId: action.operationId, preparedSource: proof,
+                  selectedCommand: { name, target } });
+                assert.deepEqual(action.preparedSource, proof);
+                assert.deepEqual(action.selectedCommand, held.commandReference.selectedCommand);
+              }
+              const result = await control(action);
+              if (fault === "coordinator-apply-read" && result?.status === "applied") appliedRead = true;
+              if (late && fault === "coordinator-late-drift" && result?.status === "command-observed" && result.command === "completed")
+                held.commandReference!.preparedSource.updateId++;
+              if ("mode" in action && action.mode === "observe-held") {
+                if (fault === "coordinator-redraw") await navigate(true);
+                if (fault === "coordinator-replaced") pollingChoosers.set(chooser.messageId, { ...slot, view: { ...held } });
+                if (fault === "coordinator-expired") slot.expiresAtMs = 0;
+                if (fault === "coordinator-drift") held.commandReference!.preparedSource.updateId++;
+              }
+              if (fault === "coordinator-source" && result?.status === "saved" && result.preparedSource)
+                return { ...result, preparedSource: { ...result.preparedSource, sourceSha256: "f".repeat(64) } };
+              return result;
+            },
+          },
+        },
+      }, { pollingChoosers, restoreSettlementTasks: new Set() });
+      const messages = [message];
+      const choice = restorePlan.choice;
+      assert.deepEqual(choice, runtime.chooseLiveRebind({ messages, dispatchKind: "command" }, record));
+      const selection = { record, messages, choice, pollingChooser: held, pollingCallback, isCurrent: auth.isCurrent };
+      assert.equal(await runtime.prepareLiveSelection(selection, target, undefined), undefined);
+      available = true;
+      for (const data of invalid)
+        assert.equal(await runtime.prepareLiveSelection({ ...selection, pollingCallback: data }, target, undefined), undefined);
+      pollingChoosers.set(chooser.messageId, { ...slot, expiresAtMs: 0 });
+      assert.equal(await runtime.prepareLiveSelection(selection, target, undefined), undefined);
+      pollingChoosers.set(chooser.messageId, slot);
+      const coordinator = await runtime.prepareLiveSelection(selection, target, undefined);
+      assert.ok(coordinator);
+      assert.equal(held.commandReference, undefined);
+      assert.deepEqual([source.read(), calls, f.effects, deliveries], [before, [], [], []]);
+      const first = await operations.run({ operationId: "choice", operationKind: "workspace.temporary-thread",
+        scopes: [{ kind: "profile" }] }, () => coordinator.advance());
+      if (fault === "coordinator-source") {
+        assert.equal(await coordinator.observeLateCommand(), false);
+        assert.equal(first, "unknown");
+        assert.deepEqual(calls, ["save"]);
+        assert.deepEqual([workspace.listLiveRebindings(), source.read(), f.effects], [[], before, []]);
+        return;
+      }
+      await worker.waitForDrain();
+      const intent = () => workspace.listLiveRebindings().find(value => value.request.operationId === coordinator.operationId);
+      if (fault === "coordinator-proof-stale") {
+        assert.equal(first, "unknown");
+        assert.equal(await coordinator.observeLateCommand(), false);
+        assert.deepEqual(calls, ["save", "apply", "editForumTopic", "observe-held"]);
+        assert.deepEqual([refusedEntries, intent()?.inputRelease, ordinary, releases, settlements, source.read(), f.effects],
+          [1, "issued", 0, 0, 0, before, []]);
+        return;
+      }
+      if (["coordinator-replaced", "coordinator-expired", "coordinator-drift", "coordinator-redraw"].includes(fault)) {
+        assert.equal(first, "unknown");
+        assert.equal(await coordinator.advance(), "protected");
+        assert.deepEqual(calls, ["save", "apply", "editForumTopic", "observe-held"]);
+        assert.deepEqual(samples, [oldTarget]);
+        assert.deepEqual([intent()?.inputRelease, ordinary, releases, settlements, source.read(), f.effects],
+          ["held", 0, 0, 0, before, []]);
+        return;
+      }
+      const donorLost = fault === "coordinator-donor-lost";
+      if (deferredDonor) assert.deepEqual([refusedEntries, donorEntries], [1, donorLost ? 0 : 1]);
+      if (donorLost) {
+        assert.equal(first, "unknown");
+        // Make the port available again so a stale guard cannot mask a replay.
+        donorCurrent = true;
+      } else if (name === "continue") {
+        assert.equal(first, "unknown", failures.join("; "));
+        assert.equal(intent()?.inputRelease, "issued");
+        assert.equal(settlements, 0);
+        assert.ok(item && item.queueLane === "control");
+      } else if (fault === "coordinator-release-ack") {
+        assert.equal(first, "unknown");
+        assert.equal(settlements, 0);
+        assert.match(failures.join("; "), /Release ACK lost/);
+      } else assert.equal(first, "released", failures.join("; "));
+      if (!donorLost && first === "unknown") {
+        late = true;
+        const started = performance.now();
+        const observation = coordinator.observeLateCommand();
+        assert.equal(await coordinator.observeLateCommand(), false);
+        await operations.run({ operationId: "unrelated", operationKind: "workspace.temporary-thread",
+          scopes: [{ kind: "profile" }] }, async () => { assert.equal(intent()?.inputRelease, "issued"); });
+        if (fault === "coordinator-late-stale") pollingChoosers.clear();
+        if (item && fault !== "coordinator-late-timeout" && fault !== "coordinator-late-stale")
+          assert.ok(createTelegramQueueAdmissionSettlementRuntime(worker).onPromptHandedOff(item, f.ctx));
+        if (fault === "coordinator-busy-observation" || fault === "coordinator-late-withdrawn") {
+          proofBusy = true;
+          if (fault === "coordinator-late-withdrawn") invalidateProof = () => pollingChoosers.clear();
+        }
+        if (fault.startsWith("coordinator-late-")) {
+          assert.equal(await observation, false);
+          const withdrawn = fault === "coordinator-late-withdrawn";
+          if (withdrawn || fault === "coordinator-late-superseded") assert.equal(refusedEntries, 1);
+          assert.equal(await coordinator.observeLateCommand(), false);
+          const observations = calls.filter(call => call === "observe-command").length;
+          if (fault === "coordinator-late-timeout") {
+            assert.equal(observationsReceived, 3);
+            assert.ok(performance.now() - started < 10_000, "Silent observation must not start a fresh eight-second RPC window");
+            assert.match(failures.join("; "), /Timed out waiting for Telegram bus response/);
+          }
+          else assert.equal(observations, withdrawn || fault === "coordinator-late-stale" ? 1 : 2);
+          assert.deepEqual([releases, settlements, intent()?.inputRelease, f.effects], [1, 0, "issued", semantics]);
+          if (withdrawn || fault === "coordinator-late-drift" || fault === "coordinator-late-superseded") assert.deepEqual(source.read().entries, []);
+          else assert.equal(source.read().entries[0]?.state, "queued");
+          return;
+        }
+        assert.ok(await observation, failures.join("; "));
+        if (fault === "coordinator-busy-admission" || fault === "coordinator-busy-observation") assert.equal(refusedEntries, 1);
+      }
+      assert.equal(await coordinator.observeLateCommand(), false);
+      assert.equal(await coordinator.advance(), donorLost ? "unknown" : "released", failures.join("; "));
+      if (fault === "coordinator-apply-read") assert.equal(verifiedRead, true);
+      if (fault === "coordinator-ack-busy" || fault.startsWith("coordinator-proof-")) assert.equal(refusedEntries, 1);
+      if (fault === "coordinator-after-ack-busy") assert.deepEqual([ackReads, refusedEntries], [1, 1]);
+      assert.equal(intent()?.inputRelease, "accepted");
+      assert.deepEqual(coordinator.selectedCommandReference()?.preparedSource, proof);
+      assert.deepEqual(calls, ["save", "apply", "editForumTopic", "observe-held", "release", "observe-command",
+        ...(name === "continue" ? ["observe-command"] : [])]);
+      assert.deepEqual(samples, [oldTarget]);
+      assert.deepEqual([ordinary, releases, settlements, removalAttempts, f.effects], [0, 1, 1, [semantics], semantics]);
+      assert.deepEqual(source.read().entries, []);
+      assert.deepEqual(registry.get(instanceId)?.target, target);
+      assert.deepEqual(registration.getTarget(), target);
+      return;
+    }
+    const fields = { operationId, instanceId, sessionId, recipientBindingKey: recoveryKey,
+      selectedCommand: { name, target }, isCurrent: auth.isCurrent };
+    const saved = await control({ ...fields, updates: [update] });
+    assert.ok(saved?.status === "saved", failures.join("; "));
+    assert.deepEqual(saved.preparedSource, proof);
+    const intent = await workspace.commitLiveRebind({ operationId, owner: record, binding, target,
+      source: { journalBindingKey: fault === "wrong-key" ? "other" : recoveryKey, updateIds: [100] } },
+      { kind: "follower", instanceId, sessionId, generation }, auth, { holdInput: true });
+    assert.ok(intent);
+    const carrier = { ...fields, sourceUpdateIds: [100], preparedSource: saved.preparedSource, target, oldTarget, slot: "A" };
+    assert.equal((await control({ ...carrier, mode: "apply" }))?.status, "applied", failures.join("; "));
+    assert.deepEqual(registration.getTarget(), target);
+    assert.equal(oldPublication.isCurrent(), false);
+    assert.equal(capture()?.apiIncarnation, undefined);
+    const settle = () => control({ ...carrier, mode: "release" });
+    assert.equal(await settle(), undefined, "Old registry target cannot release the polling original");
+    assert.equal(releases, 0);
+    worker.signal(); await worker.waitForDrain();
+    assert.deepEqual(source.read(), before);
+    assert.deepEqual([f.effects, deliveries], [[], []]);
+    const rebound = registry.register({ ...prior, target }, prior.lastHeartbeatMs);
+    const released = workspace.advanceLiveRebind(intent, "release", auth);
+    assert.ok(released);
+    if (fault !== "still-held") assert.ok(workspace.advanceLiveRebind(released, "issue-input", auth));
+    if (fault === "wrong-secret") secret = "unrelated";
+    if (fault === "stale-registration") registration.setRegistered(true, target, { slot: "A", generation: "new", leaderProtocol: protocol });
+    const result = await settle();
+    if (["wrong-key", "wrong-target", "wrong-secret", "stale-registration", "still-held"].includes(fault)) {
+      assert.equal(result?.status, fault === "wrong-target" ? "protected" : undefined);
+      if (fault === "wrong-key") assert.match(failures.join("; "), /source changed/);
+      if (fault === "still-held") assert.match(failures.join("; "), /no canonical released/);
+      assert.equal(releases, fault === "wrong-secret" || fault === "stale-registration" ? 0 : 1);
+      await worker.waitForDrain();
+      assert.deepEqual(source.read(), before);
+      assert.deepEqual([ordinary, removalAttempts, f.effects, deliveries], [0, [], [], []]);
+      return;
+    }
+    if (fault === "release-ack") {
+      assert.equal(result, undefined);
+      assert.match(failures.join("; "), /Release ACK lost/);
+    } else assert.equal(result?.status, "released", failures.join("; "));
+    assert.ok(rebound.registrationIncarnation);
+    await worker.waitForDrain();
+    if (fault === "execute-busy-replaced" || fault.startsWith("semantic-busy-")) {
+      if (fault.endsWith("-replaced")) assert.equal(capture()?.apiIncarnation, undefined);
+      assert.equal(refusedEntries, 1);
+      const retained = source.read();
+      assert.equal(retained.entries[0]?.inputClaim?.phase, "running");
+      assert.deepEqual(retained.entries[0]?.update, update);
+      worker.signal(); await worker.waitForDrain();
+      const prefix = fault === "execute-busy-replaced" ? [] : ["clear-model", "cancel-next", "fold:true"];
+      assert.deepEqual([ordinary, releases, removalAttempts, f.effects, deliveries], [0, 1, [], prefix, []]);
+      assert.deepEqual(source.read(), retained);
+      return;
+    }
+    assert.equal(capture()?.apiIncarnation, rebound.registrationIncarnation);
+    assert.equal((await settle())?.status, "released");
+    worker.signal(); await worker.waitForDrain();
+    const observe = async () => {
+      const observed = await control({ ...carrier, mode: "observe-command" });
+      assert.ok(observed?.status === "command-observed", failures.join("; "));
+      return observed;
+    };
+    if (name === "continue") {
+      assert.ok(item);
+      assert.deepEqual([item.target, item.queueLane, item.replyToMessageId], [target, "control", 0]);
+      const receipt = item.admissionReceipts![0]!;
+      const queued = source.read(), row = queued.entries[0]!;
+      assert.deepEqual([row.state, row.update, row.queueReceiptId, row.queueKind, row.queueOwner],
+        ["queued", update, receipt.receiptId, "prompt", lifecycle.getQueueReceiptOwner(receipt)]);
+      assert.deepEqual(receipt.sourceUpdateIds, [100]);
+      assert.equal(receipt.journalBindingKey, recoveryKey);
+      const pending = await observe();
+      assert.equal(pending.sourceAck, undefined);
+      assert.deepEqual(removalAttempts, []);
+      const settlement = createTelegramQueueAdmissionSettlementRuntime(worker);
+      assert.ok(settlement.isItemReady(item));
+      const confirmed = fault !== "completion-ack" && fault !== "completion-refused";
+      assert.equal(settlement.onPromptHandedOff(item, f.ctx), confirmed);
+      if (!confirmed) {
+        const uncertain = await observe();
+        assert.equal(uncertain.sourceAck, undefined);
+      }
+      if (fault === "completion-refused") {
+        assert.equal(settlement.onPromptHandedOff(item, f.ctx), false);
+        assert.deepEqual(source.read(), queued);
+        assert.deepEqual([ordinary, releases, removalAttempts, f.effects], [0, 1, [semantics], semantics]);
+        return;
+      }
+      const markers = source.read().sourceCompletions!;
+      assert.equal(markers.length, 1);
+      assert.equal(settlement.isItemReady(item), false, "Lost ACK cannot restore execution readiness");
+      assert.equal(markers[0]!.sourceSha256, createTelegramUpdateJournalEntryDigest(row).sourceSha256);
+      if (!confirmed) assert.equal(settlement.onPromptHandedOff(item, f.ctx), true);
+    }
+    if (fault === "bind-busy" || fault === "execute-busy" || fault === "semantic-busy") assert.equal(refusedEntries, 1);
+    const observed = await observe();
+    assert.equal(observed.command, "completed");
+    assert.deepEqual(observed.sourceAck, (name !== "continue" && fault === "completion-ack") || fault === "completion-refused" ? undefined : proof);
+    assert.deepEqual([ordinary, releases], [0, 1]);
+    assert.deepEqual(removalAttempts, [semantics], "Only completed command semantics may spend the original");
+    assert.deepEqual(f.effects, semantics);
+    const anchor = update.message.message_id;
+    if (fault.startsWith("reply-busy")) {
+      assert.deepEqual(source.read().entries, []);
+      assert.equal(deliveries.length, 0);
+      assert.ok(workspace.advanceLiveRebind(workspace.listLiveRebindings()[0]!, "accept-input", auth));
+      replyGate.resolve();
+      assert.equal(await replyDone.promise, fault === "reply-busy-lost" ? "unconfirmed" : "settled");
+      assert.equal(refusedEntries, 1);
+      assert.deepEqual(f.effects, semantics);
+      assert.deepEqual(source.read().entries, []);
+      assert.equal(f.diagnostics.length, fault === "reply-busy" ? 0 : 1);
+      if (fault === "reply-busy-replaced") {
+        assert.deepEqual(deliveries, []);
+        return;
+      }
+    }
+    assert.deepEqual(deliveries, delivery === "menu" ? [["menu", target, anchor, f.ctx]] : delivery ? [["reply", target, anchor]] : []);
+    assert.equal(source.read().acceptedThroughUpdateId, 100);
+    if (fault === "completion-refused") {
+      const retained = source.read();
+      assert.equal(retained.entries[0]?.inputClaim?.phase, "running");
+      assert.deepEqual(retained.entries[0]?.update, update);
+      await lifecycle.onSessionShutdown();
+      await lifecycle.onSessionStart(f.ctx);
+      await worker.waitForDrain();
+      assert.deepEqual(source.read(), retained);
+      assert.deepEqual([ordinary, removalAttempts.length], [0, 1]);
+    } else assert.deepEqual(source.read().entries, []);
+  });
+}
+
 for (const name of ["start", "help", "abort"] as const) for (const fault of ["current", "completion-refused", "effect-lost"] as const) {
   test(`Held command registry preserves native completion ordering and detached effects (${name}, ${fault})`, async () => {
     const f = createFencedCommandTargetFixture(), dir = mkdtempSync(join(tmpdir(), "pi-held-command-registry-"));
@@ -3614,7 +4439,7 @@ for (const name of ["start", "help", "abort"] as const) for (const fault of ["cu
   });
 }
 
-for (const mode of ["current", "snapshot-copy", "target-copy", "callback-copy", "before-bind", "source-loss", "recipient-loss", "operator-loss", "changed", "cold", "report-lost", "ack-lost", "other-command", "caption", "album", "control", "bot", "foreign", "group", "no-guard", "report-owner", "inspect-owner", "readiness-owner", "mixed", "bad-target", "native-consumption", "scoped-menu", "scoped-menu-owner", "scoped-menu-missing", "scoped-menu-null"] as const) {
+for (const mode of ["current", "snapshot-copy", "target-copy", "callback-copy", "before-bind", "source-loss", "recipient-loss", "operator-loss", "changed", "cold", "report-lost", "ack-lost", "other-command", "caption", "album", "control", "bot", "foreign", "group", "no-guard", "report-owner", "inspect-owner", "readiness-owner", "mixed", "bad-target", "native-consumption", "scoped-menu", "scoped-menu-wait", "scoped-menu-replaced", "scoped-menu-unobserved", "scoped-menu-owner", "scoped-menu-missing", "scoped-menu-null"] as const) {
   test(`Held status command captures a pre-binding plan without dispatch/replay (${mode})`, async () => {
     const f = createFencedCommandTargetFixture(), dir = mkdtempSync(join(tmpdir(), "pi-held-status-plan-"));
     const options = { path: join(dir, "journal.json"), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) }, journal = createTelegramUpdateJournalStore(options);
@@ -3654,7 +4479,19 @@ for (const mode of ["current", "snapshot-copy", "target-copy", "callback-copy", 
     if (mode === "no-guard") Reflect.deleteProperty(guards, "assertRecipientCurrent");
     const before = readFileSync(options.path, "utf8");
     const owner = createTelegramCommandHandlerTargetRuntime(f.deps);
-    const menu = { showStatus: f.deps.showStatus };
+    const bounded = ["scoped-menu-wait", "scoped-menu-replaced", "scoped-menu-unobserved"].includes(mode);
+    let observations = 0;
+    const menu = { showStatus: f.deps.showStatus, ...(bounded && {
+      async observeStatusRecipient(current: () => boolean, observe?: () => void) {
+        observations++;
+        if (!observe) return;
+        assert.equal(semantic, 0);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(current());
+        if (mode === "scoped-menu-replaced") recipientCurrent = false;
+        if (mode !== "scoped-menu-unobserved") observe();
+      },
+    }) };
     if (mode.startsWith("scoped-menu")) f.deps.showStatus = async () => { assert.fail("Scoped menu must not use ordinary Root dispatch"); };
     const scopedMenu = mode === "scoped-menu-null" ? null as unknown as typeof menu : mode === "scoped-menu-missing" ? {} as typeof menu : mode.startsWith("scoped-menu") ? menu : undefined;
     const plan = readiness && owner.prepareHeldCommand("start", readiness, f.ctx, guards, scopedMenu);
@@ -3693,7 +4530,9 @@ for (const mode of ["current", "snapshot-copy", "target-copy", "callback-copy", 
       const rejected = ["source-loss", "recipient-loss", "operator-loss", "changed", "report-lost", "report-owner", "inspect-owner", "readiness-owner", "scoped-menu-owner"].includes(mode);
       if (rejected) await assert.rejects(plan.execute()); else { assert.equal(await plan.execute(), true); reports++; }
       await new Promise(resolve => setImmediate(resolve)); await worker.waitForDrain(); await new Promise(resolve => setImmediate(resolve));
-      assert.equal(semantic, rejected ? 0 : 1); assert.equal(removes, rejected && mode !== "report-lost" ? 0 : 1);
+      const blocked = bounded && mode !== "scoped-menu-wait";
+      if (bounded) assert.equal(observations, blocked ? 1 : 2);
+      assert.equal(semantic, rejected || blocked ? 0 : 1); assert.equal(removes, rejected && mode !== "report-lost" ? 0 : 1);
       assert.deepEqual(plan.inspectCompletion(), rejected && mode !== "report-lost" || mode === "ack-lost" ? undefined : readiness!.snapshot.source);
       if (!rejected || mode === "report-lost") assert.equal(await plan.execute(), false);
       assert.equal(reports, rejected && mode !== "report-lost" ? 0 : 1);
@@ -3733,7 +4572,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
       };
       if (!heldMode) await releaseBinding();
       let initial = readFileSync(workspace.path, "utf8");
-      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: rootMode ? ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v1", "live-thread-rebind-command-set-v1", TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, "held-menu-aliases-v1"] : [TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] });
+      const protocol = createTelegramBusProtocolIdentity({ runtimeBuild: "fixture", capabilities: rootMode ? ["live-thread-rebind-save-v1", "live-thread-rebind-apply-v1", "live-thread-rebind-settle-v2", "live-thread-rebind-command-set-v1", TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY, "held-menu-aliases-v1"] : [TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY] });
       const registry = createTelegramBusFollowerRegistry();
       const registration = registry.register({ instanceId: "old", registrationGeneration: "registration", sessionId: "session", sessionGeneration: 1, pid: process.pid, processBirthId: `${process.pid}:follower`,
         profileKey: workspace.request.owner.profileKey, cwd: "/repo", slot: "A", target: workspace.request.target, protocol, connectedAtMs: Date.now() });
@@ -3822,10 +4661,7 @@ for (const scenario of ["current", "render-loss", "response-local", "response-le
           if (rootPlan) { const execute = rootPlan.execute; rootPlan.execute = async () => { completed++; return execute(); }; }
           return rootPlan;
         } };
-        const rootAdmission = { prepareLiveInput: worker.prepareLiveInput!, getJournalBindingKey: () => binding,
-          async appendLiveInput(updates: Parameters<typeof journal.appendBatch>[0], current: () => boolean) {
-            journal.appendBatch(updates, undefined, current);
-          } };
+        const rootAdmission = { prepareLiveInput: historicalSelection(worker, journal), getJournalBindingKey: () => binding };
         const peer = rootMode ? createTelegramBusFollowerLiveRebindRuntime({ getAdmission: () => rootAdmission, applyTarget: targetOwner!,
           getCommandOwner(input, ctx) {
             rootGetters++;
@@ -4609,11 +5445,12 @@ for (const mode of ["current", "failed-result", "source-entry", "recipient-entry
     f.deps.renameCurrentThread = async (target, name, options) => { assert.equal(name, "T"); return effect(target, options); };
     f.deps.sendTextReply = async (chat, anchor, text, options) => {
       assert.deepEqual([chat, anchor, options?.target?.threadId], [7, 11, 41]);
-      assert.equal(options?.assertAuthority, assertRecipientCurrent);
+      assert.equal(options?.assertAuthority, undefined);
+      assert.equal(options?.assertLocalAuthority, assertRecipientCurrent);
       assert.equal(options?.parseMode, "HTML");
       assert.equal(text, mode === "failed-result" ? "<b>⚠️ Not saved</b>" : "<b>✅ Thread display name saved as <i>Confirmed</i>.</b>");
       assert.equal(reports, 1); sends++;
-      await reply.promise; options?.assertAuthority?.();
+      await reply.promise; options.assertLocalAuthority();
     };
     const admission = {
       assertSourceCurrent() { if (!source) throw new Error("Source revoked"); }, assertRecipientCurrent,
@@ -4659,7 +5496,11 @@ for (const mode of ["invalid", "validation-loss", "format-loss"] as const) {
       options?.assertAuthority?.(); mutations++;
       return { ok: true, get threadName() { if (mode === "format-loss") source = false; return "Confirmed"; } };
     };
-    f.deps.sendTextReply = async (_chat, _anchor, text, options) => { sends++; assert.match(text, /Printable ASCII/); assert.equal(typeof options?.assertAuthority, "function"); };
+    f.deps.sendTextReply = async (_chat, _anchor, text, options) => {
+      sends++; assert.match(text, /Printable ASCII/);
+      assert.equal(options?.assertAuthority, undefined);
+      assert.equal(typeof options?.assertLocalAuthority, "function");
+    };
     const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedNameCommand({ name: "name", args: "bad" }, [f.message], f.ctx, {
       assertSourceCurrent() { if (!source) throw new Error("Source revoked"); }, assertRecipientCurrent() {}, reportCompleted() { reports++; source = false; f.revoke(); return true; },
     })!;
@@ -4798,7 +5639,7 @@ for (const mode of ["plain", "bootstrap-notice", "bootstrap-empty", "captured"] 
   });
 }
 
-for (const mode of ["source-before", "recipient-before", "owner-changed", "source-after-pair", "owner-after-pair", "report-refused", "report-lost",
+for (const mode of ["source-before", "recipient-before", "owner-changed", "report-refused", "report-lost",
   "report-recipient-loss", "context-replaced", "bootstrap-loss", "bootstrap-failed", "reply-loss", "sync-loss"] as const) {
   test(`Selected start fences semantic and detached uncertainty without warm replay (${mode})`, async () => {
     const f = createFencedCommandTargetFixture(), held = Promise.withResolvers<string | undefined>();
@@ -4828,10 +5669,8 @@ for (const mode of ["source-before", "recipient-before", "owner-changed", "sourc
     const dispatch = createTelegramCommandHandlerTargetRuntime(f.deps).prepareSelectedStartCommand({ name: "start", args: "" }, [f.message], f.ctx, admission)!;
     if (mode === "owner-changed") owner = 8;
     const result = dispatch();
-    if (mode === "source-after-pair") sourceCurrent = false;
-    if (mode === "owner-after-pair") owner = 8;
     if (mode === "context-replaced") f.replaceContext();
-    if (["source-before", "recipient-before", "owner-changed", "source-after-pair", "owner-after-pair", "report-lost", "report-recipient-loss"].includes(mode))
+    if (["source-before", "recipient-before", "owner-changed", "report-lost", "report-recipient-loss"].includes(mode))
       await assert.rejects(result, /revoked|unavailable|lost/);
     else assert.equal(await result, mode !== "report-refused");
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -4841,7 +5680,7 @@ for (const mode of ["source-before", "recipient-before", "owner-changed", "sourc
     const effects = mode.startsWith("bootstrap") ? ["bootstrap", "bot-sync"] : mode === "reply-loss" ? ["bootstrap", "bot-sync", "reply"]
       : mode === "sync-loss" ? ["status", "bot-sync"] : [];
     assert.deepEqual(f.effects, effects);
-    assert.equal(reports, ["source-before", "recipient-before", "owner-changed", "source-after-pair", "owner-after-pair"].includes(mode) ? 0 : 1);
+    assert.equal(reports, ["source-before", "recipient-before", "owner-changed"].includes(mode) ? 0 : 1);
     if (!["source-before", "recipient-before", "owner-changed"].includes(mode)) assert.equal(await dispatch(), false);
     assert.equal(f.diagnostics.length, ["bootstrap-loss", "bootstrap-failed", "reply-loss", "sync-loss"].includes(mode) ? 1 : 0);
   });
@@ -4861,7 +5700,7 @@ test("Selected help refuses other command leaves, groups and unauthenticated pri
   assert.deepEqual(f.effects, []);
 });
 
-for (const mode of ["current", "captured", "source-before", "recipient-before", "owner-before", "source-after-pair", "owner-after-pair",
+for (const mode of ["current", "captured", "source-before", "recipient-before", "owner-before",
   "report-refused", "report-lost", "report-recipient-loss", "context-replaced"] as const) {
   test(`Selected help completes only authenticated semantics and never runs start bootstrap (${mode})`, async () => {
     const f = createFencedCommandTargetFixture();
@@ -4892,32 +5731,16 @@ for (const mode of ["current", "captured", "source-before", "recipient-before", 
       admission.reportCompleted = () => assert.fail("No replaced completion");
     }
     const result = dispatch();
-    if (mode === "source-after-pair") sourceCurrent = false;
-    if (mode === "owner-after-pair") owner = undefined;
     if (mode === "context-replaced") f.replaceContext();
-    if (["source-before", "recipient-before", "owner-before", "source-after-pair", "owner-after-pair", "report-lost", "report-recipient-loss"].includes(mode))
+    if (["source-before", "recipient-before", "owner-before", "report-lost", "report-recipient-loss"].includes(mode))
       await assert.rejects(result, /revoked|unavailable|lost/);
     else assert.equal(await result, mode !== "report-refused");
     await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(reports, ["source-before", "recipient-before", "owner-before", "source-after-pair", "owner-after-pair"].includes(mode) ? 0 : 1);
+    assert.equal(reports, ["source-before", "recipient-before", "owner-before"].includes(mode) ? 0 : 1);
     assert.deepEqual(f.effects, mode === "current" || mode === "captured" ? ["status", "bot-sync"] : []);
     if (!["source-before", "recipient-before", "owner-before"].includes(mode)) assert.equal(await dispatch(), false);
     assert.deepEqual(f.diagnostics, []);
   });
-}
-
-for (const command of ["start", "help"] as const) {
-test(`Selected ${command} cannot turn a drifting authenticated owner into cold pairing`, async () => {
-  const f = createFencedCommandTargetFixture();
-  let reads = 0, reports = 0;
-  f.deps.getAllowedUserId = () => ++reads === 4 ? undefined : 7;
-  const handler = createTelegramCommandHandlerTargetRuntime(f.deps);
-  const dispatch = handler[command === "start" ? "prepareSelectedStartCommand" : "prepareSelectedHelpCommand"]({ name: command, args: "" }, [f.message], f.ctx, {
-    assertSourceCurrent() {}, assertRecipientCurrent() {}, reportCompleted() { reports++; return true; },
-  })!;
-  await assert.rejects(dispatch(), /cannot acquire pairing authority/);
-  assert.equal(await dispatch(), false); assert.equal(reports, 0); assert.deepEqual(f.effects, []);
-});
 }
 
 for (const command of ["start", "help"] as const) {
@@ -5459,7 +6282,6 @@ test("Command runtime routes commands through runtime ports", async () => {
     message_thread_id: 123,
     from: { id: 7 },
   };
-  let allowedUserId: number | undefined;
   let contextActive = true;
   const deps = {
     hasAbortHandler: () => true,
@@ -5532,12 +6354,7 @@ test("Command runtime routes commands through runtime ports", async () => {
     openQueueMenu: async (nextMessage: typeof message) => {
       events.push(`queue:${nextMessage.chat.id}`);
     },
-    getAllowedUserId: () => allowedUserId,
-    persistAllowedUserId: async (userId: number) => {
-      events.push(`pair:${userId}`, "persist");
-      allowedUserId = userId;
-      return true;
-    },
+    getAllowedUserId: () => 7,
     registerBotCommands: async () => {
       events.push("register");
     },
@@ -5545,17 +6362,10 @@ test("Command runtime routes commands through runtime ports", async () => {
       events.push(`reply:${nextMessage.message_id}:${text}`);
     },
   };
-  for (const failedPublication of [true, false]) {
-    const blocked = createTelegramCommandHandler({ ...deps,
-      persistAllowedUserId: async () => {
-        if (failedPublication) throw new Error("pairing publication failed");
-        return false;
-      },
-    });
-    if (failedPublication) await assert.rejects(blocked("start", message, { idle: true }), /pairing publication failed/);
-    else assert.equal(await blocked("start", message, { idle: true }), true);
-    assert.deepEqual(events, [], "Rejected pairing must not schedule menu, status, or command synchronization");
-    assert.equal(allowedUserId, undefined);
+  for (const owner of [undefined, 8]) {
+    const blocked = createTelegramCommandHandler({ ...deps, getAllowedUserId: () => owner });
+    for (const name of ["start", "help"]) await blocked(name, message, { idle: true });
+    assert.deepEqual(events, [], "Private menus require the currently authorized sender");
   }
   const handleCommand = createTelegramCommandHandler(deps);
   assert.equal(await handleCommand("model", message, { idle: true }), true);
@@ -5573,13 +6383,9 @@ test("Command runtime routes commands through runtime ports", async () => {
   assert.equal(await handleCommand("model", message, { idle: true }), true);
   await Promise.resolve();
   assert.equal(events.length, eventCountBeforeStaleCommand);
-  assert.equal(allowedUserId, 7);
   assert.deepEqual(events, [
     "model:42",
     "thinking:42",
-    "pair:7",
-    "persist",
-    "status",
     "show:42",
     "register",
     "show:42",
@@ -5599,7 +6405,6 @@ test("Command runtime routes commands through runtime ports", async () => {
 test("Command admission advances polling while start-menu effects remain unsettled", async () => {
   const events: string[] = [];
   const persistedOffsets: number[] = [];
-  let allowedUserId: number | undefined;
   let finishMenu: (() => void) | undefined;
   let failRegistration: ((error: Error) => void) | undefined;
   const message = {
@@ -5637,12 +6442,7 @@ test("Command admission advances polling while start-menu effects remain unsettl
     openModelMenu: async () => {},
     openThinkingMenu: async () => {},
     openQueueMenu: async () => {},
-    getAllowedUserId: () => allowedUserId,
-    persistAllowedUserId: async (userId: number) => {
-      events.push(`pair:${userId}`, "persist");
-      allowedUserId = userId;
-      return true;
-    },
+    getAllowedUserId: () => undefined,
     registerBotCommands: async () => {
       events.push("register");
       await new Promise<void>((_resolve, reject) => {
@@ -5690,7 +6490,6 @@ test("Command admission advances polling while start-menu effects remain unsettl
     sleep: async () => {},
   });
 
-  assert.equal(allowedUserId, undefined);
   assert.equal(getUpdatesCalls, 2);
   assert.equal(config.lastUpdateId, 999);
   assert.equal(acceptedThroughUpdateId, 1);
@@ -6032,7 +6831,7 @@ function getInternalCommandToken(content: string): string {
 
 test("Successor settlement claims once before retrying terminal delivery", async () => {
   const intent = { continuity: "workspace-thread" as const,
-    cwd: "/repo", profileName: "default", sourceSessionId: "old",
+    cwd: normalizeTelegramWorkspacePath("/repo")!, profileName: "default", sourceSessionId: "old",
     sourceUpdateId: 1, target: { chatId: 7, threadId: 8 }, messageId: 9,
     createdAtMs: 1000, expiresAtMs: 2000 };
   let reads = 0;
@@ -6059,7 +6858,7 @@ test("Successor settlement claims once before retrying terminal delivery", async
 
 test("Successor settlement rejects mismatches, expiry, and lost cleanup acknowledgement", async () => {
   const intent = { continuity: "workspace-thread" as const,
-    cwd: "/repo", profileName: "default", sourceSessionId: "old",
+    cwd: normalizeTelegramWorkspacePath("/repo")!, profileName: "default", sourceSessionId: "old",
     sourceUpdateId: 1, target: { chatId: 7, threadId: 8 }, messageId: 9,
     createdAtMs: 1000, expiresAtMs: 2000 };
   const base = { getIntent: async () => intent, hasSuccessorContinuity: () => true,
@@ -6072,6 +6871,16 @@ test("Successor settlement rejects mismatches, expiry, and lost cleanup acknowle
     editSuccess: async () => { deliveredWithoutClaim = true; return { ok: true }; },
     clearIntent: async () => false }), "failed");
   assert.equal(deliveredWithoutClaim, false);
+  for (const cut of ["read", "claim"]) {
+    let current = true, claims = 0;
+    assert.equal(await settleTelegramSessionReplacement({
+      ...base, isCurrent: () => current,
+      getIntent: async () => { current = cut !== "read"; return intent; },
+      clearIntent: async () => { claims++; current = false; return true; },
+      editSuccess: async () => assert.fail("stale successor cannot announce success"),
+    }), "stale");
+    assert.equal(claims, cut === "read" ? 0 : 1);
+  }
 });
 
 test("Classic session action publishes chat continuity without a Workspace binding", async () => {
@@ -6101,7 +6910,7 @@ test("Classic session action publishes chat continuity without a Workspace bindi
   await Promise.resolve();
   await assembly.action.handleInternalAction(
     `new ${getInternalCommandToken(dispatched[0]!)}`, {
-    cwd: "/repo",
+    cwd: "/repo/./",
     sessionManager: { getSessionId: () => "session-old" },
     newSession: async () => ({ cancelled: false }),
   } as unknown as ExtensionCommandContext);
@@ -6115,8 +6924,11 @@ test("Classic session action publishes chat continuity without a Workspace bindi
 
 test("Follower Thread session action publishes and settles through leader-mediated authority", async () => {
   const threadTarget = { chatId: 7, threadId: 8 };
+  const raw = process.platform === "win32" ? "C:\\Users\\Project" : "/repo/./";
+  const canonical = process.platform === "win32" ? "c:/Users/Project" : "/repo";
   const createHarness = (options: {
     registered?: boolean;
+    notification?: "replaced" | "throw";
     publish?: (intent: TelegramSessionReplacementIntent) => Promise<boolean>;
   } = {}) => {
     const dispatched: string[] = [];
@@ -6124,7 +6936,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
     const localCommits: TelegramSessionReplacementIntent[] = [];
     const localRemovals: TelegramSessionReplacementIntent[] = [];
     const results: string[] = [];
-    const state = { registered: options.registered ?? true, refreshes: 0, rekeyed: false,
+    const state = { generation: 1, registered: options.registered ?? true, refreshes: 0, rekeyed: false,
       intent: undefined as TelegramSessionReplacementIntent | undefined };
     const assembly = createTelegramSessionActionAssembly({
       sendUserMessage: async (content) => { dispatched.push(content as string); },
@@ -6133,7 +6945,7 @@ test("Follower Thread session action publishes and settles through leader-mediat
         refresh: async () => { state.refreshes += 1; },
         getWorkspaceBindingByTarget: (_target, sessionId) =>
           sessionId === undefined || sessionId === (state.rekeyed ? "session-new" : "session-old")
-            ? { cwd: "/repo", sessionId: state.rekeyed ? "session-new" : "session-old",
+            ? { cwd: normalizeTelegramWorkspacePath(canonical)!, sessionId: state.rekeyed ? "session-new" : "session-old",
                 slot: "B", threadName: "Beacon", target: threadTarget }
             : undefined,
         getSessionReplacementIntent: () => state.intent,
@@ -6157,32 +6969,53 @@ test("Follower Thread session action publishes and settles through leader-mediat
           return true;
         },
       },
-      sendResult: async (_target, html) => { results.push(html); return { ok: true }; },
+      getSessionGeneration: () => state.generation,
+      sendResult: async (_target, html) => {
+        results.push(html);
+        if (results.length === 1 && options.notification) {
+          if (options.notification === "throw") throw new Error("unconfirmed send");
+          state.generation++;
+          return { ok: false, retryable: true };
+        }
+        return { ok: true };
+      },
       handoffTtlMs: 30_000,
       now: () => 1000,
     });
-    const run = async () => {
+    const run = async (cancelled = false, cwd = raw) => {
       assert.equal(assembly.action.scheduleAfterUpdate(41, { ...threadTarget, messageId: 9 }), true);
       assembly.action.onUpdateCompleted(41);
       await new Promise<void>((resolve) => setImmediate(resolve));
       let newSessions = 0;
       await assembly.action.handleInternalAction(
         `new ${getInternalCommandToken(dispatched.at(-1)!)}`, {
-        cwd: "/repo",
+        cwd,
         sessionManager: { getSessionId: () => "session-old" },
-        newSession: async () => { newSessions += 1; return { cancelled: false }; },
+        newSession: async (options?: { setup?: (manager: { getSessionId(): string }) => Promise<void> }) => {
+          newSessions++;
+          if (cancelled) return { cancelled: true };
+          await options?.setup?.({ getSessionId: () => "session-new" });
+          return { cancelled: false };
+        },
       } as unknown as ExtensionCommandContext);
       return newSessions;
     };
     return { assembly, requests, localCommits, localRemovals, results, state, run };
   };
 
+  for (const notification of ["replaced", "throw"] as const) {
+    const cancelled = createHarness({ notification });
+    assert.equal(await cancelled.run(true), 1);
+    assert.deepEqual(cancelled.requests.map(r => r.operation), ["publish", "cancel"]);
+    assert.equal(cancelled.results.length, 1);
+    assert.match(cancelled.results[0]!, /cancelled/);
+  }
   const success = createHarness();
   assert.equal(await success.run(), 1);
   assert.equal(success.state.refreshes, 1);
   assert.deepEqual(success.localCommits, []);
   assert.deepEqual(success.requests, [{ operation: "publish", intent: {
-    continuity: "workspace-thread", cwd: "/repo", profileName: "default",
+    continuity: "workspace-thread", cwd: canonical, profileName: "default",
     sourceSessionId: "session-old", sourceUpdateId: 41, target: threadTarget,
     messageId: 9, slot: "B", threadName: "Beacon", createdAtMs: 1000,
     expiresAtMs: 31_000, sourceInstanceId: "follower-a",
@@ -6191,18 +7024,17 @@ test("Follower Thread session action publishes and settles through leader-mediat
 
   // The successor claims only after the leader re-keyed its binding and its
   // own follower registration is live again.
-  // Successor settlement uses the real clock; publish a live copy of the intent.
-  const liveAtMs = Date.now();
-  const intent = { ...success.requests[0]!.intent,
-    createdAtMs: liveAtMs, expiresAtMs: liveAtMs + 30_000 };
-  success.state.intent = intent;
+  const intent = success.requests[0]!.intent;
+  success.state.intent = { ...intent };
   success.state.registered = false;
   success.state.rekeyed = true;
   let delivered!: () => void;
   const delivery = new Promise<void>((resolve) => { delivered = resolve; });
   const sendResultCount = () => success.results.length;
-  success.assembly.settlement.onSessionStart({ cwd: "/repo",
-    sessionManager: { getSessionId: () => "session-new" } } as unknown as ExtensionContext);
+  const successor = (cwd: string) => ({ cwd, sessionManager: { getSessionId: () => "session-new" } } as unknown as ExtensionContext);
+  assert.equal(success.assembly.getReplacement(successor(raw + "/other")), undefined);
+  assert.deepEqual(success.assembly.getReplacement(successor(raw)), intent);
+  success.assembly.settlement.onSessionStart(successor(raw));
   await new Promise<void>((resolve) => setTimeout(resolve, 150));
   assert.equal(success.requests.length, 1);
   success.state.registered = true;
@@ -6214,6 +7046,19 @@ test("Follower Thread session action publishes and settles through leader-mediat
     })]);
   } finally { clearInterval(poll); if (guard) clearTimeout(guard); }
   assert.deepEqual(success.requests.slice(1), [{ operation: "settle", intent }]);
+  // Neither another startup nor a different publication can reuse the setup witness.
+  const startup = (fixture: typeof success) => fixture.assembly.settlement.onSessionStart(successor(raw));
+  startup(success);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(success.requests.length, 2);
+  const changed = createHarness();
+  assert.equal(await changed.run(), 1);
+  changed.state.intent = { ...intent, sourceUpdateId: 42 };
+  changed.state.rekeyed = true;
+  startup(changed);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(changed.requests.length, 1);
+  assert.deepEqual(changed.results, []);
   assert.deepEqual(success.localRemovals, []);
   assert.deepEqual(success.results, ["<b>🆕 New session started.</b>"]);
 
@@ -6227,11 +7072,15 @@ test("Follower Thread session action publishes and settles through leader-mediat
     assert.deepEqual(rejected.results, ["<b>⚠️ New session failed.</b>"]);
   }
 
+  for (const cwd of [" ", raw + "/other", canonical.toUpperCase()]) {
+    const mismatch = createHarness();
+    assert.equal(await mismatch.run(false, cwd), 0);
+    assert.deepEqual(mismatch.requests, []);
+  }
   const unregistered = createHarness({ registered: false });
   assert.equal(await unregistered.run(), 0);
   assert.deepEqual(unregistered.requests, []);
-  assert.equal(unregistered.localCommits.length, 1);
-  assert.equal(unregistered.localCommits[0]!.sourceInstanceId, undefined);
+  assert.deepEqual(unregistered.localCommits, []);
   assert.deepEqual(unregistered.results, ["<b>⚠️ New session failed.</b>"]);
 });
 
@@ -6347,6 +7196,113 @@ test("Fresh new-session authority cannot be released by a stale journal's equal 
   action.onUpdateCompleted(41, "profile-b");
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(dispatched.length, 1);
+});
+
+test("Reload rechecks work and registration at issuance; only a successful SDK return releases a current successor notice", async () => {
+  for (const cut of ["idle", "pending", "queue", "active", "dispatch", "compaction", "tools", "owner", "session",
+    "registration", "throw", "no-hook", "same-instance", "wrong-session", "wrong-profile", "replaced", "success"]) {
+    const notices: string[] = [], errors: string[] = [];
+    let command = "", calls = 0, generation = 1;
+    const target = { chatId: 7, threadId: 8, messageId: 9 };
+    const make = (instanceId: string) => createTelegramSessionActionAssembly({
+      sendUserMessage: text => { command = String(text); },
+      sendResult: async () => { notices.push(instanceId); return { ok: true }; },
+      recordRuntimeEvent: category => { errors.push(category); },
+      getProfileName: () => instanceId === "next" && cut === "wrong-profile" ? "other" : "work",
+      getSessionGeneration: () => generation,
+      handoffTtlMs: 30_000, ownsPersistence: () => false,
+      store: {
+        load: async () => assert.fail(), getWorkspaceBindingByTarget: () => assert.fail(),
+        getSessionReplacementIntent: () => assert.fail(), commitSessionReplacementIntent: async () => assert.fail(),
+        removeSessionReplacementIntent: async () => assert.fail(),
+      },
+      follower: {
+        instanceId, isRegisteredFor: t => cut !== "registration" && t.chatId === 7 && t.threadId === 8,
+        requestSessionReplacement: async () => assert.fail(),
+      },
+      reloadGuard: {
+        getOperatorId: () => cut === "owner" ? 9 : 7, getSessionId: () => cut === "session" ? "different" : "current",
+        hasActiveTelegramTurn: () => cut === "active", hasDispatchPending: () => cut === "dispatch",
+        hasQueuedTelegramItems: () => cut === "queue", isCompactionInProgress: () => cut === "compaction",
+        getActiveToolExecutions: () => Number(cut === "tools"),
+      },
+    });
+    const { action } = make("old");
+    assert.ok(action.scheduleAfterUpdate(41, target, undefined, "reload"));
+    action.onUpdateCompleted(41);
+    await Promise.resolve();
+    const ctx = {
+      cwd: "/repo", sessionManager: { getSessionId: () => "current" }, ui: { notify() {} },
+      isIdle: () => cut !== "idle", hasPendingMessages: () => cut === "pending",
+      async reload() {
+        calls++;
+        if (cut !== "no-hook") make(cut === "same-instance" ? "old" : "next").onReload({
+          ...ctx, sessionManager: { getSessionId: () => cut === "wrong-session" ? "other" : "current" },
+        } as unknown as ExtensionCommandContext);
+        assert.deepEqual(notices, []);
+        if (cut === "replaced") generation++;
+        if (cut === "throw") throw new Error("SDK failed after startup");
+      },
+    } as unknown as ExtensionCommandContext;
+    const args = command.split("--internal ")[1]!;
+    await action.handleInternalAction(args, ctx);
+    await action.handleInternalAction(args, ctx);
+    const busy = ["idle", "pending", "queue", "active", "dispatch", "compaction", "tools"].includes(cut);
+    assert.equal(calls, busy || ["owner", "session", "registration"].includes(cut) ? 0 : 1, cut);
+    assert.deepEqual(notices, busy ? ["old"] : cut === "success" ? ["next"] : [], cut);
+    assert.deepEqual(errors, cut === "throw" ? ["reload"] : [], cut);
+  }
+});
+
+test("Leadership runs once after exact source completion and rejects superseded requests without model input", async () => {
+  const calls: number[] = [];
+  const action = createTelegramSessionActionRuntime({
+    sendUserMessage() { assert.fail("No Pi prompt"); },
+    notifyResult: async () => assert.fail("Not a new session"),
+    leader: async target => { calls.push(target.messageId); },
+  });
+  for (const id of [1, 2]) {
+    let live = true;
+    assert.ok(action.scheduleAfterUpdate(id, { chatId: 7, threadId: 41, messageId: id },
+      { isCurrent: () => live, journalBindingKey: "original" }, "leader"));
+    action.onUpdateCompleted(id, "other");
+    action.onUpdateCompleted(id + 1, "original");
+    await Promise.resolve();
+    assert.ok(action.hasPending());
+    action.onUpdateCompleted(id, "original");
+    action.onUpdateCompleted(id, "original");
+    if (id === 2) live = false;
+    await Promise.resolve();
+    assert.deepEqual(calls, [1]);
+    assert.equal(action.hasPending(), false);
+  }
+});
+
+test("Reload requires the exact completed source, typed gateway and a live single-use action", async () => {
+  const commands: string[] = [], calls: number[] = [];
+  let live = true;
+  const action = createTelegramSessionActionRuntime({
+    sendUserMessage: text => { commands.push(String(text)); },
+    notifyResult: async () => assert.fail("not a new session"),
+    reload: async (_, target) => { calls.push(target.messageId); },
+  });
+  const ctx = { ui: { notify() {} } } as unknown as Parameters<typeof action.handleInternalAction>[1];
+  for (const id of [1, 2]) {
+    assert.ok(action.scheduleAfterUpdate(id, { chatId: 7, messageId: id }, { isCurrent: () => live, journalBindingKey: "a" }, "reload"));
+    action.onUpdateCompleted(id, "b");
+    await Promise.resolve();
+    assert.equal(commands.length, id - 1);
+    action.onUpdateCompleted(id, "a");
+    await Promise.resolve();
+    const args = commands.at(-1)!.split("--internal ")[1]!;
+    assert.match(args, /^reload /);
+    await action.handleInternalAction(args.replace("reload", "new"), ctx);
+    assert.ok(action.hasPending());
+    if (id === 2) live = false;
+    await action.handleInternalAction(args, ctx);
+    await action.handleInternalAction(args, ctx);
+    assert.deepEqual(calls, [1]);
+  }
 });
 
 test("Quit is reserved and immediate but absent from the bot menu and help", () => {
@@ -6758,17 +7714,19 @@ test("Slash discovery classifies only bare slash and unrecognized bot-command to
     assert.equal(classify(ordinary), undefined, `Ordinary text stays on the prompt path: ${ordinary}`);
 });
 
-test("Slash catalogue separates the actual bot menu, alphabetic unlisted commands and templates", async () => {
+test("Slash catalogue separates menu entries, shortcuts, other commands, paired access controls and templates", async () => {
   clearTelegramExtensionCommands();
-  assert.equal(buildTelegramSlashCatalogueHtml({}), [
+  const catalogue = buildTelegramSlashCatalogueHtml({});
+  const icons = catalogue.split("\n").filter(line => line.includes(" /")).map(line => line.split(" ")[0]);
+  assert.equal(new Set(icons).size, icons.length, "Each public built-in has a distinct command icon");
+  assert.equal(catalogue, [
     "<b>📚 Commands:</b>", "", "🟢 /start — Open menu / Pair bridge", "🗜 /compact — Compact current session",
     "🆕 /new — Start a new session", "▶️ /continue — Queue continue prompt", "⏩ /next — Force next turn",
     "⏹️ /abort — Abort Pi", "🟥 /stop — Abort Pi &amp; Clear queue", "",
-    "✅ /allow — Allow user in groups and guest mode", "🚫 /block — Block user from bot access",
-    "🔐 /group — Enable or disable group access", "🤖 /model — Choose model",
-    "🏷️ /name — Name this Thread", "🔢 /queue — Show queue", "🚫 /revoke — Revoke user access",
-    "⚙️ /settings — Open settings", "🧠 /thinking — Set thinking level",
-    "☑️ /unblock — Remove user from blocklist", "🚪 /quit — Quit this Pi instance",
+    "🤖 /model — Choose model", "🧠 /thinking — Set thinking level", "🔢 /queue — Show queue", "⚙️ /settings — Open settings", "",
+    "👑 /leader — Make this Pi the Telegram leader", "🏷️ /name — Name this Thread",
+    "🔃 /reload — Reload Pi extensions and resources", "🚪 /quit — Quit this Pi instance", "",
+    "👥 /group — Manage group access", "🔐 /access — Manage user access",
   ].join("\n"));
   const disposers = [
     registerTelegramCommand({ name: "fresh", description: "Start <fresh>" + "a".repeat(85) + "🔍end", handler: async () => {} }),
@@ -6778,21 +7736,23 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
   try {
     const html = buildTelegramSlashCatalogueHtml({ promptTemplates: [{ command: "triage" }, { command: "fix_tests" }] });
     assert.match(html, /^<b>📚 Commands:<\/b>/u);
-    for (const name of TELEGRAM_RESERVED_COMMAND_NAMES.filter((name) => name !== "help" && name !== "status"))
+    for (const name of TELEGRAM_RESERVED_COMMAND_NAMES.filter(name => !["help", "status", "allow", "revoke", "block", "unblock"].includes(name)))
       assert.match(html, new RegExp(`/${name} — `, "u"), `Public built-in ${name} is listed beyond the curated bot menu`);
     assert.match(html, /\/fresh — Start &lt;fresh&gt;/u, "Menu-hidden companion commands are still public and escaped");
     assert.ok(html.isWellFormed());
     assert.match(html, /🔍…/u);
     assert.match(html, /🆕 \/listed — Menu one/u);
     const blocks = html.split("\n\n");
-    assert.equal(blocks.length, 4, "Heading plus menu, unlisted and template blocks");
+    assert.equal(blocks.length, 6, "Heading plus menu, shortcuts, other commands, access and templates");
     const names = (block: string) => block.split("\n").map(line => line.match(/\/([a-z0-9_]+)(?: —|$)/u)?.[1]);
     let menuNames: string[] = [];
     await registerTelegramBotCommands({ setMyCommands: async commands => { menuNames = commands.map(command => command.command); } });
     assert.deepEqual(names(blocks[1]!), menuNames, "The first block exactly follows native menu membership and ordering");
-    assert.deepEqual(names(blocks[2]!), ["allow", "block", "fresh", "group", "menu_ignored", "model", "name", "queue", "revoke", "settings", "thinking", "unblock", "quit"],
+    assert.deepEqual(names(blocks[2]!), ["model", "thinking", "queue", "settings"]);
+    assert.deepEqual(names(blocks[3]!), ["fresh", "leader", "menu_ignored", "name", "reload", "quit"],
       "Quit closes the command block, including after unlisted companion commands");
-    assert.deepEqual(names(blocks[3]!), ["fix_tests", "triage"]);
+    assert.deepEqual(names(blocks[4]!), ["group", "access"]);
+    assert.deepEqual(names(blocks[5]!), ["fix_tests", "triage"]);
     const unknown = buildTelegramSlashCatalogueHtml({ unknownName: "nope" });
     assert.match(unknown, /^<b>❓ Unknown command \/nope\.<\/b>\n\n/u);
     const crowded = buildTelegramSlashCatalogueHtml({
@@ -6805,7 +7765,12 @@ test("Slash catalogue separates the actual bot menu, alphabetic unlisted command
     }));
     const overflow = buildTelegramSlashCatalogueHtml({ promptTemplates: [{ command: "triage" }] });
     assert.ok(overflow.length <= 4096);
-    assert.match(overflow, /🚪 \/quit — Quit this Pi instance\n\n🧩 \/triage\n\n<i>…and \d+ more\.<\/i>$/u);
+    const overflowBlocks = overflow.split("\n\n");
+    assert.equal(overflowBlocks[2], blocks[2]);
+    assert.equal(names(overflowBlocks[3]!).at(-1), "quit");
+    assert.equal(overflowBlocks[4], blocks[4]);
+    assert.deepEqual(names(overflowBlocks[5]!), ["triage"]);
+    assert.match(overflowBlocks[6]!, /^<i>…and \d+ more\.<\/i>$/u);
   } finally {
     for (const dispose of disposers) dispose();
     clearTelegramExtensionCommands();

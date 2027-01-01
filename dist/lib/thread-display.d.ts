@@ -23,13 +23,11 @@ export declare function resolveTelegramInitialWorkspaceDisplayName(input: {
 }): string | undefined;
 export declare function applyTelegramThreadDisplaySetting(mode: TelegramThreadDisplayMode, deps: {
     getProfileKey(): string | undefined;
-    ownsLeader(): boolean;
-    getLeaderSetter(): ((mode: TelegramThreadDisplayMode) => Promise<void>) | undefined;
-    getFollowerSetter(): ((mode: TelegramThreadDisplayMode) => Promise<void>) | undefined;
+    getRegisteredSetter(): ((mode: TelegramThreadDisplayMode) => Promise<void>) | undefined;
     reloadConfig(): Promise<void>;
 }): Promise<void>;
 export interface TelegramThreadDisplayReconcilerDeps {
-    store: Pick<TelegramTopicTargetStore, "listWorkspaceBindings" | "setWorkspaceDisplayTitle" | "persist">;
+    store: Pick<TelegramTopicTargetStore, "listWorkspaceBindings" | "commitWorkspaceDisplayTitle" | "load" | "persist">;
     getMode(): TelegramThreadDisplayMode;
     getProfileKey(): string;
     getLeaderEpoch(): string | number | undefined;

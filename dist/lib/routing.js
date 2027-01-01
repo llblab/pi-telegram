@@ -11,6 +11,7 @@ import * as Delivery from "./delivery.js";
 import { isTelegramGroupMessageAddressedToBot, } from "./group-history.js";
 import * as Media from "./media.js";
 import * as Menu from "./menu.js";
+import { buildAccessSettingsPage, handleAccessPanel } from "./menu-settings.js";
 import * as OutboundHandlers from "./outbound.js";
 import * as PromptTemplates from "./prompt-templates.js";
 import * as Queue from "./queue.js";
@@ -319,20 +320,6 @@ function isTelegramReservedSlashPrompt(prompt) {
     return !!parsed && Commands.isTelegramReservedCommandName(parsed.name);
 }
 export { isTelegramGroupMessageAddressedToBot };
-function formatTelegramGroupPromptSender(from) {
-    if (!from)
-        return undefined;
-    if (typeof from.username === "string" && from.username.trim()) {
-        return `@${from.username.trim().replace(/^@/u, "")}`;
-    }
-    const fullName = [from.first_name, from.last_name]
-        .filter((part) => typeof part === "string" && part.trim().length > 0)
-        .map((part) => part.trim())
-        .join(" ");
-    if (fullName)
-        return fullName;
-    return typeof from.id === "number" ? String(from.id) : undefined;
-}
 function createTelegramRouteCallbackHandler(context) {
     const { deps, createAdmissionReceipts, reportQueueAdmission, requestDispatchNextQueuedTelegramTurn, handleCancellationReview, handleUnboundRerouteCancelCallback, withPendingRerouteSelection, executeUnboundRerouteRestoreMenuCallback, handleUnboundRerouteCallback, resolveTelegramThreadLabel, threadNameDialog, getThreadNameDialogScope, } = context;
     const menuCallbackHandler = Menu.createTelegramMenuCallbackHandlerForContext({
@@ -395,44 +382,34 @@ function createTelegramRouteCallbackHandler(context) {
     const callbackHandler = async (query, ctx) => {
         const assertExecutionCurrent = Updates.createTelegramUpdateExecutionFenceGuard(query);
         assertExecutionCurrent();
+        // Claim synchronously in namespace order. Only the first handled result may answer.
+        const answerDelivery = async (result, text) => {
+            const assertLocalAuthority = () => {
+                assertExecutionCurrent();
+                if (result.accepted)
+                    result.assertCurrent();
+            };
+            await deps.answerCallbackQuery(query.id, text, { assertLocalAuthority });
+            assertLocalAuthority();
+        };
         const task = deps.confirmations?.acceptTaskCancel
             ? deps.confirmations.acceptTaskCancel(query, assertExecutionCurrent)
             : Delivery.acceptTelegramTaskViewCallback(query, assertExecutionCurrent);
-        if (task.handled) {
-            const assertTaskCurrent = () => { assertExecutionCurrent(); if (task.accepted)
-                task.assertCurrent(); };
-            await deps.answerCallbackQuery(query.id, task.accepted ? "Cancellation requested" : "Task View is no longer available", { assertLocalAuthority: assertTaskCurrent });
-            assertTaskCurrent();
-            return;
-        }
+        if (task.handled)
+            return answerDelivery(task, task.accepted ? "Cancellation requested" : "Task View is no longer available");
         const attachment = Delivery.acceptTelegramAttachmentQuestionCallback(query, assertExecutionCurrent);
-        if (attachment.handled) {
-            const assertAttachmentCurrent = () => { assertExecutionCurrent(); if (attachment.accepted)
-                attachment.assertCurrent(); };
-            await deps.answerCallbackQuery(query.id, attachment.accepted ? "Cancelled" : "Attachment request is no longer available", { assertLocalAuthority: assertAttachmentCurrent });
-            assertAttachmentCurrent();
-            return;
-        }
+        if (attachment.handled)
+            return answerDelivery(attachment, attachment.accepted ? "Cancelled" : "Attachment request is no longer available");
         const input = Delivery.acceptTelegramTextInputCallback(query, assertExecutionCurrent);
-        if (input.handled) {
-            const assertInputCurrent = () => { assertExecutionCurrent(); if (input.accepted)
-                input.assertCurrent(); };
-            await deps.answerCallbackQuery(query.id, input.accepted ? "Cancelled" : "Input request is no longer available", { assertLocalAuthority: assertInputCurrent });
-            assertInputCurrent();
-            return;
-        }
+        if (input.handled)
+            return answerDelivery(input, input.accepted ? "Cancelled" : "Input request is no longer available");
         const choice = deps.confirmations?.acceptChoice
             ? deps.confirmations.acceptChoice(query, assertExecutionCurrent)
             : Delivery.acceptTelegramChoiceCallback(query, assertExecutionCurrent);
-        if (choice.handled) {
-            const assertChoiceCurrent = () => { assertExecutionCurrent(); if (choice.accepted)
-                choice.assertCurrent(); };
-            await deps.answerCallbackQuery(query.id, choice.accepted
+        if (choice.handled)
+            return answerDelivery(choice, choice.accepted
                 ? choice.decision.status === "selected" ? "Selected" : "Cancelled"
-                : "Choice expired", { assertLocalAuthority: assertChoiceCurrent });
-            assertChoiceCurrent();
-            return;
-        }
+                : "Choice expired");
         const isGroupCallback = isTelegramGroupChatType(query.message?.chat?.type);
         const ownerUserIdForCallback = deps.configStore.getAllowedUserId();
         const tapUserId = query.from.id;
@@ -444,7 +421,7 @@ function createTelegramRouteCallbackHandler(context) {
                 ? deps.confirmations.acceptConfirmation(query, assertExecutionCurrent)
                 : Delivery.acceptTelegramConfirmationCallback(query, assertExecutionCurrent);
         const ownedConfirmation = confirmation.handled && confirmation.accepted &&
-            /^(new|compact|quit):(confirm|cancel)$/u.test(confirmation.callbackData ?? "") ? confirmation : undefined;
+            /^(new|compact|quit|reload):(confirm|cancel)$/u.test(confirmation.callbackData ?? "") ? confirmation : undefined;
         const assertCallbackCurrent = () => {
             assertExecutionCurrent();
             if (confirmation.handled && confirmation.accepted)
@@ -565,7 +542,7 @@ function createTelegramRouteCallbackHandler(context) {
                         ? buttonQuery.message.message_thread_id
                         : undefined;
                     const target = threadId !== undefined ? { chatId, threadId } : { chatId };
-                    const senderLabel = formatTelegramGroupPromptSender(buttonQuery.from ?? query.from);
+                    const senderLabel = Media.formatTelegramSenderLabel(buttonQuery.from ?? query.from);
                     const groupLabel = isGroupCallback
                         ? (typeof buttonQuery.message?.chat?.title === "string" &&
                             buttonQuery.message.chat.title.trim()) ||
@@ -638,7 +615,26 @@ function createTelegramRouteCallbackHandler(context) {
                 return;
         }
         if (isGroupCallback) {
-            // Group chats never enter private owner menus, reroute dialogs, or admin confirmations.
+            // Only a policy selection for this exact group can run here, never private Settings.
+            const message = query.message;
+            if (isOwnerTap && message && typeof message.chat.id === "number" && message.chat.id < 0 && typeof message.message_id === "number" && query.data?.startsWith("settings:access:") &&
+                deps.accessControls && deps.editInteractiveMessage) {
+                const assertCurrent = () => {
+                    assertExecutionCurrent();
+                    if (deps.configStore.getAllowedUserId() !== tapUserId)
+                        throw new Error("Access owner changed.");
+                };
+                const view = await handleAccessPanel(query.data, { ...deps.accessControls, getProfileAccess: () => deps.accessControls.getProfileAccess(true), assertCurrent }, {
+                    id: message.chat.id, title: "title" in message.chat && typeof message.chat.title === "string" ? message.chat.title : undefined,
+                });
+                if (view) {
+                    assertCurrent();
+                    await deps.editInteractiveMessage(message.chat.id, message.message_id, view.text, "html", view.markup, { target: { chatId: message.chat.id, threadId: message.message_thread_id }, assertLocalAuthority: assertCurrent });
+                    assertCurrent();
+                    await deps.answerCallbackQuery(query.id, view.feedback);
+                    return;
+                }
+            }
             await deps.answerCallbackQuery(query.id);
             return;
         }
@@ -681,20 +677,12 @@ function createTelegramRouteCallbackHandler(context) {
                 : undefined;
             const ownerOptions = assertInputAuthority ? [{ assertAuthority: assertInputAuthority }] : [];
             // Detached effects retain recipient/port authority, never the ended or expiring input handle.
-            const assertEffectAuthority = assertRecipient
-                ? () => {
-                    assertRecipient();
-                    const current = portsCurrent();
-                    assertRecipient();
-                    if (!current || !portsCurrent())
-                        throw new Error("Telegram Thread name callback lost port authority.");
-                }
-                : undefined;
+            const assertEffectAuthority = assertRecipient && (() => assertRecipient(portsCurrent));
             const editOptions = assertEffectAuthority
-                ? [{ target: { ...target }, assertAuthority: assertEffectAuthority }]
+                ? [{ target: { ...target }, assertLocalAuthority: assertEffectAuthority }]
                 : [];
             const answerOptions = assertEffectAuthority
-                ? [{ assertAuthority: assertEffectAuthority }]
+                ? [{ assertLocalAuthority: assertEffectAuthority }]
                 : [];
             if (!isCurrent()) {
                 lifetime.finish();
@@ -713,17 +701,13 @@ function createTelegramRouteCallbackHandler(context) {
                 await editInteractiveMessage?.(chatId, dialogMessageId, "<b>✖ Rename cancelled.</b>", "html", { inline_keyboard: [] }, ...editOptions);
                 if (portsCurrent()) {
                     assertEffectAuthority?.();
-                    if (assertEffectAuthority)
-                        await answerCallbackQuery(queryId, undefined, {
-                            assertAuthority: assertEffectAuthority,
-                        });
-                    else
-                        await answerCallbackQuery(queryId);
+                    await answerCallbackQuery(queryId, undefined, ...answerOptions);
                     assertEffectAuthority?.();
                 }
                 return;
             }
             let reopen = false;
+            let phase = "reset";
             try {
                 if (!isCurrent())
                     return;
@@ -733,6 +717,8 @@ function createTelegramRouteCallbackHandler(context) {
                 if (!result?.ok) {
                     throw new Error(result?.message ?? "Thread display name reset is unavailable.");
                 }
+                // A confirmed reset spends this input even if a later edit or toast loses its response.
+                phase = "reset-result";
                 const replyText = result.message
                     ? Commands.formatTelegramInformationHeading("✅", result.message)
                     : Commands.formatTelegramAutomaticThreadDisplayNameRestoredHeading(result.threadName ?? "automatic");
@@ -743,23 +729,15 @@ function createTelegramRouteCallbackHandler(context) {
                 if (!isCurrent())
                     return;
                 assertEffectAuthority?.();
-                if (assertEffectAuthority)
-                    await answerCallbackQuery(queryId, undefined, {
-                        assertAuthority: assertEffectAuthority,
-                    });
-                else
-                    await answerCallbackQuery(queryId);
+                await answerCallbackQuery(queryId, undefined, ...answerOptions);
                 assertEffectAuthority?.();
             }
             catch (error) {
                 if (!isCurrent())
                     return;
-                reopen = true;
-                deps.recordRuntimeEvent?.("telegram-command", error, {
-                    command: "name",
-                    phase: "reset",
-                });
-                if (isCurrent()) {
+                reopen = phase === "reset";
+                deps.recordRuntimeEvent?.("telegram-command", error, { command: "name", phase });
+                if (reopen && isCurrent()) {
                     assertEffectAuthority?.();
                     await answerCallbackQuery(queryId, "Thread name reset failed", ...answerOptions);
                     assertEffectAuthority?.();
@@ -772,27 +750,33 @@ function createTelegramRouteCallbackHandler(context) {
             }
             return;
         }
-        if (await Commands.handleTelegramQuitConfirmationCallback(query, {
+        const busy = {
+            isIdle: () => deps.isIdle(ctx),
+            hasPendingMessages: () => deps.hasPendingMessages(ctx),
+            hasActiveTelegramTurn: deps.activeTurnRuntime.has,
+            hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
+            hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
+            isCompactionInProgress: deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+        };
+        const confirmationPorts = {
             assertCurrent: assertCallbackCurrent,
             answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
             editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup, { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+        };
+        if (await Commands.handleTelegramInstanceConfirmationCallback(query, {
+            ...confirmationPorts, busy,
+            captureReload: isOwnerTap && query.message?.chat?.type === "private" && deps.captureReload
+                ? () => deps.captureReload(query) : undefined,
             requestQuit: deps.requestQuit ? () => deps.requestQuit(query) : undefined,
         }, ownedConfirmation))
             return;
         const handledByNew = await Commands.handleTelegramNewConfirmationCallback(query, {
             ctx,
-            assertCurrent: assertCallbackCurrent,
-            answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
-            editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup, { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+            ...confirmationPorts,
             deleteMessage: (chat, message) => deps.deleteMessage?.(chat, message, { assertAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
-            runNew: async (newCtx) => {
+            runNew: async () => {
                 await Commands.handleTelegramNewCommand({
-                    isIdle: () => deps.isIdle(newCtx),
-                    hasPendingMessages: () => deps.hasPendingMessages(newCtx),
-                    hasActiveTelegramTurn: deps.activeTurnRuntime.has,
-                    hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
-                    hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
-                    isCompactionInProgress: deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+                    ...busy,
                     requestNewSession: deps.requestNewSession
                         ? () => deps.requestNewSession(query)
                         : undefined,
@@ -812,17 +796,10 @@ function createTelegramRouteCallbackHandler(context) {
             return;
         const handledByCompact = await Commands.handleTelegramCompactConfirmationCallback(query, {
             ctx,
-            assertCurrent: assertCallbackCurrent,
-            answerCallbackQuery: (id, text) => deps.answerCallbackQuery(id, text, { assertLocalAuthority: assertCallbackCurrent }),
-            editInteractiveMessage: (chat, message, text, mode, markup) => deps.editInteractiveMessage?.(chat, message, text, mode, markup, { target: ownedConfirmation?.handle.target, assertLocalAuthority: assertCallbackCurrent }) ?? Promise.resolve(),
+            ...confirmationPorts,
             runCompact: async (compactCtx, chatId, replyToMessageId, target) => {
                 await Commands.handleTelegramCompactCommand({
-                    isIdle: () => deps.isIdle(compactCtx),
-                    hasPendingMessages: () => deps.hasPendingMessages(compactCtx),
-                    hasActiveTelegramTurn: deps.activeTurnRuntime.has,
-                    hasDispatchPending: deps.bridgeRuntime.lifecycle.hasDispatchPending,
-                    hasQueuedTelegramItems: deps.telegramQueueStore.hasQueuedItems,
-                    isCompactionInProgress: deps.bridgeRuntime.lifecycle.isCompactionInProgress,
+                    ...busy,
                     setCompactionInProgress: deps.bridgeRuntime.lifecycle.setCompactionInProgress,
                     updateStatus: () => deps.updateStatus(compactCtx),
                     dispatchNextQueuedTelegramTurn: () => deps.dispatchNextQueuedTelegramTurn(compactCtx),
@@ -854,7 +831,12 @@ function createTelegramRouteCallbackHandler(context) {
         assertExecutionCurrent();
         if (handledByQueue)
             return;
-        const handledBySettings = await deps.settingsMenuCallbackHandler?.(query, ctx, assertExecutionCurrent);
+        const handledBySettings = await deps.settingsMenuCallbackHandler?.(query, ctx, () => {
+            assertExecutionCurrent();
+            if (query.data?.startsWith("settings:access:") &&
+                (!isOwnerTap || tapUserId !== deps.configStore.getAllowedUserId() || query.message?.chat.id !== tapUserId))
+                throw new Error("Access owner changed.");
+        });
         assertExecutionCurrent();
         if (handledBySettings)
             return;
@@ -904,6 +886,32 @@ function createTelegramRouteCallbackHandler(context) {
         callbackHandler,
     };
 }
+// A reply identifies a person, not a destination for their profile-wide permissions.
+// Guest answers and public groups get only a receipt; the elected host owns the private card.
+async function openPrivateAccessCard(deps, ctx, owner, user, assertExecutionCurrent, groupId) {
+    if (!user)
+        return "<b>🔐 Reply to a person's message with /access.</b>";
+    const target = deps.getRegisteredFollowerTarget?.();
+    const unavailable = "<b>⚠️ Private access card unavailable.</b>";
+    const registration = deps.captureFollowerRegistrationAuthority?.();
+    if (!target || target.chatId !== owner || !deps.accessControls || !deps.sendInteractiveMessage || !registration)
+        return unavailable;
+    const assertLocalAuthority = () => {
+        assertExecutionCurrent();
+        registration();
+        if (deps.configStore.getAllowedUserId() !== owner || !isDeepStrictEqual(target, deps.getRegisteredFollowerTarget?.()) ||
+            (target.threadId !== undefined && !deps.isPublishedRecipientCurrent?.(ctx, target)))
+            throw new Error("Private access recipient changed.");
+    };
+    const access = deps.accessControls.getProfileAccess(true);
+    if (groupId !== undefined && !access.groups?.some(row => row.enabled && row.chatId === groupId))
+        return "<b>👥 Use /group to activate this group first.</b>";
+    const view = buildAccessSettingsPage(access, user.id, 0, user.label, false, user.id === "groups" ? undefined : groupId === undefined ? "guest" : "group");
+    const options = { target, assertLocalAuthority };
+    assertLocalAuthority();
+    const sent = await deps.sendInteractiveMessage(owner, view.text, "html", view.markup, options);
+    return sent ? "<b>🔐 Access controls sent privately.</b>" : unavailable;
+}
 function createTelegramRouteGuestHandler(context) {
     const { deps, TELEGRAM_GUEST_ACK_HTML, createAdmissionReceipts, reportQueueAdmission, requestDispatchNextQueuedTelegramTurn, } = context;
     const handleAuthorizedTelegramGuestMessage = async (guestMessage, ctx) => {
@@ -918,15 +926,18 @@ function createTelegramRouteGuestHandler(context) {
             guestMessage.from.id === ownerUserIdForAccess) {
             const accessCommand = Commands.parseTelegramAccessCommand(rawGuestText, deps.configStore.get().botUsername, { allowLeadingMention: true });
             if (accessCommand) {
-                const replyHtml = await Commands.executeTelegramAccessCommand({
-                    command: accessCommand.name,
-                    args: accessCommand.args,
-                    message: guestMessage,
-                    accessControls: deps.accessControls,
-                    isGuestMessage: true,
-                    ownerUserId: ownerUserIdForAccess,
-                    assertCurrent: assertExecutionCurrent,
-                });
+                const replyHtml = accessCommand.name === "access" || (accessCommand.name === "group" && !accessCommand.args)
+                    ? await openPrivateAccessCard(deps, ctx, ownerUserIdForAccess, accessCommand.name === "group" ? { id: "groups" }
+                        : Commands.resolveAccessUser(guestMessage, ownerUserIdForAccess, accessCommand.args, true), assertExecutionCurrent)
+                    : await Commands.executeTelegramAccessCommand({
+                        command: accessCommand.name,
+                        args: accessCommand.args,
+                        message: guestMessage,
+                        accessControls: deps.accessControls,
+                        isGuestMessage: true,
+                        ownerUserId: ownerUserIdForAccess,
+                        assertCurrent: assertExecutionCurrent,
+                    });
                 assertExecutionCurrent();
                 await deps.answerGuestQuery(guestMessage.guest_query_id, replyHtml, {
                     parseMode: "HTML",
@@ -992,7 +1003,7 @@ function createTelegramRouteGuestHandler(context) {
             });
         }
         if (isAllowedGuestUser) {
-            const senderLabel = formatTelegramGroupPromptSender(fromRaw);
+            const senderLabel = Media.formatTelegramSenderLabel(fromRaw);
             if (senderLabel)
                 prefixParts.push(`from:${senderLabel}`);
             prefixParts.push("trust:allowed");
@@ -1351,8 +1362,9 @@ export function createTelegramInboundRouteRuntime(deps) {
             const execution = Updates.getTelegramUpdateExecutionFence(first);
             const assertCurrent = () => {
                 follower?.();
-                if (epoch !== deps.getCurrentLeaderEpoch?.() || follower && (target.threadId === undefined ||
-                    !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target)))
+                // The Worker host is also a registered recipient, including in a threadless Classic DM.
+                if (epoch !== deps.getCurrentLeaderEpoch?.() ||
+                    follower && !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))
                     throw new TelegramApi.TelegramApiAuthorityError(false);
             };
             return { assertCurrent, classify(file, error, reply, exhausted) {
@@ -1374,7 +1386,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                         if (!execution?.isCurrent())
                             return;
                         if ((execution.priorFileFailureAttempts ?? 0) < 2) {
-                            Updates.observeTelegramFileFailure(error, execution);
+                            Updates.observeTelegramExecutionFailure(error, execution, "file-http");
                             return;
                         }
                         return { fileName: file.fileName, reason: "download failed" };
@@ -1474,6 +1486,7 @@ export function createTelegramInboundRouteRuntime(deps) {
             },
         },
         compact: deps.compact,
+        requestLeadership: deps.requestLeadership,
         requestNewSession: deps.requestNewSession,
         allocateItemOrder: deps.bridgeRuntime.queue.allocateItemOrder,
         allocateControlOrder: deps.bridgeRuntime.queue.allocateControlOrder,
@@ -1496,7 +1509,6 @@ export function createTelegramInboundRouteRuntime(deps) {
         accessControls: deps.accessControls,
         getBotUsername: () => deps.configStore.get().botUsername,
         getAllowedUserId: deps.configStore.getAllowedUserId,
-        persistAllowedUserId: deps.configStore.persistAllowedUserId,
         setMyCommands: deps.setMyCommands,
         validateThreadName: deps.validateThreadName,
         renameCurrentThread: deps.renameCurrentThread,
@@ -1516,7 +1528,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                 return;
             }
             const assertRecipient = captureThreadNameRecipientAuthority?.({ ...target }, ctx);
-            if (admission && !assertRecipient)
+            if (target.threadId === undefined || ((admission || captureThreadNameRecipientAuthority) && !assertRecipient))
                 return;
             const scope = getCurrentInstanceId?.() ?? "local", generation = getSessionGeneration?.();
             const operator = getAllowedUserId(), epoch = getCurrentLeaderEpoch?.();
@@ -1533,10 +1545,13 @@ export function createTelegramInboundRouteRuntime(deps) {
                 deps.getAdmissionJournalBinding === getAdmissionJournalBinding &&
                 deps.captureThreadNameRecipientAuthority ===
                     captureThreadNameRecipientAuthority;
-            const isCurrent = () => {
+            // Bracket all local observations with the same fresh recipient proof, including
+            // the ports captured later by the text or callback handler.
+            const isCurrent = (effectPortsCurrent) => {
                 assertSelectedRecipient?.();
                 assertRecipient?.();
-                const current = portsCurrent() &&
+                const current = (effectPortsCurrent?.() ?? true) &&
+                    portsCurrent() &&
                     (!isContextActive || isContextActive(ctx) === true) &&
                     getAllowedUserId() === operator &&
                     getCurrentLeaderEpoch?.() === epoch &&
@@ -1546,12 +1561,12 @@ export function createTelegramInboundRouteRuntime(deps) {
                     getSessionGeneration?.() === generation;
                 assertRecipient?.();
                 assertSelectedRecipient?.();
-                return current && portsCurrent();
+                return current && portsCurrent() && (effectPortsCurrent?.() ?? true);
             };
             // This delivery guard outlives input settlement; it never borrows the expiring dialog handle.
             const assertAuthority = assertRecipient
-                ? () => {
-                    if (!isCurrent())
+                ? (effectPortsCurrent) => {
+                    if (!isCurrent(effectPortsCurrent))
                         throw new Error("Telegram Thread name dialog lost recipient authority.");
                 }
                 : undefined;
@@ -1588,7 +1603,8 @@ export function createTelegramInboundRouteRuntime(deps) {
                     return;
                 const dialogMessageId = await sendInteractiveMessage(target.chatId, instructions, "html", { inline_keyboard: buttons.map((button) => [button]) }, {
                     target: { ...target },
-                    ...(assertAuthority ? { assertAuthority } : {}),
+                    // This Pi-local recipient guard fences IPC; only the Worker can authorize native issuance.
+                    ...(assertAuthority ? { assertLocalAuthority: assertAuthority } : {}),
                 });
                 assertAuthority?.();
                 assertSemanticCurrent?.();
@@ -1601,6 +1617,13 @@ export function createTelegramInboundRouteRuntime(deps) {
                                 throw new Error("Telegram Thread name dialog publication is no longer current.");
                         },
                     };
+            }
+            catch (error) {
+                // Selected command admission owns its own one-shot result. Ordinary recipient execution would otherwise resend.
+                const execution = Updates.getTelegramUpdateExecutionFence(message);
+                if (!admission && execution && TelegramApi.isTelegramApiCommitUnknownError(error) && error.method === "sendMessage")
+                    Updates.observeTelegramExecutionFailure(error, execution, "name-dialog");
+                throw error;
             }
             finally {
                 if (!published)
@@ -1660,7 +1683,7 @@ export function createTelegramInboundRouteRuntime(deps) {
         shouldIgnoreMessages: (messages) => !Media.hasTelegramMessagesPromptContent(messages),
         consumeThreadNameInput: async (messages) => {
             const message = messages[0];
-            if (!message || messages.length !== 1 || Media.isTelegramForwardedMessage(message))
+            if (!message || messages.length !== 1 || Media.isTelegramForwardedMessage(message) || Media.isTelegramReroutedMedia(message))
                 return false;
             const address = Updates.getTelegramMessageTarget(message);
             if (!address)
@@ -1688,19 +1711,12 @@ export function createTelegramInboundRouteRuntime(deps) {
                 ? [{ assertAuthority: assertInputAuthority }]
                 : [];
             // Result effects may outlive input settlement, but never recipient or captured-port loss.
-            const assertResultAuthority = assertRecipient
-                ? () => {
-                    assertRecipient();
-                    if (!portsCurrent())
-                        throw new Error("Telegram Thread name result lost port authority.");
-                    assertRecipient();
-                }
-                : undefined;
+            const assertResultAuthority = assertRecipient && (() => assertRecipient(portsCurrent));
             const replyOptions = () => ({
                 parseMode: "HTML",
                 target: { ...target },
                 ...(assertResultAuthority
-                    ? { assertAuthority: assertResultAuthority }
+                    ? { assertLocalAuthority: assertResultAuthority }
                     : {}),
             });
             const name = Media.extractFirstTelegramMessageText(messages).trim();
@@ -1815,7 +1831,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                 ...(discovery.kind === "unknown"
                     ? { unknownName: discovery.name }
                     : {}),
-                promptTemplates: getPromptTemplateCommands().map(PromptTemplates.telegramPromptTemplateMenuEntry),
+                promptTemplates: deps.getPromptTemplateMenuEntries(),
             }), { parseMode: "HTML", target: sourceTarget });
             assertExecutionCurrent();
             return true;
@@ -1915,7 +1931,7 @@ export function createTelegramInboundRouteRuntime(deps) {
     const privateAttachmentReply = deps.privateDeliveryReplies ? createTelegramAttachmentReplyPrivacyGuard(deps.privateDeliveryReplies) : undefined;
     const runtime = Updates.createTelegramPairedUpdateRuntime({
         getAllowedUserId: deps.configStore.getAllowedUserId,
-        getProfileAccess: () => deps.accessControls?.getProfileAccess() ?? deps.configStore.get().access,
+        getProfileAccess: fresh => deps.accessControls?.getProfileAccess(fresh) ?? deps.configStore.get().access,
         getCurrentInstanceId: deps.getCurrentInstanceId,
         getMessageOwnership: deps.getMessageOwnership,
         getTargetOwnership: deps.getTargetOwnership,
@@ -1958,15 +1974,25 @@ export function createTelegramInboundRouteRuntime(deps) {
                 if (deps.accessControls && isOwnerSender) {
                     const accessCommand = Commands.parseTelegramAccessCommand(text, botConfig.botUsername);
                     if (accessCommand) {
-                        const replyHtml = await Commands.executeTelegramAccessCommand({
-                            command: accessCommand.name,
-                            args: accessCommand.args,
-                            message: message,
-                            accessControls: deps.accessControls,
-                            isGuestMessage: false,
-                            ownerUserId,
-                            assertCurrent: assertExecutionCurrent,
-                        });
+                        if (accessCommand.name === "group" && !accessCommand.args && deps.sendInteractiveMessage) {
+                            const target = Updates.getTelegramMessageTarget(message);
+                            if (!target || target.chatId >= 0)
+                                return;
+                            const view = buildAccessSettingsPage(deps.accessControls.getProfileAccess(true), target.chatId, 0, message.chat.title, true);
+                            const options = { target, replyToMessageId: message.message_id, assertLocalAuthority: assertExecutionCurrent };
+                            await deps.sendInteractiveMessage(target.chatId, view.text, "html", view.markup, options);
+                            return;
+                        }
+                        const replyHtml = accessCommand.name === "access"
+                            ? await openPrivateAccessCard(deps, ctx, ownerUserId, Commands.resolveAccessUser(message, ownerUserId, accessCommand.args), assertExecutionCurrent, message.chat.id)
+                            : await Commands.executeTelegramAccessCommand({
+                                command: accessCommand.name,
+                                args: accessCommand.args,
+                                message,
+                                accessControls: deps.accessControls,
+                                ownerUserId,
+                                assertCurrent: assertExecutionCurrent,
+                            });
                         assertExecutionCurrent();
                         const target = Updates.getTelegramMessageTarget(message);
                         await deps.sendTextReply(message.chat.id, message.message_id, replyHtml, {
@@ -1976,7 +2002,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                         return;
                     }
                 }
-                const profileAccess = deps.accessControls?.getProfileAccess() ?? botConfig.access;
+                const profileAccess = deps.accessControls?.getProfileAccess(true) ?? botConfig.access;
                 const groupEnabled = profileAccess?.groups?.some((entry) => entry.chatId === message.chat.id && entry.enabled);
                 if (!groupEnabled)
                     return;
@@ -2042,7 +2068,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                     const groupLabel = typeof chatTitle === "string" && chatTitle.trim()
                         ? chatTitle.trim()
                         : String(message.chat.id);
-                    const senderLabel = formatTelegramGroupPromptSender(message.from);
+                    const senderLabel = Media.formatTelegramSenderLabel(message.from);
                     const telegramPrefix = Turns.createTelegramTurnPrefix({
                         group: groupLabel,
                         ...(target.threadId !== undefined
@@ -2051,7 +2077,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                         ...(senderLabel ? { from: senderLabel } : {}),
                         ...(role === "allowed" ? { trust: "allowed" } : {}),
                     });
-                    const sourceContext = Media.buildTelegramReplyContextBlock(message, [], [], { formatUser: formatTelegramGroupPromptSender });
+                    const sourceContext = Media.buildTelegramReplyContextBlock(message, [], [], { formatUser: Media.formatTelegramSenderLabel });
                     const suffix = Turns.buildTelegramTurnPrompt({
                         telegramPrefix,
                         rawText: "",
@@ -2127,13 +2153,7 @@ export function createTelegramInboundRouteRuntime(deps) {
                 requestDispatchNextQueuedTelegramTurn(ctx);
                 return;
             }
-            if (typeof message.message_thread_id === "number") {
-                await deps.handleTelegramThreadTargetObserved?.({
-                    chatId: message.chat.id,
-                    threadId: message.message_thread_id,
-                }, ctx);
-                assertExecutionCurrent();
-            }
+            assertExecutionCurrent();
             if (deps.threadStore && typeof message.message_thread_id !== "number") {
                 await deps.threadStore.load();
                 assertExecutionCurrent();
@@ -2252,7 +2272,21 @@ export function createTelegramInboundRouteRuntime(deps) {
                 }
             }
             const assertExecutionCurrent = Updates.createTelegramUpdateExecutionFenceGuard(message);
-            const operation = async (assertRoutingCurrent = assertExecutionCurrent) => {
+            const epoch = deps.getCurrentLeaderEpoch?.();
+            const follower = deps.captureFollowerRegistrationAuthority?.();
+            const generation = deps.getSessionGeneration?.();
+            const owner = deps.configStore.getAllowedUserId();
+            const originalTarget = Updates.getTelegramMessageTarget(message);
+            const messageId = message.message_id;
+            const assertRoutingCurrent = () => {
+                assertExecutionCurrent();
+                follower?.();
+                if (epoch !== deps.getCurrentLeaderEpoch?.() || generation !== deps.getSessionGeneration?.() ||
+                    owner !== deps.configStore.getAllowedUserId() || deps.isContextActive?.(ctx) === false ||
+                    messageId !== message.message_id || !isDeepStrictEqual(originalTarget, Updates.getTelegramMessageTarget(message)))
+                    throw new Error("Telegram unbound routing authority changed.");
+            };
+            const operation = async () => {
                 assertRoutingCurrent();
                 if (!deps.threadStore) {
                     await textDispatch.handleMessage(message, ctx);
@@ -2387,28 +2421,16 @@ export function createTelegramInboundRouteRuntime(deps) {
                     const localInstance = !!instanceId && existing.instanceId === instanceId;
                     const localTopic = localInstance || (!!leaderProfileKey && existing.profileKey === leaderProfileKey);
                     if (existing.status === "active" && localTopic) {
-                        if (typeof existing.rerouteConfirmedAtMs !== "number" &&
-                            deps.getCurrentLeaderEpoch && deps.getCurrentLeaderEpoch() === undefined) {
-                            // Only the leader can publish Workspace confirmations. Never dirty the
-                            // follower's projection before a refused write, even on a same-cwd match.
-                            const registration = deps.captureFollowerRegistrationAuthority?.();
-                            if (!localInstance || !registration || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target))
-                                throw new TelegramApi.TelegramApiAuthorityError(false);
-                            registration();
-                            if (deps.getCurrentLeaderEpoch() !== undefined)
-                                throw new TelegramApi.TelegramApiAuthorityError(false);
-                            assertRoutingCurrent();
-                        }
-                        else if (typeof existing.rerouteConfirmedAtMs !== "number") {
-                            const nowMs = Date.now();
-                            deps.threadStore.upsert({
-                                ...existing,
-                                updatedAtMs: nowMs,
-                                rerouteConfirmedAtMs: nowMs,
-                            });
-                            await deps.threadStore.persist();
-                            assertRoutingCurrent();
-                        }
+                        // Hosting the Worker does not make this Pi a Workspace writer. Use the same
+                        // registered recipient even for the first input, before any title mutation.
+                        if (deps.captureFollowerRegistrationAuthority &&
+                            (!localInstance || !follower || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), target)))
+                            throw new TelegramApi.TelegramApiAuthorityError(false);
+                        assertRoutingCurrent();
+                        // No Workspace mutation remains for an already registered recipient. Its
+                        // semantic work and API calls have their own custody and admission.
+                        if (follower)
+                            return "registered";
                         await textDispatch.handleMessage(message, ctx);
                         return;
                     }
@@ -2536,28 +2558,20 @@ export function createTelegramInboundRouteRuntime(deps) {
                 await sendUnboundRerouteChooser(message, ctx);
                 return;
             };
-            if (!deps.runWorkspaceOperation)
-                return operation();
-            const epoch = deps.getCurrentLeaderEpoch?.();
-            const follower = epoch === undefined ? deps.captureFollowerRegistrationAuthority?.() : undefined;
-            const generation = deps.getSessionGeneration?.();
-            const owner = deps.configStore.getAllowedUserId();
-            const originalTarget = Updates.getTelegramMessageTarget(message);
-            const messageId = message.message_id;
-            const assertRoutingCurrent = () => {
-                assertExecutionCurrent();
-                follower?.();
-                if (epoch !== deps.getCurrentLeaderEpoch?.() || generation !== deps.getSessionGeneration?.() ||
-                    owner !== deps.configStore.getAllowedUserId() || deps.isContextActive?.(ctx) === false ||
-                    messageId !== message.message_id || !isDeepStrictEqual(originalTarget, Updates.getTelegramMessageTarget(message)))
-                    throw new Error("Telegram unbound routing authority changed.");
-            };
-            return deps.runWorkspaceOperation({
+            const route = !deps.runWorkspaceOperation ? await operation() : await deps.runWorkspaceOperation({
                 operationId: `workspace-unbound:${message.chat.id}:${message.message_id}`,
                 operationKind: "workspace.route-unbound-thread",
                 assertCurrent: epoch !== undefined || follower ? assertRoutingCurrent : undefined,
                 scopes: [{ kind: "profile" }],
-            }, () => operation(assertRoutingCurrent));
+            }, operation);
+            if (route === "registered") {
+                assertRoutingCurrent();
+                // Pressure can retire a slot after inspection, before local registration notices.
+                if (!originalTarget || !isDeepStrictEqual(deps.getRegisteredFollowerTarget?.(), originalTarget) ||
+                    !deps.isPublishedRecipientCurrent?.(ctx, originalTarget))
+                    throw new TelegramApi.TelegramApiAuthorityError(false);
+                await textDispatch.handleMessage(message, ctx);
+            }
         },
     });
     return {

@@ -101,13 +101,27 @@ test("Workspace instance ordinals keep their legacy letter encoding and reject u
 
 test("Workspace precomputed-key construction preserves stored key spelling without reinterpretation", () => {
   const key = "--retained-exact-key--";
-  assert.deepEqual(Identity.createTelegramWorkspaceBindingIdentityWithKey("/repo", key, 1), {
+  const raw: string = "/repo/./";
+  const cwd = normalizeTelegramWorkspacePath(raw);
+  if (false) {
+    // @ts-expect-error Raw paths are not Workspace identities.
+    const invalid: Identity.TelegramWorkspacePath = raw;
+    void invalid;
+    // @ts-expect-error Precomputed keys do not validate their caller's path.
+    Identity.createTelegramWorkspaceBindingIdentityWithKey(raw, key, 0);
+    // @ts-expect-error Normalization may reject the input.
+    Identity.createTelegramWorkspaceBindingIdentityWithKey(cwd, key, 0);
+  }
+  assert.ok(cwd);
+  const path: string = cwd;
+  assert.equal(path, "/repo");
+  assert.deepEqual(Identity.createTelegramWorkspaceBindingIdentityWithKey(cwd, key, 1), {
     cwd: "/repo", workspaceKey: key, instanceSlot: "b", bindingKey: key + "b",
   });
-  const session = Identity.createTelegramWorkspaceBindingIdentityWithKey("/repo", key, 0, " session ")!;
+  const session = Identity.createTelegramWorkspaceBindingIdentityWithKey(cwd, key, 0, " session ")!;
   assert.equal(session.cwd, "/repo");
   assert.equal(session.workspaceKey, key);
   assert.equal(session.bindingKey, key + "-s-" + createHash("sha256").update("session").digest("hex"));
-  assert.equal(Identity.createTelegramWorkspaceBindingIdentityWithKey("/repo", key, 0, ""), undefined);
+  assert.equal(Identity.createTelegramWorkspaceBindingIdentityWithKey(cwd, key, 0, ""), undefined);
 });
 

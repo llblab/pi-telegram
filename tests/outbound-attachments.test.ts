@@ -68,6 +68,8 @@ test(`Artifact descriptor capture rejects observed source races (${change})`, { 
     fd.read = (async (...readArgs: unknown[]) => {
       const result = await Reflect.apply(read, fd, readArgs);
       if (change.endsWith("after-read")) await writeFile(path, change === "grow-after-read" ? "original-extra" : change === "truncate-after-read" ? "x" : "modified");
+      // Same-size writes can share a filesystem timestamp tick. Make the metadata change observable.
+      if (change === "mutate-after-read") await fileSystem.utimes(path, 946684800, 946684800);
       readsSettled = true; return result;
     }) as typeof fd.read;
     fd.close = async () => { assert.ok(readsSettled || !change.endsWith("after-read")); await close(); closed = true; };

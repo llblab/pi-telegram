@@ -77,10 +77,10 @@ test(`Proactive group delivery requires one exact configured group target (${sce
     getTargetPolicyView: () => ({ canDeliver: true, ownsDirect: scenario !== "follower", allowedChatId: 42, threaded: true }),
     groupDelivery: {
       getReplySource() { return assert.fail("Proactive send must not inspect the inbound update"); },
-      getDirectJournalBindingKey() { return assert.fail("Proactive send needs no journal source"); },
+      getJournalBindingKey() { return assert.fail("Proactive send needs no journal source"); },
       isAllowed: (kind, profile, candidate) => allowed && isTelegramGroupDeliveryAllowed(config, kind, profile, candidate),
       captureProfileScope: () => () => true,
-      captureDirectAuthority: () => () => {},
+      captureHostAuthority: () => () => {},
       async call(method, body, options) {
         assert.ok(options.assertAuthority);
         options.assertAuthority();

@@ -593,6 +593,7 @@ export interface TelegramQuestionLifetimeOwner {
     }>) => (() => void);
 }
 interface TelegramGroupReplySource {
+    updateId: number;
     target: Readonly<TelegramDeliveryTarget>;
     messageId: number;
     senderId: number;
@@ -678,11 +679,17 @@ export interface TelegramBridgeDeliveryRuntimeDeps {
     isTransportActive?: () => boolean;
     groupDelivery?: {
         getReplySource(update: unknown): TelegramGroupReplySource | undefined;
-        getDirectJournalBindingKey(): string | undefined;
+        ownsWorkerHost?(): boolean;
+        getJournalBindingKey(): string | undefined;
         isAllowed(kind: TelegramGroupScope["kind"], profile: string, target: Readonly<TelegramDeliveryTarget>): boolean;
         captureProfileScope(profile: string): () => boolean;
-        captureDirectAuthority(): (() => void) | undefined;
-        call(method: "getChat" | "sendMessage", body: Record<string, unknown>, options: TelegramApiCallOptions): Promise<unknown>;
+        captureHostAuthority(): (() => void) | undefined;
+        call(method: "getChat" | "sendMessage", body: Record<string, unknown>, options: TelegramApiCallOptions, publication: {
+            id: string;
+            part: number;
+            threadId?: number;
+            updateId?: number;
+        }): Promise<unknown>;
     };
     api: Pick<TelegramBridgeApiRuntime, "sendMessage" | "editMessageText" | "deleteMessage" | "sendChatAction" | "captureArtifactTransport">;
     recordOwnership: (input: {

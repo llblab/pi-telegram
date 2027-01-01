@@ -63,7 +63,7 @@ function getCanonicalTelegramBusEndpoint(input, identity, pipePrefix, socketPref
         .slice(0, 16);
     return input.platform === "win32"
         ? getTelegramBusPipePath({
-            agentDir: input.agentDir,
+            agentDir: resolveTelegramRuntimeDir(input.agentDir),
             scope: `${pipePrefix}-${scope}`,
         })
         : requireCanonicalUnixEndpoint(join(resolveTelegramRuntimeDir(input.agentDir), `${socketPrefix}.${scope}.sock`));
