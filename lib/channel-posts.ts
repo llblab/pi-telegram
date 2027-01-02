@@ -11,6 +11,8 @@ import { basename } from "node:path";
 
 import { Type } from "@sinclair/typebox";
 
+import { renderTelegramMessage } from "./rendering.ts";
+
 import { createTelegramUpdateJournalBotIdentity } from "./journal.ts";
 import {
   getTelegramJournalPublicationPaths,
@@ -304,6 +306,7 @@ export async function publishTelegramChannelPost(input: {
   send(
     channel: TelegramChannelPostAddress,
     markdown: string,
+    channelId: number,
   ): Promise<{
     messageId: number;
     chat: { id: number; type: string };
@@ -338,7 +341,7 @@ export async function publishTelegramChannelPost(input: {
       "Telegram channel post outcome is unknown; refusing automatic replay.",
     );
   }
-  const sent = await input.send(input.channel, input.markdown);
+  const sent = await input.send(input.channel, input.markdown, observed.id);
   if (sent.chat.type !== "channel" || sent.chat.id !== observed.id) {
     throw new Error(
       "Telegram channel post response identity did not match the verified channel.",
@@ -796,11 +799,12 @@ function findTelegramChannelPostRecord(
 export function openTelegramChannelPostJournalStore(input: {
   profileName: string;
   botToken: string;
+  agentDir?: string;
 }): TelegramChannelPostJournalStore {
   return createTelegramChannelPostJournalStore({
     ...resolveTelegramServiceJournalStorage(
       "channel-posts",
-      undefined,
+      input.agentDir,
       input.profileName,
     ),
     profileName: input.profileName,
@@ -808,6 +812,71 @@ export function openTelegramChannelPostJournalStore(input: {
       botToken: input.botToken,
     }).tokenSha256,
   });
+}
+
+/** Render retained authored Markdown with the same Telegram HTML contract as publication. */
+export function renderTelegramChannelPostMarkdown(markdown: string): string {
+  return renderTelegramMessage(markdown, { mode: "markdown" })
+    .map((chunk) => chunk.text)
+    .join("\n");
+}
+
+export interface TelegramChannelPostMutationOperation {
+  kind: "editText" | "editCaption" | "delete";
+  operationId: string;
+  mutationId: string;
+  channelId: number;
+  messageId: number;
+  text?: string;
+  caption?: string;
+}
+
+/** Verify one retained mutation fence against the exact requested operation. */
+export function verifyTelegramChannelPostMutation(
+  record: TelegramChannelPostRecord | undefined,
+  operation: TelegramChannelPostMutationOperation,
+): {
+  requestedChannel: TelegramChannelPostAddress;
+  channelId: number;
+  messageId: number;
+  text?: string;
+  caption?: string;
+} {
+  if (!record || record.operationId !== operation.operationId) {
+    throw new TelegramChannelPostJournalError(
+      "conflict",
+      "Telegram channel post mutation record is unavailable.",
+    );
+  }
+  if (operation.kind === "delete") {
+    if (record.state !== "delete-outcome-unknown")
+      throw new TelegramChannelPostJournalError("conflict", "Telegram channel post deletion authority is stale.");
+    if (record.mutationId !== operation.mutationId ||
+        record.channelId !== operation.channelId || record.messageId !== operation.messageId) {
+      throw new TelegramChannelPostJournalError("conflict", "Telegram channel post mutation identity is unconfirmed.");
+    }
+    return { requestedChannel: record.requestedChannel, channelId: record.channelId, messageId: record.messageId };
+  }
+  if (record.state !== "edit-outcome-unknown")
+    throw new TelegramChannelPostJournalError("conflict", "Telegram channel post edit authority is stale.");
+  if (record.mutationId !== operation.mutationId ||
+      record.channelId !== operation.channelId || record.messageId !== operation.messageId) {
+    throw new TelegramChannelPostJournalError("conflict", "Telegram channel post mutation identity is unconfirmed.");
+  }
+  if (operation.kind === "editCaption") {
+    if (!record.media)
+      throw new TelegramChannelPostJournalError("conflict", "Telegram channel post caption mutation requires retained media identity.");
+    const caption = renderTelegramChannelPostMarkdown(record.attemptedMarkdown);
+    if (caption.length === 0 || caption.length > 4096 || caption !== operation.caption)
+      throw new TelegramChannelPostJournalError("conflict", "Telegram channel post caption mutation content is unconfirmed.");
+    return { requestedChannel: record.requestedChannel, channelId: record.channelId, messageId: record.messageId, caption };
+  }
+  if (record.media)
+    throw new TelegramChannelPostJournalError("conflict", "Telegram channel post text mutation requires a text post.");
+  const text = renderTelegramChannelPostMarkdown(record.attemptedMarkdown);
+  if (text.length === 0 || text.length > 100_000 || text !== operation.text)
+    throw new TelegramChannelPostJournalError("conflict", "Telegram channel post text mutation content is unconfirmed.");
+  return { requestedChannel: record.requestedChannel, channelId: record.channelId, messageId: record.messageId, text };
 }
 
 export function createTelegramChannelPostJournalStore(

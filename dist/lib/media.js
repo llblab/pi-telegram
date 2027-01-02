@@ -5,8 +5,29 @@
  */
 import { basename, dirname } from "node:path";
 import * as Machine from "./machine.js";
-const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
+export const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 4096;
+// A chooser selects a prompt destination, not a command. Album membership already
+// proves that restriction; only standalone copies need a separate durable marker.
+export const TELEGRAM_REROUTED_FILE_FIELD = "pi_telegram_rerouted_file";
+// Symbols survive local message spreads but not the raw handler's structured clone.
+const forwardedAlbum = Symbol("telegram.forwarded-album");
+const reroutedFile = Symbol("telegram.rerouted-file");
+export function bindTelegramReroutedFile(message) {
+    return { ...message, [reroutedFile]: true };
+}
+export function isTelegramReroutedMedia(message) {
+    return reroutedFile in message || forwardedAlbum in message;
+}
+export function bindTelegramForwardedAlbum(message, ids) {
+    if (!("media_group_id" in message) ||
+        typeof message.media_group_id !== "string" || !message.media_group_id.trim() ||
+        !Array.isArray(ids) || ids.length < 2 || ids.length > 10 ||
+        !ids.every((id, i) => Number.isSafeInteger(id) && id > (i ? ids[i - 1] : 0)) ||
+        !("message_id" in message) || !ids.includes(message.message_id))
+        throw new Error("Invalid Telegram forwarded album membership.");
+    return { ...message, [forwardedAlbum]: Object.freeze([...ids]) };
+}
 const ATTACHMENT_MIME = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/u;
 function attachmentString(value, max) {
     return typeof value === "string" && value.length > 0 && value.length <= max && !!value.trim() && value.isWellFormed() &&
@@ -209,6 +230,21 @@ function formatTelegramContextAttributeValue(value) {
         .replace(/\s+/g, " ")
         .trim();
     return normalized || undefined;
+}
+/** A human-readable label without the numeric identity used by access commands. */
+export function formatTelegramUserLabel(user) {
+    if (typeof user.username === "string" && user.username.trim()) {
+        return `@${user.username.trim().replace(/^@/u, "")}`;
+    }
+    return [user.first_name, user.last_name]
+        .filter((part) => typeof part === "string" && part.trim().length > 0)
+        .map(part => part.trim())
+        .join(" ") || undefined;
+}
+export function formatTelegramSenderLabel(user) {
+    if (!user)
+        return undefined;
+    return formatTelegramUserLabel(user) ?? (typeof user.id === "number" ? String(user.id) : undefined);
 }
 function formatTelegramUser(user) {
     if (!user)
@@ -439,7 +475,7 @@ export function transitionTelegramPendingGroups(state, event, config) {
         return { ...group, timerId: null };
     };
     const armTimer = (key, group, delayMs) => {
-        if (group.suspended)
+        if (group.suspended || (group.expectedIds && group.messages.length !== group.expectedIds.length))
             return group;
         nextTimerId += 1;
         effects.push({ type: "armTimer", key, timerId: nextTimerId, delayMs });
@@ -456,6 +492,11 @@ export function transitionTelegramPendingGroups(state, event, config) {
         const batch = boundary < 0
             ? [...group.messages]
             : group.messages.slice(0, boundary + 1);
+        if (group.expectedIds) {
+            batch.sort((a, b) => a.message_id - b.message_id);
+            if (batch.length !== group.expectedIds.length || group.expectedIds.some((id, i) => batch[i].message_id !== id))
+                return group;
+        }
         nextDispatchId += 1;
         effects.push({
             type: "dispatch",
@@ -481,6 +522,7 @@ export function transitionTelegramPendingGroups(state, event, config) {
         case "queued": {
             let group = groups.get(event.key) ?? {
                 messages: [],
+                ...(event.expectedIds && { expectedIds: event.expectedIds }),
                 timerId: null,
                 dispatch: null,
                 suspended: false,
@@ -659,9 +701,12 @@ export function createTelegramPendingGroups(options) {
         return undefined;
     };
     const awaitBatch = async (key) => {
-        const id = machine.state.groups.get(key)?.dispatch?.id;
-        if (id !== undefined)
-            await batches.get(id);
+        const group = machine.state.groups.get(key);
+        // Let durable reaction handling retry instead of applying the reaction to an absent queue item.
+        if (group?.expectedIds && !group.dispatch)
+            throw new Error("Telegram album is not ready for a reaction.");
+        if (group?.dispatch)
+            await batches.get(group.dispatch.id);
     };
     return {
         get: (key) => machine.state.groups.get(key),
@@ -715,8 +760,9 @@ export function createTelegramMediaGroupController(options = {}) {
             const key = getTelegramMediaGroupKey(message);
             if (!key)
                 return false;
+            const ids = message[forwardedAlbum];
             groups.queue({
-                key,
+                ...(ids ? { key: JSON.stringify([key, ids]), expectedIds: ids } : { key }),
                 message,
                 ...(context === undefined ? {} : { context }),
                 delayMs: debounceMs,

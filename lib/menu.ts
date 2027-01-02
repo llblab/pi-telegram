@@ -74,28 +74,9 @@ export {
   updateTelegramModelMenuMessage,
 } from "./menu-model.ts";
 export type {
-  BuildTelegramModelCallbackPlanParams,
-  BuildTelegramModelMenuStateParams,
-  CachedTelegramModelMenuInputs,
-  MenuSettingsManager,
-  StoredTelegramModelMenuState,
   TelegramMenuMessageRuntimeDeps,
-  TelegramMenuMutationResult,
-  TelegramMenuRenderPayload,
-  TelegramMenuSelectionResult,
-  TelegramModelCallbackPlan,
-  TelegramModelMenuCallbackDeps,
-  TelegramModelMenuInputCacheDeps,
-  TelegramModelMenuOpenDeps,
-  TelegramModelMenuPage,
   TelegramModelMenuRuntime,
-  TelegramModelMenuRuntimeContext,
-  TelegramModelMenuRuntimeOptions,
   TelegramModelMenuState,
-  TelegramModelMenuStateBuilderContext,
-  TelegramModelMenuStateBuilderDeps,
-  TelegramModelMenuStoreOptions,
-  TelegramModelScope,
   TelegramReplyMarkup,
 } from "./menu-model.ts";
 export {
@@ -106,10 +87,6 @@ export {
   sendTelegramStatusMessage,
   updateTelegramStatusMessage,
 } from "./menu-status.ts";
-export type {
-  TelegramStatusMenuCallbackDeps,
-  TelegramStatusMenuOpenDeps,
-} from "./menu-status.ts";
 export {
   buildTelegramThinkingMenuRenderPayload,
   buildThinkingMenuReplyMarkup,
@@ -117,10 +94,6 @@ export {
   handleTelegramThinkingMenuCallbackAction,
   openTelegramThinkingMenu,
   updateTelegramThinkingMenuMessage,
-} from "./menu-thinking.ts";
-export type {
-  TelegramThinkingMenuCallbackDeps,
-  TelegramThinkingMenuOpenDeps,
 } from "./menu-thinking.ts";
 
 export interface TelegramMenuCallbackEntryDeps {

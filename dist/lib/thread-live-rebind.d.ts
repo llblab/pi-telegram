@@ -36,6 +36,8 @@ export interface TelegramLiveRebindSelection<TMessage> {
     record: Threads.TelegramTopicTargetRecord;
     messages: TMessage[];
     readonly choice: LiveRebindChoice;
+    readonly pollingChooser?: TelegramPollingRebindChooser;
+    readonly pollingCallback?: string;
     extensionKind?: Commands.PreparedSelectedCommand["kind"];
     coordinator?: ReturnType<typeof createTelegramLiveRebindCoordinator>;
     commandCompletionWaited?: true;
@@ -76,14 +78,34 @@ type TelegramLiveRebindSelectedCommandReference = {
     preparedSource: Bus.TelegramBusPreparedCommandSource;
     selectedCommand: Bus.TelegramBusSelectedCommandInput;
 };
+/** Only correlation data lives on the Worker chooser, never the command carrier or coordinator. */
+export interface TelegramPollingRebindChooser {
+    readonly chooser: {
+        chatId: number;
+        threadId?: number;
+        messageId: number;
+    };
+    readonly selected?: number;
+    readonly choices: {
+        matchesCommandRestore(data: string, name: string, threadId: number, incarnation: string): boolean;
+    };
+    readonly sources: readonly {
+        updateId: number;
+    }[];
+    commandReference?: TelegramLiveRebindSelectedCommandReference;
+}
 /** One warm live attempt with independent leader input/cleanup grants and exact peer donor settlement; no startup recovery or legacy Restore ACK. */
+type RebindStateEntry = (commit: (loan: NonNullable<Threads.TelegramWorkspaceRestoreAuthority["stateLoan"]>) => void, current: () => boolean) => void | Promise<void>;
 export declare function createTelegramLiveRebindCoordinator(input: {
+    enterState?: RebindStateEntry;
+    /** Only the shared polling command path can confirm a late ACK outside the original admission. */
+    lateAdmission?: TelegramLiveRebindRuntimeDeps<unknown>["runWorkspaceOperation"];
     request: Threads.TelegramWorkspaceRestoreRequest;
     /** Captures caller source/reference, admission, profile, transport and Pi lifetime. */
     authority: Threads.TelegramWorkspaceRestoreAuthority;
     messages: readonly unknown[];
     restoreStore: Threads.TelegramWorkspaceRestore;
-    threadStore: Pick<Threads.TelegramTopicTargetStore, "withWorkspaceRestoreSnapshot" | "withBoundedWorkspaceRestoreSnapshot">;
+    threadStore: Pick<Threads.TelegramTopicTargetStore, "withWorkspaceRestoreSnapshot" | "withBoundedWorkspaceRestoreSnapshot" | "withWorkspaceLiveRebindSnapshot">;
     getRecipient(): (Threads.TelegramWorkspaceRestoreRecipient & {
         bindingKey: string;
     }) | undefined;
@@ -119,10 +141,13 @@ export declare function createTelegramLiveRebindCoordinator(input: {
     selectedCommandReference(): TelegramLiveRebindSelectedCommandReference | undefined;
     /** Observe only an already-issued leader command; never prepares, relocates or executes input. */
     observeCommandCompletion(): "unknown" | "released" | undefined;
+    /** One warm observation chain, never a new command, release attempt or admission fallback. */
+    observeLateCommand(): Promise<boolean>;
     advance(): Promise<"protected" | "unknown" | "released">;
 };
 /** Routing ports shared with Live Rebind; the inbound route dependencies extend this contract. */
 export interface TelegramLiveRebindRuntimeDeps<TContext> {
+    enterState?: RebindStateEntry;
     configStore: Pick<TelegramConfigStore, "get" | "getAllowedUserId" | "persistAllowedUserId" | "persist"> & {
         set?: TelegramConfigStore["set"];
     };
@@ -197,7 +222,19 @@ export interface TelegramLiveRebindRuntimePorts<TMessage extends TelegramRoutedM
     pendingUnboundReroutes: ReadonlyMap<string, TelegramLiveRebindPendingView<TMessage>>;
     restoreSettlementTasks: Set<Promise<void>>;
 }
-export declare function createTelegramLiveRebindRuntime<TContext, TMessage extends TelegramRoutedMessage>(deps: TelegramLiveRebindRuntimeDeps<TContext>, links: TelegramLiveRebindRuntimePorts<TMessage, TContext>): {
+type RebindDeps<C> = Omit<TelegramLiveRebindRuntimeDeps<C>, "configStore" | "telegramQueueStore" | "isIdle"> & {
+    isIdle?: (ctx: C) => boolean;
+    configStore: Pick<TelegramConfigStore, "getAllowedUserId">;
+    telegramQueueStore?: Queue.TelegramQueueStateStore<C>;
+};
+type RebindPorts<M extends TelegramRoutedMessage, C> = TelegramLiveRebindRuntimePorts<M, C> | {
+    pollingChoosers: ReadonlyMap<number, {
+        expiresAtMs: number;
+        view?: TelegramPollingRebindChooser;
+    }>;
+    restoreSettlementTasks: Set<Promise<void>>;
+};
+export declare function createTelegramLiveRebindRuntime<TContext, TMessage extends TelegramRoutedMessage>(deps: RebindDeps<TContext>, links: RebindPorts<TMessage, TContext>): {
     classifyStagedMenu: (action: Commands.TelegramCommandAction) => "menu" | "help" | undefined;
     chooseLiveRebind: (pending: TelegramLiveRebindPendingView<TMessage>, record: Threads.TelegramTopicTargetRecord) => LiveRebindChoice | undefined;
     prepareLiveSelection: (selection: TelegramLiveRebindSelection<TMessage>, selectedTarget: Queue.TelegramQueueTarget & {

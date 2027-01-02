@@ -4,7 +4,7 @@
  * Owns conservative delayed grouping for Telegram text messages that look like automatic long-message splits
  */
 import { setTimeout as waitForTimeout } from "node:timers/promises";
-import { createTelegramPendingGroups, extractTelegramMessageText, isTelegramForwardedMessage, } from "./media.js";
+import { createTelegramPendingGroups, extractTelegramMessageText, isTelegramForwardedMessage, isTelegramReroutedMedia, } from "./media.js";
 const TELEGRAM_TEXT_GROUP_DEBOUNCE_MS = 1000;
 const TELEGRAM_TEXT_GROUP_MIN_SPLIT_LENGTH = 3600;
 const TELEGRAM_TEXT_GROUP_MAX_MESSAGE_ID_GAP = 12;
@@ -155,6 +155,9 @@ export function createTelegramTextGroupController(options = {}) {
                 plannedForwardCommentEnds.add(identity);
         },
         queueMessage: ({ message, context, dispatchMessages }) => {
+            // A file selection is independent of adjacent text, even when its caption says /stop.
+            if (isTelegramReroutedMedia(message))
+                return false;
             const identity = getTelegramTextGroupMessageIdentity(message);
             const key = getTelegramTextGroupKey(message);
             const plannedStart = plannedForwardCommentStarts.delete(identity);

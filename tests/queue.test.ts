@@ -708,6 +708,57 @@ test("Native Steer protects the target before settlement and releases only the c
   }
 });
 
+for (const revoke of ["before-reuse", "commit", "status", "settled", "first-settled", "retargeted"] as const)
+test(`Native Steer requires the original live protection for each packet (${revoke})`, () => {
+  const turn = (order: number) => createQueueTestPromptTurn({ chatId: 7, target: { chatId: 7, threadId: 42 },
+    queueLane: "steer", queueOrder: order, laneOrder: order });
+  const reuse = revoke !== "first-settled" && revoke !== "retargeted";
+  const pending = turn(reuse ? 2 : 1);
+  const store = createTelegramQueueStore([reuse ? turn(1) : pending]);
+  let current = true, commits = 0, acquisitions = 0, releases = 0;
+  const runtime = createTelegramSteerBoundaryRuntime({ ...store, getGeneration: () => 1,
+    isContextCurrent: () => true, isBlocked: () => false, isItemCurrent: () => true,
+    isItemReady: () => true, getActiveTurn: () => undefined, discardItem: () => false,
+    acquireActiveTurnProtection() {
+      acquisitions++;
+      return Object.assign(() => { releases++; }, {
+        assertCurrent() { if (!current) throw new Error("Registration replaced"); },
+      });
+    },
+    commitPacket(items) {
+      commits++;
+      if (items[0] === pending) {
+        if (revoke === "commit") current = false;
+        if (revoke === "settled" || revoke === "first-settled") runtime.releaseNativeSteerProtection(1);
+        if (revoke === "retargeted") pending.target!.threadId = 43;
+      }
+      return true;
+    },
+    updateStatus() { if (commits === 2 && revoke === "status") current = false; },
+  });
+  const step = () => runtime.onTurnEnd({ turnIndex: commits, outcome: "completed" }, "ctx");
+  if (reuse) {
+    assert.equal(step()?.continue, true);
+    store.setQueuedItems([pending]);
+  }
+  if (revoke === "before-reuse") current = false;
+  assert.equal(step(), undefined);
+  assert.equal(acquisitions, 1);
+  assert.equal(releases, reuse && revoke !== "settled" ? 0 : 1, "Only the previous packet can retain a lease");
+  if (revoke === "before-reuse") {
+    assert.strictEqual(store.getQueuedItems()[0], pending);
+    assert.equal(pending.steerAttempted, undefined);
+    assert.equal(commits, 1);
+  } else {
+    assert.equal(pending.steerAttempted, true);
+    current = true;
+    assert.equal(step(), undefined, "An attempted packet cannot replay");
+    assert.equal(commits, reuse ? 2 : 1);
+  }
+  runtime.releaseNativeSteerProtection(1);
+  assert.equal(releases, 1);
+});
+
 test("Steer boundary withholds blocked or stale work before any source disposition", () => {
   for (const mode of ["blocked", "stale", "aborted", "error", "changed-during-read", "changed-during-acquire", "wrong-active-target"] as const) {
     const turn = createQueueTestPromptTurn({ queueLane: "steer" });
@@ -1063,6 +1114,8 @@ test("Queue handoff payload preserves prompts and reconstructs controls without 
     ],
   });
   const promptPayload = createTelegramQueueHandoffPayload(prompt);
+  assert.throws(() => createTelegramQueueHandoffPayload({ ...prompt, queueLane: "control" }), /continuations/);
+  assert.equal(parseTelegramQueueHandoffPayload({ ...promptPayload, queueLane: "control" }), undefined);
   const textEdit = { promptStart: 7, historyStart: 0, folded: false, parts: [[2, 6]], emptySummary: "" };
   const wire = { ...createTelegramQueueHandoffPayload(createQueueTestPromptTurn({
     admissionReceipts: [receipt], content: [{ type: "text", text: "handoff prompt" }],
@@ -3704,119 +3757,67 @@ test("Agent end transparently intercepts text reply for voice-preferred turn", a
   ]);
 });
 
-test("Agent end falls back to text when voice handler throws in always mode", async () => {
-  const events: unknown[] = [];
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyRequired: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "Fallback text reply" },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {
-      events.push("reset");
-    },
-    updateStatus: () => {
-      events.push("status");
-    },
-    clearPreview: async () => {
-      events.push("clear");
-    },
-    setPreviewPendingText: () => {
-      events.push("preview");
-    },
-    finalizeMarkdownPreview: async () => {
-      events.push("finalize");
-      return true;
-    },
-    sendMarkdownReply: async (_chatId, _replyToMessageId, markdown) => {
-      events.push(`text:${markdown}`);
-    },
-    sendTextReply: async () => {
-      events.push("fallback");
-    },
-    sendQueuedAttachments: async () => {
-      events.push("attachments");
-    },
-    planOutboundReply: (markdown) => ({ markdown }),
-    sendOutboundReplyArtifacts: async () => {
-      throw new Error("TTS service unavailable");
-    },
-    recordRuntimeEvent: (category, error, _details) => {
-      events.push(`error:${category}:${(error as Error).message}`);
-    },
-    dispatchNextQueuedTelegramTurn: () => {
-      events.push("dispatch");
-    },
+for (const [mode, voice] of [
+  ["always", { voiceReplyRequired: true }],
+  ["voice-received", { voiceReplyPreferred: true }],
+] as const) {
+  test(`Agent end falls back to text when voice handler throws in ${mode} mode`, async () => {
+    const events: unknown[] = [];
+    const turn: PendingTelegramTurn = {
+      ...createQueueTestPromptTurn(),
+      ...voice,
+    };
+    await handleTelegramAgentEndRuntime({
+      turn,
+      assistant: { text: "Fallback text reply" },
+      foldQueuedPromptsIntoHistory: false,
+      resetRuntimeState: () => {
+        events.push("reset");
+      },
+      updateStatus: () => {
+        events.push("status");
+      },
+      clearPreview: async () => {
+        events.push("clear");
+      },
+      setPreviewPendingText: () => {
+        events.push("preview");
+      },
+      finalizeMarkdownPreview: async () => {
+        events.push("finalize");
+        return true;
+      },
+      sendMarkdownReply: async (_chatId, _replyToMessageId, markdown) => {
+        events.push(`text:${markdown}`);
+      },
+      sendTextReply: async () => {
+        events.push("fallback");
+      },
+      sendQueuedAttachments: async () => {
+        events.push("attachments");
+      },
+      planOutboundReply: (markdown) => ({ markdown }),
+      sendOutboundReplyArtifacts: async () => {
+        throw new Error("TTS service unavailable");
+      },
+      recordRuntimeEvent: (category, error, _details) => {
+        events.push(`error:${category}:${(error as Error).message}`);
+      },
+      dispatchNextQueuedTelegramTurn: () => {
+        events.push("dispatch");
+      },
+    });
+    assert.deepEqual(events, [
+      "reset",
+      "status",
+      "clear",
+      "error:delivery:TTS service unavailable",
+      "text:Fallback text reply",
+      "attachments",
+      "dispatch",
+    ]);
   });
-  assert.deepEqual(events, [
-    "reset",
-    "status",
-    "clear",
-    "error:delivery:TTS service unavailable",
-    "text:Fallback text reply",
-    "attachments",
-    "dispatch",
-  ]);
-});
-
-test("Agent end falls back to text when voice handler throws in voice-received mode", async () => {
-  const events: unknown[] = [];
-  const turn: PendingTelegramTurn = {
-    ...createQueueTestPromptTurn(),
-    voiceReplyPreferred: true,
-  };
-  await handleTelegramAgentEndRuntime({
-    turn,
-    assistant: { text: "Fallback text reply" },
-    foldQueuedPromptsIntoHistory: false,
-    resetRuntimeState: () => {
-      events.push("reset");
-    },
-    updateStatus: () => {
-      events.push("status");
-    },
-    clearPreview: async () => {
-      events.push("clear");
-    },
-    setPreviewPendingText: () => {
-      events.push("preview");
-    },
-    finalizeMarkdownPreview: async () => {
-      events.push("finalize");
-      return true;
-    },
-    sendMarkdownReply: async (_chatId, _replyToMessageId, markdown) => {
-      events.push(`text:${markdown}`);
-    },
-    sendTextReply: async () => {
-      events.push("fallback");
-    },
-    sendQueuedAttachments: async () => {
-      events.push("attachments");
-    },
-    planOutboundReply: (markdown) => ({ markdown }),
-    sendOutboundReplyArtifacts: async () => {
-      throw new Error("TTS service unavailable");
-    },
-    recordRuntimeEvent: (category, error, _details) => {
-      events.push(`error:${category}:${(error as Error).message}`);
-    },
-    dispatchNextQueuedTelegramTurn: () => {
-      events.push("dispatch");
-    },
-  });
-  assert.deepEqual(events, [
-    "reset",
-    "status",
-    "clear",
-    "error:delivery:TTS service unavailable",
-    "text:Fallback text reply",
-    "attachments",
-    "dispatch",
-  ]);
-});
+}
 
 for (const scenario of [
   "explicit-voice-markup",

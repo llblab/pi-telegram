@@ -5,6 +5,8 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import { getTelegramMediaGroupKey } from "../lib/media.ts";
+import type { TelegramUpdate } from "../lib/telegram-api.ts";
 import { existsSync, readSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -32,13 +34,20 @@ import { createTelegramConfigStore } from "../lib/config.ts";
 import { withTelegramFileTransaction, withTelegramRuntimeStateTransaction, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction } from "../lib/locks.ts";
 import { sweepFromPeer } from "./fixtures/workspace.ts";
 import { resolveTelegramFollowerJournalPath, resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath } from "../lib/paths.ts";
-import { createTelegramJournalSourceSerialization, discardRetiredTelegramSessionJournal,
+import { createTelegramJournalSourceSerialization, discardRetiredTelegramSessionJournal, TelegramJournalSourceBusyError, runTelegramJournalStatePhase,
   TELEGRAM_ROUTING_INPUT_TTL_MS,
+  canRetainTelegramRoutingText,
   createTelegramUpdateJournalBindingKey,
   createTelegramUpdateJournalEntryDigest,
+  createTelegramUpdateJournalInputSourceDigest,
+  transitionTelegramUpdateJournalInputAcquisition,
+  transitionTelegramUpdateJournalInputBegin,
+  transitionTelegramUpdateJournalInputCompletion,
+  transitionTelegramUpdateJournalInputQueueGroup,
+  type TelegramUpdateJournalInputQueueGroupSource,
   createTelegramUpdateJournalBindingRuntime,
-  TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX,
   createTelegramUpdateJournalBotIdentity,
+  TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
   createTelegramUpdateQueueHandoffToken,
   discoverTelegramFollowerJournalPaths,
   discoverTelegramSessionJournalPaths,
@@ -62,10 +71,15 @@ import { createTelegramJournalSourceSerialization, discardRetiredTelegramSession
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_BYTES,
   TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_COUNT,
   createTelegramUpdateJournalStore,
+  createTelegramUnifiedInputJournalView,
+  prepareTelegramUnifiedPollingSource,
   getTelegramUpdateJournalAdmissionScopes,
   TelegramUpdateJournalError,
   type TelegramJournaledUpdate,
   type TelegramUpdateJournalAbandonedPendingEvidence,
+  type TelegramUpdateJournalEntry,
+  type TelegramUpdateJournalFile,
+  type TelegramUnifiedInputJournalCandidate,
   type TelegramUpdateJournalStoreOptions,
 } from "../lib/journal.ts";
 import {
@@ -367,15 +381,1294 @@ test(`Custody v${version} decodes input claims without granting the ordinary sto
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test("Unified 0.75.0 candidate codec reads combined snapshot/segments while active paths refuse unchanged", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-unified-codec-")));
+  const path = join(dir, "inbox.work.json");
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-unified-codec" });
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const claimOwner = { ...owner, acquisitionId: "claim-42", acquiredAtMs: 100 };
+  const queueOwner = { ...owner, acquisitionId: "queue-44", acquiredAtMs: 101 };
+  const pending = {
+    updateId: 42, update: { update_id: 42, message: { text: "original" } },
+    preApprovalExcluded: false, admittedAtMs: 90,
+    routingInput: { operatorUserId: 7, publishedAtMs: 95,
+      expiresAtMs: 95 + TELEGRAM_ROUTING_INPUT_TTL_MS, phase: "selected" as const,
+      chooser: { chatId: 7, messageId: 500 } },
+    state: "pending" as const,
+  };
+  const queued = {
+    updateId: 44, update: { update_id: 44, message: { text: "queued" } },
+    preApprovalExcluded: false, admittedAtMs: 91, state: "queued" as const,
+    queueKind: "prompt" as const, queueReceiptId: "receipt-44", queueOwner,
+    inputProvenance: { owner: claimOwner, recipientBindingKey: "workspace:receiver",
+      executionUpdate: { update_id: 44, message: { text: "routed-queued" } } },
+  };
+  const snapshot = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, revision: 1,
+    acceptedThroughUpdateId: 44, profile: "work", botIdentity, entries: [pending, queued] };
+  const { entries: _entries, ...base } = snapshot;
+  const input = { directory: dir, path, profile: "work", botIdentity,
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } };
+  const read = () => readTelegramUpdateJournalSource(input);
+  try {
+    await writeFile(path, JSON.stringify(snapshot));
+    await mkdir(`${path}.segments`);
+    const initial = read();
+    assert.equal(initial.kind, "present");
+    if (initial.kind !== "present") assert.fail("Expected unified snapshot evidence");
+    assert.deepEqual(initial.file.entries, [pending, queued]);
+    const decodedPending = initial.file.entries[0]!;
+    const decodedQueued = initial.file.entries[1]!;
+    assert.deepEqual(decodedPending, pending);
+    assert.deepEqual(decodedQueued, queued);
+    const routed = { update_id: 42, message: { text: "routed", message_thread_id: 9 } };
+    const acquired = transitionTelegramUpdateJournalInputAcquisition({
+      authority: initial.file,
+      expectedSource: createTelegramUpdateJournalEntryDigest(decodedPending),
+      owner, recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100,
+    });
+    assert.equal(acquired.kind, "acquired");
+    if (acquired.kind !== "acquired") assert.fail("Expected unified input acquisition");
+    assert.equal(acquired.claim.phase, "ready");
+    assert.deepEqual(acquired.entry.routingInput, decodedPending.routingInput);
+    const journalSnapshot = { ...snapshot, entries: [acquired.entry, queued] };
+    await writeFile(path, JSON.stringify(journalSnapshot));
+    const reread = read();
+    assert.equal(reread.kind, "present");
+    if (reread.kind !== "present") assert.fail("Expected persisted acquisition evidence");
+    assert.deepEqual(reread.file.entries, [acquired.entry, queued]);
+    assert.deepEqual(createTelegramUpdateJournalEntryDigest(reread.file.entries[0]!),
+      createTelegramUpdateJournalEntryDigest(acquired.entry));
+    const duplicate = transitionTelegramUpdateJournalInputAcquisition({
+      authority: reread.file,
+      expectedSource: createTelegramUpdateJournalEntryDigest(decodedPending),
+      owner, recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100,
+    });
+    assert.equal(duplicate.kind, "duplicate");
+    if (duplicate.kind !== "duplicate") assert.fail("Expected exact acquisition duplicate");
+    assert.deepEqual(duplicate.claim, acquired.claim);
+    assert.deepEqual(duplicate.entry, acquired.entry);
+    const completion = { ...createTelegramUpdateJournalEntryDigest(decodedQueued), completionSha256: "a".repeat(64) };
+    const selected = structuredClone(acquired.entry);
+    selected.inputClaim!.phase = "running";
+    const segment = { ...base, previousRevision: 1, revision: 2, upsertedEntries: [selected],
+      removedUpdateIds: [44], sourceCompletions: [completion] };
+    const segmentPath = join(`${path}.segments`, "0000000000000002.json");
+    await writeFile(segmentPath, JSON.stringify(segment));
+    const before = [await readFile(path), await readFile(segmentPath)];
+    const result = read();
+    assert.equal(result.kind, "present");
+    if (result.kind !== "present") assert.fail("Expected unified candidate evidence");
+    assert.equal(result.file.version, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    assert.deepEqual(result.file.entries, [selected]);
+    const projected = result.file.entries[0]!;
+    assert.deepEqual(projected.routingInput, pending.routingInput);
+    assert.deepEqual(projected.inputClaim, { ...acquired.claim, phase: "running" });
+    assert.deepEqual(result.file.sourceCompletions, [completion]);
+    assert.throws(() => inspectTelegramUpdateJournalFamily(input), error => isJournalError(error, "unsupported-version"));
+    for (const paired of [false, true]) {
+      const store = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity,
+        ...(paired ? { withPairingAdmission: <T>(publish: (excluded: boolean) => T) => publish(false) } : {}) });
+      assert.throws(() => store.read(), error => isJournalError(error, "unsupported-version"));
+    }
+    assert.deepEqual([await readFile(path), await readFile(segmentPath)], before);
+    for (const version of [6, "0.75.1"] as const) {
+      await writeFile(path, JSON.stringify({ ...snapshot, version }));
+      assert.throws(read, error => isJournalError(error, "unsupported-version"),
+        `snapshot version ${String(version)}`);
+    }
+    await writeFile(path, JSON.stringify(journalSnapshot));
+    const invalid: Array<[string, (value: typeof journalSnapshot) => void]> = [
+      ["missing cursor", value => Reflect.deleteProperty(value, "acceptedThroughUpdateId")],
+      ["missing veto", value => Reflect.deleteProperty(value.entries[0]!, "preApprovalExcluded")],
+      ["private text reply", value => Reflect.set(value.entries[0]!, "privateTextReply", {})],
+      ["private text input", value => Reflect.set(value.entries[0]!, "privateTextInput", {})],
+      ["provenance on pending", value => {
+        Reflect.deleteProperty(value.entries[0]!, "inputClaim");
+        Reflect.set(value.entries[0]!, "inputProvenance", { owner: claimOwner,
+          recipientBindingKey: "workspace:receiver" });
+      }],
+      ["claim and provenance", value => Reflect.set(value.entries[0]!, "inputProvenance", {
+        owner: claimOwner, recipientBindingKey: "workspace:receiver" })],
+      ["claim on queued", value => Reflect.set(value.entries[1]!, "inputClaim", {
+        phase: "ready", owner: claimOwner, recipientBindingKey: "workspace:receiver" })],
+      ["claim on failed", value => {
+        Object.assign(value.entries[0]!, { state: "failed",
+          failure: { attemptCount: 1, failedAtMs: 100, failureClass: "test", summary: "test" },
+          terminalAtMs: 100, terminalReason: "test" });
+      }],
+    ];
+    for (const [label, mutate] of invalid) {
+      const value = structuredClone(journalSnapshot);
+      mutate(value);
+      await writeFile(path, JSON.stringify(value));
+      const content = await readFile(path);
+      assert.throws(read, TelegramUpdateJournalError, label);
+      assert.deepEqual(await readFile(path), content, label);
+      await writeFile(path, JSON.stringify(journalSnapshot));
+    }
+    const segmentNegatives: Array<[string, TelegramUpdateJournalError["code"], (value: typeof segment) => void]> = [
+      ["digest", "invalid", bad => { bad.sourceCompletions[0]!.sourceSha256 = "f".repeat(64); }],
+      ["active-source", "invalid", bad => { bad.sourceCompletions[0]!.updateId = 42; }],
+      ["expiry change", "invalid", bad => {
+        bad.upsertedEntries[0]!.routingInput!.publishedAtMs += 1;
+        bad.upsertedEntries[0]!.routingInput!.expiresAtMs += 1;
+      }],
+      ["exclusion regression", "pairing-evidence", bad => {
+        bad.upsertedEntries[0]!.preApprovalExcluded = true;
+        Reflect.deleteProperty(bad.upsertedEntries[0]!, "inputClaim");
+      }],
+      ["numeric version", "unsupported-version", bad => { Reflect.set(bad, "version", 6); }],
+      ["unknown label", "unsupported-version", bad => { Reflect.set(bad, "version", "0.75.1"); }],
+    ];
+    for (const [label, code, mutate] of segmentNegatives) {
+      await writeFile(path, JSON.stringify(journalSnapshot));
+      await writeFile(segmentPath, JSON.stringify(segment));
+      const bad = structuredClone(segment);
+      mutate(bad);
+      await writeFile(segmentPath, JSON.stringify(bad));
+      const content = await readFile(segmentPath);
+      assert.throws(read, error => isJournalError(error, code), label);
+      assert.deepEqual(await readFile(segmentPath), content, label);
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Elected v1 cutover discards obsolete input only at the final rename and preserves the polling window", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    const store = createStore(path);
+    const updates = Array.from({ length: 10 }, (_, i) => ({ update_id: i + 1 }));
+    store.appendBatch(updates.slice(0, 8), 8);
+    const window = [9, 10].map(updateId => ({ updateId, sourceSha256: "a".repeat(64) }));
+    store.appendBatch(updates.slice(8), 10, undefined, window);
+    for (const [updateId, disposition] of [[1, "failed"], [2, "retry-wait"]] as const)
+      store.markExecutionFailure({ updateId, disposition, expectedAttemptCount: 0, failedAtMs: 1000,
+        failureClass: "fixture", summary: "fixture",
+        ...(disposition === "failed" ? { terminalReason: "fixture" } : { nextRetryAtMs: 2000 }) });
+    const departed = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(departed.status, 0);
+    const owner = { ...queueOwnerIdentity, processId: departed.pid, processBirthId: `${departed.pid}:departed` };
+    createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity: identity, queueRuntimeIdentity: owner })
+      .markQueued({ queueKind: "prompt", receiptId: "departed", sourceUpdateIds: [3, 4], owner });
+    const before = store.read(), counts: number[] = [];
+    let writes = 0, current = true;
+    const prepare = () => prepareTelegramUnifiedPollingSource({
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 30, maxWork: 100 } },
+      withSourceSerialization, withWriterAdmission: operation => operation(),
+      onRecovery(event) { counts.push(event.discardedEntryCount!); },
+      onPublicationBoundary(phase) { if (phase === "after-write-before-rename" && ++writes === 2) current = false; },
+    }, () => current);
+    assert.throws(prepare, { code: "conflict" });
+    assert.deepEqual(store.read(), before);
+    assert.deepEqual(counts, []);
+    current = true;
+    const next = prepare().readSnapshot();
+    assert.deepEqual([next.entries, next.acceptedThroughUpdateId, next.pollingBatch], [[], 10, window]);
+    assert.deepEqual(prepare().readSnapshot(), next);
+    assert.deepEqual(counts, [10]);
+  });
+});
+
+test("Unified polling startup preserves the predecessor window, refuses queue custody and fences bootstrap", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    let current = true, interrupt = false;
+    const prepare = () => prepareTelegramUnifiedPollingSource({
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } },
+      withSourceSerialization, withWriterAdmission: operation => operation(),
+      onPublicationBoundary(phase) { if (interrupt && phase === "after-write-before-rename") current = false; },
+    }, () => current);
+    const owner = { ...queueOwnerIdentity, processBirthId: getTelegramProcessBirthIdentity(process.pid, "live-cutover") };
+    const store = createTelegramUpdateJournalStore({ path, profileName: "work", botIdentity: identity, queueRuntimeIdentity: owner });
+    store.appendBatch([{ update_id: 10 }], 10);
+    const occupied = await readFile(path);
+    const group = { queueKind: "prompt" as const, receiptId: "predecessor", sourceUpdateIds: [10] };
+    const queueOwner = store.markQueued({ ...group, owner }).queueOwner!;
+    const handoff = { ...group, handoffToken: createTelegramUpdateQueueHandoffToken(), expectedOwner: queueOwner,
+      recipientOwner: { instanceId: "next", processId: 301, processBirthId: "next-birth", sessionGeneration: 2 } };
+    store.offerQueuedHandoff(handoff);
+    const protectedGroup = store.read();
+    const segments = async () => Promise.all((await readdir(`${path}.segments`)).sort().map(async name =>
+      [name, await readFile(join(`${path}.segments`, name))]));
+    const protectedSegments = await segments();
+    assert.throws(prepare, { code: "conflict" });
+    assert.deepEqual(await readFile(path), occupied);
+    assert.deepEqual(await segments(), protectedSegments);
+    assert.deepEqual(store.read(), protectedGroup);
+    store.cancelQueuedHandoff(handoff);
+    assert.throws(prepare, { code: "conflict" });
+    store.completeQueued([{ ...group, queueOwner }]);
+    const window = [{ updateId: 11, sourceSha256: "a".repeat(64) }];
+    store.appendBatch([], 11, undefined, window);
+    interrupt = true;
+    assert.throws(prepare, { code: "conflict" });
+    assert.equal(store.readPollingCursor(), 11);
+    current = true; interrupt = false;
+    const converted = prepare().readSnapshot();
+    assert.deepEqual([converted.acceptedThroughUpdateId, converted.pollingBatch, converted.entries], [11, window, []]);
+    assert.deepEqual(prepare().readSnapshot(), converted);
+    for (const variant of [{ version: "0.76.0" }, { profile: "foreign" }]) {
+      const bytes = JSON.stringify({ ...converted, ...variant });
+      await writeFile(path, bytes);
+      assert.throws(prepare);
+      assert.equal(await readFile(path, "utf8"), bytes);
+    }
+    await rm(path);
+    assert.deepEqual(await readdir(`${path}.segments`), []);
+    await fs.promises.rmdir(`${path}.segments`);
+    const torn = (overrides = {}, tail = '"updateId": 10') =>
+      JSON.stringify({ version: 1, profile: "work", botIdentity: identity, ...overrides, entries: [] }, null, 2)
+        .split('"entries": []')[0] + '"entries": [{ ' + tail;
+    for (const bytes of [torn({ version: converted.version }), torn({ version: "0.76.0" }),
+      torn({ profile: "other" }), torn({ botIdentity: { ...identity, botId: 99999 } }), torn({}, '"queueOwner": {')]) {
+      await writeFile(path, bytes, { mode: 0o600 });
+      assert.throws(prepare);
+      assert.equal(await readFile(path, "utf8"), bytes);
+    }
+    await writeFile(path, torn());
+    await mkdir(`${path}.retained`);
+    assert.throws(prepare);
+    assert.equal(await readFile(path, "utf8"), torn());
+    await fs.promises.rmdir(`${path}.retained`);
+    const recovered = prepare().readSnapshot();
+    assert.deepEqual([recovered.version, recovered.entries, recovered.acceptedThroughUpdateId], [converted.version, [], undefined]);
+    await rm(path);
+    const fresh = prepare();
+    fresh.assertBootstrap(undefined);
+    const pristine = await readFile(path, "utf8");
+    await writeFile(path, JSON.stringify({ ...JSON.parse(pristine), revision: 1 }));
+    assert.throws(() => fresh.readSnapshot(), { code: "pairing-evidence" });
+    await writeFile(path, pristine);
+    fresh.bootstrap(undefined, () => true);
+    assert.throws(() => fresh.bootstrap(55, () => false), { code: "conflict" });
+    fresh.bootstrap(55, () => true);
+    assert.throws(() => fresh.bootstrap(56, () => true), { code: "conflict" });
+    prepare().assertBootstrap(55);
+    const stop = { savedCursor: 55, first: 3, last: 4, count: 2 };
+    fresh.recordLowCursorStop({ ...stop, isCurrent: () => true });
+    assert.deepEqual(prepare().readLowCursorStop(), stop);
+    const { DatabaseSync } = await import("node:sqlite");
+    const guard = join(dir, "runtime", "journals.mutex.sqlite");
+    const exec = DatabaseSync.prototype.exec;
+    let collisions = 0;
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql !== "BEGIN EXCLUSIVE" || this.location() !== guard || collisions === 2) return exec.call(this, sql);
+      const peer = new DatabaseSync(guard);
+      try {
+        exec.call(peer, "BEGIN EXCLUSIVE");
+        collisions++;
+        return exec.call(this, sql);
+      } finally { peer.close(); }
+    };
+    try {
+      assert.throws(() => fresh.readLowCursorStop(), TelegramJournalSourceBusyError);
+      assert.equal(collisions, 1);
+      assert.deepEqual(fresh.readLowCursorStop("standalone"), stop);
+      assert.equal(collisions, 2);
+    } finally { DatabaseSync.prototype.exec = exec; }
+    assert.throws(() => fresh.assertBootstrap(55), { code: "conflict" });
+    const revision = fresh.readSnapshot().revision!;
+    assert.throws(() => fresh.completeEmptyProbe(stop, revision + 1, () => true), { code: "conflict" });
+    assert.deepEqual(fresh.readLowCursorStop(), stop);
+    fresh.completeEmptyProbe(stop, revision, () => true);
+    const resumed = prepare();
+    assert.equal(resumed.readLowCursorStop(), undefined);
+    assert.equal(resumed.readSnapshot().acceptedThroughUpdateId, 0);
+    assert.deepEqual(resumed.readSnapshot().emptyProbeStop, stop);
+  });
+});
+
+test("Unified startup preserves independent custody before bootstrap, named cutover and reopen", async () => {
+  await withJournalTempDir(async ({ dir: agent }) => {
+    const root = join(agent, "tmp", "tg-0.75.0"), profile = "work";
+    const path = resolveTelegramSessionPollingJournalPath("elected", agent, profile);
+    const recipient = resolveTelegramSessionJournalPath("previous", "peer", agent, profile);
+    const legacy = resolveTelegramFollowerJournalPath("previous", agent, profile);
+    const flat = join(root, "inbox.work.json"), foreign = join(root, "inbox.other.json");
+    const references = createTelegramUpdateJournalReferenceRegistry();
+    const serialize = createTelegramJournalSourceSerialization(() => getTelegramJournalSourceMutexPath(join(root, "runtime")));
+    let publications = 0;
+    const prepare = () => prepareTelegramUnifiedPollingSource({ path, botIdentity: identity, profileName: profile,
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, withSourceSerialization: serialize,
+      sourceAccess: { directory: dirname(path), limits: sourceLimits }, withWriterAdmission: fn => fn(),
+      onPublicationBoundary() { publications++; } }, () => true, references);
+    const base = { version: 1, profile, botIdentity: identity, revision: 1, entries: [] };
+    const pending = { updateId: 7, update: { update_id: 7 }, admittedAtMs: 1, state: "pending" };
+    const write = (file: string, value: unknown) => writeFile(file, JSON.stringify(value), { mode: 0o600 });
+    await mkdir(dirname(recipient), { recursive: true });
+    await mkdir(join(root, "runtime"), { recursive: true });
+    await writeFile(foreign, "foreign profile, never decoded");
+    const refuse = async (files: string[]) => {
+      const bytes = () => Promise.all(files.map(file => readFile(file)));
+      const before = await bytes(), count = publications;
+      assert.throws(prepare);
+      assert.equal(publications, count);
+      assert.deepEqual(await bytes(), before);
+      assert.deepEqual(references.list(), []);
+    };
+    await write(legacy, { ...base, entries: [pending] });
+    await refuse([legacy, foreign]);
+    assert.equal(fs.existsSync(path), false);
+    await write(legacy, base);
+    const orphan = resolveTelegramSessionPollingJournalPath("orphan", agent, profile);
+    await mkdir(dirname(orphan), { recursive: true });
+    const unified = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, profile, botIdentity: identity, entries: [] };
+    await write(orphan, { ...unified, acceptedThroughUpdateId: 0 });
+    await refuse([orphan]);
+    await write(orphan, { ...unified, acceptedThroughUpdateId: 7, entries: [{ ...pending, preApprovalExcluded: false }] });
+    await refuse([orphan]);
+    await write(orphan, { ...unified, revision: 1 });
+    await refuse([orphan]);
+    await write(orphan, unified);
+    const orphanBytes = await readFile(orphan);
+    const fresh = prepare().readSnapshot();
+    assert.deepEqual(fresh.entries, []);
+    assert.equal(fresh.acceptedThroughUpdateId, undefined);
+    assert.deepEqual(await readFile(orphan), orphanBytes);
+    await rm(path);
+    await write(flat, { ...base, acceptedThroughUpdateId: 80 });
+    await refuse([flat, legacy]);
+    assert.equal(fs.existsSync(path), false, "Do not bootstrap beside an unresolved polling cursor");
+    const window = [{ updateId: 19, sourceSha256: "b".repeat(64) }];
+    await write(path, { ...base, acceptedThroughUpdateId: 19, pollingBatch: window });
+    await write(flat, { ...base, acceptedThroughUpdateId: 80, entries: [{ ...pending, updateId: 20, update: { update_id: 20 } }] });
+    await refuse([flat, path]);
+    await write(flat, { ...base, acceptedThroughUpdateId: 80 });
+    await write(recipient, base);
+    const segment = join(`${recipient}.segments`, "0000000000000002.json");
+    await mkdir(dirname(segment));
+    await write(segment, { version: 1, profile, botIdentity: identity, revision: 2, previousRevision: 1,
+      upsertedEntries: [pending], removedUpdateIds: [] });
+    const original = await readFile(segment);
+    const active = prepare().readSnapshot();
+    assert.deepEqual(await readFile(orphan), orphanBytes);
+    assert.deepEqual(active.entries, []);
+    assert.deepEqual(prepare().readSnapshot(), active);
+    assert.deepEqual(await readFile(segment), original);
+    await rm(segment);
+    assert.deepEqual([active.acceptedThroughUpdateId, active.pollingBatch], [19, window]);
+    assert.equal(JSON.parse(await readFile(flat, "utf8")).acceptedThroughUpdateId, 80);
+    for (const evidence of [{ ...base, entries: [{ ...pending, updateId: 20, update: { update_id: 20 } }] }, { ...base, version: "0.76.0" },
+      { ...base, botIdentity: { ...identity, botId: 99 } }]) {
+      await write(recipient, evidence);
+      await refuse([path, recipient]);
+    }
+    await write(recipient, base);
+    await mkdir(`${recipient}.retained`);
+    await refuse([path, recipient]);
+    await fs.promises.rmdir(`${recipient}.retained`);
+    assert.deepEqual(prepare().readSnapshot(), active);
+    assert.deepEqual(references.list(), []);
+  });
+});
+
+test("Unified startup recovers only exact unbegun ownership and fences failed attempts", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const departed = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(departed.status, 0);
+    const owner = { ...queueOwnerIdentity, processId: departed.pid, processBirthId: "departed" };
+    const pending = { updateId: 42, update: { update_id: 42 }, preApprovalExcluded: false, admittedAtMs: 1, state: "pending" };
+    await writeFile(path, JSON.stringify({ version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, profile: "work",
+      botIdentity: identity, acceptedThroughUpdateId: 42, entries: [pending] }), { mode: 0o600 });
+    const view = createTelegramUnifiedInputJournalView({
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: { maxFiles: 16, maxBytes: 100_000, maxEntries: 32, maxWork: 1000 } },
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite")),
+      withWriterAdmission: operation => operation(),
+    });
+    const recipientBindingKey = "same-session", executionUpdate = { update_id: 42, message: { text: "projection" } };
+    const acquired = view.acquireInput({ expectedSource: createTelegramUpdateJournalEntryDigest(view.readSnapshot().entries[0]!),
+      owner, recipientBindingKey, executionUpdate, nowMs: 2 });
+    assert.ok(acquired.kind === "acquired");
+    const resume = { owner: queueOwnerIdentity, recipientBindingKey, ready: [acquired.entry], isCurrent: () => true, recoverDeadOwner: true };
+    assert.equal(view.beginForwarded({ ...resume, recipientBindingKey: "foreign" }).kind, "refused");
+    const begun = view.beginForwarded(resume);
+    assert.ok(begun.kind === "begun");
+    assert.equal(view.beginForwarded(resume).kind, "refused");
+    const proof = begun.sources[0]!;
+    const failure = { updateId: 42, failureClass: "temporary", summary: "retry", disposition: "retry-wait" as const,
+      expectedAttemptCount: 0, failedAtMs: 4, nextRetryAtMs: 5 };
+    const result = view.failRunning({ ...resume, ...proof, failure });
+    assert.ok(result.kind === "recorded");
+    const row = view.readSnapshot().entries[0]!;
+    assert.deepEqual([row.state, row.update, row.inputClaim?.executionUpdate], ["retry-wait", pending.update, executionUpdate]);
+    assert.equal(view.completeInput({ ...resume, ...proof, executionUpdate }).kind, "refused");
+    assert.equal(view.beginForwarded({ ...resume, ready: [row] }).kind, "refused");
+    const terminal = view.failRunning({ ...resume, ...proof, expectedClaim: row.inputClaim!, failure: {
+      ...failure, expectedAttemptCount: 1, disposition: "failed", nextRetryAtMs: undefined, terminalReason: "name-dialog:commit-unknown",
+    } });
+    assert.ok(terminal.kind === "recorded");
+    const stopped = view.readSnapshot().entries[0]!;
+    assert.deepEqual([stopped.state, stopped.failure?.attemptCount, stopped.inputClaim], ["failed", 2, undefined]);
+  });
+});
+
+test("Unified 0.75.0 view durably acquires one claim under strict rooted guard and refuses competitors unchanged", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-unified-view-")));
+  const path = join(dir, "inbox.work.json");
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-unified-view" });
+  const limits = { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 };
+  const pending = { updateId: 42, update: { update_id: 42, message: { text: "original" } },
+    preApprovalExcluded: false, admittedAtMs: 90, state: "pending" as const };
+  const snapshot = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, revision: 1,
+    acceptedThroughUpdateId: 42, profile: "work", botIdentity, entries: [pending] };
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const routed = { update_id: 42, message: { text: "routed", message_thread_id: 9 } };
+  const expectedSource = createTelegramUpdateJournalEntryDigest(pending);
+  const guard = join(dir, "runtime", "journals.mutex.sqlite");
+  const withSourceSerialization = createTelegramJournalSourceSerialization(() => guard);
+  let admissions = 0;
+  const open = (target: string) => createTelegramUnifiedInputJournalView({
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path: target, profileName: "work",
+    botIdentity, sourceAccess: { directory: dir, limits }, withSourceSerialization,
+    withWriterAdmission(operation) { admissions += 1; return operation(); },
+  });
+  const fingerprint = async (target: string) => ({
+    snapshot: existsSync(target) ? await readFile(target, "utf8") : undefined,
+    segments: existsSync(`${target}.segments`)
+      ? await Promise.all((await readdir(`${target}.segments`)).sort().map(async name =>
+          [name, await readFile(join(`${target}.segments`, name), "utf8")] as const))
+      : [],
+  });
+  try {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    await writeFile(path, JSON.stringify(snapshot));
+    const view = open(path);
+    const acquired = view.acquireInput({ expectedSource, owner,
+      recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100 });
+    assert.equal(acquired.kind, "acquired");
+    if (acquired.kind !== "acquired") assert.fail("Expected durable unified acquisition");
+    assert.equal(admissions, 1);
+    const reopened = readTelegramUpdateJournalSource({ directory: dir, path, profile: "work",
+      botIdentity, version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, limits });
+    assert.equal(reopened.kind, "present");
+    if (reopened.kind !== "present") assert.fail("Expected strict reopened unified family");
+    assert.equal(reopened.file.version, TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION);
+    assert.equal(reopened.file.revision, 2);
+    assert.deepEqual(reopened.file.entries[0]!.inputClaim, acquired.claim);
+    const afterClaim = await fingerprint(path);
+    const duplicate = view.acquireInput({ expectedSource, owner,
+      recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100 });
+    assert.equal(duplicate.kind, "duplicate");
+    if (duplicate.kind !== "duplicate") assert.fail("Expected duplicate acquisition observation");
+    assert.deepEqual(duplicate.claim, acquired.claim);
+    assert.deepEqual(await fingerprint(path), afterClaim, "Duplicate acquisition is inert");
+    const competing = view.acquireInput({ expectedSource,
+      owner: { ...owner, processBirthId: "birth-other" },
+      recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100 });
+    assert.deepEqual(competing, { kind: "refused", reason: "conflict" });
+    assert.deepEqual(await fingerprint(path), afterClaim, "Competing owner cannot change revision or contents");
+    assert.throws(() => view.acquireInput({ expectedSource, owner,
+      recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100,
+      isCurrent: () => false }), error => isJournalError(error, "conflict"));
+    assert.deepEqual(await fingerprint(path), afterClaim, "Guard refusal is inert");
+
+    const legacyPath = join(dir, "legacy.work.json");
+    await writeFile(legacyPath, JSON.stringify({ version: 1, revision: 1, profile: "work",
+      botIdentity, entries: [pending] }));
+    const legacyBefore = await fingerprint(legacyPath);
+    assert.throws(() => open(legacyPath).acquireInput({ expectedSource, owner,
+      recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100 }),
+      error => isJournalError(error, "unsupported-version"));
+    assert.deepEqual(await fingerprint(legacyPath), legacyBefore, "Legacy family is refused unchanged");
+
+    const missingPath = join(dir, "missing.work.json");
+    assert.deepEqual(open(missingPath).acquireInput({ expectedSource, owner,
+      recipientBindingKey: "workspace:receiver", executionUpdate: routed, nowMs: 100 }),
+      { kind: "refused", reason: "missing-source" });
+    assert.equal(existsSync(missingPath), false);
+    assert.equal(existsSync(`${missingPath}.segments`), false);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Unified 0.75.0 view chains acquire, begin and whole-group queue across strict disk reopen", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-unified-chain-")));
+  const path = join(dir, "inbox.work.json");
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-unified-chain" });
+  const limits = { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 };
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const binding = "workspace:receiver";
+  const failure = { attemptCount: 1, failedAtMs: 95, failureClass: "test", summary: "test" };
+  const routing = { operatorUserId: 7, publishedAtMs: 95,
+    expiresAtMs: 95 + TELEGRAM_ROUTING_INPUT_TTL_MS, phase: "selected" as const,
+    chooser: { chatId: 7, messageId: 500 } };
+  const first = { updateId: 42, update: { update_id: 42, message: { text: "first" } },
+    preApprovalExcluded: false, admittedAtMs: 90, routingInput: routing, state: "pending" as const };
+  const retry = { updateId: 43, update: { update_id: 43, message: { text: "retry" } },
+    preApprovalExcluded: false, admittedAtMs: 91, state: "retry-wait" as const,
+    failure, nextRetryAtMs: 100 };
+  const unrelated = { updateId: 44, update: { update_id: 44, message: { text: "unrelated" } },
+    preApprovalExcluded: false, admittedAtMs: 92, state: "pending" as const };
+  const routed42 = { update_id: 42, message: { text: "first", message_thread_id: 9 } };
+  const routed43 = { update_id: 43, message: { text: "retry", message_thread_id: 9 } };
+  const snapshot = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, revision: 1,
+    acceptedThroughUpdateId: 44, profile: "work", botIdentity,
+    entries: [first, retry, unrelated] };
+  const guard = join(dir, "runtime", "journals.mutex.sqlite");
+  const withSourceSerialization = createTelegramJournalSourceSerialization(() => guard);
+  let admissions = 0;
+  const open = (target: string) => createTelegramUnifiedInputJournalView({
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path: target, profileName: "work",
+    botIdentity, sourceAccess: { directory: dir, limits }, withSourceSerialization,
+    withWriterAdmission(operation) { admissions += 1; return operation(); },
+  });
+  const readStrict = () => {
+    const result = readTelegramUpdateJournalSource({ directory: dir, path, profile: "work",
+      botIdentity, version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, limits });
+    assert.equal(result.kind, "present");
+    if (result.kind !== "present") assert.fail("Expected strict unified disk reopen");
+    return result.file;
+  };
+  const fingerprint = async (target: string) => ({
+    snapshot: existsSync(target) ? await readFile(target, "utf8") : undefined,
+    segments: existsSync(`${target}.segments`)
+      ? await Promise.all((await readdir(`${target}.segments`)).sort().map(async name =>
+          [name, await readFile(join(`${target}.segments`, name), "utf8")] as const))
+      : [],
+  });
+  try {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    await writeFile(path, JSON.stringify(snapshot));
+    const view = open(path);
+    const guarded = <T>(operation: () => T): T => {
+      const before = admissions;
+      const result = operation();
+      assert.equal(admissions, before + 1);
+      return result;
+    };
+    const canonicalFirst = createTelegramUpdateJournalInputSourceDigest(first);
+    const canonicalRetry = createTelegramUpdateJournalInputSourceDigest(retry);
+    assert.notEqual(canonicalRetry.sourceSha256, createTelegramUpdateJournalEntryDigest(retry).sourceSha256);
+    const acquiredFirst = guarded(() => view.acquireInput({ expectedSource: createTelegramUpdateJournalEntryDigest(first),
+      owner, recipientBindingKey: binding, executionUpdate: routed42, nowMs: 100 }));
+    assert.equal(acquiredFirst.kind, "acquired");
+    if (acquiredFirst.kind !== "acquired") assert.fail("Expected first acquisition");
+    let reopened = readStrict();
+    assert.equal(reopened.revision, 2);
+    assert.equal(reopened.entries.find(entry => entry.updateId === 42)!.inputClaim!.phase, "ready");
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 44), unrelated);
+    const acquiredRetry = guarded(() => view.acquireInput({ expectedSource: createTelegramUpdateJournalEntryDigest(retry),
+      owner, recipientBindingKey: binding, executionUpdate: routed43, nowMs: 101 }));
+    assert.equal(acquiredRetry.kind, "acquired");
+    if (acquiredRetry.kind !== "acquired") assert.fail("Expected retry acquisition");
+    assert.notEqual(acquiredRetry.claim.owner.acquisitionId, acquiredFirst.claim.owner.acquisitionId);
+    reopened = readStrict();
+    assert.equal(reopened.revision, 3);
+    const persistedRetry = reopened.entries.find(entry => entry.updateId === 43)!;
+    assert.equal(persistedRetry.state, "retry-wait");
+    assert.deepEqual(persistedRetry.failure, failure);
+    assert.equal(persistedRetry.nextRetryAtMs, 100);
+    assert.equal(persistedRetry.inputClaim!.phase, "ready");
+    assert.deepEqual(createTelegramUpdateJournalInputSourceDigest(persistedRetry), canonicalRetry);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 44), unrelated);
+    const afterAcquire = await fingerprint(path);
+    assert.deepEqual(guarded(() => view.beginInput({ expectedSource: createTelegramUpdateJournalEntryDigest(retry),
+      expectedClaim: acquiredRetry.claim, owner, recipientBindingKey: binding, executionUpdate: routed43 })),
+      { kind: "refused", reason: "stale-source" });
+    assert.deepEqual(await fingerprint(path), afterAcquire);
+    const begunFirst = guarded(() => view.beginInput({ expectedSource: canonicalFirst,
+      expectedClaim: acquiredFirst.claim, owner, recipientBindingKey: binding, executionUpdate: routed42 }));
+    assert.equal(begunFirst.kind, "begun");
+    if (begunFirst.kind !== "begun") assert.fail("Expected first begin transition");
+    assert.equal(begunFirst.claim.phase, "running");
+    assert.deepEqual(begunFirst.source, canonicalFirst);
+    reopened = readStrict();
+    assert.equal(reopened.revision, 4);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 42)!.inputClaim, begunFirst.claim);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 42)!.routingInput, routing);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 43)!.inputClaim, acquiredRetry.claim);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 44), unrelated);
+    const afterFirstBegin = await fingerprint(path);
+    assert.deepEqual(guarded(() => view.beginInput({ expectedSource: canonicalFirst,
+      expectedClaim: acquiredFirst.claim, owner, recipientBindingKey: binding, executionUpdate: routed42 })),
+      { kind: "refused", reason: "already-running" });
+    assert.deepEqual(guarded(() => view.beginInput({ expectedSource: canonicalFirst,
+      expectedClaim: begunFirst.claim, owner, recipientBindingKey: binding, executionUpdate: routed42 })),
+      { kind: "refused", reason: "already-running" });
+    assert.deepEqual(guarded(() => view.beginInput({ expectedSource: canonicalFirst,
+      expectedClaim: acquiredFirst.claim, owner: { ...owner, processBirthId: "birth-other" },
+      recipientBindingKey: binding, executionUpdate: routed42 })), { kind: "refused", reason: "conflict" });
+    assert.deepEqual(await fingerprint(path), afterFirstBegin);
+    const begunRetry = guarded(() => view.beginInput({ expectedSource: canonicalRetry,
+      expectedClaim: acquiredRetry.claim, owner, recipientBindingKey: binding, executionUpdate: routed43 }));
+    assert.equal(begunRetry.kind, "begun");
+    if (begunRetry.kind !== "begun") assert.fail("Expected retry begin transition");
+    assert.deepEqual(begunRetry.source, canonicalRetry);
+    assert.equal(begunRetry.claim.phase, "running");
+    reopened = readStrict();
+    assert.equal(reopened.revision, 5);
+    const persistedRunningRetry = reopened.entries.find(entry => entry.updateId === 43)!;
+    assert.equal(persistedRunningRetry.state, "pending");
+    assert.equal("failure" in persistedRunningRetry, false);
+    assert.equal("nextRetryAtMs" in persistedRunningRetry, false);
+    assert.deepEqual(persistedRunningRetry.inputClaim, begunRetry.claim);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 42)!.inputClaim, begunFirst.claim);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 44), unrelated);
+    const sources = [
+      { expectedSource: canonicalFirst, expectedClaim: begunFirst.claim },
+      { expectedSource: canonicalRetry, expectedClaim: begunRetry.claim },
+    ];
+    const groupBase = { queueKind: "prompt" as const, receiptId: "receipt-group-42-43",
+      sourceUpdateIds: [42, 43], sources, owner, recipientBindingKey: binding, nowMs: 200 };
+    const afterBegin = await fingerprint(path);
+    assert.deepEqual(guarded(() => view.queueInputGroup({ ...groupBase, sources: [sources[0]!,
+      { ...sources[1]!, expectedClaim: { ...sources[1]!.expectedClaim,
+        owner: { ...sources[1]!.expectedClaim.owner, acquisitionId: "other-acquisition" } } }] })),
+      { kind: "refused", reason: "stale-claim" });
+    assert.deepEqual(guarded(() => view.queueInputGroup({ ...groupBase, sources: [sources[0]!] })),
+      { kind: "refused", reason: "invalid-input" });
+    assert.deepEqual(guarded(() => view.queueInputGroup({ ...groupBase,
+      owner: { ...owner, processBirthId: "birth-other" } })), { kind: "refused", reason: "conflict" });
+    assert.deepEqual(await fingerprint(path), afterBegin);
+    const queued = guarded(() => view.queueInputGroup(groupBase));
+    assert.equal(queued.kind, "queued");
+    if (queued.kind !== "queued") assert.fail("Expected whole-group queue transition");
+    assert.equal(queued.entries.length, 2);
+    const queued42 = queued.entries.find(entry => entry.updateId === 42)!;
+    const queued43 = queued.entries.find(entry => entry.updateId === 43)!;
+    assert.equal(queued42.inputProvenance!.owner.acquisitionId, acquiredFirst.claim.owner.acquisitionId);
+    assert.equal(queued43.inputProvenance!.owner.acquisitionId, acquiredRetry.claim.owner.acquisitionId);
+    assert.notEqual(queued42.inputProvenance!.owner.acquisitionId, queued43.inputProvenance!.owner.acquisitionId);
+    assert.deepEqual(queued42.routingInput, routing);
+    reopened = readStrict();
+    assert.equal(reopened.revision, 6);
+    assert.deepEqual(reopened.entries.filter(entry => [42, 43].includes(entry.updateId)), queued.entries);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 44), unrelated);
+    const afterQueue = await fingerprint(path);
+    const duplicate = guarded(() => view.queueInputGroup(groupBase));
+    assert.equal(duplicate.kind, "duplicate");
+    if (duplicate.kind === "duplicate") {
+      assert.deepEqual(duplicate.entries, queued.entries);
+      assert.deepEqual(duplicate.queueOwner, queued.queueOwner);
+    }
+    assert.deepEqual(guarded(() => view.queueInputGroup({ ...groupBase,
+      receiptId: "receipt-competing" })), { kind: "refused", reason: "conflict" });
+    assert.deepEqual(await fingerprint(path), afterQueue);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+for (const fault of ["before", "after", "compaction", "unreadable", "mismatch", "revoked"] as const)
+test(`Ordinary polling reconciles only the exact published family after a rename error (${fault})`, async () => {
+  const { pollingDigest } = await import("../lib/polling.ts");
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"));
+    const version = TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    await writeFile(path, JSON.stringify({ version, profile: "work", botIdentity: identity, revision: 1,
+      acceptedThroughUpdateId: 1, entries: [] }), { mode: 0o600 });
+    const view = prepareTelegramUnifiedPollingSource({ path, version, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: sourceLimits }, withWriterAdmission: fn => fn(),
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite")),
+    }, () => true);
+    const update = { update_id: 2, text: fault === "compaction" ? "x".repeat(TELEGRAM_UPDATE_JOURNAL_COMPACTION_SEGMENT_BYTES) : "fresh" };
+    let current = true, prevented = false, injected = 0, paired = 0;
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if ((to === path) !== (fault === "compaction")) return rename(from, to);
+      injected++;
+      if (fault !== "before") rename(from, to);
+      if (fault === "unreadable") fs.writeFileSync(to, "{");
+      if (fault === "mismatch") {
+        const segment = JSON.parse(fs.readFileSync(to, "utf8"));
+        segment.upsertedEntries[0].admittedAtMs--;
+        fs.writeFileSync(to, JSON.stringify(segment));
+      }
+      if (fault === "revoked") current = false;
+      throw Object.assign(new Error("synthetic rename error"), { code: "EIO" });
+    };
+    syncBuiltinESMExports();
+    const append = () => view.appendPollingBatch({
+      updates: [update], expectedCursor: 1, cursor: 2, evidence: [pollingDigest(update)],
+      isCurrent: () => current, preventRetry: () => { prevented = true; },
+      withPairingAdmission: publish => { paired++; return publish(false); },
+    });
+    try {
+      if (fault === "after" || fault === "compaction") assert.deepEqual(append().addedUpdateIds, [2]);
+      else assert.throws(append);
+    } finally { fs.renameSync = rename; syncBuiltinESMExports(); }
+    assert.deepEqual([injected, paired], [1, 1]);
+    assert.equal(prevented, ["unreadable", "mismatch", "revoked"].includes(fault));
+    if (fault !== "unreadable") {
+      const file = view.readSnapshot();
+      assert.equal(file.acceptedThroughUpdateId, fault === "before" ? 1 : 2);
+      assert.deepEqual(file.entries.map(entry => entry.updateId), fault === "before" ? [] : [2]);
+    }
+  });
+});
+
+test("Selected Restore publishes every running album member or none", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const version = TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    const entries = [1, 2].map(updateId => ({ updateId, preApprovalExcluded: false, state: "pending" as const,
+      admittedAtMs: Date.now(), update: { update_id: updateId, message: { message_id: updateId + 10, media_group_id: "pair",
+        document: { file_id: String(updateId), file_unique_id: String(updateId) },
+        from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } } } }));
+    await writeFile(path, JSON.stringify({ version, profile: "work", botIdentity: identity, revision: 1,
+      acceptedThroughUpdateId: 2, entries }));
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    const view = prepareTelegramUnifiedPollingSource({ version, path, profileName: "work", botIdentity: identity,
+      sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization, withWriterAdmission: fn => fn() }, () => true);
+    const scope = { journalBindingKey: view.journalBindingKey, isCurrent: () => true, operatorUserId: 7 };
+    const armed = view.routingInputs.arm({ ...scope, entries: view.readSnapshot().entries,
+      publishedAtMs: Date.now(), chooser: { chatId: 7, threadId: 41, messageId: 90, allText: true } });
+    const selected = view.routingInputs.select({ ...scope, entries: armed }).entries;
+    const packet = selected.map((row, i) => ({ expectedSource: createTelegramUpdateJournalEntryDigest(row),
+      executionUpdate: { ...row.update, message: { ...entries[i]!.update.message, message_thread_id: 41,
+        pi_telegram_album_message_ids: [11, 12] } } }));
+    const begin = (members: typeof packet) => view.beginSelected({ packet: members, isCurrent: scope.isCurrent,
+      owner: { instanceId: "peer", processId: 42, processBirthId: "birth", sessionGeneration: 1 },
+      recipientBindingKey: "peer", nowMs: Date.now() });
+    const before = view.readSnapshot();
+    const stale = structuredClone(packet);
+    stale[1]!.expectedSource = { ...stale[1]!.expectedSource, sourceSha256: "a".repeat(64) };
+    for (const invalid of [packet.slice(0, 1), stale, [...packet].reverse()]) {
+      assert.equal(begin(invalid).kind, "refused");
+      assert.deepEqual(view.readSnapshot(), before);
+    }
+    assert.equal(begin(packet).kind, "begun");
+    assert.equal(begin(packet).kind, "refused");
+    assert.deepEqual(view.readSnapshot().entries.map(row => row.inputClaim?.phase), ["running", "running"]);
+  });
+});
+
+function routingPhoto(updateId: number, group = "album") {
+  return { update_id: updateId, message: { message_id: updateId + 10, media_group_id: group,
+    photo: [{ file_id: "photo" + updateId, file_unique_id: "unique" + updateId, width: 10, height: 10 }],
+    from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } } };
+}
+
+function routingAlbumKey(entry: TelegramUpdateJournalEntry) {
+  const message = (entry.update as TelegramUpdate).message;
+  return message && getTelegramMediaGroupKey(message);
+}
+
+async function prepareRoutingPair(dir: string, path: string, album = false) {
+  await mkdir(join(dir, "runtime"), { recursive: true });
+  const version = TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+  const entries = [1, 2].map(updateId => ({ updateId, preApprovalExcluded: false, state: "pending" as const,
+    admittedAtMs: Date.now(), update: album ? routingPhoto(updateId) : { update_id: updateId, message: { message_id: updateId + 10, text: "/start",
+      from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } } } }));
+  await writeFile(path, JSON.stringify({ version, profile: "work", botIdentity: identity, revision: 1,
+    acceptedThroughUpdateId: 2, entries }));
+  const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+  const options: Parameters<typeof prepareTelegramUnifiedPollingSource>[0] = {
+    version, path, profileName: "work", botIdentity: identity,
+    sourceAccess: { directory: dir, limits: sourceLimits }, withSourceSerialization, withWriterAdmission: fn => fn() };
+  const view = prepareTelegramUnifiedPollingSource(options, () => true);
+  const scope = { journalBindingKey: view.journalBindingKey, isCurrent: () => true, operatorUserId: 7 };
+  return { view, scope, withSourceSerialization, options };
+}
+
+test("Unified pending routing issues once under both mutexes for the exact pending group", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const { view, scope, options } = await prepareRoutingPair(dir, path, true);
+    const entries = view.readSnapshot().entries;
+    options.withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "other", "runtime", "journals.mutex.sqlite"));
+    const mutexes = [getTelegramJournalSourceMutexPath(join(dir, "runtime")), getTelegramJournalFamilyMutexPath(path)];
+    let calls = 0;
+    const issue = () => { calls++; };
+    for (const mutex of mutexes) {
+      assert.equal(tryTelegramSqliteTransaction(mutex, () => {
+        if (mutex === mutexes[0]) assert.equal(view.issuePendingRouting(entries, issue, routingAlbumKey), "source-busy");
+        else assert.throws(() => view.issuePendingRouting(entries, issue, routingAlbumKey), error => error instanceof Error &&
+          (error instanceof TelegramFileTransactionBusyError || error.cause instanceof TelegramFileTransactionBusyError));
+      }).acquired, true);
+    }
+    assert.equal(calls, 0);
+    const failure = new TelegramFileTransactionBusyError("after routing entry");
+    assert.throws(() => view.issuePendingRouting(entries, () => {
+      issue();
+      for (const mutex of mutexes)
+        assert.equal(tryTelegramSqliteTransaction(mutex, () => {}).acquired, false);
+      throw failure;
+    }, routingAlbumKey), error => error instanceof Error && error.cause === failure);
+    assert.equal(calls, 1);
+    view.issuePendingRouting(entries, issue, routingAlbumKey);
+    assert.equal(calls, 2);
+    view.routingInputs.arm({ ...scope, entries: [entries[1]!], publishedAtMs: Date.now(),
+      chooser: { chatId: 7, threadId: 41, messageId: 92, allStartCopyId: 82 } });
+    view.issuePendingRouting(entries, issue, routingAlbumKey);
+    assert.equal(calls, 2);
+  });
+});
+
+test("Unified pending routing rechecks album membership after later polling batches", async () => {
+  const { pollingDigest } = await import("../lib/polling.ts");
+  await withJournalTempDir(async ({ dir, path }) => {
+    const { view } = await prepareRoutingPair(dir, path, true);
+    const entries = view.readSnapshot().entries;
+    let calls = 0;
+    for (const update of [routingPhoto(3, "other"), routingPhoto(4)]) {
+      const cursor = update.update_id;
+      assert.deepEqual(view.appendPollingBatch({
+        updates: [update], expectedCursor: cursor - 1, cursor, evidence: [pollingDigest(update)],
+        isCurrent: () => true, preventRetry() {}, withPairingAdmission: publish => publish(false),
+      }).addedUpdateIds, [cursor]);
+      view.issuePendingRouting(entries, () => { calls++; }, routingAlbumKey);
+      assert.equal(calls, 1, update.message.media_group_id);
+    }
+  });
+});
+
+test("Unified pending routing refuses a retained member even before disposition commits", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const { view, scope } = await prepareRoutingPair(dir, path, true);
+    const entries = view.readSnapshot().entries;
+    const snapshot = await readFile(path);
+    view.abandonPending({ ...scope, entry: entries[1]!, operatorAuthorityId: "telegram-owner:7" });
+    // Reconstruct the crash window with only the original retention published.
+    await rm(`${path}.segments`, { recursive: true, force: true });
+    await writeFile(path, snapshot);
+    assert.deepEqual(view.readSnapshot().entries, entries);
+    assert.ok(view.inspectPendingRetention(entries[1]!));
+    view.issuePendingRouting(entries, () => assert.fail("retained input issued"), routingAlbumKey);
+  });
+});
+
+test("Unified routing protects a selected recipient claim from local disposition and retains only cancelled input", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const { view, scope, withSourceSerialization } = await prepareRoutingPair(dir, path);
+    const [first, second] = view.readSnapshot().entries.map(entry => view.routingInputs.arm({ ...scope, entries: [entry],
+      publishedAtMs: Date.now(), chooser: { chatId: 7, threadId: 41, messageId: 90 + entry.updateId, allStartCopyId: 80 + entry.updateId } })[0]!);
+    assert.equal(view.completeTransport(createTelegramUpdateJournalEntryDigest(first!), scope.isCurrent), false);
+    const selected = view.routingInputs.select({ ...scope, entries: [first!] }).entries[0]!;
+    const expectedSource = createTelegramUpdateJournalEntryDigest(selected);
+    const acquired = view.acquireInput({ expectedSource, owner: { instanceId: "peer", processId: 42, processBirthId: "birth", sessionGeneration: 1 },
+      recipientBindingKey: "peer", executionUpdate: selected.update, nowMs: Date.now() });
+    assert.equal(acquired.kind, "acquired");
+    assert.equal(view.completeTransport(expectedSource, scope.isCurrent), false);
+    view.abandonPending({ ...scope, entry: second!, operatorAuthorityId: "telegram-owner:7" });
+    const inspected = withSourceSerialization(() => inspectTelegramUpdateJournalRetention({ directory: dir, path, profile: "work",
+      botIdentity: identity, limits: sourceLimits }));
+    assert.deepEqual(inspected.retainedInputs.map(row => [row.updateId, row.state]), [[2, "committed"]]);
+    assert.deepEqual(view.readSnapshot().entries, [acquired.entry]);
+  });
+});
+
+test("Unified queue handoff changes only the owner of the original group under Workspace admission", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    const withSourceSerialization = createTelegramJournalSourceSerialization(() => join(dir, "runtime", "journals.mutex.sqlite"));
+    const departed = spawnSync(process.execPath, ["-e", ""]);
+    assert.equal(departed.status, 0);
+    const owner = { instanceId: "donor", processId: departed.pid, processBirthId: `${departed.pid}:departed`, sessionGeneration: 1 };
+    const processBirthId = getTelegramProcessBirthIdentity(process.pid, "recipient");
+    const recipientOwner = { instanceId: "recipient", processId: process.pid, processBirthId, sessionGeneration: 2 };
+    const workspaceAdmission = createTelegramWorkspaceAdmissionLedger({ path: join(dir, "admission.json"),
+      profileKey: "fixture:work", owner: { processId: process.pid, processBirthId }, getProcessLiveness: () => "alive" });
+    const version = TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION;
+    const entries = [5, 6].map(updateId => ({ updateId, update: { update_id: updateId },
+      preApprovalExcluded: false, admittedAtMs: 1, state: "pending" as const }));
+    await writeFile(path, JSON.stringify({ version, profile: "work", botIdentity: identity, revision: 1,
+      acceptedThroughUpdateId: 6, entries }));
+    let interruptRecovery = false, current = true;
+    const open = (queueRuntimeIdentity: typeof owner) => createTelegramUnifiedInputJournalView({
+      version, path, profileName: "work", botIdentity: identity, queueRuntimeIdentity, workspaceAdmission,
+      onPublicationBoundary(stage) {
+        if (interruptRecovery && stage === "after-write-before-rename") current = false;
+      },
+      sourceAccess: { directory: dir, limits: { maxFiles: 20, maxBytes: 100_000, maxEntries: 10, maxWork: 200 } },
+      withSourceSerialization, withWriterAdmission: operation => operation(),
+    });
+    const donor = open(owner), recipient = open(recipientOwner);
+    const journalBindingKey = donor.journalBindingKey, recipientBindingKey = "donor-session", isCurrent = () => true;
+    const acquired = donor.acquireForwarded({ owner, recipientBindingKey, isCurrent, nowMs: 10,
+      sources: entries.map(row => ({ journalBindingKey, ...createTelegramUpdateJournalEntryDigest(row) })),
+      updates: entries.map(row => ({ ...row.update, message: { message_id: row.updateId + 20,
+        chat: { id: 77, type: "private" }, message_thread_id: 42, media_group_id: "pair", pi_telegram_album_message_ids: [25, 26] } })) });
+    assert.equal(acquired.kind, "acquired");
+    assert.equal(donor.beginForwarded({ ready: acquired.entries.slice(1), owner, recipientBindingKey, isCurrent }).kind, "refused");
+    const running = donor.beginForwarded({ ready: acquired.entries, owner, recipientBindingKey, isCurrent });
+    assert.equal(running.kind, "begun");
+    const group = { queueKind: "prompt" as const, receiptId: "handoff-5-6", sourceUpdateIds: [5, 6] };
+    for (const sourceUpdateIds of [[5], [6], [6, 5]]) {
+      const sources: TelegramUpdateJournalInputQueueGroupSource[] = running.sources.filter(source => sourceUpdateIds.includes(source.expectedSource.updateId));
+      assert.deepEqual(donor.queueInputGroup({ ...group, sourceUpdateIds, sources, owner, recipientBindingKey, isCurrent, nowMs: 20 }),
+        { kind: "refused", reason: "conflict" });
+    }
+    const queued = donor.queueInputGroup({ ...group, sources: running.sources, owner, recipientBindingKey, isCurrent, nowMs: 20 });
+    assert.equal(queued.kind, "queued");
+    const request = { ...group, handoffToken: createTelegramUpdateQueueHandoffToken(), expectedOwner: queued.queueOwner,
+      recipientOwner, isCurrent };
+    const original = donor.readSnapshot().entries;
+    const recover = (binding = recipientBindingKey) => recipient.recoverQueued({ ...group,
+      deadOwner: queued.queueOwner, recoveryOwner: recipientOwner }, binding, () => current);
+    assert.throws(() => recover("foreign-session"), { code: "conflict" });
+    interruptRecovery = true;
+    assert.throws(() => recover(), { code: "conflict" });
+    assert.equal(current, false, "Recovery actually reached the publication boundary");
+    current = true;
+    interruptRecovery = false;
+    assert.deepEqual(open(owner).readSnapshot().entries, original);
+    await donor.handoff!.offerAdmitted!(request, () => {});
+    const offered = donor.readSnapshot();
+    assert.throws(() => recover(), { code: "conflict" });
+    assert.deepEqual(open(recipientOwner).readSnapshot(), offered);
+    const verify = () => donor.settleQueuedInput({ journalBindingKey, owner, operation: "verify", isCurrent,
+      receipt: { ...group, queueOwner: queued.queueOwner } });
+    assert.equal(verify().kind, "refused");
+    const accepted = await recipient.handoff!.acceptHandoffForSettlement!(journalBindingKey, request, () => {});
+    const committed = recipient.readSnapshot();
+    const repeated = await open(recipientOwner).handoff!.acceptHandoffForSettlement!(journalBindingKey, request, () => {});
+    assert.equal(repeated.accepted.duplicate, true);
+    assert.equal(repeated.complete, undefined, "An ACK retry cannot create another settlement owner");
+    assert.throws(() => recover(), { code: "conflict" });
+    assert.throws(() => donor.handoff!.cancelQueuedHandoff!(request), { code: "conflict" });
+    assert.deepEqual(open(owner).readSnapshot(), committed);
+    assert.equal(verify().kind, "refused");
+    assert.deepEqual(recipient.readSnapshot().entries, original.map(row => ({ ...row, queueOwner: accepted.accepted.queueOwner })));
+    assert.deepEqual(accepted.complete!(isCurrent).removedUpdateIds, [5, 6]);
+    assert.deepEqual(donor.readSnapshot().entries, []);
+    assert.equal(workspaceAdmission.read().leases.length, 0);
+  });
+});
+
+test("Unified 0.75.0 view fences begin, queue and exact whole-receipt settlement before rename", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-unified-guard-")));
+  const path = join(dir, "inbox.work.json");
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-unified-guard" });
+  const limits = { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 };
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const binding = "workspace:receiver";
+  const pending = (updateId: number) => ({ updateId,
+    update: { update_id: updateId, message: { text: `input-${updateId}` } },
+    preApprovalExcluded: false, admittedAtMs: 90, state: "pending" as const });
+  const first = pending(42), second = pending(43), unrelated = pending(44);
+  const snapshot = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, revision: 1,
+    acceptedThroughUpdateId: 44, profile: "work", botIdentity, entries: [first, second, unrelated] };
+  const guard = join(dir, "runtime", "journals.mutex.sqlite");
+  const withSourceSerialization = createTelegramJournalSourceSerialization(() => guard);
+  let current = true, flipBoundary = false;
+  const view = createTelegramUnifiedInputJournalView({
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity,
+    sourceAccess: { directory: dir, limits }, withSourceSerialization,
+    withWriterAdmission: operation => operation(),
+    onPublicationBoundary(phase) {
+      if (flipBoundary && phase === "after-write-before-rename") {
+        flipBoundary = false;
+        current = false;
+      }
+    },
+  });
+  const strict = () => {
+    const result = readTelegramUpdateJournalSource({ directory: dir, path, profile: "work",
+      botIdentity, version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, limits });
+    assert.equal(result.kind, "present");
+    if (result.kind !== "present") assert.fail("Expected strict unified disk state");
+    return result.file;
+  };
+  const fingerprint = async () => ({
+    snapshot: await readFile(path, "utf8"),
+    segments: existsSync(`${path}.segments`)
+      ? await Promise.all((await readdir(`${path}.segments`)).sort().map(async name =>
+          [name, await readFile(join(`${path}.segments`, name), "utf8")] as const))
+      : [],
+    staged: fs.readdirSync(dir).filter(name => name.endsWith(".tmp")),
+  });
+  try {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    await writeFile(path, JSON.stringify(snapshot));
+    const firstSource = createTelegramUpdateJournalInputSourceDigest(first);
+    const secondSource = createTelegramUpdateJournalInputSourceDigest(second);
+    const acquiredFirst = view.acquireInput({ expectedSource: createTelegramUpdateJournalEntryDigest(first),
+      owner, recipientBindingKey: binding, nowMs: 100 });
+    const acquiredSecond = view.acquireInput({ expectedSource: createTelegramUpdateJournalEntryDigest(second),
+      owner, recipientBindingKey: binding, nowMs: 101 });
+    if (acquiredFirst.kind !== "acquired" || acquiredSecond.kind !== "acquired")
+      assert.fail("Expected both input claims");
+    const beforeBegin = await fingerprint();
+    assert.equal(strict().revision, 3);
+    const beginRequest = { expectedSource: firstSource, expectedClaim: acquiredFirst.claim,
+      owner, recipientBindingKey: binding, isCurrent: () => current };
+    flipBoundary = true;
+    assert.throws(() => view.beginInput(beginRequest), error => isJournalError(error, "conflict"));
+    assert.equal(flipBoundary, false, "Begin reached the pre-rename boundary");
+    assert.deepEqual(await fingerprint(), beforeBegin, "Pre-rename authority loss publishes no revision or partial segment");
+    assert.equal(strict().revision, 3);
+    current = true;
+    const begunFirst = view.beginInput(beginRequest);
+    assert.equal(begunFirst.kind, "begun");
+    const begunSecond = view.beginInput({ expectedSource: secondSource,
+      expectedClaim: acquiredSecond.claim, owner, recipientBindingKey: binding });
+    assert.equal(begunSecond.kind, "begun");
+    if (begunFirst.kind !== "begun" || begunSecond.kind !== "begun")
+      assert.fail("Expected both running claims");
+    const beforeQueue = await fingerprint();
+    assert.equal(strict().revision, 5);
+    const queueRequest = { queueKind: "prompt" as const, receiptId: "receipt-guarded-42-43",
+      sourceUpdateIds: [42, 43],
+      sources: [{ expectedSource: firstSource, expectedClaim: begunFirst.claim },
+        { expectedSource: secondSource, expectedClaim: begunSecond.claim }],
+      owner, recipientBindingKey: binding, nowMs: 200, isCurrent: () => current };
+    flipBoundary = true;
+    assert.throws(() => view.queueInputGroup(queueRequest), error => isJournalError(error, "conflict"));
+    assert.equal(flipBoundary, false, "Queue group reached the pre-rename boundary");
+    assert.deepEqual(await fingerprint(), beforeQueue, "Pre-rename authority loss publishes no revision or partial segment");
+    assert.equal(strict().revision, 5);
+    current = true;
+    const queued = view.queueInputGroup(queueRequest);
+    assert.equal(queued.kind, "queued");
+    if (queued.kind !== "queued") assert.fail("Expected queued group after authority restore");
+    const reopened = strict();
+    assert.equal(reopened.revision, 6);
+    assert.deepEqual(reopened.entries.filter(entry => [42, 43].includes(entry.updateId)), queued.entries);
+    const beforeSettlement = await fingerprint();
+    const receipt = { queueKind: queueRequest.queueKind, receiptId: queueRequest.receiptId,
+      sourceUpdateIds: queueRequest.sourceUpdateIds, queueOwner: queued.queueOwner };
+    const request = { journalBindingKey: view.journalBindingKey, receipt, owner, isCurrent: () => current };
+    assert.deepEqual(view.settleQueuedInput({ ...request, operation: "verify" }), { kind: "ready" });
+    for (const operation of ["verify", "complete"] as const) {
+      for (const invalid of [
+        { journalBindingKey: "another-source" },
+        { owner: { ...owner, instanceId: "another-runtime" } },
+        { owner: { ...owner, processId: 99 } },
+        { owner: { ...owner, processBirthId: "reused-pid" } },
+        { owner: { ...owner, sessionGeneration: 2 } },
+        { receipt: { ...receipt, queueOwner: { ...receipt.queueOwner, acquisitionId: "stale-acquisition" } } },
+        { receipt: { ...receipt, sourceUpdateIds: [42] } },
+        { receipt: { ...receipt, sourceUpdateIds: [43] } },
+        { receipt: { ...receipt, sourceUpdateIds: [42, 44] } },
+      ]) assert.deepEqual(view.settleQueuedInput({ ...request, operation, ...invalid }),
+        { kind: "refused", reason: "conflict" });
+    }
+    assert.deepEqual(await fingerprint(), beforeSettlement);
+    const successor = { owner: { ...owner, sessionGeneration: 2 }, recipientBindingKey: binding,
+      receipts: [receipt], isCurrent: () => current };
+    assert.deepEqual(view.settleQueuedGroup({ ...successor, operation: "verify" }), { kind: "ready" });
+    for (const invalid of [
+      { recipientBindingKey: "different-recipient" },
+      { owner: { ...successor.owner, processBirthId: "another-process" } },
+      { receipts: [{ ...receipt, queueOwner: { ...receipt.queueOwner, sessionGeneration: 2 } }] },
+    ]) assert.equal(view.settleQueuedGroup({ ...successor, operation: "complete", ...invalid }).kind, "refused");
+    assert.throws(() => view.settleQueuedGroup({ ...successor, operation: "complete", isCurrent: () => false }),
+      error => isJournalError(error, "conflict"));
+    assert.deepEqual(await fingerprint(), beforeSettlement);
+    const complete = () => view.settleQueuedInput({ ...request, operation: "complete" });
+    flipBoundary = true;
+    assert.throws(complete, error => isJournalError(error, "conflict"));
+    assert.equal(flipBoundary, false, "Completion reached the pre-rename boundary");
+    assert.deepEqual(await fingerprint(), beforeSettlement);
+    assert.deepEqual(strict(), reopened, "Both owners and provenance survive a refused publication");
+    current = true;
+    assert.deepEqual(complete(), { kind: "completed", removedUpdateIds: [42, 43] });
+    const settled = strict();
+    assert.equal(settled.revision, 7);
+    assert.equal(settled.acceptedThroughUpdateId, 44);
+    assert.deepEqual(settled.entries, [unrelated]);
+    assert.deepEqual(complete(), { kind: "refused", reason: "conflict" });
+    assert.deepEqual(strict(), settled);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Unified 0.75.0 view completes one exact running raw acquisition across disk reopen", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-unified-complete-")));
+  const path = join(dir, "inbox.work.json");
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-unified-complete" });
+  const limits = { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 };
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const binding = "workspace:receiver";
+  const pending = (updateId: number) => ({ updateId,
+    update: { update_id: updateId, message: { text: `input-${updateId}` } },
+    preApprovalExcluded: false, admittedAtMs: 90, state: "pending" as const });
+  const first = pending(42), grouped = pending(43), groupedTwo = pending(44), unrelated = pending(45);
+  const routed = (updateId: number) => ({ update_id: updateId,
+    message: { text: `routed-${updateId}`, message_thread_id: 9 } });
+  const existingCompletion = { updateId: 40, sourceSha256: "b".repeat(64),
+    completionSha256: "a".repeat(64) };
+  const snapshot = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, revision: 1,
+    acceptedThroughUpdateId: 45, profile: "work", botIdentity,
+    entries: [first, grouped, groupedTwo, unrelated], sourceCompletions: [existingCompletion] };
+  const guard = join(dir, "runtime", "journals.mutex.sqlite");
+  const withSourceSerialization = createTelegramJournalSourceSerialization(() => guard);
+  let current = true, flipBoundary = false;
+  const view = createTelegramUnifiedInputJournalView({
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, path, profileName: "work", botIdentity,
+    sourceAccess: { directory: dir, limits }, withSourceSerialization,
+    withWriterAdmission: operation => operation(),
+    onPublicationBoundary(phase) {
+      if (flipBoundary && phase === "after-write-before-rename") {
+        flipBoundary = false;
+        current = false;
+      }
+    },
+  });
+  const strict = () => {
+    const result = readTelegramUpdateJournalSource({ directory: dir, path, profile: "work",
+      botIdentity, version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION, limits });
+    assert.equal(result.kind, "present");
+    if (result.kind !== "present") assert.fail("Expected strict unified disk state");
+    return result.file;
+  };
+  const fingerprint = async () => ({
+    snapshot: await readFile(path, "utf8"),
+    segments: existsSync(`${path}.segments`)
+      ? await Promise.all((await readdir(`${path}.segments`)).sort().map(async name =>
+          [name, await readFile(join(`${path}.segments`, name), "utf8")] as const))
+      : [],
+    staged: fs.readdirSync(dir).filter(name => name.endsWith(".tmp")),
+  });
+  try {
+    await mkdir(join(dir, "runtime"), { recursive: true });
+    await writeFile(path, JSON.stringify(snapshot));
+    const acquireAndBegin = (entry: ReturnType<typeof pending>) => {
+      const acquired = view.acquireInput({ expectedSource: createTelegramUpdateJournalEntryDigest(entry),
+        owner, recipientBindingKey: binding, executionUpdate: routed(entry.updateId), nowMs: 100 });
+      assert.equal(acquired.kind, "acquired");
+      if (acquired.kind !== "acquired") assert.fail("Expected acquisition");
+      const begun = view.beginInput({ expectedSource: createTelegramUpdateJournalInputSourceDigest(entry),
+        expectedClaim: acquired.claim, owner, recipientBindingKey: binding, executionUpdate: routed(entry.updateId) });
+      assert.equal(begun.kind, "begun");
+      if (begun.kind !== "begun") assert.fail("Expected begin");
+      return { acquired, begun };
+    };
+    const { acquired: acquiredFirst, begun: begunFirst } = acquireAndBegin(first);
+    const { begun: begunGrouped } = acquireAndBegin(grouped);
+    const { begun: begunGroupedTwo } = acquireAndBegin(groupedTwo);
+    const queued = view.queueInputGroup({ queueKind: "prompt", receiptId: "receipt-group-43-44",
+      sourceUpdateIds: [43, 44],
+      sources: [
+        { expectedSource: begunGrouped.source, expectedClaim: begunGrouped.claim },
+        { expectedSource: begunGroupedTwo.source, expectedClaim: begunGroupedTwo.claim },
+      ],
+      owner, recipientBindingKey: binding, nowMs: 200 });
+    assert.equal(queued.kind, "queued");
+    if (queued.kind !== "queued") assert.fail("Expected queued group");
+    const completion = { expectedSource: begunFirst.source, expectedClaim: begunFirst.claim,
+      owner, recipientBindingKey: binding, executionUpdate: routed(42) };
+    const queuedCompletion = { expectedSource: begunGrouped.source, expectedClaim: begunGrouped.claim,
+      owner, recipientBindingKey: binding, executionUpdate: routed(43) };
+    assert.deepEqual(view.completeInput({ expectedSource: begunFirst.source, owner,
+      recipientBindingKey: binding, executionUpdate: routed(42), expectedClaim: acquiredFirst.claim }),
+      { kind: "refused", reason: "stale-claim" });
+    assert.deepEqual(view.completeInput({ ...completion,
+      expectedSource: { ...completion.expectedSource, sourceSha256: "f".repeat(64) } }),
+      { kind: "refused", reason: "stale-source" });
+    assert.deepEqual(view.completeInput({ ...completion,
+      owner: { ...owner, processBirthId: "birth-other" } }),
+      { kind: "refused", reason: "conflict" });
+    const before = await fingerprint();
+    assert.equal(strict().revision, 8);
+    flipBoundary = true;
+    assert.throws(() => view.completeInput({ ...completion, isCurrent: () => current }),
+      error => isJournalError(error, "conflict"));
+    assert.equal(flipBoundary, false);
+    assert.deepEqual(await fingerprint(), before);
+    assert.equal(strict().revision, 8);
+    current = true;
+    const completed = view.completeInput(completion);
+    assert.equal(completed.kind, "completed");
+    if (completed.kind !== "completed") assert.fail("Expected completion");
+    assert.equal(completed.entry.updateId, 42);
+    assert.equal(completed.entry.inputClaim?.phase, "running");
+    assert.deepEqual(completed.source, begunFirst.source);
+    const reopened = strict();
+    assert.equal(reopened.revision, 9);
+    assert.equal(reopened.acceptedThroughUpdateId, 45);
+    assert.deepEqual(reopened.sourceCompletions, [existingCompletion]);
+    assert.equal(reopened.entries.some(entry => entry.updateId === 42), false);
+    assert.deepEqual(reopened.entries.filter(entry => [43, 44].includes(entry.updateId)), queued.entries);
+    assert.deepEqual(reopened.entries.find(entry => entry.updateId === 45), unrelated);
+    const after = await fingerprint();
+    assert.deepEqual(view.completeInput(completion), { kind: "refused", reason: "missing-source" });
+    assert.deepEqual(view.beginInput({ expectedSource: begunFirst.source,
+      expectedClaim: acquiredFirst.claim, owner, recipientBindingKey: binding, executionUpdate: routed(42) }),
+      { kind: "refused", reason: "missing-source" });
+    assert.deepEqual(view.completeInput(queuedCompletion), { kind: "refused", reason: "other-custody" });
+    assert.deepEqual(await fingerprint(), after);
+    const resurrect = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+      revision: 10, previousRevision: 9, profile: "work", botIdentity,
+      acceptedThroughUpdateId: 45, upsertedEntries: [completed.entry], removedUpdateIds: [] };
+    await writeFile(join(`${path}.segments`, "0000000000000010.json"), JSON.stringify(resurrect));
+    assert.throws(strict, error => isJournalError(error, "pairing-evidence"));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Input completion transition refuses excluded, handoff and ready claims without mutation", () => {
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-input-completion" });
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const binding = "workspace:receiver";
+  const original = { updateId: 42, update: { update_id: 42, message: { text: "original" } },
+    preApprovalExcluded: false, admittedAtMs: 90, state: "pending" as const };
+  const authority: TelegramUnifiedInputJournalCandidate = { version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    profile: "work", botIdentity, acceptedThroughUpdateId: 42, entries: [original] };
+  const acquired = transitionTelegramUpdateJournalInputAcquisition({ authority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(original), owner,
+    recipientBindingKey: binding, nowMs: 100 });
+  assert.equal(acquired.kind, "acquired");
+  if (acquired.kind !== "acquired") assert.fail("Expected acquisition");
+  const claimed: TelegramUnifiedInputJournalCandidate = { ...authority, entries: [acquired.entry] };
+  const begun = transitionTelegramUpdateJournalInputBegin({ authority: claimed,
+    expectedSource: createTelegramUpdateJournalInputSourceDigest(original),
+    expectedClaim: acquired.claim, owner, recipientBindingKey: binding });
+  assert.equal(begun.kind, "begun");
+  if (begun.kind !== "begun") assert.fail("Expected begin");
+  const runningAuthority: TelegramUnifiedInputJournalCandidate = { ...authority, entries: [begun.entry] };
+  type CompletionInput = Parameters<typeof transitionTelegramUpdateJournalInputCompletion>[0];
+  const base: CompletionInput = { authority: runningAuthority,
+    expectedSource: begun.source, expectedClaim: begun.claim, owner, recipientBindingKey: binding };
+  const withEntry = (mutate: (entry: TelegramUpdateJournalEntry) => void): CompletionInput => {
+    const mutated = structuredClone(runningAuthority);
+    mutate(mutated.entries[0]!);
+    return { ...base, authority: mutated };
+  };
+  const validHandoff = { handoffId: `input-handoff-${"b".repeat(32)}`, offeredAtMs: 100,
+    recipientOwner: { instanceId: "recipient", processId: 43, processBirthId: "birth-43", sessionGeneration: 2 } };
+  const cases: Array<[string, CompletionInput, string]> = [
+    ["missing source", { ...base, authority: { ...runningAuthority, entries: [] } }, "missing-source"],
+    ["stale source", { ...base,
+      expectedSource: { ...base.expectedSource, sourceSha256: "f".repeat(64) } }, "stale-source"],
+    ["ready expected claim", { ...base, expectedClaim: acquired.claim, authority: claimed }, "stale-claim"],
+    ["ready persisted claim", { ...base,
+      authority: { ...runningAuthority, entries: [{ ...original, inputClaim: acquired.claim }] } }, "stale-claim"],
+    ["excluded source", withEntry(entry => { entry.preApprovalExcluded = true; }), "excluded"],
+    ["handoff claim", { ...base,
+      expectedClaim: { ...begun.claim, owner: { ...begun.claim.owner, handoffId: validHandoff.handoffId } } }, "handoff"],
+    ["entry handoff", withEntry(entry => {
+      entry.inputClaim = { ...entry.inputClaim!, owner: { ...entry.inputClaim!.owner, handoffId: validHandoff.handoffId } };
+    }), "handoff"],
+    ["waiting chooser", withEntry(entry => {
+      entry.routingInput = { operatorUserId: 7, publishedAtMs: 95,
+        expiresAtMs: 95 + TELEGRAM_ROUTING_INPUT_TTL_MS, phase: "waiting" };
+    }), "waiting-chooser"],
+    ["queued custody", withEntry(entry => {
+      entry.inputProvenance = { owner: begun.claim.owner, recipientBindingKey: binding };
+    }), "other-custody"],
+    ["different acquisition", { ...base,
+      expectedClaim: { ...begun.claim, owner: { ...begun.claim.owner,
+        acquisitionId: "other-acquisition" } } }, "stale-claim"],
+    ["different binding", { ...base, recipientBindingKey: "workspace:other" }, "conflict"],
+    ["different projection", { ...base,
+      executionUpdate: { update_id: 42, message: { text: "other" } } }, "conflict"],
+    ["unsupported version", { ...base,
+      authority: { ...runningAuthority, version: 3 as never } }, "unsupported-version"],
+  ];
+  for (const [label, candidate, reason] of cases) {
+    const captured = structuredClone(candidate.authority);
+    assert.deepEqual(transitionTelegramUpdateJournalInputCompletion(candidate),
+      { kind: "refused", reason }, label);
+    assert.deepEqual(candidate.authority, captured, label);
+  }
+});
+
 test("Custody v3 retained segments validate claims and preserve exclusion/cursor replay barriers", async () => {
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-custody-segments" });
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const projection = { update_id: 42, message: { text: "routed", message_thread_id: 9 } };
+  const source = { updateId: 42, update: { update_id: 42 }, preApprovalExcluded: false,
+    admittedAtMs: 90, state: "pending" as const };
+  const claim: NonNullable<TelegramUpdateJournalFile["entries"][number]["inputClaim"]> = { phase: "ready",
+    owner: { ...owner, acquisitionId: "claim-42", acquiredAtMs: 100 },
+    recipientBindingKey: "workspace:receiver", executionUpdate: projection };
+  const entry = { ...source, inputClaim: claim };
   const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-custody-segments-")));
   const path = join(dir, "inbox.work.json");
-  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-custody-segments" });
-  const entry = { updateId: 42, update: { update_id: 42 }, preApprovalExcluded: false,
-    admittedAtMs: 90, state: "pending", inputClaim: { phase: "ready", recipientBindingKey: "workspace:receiver",
-      owner: { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1,
-        acquisitionId: "claim-42", acquiredAtMs: 100 } } };
-  const base = { version: 3, profile: "work", botIdentity, acceptedThroughUpdateId: 42 };
+  const base = { version: 3 as const, profile: "work", botIdentity, acceptedThroughUpdateId: 42 };
   const input = { directory: dir, path, profile: "work", botIdentity, version: 3 as const,
     limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } };
   const segment = { ...base, revision: 1, previousRevision: 0, upsertedEntries: [entry], removedUpdateIds: [] };
@@ -385,7 +1678,14 @@ test("Custody v3 retained segments validate claims and preserve exclusion/cursor
     const segmentPath = join(`${path}.segments`, "0000000000000001.json");
     await writeFile(segmentPath, JSON.stringify(segment));
     const read = () => readTelegramUpdateJournalSource(input);
-    assert.equal(read().kind, "present");
+    const retained = read();
+    assert.equal(retained.kind, "present");
+    if (retained.kind !== "present") assert.fail("Expected retained v3 evidence");
+    const retainedEntry = retained.file.entries[0]!;
+    assert.deepEqual(retainedEntry, entry);
+    assert.deepEqual(retainedEntry.inputClaim, claim);
+    assert.equal(retainedEntry.inputClaim?.recipientBindingKey, "workspace:receiver");
+    assert.deepEqual(retainedEntry.inputClaim?.executionUpdate, projection);
     const running = structuredClone(segment);
     running.upsertedEntries[0]!.inputClaim.phase = "running";
     await writeFile(segmentPath, JSON.stringify(running));
@@ -406,9 +1706,499 @@ test("Custody v3 retained segments validate claims and preserve exclusion/cursor
     // Redundant history is still decoded, not trusted merely because a snapshot covers it.
     await writeFile(path, JSON.stringify({ ...base, revision: 1, entries: [entry] }));
     const malformed = structuredClone(segment);
-    malformed.upsertedEntries[0]!.inputClaim.phase = "unknown";
+    Reflect.set(malformed.upsertedEntries[0]!.inputClaim, "phase", "unknown");
     await writeFile(segmentPath, JSON.stringify(malformed));
     assert.throws(read, TelegramUpdateJournalError);
+    const retrySource = { updateId: 42, update: { update_id: 42, message: { text: "retry" } },
+      preApprovalExcluded: false, admittedAtMs: 90, state: "retry-wait" as const,
+      failure: { attemptCount: 1, failedAtMs: 95, failureClass: "test", summary: "test" },
+      nextRetryAtMs: 100 };
+    const retryClaim = { phase: "ready" as const,
+      owner: { ...owner, acquisitionId: "claim-retry", acquiredAtMs: 100 },
+      recipientBindingKey: "workspace:receiver" };
+    const retryEntry = { ...retrySource, inputClaim: retryClaim };
+    await writeFile(path, JSON.stringify({ ...base, entries: [retryEntry] }));
+    const retrySegment = { ...base, revision: 1, previousRevision: 0,
+      upsertedEntries: [retryEntry], removedUpdateIds: [] };
+    await writeFile(segmentPath, JSON.stringify(retrySegment));
+    const retryRetained = read();
+    assert.equal(retryRetained.kind, "present");
+    if (retryRetained.kind !== "present") assert.fail("Expected retained retry-wait evidence");
+    assert.deepEqual(retryRetained.file.entries[0]!.inputClaim, retryClaim);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Input acquisition transition claims one exact source and fences duplicate custody", () => {
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-input-acquisition" });
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const original = { updateId: 42, update: { update_id: 42, message: { text: "original" } },
+    preApprovalExcluded: false, admittedAtMs: 90, state: "pending" as const };
+  const independent = { updateId: 103, update: { update_id: 103, message: { text: "independent" } },
+    preApprovalExcluded: false, admittedAtMs: 91, state: "pending" as const };
+  const authority: TelegramUnifiedInputJournalCandidate = {
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    profile: "work", botIdentity, acceptedThroughUpdateId: 103,
+    entries: [structuredClone(original), structuredClone(independent)],
+  };
+  const expectedSource = createTelegramUpdateJournalEntryDigest(original);
+  const base = { authority, expectedSource, owner, recipientBindingKey: "workspace:receiver", nowMs: 100 };
+  type AcquisitionInput = Parameters<typeof transitionTelegramUpdateJournalInputAcquisition>[0];
+  const withEntry = (
+    mutate: (entry: TelegramUpdateJournalFile["entries"][number]) => void,
+    recomputeExpected = true,
+  ): AcquisitionInput => {
+    const mutated = structuredClone(authority);
+    mutate(mutated.entries[0]!);
+    const source = structuredClone(mutated.entries[0]!);
+    Reflect.deleteProperty(source, "inputClaim");
+    return { ...base, authority: mutated,
+      ...(recomputeExpected ? { expectedSource: createTelegramUpdateJournalEntryDigest(source) } : {}) };
+  };
+  const before = structuredClone(authority);
+  const acquired = transitionTelegramUpdateJournalInputAcquisition(base);
+  assert.equal(acquired.kind, "acquired");
+  if (acquired.kind !== "acquired") assert.fail("Expected acquisition plan");
+  assert.deepEqual(authority, before);
+  assert.equal(acquired.claim.phase, "ready");
+  assert.deepEqual({ ...acquired.claim.owner, acquisitionId: undefined },
+    { ...owner, acquisitionId: undefined, acquiredAtMs: 100 });
+  assert.match(acquired.claim.owner.acquisitionId, /^[a-f0-9-]{36}$/u);
+  assert.equal(acquired.claim.recipientBindingKey, "workspace:receiver");
+  assert.deepEqual(acquired.entry, { ...original, inputClaim: acquired.claim });
+
+  const claimedAuthority: TelegramUnifiedInputJournalCandidate = { ...authority,
+    entries: [structuredClone(acquired.entry), structuredClone(independent)] };
+  const duplicate = transitionTelegramUpdateJournalInputAcquisition({ ...base, authority: claimedAuthority });
+  assert.equal(duplicate.kind, "duplicate");
+  if (duplicate.kind !== "duplicate") assert.fail("Expected duplicate observation");
+  assert.deepEqual(duplicate.claim, acquired.claim);
+  assert.deepEqual(duplicate.entry, acquired.entry);
+
+  const independentlyEligible = transitionTelegramUpdateJournalInputAcquisition({
+    ...base, authority: claimedAuthority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(independent),
+  });
+  assert.equal(independentlyEligible.kind, "acquired");
+  if (independentlyEligible.kind !== "acquired") assert.fail("Expected 103 acquisition");
+  assert.notEqual(independentlyEligible.claim.owner.acquisitionId, acquired.claim.owner.acquisitionId);
+  assert.equal(independentlyEligible.entry.updateId, 103);
+
+  const foreignAuthority: TelegramUnifiedInputJournalCandidate = { ...authority, entries: [
+    { ...original, inputClaim: { ...acquired.claim, owner: { ...acquired.claim.owner, instanceId: "foreign" } } },
+    structuredClone(independent),
+  ] };
+  const independentOfForeign = transitionTelegramUpdateJournalInputAcquisition({
+    ...base, authority: foreignAuthority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(independent),
+  });
+  assert.equal(independentOfForeign.kind, "acquired");
+  assert.deepEqual(transitionTelegramUpdateJournalInputAcquisition({ ...base, authority: foreignAuthority }),
+    { kind: "refused", reason: "conflict" });
+
+  const dueRetry = withEntry(entry => {
+    entry.state = "retry-wait";
+    entry.failure = { attemptCount: 1, failedAtMs: 95, failureClass: "test", summary: "test" };
+    entry.nextRetryAtMs = 100;
+  });
+  assert.equal(transitionTelegramUpdateJournalInputAcquisition(dueRetry).kind, "acquired");
+
+  const validHandoff = { handoffId: `input-handoff-${"a".repeat(32)}`, offeredAtMs: 100,
+    recipientOwner: { instanceId: "recipient", processId: 43, processBirthId: "birth-43", sessionGeneration: 2 } };
+  const failure = { attemptCount: 1, failedAtMs: 95, failureClass: "test", summary: "test" };
+  const cases: Array<[string, AcquisitionInput, string]> = [
+    ["missing source", { ...base, authority: { ...authority, entries: [structuredClone(independent)] } }, "missing-source"],
+    ["stale digest", { ...base, expectedSource: { ...expectedSource, sourceSha256: "f".repeat(64) } }, "stale-source"],
+    ["missing exclusion", withEntry(entry => { Reflect.deleteProperty(entry, "preApprovalExcluded"); }), "excluded"],
+    ["excluded source", withEntry(entry => { entry.preApprovalExcluded = true; }), "excluded"],
+    ["failed source", withEntry(entry => {
+      entry.state = "failed"; entry.failure = failure; entry.terminalAtMs = 96; entry.terminalReason = "test";
+    }), "not-eligible"],
+    ["retry-wait not due", withEntry(entry => {
+      entry.state = "retry-wait"; entry.failure = failure; entry.nextRetryAtMs = 101;
+    }), "not-eligible"],
+    ["pending chooser waiting", withEntry(entry => {
+      entry.routingInput = { operatorUserId: 7, publishedAtMs: 95,
+        expiresAtMs: 95 + TELEGRAM_ROUTING_INPUT_TTL_MS, phase: "waiting" };
+    }), "not-eligible"],
+    ["queued custody", withEntry(entry => {
+      entry.state = "queued"; entry.queueKind = "prompt"; entry.queueReceiptId = "receipt-42";
+      entry.queueOwner = { ...acquired.claim.owner, acquisitionId: "queue-42", acquiredAtMs: 100 };
+    }), "other-custody"],
+    ["input provenance custody", withEntry(entry => {
+      entry.inputProvenance = { owner: acquired.claim.owner, recipientBindingKey: "workspace:receiver" };
+    }), "other-custody"],
+    ["offered claim", withEntry(entry => {
+      entry.inputClaim = { ...acquired.claim, handoff: validHandoff };
+    }), "other-custody"],
+    ["running claim", withEntry(entry => {
+      entry.inputClaim = { ...acquired.claim, phase: "running" };
+    }), "other-custody"],
+    ["handoff-bound claim", withEntry(entry => {
+      entry.inputClaim = { ...acquired.claim, owner: { ...acquired.claim.owner,
+        handoffId: `input-handoff-${"b".repeat(32)}` } };
+    }), "other-custody"],
+    ["foreign owner claim", withEntry(entry => {
+      entry.inputClaim = { ...acquired.claim, owner: { ...acquired.claim.owner, processBirthId: "birth-other" } };
+    }), "conflict"],
+    ["different target claim", withEntry(entry => {
+      entry.inputClaim = { ...acquired.claim, recipientBindingKey: "workspace:other" };
+    }), "conflict"],
+    ["different projection claim", withEntry(entry => {
+      entry.inputClaim = { ...acquired.claim,
+        executionUpdate: { update_id: 42, message: { text: "routed" } } };
+    }), "conflict"],
+    ["changed claimed source", withEntry(entry => {
+      entry.inputClaim = { ...acquired.claim };
+      entry.update = { update_id: 42, message: { text: "changed" } };
+    }, false), "stale-source"],
+    ["invalid binding", { ...base, recipientBindingKey: " " }, "invalid-input"],
+    ["oversized binding", { ...base, recipientBindingKey: "x".repeat(257) }, "invalid-input"],
+    ["invalid owner identity", { ...base, owner: { ...owner, processId: 0 } }, "invalid-input"],
+    ["projection id mismatch", { ...base, executionUpdate: { update_id: 43 } }, "invalid-input"],
+    ["invalid clock", { ...base, nowMs: -1 }, "invalid-input"],
+  ];
+  for (const [label, candidate, reason] of cases) {
+    assert.deepEqual(transitionTelegramUpdateJournalInputAcquisition(candidate),
+      { kind: "refused", reason }, label);
+  }
+  for (const version of [1, 2, 3, 4, 5] as const) {
+    assert.deepEqual(transitionTelegramUpdateJournalInputAcquisition({
+      ...base, authority: { ...authority, version } as never,
+    }), { kind: "refused", reason: "unsupported-version" }, `retained version ${String(version)}`);
+  }
+});
+
+test("Input begin transition normalizes due retry and fences exact running claims", () => {
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-input-begin" });
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const binding = "workspace:receiver";
+  const failure = { attemptCount: 1, failedAtMs: 95, failureClass: "test", summary: "test" };
+  const routed = { update_id: 42, message: { text: "original", message_thread_id: 9 } };
+  const original = { updateId: 42, update: { update_id: 42, message: { text: "original" } },
+    preApprovalExcluded: false, admittedAtMs: 90, state: "pending" as const };
+  const retry = { updateId: 43, update: { update_id: 43, message: { text: "retry" } },
+    preApprovalExcluded: false, admittedAtMs: 91, state: "retry-wait" as const,
+    failure, nextRetryAtMs: 100 };
+  const authority: TelegramUnifiedInputJournalCandidate = {
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    profile: "work", botIdentity, acceptedThroughUpdateId: 43,
+    entries: [structuredClone(original), structuredClone(retry)],
+  };
+  const acquiredOriginal = transitionTelegramUpdateJournalInputAcquisition({ authority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(original), owner,
+    recipientBindingKey: binding, executionUpdate: routed, nowMs: 100 });
+  const acquiredRetry = transitionTelegramUpdateJournalInputAcquisition({ authority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(retry), owner,
+    recipientBindingKey: binding, nowMs: 101 });
+  assert.equal(acquiredOriginal.kind, "acquired");
+  assert.equal(acquiredRetry.kind, "acquired");
+  if (acquiredOriginal.kind !== "acquired" || acquiredRetry.kind !== "acquired") assert.fail("Expected acquisitions");
+  const claimedAuthority: TelegramUnifiedInputJournalCandidate = { ...authority,
+    entries: [acquiredOriginal.entry, acquiredRetry.entry] };
+  const canonicalOriginal = createTelegramUpdateJournalInputSourceDigest(original);
+  const canonicalRetry = createTelegramUpdateJournalInputSourceDigest(retry);
+  assert.notEqual(canonicalRetry.sourceSha256, createTelegramUpdateJournalEntryDigest(retry).sourceSha256);
+  type BeginInput = Parameters<typeof transitionTelegramUpdateJournalInputBegin>[0];
+  const retryBase: BeginInput = { authority: claimedAuthority,
+    expectedSource: canonicalRetry, expectedClaim: acquiredRetry.claim,
+    owner, recipientBindingKey: binding };
+  const before = structuredClone(claimedAuthority);
+  const begunRetry = transitionTelegramUpdateJournalInputBegin(retryBase);
+  assert.equal(begunRetry.kind, "begun");
+  if (begunRetry.kind !== "begun") assert.fail("Expected retry begin transition");
+  assert.deepEqual(claimedAuthority, before);
+  assert.equal(begunRetry.entry.state, "pending");
+  assert.equal("failure" in begunRetry.entry, false);
+  assert.equal("nextRetryAtMs" in begunRetry.entry, false);
+  assert.deepEqual(begunRetry.claim, { ...acquiredRetry.claim, phase: "running" });
+  assert.deepEqual(begunRetry.source, canonicalRetry);
+  assert.notEqual(begunRetry.claim, acquiredRetry.claim);
+  const begunAuthority: TelegramUnifiedInputJournalCandidate = { ...claimedAuthority,
+    entries: [acquiredOriginal.entry, begunRetry.entry] };
+  assert.deepEqual(transitionTelegramUpdateJournalInputBegin({ ...retryBase,
+    authority: begunAuthority }), { kind: "refused", reason: "already-running" });
+  assert.deepEqual(transitionTelegramUpdateJournalInputBegin({ ...retryBase,
+    authority: begunAuthority, expectedClaim: begunRetry.claim }),
+    { kind: "refused", reason: "already-running" });
+  const begunOriginal = transitionTelegramUpdateJournalInputBegin({ authority: claimedAuthority,
+    expectedSource: canonicalOriginal, expectedClaim: acquiredOriginal.claim,
+    owner, recipientBindingKey: binding, executionUpdate: routed });
+  assert.equal(begunOriginal.kind, "begun");
+  if (begunOriginal.kind !== "begun") assert.fail("Expected original begin transition");
+  assert.deepEqual(begunOriginal.entry, { ...original, inputClaim: begunOriginal.claim });
+  const validHandoff = { handoffId: `input-handoff-${"a".repeat(32)}`, offeredAtMs: 100,
+    recipientOwner: { instanceId: "recipient", processId: 43, processBirthId: "birth-43", sessionGeneration: 2 } };
+  const withEntry = (mutate: (entry: TelegramUpdateJournalEntry) => void): BeginInput => {
+    const mutated = structuredClone(claimedAuthority);
+    mutate(mutated.entries[1]!);
+    return { ...retryBase, authority: mutated };
+  };
+  const cases: Array<[string, BeginInput, string]> = [
+    ["missing source", { ...retryBase, authority: { ...claimedAuthority,
+      entries: [acquiredOriginal.entry] } }, "missing-source"],
+    ["stale source", { ...retryBase,
+      expectedSource: { ...canonicalRetry, sourceSha256: "f".repeat(64) } }, "stale-source"],
+    ["raw retry digest", { ...retryBase,
+      expectedSource: createTelegramUpdateJournalEntryDigest(retry) }, "stale-source"],
+    ["excluded source", withEntry(entry => { entry.preApprovalExcluded = true; }), "excluded"],
+    ["waiting chooser", withEntry(entry => {
+      entry.routingInput = { operatorUserId: 7, publishedAtMs: 95,
+        expiresAtMs: 95 + TELEGRAM_ROUTING_INPUT_TTL_MS, phase: "waiting" };
+    }), "waiting-chooser"],
+    ["expected claim handoff", { ...retryBase,
+      expectedClaim: { ...acquiredRetry.claim, handoff: validHandoff } }, "handoff"],
+    ["owner handoff bound", withEntry(entry => {
+      entry.inputClaim = { ...entry.inputClaim!, owner: { ...entry.inputClaim!.owner,
+        handoffId: `input-handoff-${"b".repeat(32)}` } };
+    }), "handoff"],
+    ["queued custody", withEntry(entry => {
+      entry.inputProvenance = { owner: acquiredRetry.claim.owner, recipientBindingKey: binding };
+    }), "other-custody"],
+    ["foreign owner identity", { ...retryBase,
+      owner: { ...owner, processBirthId: "birth-other" } }, "conflict"],
+    ["different binding", { ...retryBase, recipientBindingKey: "workspace:other" }, "conflict"],
+    ["different projection", { ...retryBase,
+      executionUpdate: { update_id: 43, message: { text: "other" } } }, "conflict"],
+    ["different acquisition", { ...retryBase,
+      expectedClaim: { ...acquiredRetry.claim, owner: { ...acquiredRetry.claim.owner,
+        acquisitionId: "other-acquisition" } } }, "stale-claim"],
+    ["missing current claim", withEntry(entry => { Reflect.deleteProperty(entry, "inputClaim"); }), "stale-claim"],
+    ["running claim mismatch", { ...retryBase, authority: begunAuthority,
+      expectedClaim: { ...acquiredRetry.claim, owner: { ...acquiredRetry.claim.owner,
+        acquisitionId: "other-acquisition" } } }, "stale-claim"],
+    ["invalid binding", { ...retryBase, recipientBindingKey: " " }, "invalid-input"],
+    ["invalid owner", { ...retryBase, owner: { ...owner, processId: 0 } }, "invalid-input"],
+    ["invalid projection id", { ...retryBase,
+      executionUpdate: { update_id: 42 } }, "invalid-input"],
+  ];
+  for (const [label, candidate, reason] of cases) {
+    assert.deepEqual(transitionTelegramUpdateJournalInputBegin(candidate),
+      { kind: "refused", reason }, label);
+  }
+  for (const version of [1, 2, 3, 4, 5] as const) {
+    assert.deepEqual(transitionTelegramUpdateJournalInputBegin({
+      ...retryBase, authority: { ...claimedAuthority, version } as never,
+    }), { kind: "refused", reason: "unsupported-version" }, `retained version ${String(version)}`);
+  }
+});
+
+test("Input queued group transition requires distinct running claims and preserves per-source provenance", async () => {
+  const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "synthetic-input-queue-group" });
+  const owner = { instanceId: "receiver", processId: 42, processBirthId: "birth-42", sessionGeneration: 1 };
+  const routing = { operatorUserId: 7, publishedAtMs: 95,
+    expiresAtMs: 95 + TELEGRAM_ROUTING_INPUT_TTL_MS, phase: "selected" as const,
+    chooser: { chatId: 7, messageId: 500 } };
+  const original42 = { updateId: 42, update: { update_id: 42, message: { text: "first" } },
+    preApprovalExcluded: false, admittedAtMs: 90, routingInput: routing, state: "pending" as const };
+  const original43 = { updateId: 43, update: { update_id: 43, message: { text: "second" } },
+    preApprovalExcluded: false, admittedAtMs: 91, state: "pending" as const };
+  const original44 = { updateId: 44, update: { update_id: 44, message: { text: "independent" } },
+    preApprovalExcluded: false, admittedAtMs: 92, state: "pending" as const };
+  const authority: TelegramUnifiedInputJournalCandidate = {
+    version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+    profile: "work", botIdentity, acceptedThroughUpdateId: 44,
+    entries: [structuredClone(original42), structuredClone(original43), structuredClone(original44)],
+  };
+  const binding = "workspace:receiver";
+  const routed42 = { update_id: 42, message: { text: "first", message_thread_id: 9 } };
+  const routed43 = { update_id: 43, message: { text: "second", message_thread_id: 9 } };
+  const acquired42 = transitionTelegramUpdateJournalInputAcquisition({ authority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(original42), owner, recipientBindingKey: binding,
+    executionUpdate: routed42, nowMs: 100 });
+  const acquired43 = transitionTelegramUpdateJournalInputAcquisition({ authority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(original43), owner, recipientBindingKey: binding,
+    executionUpdate: routed43, nowMs: 101 });
+  assert.equal(acquired42.kind, "acquired");
+  assert.equal(acquired43.kind, "acquired");
+  if (acquired42.kind !== "acquired" || acquired43.kind !== "acquired") assert.fail("Expected acquisitions");
+  assert.notEqual(acquired42.claim.owner.acquisitionId, acquired43.claim.owner.acquisitionId);
+  const claimedAuthority: TelegramUnifiedInputJournalCandidate = {
+    ...authority, entries: [acquired42.entry, acquired43.entry, structuredClone(original44)],
+  };
+  const begin42 = transitionTelegramUpdateJournalInputBegin({ authority: claimedAuthority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(original42),
+    expectedClaim: acquired42.claim, owner, recipientBindingKey: binding, executionUpdate: routed42 });
+  const begin43 = transitionTelegramUpdateJournalInputBegin({ authority: claimedAuthority,
+    expectedSource: createTelegramUpdateJournalEntryDigest(original43),
+    expectedClaim: acquired43.claim, owner, recipientBindingKey: binding, executionUpdate: routed43 });
+  assert.equal(begin42.kind, "begun");
+  assert.equal(begin43.kind, "begun");
+  if (begin42.kind !== "begun" || begin43.kind !== "begun") assert.fail("Expected begin transitions");
+  const running42 = begin42.entry;
+  const running43 = begin43.entry;
+  assert.ok(running42.inputClaim && running43.inputClaim, "Both begun sources must carry running claims");
+  const groupAuthority: TelegramUnifiedInputJournalCandidate = {
+    ...authority, entries: [running42, running43, structuredClone(original44)],
+  };
+  type QueueGroupInput = Parameters<typeof transitionTelegramUpdateJournalInputQueueGroup>[0];
+  const base: QueueGroupInput = {
+    authority: groupAuthority, queueKind: "prompt", receiptId: "receipt-group-42-43",
+    sourceUpdateIds: [42, 43],
+    sources: [
+      { expectedSource: createTelegramUpdateJournalEntryDigest(original42), expectedClaim: running42.inputClaim },
+      { expectedSource: createTelegramUpdateJournalEntryDigest(original43), expectedClaim: running43.inputClaim },
+    ],
+    owner, recipientBindingKey: binding, nowMs: 200,
+  };
+  const before = structuredClone(groupAuthority);
+  const queued = transitionTelegramUpdateJournalInputQueueGroup(base);
+  assert.equal(queued.kind, "queued");
+  if (queued.kind !== "queued") assert.fail("Expected whole-group queue plan");
+  assert.deepEqual(groupAuthority, before);
+  assert.equal(queued.entries.length, 2);
+  assert.deepEqual({ ...queued.queueOwner, acquisitionId: undefined },
+    { ...owner, acquisitionId: undefined, acquiredAtMs: 200 });
+  assert.match(queued.queueOwner.acquisitionId, /^[a-f0-9-]{36}$/u);
+  assert.equal(queued.queueOwner.handoffId, undefined);
+  const queued42 = queued.entries.find(entry => entry.updateId === 42)!;
+  const queued43 = queued.entries.find(entry => entry.updateId === 43)!;
+  assert.ok(queued42 && queued43);
+  for (const [entry, source, projection] of [
+    [queued42, running42, routed42], [queued43, running43, routed43],
+  ] as const) {
+    assert.equal(entry.state, "queued");
+    assert.equal(entry.queueKind, "prompt");
+    assert.equal(entry.queueReceiptId, "receipt-group-42-43");
+    assert.deepEqual(entry.queueOwner, queued.queueOwner);
+    assert.equal("inputClaim" in entry, false);
+    assert.deepEqual(entry.inputProvenance, { owner: source.inputClaim!.owner,
+      recipientBindingKey: binding, executionUpdate: projection });
+    assert.deepEqual(entry.update, source.update);
+  }
+  assert.deepEqual(queued42.routingInput, routing);
+  assert.notEqual(queued42.inputProvenance!.owner.acquisitionId,
+    queued43.inputProvenance!.owner.acquisitionId);
+  const queuedAuthority: TelegramUnifiedInputJournalCandidate = {
+    ...groupAuthority, entries: [...queued.entries, structuredClone(original44)],
+  };
+  const queuedBefore = structuredClone(queuedAuthority);
+  const duplicate = transitionTelegramUpdateJournalInputQueueGroup({ ...base, authority: queuedAuthority });
+  assert.equal(duplicate.kind, "duplicate");
+  if (duplicate.kind !== "duplicate") assert.fail("Expected whole-group duplicate");
+  assert.deepEqual(duplicate.entries, queued.entries);
+  assert.deepEqual(duplicate.queueOwner, queued.queueOwner);
+  assert.deepEqual(queuedAuthority, queuedBefore);
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-input-queue-group-")));
+  const path = join(dir, "inbox.work.json");
+  try {
+    const sourceInput = { directory: dir, path, profile: "work", botIdentity,
+      version: TELEGRAM_UPDATE_JOURNAL_UNIFIED_INPUT_VERSION,
+      limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } };
+    await writeFile(path, JSON.stringify(queuedAuthority));
+    const read = () => readTelegramUpdateJournalSource(sourceInput);
+    const roundtrip = read();
+    assert.equal(roundtrip.kind, "present");
+    if (roundtrip.kind !== "present") assert.fail("Expected queued group evidence");
+    assert.deepEqual(roundtrip.file.entries.filter(entry => [42, 43].includes(entry.updateId)),
+      queued.entries);
+    const decodedQueuedAuthority = roundtrip.file;
+    const decodedBefore = structuredClone(decodedQueuedAuthority);
+    const reloadedDuplicate = transitionTelegramUpdateJournalInputQueueGroup({
+      ...base, authority: decodedQueuedAuthority,
+    });
+    assert.equal(reloadedDuplicate.kind, "duplicate");
+    if (reloadedDuplicate.kind !== "duplicate") assert.fail("Expected reloaded whole-group duplicate");
+    assert.deepEqual(reloadedDuplicate.entries, queued.entries);
+    assert.deepEqual(reloadedDuplicate.queueOwner, queued.queueOwner);
+    assert.notEqual(reloadedDuplicate.entries[0]!.inputProvenance!.owner.acquisitionId,
+      reloadedDuplicate.entries[1]!.inputProvenance!.owner.acquisitionId);
+    assert.deepEqual(decodedQueuedAuthority, decodedBefore);
+    const incoherent: Array<[string, (value: TelegramUnifiedInputJournalCandidate) => void]> = [
+      ["different binding", value => { value.entries[1]!.inputProvenance!.recipientBindingKey = "workspace:other"; }],
+      ["duplicate acquisition", value => {
+        value.entries[1]!.inputProvenance!.owner.acquisitionId = value.entries[0]!.inputProvenance!.owner.acquisitionId;
+      }],
+      ["partial provenance", value => { Reflect.deleteProperty(value.entries[1]!, "inputProvenance"); }],
+      ["different process", value => { value.entries[1]!.inputProvenance!.owner.processBirthId = "birth-other"; }],
+    ];
+    for (const [label, mutate] of incoherent) {
+      const bad = structuredClone(queuedAuthority);
+      mutate(bad);
+      await writeFile(path, JSON.stringify(bad));
+      assert.throws(read, TelegramUpdateJournalError, label);
+    }
+    await writeFile(path, JSON.stringify(queuedAuthority));
+    const withEntry = (mutate: (entry: TelegramUpdateJournalEntry, index: number) => void) => {
+      const bad = structuredClone(groupAuthority);
+      mutate(bad.entries[0]!, 0);
+      return bad;
+    };
+    const validHandoff = { handoffId: `input-handoff-${"a".repeat(32)}`, offeredAtMs: 210,
+      recipientOwner: { instanceId: "recipient", processId: 43, processBirthId: "birth-43", sessionGeneration: 2 } };
+    const duplicateHandoff = structuredClone(queuedAuthority);
+    duplicateHandoff.entries[0]!.queueHandoff = { handoffId: "queue-handoff-1", offeredAtMs: 210,
+      recipientOwner: validHandoff.recipientOwner };
+    const queueOwnerMismatch = structuredClone(queuedAuthority);
+    queueOwnerMismatch.entries[1]!.queueOwner = { ...queueOwnerMismatch.entries[1]!.queueOwner!,
+      acquisitionId: "different-queue-acquisition" };
+    const alteredImmutableSource = structuredClone(queuedAuthority);
+    alteredImmutableSource.entries[0]!.update = { update_id: 42, message: { text: "altered" } };
+    const acceptedHandoff = structuredClone(queuedAuthority);
+    acceptedHandoff.entries[0]!.queueOwner = {
+      ...acceptedHandoff.entries[0]!.queueOwner!, handoffId: "handoff-accepted-1",
+    };
+    const staleHandoff = { ...base, authority: duplicateHandoff };
+    const cases: Array<[string, QueueGroupInput, string]> = [
+      ["missing source", { ...base, authority: { ...groupAuthority,
+        entries: groupAuthority.entries.filter(entry => entry.updateId !== 43) } }, "missing-source"],
+      ["extra receipt member", { ...base, authority: { ...groupAuthority,
+        entries: groupAuthority.entries.map(entry => entry.updateId === 44
+          ? { ...entry, queueReceiptId: base.receiptId } : entry) } }, "conflict"],
+      ["duplicate source id", { ...base, sourceUpdateIds: [42, 42],
+        sources: [base.sources[0]!, base.sources[0]!] }, "invalid-input"],
+      ["membership mismatch", { ...base,
+        sources: [base.sources[0]!, base.sources[0]!] }, "invalid-input"],
+      ["unsupported version", { ...base,
+        authority: { ...groupAuthority, version: 3 as never } }, "unsupported-version"],
+      ["ready claim", { ...base, authority: { ...groupAuthority,
+        entries: groupAuthority.entries.map(entry => entry.updateId === 42
+          ? { ...entry, inputClaim: { ...entry.inputClaim!, phase: "ready" as const } } : entry) } }, "mixed-phase"],
+      ["mixed queued and running", { ...base, authority: { ...groupAuthority,
+        entries: [queued42, running43, structuredClone(original44)] } }, "mixed-phase"],
+      ["stale digest", { ...base, sources: [{ ...base.sources[0]!,
+        expectedSource: { ...base.sources[0]!.expectedSource, sourceSha256: "f".repeat(64) } },
+        base.sources[1]!] }, "stale-source"],
+      ["stale claim", { ...base, sources: [{ ...base.sources[0]!,
+        expectedClaim: { ...base.sources[0]!.expectedClaim,
+          owner: { ...base.sources[0]!.expectedClaim.owner, acquisitionId: "other-acquisition" } } },
+        base.sources[1]!] }, "stale-claim"],
+      ["missing claim", { ...base, authority: withEntry(entry => { Reflect.deleteProperty(entry, "inputClaim"); }) },
+        "stale-claim"],
+      ["claim handoff", { ...base, authority: withEntry(entry => {
+        entry.inputClaim!.owner.handoffId = `input-handoff-${"b".repeat(32)}`;
+      }) }, "handoff"],
+      ["queued handoff offer", staleHandoff, "handoff"],
+      ["accepted handoff", { ...base, authority: acceptedHandoff }, "handoff"],
+      ["altered immutable source", { ...base, authority: alteredImmutableSource }, "stale-source"],
+      ["excluded source", { ...base, authority: withEntry(entry => { entry.preApprovalExcluded = true; }) }, "excluded"],
+      ["waiting chooser", { ...base, authority: withEntry(entry => {
+        entry.routingInput = { operatorUserId: 7, publishedAtMs: 95,
+          expiresAtMs: 95 + TELEGRAM_ROUTING_INPUT_TTL_MS, phase: "waiting" };
+      }) }, "waiting-chooser"],
+      ["identity mismatch", { ...base, sources: [base.sources[0]!,
+        { ...base.sources[1]!, expectedClaim: { ...base.sources[1]!.expectedClaim,
+          owner: { ...base.sources[1]!.expectedClaim.owner, processBirthId: "birth-other" } } }] }, "conflict"],
+      ["duplicate acquisition", { ...base, sources: [base.sources[0]!,
+        { ...base.sources[1]!, expectedClaim: { ...base.sources[1]!.expectedClaim,
+          owner: { ...base.sources[1]!.expectedClaim.owner,
+            acquisitionId: base.sources[0]!.expectedClaim.owner.acquisitionId } } }] }, "conflict"],
+      ["different binding", { ...base, sources: [base.sources[0]!,
+        { ...base.sources[1]!, expectedClaim: { ...base.sources[1]!.expectedClaim,
+          recipientBindingKey: "workspace:other" } }] }, "conflict"],
+      ["projection id mismatch", { ...base, sources: [{ ...base.sources[0]!,
+        expectedClaim: { ...base.sources[0]!.expectedClaim,
+          executionUpdate: { update_id: 43, message: { text: "wrong" } } } },
+        base.sources[1]!] }, "invalid-input"],
+      ["invalid clock", { ...base, nowMs: -1 }, "invalid-input"],
+      ["invalid owner", { ...base, owner: { ...owner, processId: 0 } }, "invalid-input"],
+      ["duplicate queue owner mismatch", { ...base, authority: queueOwnerMismatch }, "conflict"],
+    ];
+    for (const [label, candidate, reason] of cases) {
+      const captured = structuredClone(candidate.authority);
+      assert.deepEqual(transitionTelegramUpdateJournalInputQueueGroup(candidate),
+        { kind: "refused", reason }, label);
+      assert.deepEqual(candidate.authority, captured, label);
+    }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -535,7 +2325,8 @@ test("Strict readers work without no-follow, non-blocking or POSIX-uid support, 
     process.getuid = undefined;
     const { TELEGRAM_STRICT_READ_FLAGS, readTelegramPrivateFile } = await import(${JSON.stringify(locks)});
     assert.equal(TELEGRAM_STRICT_READ_FLAGS, constants.O_RDONLY, 'the emulation removed both open flags');
-    const { createTelegramUpdateJournalBotIdentity, readTelegramUpdateJournalSource } =
+    const { createTelegramUpdateJournalBotIdentity, readTelegramUpdateJournalSource,
+      createTelegramUpdateJournalRuntimeBindingResolver, createTelegramJournalSourceSerialization } =
       await import(${JSON.stringify(new URL("../lib/journal.ts", import.meta.url).href)});
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pi-telegram-windows-emulation-')));
     try {
@@ -548,6 +2339,16 @@ test("Strict readers work without no-follow, non-blocking or POSIX-uid support, 
         limits: { maxFiles: 10, maxBytes: 100000, maxEntries: 10, maxWork: 100 } };
       assert.equal(readTelegramUpdateJournalSource(input).kind, 'present');
       assert.equal(readTelegramPrivateFile(path, 100000), raw, 'without a uid, mode bits do not decide privacy');
+      const binding = createTelegramUpdateJournalRuntimeBindingResolver({
+        getProfileName: () => undefined, getBotToken: () => 'synthetic-windows', getBotId: () => undefined,
+        getJournalPath: () => join(dir, 'queue.json'),
+        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, 'journals.mutex.sqlite')),
+      })();
+      binding.journal.appendBatch([{ update_id: 1 }]);
+      const receipt = { queueKind: 'prompt', receiptId: 'original', sourceUpdateIds: [1], journalBindingKey: binding.recoveryKey };
+      const owner = { instanceId: 'local', processId: process.pid, processBirthId: 'fixture', sessionGeneration: 1 };
+      const { queueOwner } = binding.journal.markQueued({ ...receipt, owner });
+      assert.equal(binding.journal.isQueueReceiptCurrent(receipt, queueOwner), true);
       writeFileSync(other, raw);
       rmSync(path);
       symlinkSync(other, path);
@@ -880,7 +2681,7 @@ const stagedJournalName = ".pt-journal-a293be73-afac-4ca2-95ac-e38dbc7033a4.tmp"
 
 test("Session namespace shares budgets, covers segment tails and leaves foreign contents unread", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-session-census-")));
-  const directory = join(agentDir, "tmp", "pi-telegram");
+  const directory = join(agentDir, "tmp", "tg-0.75.0");
   const oldPath = resolveTelegramSessionJournalPath("session-old", "manual:recipient", agentDir, "work");
   const newPath = resolveTelegramSessionJournalPath("A", "manual:recipient", agentDir, "work");
   const legacy = join(directory, "follower-inbox-aaaaaaaaaaaaaaaa.work.json");
@@ -937,7 +2738,7 @@ test("Session namespace shares budgets, covers segment tails and leaves foreign 
 
 test("Temporary cleanup namespace requires present exact references and complete-empty shared evidence", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-temporary-census-")));
-  const directory = join(agentDir, "tmp", "pi-telegram"), profile = "work";
+  const directory = join(agentDir, "tmp", "tg-0.75.0"), profile = "work";
   const pollingPath = resolveTelegramSessionPollingJournalPath("leader", agentDir, profile);
   const historical = resolveTelegramSessionJournalPath("predecessor", "manual:recipient", agentDir, profile);
   const current = resolveTelegramSessionJournalPath("current", "manual:recipient", agentDir, profile);
@@ -1008,7 +2809,7 @@ test("Temporary cleanup namespace requires present exact references and complete
 
 test("Canonical follower session journal queue custody vetoes temporary cleanup until exact handoff", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-follower-cleanup-")));
-  const directory = join(agentDir, "tmp", "pi-telegram"), profile = "work";
+  const directory = join(agentDir, "tmp", "tg-0.75.0"), profile = "work";
   const pollingPath = resolveTelegramSessionPollingJournalPath("leader", agentDir, profile);
   const followerPath = resolveTelegramSessionJournalPath("follower", "manual:recipient", agentDir, profile);
   const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture-follower-cleanup", botId: 7 });
@@ -1055,7 +2856,7 @@ test("Canonical follower session journal queue custody vetoes temporary cleanup 
 
 test("Session namespace reads the owners-named polling journal from a session folder", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-session-polling-")));
-  const directory = join(agentDir, "tmp", "pi-telegram");
+  const directory = join(agentDir, "tmp", "tg-0.75.0");
   const pollingPath = resolveTelegramSessionPollingJournalPath("leader-session", agentDir, "work");
   const staleRoot = join(directory, "inbox.work.json");
   const otherPolling = resolveTelegramSessionPollingJournalPath("former", agentDir, "work");
@@ -1085,7 +2886,7 @@ for (const kind of ["alias", "unknown", "retained", "linked-session", "linked-sn
     skip: process.platform === "win32" && (kind.startsWith("linked") || kind === "public-stage"),
   }, async () => {
     const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-session-census-refusal-")));
-    const directory = join(agentDir, "tmp", "pi-telegram");
+    const directory = join(agentDir, "tmp", "tg-0.75.0");
     const folder = join(directory, "sessions", kind === "alias" ? "%61" : "session");
     const path = join(folder, "journal.aaaaaaaaaaaaaaaa.json");
     const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture-session-census-refusal" });
@@ -1153,7 +2954,7 @@ test("Legacy profile namespace keeps its strict runtime metadata observation", a
 for (const sourceArtifact of [true, false]) for (const sessionPolling of [false, true]) for (const change of ["logs", "log-rotate", "state", "runtime", "native-state", "source", "replace-source", "new-session", "new-source", "root", "permissions", "linked-state", "replace-runtime", "linked-runtime", "hardlinked-state", "state-permissions", "other-root-file", "writer-lock"] as const)
 test(`Session census separates runtime churn from source changes (${sourceArtifact ? "source" : "compiled"}/${sessionPolling}/${change})`, { skip: process.platform === "win32" && ["permissions", "linked-state", "linked-runtime", "state-permissions"].includes(change) }, async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-runtime-census-")));
-  const directory = join(agentDir, "tmp", "pi-telegram"), runtime = join(directory, "runtime"), statePath = join(directory, "state.json");
+  const directory = join(agentDir, "tmp", "tg-0.75.0"), runtime = join(directory, "runtime"), statePath = join(directory, "state.json");
   const pollingPath = sessionPolling ? resolveTelegramSessionPollingJournalPath("leader", agentDir) : join(directory, "inbox.json");
   const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture-runtime-census" });
   const compiled = sourceArtifact ? undefined : await import("../dist/lib/journal.js");
@@ -1215,7 +3016,7 @@ test(`Session census separates runtime churn from source changes (${sourceArtifa
 for (const change of ["segment-body", "legacy-segment-body", "new-session", "foreign-body"] as const) {
   test(`Session namespace recensus refuses changes after the last family read (${change})`, async () => {
     const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-session-recensus-")));
-    const directory = join(agentDir, "tmp", "pi-telegram");
+    const directory = join(agentDir, "tmp", "tg-0.75.0");
     const path = resolveTelegramSessionJournalPath("session", "manual:recipient", agentDir);
     const foreign = resolveTelegramSessionJournalPath("session", "manual:foreign", agentDir, "foreign");
     const botIdentity = createTelegramUpdateJournalBotIdentity({ botToken: "fixture-session-recensus" });
@@ -2599,10 +4400,47 @@ test(`Journal mutexes exclude another process until native Worker exit (${held})
   });
 });
 
-for (const scenario of ["poll", "forward", "lease-lost", "entered-failure"] as const)
+test("Journal entry reports each contended guard once within one phase", async t => {
+  const waits: string[] = [];
+  let attempts = 0, commits = 0;
+  t.mock.method(performance, "now", () => attempts ? 60 : 0);
+  await runTelegramJournalStatePhase(run => {
+    if (++attempts <= 2 || attempts === 5) throw new TelegramFileTransactionBusyError("state");
+    return run();
+  }, () => true, () => {
+    if (attempts < 6) throw new TelegramJournalSourceBusyError("source");
+    commits++;
+  }, guard => waits.push(guard));
+  assert.deepEqual(waits, ["state", "source"]);
+  assert.equal(commits, 1);
+});
+
+test("Delayed journal publication prepares outside State before consumers and cannot replay on preparation failure", async () => {
+  const events: string[] = [];
+  let held = false, attempts = 0;
+  const phase = runTelegramJournalStatePhase(operation => {
+    held = true;
+    try { return operation(); } finally { held = false; }
+  }, () => true, () => {
+    if (!attempts++) throw new TelegramJournalSourceBusyError("source");
+    events.push("publish");
+    queueMicrotask(() => events.push("consume"));
+    return 102;
+  }, undefined, cursor => {
+    assert.equal(held, false);
+    events.push(`prepare:${cursor}`);
+    throw new TelegramJournalSourceBusyError("after publication");
+  });
+  assert.ok(phase instanceof Promise);
+  await assert.rejects(phase, TelegramJournalSourceBusyError);
+  assert.deepEqual(events, ["publish", "prepare:102", "consume"]);
+  assert.equal(attempts, 2);
+});
+
+for (const scenario of ["poll", "compiled-poll", "lease-lost", "entered-failure"] as const)
 test(`Admitted append waits only for the native source mutex (${scenario})`, async () => {
   await withJournalTempDir(async ({ dir, path }) => {
-    const compiled = scenario === "forward" || scenario === "entered-failure";
+    const compiled = scenario === "compiled-poll" || scenario === "entered-failure";
     const J = compiled ? await import("../dist/lib/journal.js") as unknown as typeof import("../lib/journal.ts") : await import("../lib/journal.ts");
     const A = compiled ? await import("../dist/lib/workspace-admission.js") as unknown as typeof import("../lib/workspace-admission.ts") : await import("../lib/workspace-admission.ts");
     const { Worker } = await import("node:worker_threads");
@@ -2621,8 +4459,7 @@ test(`Admitted append waits only for the native source mutex (${scenario})`, asy
         queueMicrotask(() => { microtaskSawPreparation = prepares === 1; });
         if (scenario === "entered-failure") throw enteredFailure;
       } });
-    if (scenario === "poll") store.appendBatch([], 10);
-    else store.appendBatch([{ update_id: 10 }]);
+    store.appendBatch([], 10);
     const before = store.read();
     armed = true;
     const barrier = new Int32Array(new SharedArrayBuffer(4));
@@ -2641,16 +4478,15 @@ test(`Admitted append waits only for the native source mutex (${scenario})`, asy
     try {
       assert.deepEqual(await once(holder, "message", { signal: AbortSignal.timeout(8_000) }), ["held"]);
       const retried = Promise.withResolvers<void>();
-      const polling = scenario === "poll" ? { expectedCursor: 10, cursor: 11, preventRetry() {}, prepare(result: { addedUpdateIds: number[] }) {
+      const polling = { expectedCursor: 10, cursor: 11, preventRetry() {}, prepare(result: { addedUpdateIds: number[] }) {
         assert.deepEqual(result.addedUpdateIds, [11]);
         assert.equal(tryTelegramSqliteTransaction(mutex, () => true).acquired, true, "Prepare after releasing source");
         prepares++;
-      } } : undefined;
+      } };
       let settled = false;
-      const forward = polling ? undefined : true;
       const outcome = store.appendAdmitted!([{ update_id: 11 }], () => true, () => {
         if (++guardChecks >= 5) retried.resolve();
-      }, error => releaseErrors.push(error), polling, forward).then(() => ({ ok: true as const }), error => ({ ok: false as const, error }))
+      }, error => releaseErrors.push(error), polling).then(() => ({ ok: true as const }), error => ({ ok: false as const, error }))
         .finally(() => { settled = true; });
       await Promise.race([retried.promise, outcome]);
       assert.equal(settled, false, "Native acquisition refusal must yield without settling or entering append");
@@ -2674,10 +4510,10 @@ test(`Admitted append waits only for the native source mutex (${scenario})`, asy
         assert.equal(writes, 1);
       } else {
         if (!result.ok) throw result.error;
-        assert.deepEqual(store.read().entries.map(entry => entry.updateId), polling ? [11] : [10, 11]);
-        assert.equal(store.readPollingCursor(), polling ? 11 : undefined);
+        assert.deepEqual(store.read().entries.map(entry => entry.updateId), [11]);
+        assert.equal(store.readPollingCursor(), 11);
         assert.equal(writes, 1);
-        if (polling) assert.equal(microtaskSawPreparation, true, "Prepare must not yield after durable append");
+        assert.equal(microtaskSawPreparation, true, "Prepare must not yield after durable append");
       }
       assert.deepEqual(ledger.read().leases, []);
       if (!result.ok) assert.deepEqual(store.read(), before);
@@ -3340,7 +5176,7 @@ for (const queueKind of ["prompt", "control"] as const) {
       const runtime = createTelegramUpdateJournalBindingRuntime({
         base: { getProfileName: () => "work", getBotToken: () => "historical-receipt-token", getBotId: () => 7,
           getQueueRuntimeIdentity: () => runtimeIdentity, withSourceSerialization: journalSerialization },
-        getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
+        getLeaderJournalPath: () => join(dir, "tmp", "tg-0.75.0", "inbox.work.json"),
         getFollowerJournalPath: (key, profileName, sid) => resolveTelegramSessionJournalPath(sid!, key, dir, profileName),
         getActiveFollowerBindingKey: () => "manual:same-process", getActiveFollowerSessionId: () => sessionId,
         isFollowerRegistered: () => true,
@@ -3389,185 +5225,59 @@ for (const queueKind of ["prompt", "control"] as const) {
   });
 }
 
-for (const phase of ["acquire", "release", "lost-release", "stale"] as const) {
-  test(`Session succession waits for exact State admission before the next tombstone (${phase})`, async () => {
-    await withJournalTempDir(async ({ dir }) => {
-      const root = join(dir, "tmp", "pi-telegram"), state = join(root, "state.json"), key = "manual:session";
-      let hold = false, entries = 0, current = true;
-      const blocked = Promise.withResolvers<void>();
-      const ledger = createTelegramWorkspaceAdmissionLedger({ path: state, stateProfile: "work",
-        profileKey: createTelegramWorkspaceAdmissionProfileKey({ profileName: "work", botToken: "fixture" }),
-        owner: { processId: process.pid, processBirthId: `${process.pid}:fixture` }, getProcessLiveness: () => "alive",
-        stateTransaction(path, run, options) {
-          if (hold && entries === (phase === "acquire" || phase === "stale" ? 0 : 1)) {
-            blocked.resolve();
-            return withTelegramRuntimeStateTransaction(path, () => withTelegramRuntimeStateTransaction(path, run, options));
-          }
-          entries++;
-          const result = withTelegramRuntimeStateTransaction(path, run, options);
-          if (phase === "lost-release" && entries === 2 && armed) throw new Error("Lost release ACK");
-          return result;
-        },
-      });
-      let armed = false;
-      const runtime = createTelegramUpdateJournalBindingRuntime({
-        base: { getProfileName: () => "work", getBotToken: () => "fixture", getBotId: () => undefined,
-          getWorkspaceAdmission: () => ledger, withSourceSerialization: createTelegramJournalSourceSerialization(() => join(root, "runtime", "journals.mutex.sqlite")) },
-        getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
-        getFollowerJournalPath: (binding, profile, sid) => resolveTelegramSessionJournalPath(sid!, binding, dir, profile),
-        getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: () => true,
-      });
-      const old = runtime.createRecipientResolver(key, "a")()!, next = runtime.createRecipientResolver(key, "b")()!;
-      const updates = [1, 2].map(update_id => ({ update_id, message: { text: String(update_id) } }));
-      old.journal.appendBatch(updates);
-      const sibling = runtime.createRecipientResolver(key, "orphan")()!;
-      sibling.journal.appendBatch([{ update_id: 3 }]);
-      const lag = await import("../lib/loop-lag.ts");
-      const waits = () => lag.readTelegramSyncBlockTotals()["transaction-lock-wait"]?.count ?? 0;
-      const before = waits();
-      hold = armed = true; entries = 0;
-      const adopt = async () => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a",
-        successorSessionId: "b", isCurrent: () => current });
-      const pending = adopt();
-      await Promise.race([blocked.promise, pending.then(() => assert.fail("Missing State contention"), () => {})]);
-      hold = false;
-      if (phase === "stale") current = false;
-      if (waits() !== before) await pending.catch(() => {});
-      assert.equal(waits(), before);
-      assert.equal(runtime.inspectSourceAbandonment(old.recoveryKey, 1)?.operatorAuthorityId, TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX + "b");
-      assert.deepEqual(old.journal.read().entries.map(e => e.updateId), [2]);
-      assert.deepEqual(next.journal.read().entries.map(e => e.update), entries ? updates.slice(0, 1) : []);
-      const removed = sweepFromPeer(root, "work", "fixture", ["b"]);
-      assert.ok(removed.includes(resolveTelegramSessionJournalPath("orphan", key, dir, "work")));
-      assert.ok(runtime.inspectSourceAbandonment(old.recoveryKey, 1), "Peer sweep lost the retained predecessor");
-      if (phase === "stale" || phase === "lost-release") {
-        await assert.rejects(pending);
-        assert.deepEqual(old.journal.read().entries.map(e => e.updateId), [2]);
-        current = true; armed = false;
-        const fresh = await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a",
-          successorSessionId: "c", isCurrent: () => current });
-        assert.deepEqual(fresh.adoptedUpdateIds, [2]);
-        assert.deepEqual(runtime.createRecipientResolver(key, "c")()!.journal.read().entries.map(e => e.update), updates.slice(1));
-        assert.deepEqual(next.journal.read().entries.map(e => e.update), phase === "stale" ? [] : updates.slice(0, 1));
-        assert.deepEqual(sweepFromPeer(root, "work", "fixture", ["c"]).filter(path => path === resolveTelegramSessionJournalPath("a", key, dir, "work")), []);
-      } else {
-        assert.deepEqual((await pending).adoptedUpdateIds, [1, 2]);
-        assert.deepEqual(next.journal.read().entries.map(e => e.update), updates);
-      }
-      assert.deepEqual(ledger.read().leases, []);
-      assert.ok(sweepFromPeer(root, "work", "fixture").includes(resolveTelegramSessionJournalPath("a", key, dir, "work")),
-        "No permanent pin after all named successors leave the keep set");
-    });
-  });
-}
-
-test("Session succession adopts only unclaimed predecessor pending input, committing it away before successor admission", async () => {
+test("Peer sweep preserves historical succession evidence until every named successor leaves", async () => {
   await withJournalTempDir(async ({ dir }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
-    const runtimeIdentity = { instanceId: "same-process", processId: process.pid, processBirthId: "fixture-birth" };
+    const root = join(dir, "tmp", "tg-0.75.0"), key = "manual:session";
+    const path = (session: string) => resolveTelegramSessionJournalPath(session, key, dir, "work");
     const runtime = createTelegramUpdateJournalBindingRuntime({
-      base: { getProfileName: () => "work", getBotToken: () => "session-adoption-token", getBotId: () => 7,
-        getQueueRuntimeIdentity: () => runtimeIdentity, withSourceSerialization: journalSerialization },
-      getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
-      getFollowerJournalPath: (key, profileName, sid) => resolveTelegramSessionJournalPath(sid!, key, dir, profileName),
-      getActiveFollowerBindingKey: () => "manual:same-process", getActiveFollowerSessionId: () => "session-b",
-      isFollowerRegistered: () => true,
+      base: { getProfileName: () => "work", getBotToken: () => "fixture", getBotId: () => undefined,
+        withSourceSerialization: createTelegramJournalSourceSerialization(() => join(root, "runtime", "journals.mutex.sqlite")) },
+      getLeaderJournalPath: () => join(root, "inbox.work.json"),
+      getFollowerJournalPath: (_, _profile, session) => path(session!),
+      getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: () => true,
     });
-    const key = "manual:same-process";
-    const predecessor = runtime.createRecipientResolver(key, "session-a")()!;
-    const successor = runtime.createRecipientResolver(key, "session-b")()!;
-    const third = runtime.createRecipientResolver(key, "session-c")()!;
-    predecessor.journal.appendBatch([1, 2, 3, 4].map(update_id => ({ update_id, message: { text: `pending-${update_id}` } })));
-    predecessor.journal.markQueued({ queueKind: "prompt", receiptId: "accepted-old-prompt", sourceUpdateIds: [3],
-      owner: { ...runtimeIdentity, sessionGeneration: 1 } });
-    const updates = new Map(predecessor.journal.read().entries.map(entry => [entry.updateId, entry.update]));
-    let current = true;
-    const before = await readJournalFixtureTree(dir);
-    for (const invalid of [{ predecessorSessionId: "session-b" }, { predecessorSessionId: "" }, { isCurrent: () => false }]) {
-      await assert.rejects(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-        successorSessionId: "session-b", isCurrent: () => current, ...invalid }), /Telegram session adoption/);
+    const old = runtime.createRecipientResolver(key, "a")()!;
+    old.journal.appendBatch([{ update_id: 1 }, { update_id: 2 }, { update_id: 3 }]);
+    // Seed the historical wire values independently of the sweep reader.
+    for (const [index, session] of ["b", "c"].entries()) {
+      const entry = old.journal.read().entries.find(row => row.updateId === index + 1)!;
+      old.journal.abandonPending({ journalBindingKey: old.recoveryKey, entry,
+        operatorAuthorityId: "session-successor:" + session, isCurrent: () => true });
     }
-    assert.deepEqual(await readJournalFixtureTree(dir), before, "Refused adoption writes nothing");
-    // Authority loss while writing the private copy leaves the executable source in place, uncommitted.
-    let checks = 0;
-    await assert.rejects(() => runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-b", isCurrent: () => current && ++checks < 4 }), /lost authority/);
-    assert.deepEqual(predecessor.journal.read().entries.map(entry => entry.updateId), [1, 2, 3, 4]);
-    assert.deepEqual(successor.journal.read().entries, []);
-    // Crash after the predecessor commit but before successor admission: preserved privately, never duplicated.
-    const entry4 = predecessor.journal.read().entries.find(entry => entry.updateId === 4)!;
-    predecessor.journal.abandonPending({ journalBindingKey: predecessor.recoveryKey, entry: entry4,
-      operatorAuthorityId: `${TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX}session-b`, isCurrent: () => true });
-    const crashed = runtime.inspectSourceAbandonment(predecessor.recoveryKey, 4)!;
-    assert.equal(crashed.operatorAuthorityId, `${TELEGRAM_SESSION_ADOPTION_AUTHORITY_PREFIX}session-b`);
-    assert.equal(crashed.operatorAuthorityId.startsWith("telegram-owner:"), false, "Owner-cancellation consumers cannot match adoption");
-    const adopted = await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-b", isCurrent: () => current });
-    assert.deepEqual(adopted, { adoptedUpdateIds: [1, 2], retainedUpdateIds: [] }, "Retry reuses the uncommitted private copy");
-    assert.deepEqual(predecessor.journal.read().entries.map(entry => [entry.updateId, entry.state]), [[3, "queued"]],
-      "Accepted queue custody stays with its predecessor owner");
-    assert.deepEqual(successor.journal.read().entries.map(entry => [entry.updateId, entry.state, entry.update]),
-      [[1, "pending", updates.get(1)], [2, "pending", updates.get(2)]]);
-    assert.ok(runtime.inspectSourceAbandonment(predecessor.recoveryKey, 4), "Crash-window original remains privately retained");
-    assert.deepEqual(successor.journal.appendBatch([updates.get(2)!]).duplicateUpdateIds, [2],
-      "A lost-ACK leader retry de-duplicates in the successor journal");
-    assert.deepEqual(await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-b", isCurrent: () => current }), { adoptedUpdateIds: [], retainedUpdateIds: [] });
-    assert.deepEqual(await runtime.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "session-a",
-      successorSessionId: "session-c", isCurrent: () => current }), { adoptedUpdateIds: [], retainedUpdateIds: [] });
-    assert.deepEqual(third.journal.read().entries, [], "A later successor cannot re-adopt committed inputs");
+    runtime.createRecipientResolver(key, "orphan")()!.journal.appendBatch([{ update_id: 4 }]);
+    const before = old.journal.read();
+    for (const session of ["b", "c"]) {
+      const removed = sweepFromPeer(root, "work", "fixture", [session]);
+      if (session === "b") assert.ok(removed.includes(path("orphan")));
+      assert.ok(!removed.includes(path("a")));
+      assert.deepEqual(old.journal.read(), before);
+      assert.equal(runtime.inspectSourceAbandonment(old.recoveryKey, 1)?.operatorAuthorityId, "session-successor:b");
+      assert.equal(runtime.inspectSourceAbandonment(old.recoveryKey, 2)?.operatorAuthorityId, "session-successor:c");
+    }
+    assert.ok(sweepFromPeer(root, "work", "fixture", ["unrelated"]).includes(path("a")));
   });
 });
 
-test("Retired journal data cannot replay on same-session reconnect or be adopted by a successor", async () => {
+test("Retired session evidence remains inspectable without granting replay on reconnect", async () => {
   await withJournalTempDir(async ({ dir }) => {
     const serialize = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
     const key = "manual:retired-follower";
     let sessionId = "session-a", retired = false;
     const compose = () => createTelegramUpdateJournalBindingRuntime({
       base: { getProfileName: () => "work", getBotToken: () => "retired-session-fixture", getBotId: () => 7, withSourceSerialization: serialize },
-      getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
+      getLeaderJournalPath: () => join(dir, "tmp", "tg-0.75.0", "inbox.work.json"),
       getFollowerJournalPath: (bindingKey, profile, sid) => resolveTelegramSessionJournalPath(sid!, bindingKey, dir, profile),
       getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => sessionId, isFollowerRegistered: () => true,
       canReplayFollowerSource: (source) => !(retired && source.sessionId === "session-a"),
     });
     const original = compose();
     original.resolveFollower()!.journal.appendBatch([{ update_id: 7 }]);
-    await original.prepareActiveFollowerSuccession(() => true);
     retired = true;
     assert.equal(compose().resolveFollower(), undefined);
     sessionId = "session-b";
-    assert.deepEqual(await original.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [], retainedUpdateIds: [] });
     assert.deepEqual(original.resolveFollower()!.journal.read().entries, []);
     assert.equal(original.createRecipientResolver(key, "session-a")()!.journal.read().entries[0]?.updateId, 7,
       "Retirement gates execution even while the old file remains available for exact cleanup");
-  });
-});
-
-test("Active follower succession records the first session and advances only after adoption succeeds", async () => {
-  await withJournalTempDir(async ({ dir }) => {
-    const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
-    let sessionId: string | undefined, key = "manual:a";
-    const runtime = createTelegramUpdateJournalBindingRuntime({
-      base: { getProfileName: () => "work", getBotToken: () => "session-succession-token", getBotId: () => 7,
-        withSourceSerialization: journalSerialization },
-      getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
-      getFollowerJournalPath: (bindingKey, profileName, sid) => resolveTelegramSessionJournalPath(sid!, bindingKey, dir, profileName),
-      getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => sessionId, isFollowerRegistered: () => true,
-    });
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "No session identity, no succession");
-    sessionId = "session-a";
-    runtime.createRecipientResolver(key, "session-a")()!.journal.appendBatch([{ update_id: 5, message: { text: "pending" } }]);
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "First preparation only records");
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "Same-session refresh adopts nothing");
-    sessionId = "session-b";
-    await assert.rejects(() => runtime.prepareActiveFollowerSuccession(() => false), /lost successor authority/);
-    assert.deepEqual(runtime.createRecipientResolver(key, "session-a")()!.journal.read().entries.map(entry => entry.updateId), [5]);
-    assert.deepEqual(await runtime.prepareActiveFollowerSuccession(() => true), { adoptedUpdateIds: [5], retainedUpdateIds: [] },
-      "Refused preparation keeps the predecessor and retries");
-    key = "manual:other"; sessionId = "session-c";
-    assert.equal(await runtime.prepareActiveFollowerSuccession(() => true), undefined, "Another recipient key never adopts");
-    assert.deepEqual(runtime.createRecipientResolver(key, "session-c")()!.journal.read().entries, []);
   });
 });
 
@@ -3590,7 +5300,7 @@ for (const state of ["committed", "bot-id-discovery", "uncommitted", "damaged", 
             return result;
           },
           onRecovery() { recoveries++; } },
-        getLeaderJournalPath: profileName => join(dir, "tmp", "pi-telegram", `inbox${profileName === "work" ? ".work" : ".other"}.json`),
+        getLeaderJournalPath: profileName => join(dir, "tmp", "tg-0.75.0", `inbox${profileName === "work" ? ".work" : ".other"}.json`),
         getFollowerJournalPath: (key, profileName, sid) => resolveTelegramSessionJournalPath(sid!, key, dir, profileName),
         getActiveFollowerBindingKey: () => "manual:same-process", getActiveFollowerSessionId: () => sessionId,
         isFollowerRegistered: () => true,
@@ -3643,8 +5353,8 @@ for (const state of ["committed", "bot-id-discovery", "uncommitted", "damaged", 
       for (const candidate of [JSON.stringify({ ...JSON.parse(original.recoveryKey), unknown: true }),
         createTelegramUpdateJournalBindingKey({ path, profileName: "other", botIdentity }),
         createTelegramUpdateJournalBindingKey({ path, profileName: "work", botIdentity: { ...botIdentity, botId: 8 } }),
-        createTelegramUpdateJournalBindingKey({ path: join(dir, "tmp", "pi-telegram", "sessions", "%73ession-a", basename(path)), profileName: "work", botIdentity }),
-        createTelegramUpdateJournalBindingKey({ path: join(dir, "tmp", "pi-telegram", "recovery", basename(path)), profileName: "work", botIdentity })])
+        createTelegramUpdateJournalBindingKey({ path: join(dir, "tmp", "tg-0.75.0", "sessions", "%73ession-a", basename(path)), profileName: "work", botIdentity }),
+        createTelegramUpdateJournalBindingKey({ path: join(dir, "tmp", "tg-0.75.0", "recovery", basename(path)), profileName: "work", botIdentity })])
         assert.equal(runtime.inspectSourceAbandonment(candidate, 1), undefined);
       assert.equal(serializations, calls, "Malformed/foreign/out-of-namespace addresses refuse before acquiring or reading");
       assert.deepEqual(await readJournalFixtureTree(dir), before);
@@ -3710,7 +5420,7 @@ test("Historical chooser expiry proof is body-free, exact-scope and read-only", 
     const identity = createTelegramUpdateJournalBotIdentity({ botToken: token });
     const runtime = createTelegramUpdateJournalBindingRuntime({
       base: { getProfileName: () => profile, getBotToken: () => token, getBotId: () => undefined },
-      getLeaderJournalPath: () => join(dir, "tmp", "pi-telegram", "inbox.work.json"),
+      getLeaderJournalPath: () => join(dir, "tmp", "tg-0.75.0", "inbox.work.json"),
       getFollowerJournalPath: (key, p, sid) => resolveTelegramSessionJournalPath(sid!, key, dir, p),
       getActiveFollowerBindingKey: () => "manual:fixture", getActiveFollowerSessionId: () => session,
       isFollowerRegistered: () => true,
@@ -5191,6 +6901,33 @@ test("Update journal deletes and resets an uncertain orphaned segment history", 
     await assert.rejects(() => stat(`${path}.segments`), /ENOENT/u);
     assert.equal(existsSync(join(dir, "recovery")), false, "No recovery quarantine is created");
     assert.deepEqual(store.appendBatch([{ update_id: 2 }]).addedUpdateIds, [2]);
+  });
+});
+
+test("Unsegmented torn v1 snapshots reset once only under exact writable identity", async () => {
+  for (const directory of [false, true]) await withJournalTempDir(async ({ path, dir }) => {
+    const events: string[] = [];
+    const store = createStore(path, { onRecovery: event => events.push(event.kind) });
+    store.appendBatch([{ update_id: 10, message: { text: "torn" } }], 10);
+    const original = await readFile(path, "utf8");
+    if (directory) await mkdir(`${path}.segments`, { recursive: true });
+    const torn = original.slice(0, original.indexOf("torn") + 2);
+    for (const bytes of [torn.replace('"work"', '"other"'), torn.replace('"version": 1', '"version": "0.76.0"'),
+      torn.replace(identity.tokenSha256, "f".repeat(64)), "{"]) {
+      await writeFile(path, bytes);
+      assert.throws(() => store.read());
+      assert.equal(await readFile(path, "utf8"), bytes);
+    }
+    const stage = join(dir, stagedJournalName);
+    await writeFile(stage, "untouched");
+    await writeFile(path, torn);
+    assert.throws(() => readTelegramUpdateJournalSource({ path, directory: dir, profile: "work", botIdentity: identity, version: 1,
+      limits: { maxFiles: 10, maxBytes: 100_000, maxEntries: 10, maxWork: 100 } }));
+    assert.equal(await readFile(path, "utf8"), torn);
+    assert.deepEqual(store.read().entries, []);
+    assert.equal(store.readPollingCursor(), undefined);
+    assert.deepEqual(events, ["reset"]);
+    assert.equal(await readFile(stage, "utf8"), "untouched");
   });
 });
 
@@ -7710,6 +9447,132 @@ test("Update journal serializes concurrent rebind and old-identity append", asyn
   });
 });
 
+test("Direct text cancellation retains the exact waiting original only with a live callback", async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    const options = { path, profileName: "work", botIdentity: identity, getNowMs: () => 1000,
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) };
+    const journal = createTelegramUpdateJournalStore(options);
+    const scope = { journalBindingKey: createTelegramUpdateJournalBindingKey(options), operatorUserId: 7, isCurrent: () => true };
+    const message = { message_id: 11, text: "first", message_thread_id: 41, is_topic_message: true,
+      from: { id: 7, is_bot: false }, chat: { id: 7, type: "private" } };
+    journal.appendBatch([{ update_id: 1, message }, { update_id: 2, callback_query: { id: "tap" } }], 2);
+    const [original, callback] = journal.read().entries;
+    const [entry] = journal.routingInputs!.arm({ ...scope, entries: [original!], publishedAtMs: 1000,
+      chooser: { chatId: 7, threadId: 41, messageId: 91, allText: true } });
+    const request = { ...scope, entry: entry!, operatorAuthorityId: "telegram-owner:7" };
+    assert.throws(() => journal.abandonPending(request), /no cancellation grant/);
+    assert.throws(() => journal.abandonPending({ ...request, expectedCallback: callback, operatorAuthorityId: "telegram-owner:8" }), /waiting owner/);
+    assert.equal(journal.inspectPendingRetention(entry!, "current"), undefined);
+    const result = journal.abandonPending({ ...request, expectedCallback: callback });
+    assert.deepEqual(JSON.parse(await readFile(result.retainedPath, "utf8")).entry, entry);
+    assert.deepEqual(journal.read().entries, [callback]);
+
+    // The same in-place chooser marker permits expiry, not cancellation of a file.
+    const { text: _text, ...address } = message;
+    journal.appendBatch([{ update_id: 3, message: { ...address, message_id: 12, document: { file_id: "doc" }, caption: "/queue" } },
+      { update_id: 4, callback_query: { id: "file-tap" } }], 4);
+    const [, file, tap] = journal.read().entries;
+    const [armed] = journal.routingInputs!.arm({ ...scope, entries: [file!], publishedAtMs: 1000,
+      chooser: { chatId: 7, threadId: 41, messageId: 92, allText: true } });
+    assert.throws(() => journal.abandonPending({ ...request, entry: armed!, expectedCallback: tap }), /waiting owner/);
+    assert.equal(journal.inspectPendingRetention(armed!, "current"), undefined);
+    assert.deepEqual(journal.read().entries, [callback, armed, tap]);
+  });
+});
+
+for (const scenario of ["cancel", "interrupted", "interrupted-expiry", "interrupted-tap", "selected", "deadline", "expired", "foreign", "deadline-at-write", "sender", "thread", "text", "carrier", "changed-callback", "missing-callback"] as const)
+test(`All start cancellation requires the exact waiting donor (${scenario})`, async () => {
+  await withJournalTempDir(async ({ dir, path }) => {
+    let now = 1000, fault = false;
+    const options = { path, profileName: "work", botIdentity: identity, getNowMs: () => now,
+      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")),
+      onPublicationBoundary(point: string, target: string) {
+        if (!fault || point !== "after-write-before-rename") return;
+        if (scenario === "deadline-at-write") now = deadline;
+        if (scenario.startsWith("interrupted") && !target.includes(".retained")) throw new Error("interrupted discard");
+      } };
+    const journal = createTelegramUpdateJournalStore(options), routing = journal.routingInputs!;
+    const journalBindingKey = createTelegramUpdateJournalBindingKey(options);
+    const scope = { journalBindingKey, isCurrent: () => true, operatorUserId: 7 };
+    journal.appendBatch([{ update_id: 1, message: { message_id: 11, text: scenario === "text" ? "other" : "/start",
+      from: { id: scenario === "sender" ? 8 : 7, is_bot: false }, chat: { id: 7, type: "private" },
+      ...(scenario === "carrier" ? { forward_origin: {} } : {}), ...(scenario === "thread" ? { message_thread_id: 41 } : {}) } }], 1);
+    const entries = journal.read().entries;
+    assert.equal(canRetainTelegramRoutingText(entries[0]!, 7), !["sender", "thread", "text", "carrier"].includes(scenario));
+    const [entry] = routing.arm({ ...scope, entries, publishedAtMs: now,
+      chooser: { chatId: 7, threadId: 41, messageId: 91, allStartCopyId: 81 } });
+    const deadline = entry!.routingInput!.expiresAtMs;
+    const request = { ...scope, entry: entry!, operatorAuthorityId: "telegram-owner:7" };
+    if (scenario.endsWith("-callback")) {
+      journal.appendBatch([{ update_id: 2, callback_query: { id: "current" } }], 2);
+      const expectedCallback = journal.read().entries[1]!;
+      if (scenario === "missing-callback") journal.removeCompleted([2]);
+      else expectedCallback.update.callback_query = { id: "replaced" };
+      assert.throws(() => journal.abandonPending({ ...request, expectedCallback }), /callback changed/);
+      assert.deepEqual(journal.read().entries[0], entry);
+      return assert.equal(journal.inspectPendingRetention(entry!), undefined);
+    }
+    const inspect = () => inspectTelegramUpdateJournalRetention({ directory: dir, path, profile: "work", botIdentity: identity, limits: sourceLimits });
+    if (scenario === "selected") request.entry = routing.select({ ...scope, entries: [entry!] }).entries[0]!;
+    if (scenario === "foreign") request.operatorAuthorityId = "telegram-owner:8";
+    if (scenario === "deadline" || scenario === "expired") now = deadline;
+    if (scenario === "expired") routing.expire(request);
+    assert.equal(canRetainTelegramRoutingText(request.entry, scenario === "foreign" ? 8 : 7, now),
+      scenario === "cancel" || scenario.startsWith("interrupted") || scenario === "deadline-at-write");
+    if (scenario === "expired" || scenario === "selected")
+      assert.throws(() => journal.inspectPendingRetention(entry!, "current"), /pending source changed/);
+    else assert.equal(journal.inspectPendingRetention(entry!, "current"), undefined);
+    const before = journal.read();
+    if (scenario !== "cancel") {
+      fault = true;
+      assert.throws(() => journal.abandonPending(request), (error: unknown) => scenario.startsWith("interrupted")
+        ? error instanceof Error && error.cause instanceof Error && error.cause.message === "interrupted discard"
+        : isJournalError(error, "conflict"));
+      fault = false;
+      assert.deepEqual(journal.read(), before);
+      if (!scenario.startsWith("interrupted")) return assert.deepEqual(inspect().retainedInputs, []);
+      const staged = inspect().retainedInputs;
+      assert.deepEqual(staged.map(row => row.state), ["uncommitted"]);
+      assert.throws(() => routing.select({ ...scope, entries: [entry!] }), /protected retention/);
+      if (scenario === "interrupted-tap") {
+        journal.appendBatch([{ update_id: 2, callback_query: { id: "fresh" } }], 2);
+        const snapshot = journal.read();
+        assert.ok(journal.inspectPendingRetention(entry!, "current"));
+        assert.throws(() => journal.abandonPending({ ...request, expectedCallback: snapshot.entries[1]! }), /protected retention/);
+        assert.deepEqual(journal.read(), snapshot);
+        return;
+      }
+      if (scenario === "interrupted-expiry") {
+        now = deadline;
+        routing.expire(request);
+        assert.ok(routing.inspectExpiry(1));
+        const copy = inspect().retainedInputs[0]!;
+        assert.equal(copy.state, "uncommitted", "Exact expiry is not a cancellation receipt");
+        assert.equal(copy.cancelledRoutingText ?? copy.waitingTextAddress, undefined);
+        assert.throws(() => journal.abandonPending(request), error => isJournalError(error, "conflict"));
+        const changed = JSON.parse(await readFile(copy.path, "utf8"));
+        changed.requestedDisposition.operatorAuthorityId = "telegram-owner:8";
+        await writeFile(copy.path, JSON.stringify(changed));
+        assert.throws(inspect, /contradicts/, "Another operator's staged copy cannot coexist with the expiry");
+        return;
+      }
+      now++;
+    }
+    const fresh = createTelegramUpdateJournalStore(options);
+    const result = fresh.abandonPending(request);
+    assert.deepEqual(JSON.parse(await readFile(result.retainedPath, "utf8")).entry, entry);
+    assert.deepEqual(inspect().retainedInputs.map(row => row.cancelledRoutingText),
+      [{ chatId: 7, threadId: 41, operatorAuthorityId: "telegram-owner:7" }]);
+    assert.deepEqual(fresh.read().entries, []);
+    assert.equal(fresh.readPollingCursor(), 1);
+    assert.equal(fresh.routingInputs!.inspectExpiry(1), undefined);
+    now = deadline;
+    assert.throws(() => fresh.routingInputs!.expire(request), /contradictory/);
+    assert.equal(fresh.abandonPending(request).duplicate, true);
+    assert.deepEqual(fresh.read().operatorDispositions, [result.disposition]);
+  });
+});
+
 for (const scenario of ["expire", "half-hour", "selected", "cancel", "restart", "duplicate", "foreign", "changed", "authority", "before-publication", "after-publication", "batch", "delayed-write"] as const) {
   test(`Routing input lifetime preserves one hour, exact source custody and no delivery inference (${scenario})`, async () => {
     await withJournalTempDir(async ({ path }) => {
@@ -7826,6 +9689,13 @@ test("Routing clocks record their chooser location once and reject malformed loc
     const input = { journalBindingKey: binding, entries: journal.read().entries, operatorUserId: 7, publishedAtMs: now, isCurrent: () => true };
     assert.throws(() => journal.routingInputs!.arm({ ...input, chooser: { chatId: 7, messageId: 0 } }), /chooser location/);
     const chooser = { chatId: 7, threadId: 55, messageId: 501 };
+    const text = { copyId: 500, proofSha256: "b".repeat(64) };
+    for (const invalid of [{ ...chooser, allStartCopyId: 0 }, { ...chooser, allStartCopyId: 501 },
+      { chatId: 7, messageId: 501, allStartCopyId: 500 }, { ...chooser, allText: true as const, allStartCopyId: null },
+      { chatId: 7, messageId: 501, allText: true as const }, { ...chooser, allText: text, allStartCopyId: 499 },
+      ...[{ copyId: 0 }, { copyId: chooser.messageId }, { proofSha256: "bad" }, { other: true }]
+        .map(patch => ({ ...chooser, allText: { ...text, ...patch } }))])
+      assert.throws(() => journal.routingInputs!.arm({ ...input, chooser: invalid }), /chooser location/);
     const [armed] = journal.routingInputs!.arm({ ...input, chooser });
     assert.deepEqual(armed!.routingInput, { operatorUserId: 7, publishedAtMs: 1000, expiresAtMs: 3_601_000, phase: "waiting", chooser });
     now += 60_000;
@@ -7902,7 +9772,7 @@ test("Independent writers, repair and shared cursor evidence contend on the same
 
 test("Session low-cursor stop is shared across canonical session paths per profile and bot and isolated otherwise", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-low-cursor-shared-")));
-  const directory = join(agentDir, "tmp", "pi-telegram");
+  const directory = join(agentDir, "tmp", "tg-0.75.0");
   const pathA = resolveTelegramSessionJournalPath("session-a", "manual:recipient", agentDir, "work");
   const pathB = resolveTelegramSessionJournalPath("session-b", "manual:recipient", agentDir, "work");
   const otherBot = createTelegramUpdateJournalBotIdentity({ botToken: "456:other-bot", botId: 43 });
@@ -8054,7 +9924,7 @@ test("Corrupted low-cursor stop evidence is refused without repair or replacemen
 
 test("Production session namespace preserves recorded low-cursor stop evidence", async () => {
   const agentDir = await realpath(await mkdtemp(join(tmpdir(), "pi-telegram-low-cursor-namespace-")));
-  const directory = join(agentDir, "tmp", "pi-telegram");
+  const directory = join(agentDir, "tmp", "tg-0.75.0");
   const path = resolveTelegramSessionJournalPath("session-namespace", "manual:recipient", agentDir, "work");
   try {
     const store = createStore(path);

@@ -990,7 +990,7 @@ export function runTelegramRuntimeStatePhase(transact, path, operation, shouldEn
     function attempt() {
         if (!shouldEnter())
             return;
-        let entered = false;
+        let entered = false, sourceBusy = false;
         try {
             transact(path, () => {
                 entered = true;
@@ -1008,42 +1008,75 @@ export function runTelegramRuntimeStatePhase(transact, path, operation, shouldEn
                 }, { assertReady });
                 stateLoanIssuers.set(loan, transact);
                 try {
-                    operation(loan);
+                    operation(loan, () => { sourceBusy = true; });
                 }
                 finally {
                     live = false;
                     stateLoanIssuers.delete(loan);
                 }
             }, { ...options, attempts: 1 });
+            // Only a refused nested acquisition may defer entry. All outer guards must have closed normally.
+            if (sourceBusy)
+                return wait(new TelegramFileTransactionBusyError("Telegram journal source unavailable."));
         }
         catch (error) {
             if (entered || !(error instanceof TelegramFileTransactionBusyError))
                 throw error;
-            const remaining = deadline - performance.now();
-            if (remaining <= 0)
-                throw error;
-            return delay(Math.min(5, remaining)).then(() => {
-                if (performance.now() >= deadline)
-                    throw error;
-                return attempt();
-            });
+            return wait(error);
         }
+    }
+    function wait(error) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0)
+            throw error;
+        return delay(Math.min(5, remaining)).then(() => {
+            if (performance.now() >= deadline)
+                throw error;
+            return attempt();
+        });
     }
     return attempt();
 }
+const SYNCHRONOUS_SQLITE_BUDGET_MS = 40;
+function waitForSynchronousSqliteEntry(deadline) {
+    const remaining = deadline - performance.now();
+    if (sqliteTransactionDepth || remaining <= 0)
+        return false;
+    sleepSync(Math.min(5, remaining), "transaction-lock-wait");
+    return performance.now() < deadline;
+}
+/** One synchronous overlap allowance shared by the observations of a single command.
+ * Never yield into another Pi turn between semantic effects or retry an entered callback. */
+export class TelegramCommandStateWindow {
+    #deadline;
+    observe(transact, path, operation) {
+        for (;;) {
+            let entered = false;
+            try {
+                return transact(path, () => {
+                    entered = true;
+                    return operation();
+                }, TELEGRAM_TRY_FILE_TRANSACTION);
+            }
+            catch (error) {
+                if (entered || !(error instanceof TelegramFileTransactionBusyError))
+                    throw error;
+                this.#deadline ??= performance.now() + SYNCHRONOUS_SQLITE_BUDGET_MS;
+                if (!waitForSynchronousSqliteEntry(this.#deadline))
+                    throw error;
+            }
+        }
+    }
+}
 /** Synchronous callers can absorb ordinary overlap, but never wait under another mutex. */
 export function withTelegramSynchronousSqliteTransaction(mutex, operation, contention, options) {
-    const deadline = performance.now() + (options?.budgetMs ?? 40);
+    const deadline = performance.now() + (options?.budgetMs ?? SYNCHRONOUS_SQLITE_BUDGET_MS);
     for (;;) {
         options?.beforeAttempt?.();
         const attempt = tryTelegramSqliteTransaction(mutex, operation);
         if (attempt.acquired)
             return attempt.result;
-        const remaining = deadline - performance.now();
-        if (options?.mode === "try" || sqliteTransactionDepth || remaining <= 0)
-            break;
-        sleepSync(Math.min(5, remaining), "transaction-lock-wait");
-        if (performance.now() >= deadline)
+        if (options?.mode === "try" || !waitForSynchronousSqliteEntry(deadline))
             break;
     }
     throw new TelegramFileTransactionBusyError(contention);
@@ -1056,11 +1089,15 @@ export const withTelegramRuntimeStateTransaction = (path, operation, options) =>
 export class TelegramRuntimeStateError extends Error {
     code;
     readCondition;
+    observedReplacement;
     constructor(code, message, options) {
         super(message, options);
         this.name = "TelegramRuntimeStateError";
         this.code = code;
         this.readCondition = options?.readCondition;
+        this.observedReplacement = this.readCondition === "initial-replaced" || this.readCondition === "inode-mismatch" ||
+            this.readCondition === "post-read-inode-mismatch" ||
+            (this.readCondition === "opened-links" && options?.detachedReplacement === true);
     }
 }
 const TELEGRAM_RUNTIME_STATE_SECTIONS = ["transport", "workspace", "admission", "runtime"];
@@ -1076,6 +1113,13 @@ function requireRuntimeStateProfile(profile) {
         /[\x00-\x1f]/u.test(profile))
         throw new TelegramRuntimeStateError("invalid", "Telegram runtime state profile is invalid.");
 }
+// A rename can drop the last link before either lstat or fstat returns. Never read the
+// detached descriptor or use a link-count change alone to justify another observation.
+function replacedDetachedState(path, stat) {
+    const next = lstatSync(path, { bigint: true });
+    return next.isFile() && next.nlink === 1n && isTelegramOwnerPrivate(next) &&
+        Number(next.uid) === stat.uid && Number(next.dev) === stat.dev && Number(next.ino) !== stat.ino;
+}
 /** Private single-link regular file read with identity continuity; initial absence only is positive. */
 function readTelegramRuntimeSource(path) {
     requireRuntimeStatePath(path);
@@ -1084,9 +1128,13 @@ function readTelegramRuntimeSource(path) {
     try {
         const stat = lstatSync(path);
         observed = true;
-        if (!stat.isFile() ||
-            stat.nlink !== 1 ||
-            (process.platform !== "win32" && (stat.mode & 0o077) !== 0))
+        const privateFile = stat.isFile() && (process.platform === "win32" || (stat.mode & 0o077) === 0);
+        if (privateFile && stat.nlink === 0) {
+            throw new TelegramRuntimeStateError("invalid", "Telegram runtime state changed during observation.", {
+                readCondition: replacedDetachedState(path, stat) ? "initial-replaced" : "initial-unlinked",
+            });
+        }
+        if (!privateFile || stat.nlink !== 1)
             throw new TelegramRuntimeStateError("invalid", "Telegram runtime state must be a private regular file.");
         const fd = openSync(path, "r");
         try {
@@ -1096,8 +1144,16 @@ function readTelegramRuntimeSource(path) {
                     opened.nlink !== 1 ? "opened-links" :
                         !opened.isFile() ? "opened-type" :
                             process.platform !== "win32" && (opened.mode & 0o077) !== 0 ? "opened-mode" : undefined;
-            if (readCondition)
-                throw new TelegramRuntimeStateError("invalid", "Telegram runtime state identity changed before reading.", { readCondition });
+            if (readCondition) {
+                let detachedReplacement = false;
+                if (readCondition === "opened-links" && opened.nlink === 0) {
+                    try {
+                        detachedReplacement = replacedDetachedState(path, stat);
+                    }
+                    catch { /* Missing evidence cannot displace the original descriptor refusal. */ }
+                }
+                throw new TelegramRuntimeStateError("invalid", "Telegram runtime state identity changed before reading.", { readCondition, detachedReplacement });
+            }
             source = readFileSync(fd).toString("utf8");
         }
         finally {
@@ -1608,6 +1664,42 @@ export function retireTelegramOfflineLegacyTransportOwner(path, profile, expecte
         return { value: owner.journalPath ? { journalPath: owner.journalPath } : undefined, result: true };
     }, { isCurrent: () => true });
 }
+function matchesWorkerTransport(observed, expected, endpoint) {
+    return !!observed && hasSameLockOwner(observed, expected) && observed.busSecret === expected.busSecret &&
+        observed.busSocketPath === endpoint && observed.journalPath === expected.journalPath;
+}
+/** Pin the published Worker of an authenticated registration, not a path supplied by a delivery. */
+export function captureTelegramWorkerInputSource(lock, registeredOwner, transact) {
+    const scope = lock.getStorageScope();
+    const owner = { ...registeredOwner };
+    if (!scope || !owner.busSocketPath || !owner.busSecret || !owner.instanceId || !owner.journalPath ||
+        owner.leaderEpoch === undefined || owner.runtimeGeneration === undefined)
+        throw new TelegramRuntimeStateError("authority-changed", "Telegram Worker input source is unavailable.");
+    const { path, profile } = scope;
+    const journalPath = requirePollingPath(owner.journalPath, dirname(dirname(path)), profile);
+    const current = lock.captureFollowerRegistrationScope(owner);
+    const assertCurrent = () => {
+        const active = lock.getStorageScope();
+        if (active?.path !== path || active.profile !== profile || !current())
+            throw new TelegramRuntimeStateError("authority-changed", "Telegram Worker input source changed.");
+    };
+    assertCurrent();
+    return {
+        journalPath, profile, assertCurrent,
+        // Only acquiring new input depends on the election. Never hold State across wake or an ACK.
+        acquire(operation) {
+            return transact(path, () => { assertCurrent(); return operation(); }, { attempts: 1 });
+        },
+    };
+}
+function isUnclaimedWorkerElection(owner) {
+    return !!owner.instanceId && owner.leaderEpoch !== undefined && owner.runtimeGeneration !== undefined &&
+        !!owner.busSecret && !!owner.journalPath && owner.busSocketPath === undefined;
+}
+/** Only an observed local stop can turn Worker startup cancellation into a drain receipt. */
+export class TelegramElectedWorkerStopError extends Error {
+    constructor() { super("Telegram transport Worker stop was requested."); }
+}
 /** Claim one Worker endpoint for an already elected epoch, never elect or release an owner. */
 export async function claimTelegramElectedWorkerTransport(input) {
     const { path, profile } = input;
@@ -1615,60 +1707,96 @@ export async function claimTelegramElectedWorkerTransport(input) {
     requireRuntimeStateProfile(profile);
     const { endpoint, isBootCurrent } = input;
     const expected = { ...input.owner };
-    if (expected.pid !== process.pid || !expected.instanceId || expected.leaderEpoch === undefined ||
-        expected.runtimeGeneration === undefined || !expected.busSecret || !expected.journalPath ||
-        expected.busSocketPath !== undefined || !endpoint)
+    if (expected.pid !== process.pid || !isUnclaimedWorkerElection(expected) || !endpoint)
         throw new TelegramRuntimeStateError("authority-changed", "Telegram Worker requires an unclaimed elected transport identity.");
-    const matches = (observed, socket) => !!observed && hasSameLockOwner(observed, expected) && observed.busSecret === expected.busSecret &&
-        observed.busSocketPath === socket && observed.journalPath === expected.journalPath;
+    const requireBoot = () => {
+        if (!isBootCurrent())
+            throw new TelegramElectedWorkerStopError();
+        return true;
+    };
     let claimed = false;
     const claim = runTelegramRuntimeStatePhase(withTelegramRuntimeStateTransaction, path, loan => {
         claimed = mutateTelegramRuntimeStateSection(path, profile, "transport", raw => {
             assertTelegramStateTransport(raw);
-            if (!matches(parseTelegramLockEntry(raw), undefined))
+            if (!matchesWorkerTransport(parseTelegramLockEntry(raw), expected, undefined))
                 return { value: raw, result: false };
             return { value: { ...raw, busSocketPath: endpoint }, result: true };
-        }, { isCurrent: isBootCurrent, stateTransaction: loan });
-    }, isBootCurrent);
+        }, { isCurrent: requireBoot, stateTransaction: loan });
+    }, requireBoot);
     if (claim)
         await claim;
     if (!claimed)
         throw new TelegramRuntimeStateError("authority-changed", "Telegram Worker endpoint is already claimed or the election changed.");
-    let sealed = false;
+    const open = () => openWorkerMode(path, profile, expected, endpoint, isBootCurrent, requireBoot);
+    let current = open();
+    return {
+        ...current,
+        replaceMode() {
+            current.assertCurrent();
+            current.seal();
+            current = open();
+            return current;
+        },
+    };
+}
+// A mode change retires every captured port before another listener can serve.
+// Only the original claimant can renew, never a second Worker reading the epoch.
+function openWorkerMode(path, profile, expected, endpoint, isBootCurrent, requireBoot) {
+    // Capture the terminal observation at refusal, not by reading a possibly different
+    // election during teardown. Never retain the exception, State or owner identity.
+    let sealed;
     const isCurrent = () => {
         if (sealed)
             return false;
-        for (let attempt = 0; attempt < 3 && isBootCurrent(); attempt++) {
+        for (let observations = 1;; observations++) {
+            if (!isBootCurrent())
+                return false;
             try {
                 const { profiles } = readTelegramRuntimeState(path);
                 const raw = Object.hasOwn(profiles, profile) ? profiles[profile]?.transport : undefined;
                 assertTelegramStateTransport(raw);
-                if (matches(parseTelegramLockEntry(raw), endpoint))
-                    return true;
-                break;
+                const observed = parseTelegramLockEntry(raw);
+                if (matchesWorkerTransport(observed, expected, endpoint))
+                    return isBootCurrent();
+                // The successor waits for our listener before claiming the same polling journal.
+                // An epoch change alone is revocation, not a transfer to another Pi.
+                const replaced = observed && isUnclaimedWorkerElection(observed) && observed.journalPath === expected.journalPath &&
+                    observed.instanceId !== expected.instanceId && observed.leaderEpoch !== expected.leaderEpoch;
+                const reason = !observed ? "owner-absent" : replaced ? "owner-replaced" :
+                    hasSameLockOwner(observed, expected) ? "transport-mismatch" : "owner-mismatch";
+                sealed = { reason, observations };
             }
             catch (error) {
                 // A shared-State rename can race a strict read. Never retry a decoded mismatch or damaged file.
-                if (!(error instanceof TelegramRuntimeStateError) || !error.readCondition)
-                    break;
+                const stateReadCondition = error instanceof TelegramRuntimeStateError ? error.readCondition : undefined;
+                if (stateReadCondition && stateReadCondition !== "initial-unlinked" && observations < 3)
+                    continue;
+                sealed = stateReadCondition ? { reason: "state-interrupted", observations, stateReadCondition }
+                    : { reason: error instanceof TelegramRuntimeStateError ? "state-invalid" : "state-unavailable", observations };
             }
+            return false;
         }
-        sealed = true;
-        return false;
     };
     const assertCurrent = () => {
-        if (!isCurrent())
-            throw new TelegramRuntimeStateError("authority-changed", "Telegram Worker transport authority changed.");
+        if (isCurrent())
+            return;
+        if (!sealed)
+            requireBoot();
+        throw new TelegramRuntimeStateError("authority-changed", "Telegram Worker transport authority changed.");
     };
-    const withOwnedTransport = (operation) => withTelegramRuntimeStateTransaction(path, () => {
+    const shouldPublish = () => { assertCurrent(); return true; };
+    const withOwnedTransport = (operation, mode) => withTelegramRuntimeStateTransaction(path, () => {
         assertCurrent();
         return operation();
-    });
+    }, mode === "try" ? { attempts: 1 } : undefined);
     assertCurrent();
     return {
         isCurrent,
         assertCurrent,
-        seal() { sealed = true; },
+        seal() {
+            sealed ??= "closed";
+            return sealed === "closed" ? undefined : { ...sealed };
+        },
         withOwnedTransport,
         // The guard covers the native request call, not the lifetime of the returned Promise.
         withRequestIssuance: (withOwnedTransport),
@@ -1683,7 +1811,7 @@ export async function claimTelegramElectedWorkerTransport(input) {
                 throw new TelegramRuntimeStateError("authority-changed", "Telegram Worker State publication loan is unavailable.");
             return mutateTelegramRuntimeStateSection(path, profile, section, (previous, observed) => {
                 assertTelegramStateTransport(observed.transport);
-                if (!matches(parseTelegramLockEntry(observed.transport), endpoint))
+                if (!matchesWorkerTransport(parseTelegramLockEntry(observed.transport), expected, endpoint))
                     return { value: previous, result: { committed: false } };
                 const next = mutate(previous, observed);
                 return { value: next.value, result: { committed: true, result: next.result } };
@@ -1695,10 +1823,11 @@ export async function claimTelegramElectedWorkerTransport(input) {
                 assertCurrent();
                 commit();
                 published = true;
-            }, isCurrent);
+            }, shouldPublish);
             if (waiting)
                 await waiting;
-            return published && isCurrent();
+            assertCurrent();
+            return published;
         },
     };
 }
@@ -1807,6 +1936,31 @@ export function createTelegramLockRuntime(options = {}) {
         const owners = fresh ? readOwnersFresh() : readOwners();
         return parseTelegramLockEntry(owners[effectiveKey]);
     };
+    // Only a recognizable live poller vetoes coordinated cutover. Do not validate
+    // unrelated old sections or import endpoints, journals, epochs or grants.
+    const readPreWorkerOwner = (profile) => {
+        const path = options.preWorkerStatePath;
+        if (!path)
+            return;
+        const source = readTelegramRuntimeSource(path);
+        if (source === undefined)
+            return;
+        let decoded;
+        try {
+            decoded = JSON.parse(source);
+        }
+        catch {
+            return;
+        }
+        if (!runtimeStateRecord(decoded) || !runtimeStateRecord(decoded.profiles))
+            return;
+        const section = decoded.profiles[profile];
+        const prior = runtimeStateRecord(section) && parseTelegramLockEntry(section.transport);
+        if (!prior || !Number.isSafeInteger(prior.pid) || prior.pid <= 0 ||
+            !hasPid(prior) || hasDifferentBirth(prior))
+            return;
+        return { pid: prior.pid };
+    };
     // A live older-release leader polls the same bot from its own directory. Only identity is exposed: its bus
     // endpoint, secret and epoch belong to another protocol and must never become a follower target.
     const readLegacyOwner = (effectiveKey) => {
@@ -1858,7 +2012,10 @@ export function createTelegramLockRuntime(options = {}) {
         return ownedLock;
     };
     // An endpoint already delegated within this election is not incumbent transport authority.
-    const hasIncumbentEndpoint = (lock) => !statePath || lock?.busSocketPath === undefined || lock.busSocketPath === options.busSocketPath;
+    let adoptedOwnedEndpoint;
+    const hasIncumbentEndpoint = (lock) => adoptedOwnedEndpoint !== undefined
+        ? !!ownedLock && matchesWorkerTransport(lock, ownedLock, adoptedOwnedEndpoint)
+        : !statePath || lock?.busSocketPath === undefined || lock.busSocketPath === options.busSocketPath;
     const withOwnedTransport = (operation, mode, transaction = stateTransaction) => {
         if (deliveryRevoked)
             return undefined;
@@ -1883,6 +2040,7 @@ export function createTelegramLockRuntime(options = {}) {
         }, mode, transaction);
     };
     const releaseOwner = (transaction = stateTransaction) => {
+        adoptedOwnedEndpoint = undefined;
         return transactOwners((locks) => {
             const effectiveKey = resolveEffectiveKey();
             const state = getLockState(parseTelegramLockEntry(locks[effectiveKey]), pid, isOwnerAlive, stateOptions());
@@ -1900,7 +2058,7 @@ export function createTelegramLockRuntime(options = {}) {
             return { result: state, changed };
         }, undefined, transaction);
     };
-    const prepareAcquisition = (ctx, acquireOptions) => {
+    const prepareAcquisition = (ctx, acquireOptions, drainedWorker) => {
         // Probe macOS/Windows outside the write guard; only an exact owner CAS may spend this evidence.
         const observedProfile = resolveEffectiveKey();
         const observed = fastProcessWitness || !hasProcessWitness ? undefined : readLock(true);
@@ -1910,13 +2068,16 @@ export function createTelegramLockRuntime(options = {}) {
             ? `birth-v1/${ownWitness}/${randomBytes(16).toString("base64url")}` : randomUUID());
         return (transaction = stateTransaction) => transactOwners((locks) => {
             const effectiveKey = resolveEffectiveKey();
-            const legacy = readLegacyOwner(effectiveKey);
+            const legacy = readPreWorkerOwner(effectiveKey) ?? readLegacyOwner(effectiveKey);
             if (legacy)
                 return {
                     result: { ok: false, lock: legacy },
                     changed: false,
                 };
             const current = parseTelegramLockEntry(locks[effectiveKey]);
+            const renew = drainedWorker !== undefined;
+            if (renew && !matchesWorkerTransport(current, drainedWorker, drainedWorker.busSocketPath))
+                return { result: { ok: false, lock: current ?? drainedWorker }, changed: false };
             const ownerAlive = (lock) => isOwnerAlive(lock) &&
                 !(effectiveKey === observedProfile && hasSameLockOwner(lock, replacedProcess));
             if (acquireOptions.automaticResume) {
@@ -1927,14 +2088,35 @@ export function createTelegramLockRuntime(options = {}) {
                     return { result: { ok: false, lock: expected }, changed: false };
             }
             const observedState = getLockState(current, pid, ownerAlive, stateOptions());
-            const state = observedState.kind === "active-elsewhere" &&
-                hasSameLockOwner(current, acquireOptions.unresponsiveOwner)
+            // A carried Thread may follow only its observed live election, never fill a vacancy.
+            const prior = acquireOptions.handoffOwner;
+            if (prior && ((observedState.kind !== "active-here" && observedState.kind !== "active-elsewhere") ||
+                !hasSameLockOwner(current, prior)))
+                return { result: { ok: false, lock: current ?? prior }, changed: false };
+            const transfer = acquireOptions.operatorTransfer;
+            if (transfer) {
+                const expected = acquireOptions.expectedOwner;
+                // Replace the exact serving epoch without a vacancy. The successor still
+                // waits for the previous listener to close after polling drains.
+                if (!expected)
+                    throw new Error("Telegram leadership requires a serving owner.");
+                if (!acquireOptions.election || acquireOptions.unresponsiveOwner || !options.instanceId ||
+                    !expected.instanceId || expected.instanceId === options.instanceId || !expected.busSocketPath ||
+                    !expected.busSecret || !expected.journalPath || expected.leaderEpoch === undefined ||
+                    expected.runtimeGeneration === undefined ||
+                    (observedState.kind !== "active-elsewhere" && observedState.kind !== "active-here") ||
+                    !matchesWorkerTransport(current, expected, expected.busSocketPath))
+                    return { result: { ok: false, lock: current ?? expected }, changed: false };
+            }
+            const replacedUnresponsive = observedState.kind === "active-elsewhere" &&
+                hasSameLockOwner(current, acquireOptions.unresponsiveOwner);
+            const state = replacedUnresponsive
                 ? { kind: "stale", lock: observedState.lock }
                 : observedState;
             const expectedOwned = adoptCompatibleOwnedLock(effectiveKey, current, ctx);
             if (state.kind === "active-here" &&
                 hasSameLockOwner(current, expectedOwned) &&
-                !deliveryRevoked) {
+                !deliveryRevoked && !renew) {
                 return {
                     result: {
                         ok: true,
@@ -1944,7 +2126,7 @@ export function createTelegramLockRuntime(options = {}) {
                     changed: false,
                 };
             }
-            if (acquireOptions.election && current) {
+            if (acquireOptions.election && current && !transfer) {
                 if (state.kind !== "stale" ||
                     !hasSameLockOwner(current, acquireOptions.expectedOwner)) {
                     return {
@@ -1959,7 +2141,7 @@ export function createTelegramLockRuntime(options = {}) {
             const canReplaceCurrent = state.kind === "active-elsewhere" ||
                 (state.kind === "active-here" &&
                     canSupersedeSameProcessOwner(state.lock, pid, ctx, options.instanceId, runtimeGeneration));
-            if (!acquireOptions.election &&
+            if (!acquireOptions.election && !renew &&
                 (state.kind === "active-here" || state.kind === "active-elsewhere") &&
                 !(deliveryRevoked && hasSameLockOwner(current, expectedOwned)) &&
                 (!acquireOptions.force ||
@@ -1984,28 +2166,46 @@ export function createTelegramLockRuntime(options = {}) {
             });
             locks[effectiveKey] = lock;
             ownedLockKey = effectiveKey;
-            ownedLock = lock;
+            ownedLock = { ...lock };
+            adoptedOwnedEndpoint = undefined;
             deliveryRevoked = false;
             return {
                 result: {
                     ok: true,
                     lock,
                     replacedStale: state.kind === "stale",
+                    ...(replacedUnresponsive && { replacedUnresponsive }),
                 },
                 changed: true,
             };
         }, undefined, transaction);
     };
+    const acquireForStart = statePath ? (ctx, input, isCurrent, drainedWorker) => {
+        const profile = resolveEffectiveKey(), cwd = ctx.cwd, owner = ownedLock, revoked = deliveryRevoked;
+        const acquire = prepareAcquisition(ctx, structuredClone(input), drainedWorker);
+        let result;
+        const waiting = runTelegramRuntimeStatePhase(stateTransaction ?? withTelegramRuntimeStateTransaction, statePath, loan => { result = acquire(loan); }, () => isCurrent() && ctx.cwd === cwd && resolveEffectiveKey() === profile &&
+            ownedLock === owner && deliveryRevoked === revoked);
+        return waiting ? waiting.then(() => result) : result;
+    } : undefined;
     return {
         acquire: (ctx, input = {}) => prepareAcquisition(ctx, input)(),
-        acquireForStart: statePath ? (ctx, input, isCurrent) => {
-            const profile = resolveEffectiveKey(), cwd = ctx.cwd, owner = ownedLock, revoked = deliveryRevoked;
-            const acquire = prepareAcquisition(ctx, structuredClone(input));
-            let result;
-            const waiting = runTelegramRuntimeStatePhase(stateTransaction ?? withTelegramRuntimeStateTransaction, statePath, loan => { result = acquire(loan); }, () => isCurrent() && ctx.cwd === cwd && resolveEffectiveKey() === profile &&
-                ownedLock === owner && deliveryRevoked === revoked);
-            return waiting ? waiting.then(() => result) : result;
-        } : undefined,
+        acquireForStart,
+        captureWorkerElectionRenewal() {
+            const owned = ownedLock, profile = ownedLockKey, endpoint = adoptedOwnedEndpoint;
+            if (!acquireForStart || !owned || !endpoint || deliveryRevoked)
+                return undefined;
+            const drained = { ...owned, busSocketPath: endpoint };
+            return (ctx, owner, isCurrent) => {
+                if (!hasSameLockOwner(owner, drained))
+                    return owner; // Another successful acquisition already replaced it.
+                const current = () => isCurrent() && ownedLock === owned && ownedLockKey === profile &&
+                    resolveEffectiveKey() === profile && adoptedOwnedEndpoint === endpoint && !deliveryRevoked;
+                const acquired = (result) => result?.ok ? result.lock : undefined;
+                const result = acquireForStart(ctx, {}, current, drained);
+                return result instanceof Promise ? result.then(acquired) : acquired(result);
+            };
+        },
         release: () => {
             deliveryRevoked = true;
             return releaseOwner();
@@ -2032,24 +2232,28 @@ export function createTelegramLockRuntime(options = {}) {
         } : undefined,
         getState: () => getLockState(readLock(), pid, isOwnerAlive, stateOptions()),
         getStorageScope: () => statePath ? { path: statePath, profile: resolveEffectiveKey() } : undefined,
-        captureFollowerRegistrationScope(owner) {
+        captureFollowerRegistrationScope(owner, workerEndpoint) {
             const expected = { ...owner }, profile = resolveEffectiveKey();
             let lost = false, checking = false;
-            const current = () => {
+            const matches = (observed) => {
+                // An election precedes its Worker claim. Pin that one publication, never a later removal or redirect.
+                if (statePath && workerEndpoint && expected.busSocketPath === undefined && expected.journalPath &&
+                    expected.busSecret && expected.instanceId && expected.leaderEpoch !== undefined && expected.runtimeGeneration !== undefined &&
+                    observed?.busSocketPath === workerEndpoint)
+                    expected.busSocketPath = workerEndpoint;
+                return matchesWorkerTransport(observed, expected, expected.busSocketPath);
+            };
+            const current = (afterDrain) => {
                 if (lost || checking) {
                     lost = true;
                     return false;
                 }
                 checking = true;
                 try {
-                    if (resolveEffectiveKey() !== profile)
+                    if (resolveEffectiveKey() !== profile || (afterDrain && !matches(afterDrain)))
                         lost = true;
-                    if (!lost) {
-                        const observed = parseTelegramLockEntry(readOwnersFresh()[profile]);
-                        if (!hasSameLockOwner(observed, expected) || observed?.busSocketPath !== expected.busSocketPath ||
-                            observed?.busSecret !== expected.busSecret || resolveEffectiveKey() !== profile)
-                            lost = true;
-                    }
+                    if (!lost && (!matches(parseTelegramLockEntry(readOwnersFresh()[profile])) || resolveEffectiveKey() !== profile))
+                        lost = true;
                 }
                 catch {
                     lost = true;
@@ -2093,6 +2297,20 @@ export function createTelegramLockRuntime(options = {}) {
             const effectiveKey = resolveEffectiveKey();
             const lock = parseTelegramLockEntry(readOwners()[effectiveKey]);
             return hasSameLockOwner(lock, adoptCompatibleOwnedLock(effectiveKey, lock, ctx));
+        },
+        adoptOwnedEndpoint(endpoint) {
+            if (!statePath || !ownedLock || deliveryRevoked)
+                return false;
+            const profile = resolveEffectiveKey();
+            if (ownedLockKey !== profile)
+                return false;
+            const observed = parseTelegramLockEntry(readOwnersFresh()[profile]);
+            if (!endpoint || (adoptedOwnedEndpoint !== undefined && adoptedOwnedEndpoint !== endpoint) ||
+                !ownedLock.busSecret || !ownedLock.journalPath ||
+                !matchesWorkerTransport(observed, ownedLock, endpoint))
+                return false;
+            adoptedOwnedEndpoint = endpoint;
+            return true;
         },
         withOwnedTransport: (operation, mode) => withOwnedTransport(operation, mode),
         async commitEndpointPublication(commit) {
@@ -2158,16 +2376,14 @@ export function createTelegramLockRuntime(options = {}) {
                     instanceId: options.instanceId,
                     leaderEpoch: lock.leaderEpoch ?? options.mintLeaderEpoch?.() ?? randomUUID(),
                     runtimeGeneration: lock.runtimeGeneration ?? runtimeGeneration,
-                    ...(options.busSocketPath
-                        ? { busSocketPath: options.busSocketPath }
-                        : {}),
+                    ...(options.busSocketPath ? { busSocketPath: options.busSocketPath } : {}),
                     ...(busSecret !== undefined ? { busSecret } : {}),
                     ...(lock.journalPath ? { journalPath: lock.journalPath } : {}),
                 };
             };
             // Refresh acknowledges the election without rewriting a Worker-owned row. For an incumbent
             // row compare only published fields; parsed entries also carry explicit `undefined` fields.
-            const isCurrentEntry = (lock) => !hasIncumbentEndpoint(lock) || (lock.leaderEpoch !== undefined &&
+            const isCurrentEntry = (lock) => adoptedOwnedEndpoint !== undefined || !hasIncumbentEndpoint(lock) || (lock.leaderEpoch !== undefined &&
                 isDeepStrictEqual(Object.fromEntries(Object.entries(lock).filter(([, value]) => value !== undefined)), refreshedEntry(lock)));
             const effectiveKey = resolveEffectiveKey();
             const observed = readLock();
@@ -2198,17 +2414,6 @@ export function createTelegramLockRuntime(options = {}) {
                 // Watchers are synchronous: contention is unverifiable, not proof of ownership loss.
             }, "refresh");
         },
-    };
-}
-export function createTelegramLockOwnershipGuard(lock) {
-    return {
-        ownsContext: (ctx) => lock.owns(ctx),
-    };
-}
-export function createTelegramDirectDeliveryOwnershipChecker(deps) {
-    return () => {
-        const ctx = deps.contextStore.get();
-        return ctx ? deps.lock.owns(ctx) : false;
     };
 }
 function snapshotLockContext(ctx) {
@@ -2253,6 +2458,7 @@ export function createTelegramLockedPollingRuntime(deps) {
     let sessionAutoStartRun;
     let pollingGeneration = 0;
     let suspendedGeneration;
+    let renewSuspendedWorker;
     let suspensionsInFlight = 0;
     let startupsInFlight = 0;
     const ownershipCheckMs = deps.ownershipCheckMs ?? TELEGRAM_OWNERSHIP_CHECK_MS;
@@ -2304,12 +2510,14 @@ export function createTelegramLockedPollingRuntime(deps) {
                 }
             };
             const stoppingRefusal = ownsRefusal();
+            const renewElection = deps.lock.captureWorkerElectionRenewal?.();
             await deps.stopPolling();
             // Unsettled starts, overlapping stops or stale completion cannot certify quiescence.
             if (generation === pollingGeneration &&
                 suspensionsInFlight === 1 &&
                 startupsInFlight === 0) {
                 suspendedGeneration = generation;
+                renewSuspendedWorker = renewElection;
                 if (stoppingRefusal && scope !== undefined && unresolvedStartupDrains.get(scope) === refused && ownsRefusal())
                     unresolvedStartupDrains.delete(scope);
             }
@@ -2379,7 +2587,7 @@ export function createTelegramLockedPollingRuntime(deps) {
     const acquireForStart = (ctx, input, isCurrent) => deps.lock.acquireForStart ? deps.lock.acquireForStart(ctx, input, isCurrent) : deps.lock.acquire(ctx, input);
     // Reconnect waits for this exact teardown. A concurrent disconnect joins its
     // outcome rather than stopping twice or retrying an uncertain release.
-    const teardownOwner = (reason, report, startup) => {
+    const teardownOwner = (reason, report, drain) => {
         const outcome = {};
         const done = Promise.withResolvers();
         releasing = outcome;
@@ -2388,6 +2596,7 @@ export function createTelegramLockedPollingRuntime(deps) {
         activeRelease = undefined;
         const withdraw = async () => {
             try {
+                drain?.assertCurrent?.();
                 if (!release && deps.lock.captureRelease)
                     throw new Error("Telegram transport release scope is unavailable.");
                 outcome.state = release ? await release(() => releasing === outcome) : deps.lock.release();
@@ -2399,20 +2608,20 @@ export function createTelegramLockedPollingRuntime(deps) {
         };
         const run = async () => {
             try {
-                // Conflict has already detached polling. Revoke sends immediately, but
-                // do not postpone local shutdown behind a busy State transaction.
-                const pending = reason === "persistent-conflict" ? withdraw() : undefined;
+                // A detached local poller can withdraw immediately. An elected Worker
+                // must confirm native exit first, with reconnect already joining this teardown.
+                const pending = reason === "persistent-conflict" && !drain ? withdraw() : undefined;
                 if (pending)
                     await Promise.resolve();
                 try {
                     await deps.stopPolling();
                 }
                 catch (error) {
-                    // No confirmed startup drain: keep the exact owner and notify callers already joining the teardown.
-                    if (reason === "startup-rollback") {
+                    // Keep the exact owner and notify joining callers on unconfirmed drain.
+                    if (reason === "startup-rollback" || drain) {
                         outcome.startupDrainRefusal = { error };
-                        if (startup)
-                            unresolvedStartupDrains.set(startup.scopeKey, startup.owner);
+                        if (drain)
+                            unresolvedStartupDrains.set(drain.scopeKey, drain.owner);
                     }
                     report(error);
                     if (outcome.startupDrainRefusal)
@@ -2428,9 +2637,19 @@ export function createTelegramLockedPollingRuntime(deps) {
         };
         return run();
     };
-    const runOwnedPollingStart = async (ctx, options, isCurrent, owner, scopeKey) => {
+    const runOwnedPollingStart = async (ctx, options, isCurrent, owner, scopeKey, replacedUnresponsive = false) => {
         if (!isCurrent())
             return false;
+        const renewElection = renewSuspendedWorker;
+        if (renewElection) {
+            const pending = renewElection(ctx, owner, isCurrent);
+            const renewed = pending instanceof Promise ? await pending : pending;
+            if (!renewed || !isCurrent())
+                return false;
+            owner = renewed;
+            if (renewSuspendedWorker === renewElection)
+                renewSuspendedWorker = undefined;
+        }
         const startup = scopeKey === undefined ? undefined : { scopeKey, owner: snapshotOwnerIdentity(owner) };
         // Clear first: a throwing identity read must not leave the previous session ID attached to this context.
         activeSessionId = undefined;
@@ -2455,7 +2674,7 @@ export function createTelegramLockedPollingRuntime(deps) {
             await options.onAcquired?.();
             if (!isCurrent())
                 return false;
-            await deps.startPolling(ctx, options);
+            await deps.startPolling(ctx, options, replacedUnresponsive);
         }
         catch (error) {
             if (!isCurrent())
@@ -2673,12 +2892,11 @@ export function createTelegramLockedPollingRuntime(deps) {
                 return isCurrent();
             };
             const draining = ownershipStop, joined = releasing;
-            let priorOwner, priorOwnerCurrent;
+            let priorOwnerCurrent;
             if (draining) {
                 const state = deps.lock.getState();
                 if (state.kind === "active-elsewhere") {
-                    priorOwner = Object.freeze({ ...state.lock });
-                    priorOwnerCurrent = deps.lock.captureFollowerRegistrationScope(priorOwner);
+                    priorOwnerCurrent = deps.lock.captureFollowerRegistrationScope(state.lock, originalEndpoint);
                 }
                 await draining;
             }
@@ -2712,24 +2930,30 @@ export function createTelegramLockedPollingRuntime(deps) {
             if (!canAcquire())
                 return acquisitionCancelled();
             const initial = acquireForStart(ctx, {
+                ...(options.handoffOwner && { handoffOwner: options.handoffOwner }),
                 force: options.force,
                 expectedOwner: options.election?.expectedOwner ??
                     (options.force ? takeoverCandidate : undefined),
                 election: options.election !== undefined,
+                ...(options.election?.operatorTransfer && { operatorTransfer: true }),
                 unresponsiveOwner: options.election?.unresponsive
                     ? options.election.expectedOwner
                     : undefined,
-            }, canAcquire);
+            }, () => canAcquire() && (options.election?.operatorTransfer?.() ?? true));
             let acquired = initial instanceof Promise ? await initial : initial;
             if (!acquired || !canAcquire())
                 return acquisitionCancelled();
             if (!acquired.ok && !options.election) {
                 const currentState = deps.lock.getState();
+                if (options.handoffOwner && ((currentState.kind !== "active-here" && currentState.kind !== "active-elsewhere") ||
+                    !hasSameLockOwner(currentState.lock, options.handoffOwner) || !hasSameLockOwner(acquired.lock, options.handoffOwner)))
+                    return cancelled;
                 if (currentState.kind === "active-here" &&
                     hasSameLockOwner(currentState.lock, acquired.lock)) {
-                    const handoff = acquireForStart(ctx, { force: true, expectedOwner: acquired.lock }, canAcquire);
+                    const handoff = acquireForStart(ctx, { force: true, expectedOwner: acquired.lock,
+                        ...(options.handoffOwner && { handoffOwner: options.handoffOwner }) }, canAcquire);
                     acquired = handoff instanceof Promise ? await handoff : handoff;
-                    if (!acquired || !canAcquire())
+                    if (!acquired || !canAcquire() || (options.handoffOwner && !acquired.ok))
                         return acquisitionCancelled();
                 }
             }
@@ -2745,10 +2969,9 @@ export function createTelegramLockedPollingRuntime(deps) {
                 }
                 if (registerFollower) {
                     const originalOwner = Object.freeze({ ...acquired.lock });
-                    if (draining && (!priorOwner || !hasSameLockOwner(priorOwner, originalOwner) ||
-                        priorOwner.busSocketPath !== originalOwner.busSocketPath || priorOwner.busSecret !== originalOwner.busSecret))
+                    if (draining && !priorOwnerCurrent?.(originalOwner))
                         return cancelled;
-                    const ownerCurrent = priorOwnerCurrent ?? deps.lock.captureFollowerRegistrationScope(originalOwner);
+                    const ownerCurrent = priorOwnerCurrent ?? deps.lock.captureFollowerRegistrationScope(originalOwner, originalEndpoint);
                     const registrationCurrent = () => {
                         if (!selectedCurrent())
                             return false;
@@ -2794,16 +3017,23 @@ export function createTelegramLockedPollingRuntime(deps) {
                             readingReadiness = false;
                         }
                     };
-                    let observationsLeft = Math.ceil(TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS / readinessDelayMs) + 1;
+                    const maxObservations = Math.ceil(TELEGRAM_BUS_LEADER_STALE_HEARTBEAT_MS / readinessDelayMs);
+                    let observations = 0;
                     const readiness = {
                         remainingMs: getReadinessRemainingMs,
                         async wait() {
                             const remaining = getReadinessRemainingMs();
                             if (remaining <= 0)
                                 return false;
-                            if (--observationsLeft <= 0) {
+                            if (++observations > maxObservations) {
                                 readinessExpired = true;
                                 return false;
+                            }
+                            if (observations === 1) {
+                                try {
+                                    deps.recordRuntimeEvent?.("bus", "Waiting for the original Telegram leader IPC endpoint.", { phase: "follower-readiness-wait" });
+                                }
+                                catch { /* Diagnostics cannot grant or cancel registration. */ }
                             }
                             await waitForReadiness(Math.min(readinessDelayMs, remaining));
                             return getReadinessRemainingMs() > 0;
@@ -2860,7 +3090,7 @@ export function createTelegramLockedPollingRuntime(deps) {
                         return cancelled;
                     if (failureMessage) {
                         const unresponsiveOwner = acquired.lock;
-                        if (deps.proveOwnerUnresponsive &&
+                        if (!options.handoffOwner && deps.proveOwnerUnresponsive &&
                             (await deps.proveOwnerUnresponsive(unresponsiveOwner))) {
                             if (!registrationCurrent())
                                 return cancelled;
@@ -2892,7 +3122,7 @@ export function createTelegramLockedPollingRuntime(deps) {
                 }
             }
             takeoverCandidate = undefined;
-            if (!(await runOwnedPollingStart(ctx, options, isCurrent, acquired.lock, selectedScope && storageScopeKey(selectedScope)))) {
+            if (!(await runOwnedPollingStart(ctx, options, isCurrent, acquired.lock, selectedScope && storageScopeKey(selectedScope), acquired.replacedUnresponsive))) {
                 if (!isCurrent())
                     return cancelled;
                 return {
@@ -2972,11 +3202,14 @@ export function createTelegramLockedPollingRuntime(deps) {
             startupsInFlight === 0 &&
             !sessionAutoStartRun &&
             !ownershipStop,
-        onPersistentConflict: async (ctx, count) => {
+        onPersistentConflict: async (ctx, count, worker) => {
             if (activeContext === undefined || ownershipStop)
                 return;
             if (!(deps.isContextCurrent?.(ctx) ?? activeContext === ctx))
                 return;
+            const scope = worker && deps.lock.getStorageScope();
+            if (worker && !scope)
+                throw new Error("Worker conflict storage scope is unavailable.");
             activeContext = undefined;
             const generation = ++pollingGeneration;
             stopOwnershipWatcher();
@@ -2992,7 +3225,7 @@ export function createTelegramLockedPollingRuntime(deps) {
             const teardown = teardownOwner("persistent-conflict", error => {
                 ownership = "unverifiable";
                 cleanupErrors.push(String(error));
-            });
+            }, worker && scope ? { ...worker, scopeKey: storageScopeKey(scope) } : undefined);
             deps.onTransportAvailabilityChanged?.();
             await teardown;
             deps.recordRuntimeEvent?.("polling", ownership === "lost"
@@ -3043,7 +3276,9 @@ export function createTelegramLockedPollingRuntime(deps) {
             if (blockedByRefusal())
                 return;
             const generation = ++pollingGeneration;
-            const configCurrent = deps.captureConfigScope?.(scope?.profile);
+            // An elected startup can consume its own Config cursor before getMe.
+            // Keep rollback armed across that exact cutover, not other Config edits.
+            const configCurrent = deps.captureConfigScope?.(scope?.profile, automaticStartup ? { allowCursorCutover: true } : undefined);
             const storageCurrent = deps.captureStorageScope?.(scope);
             let sessionLost = false;
             const isCurrent = () => {

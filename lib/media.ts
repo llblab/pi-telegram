@@ -8,7 +8,7 @@ import { basename, dirname } from "node:path";
 
 import * as Machine from "./machine.ts";
 
-const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
+export const TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS = 1200;
 const TELEGRAM_REPLY_CONTEXT_MAX_LENGTH = 4096;
 
 export interface TelegramPhotoSize {
@@ -137,7 +137,33 @@ export interface TelegramMediaMessage {
   sticker?: TelegramSticker;
 }
 
+// A chooser selects a prompt destination, not a command. Album membership already
+// proves that restriction; only standalone copies need a separate durable marker.
+export const TELEGRAM_REROUTED_FILE_FIELD = "pi_telegram_rerouted_file";
+// Symbols survive local message spreads but not the raw handler's structured clone.
+const forwardedAlbum = Symbol("telegram.forwarded-album");
+const reroutedFile = Symbol("telegram.rerouted-file");
+
+export function bindTelegramReroutedFile<T extends object>(message: T) {
+  return { ...message, [reroutedFile]: true };
+}
+
+export function isTelegramReroutedMedia(message: object): boolean {
+  return reroutedFile in message || forwardedAlbum in message;
+}
+
+export function bindTelegramForwardedAlbum<T extends object>(message: T, ids: unknown) {
+  if (!("media_group_id" in message) ||
+      typeof message.media_group_id !== "string" || !message.media_group_id.trim() ||
+      !Array.isArray(ids) || ids.length < 2 || ids.length > 10 ||
+      !ids.every((id, i) => Number.isSafeInteger(id) && id > (i ? ids[i - 1] : 0)) ||
+      !("message_id" in message) || !ids.includes(message.message_id))
+    throw new Error("Invalid Telegram forwarded album membership.");
+  return { ...message, [forwardedAlbum]: Object.freeze<number[]>([...ids]) };
+}
+
 export interface TelegramMediaGroupMessage {
+  readonly [forwardedAlbum]?: readonly number[];
   message_id: number;
   chat: { id: number };
   message_thread_id?: number;
@@ -471,6 +497,22 @@ function formatTelegramContextAttributeValue(
   return normalized || undefined;
 }
 
+/** A human-readable label without the numeric identity used by access commands. */
+export function formatTelegramUserLabel(user: TelegramMessageUser): string | undefined {
+  if (typeof user.username === "string" && user.username.trim()) {
+    return `@${user.username.trim().replace(/^@/u, "")}`;
+  }
+  return [user.first_name, user.last_name]
+    .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+    .map(part => part.trim())
+    .join(" ") || undefined;
+}
+
+export function formatTelegramSenderLabel(user: TelegramMessageUser | undefined): string | undefined {
+  if (!user) return undefined;
+  return formatTelegramUserLabel(user) ?? (typeof user.id === "number" ? String(user.id) : undefined);
+}
+
 function formatTelegramUser(
   user: TelegramMessageUser | undefined,
 ): string | undefined {
@@ -761,6 +803,8 @@ export interface TelegramPendingGroup<TMessage, TContext, TMeta = undefined> {
   /** Domain data carried with the group, such as a text group's forward-comment pairing side. */
   readonly meta?: TMeta;
   readonly timerId: number | null;
+  /** A known whole batch cannot dispatch a prefix, even on an explicit flush. */
+  readonly expectedIds?: readonly number[];
   /** The batch in flight; its messages leave the group only once that exact dispatch succeeds. */
   readonly dispatch: {
     readonly id: number;
@@ -793,6 +837,7 @@ export type TelegramPendingGroupsEvent<TMessage, TContext, TMeta> =
       message: TMessage;
       context?: TContext;
       meta?: TMeta;
+      expectedIds?: readonly number[];
       delayMs: number;
       /** `always` restarts the debounce; `ifIdle` arms it only when no timer, dispatch or suspension holds it. */
       rearm: "always" | "ifIdle";
@@ -865,7 +910,7 @@ export function transitionTelegramPendingGroups<
     return { ...group, timerId: null };
   };
   const armTimer = (key: string, group: Group, delayMs: number): Group => {
-    if (group.suspended) return group;
+    if (group.suspended || (group.expectedIds && group.messages.length !== group.expectedIds.length)) return group;
     nextTimerId += 1;
     effects.push({ type: "armTimer", key, timerId: nextTimerId, delayMs });
     return { ...group, timerId: nextTimerId };
@@ -883,6 +928,11 @@ export function transitionTelegramPendingGroups<
       boundary < 0
         ? [...group.messages]
         : group.messages.slice(0, boundary + 1);
+    if (group.expectedIds) {
+      batch.sort((a, b) => a.message_id - b.message_id);
+      if (batch.length !== group.expectedIds.length || group.expectedIds.some((id, i) => batch[i].message_id !== id))
+        return group;
+    }
     nextDispatchId += 1;
     effects.push({
       type: "dispatch",
@@ -908,6 +958,7 @@ export function transitionTelegramPendingGroups<
     case "queued": {
       let group: Group = groups.get(event.key) ?? {
         messages: [],
+        ...(event.expectedIds && { expectedIds: event.expectedIds }),
         timerId: null,
         dispatch: null,
         suspended: false,
@@ -1149,8 +1200,11 @@ export function createTelegramPendingGroups<
     return undefined;
   };
   const awaitBatch = async (key: string): Promise<void> => {
-    const id = machine.state.groups.get(key)?.dispatch?.id;
-    if (id !== undefined) await batches.get(id);
+    const group = machine.state.groups.get(key);
+    // Let durable reaction handling retry instead of applying the reaction to an absent queue item.
+    if (group?.expectedIds && !group.dispatch)
+      throw new Error("Telegram album is not ready for a reaction.");
+    if (group?.dispatch) await batches.get(group.dispatch.id);
   };
   return {
     get: (key) => machine.state.groups.get(key),
@@ -1212,8 +1266,9 @@ export function createTelegramMediaGroupController<
     queueMessage: ({ message, context, dispatchMessages }) => {
       const key = getTelegramMediaGroupKey(message);
       if (!key) return false;
+      const ids = message[forwardedAlbum];
       groups.queue({
-        key,
+        ...(ids ? { key: JSON.stringify([key, ids]), expectedIds: ids } : { key }),
         message,
         ...(context === undefined ? {} : { context }),
         delayMs: debounceMs,

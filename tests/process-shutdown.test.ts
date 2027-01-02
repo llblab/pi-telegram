@@ -247,7 +247,7 @@ async function createPiPrintFixtureExtension(tempDir: string): Promise<string> {
       `  pi.on("session_shutdown", () => { traceProcessStage("session-shutdown"); });\n` +
       `  const agentDir = process.env.PI_CODING_AGENT_DIR;\n` +
       `  if (process.env.PI_TELEGRAM_TEST_LOCK_MODE === "owner" && agentDir) {\n` +
-      `    const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");\n` +
+      `    const ownersDir = join(agentDir, "tmp", "tg-0.75.0", "runtime");\n` +
       `    mkdirSync(ownersDir, { recursive: true });\n` +
       `    writeFileSync(join(ownersDir, "state.json"), JSON.stringify({ version: 2, profiles: { default: { transport: { pid: process.pid } } } }) + "\\n", { mode: 0o600 });\n` +
       `  }\n` +
@@ -319,7 +319,7 @@ async function createPiPrintAgentDir(
     JSON.stringify(config, null, "\t") + "\n",
     "utf8",
   );
-  const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");
+  const ownersDir = join(agentDir, "tmp", "tg-0.75.0", "runtime");
   await mkdir(ownersDir, { recursive: true });
   await writeFile(
     join(ownersDir, "state.json"),
@@ -510,25 +510,20 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
   const extensionUrl = new URL("../index.ts", import.meta.url).href;
   const parentScript = `
     ${processProbePrelude("parent")}
-    import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+    import { appendFileSync, existsSync } from "node:fs";
     import { join } from "node:path";
 
     const agentDir = process.env.PI_CODING_AGENT_DIR;
     const markerPath = process.env.PI_TELEGRAM_TEST_METHOD_MARKER;
     const stopPath = process.env.PI_TELEGRAM_TEST_STOP_PATH;
     const cwd = "/repo/parent-owner";
-    const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");
-    mkdirSync(ownersDir, { recursive: true });
-    writeFileSync(
-      join(ownersDir, "state.json"),
-      JSON.stringify({ version: 2, profiles: { default: { transport: { pid: process.pid, cwd } } } }) + "\\n",
-      { mode: 0o600 },
-    );
-    globalThis.fetch = async (input, init = {}) => {
+    const { setTestFetch } = await import(${JSON.stringify(new URL("./fixtures/shared.ts", import.meta.url).href)});
+    const restoreFetch = setTestFetch(async (input, init = {}) => {
       const method = String(input).split("/").at(-1);
       appendFileSync(markerPath, "parent:" + method + "\\n");
-      if (method === "deleteWebhook") {
-        return { json: async () => ({ ok: true, result: true }) };
+      if (method === "getMe") return Response.json({ ok: true, result: { id: 123, username: "fixture_bot", has_topics_enabled: false } });
+      if (method === "deleteWebhook" || method === "setMyCommands") {
+        return Response.json({ ok: true, result: true });
       }
       if (method === "getUpdates") {
         const signal = init.signal;
@@ -539,11 +534,11 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
         });
       }
       throw new Error("Unexpected Telegram API method: " + method);
-    };
-    const handlers = new Map();
+    });
+    const handlers = new Map(), commands = new Map();
     const pi = {
       on: (event, handler) => handlers.set(event, handler),
-      registerCommand: () => {},
+      registerCommand: (name, command) => commands.set(name, command),
       registerTool: () => {},
       getActiveTools: () => [],
       setActiveTools: () => {},
@@ -555,6 +550,7 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
     extension(pi);
     const ctx = {
       cwd,
+      sessionManager: { getSessionId: () => "shutdown-parent" },
       hasUI: false,
       ui: {
         theme: { fg: (_token, text) => text },
@@ -567,14 +563,15 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
     };
     traceProcessStage("session-start");
     await handlers.get("session_start")?.({}, ctx);
+    await commands.get("telegram-connect").handler("", ctx);
     traceProcessStage("session-ready");
     const timer = setInterval(async () => {
       if (!existsSync(stopPath)) return;
       clearInterval(timer);
       traceProcessStage("shutdown-start");
       await handlers.get("session_shutdown")?.({}, ctx);
+      restoreFetch();
       traceProcessStage("shutdown-done");
-      process.exit(0);
     }, 20);
     setTimeout(() => process.exit(2), 15_000).unref?.();
   `;
@@ -610,11 +607,12 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
       ${processProbePrelude("child")}
       import { appendFileSync } from "node:fs";
       const markerPath = process.env.PI_TELEGRAM_TEST_METHOD_MARKER;
-      globalThis.fetch = async (input) => {
+      const { setTestFetch } = await import(${JSON.stringify(new URL("./fixtures/shared.ts", import.meta.url).href)});
+      const restoreFetch = setTestFetch(async (input) => {
         const method = String(input).split("/").at(-1);
         appendFileSync(markerPath, "child:" + method + "\\n");
-        return { json: async () => ({ ok: true, result: true }) };
-      };
+        throw new Error("Non-owner attempted HTTP");
+      });
       const handlers = new Map();
       const pi = {
         on: (event, handler) => handlers.set(event, handler),
@@ -633,6 +631,7 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
       traceProcessStage("extension-ready");
       const ctx = {
         cwd: "/repo/parent-owner",
+        sessionManager: { getSessionId: () => "shutdown-child" },
         hasUI: false,
         ui: {
           theme: { fg: (_token, text) => text },
@@ -647,6 +646,7 @@ test("Child process sharing the agent dir does not poll while parent owns Telegr
       await handlers.get("session_start")?.({}, ctx);
       traceProcessStage("session-ready");
       await new Promise((resolve) => setImmediate(resolve));
+      restoreFetch();
       traceProcessStage("event-loop-drained");
     `;
     const child = await runNodeScript(childScript, {
@@ -988,7 +988,7 @@ test("Extension session shutdown without active lock lets process exit", async (
 test("Extension session shutdown lets an active polling owner process exit", async () => {
   const extensionUrl = new URL("../index.ts", import.meta.url).href;
   const result = await runNodeScript(`
-    import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+    import { mkdtemp, rm, writeFile } from "node:fs/promises";
     import { tmpdir } from "node:os";
     import { join } from "node:path";
 
@@ -1000,21 +1000,15 @@ test("Extension session shutdown lets an active polling owner process exit", asy
       JSON.stringify({ botToken: "123:abc", allowedUserId: 77, lastUpdateId: 0 }) + "\\n",
       "utf8",
     );
-    const ownersDir = join(agentDir, "tmp", "pi-telegram", "runtime");
-    await mkdir(ownersDir, { recursive: true });
-    await writeFile(
-      join(ownersDir, "state.json"),
-      JSON.stringify({ version: 2, profiles: { default: { transport: { pid: process.pid, cwd } } } }) + "\\n",
-      { encoding: "utf8", mode: 0o600 },
-    );
-
     ${processProbePrelude("child")}
     const polling = Promise.withResolvers();
     let aborted = false;
-    globalThis.fetch = async (input, init = {}) => {
+    const { setTestFetch, waitForCondition } = await import(${JSON.stringify(new URL("./fixtures/shared.ts", import.meta.url).href)});
+    const restoreFetch = setTestFetch(async (input, init = {}) => {
       const method = String(input).split("/").at(-1);
-      if (method === "deleteWebhook") {
-        return { json: async () => ({ ok: true, result: true }) };
+      if (method === "getMe") return Response.json({ ok: true, result: { id: 123, username: "fixture_bot", has_topics_enabled: false } });
+      if (method === "deleteWebhook" || method === "setMyCommands") {
+        return Response.json({ ok: true, result: true });
       }
       if (method === "getUpdates") {
         polling.resolve();
@@ -1029,13 +1023,13 @@ test("Extension session shutdown lets an active polling owner process exit", asy
         });
       }
       throw new Error("Unexpected Telegram API method: " + method);
-    };
+    });
 
-    const handlers = new Map();
+    const handlers = new Map(), commands = new Map();
     let activeTools = ["read"];
     const pi = {
       on: (event, handler) => handlers.set(event, handler),
-      registerCommand: () => {},
+      registerCommand: (name, command) => commands.set(name, command),
       registerTool: (definition) => {
         if (!activeTools.includes(definition.name)) activeTools.push(definition.name);
       },
@@ -1051,6 +1045,7 @@ test("Extension session shutdown lets an active polling owner process exit", asy
     extension(pi);
     const ctx = {
       cwd,
+      sessionManager: { getSessionId: () => "shutdown-active" },
       hasUI: false,
       ui: {
         theme: { fg: (_token, text) => text },
@@ -1062,13 +1057,16 @@ test("Extension session shutdown lets an active polling owner process exit", asy
       abort: () => {},
     };
     await handlers.get("session_start")?.({}, ctx);
+    await commands.get("telegram-connect").handler("", ctx);
     const deadline = setTimeout(() => polling.reject(new Error("No active poll before shutdown")), 5000);
     try {
       await polling.promise;
       if (aborted) throw new Error("Poll already aborted before shutdown");
       await handlers.get("session_shutdown")?.({}, ctx);
-      if (!aborted) throw new Error("Shutdown did not abort the active poll");
+      // The loopback server observes the native socket close on its own turn.
+      await waitForCondition(() => aborted);
     } finally {
+      restoreFetch();
       clearTimeout(deadline);
       await rm(agentDir, { recursive: true, force: true });
     }

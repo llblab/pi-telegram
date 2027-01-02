@@ -225,6 +225,24 @@ test("Rendered reply fence refuses final success after ownership publication rev
   } finally { f.restore(); }
 });
 
+test("Selected send requires an observed exact single-chunk caller before transport", async () => {
+  const assertAuthority = () => { throw new Error("Caller revoked"); };
+  for (const mode of ["missing", "foreign", "multiple"] as const) {
+    let observations = 0;
+    const runtime = createTelegramRenderedMessageDeliveryRuntime({
+      selectedSend: { assertAuthority, observe() { observations++; } },
+      renderTelegramMessage: () => mode === "multiple" ? [{ text: "one" }, { text: "two" }] : [{ text: "one" }],
+      async sendMessage() { return assert.fail("Unproven send"); },
+      async editMessage() { assert.fail("No edit"); },
+      sendRichMessage: async () => assert.fail("No rich send"),
+    });
+    await assert.rejects(runtime.sendTextReply(7, 21, "text", {
+      target: { chatId: 7, threadId: 42 }, assertAuthority: mode === "foreign" ? () => assertAuthority() : assertAuthority,
+    }), { name: "TelegramApiAuthorityError", requestIssued: false });
+    assert.equal(observations, mode === "missing" ? 1 : 0);
+  }
+});
+
 test("Selected-menu ownership proof cannot replace ordinary, edit, or multi-chunk checks", async () => {
   for (const mode of ["foreign-authority", "plain", "edit", "multiple"] as const) {
     let current = true, sent = 0, owned = 0;
@@ -1692,54 +1710,66 @@ test("Markdown fences open on three markers and close only on a long-enough matc
 });
 
 test("Group placeholder runtime animates frames on exact target and stops cleanly", async () => {
-  const edits: Array<{ chat_id: number; message_id: number; message_thread_id?: number; text: string }> = [];
+  const timers = createGuestPlaceholderTimers();
+  const edits: unknown[] = [];
   let deleted = 0;
-  let now = 1_000;
-  const timers: Array<{ fn: () => void; ms: number; cleared: boolean }> = [];
   const runtime = createTelegramGroupPlaceholderRuntime({
-    editMessageText: async (body) => {
-      edits.push({
-        chat_id: body.chat_id,
-        message_id: body.message_id,
-        message_thread_id: body.message_thread_id,
-        text: body.text,
-      });
-    },
-    deleteMessage: async () => {
-      deleted += 1;
-    },
-    now: () => now,
-    setTimer: (fn, ms) => {
-      const handle = { fn, ms, cleared: false };
-      timers.push(handle);
-      return handle as unknown as ReturnType<typeof setTimeout>;
-    },
-    clearTimer: (timer) => {
-      (timer as unknown as { cleared: boolean }).cleared = true;
-    },
+    ...timers,
+    editMessageText: async body => { edits.push(body); },
+    deleteMessage: async () => { deleted++; },
   });
 
   runtime.start(-1001, 55, { chatId: -1001, threadId: 9 });
-  assert.equal(timers.length, 1);
-  now += 900;
-  timers[0]!.fn();
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(edits.length, 1);
-  assert.deepEqual(edits[0], {
+  assert.equal(timers.pendingCount(), 1);
+  await timers.fire();
+  assert.deepEqual(edits, [{
     chat_id: -1001,
     message_id: 55,
     message_thread_id: 9,
     text: buildTelegramGuestPlaceholderFrame(1),
-  });
+    parse_mode: "HTML",
+  }]);
   await runtime.dismiss(-1001, 55);
   assert.equal(deleted, 1);
-  assert.equal(timers.at(-1)?.cleared, true);
+  assert.equal(timers.pendingCount(), 0);
   runtime.start(-1001, 56);
   let current = true;
   const stale = runtime.dismiss(-1001, 56, () => current);
   current = false;
   await stale;
   assert.equal(deleted, 1, "A session switch during the drain cancels the delete");
+});
+
+test("Group frame authority expires on replacement and dismissal drains only the current edit", async () => {
+  const timers = createGuestPlaceholderTimers();
+  const edits = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const guards: Array<() => void> = [];
+  let deleted = false;
+  const runtime = createTelegramGroupPlaceholderRuntime({
+    ...timers,
+    editMessageText(_body, options) {
+      guards.push(options!.assertAuthority!);
+      return edits[guards.length - 1]!.promise;
+    },
+    async deleteMessage() { deleted = true; },
+  });
+  runtime.start(-1, 2);
+  await timers.fire();
+  guards[0]!();
+  runtime.start(-1, 2);
+  assert.throws(guards[0]!, TelegramApiAuthorityError);
+  await timers.fire();
+  guards[1]!();
+  const dismissal = runtime.dismiss(-1, 2);
+  assert.throws(guards[1]!, TelegramApiAuthorityError);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(deleted, false);
+  edits[1]!.resolve();
+  await dismissal;
+  assert.equal(deleted, true);
+  edits[0]!.resolve();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(timers.pendingCount(), 0);
 });
 
 for (const rendering of ["rich", "html"] as const) {

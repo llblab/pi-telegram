@@ -31,9 +31,9 @@ export function normalizeTelegramWorkspacePath(cwd) {
         ? posix.normalize(trimmed)
         : resolve(trimmed).replaceAll("\\", "/");
     const withoutTrailingSeparators = normalized.length > 1 ? normalized.replace(/\/+$/u, "") : normalized;
-    return process.platform === "win32"
+    return (process.platform === "win32"
         ? withoutTrailingSeparators.replace(/^([A-Z]):/u, (_, drive) => `${drive.toLowerCase()}:`)
-        : withoutTrailingSeparators;
+        : withoutTrailingSeparators);
 }
 export function createTelegramWorkspaceDirectoryKey(cwd) {
     const normalized = normalizeTelegramWorkspacePath(cwd);

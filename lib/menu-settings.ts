@@ -12,7 +12,7 @@ import type {
   TelegramThreadDisplayMode,
   TelegramTimeMode,
 } from "./config.ts";
-import { telegramAccessRevision } from "./config.ts";
+import { telegramAccessContext, telegramAccessRevision, telegramGroupPolicyStamp } from "./config.ts";
 import { escapeHtml } from "./rendering.ts";
 import type { TelegramInlineKeyboardMarkup } from "./keyboard.ts";
 import {
@@ -56,8 +56,11 @@ export interface TelegramSettingsMutationDeps extends TelegramSettingsStateDeps 
   ) => Promise<void>;
   setTimeInjectionMode: (mode: TelegramTimeMode) => Promise<void>;
   setAutomaticThreadCleanupEnabled: (enabled: boolean) => Promise<void>;
+  allowAccessUser?: TelegramProfileAccessControls["allowAccessUser"];
+  blockAccessUser?: TelegramProfileAccessControls["blockAccessUser"];
   revokeAccessUser?: TelegramProfileAccessControls["revokeAccessUser"];
   unblockAccessUser?: TelegramProfileAccessControls["unblockAccessUser"];
+  setAccessGuestEnabled?: TelegramProfileAccessControls["setAccessGuestEnabled"];
   setAccessGroupEnabled?: TelegramProfileAccessControls["setAccessGroupEnabled"];
   assertCurrent?: () => void;
   reviewInactiveThreads?: () => Promise<TelegramInactiveThreadCleanupReview>;
@@ -365,52 +368,184 @@ function formatAccessSettingsSummary(
 
 const ACCESS_PAGE_SIZE = 10;
 
-export function buildAccessSettingsPage(access: TelegramProfileAccessConfig, page = 0) {
-  const count = (access.allowUsers?.length ?? 0) + (access.denyUsers?.length ?? 0) + (access.groups?.length ?? 0);
-  const pages = Math.max(1, Math.ceil(count / ACCESS_PAGE_SIZE));
-  const index = Math.max(0, Math.min(page, pages - 1));
-  let offset = index * ACCESS_PAGE_SIZE;
-  const lines = [ACCESS_SETTINGS_TITLE, "", "Reply with /allow, /revoke, /block or /unblock. Use /group on inside a group."];
-  const rows: Array<Array<{ text: string; callback_data: string }>> = [
-    [{ text: "⬆️ Back", callback_data: "settings:list" }],
-  ];
-  if (pages > 1) {
-    lines.push(`Page ${index + 1} of ${pages}`);
-    const nav = [];
-    if (index > 0) nav.push({ text: "⬅️ Previous", callback_data: `settings:access:page:${index - 1}` });
-    if (index + 1 < pages) nav.push({ text: "➡️ Next", callback_data: `settings:access:page:${index + 1}` });
-    rows.push(nav);
-  }
-  for (const [heading, entries, kind] of [
-    ["Allowed users", access.allowUsers ?? [], "allow"],
-    ["Blocked users", access.denyUsers ?? [], "deny"],
-    ["Groups", access.groups ?? [], "group"],
-  ] as const) {
-    const visible = entries.slice(Math.max(0, offset), Math.max(0, offset + ACCESS_PAGE_SIZE));
-    offset -= entries.length;
-    if (!visible.length && pages > 1) continue;
-    lines.push("", `<b>${heading} (${entries.length}):</b>`);
-    if (!visible.length) lines.push("None");
-    for (const entry of visible) {
-      const group = "chatId" in entry;
-      const id = group ? entry.chatId : entry.userId;
-      const label = entry.label ? `${escapeHtml(Array.from(entry.label).slice(0, 48).join(""))} ` : "";
-      const short = entry.label ? `${Array.from(entry.label).slice(0, 22).join("")} (${id})` : String(id);
-      const allowed = kind === "allow";
-      const policy = group ? entry.members === "all-except-denied" ? "all except blocked" : "allowlist" : undefined;
-      const status = group ? `: ${entry.enabled ? "on" : "off"}, ${policy}` : allowed ? ` [${"scope" in entry ? entry.scope ?? "all" : "all"}]` : "";
-      lines.push(`${label}<code>${id}</code>${status}`);
-      const action = group ? entry.enabled ? "off" : "on" : allowed ? "revoke" : "unblock";
-      const revision = telegramAccessRevision(entry);
-      rows.push([{
-        text: `${group ? entry.enabled ? "🟢 Disable" : "🟡 Enable" : allowed ? "🚫 Revoke" : "☑️ Unblock"} ${short}`,
-        callback_data: `settings:access:${action}:${id}:${revision.toString(36)}:${index.toString(36)}`,
-      }]);
+type AccessList = "groups" | "allowed" | "blocked";
+const accessLists = { groups: "👥 Group", allowed: "🔑 Allowed users", blocked: "🚫 Blocked users" };
+
+function accessStamp(access: TelegramProfileAccessConfig, id: number, entry?: Parameters<typeof telegramAccessRevision>[0]) {
+  if (id < 0) return telegramGroupPolicyStamp(access, id);
+  if (entry) return telegramAccessRevision(entry).toString(36);
+  return "-" + (access.userRevision ?? 0).toString(36);
+}
+
+const shortcutCodes = { groups: "g", guest: "v", all: "a", revoke: "r", block: "b", unblock: "u" } as const;
+
+export function buildAccessSettingsPage(
+  access: TelegramProfileAccessConfig,
+  panel: AccessList | "root" | number = "root",
+  page = 0,
+  label?: string,
+  publicGroup = false,
+  surface?: "group" | "guest",
+) {
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  const add = (text: string, data: string) => rows.push([{ text, callback_data: "settings:access:" + data }]);
+  const lines = [ACCESS_SETTINGS_TITLE];
+  if (panel === "root") {
+    rows.push([{ text: "⬆️ Back", callback_data: "settings:list" }]);
+    lines.push("", "Use /group in a group or reply to a person with /access.");
+    const active = access.groups?.find(g => g.enabled);
+    add(active ? "👥 Group: " + (active.label ?? active.chatId) : "👥 Group: Disabled", active ? `view:${active.chatId}:0` : "groups");
+    add("👤 Guest Mode: " + (access.guestEnabled === false ? "Disabled" : "Allowlist only"), "mode");
+    add(accessLists.allowed, "allowed");
+    add(accessLists.blocked, "blocked");
+  } else if (typeof panel === "string") {
+    const entries = (panel === "groups" ? access.groups : panel === "allowed" ? access.allowUsers : access.denyUsers) ?? [];
+    const pages = Math.max(1, Math.ceil(entries.length / ACCESS_PAGE_SIZE));
+    const index = Math.min(page, pages - 1);
+    add("⬆️ Back", "root");
+    lines[0] = `<b>${accessLists[panel]} (${entries.length}):</b>`;
+    if (panel === "groups") lines.push("", "Use /group in a new chat to switch the active group.");
+    if (!entries.length && panel !== "groups") lines.push("", "Reply to a person with /access.");
+    if (pages > 1) {
+      lines.push("", `Page ${index + 1} of ${pages}`);
+      const nav = [];
+      if (index) nav.push({ text: "⬅️ Previous", callback_data: `settings:access:${panel}:${index - 1}` });
+      if (index + 1 < pages) nav.push({ text: "➡️ Next", callback_data: `settings:access:${panel}:${index + 1}` });
+      rows.push(nav);
+    }
+    for (const entry of entries.slice(index * ACCESS_PAGE_SIZE, (index + 1) * ACCESS_PAGE_SIZE)) {
+      const id = "chatId" in entry ? entry.chatId : entry.userId;
+      add(entry.label ? `${Array.from(entry.label).slice(0, 32).join("")} (${id})` : String(id), `view:${id}:${index}`);
+    }
+  } else {
+    const group = access.groups?.find(g => g.chatId === panel);
+    const denied = access.denyUsers?.find(u => u.userId === panel);
+    const allowed = access.allowUsers?.find(u => u.userId === panel);
+    const entry = group ?? denied ?? allowed;
+    const name = publicGroup ? label : entry?.label ?? label;
+    const suffix = `:${panel}:${accessStamp(access, panel, entry)}:${page}`;
+    if (!publicGroup && !surface) add("⬆️ Back", `${panel < 0 ? "groups" : denied ? "blocked" : allowed ? "allowed" : "root"}:${page}`);
+    lines[0] = panel < 0 ? "<b>👥 Group access:</b>" : "<b>🔐 User access:</b>";
+    lines.push("", `${name ? escapeHtml(name) + " " : ""}<code>${panel}</code>`);
+    if (panel < 0) {
+      const current = !group?.enabled ? "off" : group.members === "all-except-denied" ? "open" : "list";
+      for (const [action, title] of [["off", "Disabled"], ["list", "Allowlist only"], ["open", "Everyone except blocked"]])
+        add((current === action ? "🟢 " : "⚫️ ") + title, action + suffix);
+    } else if (surface) {
+      const context = telegramAccessContext(access, surface);
+      const guest = surface === "guest";
+      const open = !guest && access.groups?.some(row => row.enabled && row.members === "all-except-denied");
+      const hasGrant = allowed && allowed.scope !== (guest ? "groups" : "guest");
+      const other = allowed && allowed.scope !== (guest ? "guest" : "groups");
+      const action = denied ? "unblock" : open ? "block" : hasGrant
+        ? other ? guest ? "groups" : "guest" : "revoke"
+        : other ? "all" : guest ? "guest" : "groups";
+      lines.push(guest ? "Guest Mode · Allowlist only" : open ? "Group · Everyone except blocked" : "Group · Allowlist only");
+      if (denied || open) lines.push("Blocking applies to both Group and Guest Mode and removes both grants.");
+      if (context) {
+        const title = denied ? "☑️ Unblock user" : open ? "🚫 Block user" : hasGrant ? "➖ Revoke access" : "☑️ Allow access";
+        add(title, `q${shortcutCodes[action]}:${panel.toString(36)}:${accessStamp(access, panel, entry)}:${context}`);
+      }
+      add("⚙️ Manage all permissions", `view:${panel}:0`);
+    } else if (denied) {
+      lines.push("Blocked in the group and Guest Mode.");
+      add("☑️ Unblock user", "unblock" + suffix);
+    } else {
+      lines.push("Profile-wide grants. An open group also admits users without a grant.");
+      const groups = !!allowed && allowed.scope !== "guest";
+      const guest = !!allowed && allowed.scope !== "groups";
+      add((groups ? "🟢" : "⚫️") + " Group", (groups ? guest ? "guest" : "revoke" : guest ? "all" : "groups") + suffix);
+      add((guest ? "🟢" : "⚫️") + " Guest Mode", (guest ? groups ? "groups" : "revoke" : groups ? "all" : "guest") + suffix);
+      if (allowed) add("➖ Revoke access", "revoke" + suffix);
+      add("🚫 Block user", "block" + suffix);
     }
   }
   return { text: lines.join("\n"), markup: { inline_keyboard: rows } };
 }
 
+export async function handleAccessPanel(
+  data: string,
+  deps: Pick<TelegramSettingsMutationDeps, "getProfileAccess" | "allowAccessUser" | "blockAccessUser" |
+    "revokeAccessUser" | "unblockAccessUser" | "setAccessGroupEnabled" | "setAccessGuestEnabled" | "assertCurrent">,
+  group?: { id: number; title?: string },
+) {
+  deps.assertCurrent?.();
+  if (!deps.getProfileAccess) return;
+  const access = deps.getProfileAccess();
+  const list = /^settings:access:(root|allowed|blocked|groups)(?::(\d{1,8}))?$/u.exec(data);
+  const view = /^settings:access:view:(-?\d+):(\d{1,8})$/u.exec(data);
+  const mode = /^settings:access:mode(?::(on|off):([a-z0-9]+))?$/u.exec(data);
+  if (!group && mode) {
+    const outcome = mode[1] ? await deps.setAccessGuestEnabled?.({
+      enabled: mode[1] === "on", expectedRevision: Number.parseInt(mode[2]!, 36),
+    }, deps.assertCurrent) : undefined;
+    deps.assertCurrent?.();
+    const latest = deps.getProfileAccess();
+    const enabled = latest.guestEnabled !== false;
+    const choice = (on: boolean, text: string) => [{
+      text: (on === enabled ? "🟢 " : "⚫️ ") + text,
+      callback_data: `settings:access:mode:${on ? "on" : "off"}:${(latest.guestRevision ?? 0).toString(36)}`,
+    }];
+    return { text: "<b>👤 Guest Mode:</b>\n\nDisabling stops guest requests without removing grants.",
+      markup: { inline_keyboard: [[{ text: "⬆️ Back", callback_data: "settings:open:access" }],
+        choice(false, "Disabled"), choice(true, "Allowlist only")] },
+      feedback: mode[1] && !outcome?.ok ? "Guest settings changed" : undefined };
+  }
+  const quick = /^settings:access:q([gvarbu]):([a-z0-9]+):(-?[a-z0-9]+):([gv][a-z0-9]+)$/u.exec(data);
+  const context = quick?.[4];
+  const surface = context ? context.startsWith("g") ? "group" : "guest" : undefined;
+  const change = quick ? [data, Object.keys(shortcutCodes).find(key => shortcutCodes[key as keyof typeof shortcutCodes] === quick[1]),
+    String(Number.parseInt(quick[2]!, 36)), quick[3], "0"] :
+    /^settings:access:(off|list|open|yesl|yeso|back|revoke|unblock|block|groups|guest|all):(-?\d+):(-[a-z0-9]*|[a-z0-9]+):(\d{1,8})$/u.exec(data);
+  const id = Number(change?.[2] ?? view?.[1]);
+  const page = Number(change?.[4] ?? view?.[2] ?? 0);
+  const confirmed = change?.[1] === "yesl" || change?.[1] === "yeso";
+  const action = confirmed ? change![1] === "yesl" ? "list" : "open" : change?.[1];
+  const groupAction = action === "off" || action === "list" || action === "open" || action === "back";
+  if (group && (!groupAction || id !== group.id || id >= 0)) return;
+  if (list || data === "settings:open:access")
+    return { ...buildAccessSettingsPage(access, list?.[1] as AccessList | "root" | undefined, Number(list?.[2] ?? 0)), feedback: undefined };
+  if (!id || !Number.isSafeInteger(id) || (change && groupAction !== (id < 0))) return;
+  let feedback: string | undefined;
+  if (surface && context !== telegramAccessContext(access, surface))
+    return { ...buildAccessSettingsPage(access, id), feedback: "Policy changed. Review access" };
+  if (change && action !== "back") {
+    const entry = id < 0 ? access.groups?.find(g => g.chatId === id)
+      : access.denyUsers?.find(u => u.userId === id) ?? access.allowUsers?.find(u => u.userId === id);
+    const revision = entry ? telegramAccessRevision(entry) : null;
+    const blocked = access.denyUsers?.some(u => u.userId === id) ?? false;
+    const guard = deps.assertCurrent;
+    let result;
+    const expectedRevision = revision ?? { absentAt: access.userRevision ?? 0 };
+    if (accessStamp(access, id, entry) === change[3] && blocked === (action === "unblock")) {
+      if (groupAction && action !== "off" && !confirmed && access.groups?.some(g => g.enabled && g.chatId !== id)) {
+        const suffix = `:${id}:${change[3]}:${page}`;
+        const policy = action === "open" ? "Everyone except blocked" : "Allowlist only";
+        return { text: `<b>👥 Switch the active group?</b>\n\nThe previous group will stop receiving replies. Enable <code>${id}</code> with <b>${policy}</b>?`,
+          markup: { inline_keyboard: [
+            [{ text: "☑️ Switch group", callback_data: "settings:access:" + (action === "open" ? "yeso" : "yesl") + suffix }],
+            [{ text: "❌ Cancel", callback_data: "settings:access:back" + suffix }],
+          ] }, feedback: undefined };
+      }
+      if (groupAction) result = await deps.setAccessGroupEnabled?.({
+        expectedPolicy: change[3], confirmSwitch: confirmed,
+        chatId: id, label: group?.title, enabled: action !== "off", expectedRevision: revision,
+        members: action === "off" ? undefined : action === "open" ? "all-except-denied" : "allowlist",
+      }, guard);
+      else if (action === "block") result = await deps.blockAccessUser?.({ userId: id, expectedRevision }, guard, context);
+      else if (action === "unblock" && revision !== null) result = await deps.unblockAccessUser?.(id, guard, revision, context);
+      else if (action === "revoke" && revision !== null) result = await deps.revokeAccessUser?.(id, guard, revision, context);
+      else if (action === "groups" || action === "guest" || action === "all")
+        result = await deps.allowAccessUser?.({ userId: id, scope: action, expectedRevision }, guard, context);
+    }
+    guard?.();
+    feedback = !result?.ok ? "Access changed. Review the refreshed card"
+      : result.autoDisabledGroupIds?.length ? "Empty allowlist groups disabled"
+      : action === "off" ? "Group disabled" : action === "revoke" ? "User access revoked"
+      : action === "unblock" ? "User unblocked" : "Access updated";
+  }
+  return { ...buildAccessSettingsPage(deps.getProfileAccess(), id, page, group?.title, !!group, surface), feedback };
+}
 
 export function buildTelegramSettingsMenuReplyMarkup(
   draftPreviewsEnabled: boolean,
@@ -1053,41 +1188,10 @@ export async function handleTelegramSettingsMenuCallbackAction(
       await deps.answerCallbackQuery(callbackQueryId, "Access controls unavailable");
       return true;
     }
-    const page = /^settings:access:page:(\d+)$/u.exec(data);
-    const change = /^settings:access:(on|off|revoke|unblock):(-?\d+):([a-z0-9]+):([a-z0-9]+)$/u.exec(data);
-    let feedback: string | undefined;
-    let index = Number(page?.[1] ?? 0);
-    if (change) {
-      const [, action, rawId, rev, origin] = change;
-      const id = Number(rawId);
-      const revision = Number.parseInt(rev!, 36);
-      index = Number.parseInt(origin!, 36);
-      deps.assertCurrent?.();
-      const access = deps.getProfileAccess();
-      const group = action === "on" || action === "off";
-      const entry = group ? access.groups?.find(g => g.chatId === id)
-        : (action === "revoke" ? access.allowUsers : access.denyUsers)?.find(u => u.userId === id);
-      if (!entry || telegramAccessRevision(entry) !== revision) {
-        feedback = "Access changed. Review the refreshed list";
-      } else if (group && deps.setAccessGroupEnabled) {
-        const enabled = action === "on";
-        const outcome = await deps.setAccessGroupEnabled({ chatId: id, enabled, expectedRevision: revision }, deps.assertCurrent);
-        feedback = outcome.ok ? enabled ? "Group enabled" : "Group disabled" : "Group access changed";
-      } else if (action === "revoke" && deps.revokeAccessUser) {
-        const outcome = await deps.revokeAccessUser(id, deps.assertCurrent, revision);
-        feedback = outcome.ok ? "User access revoked" : "User access changed";
-      } else if (action === "unblock" && deps.unblockAccessUser) {
-        const outcome = await deps.unblockAccessUser(id, deps.assertCurrent, revision);
-        feedback = outcome.ok ? "User unblocked" : "User access changed";
-      } else feedback = "Access controls unavailable";
-    } else if (!page && data !== "settings:open:access") {
-      feedback = "Access menu expired";
-    }
+    const view = await handleAccessPanel(data, deps);
+    if (view) await deps.updateSettingsMessage(view.text, view.markup);
     deps.assertCurrent?.();
-    const view = buildAccessSettingsPage(deps.getProfileAccess(), index);
-    await deps.updateSettingsMessage(view.text, view.markup);
-    deps.assertCurrent?.();
-    await deps.answerCallbackQuery(callbackQueryId, feedback);
+    await deps.answerCallbackQuery(callbackQueryId, view ? view.feedback : "Access menu expired");
     return true;
   }
   if (
@@ -1211,6 +1315,9 @@ export function createTelegramSettingsMenuRuntime<
         setVoiceReplyMode: deps.setVoiceReplyMode,
         setTimeInjectionMode: deps.setTimeInjectionMode,
         setAutomaticThreadCleanupEnabled: deps.setAutomaticThreadCleanupEnabled,
+        setAccessGuestEnabled: deps.setAccessGuestEnabled,
+        allowAccessUser: deps.allowAccessUser,
+        blockAccessUser: deps.blockAccessUser,
         ...(deps.revokeAccessUser
           ? { revokeAccessUser: deps.revokeAccessUser }
           : {}),

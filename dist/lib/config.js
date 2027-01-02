@@ -5,7 +5,8 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, } from "node:fs";
-import { withTelegramFileTransaction } from "./locks.js";
+import { isDeepStrictEqual } from "node:util";
+import { TELEGRAM_TRY_FILE_TRANSACTION, withTelegramFileTransaction } from "./locks.js";
 import { resolveAgentDir, resolveTelegramConfigPath, TELEGRAM_DEFAULT_PROFILE_NAME, } from "./paths.js";
 import { isPiStaleContextError } from "./pi.js";
 import { areTelegramTargetsEqual, parseTelegramGroupTarget, } from "./target.js";
@@ -22,8 +23,9 @@ function sleepConfigReplaceRetry(ms) {
         return;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
-function replaceTelegramConfigFile(tempPath, configPath) {
+function replaceTelegramConfigFile(tempPath, configPath, assertCurrent) {
     for (let attempt = 0; attempt < CONFIG_REPLACE_RETRY_ATTEMPTS; attempt += 1) {
+        assertCurrent?.();
         try {
             renameSync(tempPath, configPath);
             return;
@@ -224,19 +226,44 @@ export function normalizeTelegramProfileAccessConfig(raw) {
             });
         }
     }
+    const groups = [...groupsById.values()];
+    // Ambiguous legacy bindings require an explicit choice, never array-order selection.
+    if (groups.filter(group => group.enabled).length > 1) {
+        for (const group of groups)
+            group.enabled = false;
+    }
+    const guestRevision = normalizeTelegramAccessPositiveInt(raw.guestRevision);
     const tools = Array.isArray(raw.allowedUserTools)
         ? Array.from(new Set(raw.allowedUserTools
             .filter((entry) => typeof entry === "string")
             .map((entry) => entry.trim())
             .filter((entry) => entry.length > 0)))
         : undefined;
+    const userRevision = normalizeTelegramAccessPositiveInt(raw.userRevision);
     const normalized = {
+        ...(userRevision ? { userRevision } : {}),
         ...(allowById.size > 0 ? { allowUsers: [...allowById.values()] } : {}),
         ...(denyById.size > 0 ? { denyUsers: [...denyById.values()] } : {}),
-        ...(groupsById.size > 0 ? { groups: [...groupsById.values()] } : {}),
+        ...(groups.length ? { groups } : {}),
+        ...(raw.guestEnabled !== undefined ? { guestEnabled: raw.guestEnabled === true } : {}),
+        ...(guestRevision ? { guestRevision } : {}),
         ...(tools && tools.length > 0 ? { allowedUserTools: tools } : {}),
     };
     return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+// A shortcut from a shared conversation is valid only for the policy that gave it meaning.
+export function telegramAccessContext(access, surface) {
+    if (surface === "guest")
+        return access.guestEnabled === false ? undefined : "v" + (access.guestRevision ?? 0).toString(36);
+    const active = access.groups?.find(group => group.enabled);
+    return active ? "g" + telegramGroupPolicyStamp(access, active.chatId) : undefined;
+}
+export function telegramGroupPolicyStamp(access, chatId) {
+    const groups = normalizeTelegramProfileAccessConfig(access)?.groups;
+    return createHash("sha256").update(JSON.stringify([
+        groups?.find(group => group.enabled) ?? null,
+        groups?.find(group => group.chatId === chatId) ?? null,
+    ])).digest("hex").slice(0, 16);
 }
 /**
  * Reconciles all opt-in group chat IDs known to one profile across `profiles.<name>.access.groups`
@@ -458,6 +485,10 @@ export function evaluateTelegramSenderAccess(input) {
             return { kind: "allow", role: "owner" };
         return { kind: "deny", silent: false, reason: "private-owner-only" };
     }
+    const access = normalizeTelegramProfileAccessConfig(input.access);
+    if (surface === "guest" && access?.guestEnabled === false) {
+        return { kind: "deny", silent: true, reason: "guest-disabled" };
+    }
     if (allowedUserId === undefined) {
         return {
             kind: "deny",
@@ -468,7 +499,6 @@ export function evaluateTelegramSenderAccess(input) {
     if (userId === allowedUserId) {
         return { kind: "allow", role: "owner" };
     }
-    const access = normalizeTelegramProfileAccessConfig(input.access);
     const isDenied = access?.denyUsers?.some((entry) => entry.userId === userId) === true;
     if (isDenied) {
         return {
@@ -601,16 +631,16 @@ function readTelegramConfigForTransaction(configPath) {
     }
     return parsed;
 }
-function writeTelegramConfigInTransaction(agentDir, configPath, config) {
+function writeTelegramConfigInTransaction(agentDir, configPath, config, assertPublication) {
     mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     const tempConfigPath = `${configPath}.tmp-${process.pid}-${randomUUID()}`;
     writeFileSync(tempConfigPath, `${JSON.stringify(config, null, "\t")}\n`, {
         encoding: "utf8",
         mode: 0o600,
     });
-    chmodSync(tempConfigPath, 0o600);
     try {
-        replaceTelegramConfigFile(tempConfigPath, configPath);
+        chmodSync(tempConfigPath, 0o600);
+        replaceTelegramConfigFile(tempConfigPath, configPath, assertPublication);
         chmodSync(configPath, 0o600);
     }
     finally {
@@ -736,6 +766,8 @@ function storeTelegramEffectiveConfig(baseConfig, nextConfig, profileName) {
 export function createTelegramConfigStore(options = {}) {
     let config = normalizeTelegramDefaultProfileConfig(cloneTelegramConfig(options.initialConfig ?? {})).config;
     let persistedConfig = {};
+    const cursorCutovers = new WeakMap();
+    const pairedOwnerObservations = new WeakMap();
     let mutationVersion = 0;
     let persistQueue = Promise.resolve();
     let activeProfileName, profileGeneration = 0;
@@ -770,7 +802,7 @@ export function createTelegramConfigStore(options = {}) {
         config = nextConfig;
         observeAccess(previous);
     };
-    const withPersistedProfile = (profileName, tokenSha256, observe) => {
+    const withPersistedProfile = (profileName, tokenSha256, observe, mode) => {
         if ((profileName !== TELEGRAM_DEFAULT_PROFILE_NAME &&
             !isValidTelegramProfileName(profileName)) ||
             !/^[a-f0-9]{64}$/u.test(tokenSha256)) {
@@ -792,14 +824,84 @@ export function createTelegramConfigStore(options = {}) {
                 throw new Error("Telegram pairing admission authority is unavailable or changed.");
             }
             return observe(latest, profile);
+        }, mode === "try" ? TELEGRAM_TRY_FILE_TRANSACTION : undefined);
+    };
+    const adoptPairedOwner = (latest, profileName, profile, userId) => {
+        const current = getEffectiveConfig(), previousOwner = persistedConfig.profiles?.[profileName]?.allowedUserId;
+        if ((activeProfileName ?? TELEGRAM_DEFAULT_PROFILE_NAME) !== profileName || current.botToken !== profile.botToken ||
+            (current.allowedUserId !== undefined && current.allowedUserId !== userId) ||
+            (current.allowedUserId === undefined && previousOwner !== undefined))
+            throw new Error("Telegram paired admission lost local profile authority.");
+        // Observation is not a local grant edit.
+        const previous = config;
+        adoptPersistedConfig(latest, true);
+        if (previous !== config)
+            pairedOwnerObservations.set(previous, config);
+    };
+    const publishPairing = (profileName, tokenSha256, userId, withSource, assertPublication, expectedReference) => {
+        if (!Number.isSafeInteger(userId) || userId <= 0)
+            throw new Error("Invalid Telegram pairing user ID.");
+        return withPersistedProfile(profileName, tokenSha256, (latest, profile) => {
+            if (expectedReference !== undefined && profile.botToken !== expectedReference)
+                throw new Error("Telegram pairing profile is unavailable or changed.");
+            let observed = false, open = true;
+            try {
+                withSource(() => {
+                    if (!open)
+                        throw new Error("Telegram pairing publication is no longer available.");
+                    open = false;
+                    if (profile.allowedUserId === undefined) {
+                        profile.allowedUserId = userId;
+                        writeTelegramConfigInTransaction(agentDir, configPath, latest, assertPublication);
+                    }
+                    observed = true;
+                });
+            }
+            finally {
+                open = false;
+            }
+            if (!observed)
+                throw new Error("Telegram pairing publication did not execute.");
+            return latest;
         });
+    };
+    const authorizeCurrentChannelDelivery = (input) => {
+        try {
+            if (!Number.isSafeInteger(input.operatorUserId) || input.operatorUserId <= 0)
+                return false;
+            const requested = normalizeTelegramChannelTarget(input.requestedChannel);
+            if (requested === undefined)
+                return false;
+            if (input.confirmedChannelId !== undefined &&
+                normalizeTelegramChannelTarget(input.confirmedChannelId) === undefined)
+                return false;
+            const profilesLoaded = Object.keys(config.profiles ?? {}).length > 0;
+            if (activeProfileName !== undefined
+                ? activeProfileName !== input.profileName
+                : profilesLoaded && input.profileName !== TELEGRAM_DEFAULT_PROFILE_NAME)
+                return false;
+            return withPersistedProfile(input.profileName, input.tokenSha256, (latest, profile) => {
+                if (profile.allowedUserId !== input.operatorUserId)
+                    return false;
+                const delivery = normalizeTelegramProfileDeliveryConfig(profile.delivery ?? (input.profileName === TELEGRAM_DEFAULT_PROFILE_NAME ? latest.delivery : undefined));
+                const channels = delivery?.channels ?? [];
+                return channels.some(entry => areTelegramChannelTargetsEqual(entry, requested)) ||
+                    (input.confirmedChannelId !== undefined &&
+                        channels.some(entry => typeof entry === "number" && entry === input.confirmedChannelId));
+            });
+        }
+        catch {
+            return false;
+        }
     };
     return {
         get: getEffectiveConfig,
         getStoredConfig: () => config,
-        captureConnectionScope(expectedProfile) {
-            const originalConfig = config, profile = activeProfileName, generation = profileGeneration;
-            const token = resolveTelegramBotToken(applyTelegramProfile(originalConfig, profile).botToken, env);
+        captureConnectionScope(expectedProfile, options) {
+            let captured = config;
+            const profile = activeProfileName, generation = profileGeneration, allowCursorCutover = options?.allowCursorCutover;
+            const allowPairedOwnerObservation = options?.allowPairedOwnerObservation;
+            const token = resolveTelegramBotToken(applyTelegramProfile(captured, profile).botToken, env);
             let lost = !token || expectedProfile !== undefined && (profile ?? TELEGRAM_DEFAULT_PROFILE_NAME) !== expectedProfile, checking = false;
             const current = () => {
                 if (lost || checking) {
@@ -809,7 +911,11 @@ export function createTelegramConfigStore(options = {}) {
                 checking = true;
                 try {
                     const observed = resolveTelegramBotToken(applyTelegramProfile(config, activeProfileName).botToken, env);
-                    if (config !== originalConfig || activeProfileName !== profile || profileGeneration !== generation || observed !== token)
+                    if (allowCursorCutover && cursorCutovers.get(captured) === config)
+                        captured = config;
+                    if (allowPairedOwnerObservation && pairedOwnerObservations.get(captured) === config)
+                        captured = config;
+                    if (config !== captured || activeProfileName !== profile || profileGeneration !== generation || observed !== token)
                         lost = true;
                 }
                 catch {
@@ -879,15 +985,24 @@ export function createTelegramConfigStore(options = {}) {
             });
             return {
                 withCursor: publish => withCursor(() => publish()),
-                remove(confirm) {
+                remove(confirm, guard = remove => remove()) {
                     const cleanup = persistQueue.then(() => {
                         const merged = withCursor((latest, selected) => {
-                            confirm();
-                            delete selected.lastUpdateId;
-                            writeTelegramConfigInTransaction(agentDir, configPath, latest);
+                            guard(() => {
+                                confirm();
+                                delete selected.lastUpdateId;
+                                writeTelegramConfigInTransaction(agentDir, configPath, latest);
+                            });
                             return latest;
                         });
+                        const previous = config;
+                        const selected = { ...previous.profiles?.[profile] };
+                        delete selected.lastUpdateId;
+                        const expectedConfig = { ...previous, profiles: { ...previous.profiles, [profile]: selected } };
                         adoptPersistedConfig(merged, true);
+                        // A host startup may keep its scope only across this exact, cursor-only local transition.
+                        if (isDeepStrictEqual(config, expectedConfig))
+                            cursorCutovers.set(previous, config);
                     });
                     persistQueue = cleanup.catch(() => undefined);
                     return cleanup;
@@ -905,7 +1020,22 @@ export function createTelegramConfigStore(options = {}) {
             nextConfig.allowedUserId = userId;
             setEffectiveConfig(nextConfig);
         },
-        withPairingAdmission: (profileName, tokenSha256, publish) => withPersistedProfile(profileName, tokenSha256, (_latest, profile) => publish(profile.allowedUserId === undefined)),
+        publishPairing: (profileName, tokenSha256, userId, withSource, assertPublication) => publishPairing(profileName, tokenSha256, userId, withSource, assertPublication).profiles?.[profileName]?.allowedUserId === userId,
+        withPairingAdmission: (profileName, tokenSha256, publish, mode) => withPersistedProfile(profileName, tokenSha256, (_latest, profile) => publish(profile.allowedUserId === undefined, profile.allowedUserId, profile.access), mode),
+        observePairedOwner(profileName, tokenSha256, assertCurrent) {
+            assertCurrent();
+            return withPersistedProfile(profileName, tokenSha256, (latest, profile) => {
+                assertCurrent();
+                if (profile.allowedUserId === undefined) {
+                    if (getEffectiveConfig().allowedUserId !== undefined)
+                        throw new Error("Telegram persisted pairing was revoked.");
+                    return undefined;
+                }
+                adoptPairedOwner(latest, profileName, profile, profile.allowedUserId);
+                assertCurrent();
+                return profile.allowedUserId;
+            });
+        },
         withPairedUserAdmission: (profileName, tokenSha256, userId, publish, assertExecutionCurrent) => {
             if (!Number.isSafeInteger(userId) || userId <= 0)
                 return { admitted: false };
@@ -914,59 +1044,40 @@ export function createTelegramConfigStore(options = {}) {
                 if (profile.allowedUserId !== userId)
                     return { admitted: false };
                 assertExecutionCurrent?.();
-                const current = getEffectiveConfig();
-                const previousOwner = persistedConfig.profiles?.[profileName]?.allowedUserId;
-                if ((activeProfileName ?? TELEGRAM_DEFAULT_PROFILE_NAME) !==
-                    profileName ||
-                    current.botToken !== profile.botToken ||
-                    (current.allowedUserId !== undefined &&
-                        current.allowedUserId !== userId) ||
-                    (current.allowedUserId === undefined && previousOwner !== undefined)) {
-                    throw new Error("Telegram paired admission lost local profile authority.");
-                }
-                // Observation is not a local edit; queued persistence still adopts its own fresh disk result.
-                adoptPersistedConfig(latest, true);
+                adoptPairedOwner(latest, profileName, profile, userId);
                 return { admitted: true, value: publish() };
             });
         },
+        authorizeCurrentGroupDelivery(name, digest, operator, kind, target) {
+            try {
+                return withPersistedProfile(name, digest, (latest, selected) => selected.allowedUserId === operator && isTelegramGroupDeliveryAllowed(latest, kind, name, target));
+            }
+            catch {
+                return false;
+            }
+        },
+        authorizeCurrentChannelDelivery,
         persistAllowedUserId: (userId, assertExecutionCurrent, commitIfOwned) => {
             const profileName = activeProfileName;
             const profileKey = profileName ?? TELEGRAM_DEFAULT_PROFILE_NAME;
-            const botToken = getEffectiveConfig().botToken;
+            const generation = profileGeneration, botToken = getEffectiveConfig().botToken;
+            const resolved = resolveTelegramBotToken(botToken, env);
             const previousOwner = getEffectiveConfig().allowedUserId;
             const assertCurrent = () => {
                 assertExecutionCurrent?.();
-                if (activeProfileName !== profileName ||
-                    getEffectiveConfig().botToken !== botToken ||
+                if (profileGeneration !== generation || activeProfileName !== profileName ||
+                    getEffectiveConfig().botToken !== botToken || resolveTelegramBotToken(botToken, env) !== resolved ||
                     getEffectiveConfig().allowedUserId !== previousOwner) {
                     throw new Error("Telegram pairing lost its originating profile authority.");
                 }
             };
             const pairing = persistQueue.then(() => {
                 assertCurrent();
-                if (!Number.isSafeInteger(userId) || userId <= 0)
-                    throw new Error("Invalid Telegram pairing user ID.");
+                if (!resolved)
+                    throw new Error("Telegram pairing profile is unavailable or changed.");
                 let merged;
                 const publish = () => {
-                    merged = withTelegramFileTransaction(`${configPath}.transaction`, () => {
-                        const latest = readTelegramConfigForTransaction(configPath) ?? {};
-                        const profile = latest.profiles?.[profileKey];
-                        if (!botToken || profile?.botToken !== botToken) {
-                            throw new Error("Telegram pairing profile is unavailable or changed.");
-                        }
-                        assertCurrent();
-                        if (profile.allowedUserId !== undefined)
-                            return latest;
-                        const next = {
-                            ...latest,
-                            profiles: {
-                                ...latest.profiles,
-                                [profileKey]: { ...profile, allowedUserId: userId },
-                            },
-                        };
-                        writeTelegramConfigInTransaction(agentDir, configPath, next);
-                        return next;
-                    });
+                    merged = publishPairing(profileKey, createHash("sha256").update(resolved).digest("hex"), userId, commit => { assertCurrent(); commit(); }, assertCurrent, botToken);
                 };
                 if (commitIfOwned) {
                     if (!commitIfOwned(publish))
@@ -1305,8 +1416,24 @@ function createTelegramAutomaticThreadCleanupSetter(configStore) {
     };
 }
 function createTelegramProfileAccessControls(configStore) {
-    const getProfileAccess = () => normalizeTelegramProfileAccessConfig(configStore.get().access) ?? {};
-    const runAccessMutation = async (transform, assertCurrent) => {
+    const getProfileAccess = (fresh = false) => {
+        const current = configStore.get();
+        // Another registered Pi may have changed the profile through its own private Settings.
+        if (!fresh || !configStore.withPairingAdmission || !current.allowedUserId)
+            return normalizeTelegramProfileAccessConfig(current.access) ?? {};
+        const token = configStore.getBotToken?.();
+        if (!token)
+            throw new Error("Telegram access profile unavailable.");
+        return configStore.withPairingAdmission(configStore.getActiveProfileName?.() ?? TELEGRAM_DEFAULT_PROFILE_NAME, createHash("sha256").update(token).digest("hex"), (_, owner, access) => {
+            if (owner !== current.allowedUserId)
+                throw new Error("Telegram access owner changed.");
+            return normalizeTelegramProfileAccessConfig(access) ?? {};
+        });
+    };
+    const runAccessMutation = async (apply, assertCurrent, context) => {
+        const transform = (current, owner) => context !== undefined && context !== telegramAccessContext(current, context.startsWith("g") ? "group" : "guest")
+            ? { next: current, result: { ok: false, reason: "stale" } }
+            : apply(current, owner);
         const effective = configStore.get();
         const ownerUserId = effective.allowedUserId;
         if (ownerUserId === undefined) {
@@ -1314,7 +1441,7 @@ function createTelegramProfileAccessControls(configStore) {
         }
         if (configStore.mutateProfileAccess) {
             return configStore.mutateProfileAccess((current, profile) => {
-                if (profile.allowedUserId === undefined) {
+                if (profile.allowedUserId !== ownerUserId) {
                     return {
                         next: current,
                         result: { ok: false, reason: "unpaired" },
@@ -1326,7 +1453,7 @@ function createTelegramProfileAccessControls(configStore) {
         await loadLatestTelegramConfig(configStore);
         assertCurrent?.();
         const latest = configStore.get();
-        if (latest.allowedUserId === undefined) {
+        if (latest.allowedUserId !== ownerUserId) {
             return { ok: false, reason: "unpaired" };
         }
         const current = normalizeTelegramProfileAccessConfig(latest.access) ?? {};
@@ -1343,12 +1470,15 @@ function createTelegramProfileAccessControls(configStore) {
     const hasGroupEligibleAllowUsers = (allowUsers) => allowUsers.some((entry) => entry.scope === undefined ||
         entry.scope === "all" ||
         entry.scope === "groups");
-    const nextAccessRevision = (entry) => {
-        const next = Math.max(Date.now(), entry ? telegramAccessRevision(entry) + 1 : 1);
+    const nextAccessRevision = (entry, floor = 0) => {
+        const next = Math.max(Date.now(), floor + 1, entry ? telegramAccessRevision(entry) + 1 : 1);
         if (!Number.isSafeInteger(next))
             throw new Error("Telegram access revision exhausted.");
         return next;
     };
+    const staleUserCard = (expected, current, entry, denied = false) => expected !== undefined && (denied || (typeof expected === "number"
+        ? !entry || telegramAccessRevision(entry) !== expected
+        : !!entry || expected.absentAt !== (current.userRevision ?? 0)));
     const refreshUserRevision = (previous, entry) => {
         if (!previous)
             return;
@@ -1373,24 +1503,28 @@ function createTelegramProfileAccessControls(configStore) {
     };
     return {
         getProfileAccess,
-        allowAccessUser: (input, assertCurrent) => runAccessMutation((current, ownerUserId) => {
+        allowAccessUser: (input, assertCurrent, context) => runAccessMutation((current, ownerUserId) => {
             if (!Number.isSafeInteger(input.userId) || input.userId <= 0) {
                 return { next: current, result: { ok: false, reason: "invalid-id" } };
             }
             if (input.userId === ownerUserId) {
                 return { next: current, result: { ok: false, reason: "is-owner" } };
             }
-            if (current.denyUsers?.some((entry) => entry.userId === input.userId)) {
+            const denied = current.denyUsers?.some((entry) => entry.userId === input.userId);
+            const existing = current.allowUsers?.find((entry) => entry.userId === input.userId);
+            if (staleUserCard(input.expectedRevision, current, existing, denied)) {
+                return { next: current, result: { ok: false, reason: "stale" } };
+            }
+            if (denied) {
                 return { next: current, result: { ok: false, reason: "user-blocked" } };
             }
             const label = normalizeTelegramAccessLabel(input.label);
-            const existing = current.allowUsers?.find((entry) => entry.userId === input.userId);
             const scope = input.scope === "all" ? undefined : input.scope ?? existing?.scope;
             const entry = {
                 userId: input.userId,
                 ...(label ?? existing?.label ? { label: label ?? existing?.label } : {}),
                 ...(scope ? { scope } : {}),
-                addedAtMs: existing?.addedAtMs ?? Date.now(),
+                addedAtMs: existing?.addedAtMs ?? nextAccessRevision(undefined, current.userRevision),
             };
             refreshUserRevision(existing, entry);
             let changed = !configValuesEqual(existing, entry);
@@ -1404,7 +1538,8 @@ function createTelegramProfileAccessControls(configStore) {
             if (autoGroup &&
                 scope !== "guest" &&
                 Number.isSafeInteger(autoGroup.chatId) &&
-                autoGroup.chatId < 0) {
+                autoGroup.chatId < 0 &&
+                !groups?.some(group => group.enabled && group.chatId !== autoGroup.chatId)) {
                 const existingGroup = (groups ?? []).find((group) => group.chatId === autoGroup.chatId);
                 if (!existingGroup?.enabled) {
                     const groupLabel = normalizeTelegramAccessLabel(autoGroup.label);
@@ -1444,8 +1579,8 @@ function createTelegramProfileAccessControls(configStore) {
                     ...(groupAutoEnabled ? { groupAutoEnabled: true } : {}),
                 },
             };
-        }, assertCurrent),
-        revokeAccessUser: (userId, assertCurrent, expectedRevision) => runAccessMutation((current, ownerUserId) => {
+        }, assertCurrent, context),
+        revokeAccessUser: (userId, assertCurrent, expectedRevision, context) => runAccessMutation((current, ownerUserId) => {
             if (!Number.isSafeInteger(userId) || userId <= 0) {
                 return { next: current, result: { ok: false, reason: "invalid-id" } };
             }
@@ -1463,6 +1598,7 @@ function createTelegramProfileAccessControls(configStore) {
             const { groups, autoDisabledGroupIds } = autoDisableEmptyAllowlistGroups(current.groups, allowUsers);
             const next = {
                 ...current,
+                userRevision: nextAccessRevision(existing, current.userRevision),
                 allowUsers,
                 ...(groups ? { groups } : {}),
             };
@@ -1477,8 +1613,8 @@ function createTelegramProfileAccessControls(configStore) {
                     ...(autoDisabledGroupIds.length > 0 ? { autoDisabledGroupIds } : {}),
                 },
             };
-        }, assertCurrent),
-        blockAccessUser: (input, assertCurrent) => runAccessMutation((current, ownerUserId) => {
+        }, assertCurrent, context),
+        blockAccessUser: (input, assertCurrent, context) => runAccessMutation((current, ownerUserId) => {
             if (!Number.isSafeInteger(input.userId) || input.userId <= 0) {
                 return { next: current, result: { ok: false, reason: "invalid-id" } };
             }
@@ -1488,12 +1624,15 @@ function createTelegramProfileAccessControls(configStore) {
             const label = normalizeTelegramAccessLabel(input.label);
             const existingDeny = current.denyUsers?.find((entry) => entry.userId === input.userId);
             const existingAllow = current.allowUsers?.find((entry) => entry.userId === input.userId);
+            if (staleUserCard(input.expectedRevision, current, existingAllow, !!existingDeny)) {
+                return { next: current, result: { ok: false, reason: "stale" } };
+            }
             const entry = {
                 userId: input.userId,
                 ...(label ?? existingDeny?.label ?? existingAllow?.label
                     ? { label: label ?? existingDeny?.label ?? existingAllow?.label }
                     : {}),
-                addedAtMs: existingDeny?.addedAtMs ?? Date.now(),
+                addedAtMs: existingDeny?.addedAtMs ?? nextAccessRevision(existingAllow, current.userRevision),
             };
             refreshUserRevision(existingDeny, entry);
             const allowUsers = (current.allowUsers ?? []).filter((item) => item.userId !== input.userId);
@@ -1522,8 +1661,8 @@ function createTelegramProfileAccessControls(configStore) {
                     ...(autoDisabledGroupIds.length > 0 ? { autoDisabledGroupIds } : {}),
                 },
             };
-        }, assertCurrent),
-        unblockAccessUser: (userId, assertCurrent, expectedRevision) => runAccessMutation((current, ownerUserId) => {
+        }, assertCurrent, context),
+        unblockAccessUser: (userId, assertCurrent, expectedRevision, context) => runAccessMutation((current, ownerUserId) => {
             if (!Number.isSafeInteger(userId) || userId <= 0) {
                 return { next: current, result: { ok: false, reason: "invalid-id" } };
             }
@@ -1538,21 +1677,40 @@ function createTelegramProfileAccessControls(configStore) {
                 return { next: current, result: { ok: false, reason: "stale" } };
             }
             const denyUsers = (current.denyUsers ?? []).filter((entry) => entry.userId !== userId);
-            const next = { ...current, denyUsers };
+            const next = { ...current, denyUsers, userRevision: nextAccessRevision(existing, current.userRevision) };
             const normalized = normalizeTelegramProfileAccessConfig(next) ?? {};
             return {
                 next: normalized,
                 result: { ok: true, changed: true, access: normalized, value: existing },
             };
+        }, assertCurrent, context),
+        setAccessGuestEnabled: (input, assertCurrent) => runAccessMutation((current) => {
+            const revision = current.guestRevision ?? 0;
+            if (input.expectedRevision !== revision) {
+                return { next: current, result: { ok: false, reason: "stale" } };
+            }
+            const changed = (current.guestEnabled ?? true) !== input.enabled;
+            const next = changed
+                ? { ...current, guestEnabled: input.enabled, guestRevision: nextAccessRevision(undefined, revision) }
+                : current;
+            return { next, result: { ok: true, changed, access: next } };
         }, assertCurrent),
         setAccessGroupEnabled: (input, assertCurrent) => runAccessMutation((current) => {
             if (!Number.isSafeInteger(input.chatId) || input.chatId >= 0) {
                 return { next: current, result: { ok: false, reason: "invalid-id" } };
             }
             const existing = current.groups?.find((entry) => entry.chatId === input.chatId);
-            if (input.expectedRevision !== undefined &&
-                (!existing || (existing.updatedAtMs ?? 0) !== input.expectedRevision)) {
+            if (input.expectedRevision !== undefined && input.expectedRevision !== (existing ? telegramAccessRevision(existing) : null)) {
                 return { next: current, result: { ok: false, reason: "stale" } };
+            }
+            if (input.expectedPolicy !== undefined && input.expectedPolicy !== telegramGroupPolicyStamp(current, input.chatId)) {
+                return { next: current, result: { ok: false, reason: "stale" } };
+            }
+            const previous = input.enabled
+                ? current.groups?.find(group => group.enabled && group.chatId !== input.chatId)
+                : undefined;
+            if (previous && (input.confirmSwitch !== true || input.expectedPolicy === undefined)) {
+                return { next: current, result: { ok: false, reason: "switch-required" } };
             }
             const label = normalizeTelegramAccessLabel(input.label);
             const members = input.members ?? existing?.members;
@@ -1571,7 +1729,7 @@ function createTelegramProfileAccessControls(configStore) {
             if (!changed)
                 return { next: current, result: { ok: true, changed, access: current, value: existing } };
             const groups = [
-                ...(current.groups ?? []).filter((item) => item.chatId !== input.chatId),
+                ...(current.groups ?? []).filter(item => item.chatId !== input.chatId).map(item => item === previous ? { ...item, enabled: false, updatedAtMs: nextAccessRevision(item) } : item),
                 entry,
             ];
             const next = { ...current, groups };

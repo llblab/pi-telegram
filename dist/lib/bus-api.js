@@ -437,7 +437,19 @@ export function createTelegramBusAwareApiRuntime(deps) {
         const original = options?.assertLocalAuthority ?? options?.assertAuthority;
         return { assertLocalAuthority() { publisher(); original?.(); publisher(); } };
     };
-    const callFollowerUi = async (method, body, options, assertPublisher) => {
+    const callShared = async (method, body, guard) => {
+        const registration = deps.captureFollowerApiRegistration?.();
+        if (!registration)
+            throw new TelegramApiAuthorityError(false);
+        const assertAuthority = () => { registration(); guard?.(); registration(); };
+        assertTelegramApiCallAuthority(assertAuthority, false);
+        const result = await deps.callFollowerApi("call", [method, body, { maxAttempts: 1, retrySafety: "non-idempotent" }], { assertAuthority });
+        assertTelegramApiCallAuthority(assertAuthority, true);
+        return result;
+    };
+    const callFollowerUi = async (method, body, options, assertPublisher, source) => {
+        if (typeof body.chat_id === "number" && body.chat_id < 0 && deps.captureFollowerApiRegistration)
+            return callShared(method, source !== undefined && !body.reply_parameters ? { ...body, pi_telegram_group_source_id: source } : body, () => { assertPublisher?.(); options?.assertLocalAuthority?.(); options?.assertAuthority?.(); });
         if (options?.assertAuthority)
             throw new TelegramApiAuthorityError(false);
         const captured = options?.assertLocalAuthority;
@@ -518,7 +530,7 @@ export function createTelegramBusAwareApiRuntime(deps) {
                 if (direct)
                     return deps.directRuntime.call(method, body, options);
                 // A process-local authority callback cannot cross IPC as an enforceable grant.
-                if (options?.assertAuthority || options?.withRequestIssuance)
+                if (options?.assertAuthority || options?.withRequestIssuance || options?.issueWorkspaceProvision || options?.issueTemporaryRouting || options?.issueRoutingAnswer || options?.initialRoutingChooser !== undefined)
                     return Promise.reject(new TelegramApiAuthorityError(false));
                 if (assertPublisher)
                     return deps.callFollowerApi("call", [method, body, { ...options, maxAttempts: 1, retrySafety: "non-idempotent" }], { assertAuthority: assertPublisher });
@@ -528,7 +540,7 @@ export function createTelegramBusAwareApiRuntime(deps) {
         callMultipart(method, fields, fileField, filePath, fileName, options) {
             if (deps.ownsDirect())
                 return deps.directRuntime.callMultipart(method, fields, fileField, filePath, fileName, options);
-            if (options?.assertAuthority || options?.withRequestIssuance)
+            if (options?.assertAuthority || options?.withRequestIssuance || options?.issueWorkspaceProvision || options?.issueTemporaryRouting || options?.issueRoutingAnswer || options?.initialRoutingChooser !== undefined)
                 return Promise.reject(new TelegramApiAuthorityError(false));
             return deps.callFollowerApi("callMultipart", [
                 method,
@@ -573,8 +585,10 @@ export function createTelegramBusAwareApiRuntime(deps) {
                 return deps.directRuntime.setMyCommands(commands, options);
             if (options?.assertAuthority)
                 return Promise.reject(new TelegramApiAuthorityError(false));
+            const target = deps.getFollowerTarget?.();
+            const scope = target && target.threadId === undefined ? { type: "chat", chat_id: target.chatId } : undefined;
             return deps
-                .callFollowerApi("call", ["setMyCommands", { commands }])
+                .callFollowerApi("call", ["setMyCommands", { commands, ...(scope ? { scope } : {}) }])
                 .then(asBoolean);
         },
         sendChatAction(chatId, action, options) {
@@ -615,21 +629,21 @@ export function createTelegramBusAwareApiRuntime(deps) {
         },
         sendMessage(body, options) {
             const captured = captureTelegramUiAuthorityOptions(options);
+            const source = options?.groupReplySourceId;
             return withPublication("sendMessage", body, (body, assertPublisher, direct) => direct
                 ? deps.directRuntime.sendMessage(stripTelegramBusApiMetadata(body), directUiOptions(captured, assertPublisher))
-                : callFollowerUi("sendMessage", markFollowerCrossTargetDelivery(body, deps.getDefaultTarget?.()), captured, assertPublisher).then(asSentMessage));
+                : callFollowerUi("sendMessage", markFollowerCrossTargetDelivery(body, deps.getDefaultTarget?.()), captured, assertPublisher, source).then(asSentMessage));
         },
         sendRichMessage(body, options) {
             const captured = captureTelegramUiAuthorityOptions(options);
+            const source = options?.groupReplySourceId;
             return withPublication("sendRichMessage", body, (body, assertPublisher, direct) => {
                 if (direct) {
                     const scoped = directUiOptions(captured, assertPublisher);
                     const native = assertPublisher ? { assertAuthority: scoped.assertLocalAuthority, maxAttempts: 1, retrySafety: "non-idempotent" } : options;
                     return deps.directRuntime.sendRichMessage(stripTelegramBusApiMetadata(body), native);
                 }
-                if (options?.assertAuthority)
-                    return Promise.reject(new TelegramApiAuthorityError(false));
-                return callFollowerUi("sendRichMessage", markFollowerCrossTargetDelivery(body, deps.getDefaultTarget?.()), undefined, assertPublisher).then(asSentMessage);
+                return callFollowerUi("sendRichMessage", markFollowerCrossTargetDelivery(body, deps.getDefaultTarget?.()), captured, assertPublisher, source).then(asSentMessage);
             });
         },
         sendRichMessageDraft(body) {
@@ -694,22 +708,36 @@ export function createTelegramBusAwareApiRuntime(deps) {
                 await deps.directRuntime.answerGuestQuery(guestQueryId, text, options);
                 return;
             }
-            await deps.callFollowerApi("call", [
-                "answerGuestQuery",
-                buildTelegramAnswerGuestQueryBody(guestQueryId, text, options),
-            ]);
+            const body = buildTelegramAnswerGuestQueryBody(guestQueryId, text, options);
+            if (deps.captureFollowerApiRegistration)
+                await callShared("answerGuestQuery", body);
+            else
+                await deps.callFollowerApi("call", ["answerGuestQuery", body]);
         },
         answerGuestQueryForInlineMessage(guestQueryId, text, options) {
-            // Guest answers can only be edited while this instance owns direct
-            // transport; follower forwarding cannot preserve the inline message id.
-            return deps.ownsDirect()
-                ? deps.directRuntime.answerGuestQueryForInlineMessage(guestQueryId, text, options)
-                : rejectTelegramDirectOwnership("answerGuestQueryForInlineMessage");
+            if (deps.ownsDirect())
+                return deps.directRuntime.answerGuestQueryForInlineMessage(guestQueryId, text, options);
+            if (!deps.captureFollowerApiRegistration)
+                return rejectTelegramDirectOwnership("answerGuestQueryForInlineMessage");
+            return callShared("answerGuestQuery", buildTelegramAnswerGuestQueryBody(guestQueryId, text, options))
+                .then(result => result?.inline_message_id);
         },
-        editGuestInlineMessage(inlineMessageId, content, options) {
-            return deps.ownsDirect()
-                ? deps.directRuntime.editGuestInlineMessage(inlineMessageId, content, options)
-                : rejectTelegramDirectOwnership("editGuestInlineMessage");
+        async editGuestInlineMessage(inlineMessageId, content, options) {
+            if (deps.ownsDirect())
+                return deps.directRuntime.editGuestInlineMessage(inlineMessageId, content, options);
+            if (!deps.captureFollowerApiRegistration)
+                return rejectTelegramDirectOwnership("editGuestInlineMessage");
+            const body = { inline_message_id: inlineMessageId };
+            if (content.media) {
+                const ack = await callShared("editMessageMedia", { ...body, media: content.media }, options?.assertAuthority);
+                if (ack !== true)
+                    throw new TelegramApiCommitUnknownError("editMessageMedia", new Error("Missing inline edit acknowledgement."));
+            }
+            else
+                await callShared("editMessageText", { ...body,
+                    ...(content.richMessage ? { rich_message: content.richMessage } : { text: content.text }),
+                    ...(content.parseMode ? { parse_mode: content.parseMode } : {}),
+                }, options?.assertAuthority);
         },
         async deleteMessage(chatId, messageId, options) {
             const assertAuthority = options?.assertAuthority;
@@ -721,6 +749,10 @@ export function createTelegramBusAwareApiRuntime(deps) {
                     await deps.directRuntime.deleteMessage(chatId, messageId);
             }
             else {
+                if (chatId < 0 && deps.captureFollowerApiRegistration) {
+                    await callShared("deleteMessage", { chat_id: chatId, message_id: messageId }, assertAuthority);
+                    return;
+                }
                 const args = ["deleteMessage", { chat_id: chatId, message_id: messageId }];
                 if (assertAuthority)
                     await deps.callFollowerApi("call", args, { assertAuthority });

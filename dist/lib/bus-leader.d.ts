@@ -4,7 +4,7 @@
  * Owns leader-only runtime orchestration: follower registration envelopes, follower API proxying,
  * leader activation hot-switching, local bus server startup, and stale follower pruning.
  */
-import { type TelegramBusEnvelope, type TelegramBusLeaderQueueHandoffOffer, type TelegramBusFollowerRegistry, type TelegramBusFollowerView, type TelegramBusInstanceRegistration, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDelivery, type TelegramBusSocketPathSource } from "./bus.ts";
+import { type TelegramBusChannelTarget, type TelegramBusChannelOperation, type TelegramBusObservedChannel, type TelegramBusEnvelope, type TelegramBusLeaderQueueHandoffOffer, type TelegramBusFollowerRegistry, type TelegramBusFollowerView, type TelegramBusInstanceRegistration, type TelegramBusProtocolIdentity, type TelegramBusSelectedMenuDelivery, type TelegramBusSocketPathSource } from "./bus.ts";
 import type { TelegramThreadDisplayMode } from "./config.ts";
 import type { TelegramAttachmentSource } from "./media.ts";
 import * as Sync from "./sync.ts";
@@ -27,7 +27,6 @@ export interface TelegramBusLeaderRuntime<TContext> {
     renameLeaderThread?: (threadName: string, expectedTarget?: Threads.TelegramTopicTargetRecord["target"], assertRecipientAuthority?: () => void) => Promise<Threads.TelegramTopicTargetRecord>;
     startPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void>;
     stopPolling: () => Promise<void>;
-    routeQueueHandoff: (input: TelegramBusLeaderQueueHandoffOffer, assertDonor?: () => void) => Promise<TelegramBusEnvelope>;
 }
 export interface TelegramBusFollowerLifecycleAnnouncement {
     target: TelegramTarget & {
@@ -76,10 +75,11 @@ export interface TelegramBusLeaderTargetProvisionerDeps<TContext> extends Pick<T
 }
 type ScheduleFollowerReconciliation = (assertPublished?: () => void) => void;
 interface FollowerProvisionAuthority {
+    assertIssuable?: () => void;
     assertPending: () => void;
     afterPublication: (schedule: ScheduleFollowerReconciliation) => void;
 }
-export interface TelegramBusFollowerTargetProvisionerDeps {
+export interface TelegramBusFollowerTargetProvisionerDeps extends Pick<Threads.TelegramTopicTargetProvisionerDeps, "issueWorkspaceProvision"> {
     getAllowedUserId: () => number | undefined;
     getLiveFollowers?: () => readonly TelegramBusFollowerView[];
     isFollowerProcessAlive?: (pid: number) => boolean;
@@ -113,11 +113,11 @@ export interface TelegramBusLeaderApiProxyDeps {
     downloadFile: (fileId: string, suggestedName: string, source?: TelegramAttachmentSource) => Promise<unknown>;
     recoverStaleTargetError?: (apiBody: unknown, error: unknown) => Promise<unknown> | unknown;
 }
-export interface TelegramBusLeaderRuntimeAssemblyDeps<TContext> {
+export interface TelegramBusLeaderRuntimeAssemblyDeps<TContext> extends Pick<Threads.TelegramTopicTargetProvisionerDeps, "issueWorkspaceProvision"> {
     getThreadDisplayMode?: () => TelegramThreadDisplayMode;
     persistThreadDisplayMode?: (mode: TelegramThreadDisplayMode, isCurrent: () => boolean) => Promise<void>;
     onThreadDisplayChanged?: () => void;
-    runtime: Omit<TelegramBusLeaderRuntimeDeps<TContext>, "callApi" | "onFollowerDisconnected" | "onFollowerConfirmedDead" | "onFollowerConfirmedDeadPreserved" | "getTelegramProfile" | "getAllowedUserId" | "provisionFollowerTarget" | "commitFollowerRegistration" | "provisionLeaderTarget" | "recordRuntimeEvent">;
+    runtime: Omit<TelegramBusLeaderRuntimeDeps<TContext>, "leaderInstanceId" | "callApi" | "onFollowerDisconnected" | "onFollowerConfirmedDead" | "onFollowerConfirmedDeadPreserved" | "getTelegramProfile" | "getAllowedUserId" | "provisionFollowerTarget" | "commitFollowerRegistration" | "provisionLeaderTarget" | "recordRuntimeEvent">;
     getAllowedUserId: () => number | undefined;
     instanceId: string;
     getCwd?: (ctx: TContext) => string | undefined;
@@ -144,6 +144,14 @@ export interface TelegramBusLeaderRuntimeAssemblyDeps<TContext> {
     getWorkspaceAdmission?: () => Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission"> | undefined;
     runWorkspaceOperation?: TelegramBusWorkspaceAdmissionRunner;
     workspaceRotation?: TelegramWorkspaceSlotRotationPorts;
+    /** Shared Worker hosts all clients and supplies its own target provisioning ports. */
+    followerRegistrationPorts?: Pick<TelegramBusLeaderEnvelopeHandlerDeps, "provisionFollowerTarget" | "commitFollowerRegistration" | "runWorkspaceAdmission">;
+    /** Worker launch already owns transport polling and does not provision a separate leader session. */
+    provisionLeaderTarget?: TelegramBusLeaderRuntimeDeps<TContext>["provisionLeaderTarget"];
+    /** Shared transport mode observation, independent from a Pi-local leader bot-state projection. */
+    getThreadCapability?: () => boolean | undefined;
+    /** Checks transport authorization before default follower registration can provision or publish. */
+    assertFollowerRegistration?: () => void;
 }
 export type TelegramBusFollowerSessionReplacementOperation = (follower: TelegramBusFollowerView, intent: Threads.TelegramSessionReplacementIntent, isCurrent: () => boolean) => Promise<boolean>;
 export declare function createTelegramBusFollowerSessionReplacementAuthority(deps: {
@@ -151,8 +159,13 @@ export declare function createTelegramBusFollowerSessionReplacementAuthority(dep
     getTelegramProfile?: () => string | undefined;
     getNowMs?: () => number;
     ttlMs?: number;
+    getClassicHost?: () => {
+        instanceId: string;
+        chatId: number | undefined;
+    } | undefined;
 }): {
     publish: TelegramBusFollowerSessionReplacementOperation;
+    cancel: TelegramBusFollowerSessionReplacementOperation;
     settle: TelegramBusFollowerSessionReplacementOperation;
 };
 export interface TelegramBusFollowerConnectionRevocationRegistration {
@@ -263,6 +276,7 @@ export interface TelegramBusLeaderRuntimeDeps<TContext> extends Omit<TelegramBus
     commitEndpointPublication?: (commit: () => void) => boolean | Promise<boolean>;
     /** Worker epoch and readiness gate, also applied to previously recorded replies. */
     canServe?: () => boolean;
+    drainRequestsOnStop?: boolean;
     startPolling: (ctx: TContext) => void | Promise<void>;
     stopPolling: () => void | Promise<void>;
     provisionLeaderTarget?: (ctx: TContext, automaticStartup: TelegramAutomaticStartup | undefined, explicitReconnect: true | undefined, isStarting: () => boolean) => Promise<void> | void;
@@ -334,14 +348,80 @@ export declare function createTelegramBusSelectedMenuDeliveryHandler(deps: {
         record(record: TelegramBusFollowerMessageOwnershipRecord, assertCurrent: () => void): boolean;
     };
 }): (input: TelegramBusSelectedMenuDelivery, isCallerCurrent: () => boolean) => Promise<TelegramBusEnvelope>;
+export interface TelegramBusWorkerHost {
+    instanceId: string;
+    pid: number;
+    processBirthId: string;
+    sessionId: string;
+    sessionGeneration: number;
+    bindingKey: string;
+}
+export declare function matchesTelegramBusWorkerHost(follower: TelegramBusFollowerView, host: TelegramBusWorkerHost): boolean;
+export interface TelegramBusChannelAuthoringDeps {
+    hostClient: TelegramBusWorkerHost;
+    authorizeAndObserveChannel(input: {
+        channel: TelegramBusChannelTarget;
+        expectedChannelId?: number;
+    }): Promise<TelegramBusObservedChannel>;
+    authorizeChannelMutation(input: Extract<TelegramBusChannelOperation, {
+        kind: "editText" | "editCaption" | "delete";
+    }>): Promise<{
+        channelId: number;
+        messageId: number;
+        text?: string;
+        caption?: string;
+        requestedChannel?: TelegramBusChannelTarget;
+    }>;
+    sendText(input: {
+        channel: number;
+        requestedChannel?: TelegramBusChannelTarget;
+        markdown: string;
+        replyMarkup?: Record<string, unknown>;
+    }): Promise<unknown>;
+    sendMedia(input: {
+        channel: number;
+        requestedChannel?: TelegramBusChannelTarget;
+        mediaKind: "photo" | "video";
+        fileName: string;
+        mediaPath: string;
+        caption: string;
+        replyMarkup?: Record<string, unknown>;
+    }): Promise<unknown>;
+    editText(input: {
+        channelId: number;
+        requestedChannel?: TelegramBusChannelTarget;
+        messageId: number;
+        text: string;
+    }): Promise<unknown>;
+    editCaption(input: {
+        channelId: number;
+        requestedChannel?: TelegramBusChannelTarget;
+        messageId: number;
+        caption: string;
+    }): Promise<unknown>;
+    deleteMessage(input: {
+        channelId: number;
+        requestedChannel?: TelegramBusChannelTarget;
+        messageId: number;
+    }): Promise<unknown>;
+}
 export interface TelegramBusLeaderEnvelopeHandlerDeps {
+    /** The registered host is a recipient, not a successor to its own Worker. */
+    leaderInstanceId?: string;
     /** Ordinary locally guarded API wire authority only; not remote question membership. */
     captureApiTransport?: () => (() => boolean) | undefined;
     captureArtifactTransport?: () => (() => boolean) | undefined;
     artifactApi?: Pick<TelegramBridgeApiRuntime, "callArtifactBytes" | "reserveArtifact">;
     artifactMaxBytes?: number;
     followerRegistry: TelegramBusFollowerRegistry;
+    /** Narrow elected-host channel authoring port; absent on peers with no Worker API transport. */
+    channelAuthoring?: TelegramBusChannelAuthoringDeps;
+    callGroupDelivery?: (method: string, body: Record<string, unknown>, options: TelegramApiCallOptions) => Promise<unknown>;
+    queryGroupHistory?: (body: Record<string, unknown>) => unknown;
+    observeSharedResult?: (method: string, body: Record<string, unknown>, result: unknown) => void;
     authSecret?: string;
+    /** Only a negative probe reply is available to other instances of a Classic election. */
+    classicElectionSecret?: string;
     protocolIdentity: TelegramBusProtocolIdentity;
     getNowMs?: () => number;
     timeoutMs?: number;
@@ -362,7 +442,7 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
         kind: "follower.routeAgentMessage";
     }>["message"]) => Promise<void> | void;
     captureHandoffTransport?: () => (() => boolean) | undefined;
-    verifyHandoffSource?: (donor: TelegramBusFollowerView | undefined, recipient: TelegramBusFollowerView, offer: TelegramBusLeaderQueueHandoffOffer) => boolean;
+    verifyHandoffSource?: (donor: TelegramBusFollowerView, recipient: TelegramBusFollowerView, offer: TelegramBusLeaderQueueHandoffOffer) => boolean;
     routeQueueHandoff?: (follower: TelegramBusFollowerView, envelope: Extract<TelegramBusEnvelope, {
         kind: "follower.offerQueueHandoff";
     }>) => Promise<unknown> | unknown;
@@ -390,11 +470,13 @@ export interface TelegramBusLeaderEnvelopeHandlerDeps {
         threadName: string;
     };
     publishFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
+    cancelFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
     settleFollowerSessionReplacement?: TelegramBusFollowerSessionReplacementOperation;
     getFollowerDisplayTitle?: (follower: TelegramBusFollowerView) => string | undefined;
     /** The leader's own Thread capability, relayed on heartbeats so followers need not probe Telegram themselves. */
     getThreadCapability?: () => boolean | undefined;
     onFollowerRegistered?: () => void;
+    onFollowerHeartbeat?: (follower: TelegramBusFollowerView) => void;
     recordRuntimeEvent?: (category: string, error: unknown, details?: Record<string, unknown>) => void;
     applyThreadDisplayMode?: (mode: TelegramThreadDisplayMode, isCurrent: () => boolean) => Promise<void>;
     getThreadDisplayMode?: () => TelegramThreadDisplayMode;

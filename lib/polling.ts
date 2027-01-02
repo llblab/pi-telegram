@@ -21,13 +21,21 @@ type EmptyProbeJournal = {
   completeEmptyProbe: (stop: TelegramPollingLowCursorStop, revision: number, current: () => boolean) => void;
 };
 type PollingDigest = { updateId: number; sourceSha256: string };
+type PollingAdmissionReceipt = { nonExcludedUpdateIds: readonly number[]; addedUpdateIds?: readonly number[] };
 type DisjointCutover = ProbeScope & { revision: number; previous: PollingDigest[]; offset: undefined };
-type PollingBootstrap = {
+type PollingGrant = {
+  current: () => boolean;
+  /** This exact port independently fences transport on ordinary polls only.
+   * Bootstrap and low-cursor probes always retain their full local proof. */
+  readonly ordinaryGuard?: {
+    request: TelegramPollLoopTransportPorts<TelegramUpdate>["getUpdates"];
+    assertGeneration: () => void;
+  };
   assertBootstrap: (cursor: number | undefined) => void;
   bootstrap: (cursor: number | undefined) => Promise<void>;
 };
 type PollingSnapshot = { acceptedThroughUpdateId?: number; pollingBatch?: PollingDigest[]; emptyProbeStop?: TelegramPollingLowCursorStop };
-function pollingDigest(update: TelegramUpdate): PollingDigest {
+export function pollingDigest(update: TelegramUpdate): PollingDigest {
   // Telegram may reorder JSON object keys on redelivery; array order remains material.
   const wire = JSON.stringify(update, (_, value) =>
     value && typeof value === "object" && !Array.isArray(value)
@@ -37,35 +45,6 @@ function pollingDigest(update: TelegramUpdate): PollingDigest {
 }
 
 type MaybePromise<T> = T | Promise<T>;
-
-/**
- * Structural port for run-collapsing diagnostics: a repeated identical failure extends its run instead of logging
- * again, and the closing success records one outcome. The composition root owns the collapsed implementation.
- */
-export interface TelegramRepeatedFailureLogPort {
-  record: (error: unknown, details?: Record<string, unknown>) => void;
-  settled: () => void;
-  reset: () => void;
-}
-
-/** A faulty diagnostics port must not break probes, the interval callback or a completed outcome. */
-function guardTelegramRepeatedFailureLog(
-  port: TelegramRepeatedFailureLogPort,
-): TelegramRepeatedFailureLogPort {
-  const guarded = <A extends unknown[]>(call: (...args: A) => void) =>
-    (...args: A): void => {
-      try {
-        call(...args);
-      } catch {
-        // Diagnostics are best-effort.
-      }
-    };
-  return {
-    record: guarded((error, details) => port.record(error, details)),
-    settled: guarded(() => port.settled()),
-    reset: guarded(() => port.reset()),
-  };
-}
 
 export interface TelegramPollingConfig {
   botToken?: string;
@@ -80,8 +59,8 @@ const TELEGRAM_INITIAL_SYNC_LIMIT = 1;
 const TELEGRAM_INITIAL_SYNC_TIMEOUT_SECONDS = 0;
 const TELEGRAM_LONG_POLL_LIMIT = 10;
 const TELEGRAM_LONG_POLL_TIMEOUT_SECONDS = 30;
-const TELEGRAM_THREAD_CAPABILITY_MONITOR_INTERVAL_MS = 2_500;
-const TELEGRAM_THREAD_CAPABILITY_DISABLED_CONFIRMATION_PROBES = 2;
+export const TELEGRAM_THREAD_CAPABILITY_MONITOR_INTERVAL_MS = 4_000;
+export const TELEGRAM_THREAD_CAPABILITY_DISABLED_CONFIRMATION_PROBES = 2;
 export const TELEGRAM_GET_UPDATES_CONFLICT_STOP_LIMIT = 10;
 const TELEGRAM_GET_UPDATES_CONFLICT_FAST_RETRY_LIMIT = 3;
 const TELEGRAM_GET_UPDATES_CONFLICT_FAST_RETRY_MS = 1_000;
@@ -342,25 +321,19 @@ export type TelegramDurablePollingRuntimeAssemblyDeps<
   TContext,
 > = Omit<
   TelegramPollingControllerRuntimeDeps<TUpdate, TContext>,
-  "appendUpdateBatch" | "getJournalEntryCount" | "signalUpdateWorker"
+  "appendUpdateBatch" | "capturePollingAdmission" | "getJournalEntryCount" | "signalUpdateWorker"
 > & {
   canStart?: (ctx: TContext) => boolean;
   /** Optional ephemeral pre-journal filter (e.g. RAM-only group background chatter); monotonic cursor still advances. */
   filterEphemeralUpdates?: (updates: readonly TUpdate[]) => readonly TUpdate[];
-  prepareUpdateBatch?: (updates: readonly TUpdate[]) => void;
+  /** A duplicate can be prepared for grouping, but cannot confer fresh first-contact authority. */
+  prepareUpdateBatch?: (updates: readonly TUpdate[], addedUpdateIds?: readonly number[]) => void;
   journal: {
-    appendBatch: (
-      updates: readonly TUpdate[],
-      acceptedThroughUpdateId?: number,
-      pollingBatch?: PollingDigest[],
-      cutover?: DisjointCutover,
-    ) => { nonExcludedUpdateIds: readonly number[] };
-    capturePollingAppend?: (current: () => boolean) => PollingBootstrap & {
-      current: () => boolean;
+    capturePollingAppend: (current: () => boolean) => PollingGrant & {
       append: (updates: readonly TUpdate[], polling: {
         expectedCursor: number | undefined; cursor: number; evidence?: PollingDigest[]; cutover?: DisjointCutover;
         preventRetry: () => void;
-        prepare: (result: { nonExcludedUpdateIds: readonly number[] }) => void;
+        prepare: (result: PollingAdmissionReceipt) => void;
       }) => Promise<void>;
     };
     getPollingSnapshot?: () => PollingSnapshot;
@@ -384,7 +357,7 @@ export function createTelegramDurablePollingRuntimeAssembly<
 >(
   deps: TelegramDurablePollingRuntimeAssemblyDeps<TUpdate, TContext>,
 ): TelegramDurablePollingRuntimeAssembly<TContext> {
-  const prepare = (durableUpdates: readonly TUpdate[], result: { nonExcludedUpdateIds: readonly number[] }) => {
+  const prepare = (durableUpdates: readonly TUpdate[], result: PollingAdmissionReceipt) => {
     if (!deps.prepareUpdateBatch) return;
     // No await: an already-draining worker must not observe the new batch before preparation.
     try {
@@ -393,11 +366,11 @@ export function createTelegramDurablePollingRuntimeAssembly<
       for (const update of durableUpdates) {
         if (included.has(update.update_id)) batch.push(update);
         else if (batch.length > 0) {
-          deps.prepareUpdateBatch(batch);
+          deps.prepareUpdateBatch(batch, result.addedUpdateIds);
           batch = [];
         }
       }
-      if (batch.length > 0) deps.prepareUpdateBatch(batch);
+      if (batch.length > 0) deps.prepareUpdateBatch(batch, result.addedUpdateIds);
     } catch (error) {
       try {
         deps.recordRuntimeEvent?.("polling", error, {
@@ -409,21 +382,15 @@ export function createTelegramDurablePollingRuntimeAssembly<
       }
     }
   };
-  const append: typeof deps.journal.appendBatch = (updates, cursor, evidence, cutover) => {
-    const batch = evidence ?? (updates.length && deps.journal.getPollingSnapshot ? updates.map(pollingDigest) : undefined);
-    const durable = deps.filterEphemeralUpdates?.(updates) ?? updates;
-    const result = deps.journal.appendBatch(durable, cursor, batch, cutover);
-    prepare(durable, result);
-    return result;
-  };
   const capture = deps.journal.capturePollingAppend;
   const controller = createTelegramPollingControllerRuntime<TUpdate, TContext>({
     ...deps,
-    appendUpdateBatch: append,
-    capturePollingAdmission: capture && (current => {
+    appendUpdateBatch() { throw new Error("Durable polling requires captured admission."); },
+    capturePollingAdmission(current) {
       const grant = capture(current);
       return {
         current: grant.current,
+        ordinaryGuard: grant.ordinaryGuard,
         assertBootstrap: grant.assertBootstrap,
         bootstrap: grant.bootstrap,
         append(updates, cursor, expectedCursor, evidence, preventRetry, cutover) {
@@ -437,16 +404,14 @@ export function createTelegramDurablePollingRuntimeAssembly<
           return grant.append(durable, { expectedCursor, cursor, evidence: batch, preventRetry, cutover, prepare: result => prepare(durable, result) });
         },
       };
-    }),
+    },
     admitDisjointProbe(input) {
-      const { scope, previous, received, updates, offset, isCurrent } = input;
-      if (!scope || !isCurrent() || !scope.current()) return false;
+      const { scope, previous, received, publish, offset, isCurrent } = input;
+      if (!scope || !publish || !isCurrent() || !scope.current()) return false;
       const revision = scope.clearanceRevision?.();
       if (revision === undefined || !isCurrent() || !scope.current()) return false;
       const cutover = { ...scope, previous, revision, offset, current: () => isCurrent() && scope.current() };
-      if (input.publish) return input.publish(cutover, received).then(() => true);
-      append(updates, received.at(-1)!.updateId, received, cutover);
-      return true;
+      return publish(cutover, received).then(() => true);
     },
     getPollingSnapshot: deps.journal.getPollingSnapshot,
     getAcceptedThroughUpdateId: deps.journal.getAcceptedThroughUpdateId,
@@ -754,125 +719,11 @@ export interface TelegramRuntimeEventRecorderPort {
   ) => void;
 }
 
-export type TelegramThreadCapabilityMode = "enabled" | "disabled" | "unknown";
-
-export interface TelegramThreadCapabilityState {
-  threadMode?: TelegramThreadCapabilityMode;
-  updatedAtMs?: number;
-  lastSlot?: string;
-  lastReconcileAction?: string;
-}
-
-export interface TelegramThreadCapabilityRecordView {
-  status?: string;
-  target?: { chatId?: number; threadId?: number };
-}
-
-export interface TelegramThreadCapabilityStore {
-  load: () => Promise<void>;
-  refresh?: () => Promise<void>;
-  persist: () => Promise<void>;
-  getBotState: () => TelegramThreadCapabilityState;
-  setBotState: (state: TelegramThreadCapabilityState) => void;
-  list?: () => TelegramThreadCapabilityRecordView[];
-}
-
-export interface TelegramThreadCapabilityReaderDeps {
-  observeGroupVisibility?: (canReadAll: boolean) => void;
-  getAllowedUserId: () => number | undefined;
-  callApi: <TResponse>(
-    method: string,
-    body: Record<string, unknown>,
-  ) => Promise<TResponse>;
-}
-
-interface TelegramThreadCapabilityLifecycle {
-  capture: () => () => boolean;
-  invalidate: () => void;
-}
-
-export interface TelegramStartupThreadCapabilityProbeDeps extends TelegramThreadCapabilityReaderDeps {
-  topicTargetStore: TelegramThreadCapabilityStore;
-  recordEvent: (
-    category: string,
-    message: unknown,
-    details?: Record<string, unknown>,
-  ) => void;
-  setTopicModeUnavailable: (unavailable: boolean) => void;
-  getNowMs?: () => number;
-}
-
-export interface TelegramThreadCapabilityRuntimeDeps<
-  TContext,
-> extends TelegramThreadCapabilityReaderDeps {
-  /** Collapses one sustained probe failure run; the caller supplies its owner. */
-  failureLog: TelegramRepeatedFailureLogPort;
-  lifecycle?: TelegramThreadCapabilityLifecycle;
-  topicTargetStore: TelegramThreadCapabilityStore;
-  ownsLock: (ctx: TContext) => boolean;
-  isFollowerRegistered?: () => boolean;
-  /** Fresh capability relayed by the leader; a registered follower consults it before probing Telegram itself. */
-  getRelayedThreadCapability?: () => boolean | undefined;
-  getPollingStartedWithTelegramBus: () => boolean;
-  setPollingStartedWithTelegramBus: (started: boolean) => void;
-  setTopicModeUnavailable: (unavailable: boolean) => void;
-  suspendLiveThreadTarget?: () => void;
-  stopFollowerRegistration: () => void;
-  startClassicPolling: (ctx: TContext) => MaybePromise<void>;
-  stopClassicPolling: () => MaybePromise<void>;
-  startBusPolling: (ctx: TContext) => MaybePromise<void>;
-  stopBusPolling: () => MaybePromise<void>;
-  startLeaderHealth: () => void;
-  stopLeaderHealth: () => void;
-  isTopicModeUnavailableError?: (error: unknown) => boolean;
-  updateStatus: (ctx: TContext) => void;
-  recordEvent: (
-    category: string,
-    message: unknown,
-    details?: Record<string, unknown>,
-  ) => void;
-  getNowMs?: () => number;
-  intervalMs?: number;
-}
-
-export interface TelegramThreadCapabilityMonitor<TContext> {
-  start: (ctx: TContext) => void;
-  stop: () => void;
-}
-
 export interface TelegramThreadCapabilityStateRuntime {
   isBusPollingStarted(): boolean;
   setBusPollingStarted(started: boolean): void;
-  isTopicModeUnavailable(): boolean;
   setTopicModeUnavailable(unavailable: boolean): void;
   isBusRuntimeEnabled(): boolean;
-  shouldForceFreshLeaderThread(): boolean;
-  setForceFreshLeaderThread(forceFresh: boolean): void;
-  getRequestedThreadName(): string | undefined;
-  setRequestedThreadName(threadName: string | undefined): void;
-}
-
-export type TelegramThreadTargetObservationHandler<TContext> = (
-  ctx: TContext,
-) => Promise<void>;
-
-export interface TelegramThreadTargetObservationBinding<TContext> {
-  handle: TelegramThreadTargetObservationHandler<TContext>;
-  set(handler: TelegramThreadTargetObservationHandler<TContext>): void;
-}
-
-export function createTelegramThreadTargetObservationBinding<
-  TContext,
->(): TelegramThreadTargetObservationBinding<TContext> {
-  let handler: TelegramThreadTargetObservationHandler<TContext> | undefined;
-  return {
-    async handle(ctx) {
-      await handler?.(ctx);
-    },
-    set(nextHandler) {
-      handler = nextHandler;
-    },
-  };
 }
 
 /** Local registration observation: pending capability is neither classic fallback nor acknowledged membership. */
@@ -896,6 +747,11 @@ export class TelegramFollowerRegistrationCancelledError extends Error {
   constructor() { super("Telegram follower registration was cancelled or superseded."); this.name = "TelegramFollowerRegistrationCancelledError"; }
 }
 
+/** A compatible Classic Worker refused the demand probe before registration. */
+export class TelegramClassicOnlyError extends Error {
+  constructor() { super("Telegram Classic mode accepts only its elected host."); }
+}
+
 /** A native pre-issuance deadline is not membership failure or takeover proof. */
 export class TelegramFollowerReadinessExpiredError extends Error {
   constructor() { super("Telegram original connection readiness expired."); this.name = "TelegramFollowerReadinessExpiredError"; }
@@ -903,747 +759,23 @@ export class TelegramFollowerReadinessExpiredError extends Error {
 
 export type TelegramAutomaticStartup = "same-cwd" | "exact-thread";
 
-interface TelegramPollingStartOptions {
-  forceFreshLeaderThread?: boolean;
-  automaticStartup?: TelegramAutomaticStartup;
-}
-
-export interface TelegramThreadAwarePollingPorts<TContext, TOwner> {
-  startPolling: (
-    ctx: TContext,
-    options?: TelegramPollingStartOptions,
-  ) => Promise<void>;
-  stopPolling: () => Promise<void>;
-  canAutoStartSession: (ctx: TContext, mode?: TelegramAutomaticStartup) => Promise<boolean>;
-  registerFollowerWithOwner: (
-    ctx: TContext,
-    owner: TOwner,
-    options?: TelegramFollowerRegistrationOptions,
-  ) => Promise<TelegramFollowerRegistrationResult>;
-  restoreFollowerWithOwner: (
-    ctx: TContext,
-    owner: TOwner,
-  ) => Promise<boolean | undefined>;
-  stopFollowerRegistration: () => void;
-}
-
-/** Classic/leader polling and follower registration controls that thread-aware polling switches between. */
-export interface TelegramThreadAwarePollingControls<TContext, TOwner> {
-  startClassicPolling: (ctx: TContext) => MaybePromise<void>;
-  stopClassicPolling: () => Promise<void>;
-  startBusLeaderPolling: (ctx: TContext, automaticStartup?: TelegramAutomaticStartup, explicitReconnect?: true) => Promise<void>;
-  stopBusLeaderPolling: () => Promise<void>;
-  startLeaderHealth: () => void;
-  stopLeaderHealth: () => void;
-  registerFollowerWithLeader: (
-    ctx: TContext,
-    owner: TOwner,
-    options?: { recoverConnection?: boolean; assertAuthority?: () => void; connectionReadiness?: TelegramFollowerReadiness },
-  ) => Promise<boolean | undefined>;
-  restoreFollowerWithLeader?: (
-    ctx: TContext,
-    owner: TOwner,
-  ) => Promise<boolean | undefined>;
-  hasRememberedWorkspaceBinding?: (ctx: TContext) => boolean;
-  stopFollowerRegistration: () => void;
-  isBusRuntimeEnabled: () => boolean;
-  isTopicModeUnavailableError: (error: unknown) => boolean;
-}
-
-export interface TelegramThreadAwarePollingDeps<TContext, TOwner>
-  extends
-    TelegramStartupThreadCapabilityProbeDeps,
-    TelegramThreadAwarePollingControls<TContext, TOwner> {
-  lifecycle?: TelegramThreadCapabilityLifecycle;
-  getPollingStartedWithTelegramBus: () => boolean;
-  setPollingStartedWithTelegramBus: (started: boolean) => void;
-  setForceFreshLeaderThreadOnNextStart: (forceFresh: boolean) => void;
-}
-
-export interface TelegramThreadCapabilityOrchestrationDeps<TContext, TOwner>
-  extends
-    TelegramThreadCapabilityReaderDeps,
-    TelegramThreadAwarePollingControls<TContext, TOwner> {
-  /** Collapses one sustained probe failure run; the composition root supplies its owner. */
-  failureLog: TelegramRepeatedFailureLogPort;
-  state: TelegramThreadCapabilityStateRuntime;
-  topicTargetStore: TelegramThreadCapabilityStore;
-  ownsLock: (ctx: TContext) => boolean;
-  isFollowerRegistered?: () => boolean;
-  getRelayedThreadCapability?: () => boolean | undefined;
-  suspendLiveThreadTarget?: () => void;
-  updateStatus: (ctx: TContext) => void;
-  recordEvent: (
-    category: string,
-    message: unknown,
-    details?: Record<string, unknown>,
-  ) => void;
-}
-
-export interface TelegramThreadCapabilityOrchestration<TContext, TOwner> {
-  monitor: TelegramThreadCapabilityMonitor<TContext>;
-  observeTarget: TelegramThreadTargetObservationHandler<TContext>;
-  pollingPorts: TelegramThreadAwarePollingPorts<TContext, TOwner>;
-}
-
 export function createTelegramThreadCapabilityStateRuntime(): TelegramThreadCapabilityStateRuntime {
   let busPollingStarted = false;
   let topicModeUnavailable = false;
-  let forceFreshLeaderThread = false;
-  let requestedThreadName: string | undefined;
   return {
     isBusPollingStarted: () => busPollingStarted,
     setBusPollingStarted(started) {
       busPollingStarted = started;
     },
-    isTopicModeUnavailable: () => topicModeUnavailable,
     setTopicModeUnavailable(unavailable) {
       topicModeUnavailable = unavailable;
     },
     isBusRuntimeEnabled: () => !topicModeUnavailable,
-    shouldForceFreshLeaderThread: () => forceFreshLeaderThread,
-    setForceFreshLeaderThread(forceFresh) {
-      forceFreshLeaderThread = forceFresh;
-    },
-    getRequestedThreadName: () => requestedThreadName,
-    setRequestedThreadName(threadName) {
-      requestedThreadName = threadName;
-    },
   };
 }
 
-export function createTelegramThreadCapabilityOrchestration<TContext, TOwner>(
-  deps: TelegramThreadCapabilityOrchestrationDeps<TContext, TOwner>,
-): TelegramThreadCapabilityOrchestration<TContext, TOwner> {
-  let generation = 0;
-  const lifecycle: TelegramThreadCapabilityLifecycle = {
-    capture() {
-      const expected = generation;
-      return () => expected === generation;
-    },
-    invalidate() {
-      generation++;
-    },
-  };
-  const capabilityDeps: TelegramThreadCapabilityRuntimeDeps<TContext> = {
-    lifecycle,
-    getAllowedUserId: deps.getAllowedUserId,
-    callApi: deps.callApi,
-    observeGroupVisibility: deps.observeGroupVisibility,
-    topicTargetStore: deps.topicTargetStore,
-    ownsLock: deps.ownsLock,
-    isFollowerRegistered: deps.isFollowerRegistered,
-    getRelayedThreadCapability: deps.getRelayedThreadCapability,
-    getPollingStartedWithTelegramBus: deps.state.isBusPollingStarted,
-    setPollingStartedWithTelegramBus: deps.state.setBusPollingStarted,
-    setTopicModeUnavailable: deps.state.setTopicModeUnavailable,
-    suspendLiveThreadTarget: deps.suspendLiveThreadTarget,
-    stopFollowerRegistration: deps.stopFollowerRegistration,
-    startClassicPolling: deps.startClassicPolling,
-    stopClassicPolling: deps.stopClassicPolling,
-    startBusPolling: deps.startBusLeaderPolling,
-    stopBusPolling: deps.stopBusLeaderPolling,
-    startLeaderHealth: deps.startLeaderHealth,
-    stopLeaderHealth: deps.stopLeaderHealth,
-    isTopicModeUnavailableError: deps.isTopicModeUnavailableError,
-    updateStatus: deps.updateStatus,
-    recordEvent: deps.recordEvent,
-    failureLog: deps.failureLog,
-  };
-  return {
-    monitor: createTelegramThreadCapabilityMonitor(capabilityDeps),
-    observeTarget: createTelegramThreadTargetObservationHandler(capabilityDeps),
-    pollingPorts: createTelegramThreadAwarePollingPorts({
-      lifecycle,
-      getAllowedUserId: deps.getAllowedUserId,
-      callApi: deps.callApi,
-      observeGroupVisibility: deps.observeGroupVisibility,
-      topicTargetStore: deps.topicTargetStore,
-      isBusRuntimeEnabled: deps.isBusRuntimeEnabled,
-      isTopicModeUnavailableError: deps.isTopicModeUnavailableError,
-      getPollingStartedWithTelegramBus: deps.state.isBusPollingStarted,
-      setPollingStartedWithTelegramBus: deps.state.setBusPollingStarted,
-      setForceFreshLeaderThreadOnNextStart:
-        deps.state.setForceFreshLeaderThread,
-      startClassicPolling: deps.startClassicPolling,
-      stopClassicPolling: deps.stopClassicPolling,
-      startBusLeaderPolling: deps.startBusLeaderPolling,
-      stopBusLeaderPolling: deps.stopBusLeaderPolling,
-      startLeaderHealth: deps.startLeaderHealth,
-      stopLeaderHealth: deps.stopLeaderHealth,
-      registerFollowerWithLeader: deps.registerFollowerWithLeader,
-      restoreFollowerWithLeader: deps.restoreFollowerWithLeader,
-      hasRememberedWorkspaceBinding: deps.hasRememberedWorkspaceBinding,
-      stopFollowerRegistration: deps.stopFollowerRegistration,
-      recordEvent: deps.recordEvent,
-      setTopicModeUnavailable: deps.state.setTopicModeUnavailable,
-    }),
-  };
-}
-
-async function readTelegramThreadCapability(
-  deps: TelegramThreadCapabilityReaderDeps,
-  isCurrent: () => boolean,
-): Promise<boolean | undefined> {
-  const bot = await deps.callApi<{ has_topics_enabled?: boolean; can_read_all_group_messages?: boolean }>("getMe", {});
-  if (isCurrent()) deps.observeGroupVisibility?.(bot.can_read_all_group_messages === true);
-  if (bot.has_topics_enabled === true) return true;
-  if (bot.has_topics_enabled === false) return false;
-  return undefined;
-}
-
-async function probeTelegramStartupThreadCapability(
-  deps: TelegramStartupThreadCapabilityProbeDeps,
-  isCurrent: () => boolean = () => true,
-): Promise<boolean | undefined> {
-  if (!isCurrent()) return;
-  const threadModeEnabled = await readTelegramThreadCapability(deps, isCurrent);
-  if (!isCurrent()) return;
-  const nowMs = (deps.getNowMs ?? Date.now)();
-  if (threadModeEnabled === false) {
-    deps.topicTargetStore.setBotState({
-      threadMode: "disabled",
-      updatedAtMs: nowMs,
-      lastReconcileAction: "startup-bot-topics-disabled",
-    });
-    await deps.topicTargetStore.persist();
-    if (!isCurrent()) return;
-    deps.recordEvent("bus", "Telegram Threaded Mode unavailable on startup", {
-      phase: "startup-bot-topics-disabled",
-    });
-    deps.setTopicModeUnavailable(true);
-    return threadModeEnabled;
-  }
-  if (threadModeEnabled === true) {
-    deps.topicTargetStore.setBotState({
-      ...deps.topicTargetStore.getBotState(),
-      threadMode: "enabled",
-      updatedAtMs: nowMs,
-      lastReconcileAction: "startup-bot-topics-enabled",
-    });
-    await deps.topicTargetStore.persist();
-    if (!isCurrent()) return;
-    deps.setTopicModeUnavailable(false);
-  }
-  return threadModeEnabled;
-}
-
-function hasTelegramClassicRestoreFailure(
-  state: TelegramThreadCapabilityState,
-): boolean {
-  return (
-    state.lastReconcileAction?.endsWith("-classic-restore-failed") ?? false
-  );
-}
-
-function hasTelegramThreadCapabilityBindings(
-  store: TelegramThreadCapabilityStore,
-): boolean {
-  return (
-    store.list?.().some((record) => {
-      return (
-        typeof record.target?.chatId === "number" &&
-        typeof record.target.threadId === "number" &&
-        record.status !== "deleted" &&
-        record.status !== "offline" &&
-        record.status !== "stale"
-      );
-    }) ?? false
-  );
-}
-
-/** Falls back to classic polling, recording a failed restore durably; false once the attempt is stale. */
-async function restoreTelegramClassicPolling<TContext>(
-  ctx: TContext,
-  phase: string,
-  deps: TelegramThreadCapabilityRuntimeDeps<TContext>,
-  isCurrent: () => boolean,
-): Promise<boolean> {
-  try {
-    await deps.startClassicPolling(ctx);
-    return isCurrent();
-  } catch (classicError) {
-    if (!isCurrent()) return false;
-    deps.topicTargetStore.setBotState({
-      threadMode: "disabled",
-      updatedAtMs: (deps.getNowMs ?? Date.now)(),
-      lastReconcileAction: `${phase}-classic-restore-failed`,
-    });
-    await deps.topicTargetStore.persist();
-    if (!isCurrent()) return false;
-    deps.recordEvent("bus", classicError, {
-      phase: `${phase}-classic-restore`,
-    });
-    return true;
-  }
-}
-
-export async function applyTelegramThreadCapability<TContext>(
-  ctx: TContext,
-  threadModeEnabled: boolean,
-  phase: string,
-  deps: TelegramThreadCapabilityRuntimeDeps<TContext>,
-  isCurrent: () => boolean = deps.lifecycle?.capture() ?? (() => true),
-): Promise<void> {
-  if (!isCurrent()) return;
-  await deps.topicTargetStore.load();
-  if (!isCurrent()) return;
-  const nowMs = (deps.getNowMs ?? Date.now)();
-  const previousBotState = deps.topicTargetStore.getBotState();
-  if (!threadModeEnabled) {
-    if (
-      hasTelegramThreadCapabilityBindings(deps.topicTargetStore) &&
-      !phase.endsWith("-confirmed")
-    ) {
-      deps.recordEvent("bus", "Telegram Threaded Mode probe deferred", {
-        phase,
-        reason: "active-thread-bindings-present",
-      });
-      return;
-    }
-    deps.topicTargetStore.setBotState({
-      threadMode: "disabled",
-      updatedAtMs: nowMs,
-      lastReconcileAction: phase,
-    });
-    await deps.topicTargetStore.persist();
-    if (!isCurrent()) return;
-    deps.setTopicModeUnavailable(true);
-    deps.stopFollowerRegistration();
-    const hadLiveThreadTransport = deps.getPollingStartedWithTelegramBus();
-    if (
-      hadLiveThreadTransport ||
-      hasTelegramClassicRestoreFailure(previousBotState)
-    ) {
-      deps.stopLeaderHealth();
-      await deps.stopBusPolling();
-      if (!isCurrent()) return;
-      deps.setPollingStartedWithTelegramBus(false);
-      if (hadLiveThreadTransport) deps.suspendLiveThreadTarget?.();
-      if (!(await restoreTelegramClassicPolling(ctx, phase, deps, isCurrent)))
-        return;
-    }
-    deps.updateStatus(ctx);
-    return;
-  }
-  deps.topicTargetStore.setBotState({
-    ...deps.topicTargetStore.getBotState(),
-    threadMode: "enabled",
-    updatedAtMs: nowMs,
-    lastReconcileAction: phase,
-  });
-  await deps.topicTargetStore.persist();
-  if (!isCurrent()) return;
-  deps.setTopicModeUnavailable(false);
-  if (!deps.getPollingStartedWithTelegramBus() && deps.ownsLock(ctx)) {
-    await deps.stopClassicPolling();
-    if (!isCurrent()) return;
-    deps.setPollingStartedWithTelegramBus(true);
-    try {
-      await deps.startBusPolling(ctx);
-      if (!isCurrent()) return;
-      deps.startLeaderHealth();
-    } catch (error) {
-      if (!isCurrent()) return;
-      deps.setPollingStartedWithTelegramBus(false);
-      const threadModeUnavailable =
-        deps.isTopicModeUnavailableError?.(error) === true;
-      if (threadModeUnavailable) {
-        deps.topicTargetStore.setBotState({
-          threadMode: "disabled",
-          updatedAtMs: nowMs,
-          lastReconcileAction: `${phase}-unavailable`,
-        });
-        await deps.topicTargetStore.persist();
-        if (!isCurrent()) return;
-        deps.setTopicModeUnavailable(true);
-      }
-      if (!(await restoreTelegramClassicPolling(ctx, phase, deps, isCurrent)))
-        return;
-      deps.updateStatus(ctx);
-      if (threadModeUnavailable) return;
-      throw error;
-    }
-  }
-  deps.updateStatus(ctx);
-}
-
-export function createTelegramThreadAwarePollingPorts<TContext, TOwner>(
-  deps: TelegramThreadAwarePollingDeps<TContext, TOwner>,
-): TelegramThreadAwarePollingPorts<TContext, TOwner> {
-  let generation = 0, followerGeneration = 0;
-  const startPolling = async (
-    ctx: TContext,
-    options?: TelegramPollingStartOptions,
-  ): Promise<void> => {
-    const automaticStartup = options?.automaticStartup;
-    const explicitReconnect = !automaticStartup && options?.forceFreshLeaderThread === true;
-    const expectedGeneration = ++generation;
-    deps.lifecycle?.invalidate();
-    const isLifecycleCurrent = deps.lifecycle?.capture() ?? (() => true);
-    const isCurrent = () =>
-      expectedGeneration === generation && isLifecycleCurrent();
-    await deps.topicTargetStore.load();
-    if (!isCurrent()) return;
-    let startupThreadCapability: boolean | undefined;
-    try {
-      startupThreadCapability = await probeTelegramStartupThreadCapability(
-        deps,
-        isCurrent,
-      );
-    } catch (error) {
-      if (!isCurrent()) return;
-      deps.recordEvent("bus", error, { phase: "startup-thread-mode-probe" });
-    }
-    if (!isCurrent()) return;
-    const knownClassic = startupThreadCapability === false ||
-      startupThreadCapability === undefined && deps.topicTargetStore.getBotState().threadMode === "disabled";
-    const exactThreadOnly = automaticStartup === "exact-thread";
-    if (exactThreadOnly && startupThreadCapability !== true)
-      throw new Error("Telegram remembered Thread restore requires confirmed Threaded Mode.");
-    if (automaticStartup && !knownClassic && !deps.hasRememberedWorkspaceBinding?.(ctx)) {
-      deps.recordEvent("bus", "Telegram automatic Thread startup refused: session binding is unavailable.", {
-        phase: "leader-auto-connect-skip", reason: "session-binding-unavailable",
-      });
-      throw new Error("Telegram automatic Thread startup requires a remembered session binding.");
-    }
-    deps.setTopicModeUnavailable(startupThreadCapability !== true);
-    if (deps.isBusRuntimeEnabled()) {
-      deps.setTopicModeUnavailable(false);
-      try {
-        deps.setPollingStartedWithTelegramBus(true);
-        deps.setForceFreshLeaderThreadOnNextStart(explicitReconnect);
-        await deps.startBusLeaderPolling(ctx, automaticStartup, explicitReconnect ? true : undefined);
-        if (!isCurrent()) return;
-        deps.startLeaderHealth();
-        return;
-      } catch (error) {
-        if (!isCurrent()) return;
-        deps.setPollingStartedWithTelegramBus(false);
-        if (exactThreadOnly || !deps.isTopicModeUnavailableError(error)) throw error;
-        deps.setTopicModeUnavailable(true);
-        await deps.topicTargetStore.load();
-        if (!isCurrent()) return;
-        deps.topicTargetStore.setBotState({
-          threadMode: "disabled",
-          updatedAtMs: Date.now(),
-          lastReconcileAction: "thread-mode-unavailable",
-        });
-        await deps.topicTargetStore.persist();
-        if (!isCurrent()) return;
-        deps.recordEvent("bus", error, { phase: "thread-mode-unavailable" });
-      } finally {
-        if (isCurrent()) deps.setForceFreshLeaderThreadOnNextStart(false);
-      }
-    }
-    deps.setPollingStartedWithTelegramBus(false);
-    if (exactThreadOnly) throw new Error("Telegram remembered Thread restore cannot start classic polling.");
-    await deps.startClassicPolling(ctx);
-  };
-  const stopPolling = async (): Promise<void> => {
-    const expectedGeneration = ++generation;
-    deps.lifecycle?.invalidate();
-    deps.setForceFreshLeaderThreadOnNextStart(false);
-    deps.stopLeaderHealth();
-    if (deps.getPollingStartedWithTelegramBus()) {
-      await deps.stopBusLeaderPolling();
-      if (expectedGeneration === generation)
-        deps.setPollingStartedWithTelegramBus(false);
-      return;
-    }
-    await deps.stopClassicPolling();
-  };
-  const refreshFollowerState = async (assertAuthority?: () => void) => {
-    const store = deps.topicTargetStore, refresh = store.refresh ?? store.load;
-    assertAuthority?.();
-    try {
-      await refresh.call(store);
-    } catch (error) {
-      try {
-        deps.recordEvent("bus", error, { phase: "follower-readiness-refresh-refused", source: "local" });
-      } catch { /* Diagnostics cannot replace the original local refusal. */ }
-      throw error;
-    }
-    assertAuthority?.();
-    return store.getBotState().threadMode;
-  };
-  const registerFollowerWithOwner = async (
-    ctx: TContext,
-    owner: TOwner,
-    options?: TelegramFollowerRegistrationOptions,
-  ): Promise<TelegramFollowerRegistrationResult> => {
-    const request = ++followerGeneration, expectedGeneration = generation;
-    const assertCaller = options?.assertAuthority, remainingMs = options?.readiness?.remainingMs, wait = options?.readiness?.wait;
-    assertCaller?.();
-    const recoverConnection = options?.recoverConnection;
-    const store = deps.topicTargetStore, delegate = deps.registerFollowerWithLeader;
-    const refresh = store.refresh, load = store.load, getState = store.getBotState, lifecycle = deps.lifecycle;
-    const lifecycleCurrent = lifecycle?.capture() ?? (() => true);
-    let lost = false, checking = false;
-    const assertAuthority = () => {
-      if (lost || checking) { lost = true; throw new TelegramFollowerRegistrationCancelledError(); }
-      checking = true;
-      try {
-        assertCaller?.();
-        if (request !== followerGeneration || expectedGeneration !== generation || deps.lifecycle !== lifecycle || !lifecycleCurrent() ||
-          deps.topicTargetStore !== store || store.refresh !== refresh || store.load !== load || store.getBotState !== getState ||
-          deps.registerFollowerWithLeader !== delegate || lost)
-          throw new TelegramFollowerRegistrationCancelledError();
-      } catch (error) { lost = true; throw error; }
-      finally { checking = false; }
-    };
-    const readRemaining = () => {
-      assertAuthority();
-      const remaining = remainingMs?.();
-      assertAuthority();
-      return remaining;
-    };
-    const firstRemaining = readRemaining();
-    if (firstRemaining !== undefined && (!Number.isFinite(firstRemaining) || firstRemaining <= 0)) return "readiness-expired";
-    let waiting = false;
-    for (;;) {
-      const before = readRemaining();
-      if (before !== undefined && (!Number.isFinite(before) || before <= 0)) return "readiness-expired";
-      const mode = await refreshFollowerState(assertAuthority);
-      const remaining = readRemaining();
-      if (remaining !== undefined && (!Number.isFinite(remaining) || remaining <= 0)) return "readiness-expired";
-      if (mode === "disabled") return undefined;
-      if (mode === "enabled") break;
-      if (remaining === undefined || !wait) return "pending";
-      if (!waiting) {
-        waiting = true;
-        try { deps.recordEvent("bus", "Waiting for original Telegram leader Thread mode.", { phase: "follower-readiness-wait" }); }
-        catch { /* Diagnostics cannot turn unknown readiness into registration failure. */ }
-      }
-      assertAuthority();
-      const canObserve = await wait();
-      assertAuthority();
-      if (!canObserve) return "readiness-expired";
-    }
-    // The same original budget may wait for native connection only; the issued request keeps its independent ACK timeout.
-    try {
-      const result = await delegate.call(deps, ctx, owner, { ...(recoverConnection === undefined ? {} : { recoverConnection }), assertAuthority,
-        ...(remainingMs && wait ? { connectionReadiness: { remainingMs, wait } } : {}), });
-      assertAuthority();
-      return result;
-    } catch (error) {
-      assertAuthority();
-      if (error instanceof TelegramFollowerReadinessExpiredError) return "readiness-expired";
-      throw error;
-    }
-  };
-  const restoreFollowerWithOwner = async (
-    ctx: TContext,
-    owner: TOwner,
-  ): Promise<boolean | undefined> => {
-    if ((await refreshFollowerState()) !== "enabled") {
-      deps.recordEvent(
-        "bus",
-        "Telegram follower auto-connect skipped: Threaded Mode is not enabled.",
-        {
-          phase: "follower-auto-connect-skip",
-          reason: "thread-mode-unavailable",
-        },
-      );
-      return undefined;
-    }
-    if (!deps.hasRememberedWorkspaceBinding?.(ctx)) {
-      deps.recordEvent(
-        "bus",
-        "Telegram follower auto-connect skipped: no binding for this session.",
-        {
-          phase: "follower-auto-connect-skip",
-          reason: "session-binding-unavailable",
-        },
-      );
-      return undefined;
-    }
-    return deps.restoreFollowerWithLeader?.(ctx, owner);
-  };
-  return {
-    startPolling,
-    stopPolling,
-    canAutoStartSession: async (ctx, mode) => {
-      if (deps.topicTargetStore.refresh) await deps.topicTargetStore.refresh();
-      else await deps.topicTargetStore.load();
-      // Known classic continuity has no Workspace binding; unknown mode cannot authorize a new Thread.
-      return deps.hasRememberedWorkspaceBinding?.(ctx) === true || (mode !== "exact-thread" && deps.topicTargetStore.getBotState().threadMode === "disabled");
-    },
-    registerFollowerWithOwner,
-    restoreFollowerWithOwner,
-    stopFollowerRegistration() { followerGeneration++; deps.stopFollowerRegistration(); },
-  };
-}
-
-function createTelegramThreadTargetObservationHandler<TContext>(
-  deps: TelegramThreadCapabilityRuntimeDeps<TContext>,
-): TelegramThreadTargetObservationHandler<TContext> {
-  let transitionPending = false;
-  return async (ctx) => {
-    if (transitionPending) return;
-    if (deps.topicTargetStore.getBotState().threadMode === "enabled") return;
-    transitionPending = true;
-    const isCurrent = deps.lifecycle?.capture() ?? (() => true);
-    try {
-      await applyTelegramThreadCapability(
-        ctx,
-        true,
-        "thread-target-observed",
-        deps,
-        isCurrent,
-      );
-    } catch (error) {
-      if (!isCurrent()) return;
-      deps.recordEvent("bus", error, { phase: "thread-target-observed" });
-    } finally {
-      transitionPending = false;
-    }
-  };
-}
-
-export function canProbeTelegramThreadCapability<TContext>(
-  ctx: TContext,
-  deps: Pick<
-    TelegramThreadCapabilityRuntimeDeps<TContext>,
-    "ownsLock" | "isFollowerRegistered"
-  >,
-): boolean {
-  return deps.ownsLock(ctx) || deps.isFollowerRegistered?.() === true;
-}
-
-export function createTelegramThreadCapabilityMonitor<TContext>(
-  deps: TelegramThreadCapabilityRuntimeDeps<TContext>,
-): TelegramThreadCapabilityMonitor<TContext> {
-  const intervalMs =
-    deps.intervalMs ?? TELEGRAM_THREAD_CAPABILITY_MONITOR_INTERVAL_MS;
-  let interval: ReturnType<typeof setInterval> | undefined;
-  let generation = 0;
-  let transitionPromise: Promise<void> | undefined;
-  let consecutiveDisabledProbes = 0;
-  // An absent leader endpoint repeats one identical probe failure every interval; the port collapses the run.
-  const capabilityFailureLog = guardTelegramRepeatedFailureLog(deps.failureLog);
-  const stop = (): void => {
-    generation += 1;
-    capabilityFailureLog.reset();
-    if (interval) clearInterval(interval);
-    interval = undefined;
-    deps.lifecycle?.invalidate();
-  };
-  const check = (ctx: TContext): void => {
-    if (transitionPromise || !canProbeTelegramThreadCapability(ctx, deps)) {
-      return;
-    }
-    const expectedGeneration = generation;
-    const isLifecycleCurrent = deps.lifecycle?.capture() ?? (() => true);
-    const isCurrent = (): boolean =>
-      generation === expectedGeneration && isLifecycleCurrent();
-    let tracked: Promise<void>;
-    // A registered follower learns the capability from the leader's heartbeat instead of probing through the bus.
-    const relayed = deps.ownsLock(ctx) ? undefined : deps.getRelayedThreadCapability?.();
-    tracked = (relayed !== undefined ? Promise.resolve(relayed) : readTelegramThreadCapability(deps, isCurrent))
-      .then(async (threadModeEnabled) => {
-        if (!isCurrent()) return;
-        capabilityFailureLog.settled();
-        if (threadModeEnabled === undefined) {
-          if (
-            deps.topicTargetStore.getBotState().threadMode !== "enabled" &&
-            !deps.getPollingStartedWithTelegramBus() &&
-            deps.ownsLock(ctx)
-          ) {
-            await applyTelegramThreadCapability(
-              ctx,
-              true,
-              "capability-monitor-retry",
-              deps,
-              isCurrent,
-            );
-          }
-          return;
-        }
-        if (threadModeEnabled) consecutiveDisabledProbes = 0;
-        const botState = deps.topicTargetStore.getBotState();
-        const current = botState.threadMode;
-        // Persisted capability is not proof that this owner started its local bus.
-        if (threadModeEnabled && current === "enabled" &&
-            (deps.getPollingStartedWithTelegramBus() || !deps.ownsLock(ctx))) return;
-        if (!threadModeEnabled && current === "disabled") {
-          if (
-            !deps.ownsLock(ctx) ||
-            !hasTelegramClassicRestoreFailure(botState)
-          ) {
-            return;
-          }
-          await applyTelegramThreadCapability(
-            ctx,
-            false,
-            "capability-monitor-disabled-confirmed",
-            deps,
-            isCurrent,
-          );
-          return;
-        }
-        if (
-          !threadModeEnabled &&
-          hasTelegramThreadCapabilityBindings(deps.topicTargetStore)
-        ) {
-          consecutiveDisabledProbes += 1;
-          if (
-            consecutiveDisabledProbes <
-            TELEGRAM_THREAD_CAPABILITY_DISABLED_CONFIRMATION_PROBES
-          ) {
-            deps.recordEvent("bus", "Telegram Threaded Mode probe deferred", {
-              phase: "capability-monitor-disabled",
-              reason: "active-thread-bindings-present",
-              consecutiveDisabledProbes,
-            });
-            return;
-          }
-        }
-        await applyTelegramThreadCapability(
-          ctx,
-          threadModeEnabled,
-          threadModeEnabled
-            ? "capability-monitor-enabled"
-            : consecutiveDisabledProbes >=
-                TELEGRAM_THREAD_CAPABILITY_DISABLED_CONFIRMATION_PROBES
-              ? "capability-monitor-disabled-confirmed"
-              : "capability-monitor-disabled",
-          deps,
-          isCurrent,
-        );
-      })
-      .catch((error) => {
-        if (!isCurrent()) return;
-        capabilityFailureLog.record(error);
-      })
-      .finally(() => {
-        if (transitionPromise === tracked) transitionPromise = undefined;
-      });
-    transitionPromise = tracked;
-  };
-  return {
-    start(ctx) {
-      stop();
-      // Disabled-mode confirmation counts consecutive probes of one run, never observations from before a restart.
-      consecutiveDisabledProbes = 0;
-      const expectedGeneration = generation;
-      interval = setInterval(() => {
-        if (generation !== expectedGeneration) return;
-        try {
-          check(ctx);
-        } catch (error) {
-          try {
-            stop();
-          } catch {
-            /* Timer shutdown must not escape the callback. */
-          }
-          capabilityFailureLog.record(error);
-        }
-      }, intervalMs);
-      interval.unref?.();
-    },
-    stop,
-  };
+export function getTelegramPrivateThreadCapability(bot: { has_topics_enabled?: unknown }): boolean | undefined {
+  return typeof bot.has_topics_enabled === "boolean" ? bot.has_topics_enabled : undefined;
 }
 
 export class TelegramPollingBatchValidationError extends Error {
@@ -1962,8 +1094,7 @@ export interface TelegramPollLoopTransportPorts<
     acceptedThroughUpdateId?: number,
     evidence?: PollingDigest[],
   ) => MaybePromise<unknown>;
-  capturePollingAdmission?: (current: () => boolean) => PollingBootstrap & {
-    current: () => boolean;
+  capturePollingAdmission?: (current: () => boolean) => PollingGrant & {
     append: (updates: readonly TUpdate[], cursor: number, expectedCursor: number | undefined,
       evidence: PollingDigest[] | undefined, preventRetry: () => void, cutover?: DisjointCutover) => Promise<void>;
   };
@@ -2139,6 +1270,7 @@ async function requestTelegramUpdatesWithinBudget<
   body: Record<string, unknown>,
   originalGetUpdates?: TelegramPollLoopDeps<TUpdate, TContext>["getUpdates"],
   assertAuthority?: () => void,
+  ordinaryGuard?: PollingGrant["ordinaryGuard"],
 ): Promise<TUpdate[]> {
   if (deps.signal.aborted) throw getTelegramPollingAbortReason(deps.signal);
   const configuredBudgetMs = deps.getUpdatesRequestBudgetMs?.(body);
@@ -2179,7 +1311,8 @@ async function requestTelegramUpdatesWithinBudget<
       const request = originalGetUpdates ?? deps.getUpdates;
       if (!assertAuthority) return request.call(deps, body, controller.signal);
       assertAuthority();
-      return request.call(deps, body, controller.signal, assertAuthority);
+      const local = ordinaryGuard?.request === request ? ordinaryGuard.assertGeneration : assertAuthority;
+      return request.call(deps, body, controller.signal, local);
     })
     .catch((error) => {
       if (controller.signal.aborted) {
@@ -2553,7 +1686,7 @@ export async function runTelegramPollLoop<
         getUpdatesRequestBudgetMs: deps.getUpdatesRequestBudgetMs, appendUpdateBatch: deps.appendUpdateBatch,
         getAcceptedThroughUpdateId: deps.getAcceptedThroughUpdateId, signalUpdateWorker: deps.signalUpdateWorker, onFirstUpdateBatch: observe } : undefined;
       const token = owner?.config.botToken;
-      let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates, assertOrdinaryOwner);
+      let updates = await requestTelegramUpdatesWithinBudget(deps, request, owner?.getUpdates, assertOrdinaryOwner, ordinary?.ordinaryGuard);
       if (ordinary && !ordinary.current()) return;
       const observedPort = Object.getOwnPropertyDescriptor(deps, "onFirstUpdateBatch");
       if ((observedPort && !Object.hasOwn(observedPort, "value")) || observedPort?.value !== observe)

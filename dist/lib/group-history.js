@@ -5,7 +5,7 @@
  */
 import { Type } from "@sinclair/typebox";
 import { TELEGRAM_DEFAULT_PROFILE_NAME, TELEGRAM_GROUP_HISTORY_TOOL_NAME, } from "./config.js";
-import { extractTelegramQuoteText, formatTelegramExternalReplyOrigin, } from "./media.js";
+import { extractTelegramQuoteText, formatTelegramExternalReplyOrigin, formatTelegramSenderLabel, } from "./media.js";
 export const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_MESSAGES = 512;
 export const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_AGE_MS = 60 * 60 * 1_000;
 export const TELEGRAM_GROUP_HISTORY_DEFAULT_MAX_BYTES = 256 * 1024;
@@ -79,20 +79,6 @@ function normalizeProfileName(profileName) {
 }
 function makeBucketKey(profileName, chatId, threadId) {
     return `${profileName}:${chatId}:${threadId ?? ""}`;
-}
-function formatHistorySenderLabel(from) {
-    if (!from)
-        return "unknown";
-    if (typeof from.username === "string" && from.username.trim()) {
-        return `@${from.username.trim().replace(/^@/u, "")}`;
-    }
-    const fullName = [from.first_name, from.last_name]
-        .filter((part) => typeof part === "string" && part.trim().length > 0)
-        .map((part) => part.trim())
-        .join(" ");
-    if (fullName)
-        return fullName;
-    return typeof from.id === "number" ? String(from.id) : "unknown";
 }
 function truncateHistoryText(value) {
     const trimmed = value.trim();
@@ -352,7 +338,7 @@ export function createTelegramGroupHistoryBuffer(options) {
                 replyToMessageId === undefined &&
                 message.external_reply
                 ? formatTelegramExternalReplyOrigin(message.external_reply, {
-                    formatUser: (user) => user ? formatHistorySenderLabel(user) : undefined,
+                    formatUser: (user) => user ? formatTelegramSenderLabel(user) ?? "unknown" : undefined,
                 })
                 : undefined;
             const externalReplyFrom = externalOrigin?.from
@@ -364,7 +350,7 @@ export function createTelegramGroupHistoryBuffer(options) {
                 messageId,
                 timestampMs,
                 ...(typeof senderId === "number" ? { senderId } : {}),
-                senderLabel: formatHistorySenderLabel(message.from),
+                senderLabel: formatTelegramSenderLabel(message.from) ?? "unknown",
                 ...(message.from?.is_bot ? { isBot: true } : {}),
                 ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
                 ...(externalReplyFrom ? { externalReplyFrom } : {}),
@@ -543,13 +529,15 @@ export function registerTelegramGroupHistoryTool(pi, deps) {
             if (!turn || turn.surface !== "group") {
                 throw new Error("telegram_group_history is only available during an active Telegram group turn.");
             }
-            const result = deps.buffer.query({
-                profileName: deps.getActiveProfileName(),
-                chatId: turn.chatId,
-                threadId: turn.target?.threadId,
-                access: deps.getProfileAccess?.(),
-                params,
+            const profileName = deps.getActiveProfileName();
+            const { chatId } = turn, threadId = turn.target?.threadId;
+            const result = await deps.buffer.query({
+                profileName, chatId, threadId, access: deps.getProfileAccess?.(), params,
             });
+            // A Worker reply can outlive the requesting turn even when registration is unchanged.
+            if (deps.getActiveTurn() !== turn || turn.surface !== "group" || turn.chatId !== chatId ||
+                turn.target?.threadId !== threadId || deps.getActiveProfileName() !== profileName)
+                throw new Error("Telegram group history request is no longer current.");
             return {
                 content: [
                     {

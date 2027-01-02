@@ -238,10 +238,12 @@ function harness(cwd = "/repo/extensions") {
   const reconciler = createTelegramThreadDisplayReconciler({
     store: {
       listWorkspaceBindings: store.listWorkspaceBindings,
-      setWorkspaceDisplayTitle: store.setWorkspaceDisplayTitle,
-      async persist() {
+      async load() {},
+      async persist() { state.persists++; },
+      async commitWorkspaceDisplayTitle(binding, title, current) {
         state.persists++;
         if (state.persistFailure) throw new Error("disk unavailable");
+        return current() && store.setWorkspaceDisplayTitle(binding, title);
       },
     },
     getMode: () => state.mode,
@@ -338,11 +340,24 @@ test("Failed persistence retries acknowledged metadata without another Telegram 
   const fixture = harness();
   fixture.state.persistFailure = true;
   await assert.rejects(fixture.reconcile(), /disk unavailable/);
-  assert.equal(fixture.store.listWorkspaceBindings()[0].displayTitle, "A");
+  assert.equal(fixture.store.listWorkspaceBindings()[0].displayTitle, undefined);
   fixture.state.persistFailure = false;
   assert.deepEqual(await fixture.reconcile(), { changed: 0 });
   assert.deepEqual(fixture.state.calls, ["A"]);
   assert.equal(fixture.state.persists, 2);
+  assert.equal(fixture.store.listWorkspaceBindings()[0].displayTitle, "A");
+});
+
+test("An unpersisted title ACK cannot authorize a replacement registration", async () => {
+  const fixture = harness();
+  fixture.state.persistFailure = true;
+  await assert.rejects(fixture.reconcile(), /disk unavailable/);
+  fixture.state.registrationGeneration++;
+  fixture.state.persistFailure = false;
+  fixture.state.editResult = false;
+  await assert.rejects(fixture.reconcile(), /not acknowledged/);
+  assert.deepEqual(fixture.state.calls, ["A", "A"]);
+  assert.equal(fixture.store.listWorkspaceBindings()[0].displayTitle, undefined);
 });
 
 test("Concurrent reconciliation is serialized and uses the committed title", async () => {

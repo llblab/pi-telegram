@@ -1713,10 +1713,17 @@ export function createTelegramDeliveryRuntime(deps) {
         return Promise.race([publish, terminated]);
     }
     const canAnswer = (entry, query, assertAuthority) => {
-        if (entry.phase !== "waiting" || query.from?.id !== entry.authority.operatorId ||
+        if (query.from?.id !== entry.authority.operatorId ||
             query.message?.chat?.id !== entry.handle.target.chatId ||
-            query.message?.message_thread_id !== entry.handle.target.threadId ||
-            query.message?.message_id !== entry.messageId || !questionCurrent(entry))
+            query.message?.message_thread_id !== entry.handle.target.threadId)
+            return false;
+        // Classic can receive a reserved tap before the send ACK. Keep the durable
+        // update retryable until we can compare the actual published message ID.
+        const messageId = query.message?.message_id;
+        if (entry.kind === "confirmation" && entry.phase === "opening" && entry.handle.target.threadId === undefined &&
+            messageId !== undefined && Number.isSafeInteger(messageId) && messageId > 0 && questionCurrent(entry))
+            throw new Error("Telegram confirmation publication is still pending.");
+        if (entry.phase !== "waiting" || messageId !== entry.messageId || !questionCurrent(entry))
             return false;
         assertAuthority?.();
         return entry.kind === "attachment" || !captureQuestionAuthority || questionCurrent(entry);
@@ -2669,16 +2676,16 @@ export function createTelegramBridgeDeliveryRuntime(deps) {
             const target = Object.freeze(address);
             const permitted = () => {
                 const policy = getPolicyView();
-                return policy.ownsDirect && policy.canDeliver && policy.allowedChatId !== undefined &&
+                return (groupDelivery.ownsWorkerHost?.() ?? policy.ownsDirect) && policy.canDeliver && policy.allowedChatId !== undefined &&
                     deps.isTransportActive?.() !== false && deps.getProfileName?.() === profile &&
                     (!source || policy.allowedChatId === source.senderId && source.isCurrent() &&
-                        groupDelivery.getDirectJournalBindingKey() === source.journalBindingKey) &&
+                        groupDelivery.getJournalBindingKey() === source.journalBindingKey) &&
                     groupDelivery.isAllowed(kind, profile, target);
             };
             if (!permitted())
                 return undefined;
             const profileCurrent = groupDelivery.captureProfileScope(profile);
-            const transport = groupDelivery.captureDirectAuthority();
+            const transport = groupDelivery.captureHostAuthority();
             if (!transport)
                 return undefined;
             let lost = false;
@@ -2701,10 +2708,12 @@ export function createTelegramBridgeDeliveryRuntime(deps) {
             catch {
                 return undefined;
             }
+            const id = randomBytes(16).toString("hex");
+            let part = 0;
             const call = (method, body, assertAuthority) => groupDelivery.call(method, body, {
                 assertAuthority, maxAttempts: 1, retryRateLimit: false,
                 retrySafety: method === "getChat" ? "safe" : "non-idempotent",
-            });
+            }, { id, part: part++, threadId: target.threadId, updateId: source?.updateId });
             return {
                 target, assertCurrent,
                 ...(source ? { kind: "group-reply", messageId: source.messageId, claim: () => source.claim() } : {

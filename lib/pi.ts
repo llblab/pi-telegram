@@ -4,6 +4,8 @@
  * Owns direct pi SDK imports and exposes narrow bridge-facing helpers/types for the extension composition layer
  */
 
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type {
@@ -259,6 +261,14 @@ export function createExtensionApiRuntimePorts(
     ports.captureCommandProvider = capture;
   }
   return ports;
+}
+
+// Only standalone source callers need native resolution. Pi exposes an import-only
+// package entry and both prompt menus read metadata synchronously.
+export function parsePromptFrontmatter(source: string) {
+  const entry = import.meta.resolve("@earendil-works/pi-coding-agent");
+  const sdk = createRequire(import.meta.url)(fileURLToPath(entry)) as typeof import("@earendil-works/pi-coding-agent");
+  return sdk.parseFrontmatter(source);
 }
 
 type PiSettingsManagerFactory = {

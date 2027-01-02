@@ -225,7 +225,7 @@ type TelegramTurnProtectionRelease = (() => void) & {
     assertCurrent?: () => void;
 };
 /** Return undefined only where protection does not apply; a refused acquisition must throw. */
-export type TelegramAcquireActiveTurnProtection = (target: TelegramQueueTarget) => TelegramTurnProtectionRelease | undefined;
+export type TelegramAcquireActiveTurnProtection = (target: TelegramQueueTarget, prompts: readonly PendingTelegramTurn[]) => TelegramTurnProtectionRelease | undefined;
 export declare function createTelegramQueueStore<TContext = unknown>(initialItems?: TelegramQueueItem<TContext>[]): TelegramQueueStateStore<TContext>;
 export declare function createTelegramTransportStampRuntime(deps: {
     getProfileName(): string | undefined;
@@ -371,6 +371,7 @@ export interface TelegramSteerBoundaryRuntimeDeps<TContext> extends TelegramQueu
     isItemCurrent: (item: PendingTelegramTurn, ctx: TContext) => boolean;
     getActiveTurn: () => PendingTelegramTurn | undefined;
     acquireActiveTurnProtection?: TelegramAcquireActiveTurnProtection;
+    capturePacketAuthority?: (target: TelegramQueueTarget, packet: readonly PendingTelegramTurn[]) => (() => void) | undefined;
     commitPacket: (items: readonly PendingTelegramTurn[], ctx: TContext) => boolean;
     discardItem: (item: PendingTelegramTurn, ctx: TContext) => boolean;
     updateStatus: (ctx: TContext) => void;

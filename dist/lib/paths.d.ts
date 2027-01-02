@@ -26,8 +26,8 @@ export declare function resolveAgentDir(input?: TelegramAgentDirResolutionInput)
  */
 export declare function requireTelegramStoragePathReference(path: string, expectedPath: string): string;
 /** Telegram bridge configuration file (<agentDir>/telegram.json). */
-export declare function resolveTelegramConfigPath(): string;
-/** Telegram bridge temporary directory (<agentDir>/tmp/pi-telegram); releases before 0.52.0 used `tmp/telegram`. */
+export declare function resolveTelegramConfigPath(agentDir?: string): string;
+/** Stable storage generation, not the running package version. Never reuse the pre-Worker root. */
 export declare function resolveTelegramTempDir(agentDir?: string): string;
 /** Consolidated-root service artifacts (transaction guards, staging and IPC), never session custody. */
 export declare function resolveTelegramRuntimeDir(agentDir?: string): string;
@@ -35,11 +35,13 @@ export declare function resolveTelegramRuntimeDir(agentDir?: string): string;
 export declare function resolveTelegramArtifactDirectory(path: string): string;
 /** Consolidated runtime state for every logical profile. */
 export declare function resolveTelegramStatePath(agentDir?: string): string;
-/** Flat attachment scratch directory (<agentDir>/tmp/pi-telegram/attachments). */
+/** Flat attachment scratch directory (<agentDir>/tmp/tg-0.75.0/attachments). */
 export declare function resolveTelegramAttachmentsDir(agentDir?: string): string;
+/** A coordinated upgrade can still encounter a running pre-Worker poller. */
+export declare function resolvePreWorkerTelegramStatePath(agentDir?: string): string;
 /** Read-only pre-0.52.0 ownership file, consulted only to refuse a second poller beside a live older leader. */
 export declare function resolveLegacyTelegramOwnersPath(agentDir?: string): string;
-/** Telegram transport ownership store (<agentDir>/tmp/pi-telegram/owners.json). */
+/** Telegram transport ownership store (<agentDir>/tmp/tg-0.75.0/owners.json). */
 export declare function resolveTelegramOwnersPath(): string;
 export declare function getTelegramProfilePathSuffix(profileName?: string): string;
 export declare function resolveTelegramProfileTempFilePath(baseName: string, extension: string, agentDir?: string, profileName?: string): string;
@@ -62,7 +64,7 @@ export declare function getTelegramJournalPublicationPaths(path: string, runtime
 export declare function resolveTelegramThreadCleanupWorkPath(agentDir?: string, profileName?: string): string;
 /** Durable agent-authored channel post journal. */
 export declare function resolveTelegramChannelPostJournalPath(agentDir?: string, profileName?: string): string;
-/** Durable inbound update journal (<agentDir>/tmp/pi-telegram/inbox[.<profile>].json). */
+/** Durable inbound update journal (<agentDir>/tmp/tg-0.75.0/inbox[.<profile>].json). */
 export declare function resolveTelegramUpdateJournalPath(agentDir?: string, profileName?: string): string;
 /** Profile-only callback shape; binds storage to the configured agent directory. */
 export declare function resolveTelegramUpdateJournalPathForProfile(profileName?: string): string;
@@ -77,9 +79,9 @@ export declare function resolveTelegramFollowerJournalPath(recipientBindingKey: 
 export declare function encodeTelegramSessionDirectoryName(sessionId: string): string | undefined;
 /** Inverse of `encodeTelegramSessionDirectoryName`; undefined unless the name is exactly canonical. */
 export declare function decodeTelegramSessionDirectoryName(name: string): string | undefined;
-/** Root of every session folder (<agentDir>/tmp/pi-telegram/sessions). */
+/** Root of every session folder (<agentDir>/tmp/tg-0.75.0/sessions). */
 export declare function resolveTelegramSessionsDir(agentDir?: string): string;
-/** One session's folder (<agentDir>/tmp/pi-telegram/sessions/<session id>). */
+/** One session's folder (<agentDir>/tmp/tg-0.75.0/sessions/<session id>). */
 export declare function resolveTelegramSessionDir(sessionId: string, agentDir?: string): string;
 /** Hash naming one recipient incarnation inside its session folder; unchanged from the former follower inbox. */
 export declare function getTelegramRecipientJournalHash(recipientBindingKey: string): string;

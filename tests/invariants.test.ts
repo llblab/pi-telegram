@@ -421,7 +421,7 @@ test("CI shards cover every domain file exactly once with bounded deadlines", ()
   assert.deepEqual(Array.from(validateWorkflowSource.matchAll(/- os: macos-26-intel\s+suite: domains\s+shard: (\d+)/g),
     (match) => Number(match[1])), [0, 1, 2]);
   for (const os of ["ubuntu-latest", "windows-latest", "macos-26-intel"]) {
-    const count = os === "windows-latest" ? 4 : os === "macos-26-intel" ? 11 : 8;
+    const count = os === "macos-26-intel" ? 11 : 8;
     const matrix = new RegExp(`- os: ${os}\\s+suite: integration\\s+integrationShard: (\\d+)\\s+integrationCount: (\\d+)\\s+shardName: ", integration ([^"\\n]+)"`, "g");
     const expected = Array.from({ length: count }, (_, index) => [String(index), String(count), `${index + 1}/${count}`]);
     const configured = Array.from(validateWorkflowSource.matchAll(matrix), match => match.slice(1));
@@ -551,7 +551,7 @@ test("Integration CI name shards are exhaustive, disjoint and use actual registr
   }
   for (let index = 0; index < 4; index++) {
     const original = all.filter(name => createHash("sha256").update(name).digest().readUInt32BE(0) % 4 === index);
-    assert.deepEqual(partitions.get(4)![index], original, "The original four-way mapping remains unchanged for Windows and legacy selectors");
+    assert.deepEqual(partitions.get(4)![index], original, "The original four-way mapping remains unchanged for legacy selectors");
     assert.deepEqual([...partitions.get(8)![index]!, ...partitions.get(8)![index + 4]!].sort(), [...original].sort(),
       "Each Linux eight-way pair refines one original bucket without omissions or duplicates");
   }
@@ -827,6 +827,13 @@ test("Release CI gates publication on confirmed reuse or a successful tag matrix
   assert.equal(confirm?.if, "needs.evidence.outputs.route == 'reuse'");
   assert.equal(confirm?.env?.EXPECTED_PROOF, "${{ needs.evidence.outputs.proof }}");
   assert.ok(preflight.some(step => step.run === "npm run audit" && !step.if));
+  const preview = preflight.find(step => step.run?.startsWith("npm pack --dry-run --json"));
+  assert.equal(preview?.if, steps[publishIndex]!.if);
+  const published = steps.slice(publishIndex + 1).find(step => step.run?.includes("npm-pack.json"));
+  for (const path of ["dist/lib/transport-worker.js", "dist/lib/generative-app-worker.mjs"]) {
+    assert.ok(preview?.run?.includes(path), `Check ${path} before publishing`);
+    assert.ok(published?.run?.includes(path), `Verify ${path} in the registry package`);
+  }
 });
 
 test("Release CI validates exact tags and publishes through npm Trusted Publisher", () => {
@@ -1038,9 +1045,9 @@ test("Node eval readiness bounds startup separately from execution and actual dr
   }), /did not exit \(execution\/drain\)/u);
   const integration = readFileSync(join(PROJECT_ROOT, "tests", "integration.test.ts"), "utf8");
   const start = integration.indexOf('} of followerSdkFirstSendScenarios) for (const rich of richModes)');
-  const end = integration.indexOf('test("Source composition root wires Artifact Delivery', start);
+  const end = integration.indexOf("\n}, ", start);
   assert.ok(start >= 0 && end > start);
-  const follower = integration.slice(start, end);
+  const follower = integration.slice(start, integration.indexOf("\n", end + 1));
   assert.match(follower, /timeoutMs: 20000,\s*readiness: \{ stdoutPrefix: "follower-carrier-phase:import-complete:", startupTimeoutMs: 20000 \}/u,
     "Follower cold startup must be bounded separately from the original twenty-second work/drain guard");
   assert.match(follower, /\}, 45000\);/u, "The outer guard must retain only five seconds beyond the fixed forty-second child total");
@@ -1200,8 +1207,11 @@ test("Entrypoint stays free of direct Node runtime imports", () => {
 test("Production journal writers remain scoped or lifecycle-owned", () => {
   const source = readFileSync(join(PROJECT_ROOT, "lib/extension.ts"), "utf8");
   assert.doesNotMatch(source, /binding\.journal\.append(?:Batch|Admitted)\(/u);
-  assert.match(source, /withTelegramResolvedUpdateJournalReference\(\{[\s\S]*?captureTelegramLegacyCursorTransfer\(\s*binding,/u);
-  assert.match(source, /appendForwarded: followerAdmissionLifecycleRuntime\.appendForwarded/u);
+  const worker = readFileSync(join(PROJECT_ROOT, "lib/transport-worker.ts"), "utf8");
+  const updates = readFileSync(join(PROJECT_ROOT, "lib/updates.ts"), "utf8");
+  assert.match(worker, /prepareCursor: createTelegramPollingCursorPreparation\(/u);
+  assert.match(updates, /withTelegramResolvedUpdateJournalReference\(\{\s*registry: references, resolveBinding, referenceClass: "polling-cursor",\s*operation\(binding\) \{\s*const transfer = captureTelegramLegacyCursorTransfer\(binding, resolveBinding,[^{}]*deps\.unifiedInput \? references : undefined\);\s*return cutOverTelegramPollingCursor\(\{[^{}]*\.\.\.transfer,\s*async removeLegacyCursor\(confirm\) \{\s*await cursor\.remove\(confirm, transfer\.guardRemoval\)/u);
+  assert.match(source, /durableAdmission: unifiedInput\.admission/u);
   assert.doesNotMatch(source, /createTelegram(?:Input|Update)JournalStore\(/u);
 });
 
@@ -1226,9 +1236,12 @@ test("Production journal resolver reads remain scoped or lifecycle-owned", () =>
   const source = readFileSync(join(PROJECT_ROOT, "lib/extension.ts"), "utf8");
   assert.doesNotMatch(source,
     /resolveTelegram\w*JournalBinding\(\)\?\.journal\.read/u);
-  assert.ok((source.match(/withTelegramResolvedUpdateJournalReference\(/gu) ?? []).length >= 4);
+  assert.match(source, /getAcceptedThroughUpdateId\(\) \{\s*try \{\s*return Journal\.withTelegramResolvedUpdateJournalReference\(\{[^{}]*referenceClass: "polling-cursor",\s*operation\(binding\) \{\s*return binding\.readUnifiedPollingCursor\?\.\(\)/u);
+  assert.match(source, /readSourceAdmittedAtMs\(sourceUpdateId\) \{\s*return Journal\.withTelegramResolvedUpdateJournalReference\(\{[^{}]*referenceClass: "private-source-observation",\s*operation\(binding\) \{\s*return binding\.readForProtection/u);
   assert.match(source, /withJournalReference\(binding, operation\)/u);
-  assert.match(source, /acquireSourceReference\(role, binding\)/u);
+  assert.match(source, /acquireSourceReference\(binding\) \{\s*return telegramJournalReferenceRegistry\.acquire\(\{\s*referenceClass: "follower-lifecycle",\s*recoveryKey: binding\.recoveryKey,/u);
+  const worker = readFileSync(join(PROJECT_ROOT, "lib/transport-worker.ts"), "utf8");
+  assert.match(worker, /references\.acquire\(\{\s*referenceClass: "leader-lifecycle",\s*recoveryKey: source\.recoveryKey\b/u);
 });
 
 test("Extension composition stays free of local runtime adapters", () => {
@@ -1248,7 +1261,7 @@ test("Extension composition stays free of local runtime adapters", () => {
   assert.equal(source.includes("!."), false);
   assert.equal(/\bpi\./.test(source), false);
   assert.equal(source.includes("Threads.createTelegramTopicTargetRenamer"), false);
-  assert.match(source, /telegramBusLeaderRuntime\.renameLeaderThreadAdmitted\s*\(/u);
+  assert.match(source, /telegramBusFollowerRegistration\.renameThread\?\.\s*\(/u);
   assert.deepEqual(
     [
       "Queue.createTelegramQueueMutationController",
@@ -1328,7 +1341,6 @@ test("Production Workspace capacity rotation requires explicit demand", () => {
   for (const factory of [
     "createTelegramObservedTopicLifecycleSyncHandler",
     "createTelegramInboundRouteRuntime",
-    "createTelegramBusLeaderRuntimeAssembly",
     "createTelegramThreadDisconnectAssembly",
   ]) {
     assert.match(
@@ -1343,6 +1355,9 @@ test("Production Workspace capacity rotation requires explicit demand", () => {
     compositionSource,
     /getExternalReservedSlots:\s*function\s*\(\)/u,
   );
+  const workerSource = readFileSync(join(PROJECT_ROOT, "lib", "transport-worker.ts"), "utf8");
+  const leaderAssembly = stripSourceTextAndComments(workerSource.slice(workerSource.indexOf("const leader = createTelegramBusLeaderRuntimeAssembly")));
+  assert.match(leaderAssembly, /runWorkspaceOperation:\s*workspaceOperation\.run/u);
   const busLeaderSource = readFileSync(
     join(PROJECT_ROOT, "lib", "bus-leader.ts"),
     "utf8",
@@ -1379,13 +1394,13 @@ test("Production Workspace capacity rotation requires explicit demand", () => {
     );
   });
   assert.deepEqual(productionConsumers, []);
-  assert.match(compositionSource, /workspaceRotation:\s*\{[\s\S]*?getAdmission:\s*workspaceAdmissionRuntime\.resolve,[\s\S]*?runExclusive:\s*telegramWorkspaceOperationRuntime\.runExclusive,[\s\S]*?deleteThread:\s*directTelegramApiRuntime\.deleteWorkspaceThread/u);
+  assert.match(leaderAssembly, /workspaceRotation:\s*\{[\s\S]*?getAdmission:\s*getWorkspaceAdmission,[\s\S]*?runExclusive:\s*workspaceOperation\.runExclusive,[\s\S]*?deleteThread:\s*api\.deleteWorkspaceThread/u);
   assert.match(busLeaderSource, /createTelegramWorkspaceSlotRotation\s*\(/u);
   assert.match(busLeaderSource, /const restoringWorkspace\s*=\s*envelope\.kind === "follower\.restoreWorkspace";/u);
   assert.match(busLeaderSource, /const demandNewConnection\s*=\s*envelope\.kind === "follower\.register"\s*&&\s*envelope\.demandNewConnection === true;/u);
   assert.match(busLeaderSource, /const liveConnectionEvictionCompatible = \(\) =>\s*supportsTelegramBusLiveConnectionEviction\(\s*deps\.protocolIdentity,\s*envelope\.registration\.protocol,?\s*\)/u);
   assert.match(busLeaderSource, /!restoringWorkspace\s*&&\s*demandNewConnection\s*&&\s*liveConnectionEvictionCompatible\(\)\s*&&\s*deps\.runWithWorkspaceCapacity\s*\?\s*deps\.runWithWorkspaceCapacity\(register\)\s*:\s*register\(\)/u);
-  assert.match(busLeaderSource, /provisionLeaderTarget: \(ctx, automaticStartup, explicitReconnect, isStarting\) => \{\s*const reconnect = !automaticStartup && explicitReconnect === true;[^{}]*[\s\S]*?return reconnect && runWithWorkspaceCapacity\s*\?\s*runWithWorkspaceCapacity\(provision\)\s*:\s*provision\(\)/u);
+  assert.match(busLeaderSource, /const provisionOwnLeaderTarget:[\s\S]*?deps\.provisionLeaderTarget \?\?\s*\(\(ctx:[^{}]*=> \{\s*const reconnect = !automaticStartup && explicitReconnect === true;[^{}]*[\s\S]*?return reconnect && runWithWorkspaceCapacity\s*\?\s*runWithWorkspaceCapacity\(provision\)\s*:\s*provision\(\)/u);
   assert.equal((busLeaderSource.match(/\brunWithWorkspaceCapacity\s*\(/gu) ?? []).length, 2);
 });
 

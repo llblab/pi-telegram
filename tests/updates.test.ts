@@ -105,6 +105,7 @@ import {
 } from "../lib/queue.ts";
 import { resolveTelegramSessionJournalPath, resolveTelegramSessionPollingJournalPath, resolveTelegramTempDir } from "../lib/paths.ts";
 import { captureTelegramBusHandoffSource, createTelegramBusHandoffSession, createTelegramBusFollowerRegistrationState } from "../lib/bus-follower.ts";
+import { forwardingSource, ordinaryRecipientView } from "./fixtures/forwarding-source.ts";
 import { delayedWorkspaceAdmission, sweepFromPeer } from "./fixtures/workspace.ts";
 import { createTelegramJournalSourceSerialization, withTelegramJournalFamilyTransaction,
   createTelegramUpdateJournalBindingKey,
@@ -2769,6 +2770,9 @@ test("Queue admission validates every grouped source before publishing reports",
       ]),
     /update 71 requires one exact queue receipt/u,
   );
+  assert.throws(() => reportTelegramQueueAdmission([first.message], [{
+    queueKind: "prompt", receiptId: "missing-carrier", sourceUpdateIds: [71, 72],
+  }]), /72/);
   assert.deepEqual(reports, []);
 });
 
@@ -3932,7 +3936,6 @@ for (const fault of ["none", "suspend-during-cutover", "conflict-after-hint", "s
       const cutover = Promise.withResolvers<void>(), cutoverEntered = Promise.withResolvers<void>(), hinted = Promise.withResolvers<void>();
       let scope: { isCurrent(): boolean } | undefined, fenced: typeof scope, references = 0;
       let worker: ReturnType<typeof createTelegramUpdateAdmissionWorkerRuntime<TelegramJournaledUpdate & TelegramUpdateFlow, typeof ctx>> | undefined;
-      const binding = createTelegramUpdateAdmissionRuntimeBinding<typeof ctx>({ isFollowerRegistered: () => false });
       const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({
         resolveBinding: () => ({ runtimeKey: "host", recoveryKey: bindingKey, journal }),
         acquireSourceReference() { references++; return () => { references--; }; },
@@ -3951,9 +3954,6 @@ for (const fault of ["none", "suspend-during-cutover", "conflict-after-hint", "s
             } });
           return worker;
         } });
-      const follower = createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({ resolveBinding: () => undefined,
-        createWorker() { assert.fail("An unregistered follower role cannot prepare a worker"); } });
-      binding.bind({ leader: lifecycle, follower });
       const controller = Polling.createTelegramPollingController<typeof ctx>({ hasBotToken: () => true, stopTypingLoop: () => {}, updateStatus: () => {},
         async runPollLoop(_ctx, signal) {
           events.push("poll");
@@ -4004,7 +4004,7 @@ for (const fault of ["none", "suspend-during-cutover", "conflict-after-hint", "s
         assert.equal(hints.length, 1, "ordinary wakes never reissue the startup hint");
         assert.deepEqual(journal.read(), before, "ordering proof neither disposes nor executes custody");
       } finally {
-        cutover.resolve(); await runtime.suspend(); await lifecycle.onSessionShutdown(); await binding.onSessionShutdown(); lock.release();
+        cutover.resolve(); await runtime.suspend(); await lifecycle.onSessionShutdown(); lock.release();
       }
       assert.equal(references, 0);
     });
@@ -4471,19 +4471,34 @@ test("Raw handler group interest controls retention and dispatch without losing 
   clearGlobalRegistry();
   const registry = getTelegramUpdateHandlerRegistry();
   const events: string[] = [];
+  const buffer = structuredClone(registry.groupInterest);
+  assert.ok(buffer);
+  const wants = (id: number) => Updates.hasTelegramGroupInterest(buffer, id);
+  assert.equal(Updates.hasTelegramGroupInterest(undefined, -12), true);
+  assert.equal(wants(-12), false);
   const off = registerTelegramUpdateHandler(() => { events.push("callbacks"); }, { groupChatIds: [] });
   const ids = [-12];
   const scoped = registerTelegramUpdateHandler(() => { events.push("group"); }, { groupChatIds: ids });
   ids.push(-13);
+  assert.deepEqual([wants(-12), wants(-13)], [true, false]);
   assert.equal(registry.wantsGroupMessages?.(-12), true);
   assert.equal(registry.wantsGroupMessages?.(-13), false);
   await registry.dispatch({ edited_message: { chat: { id: -12, type: "group" } } });
   await registry.dispatch({ message: { chat: { id: -13, type: "supergroup" } } });
   await registry.dispatch({ callback_query: { message: { chat: { id: -13, type: "group" } } } });
   assert.deepEqual(events, ["group", "callbacks", "group"]);
-  const all = registerTelegramUpdateHandler(() => {});
+  const handler = () => {};
+  const previous = registerTelegramUpdateHandler(handler);
+  const all = registerTelegramUpdateHandler(handler);
+  previous();
   assert.equal(registry.wantsGroupMessages?.(-13), true);
+  assert.equal(wants(-13), true);
   all(); scoped();
+  assert.equal(wants(-12), false);
+  const overflow = registerTelegramUpdateHandler(() => {}, { groupChatIds: Array.from({ length: 257 }, (_, i) => -1 - i) });
+  assert.equal(wants(-1000), true);
+  overflow();
+  assert.equal(wants(-1000), false);
   assert.equal(registry.wantsGroupMessages?.(-12), false);
   off();
   clearGlobalRegistry();
@@ -5578,51 +5593,15 @@ test("Update worker owner runtime owns process/session identity and completion h
   });
   const receipt = { receiptId: "receipt", queueKind: "prompt" as const, sourceUpdateIds: [1, 2], journalBindingKey: "source" };
   runtime.onQueueReceiptCommitted(receipt, "ctx");
+  runtime.onQueueReceiptCommitted(receipt, "ctx", true);
   runtime.onUpdateCompleted(1, "ctx", "source");
   current = false;
   runtime.onQueueReceiptCommitted(receipt, "stale");
   runtime.onUpdateCompleted(2, "stale", "other");
-  assert.deepEqual(calls, ["queued:ctx:source:1,2", "dispatch:ctx", "reconcile:ctx", "dispatch:ctx", "completed:ctx:source:1"]);
+  assert.deepEqual(calls, ["queued:ctx:source:1,2", "dispatch:ctx", "reconcile:ctx", "queued:ctx:source:1,2", "dispatch:ctx", "dispatch:ctx", "completed:ctx:source:1"]);
 });
 
-test("Admission runtime binding owns late leader and follower selection", async () => {
-  let followerRegistered = false;
-  const binding = createTelegramUpdateAdmissionRuntimeBinding<string>({
-    isFollowerRegistered: () => followerRegistered,
-  });
-  const calls: string[] = [];
-  const createLifecycle = (name: string) =>
-    ({
-      ownsJournalBinding: (key: string) => key === name,
-      hasPendingQueueMutationForItem: () => name === "leader",
-      onSessionShutdown: async () => {
-        calls.push(name);
-      },
-    }) as unknown as ReturnType<
-      typeof createTelegramUpdateAdmissionLifecycleRuntime<string>
-    >;
-  const leader = createLifecycle("leader");
-  const follower = createLifecycle("follower");
-  binding.bind({ leader, follower });
-
-  assert.equal(binding.getActive(), leader);
-  followerRegistered = true;
-  assert.equal(binding.getActive(), follower);
-  assert.equal(binding.getLifecycleForJournalBinding("leader"), leader);
-  assert.equal(binding.getLifecycleForJournalBinding("follower"), follower);
-  assert.equal(
-    binding.hasPendingQueueMutationForItem({
-      chatId: 1,
-      replyToMessageId: 2,
-    }),
-    true,
-  );
-  await binding.onSessionShutdown();
-  assert.deepEqual(calls.sort(), ["follower", "leader"]);
-});
-
-test("Admission runtime assembly owns queue identity and leader/follower workers", async () => {
-  const leaderStorage = createTestUpdateWorkerJournal([1]);
+test("Pi admission keeps queue identity separate from registered recipient execution", async () => {
   const followerStorage = createTestUpdateWorkerJournal([2]);
   const unpublished = createTestUpdateWorkerJournal([3]);
   let followerRegistered = false;
@@ -5655,25 +5634,11 @@ test("Admission runtime assembly owns queue identity and leader/follower workers
         });
       },
     },
-    leader: {
-      resolveBinding: () => ({
-        runtimeKey: "leader-runtime",
-        recoveryKey: "leader-binding",
-        journal: {
-          ...leaderStorage.journal,
-          appendBatch: () => ({ nonExcludedUpdateIds: [] }),
-        },
-      }),
-      hasAuthority: () => true,
-    },
     follower: {
       resolveBinding: () => ({
         runtimeKey: "follower-runtime",
         recoveryKey: "follower-binding",
-        journal: {
-          ...(followerGeneration === "generation-2" ? unpublished : followerStorage).journal,
-          appendBatch: () => ({ nonExcludedUpdateIds: [] }),
-        },
+        journal: (followerGeneration === "generation-2" ? unpublished : followerStorage).journal,
       }),
       isRegistered: () => followerRegistered,
       getGeneration: () => followerGeneration,
@@ -5691,55 +5656,54 @@ test("Admission runtime assembly owns queue identity and leader/follower workers
     processBirthId: "42:start:1",
     sessionGeneration: 7,
   });
-  await assembly.leader.onSessionStart("leader-context");
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(assembly.leader.getJournalBindingKey(), "leader-binding");
-  assert.equal(runtimeBinding.getActive(), assembly.leader);
+  await assembly.follower.onSessionStart("offline");
+  assert.equal(assembly.follower.getJournalBindingKey(), undefined);
+  assert.equal(runtimeBinding.getActive(), undefined);
+  assert.equal(followerStorage.getReadCount(), 0);
 
   followerRegistered = true;
   await assembly.follower.onSessionStart("follower-context");
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(assembly.follower.getJournalBindingKey(), "follower-binding");
   assert.equal(runtimeBinding.getActive(), assembly.follower);
-  assert.deepEqual(handled, [
-    { updateId: 1, prepared: false },
-    { updateId: 2, prepared: true },
-  ]);
-  assert.deepEqual(classified, [1], "Recipient custody must never enter leader orphan classification");
+  assert.deepEqual(handled, [{ updateId: 2, prepared: true }]);
+  assert.deepEqual(classified, [], "Recipient custody must never enter leader orphan classification");
 
   followerGeneration = "generation-2";
   await assembly.follower.onTransportChanged("follower-context");
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(assembly.follower.getJournalBindingKey(), "follower-binding");
-  assert.deepEqual(handled.map(row => row.updateId), [1, 2], "Unpublished registration retains custody without execution");
+  assert.deepEqual(handled.map(row => row.updateId), [2], "Unpublished registration retains custody without execution");
   assert.deepEqual(unpublished.getUpdateIds(), [3]);
+  followerRegistered = false;
+  assert.equal(runtimeBinding.getActive(), undefined);
+  assert.equal(runtimeBinding.getLifecycleForJournalBinding("follower-binding"), assembly.follower);
+  assert.equal(runtimeBinding.getLifecycleForJournalBinding("foreign"), undefined);
   await runtimeBinding.onSessionShutdown();
+  assert.equal(assembly.follower.getState()?.phase, "stopped");
+  assert.equal(runtimeBinding.getLifecycleForJournalBinding("follower-binding"), assembly.follower);
 });
 
-for (const role of ["leader", "follower"] as const)
-test(`Admission runtime assembly fences source I/O on reference admission (${role})`, async () => {
+test(`Admission runtime assembly fences source I/O on reference admission`, async () => {
   const storage = createTestUpdateWorkerJournal([1]);
   const references = createTelegramUpdateJournalReferenceRegistry();
-  const binding = { runtimeKey: `runtime-${role}`, recoveryKey: `binding-${role}`, journal: {
-    ...storage.journal, appendBatch: () => ({ nonExcludedUpdateIds: [] }),
-  } };
+  const binding = { runtimeKey: `runtime-recipient`, recoveryKey: `binding-recipient`, journal: storage.journal };
   let denied = true, executions = 0;
-  const runtimeBinding = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: () => role === "follower" });
+  const runtimeBinding = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: () => true });
   const assembly = createTelegramUpdateAdmissionRuntimeAssembly<TelegramJournaledUpdate & TelegramUpdateFlow, string>({
     runtimeBinding,
-    acquireSourceReference(actualRole, source) {
-      assert.equal(actualRole, role); assert.equal(source.recoveryKey, binding.recoveryKey);
+    acquireSourceReference(source) {
+      assert.equal(source.recoveryKey, binding.recoveryKey);
       assert.equal(source.journal, binding.journal);
       if (denied) throw new Error("Original source reference refused");
-      return references.acquire({ referenceClass: actualRole === "leader" ? "leader-lifecycle" : "follower-lifecycle", recoveryKey: source.recoveryKey });
+      return references.acquire({ referenceClass: "follower-lifecycle", recoveryKey: source.recoveryKey });
     },
     owner: { instanceId: "reference-owner", processId: 42, processBirthId: "42:start:1", getSessionGeneration: () => 1,
       isContextCurrent: () => true, dispatchNext() {}, requestQueueHandoffReconciliation() {} },
     worker: { async defaultHandle() { executions++; } },
-    leader: { resolveBinding: () => binding, hasAuthority: () => true },
-    follower: { resolveBinding: () => binding, isRegistered: () => role === "follower", getGeneration: () => "generation-1", prepareUpdateForExecution: update => update },
+    follower: { resolveBinding: () => binding, isRegistered: () => true, getGeneration: () => "generation-1", prepareUpdateForExecution: update => update },
   });
-  const lifecycle = assembly[role];
+  const lifecycle = assembly.follower;
   try {
     await assert.rejects(lifecycle.onSessionStart(TEST_CONTEXT), /Original source reference refused/);
     assert.equal(storage.getReadCount(), 0, "Reference admission must precede worker source I/O and construction");
@@ -5748,161 +5712,106 @@ test(`Admission runtime assembly fences source I/O on reference admission (${rol
     await lifecycle.onSessionStart(TEST_CONTEXT);
     await waitForUpdateWorkerCondition(() => storage.getUpdateIds().length === 0, "Admitted source did not execute");
     assert.equal(executions, 1);
-    assert.deepEqual(references.list(), [{ referenceClass: role === "leader" ? "leader-lifecycle" : "follower-lifecycle", recoveryKey: binding.recoveryKey }]);
+    assert.deepEqual(references.list(), [{ referenceClass: "follower-lifecycle", recoveryKey: binding.recoveryKey }]);
     await lifecycle.onSessionShutdown();
     assert.deepEqual(references.list(), [], "Native lifecycle stop must release its own actual source lease");
   } finally { await runtimeBinding.onSessionShutdown(); }
 });
 
-for (const phase of ["queued", "acquire", "release"] as const) for (const change of ["registration", "session"] as const)
-test(`Follower adoption fences original ${change} across ${phase} with reused generation`, async () => {
-  const dir = await mkdtemp(join(tmpdir(), "adoption-lifetime-"));
+for (const phase of ["queued", "before begin", "after first begin"] as const) for (const change of ["registration", "session"] as const)
+test(`Shared input recovery fences original ${change} at ${phase} with reused registration generation`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "recovery-lifetime-"));
   const registration = createTelegramBusFollowerRegistrationState(), key = "manual:peer";
-  let generation = 1, armed = false, executions = 0;
+  let generation = 1, preparations = 0, executions = 0;
   const register = () => registration.setRegistered(true, { chatId: 7, threadId: 42 }, { generation: "same", sessionId: "b" });
   register();
   const refs = createTelegramUpdateJournalReferenceRegistry();
   const replace = () => { if (change === "registration") register(); else generation++; };
-  const { admission, attempts } = delayedWorkspaceAdmission(dir, at => {
-    if (at === phase) replace();
-  }, "default", "123:test", () => armed);
-  const journals = createTelegramUpdateJournalBindingRuntime({
-    base: { getBotToken: () => "123:test", getBotId: () => 123, getProfileName: () => undefined,
-      getWorkspaceAdmission: () => admission,
-      withSourceSerialization: createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite")) },
-    getLeaderJournalPath: () => join(resolveTelegramTempDir(dir), "inbox.json"),
-    getFollowerJournalPath: (binding, profile, sid) => resolveTelegramSessionJournalPath(sid!, binding, dir, profile),
-    getActiveFollowerBindingKey: () => key, getActiveFollowerSessionId: () => "b", isFollowerRegistered: registration.isRegistered,
-  });
-  const old = journals.createRecipientResolver(key, "a")()!, next = journals.resolveFollower()!;
+  const source = forwardingSource<string>(dir, "peer", key, () => assert.fail("Recovery must not signal before readiness"), () => generation);
   const runtimeBinding = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: registration.isRegistered });
   const follower = createTelegramUpdateAdmissionRuntimeAssembly<TelegramJournaledUpdate & TelegramUpdateFlow, string>({
-    runtimeBinding, acquireSourceReference: (_, source) => refs.acquire({ referenceClass: "follower-lifecycle", recoveryKey: source.recoveryKey }),
-    owner: { instanceId: "peer", processId: process.pid, processBirthId: `${process.pid}:peer`, getSessionGeneration: () => generation,
+    runtimeBinding, acquireSourceReference: source => refs.acquire({ referenceClass: "follower-lifecycle", recoveryKey: source.recoveryKey }),
+    owner: { instanceId: "peer", processId: process.pid, processBirthId: source.getOwner().processBirthId, getSessionGeneration: () => generation,
       isContextCurrent: () => true, dispatchNext() {}, requestQueueHandoffReconciliation() {} },
-    worker: { async defaultHandle() { executions++; } }, leader: { resolveBinding: () => undefined, hasAuthority: () => false },
-    follower: { resolveBinding: journals.resolveFollower, isRegistered: registration.isRegistered, getGeneration: registration.getGeneration,
+    worker: { async defaultHandle() { executions++; } },
+    follower: { resolveBinding: source.input.resolveBinding, isRegistered: registration.isRegistered, getGeneration: registration.getGeneration,
       capturePublicationRegistration: registration.capturePublicationRegistration, prepareUpdateForExecution: update => update,
       async prepareBinding(binding) {
-        await journals.adoptPredecessorPending({ recipientBindingKey: key, predecessorSessionId: "a", successorSessionId: "b", isCurrent: binding.hasAuthority! });
+        preparations++;
+        assert.deepEqual(refs.list(), [{ referenceClass: "follower-lifecycle", recoveryKey: source.binding.recoveryKey }]);
+        if (phase === "before begin") replace();
+        // Recovery commits one packet synchronously and yields before the next.
+        const recovering = source.input.recover(binding.hasAuthority!);
+        if (phase === "after first begin") {
+          replace();
+          assert.deepEqual(source.read().entries.map(row => row.inputClaim?.phase), ["running", "ready"]);
+        }
+        await recovering;
       } },
   }).follower;
   try {
-    old.journal.appendBatch([{ update_id: 1 }, { update_id: 2 }]);
-    armed = true;
+    source.stageReady([1, 2].map(update_id => ({ update_id, message: { message_id: update_id, text: "pending" } })));
+    const before = source.read();
     const preparation = follower.onTransportChanged(TEST_CONTEXT);
     if (phase === "queued") replace();
-    await assert.rejects(preparation, /superseded|lost successor authority/);
-    assert.equal(attempts(), phase === "release" ? 4 : phase === "queued" ? 0 : 2);
+    await assert.rejects(preparation, /superseded|disposition authority changed|recipient session changed/);
+    assert.equal(preparations, phase === "queued" ? 0 : 1);
     assert.deepEqual(refs.list(), []);
     assert.equal(executions, 0);
-    assert.deepEqual(admission.read().leases, []);
-    assert.deepEqual(old.journal.read().entries.map(e => e.updateId), phase === "queued" ? [1, 2] : [2]);
-    assert.equal(!!journals.inspectSourceAbandonment(old.recoveryKey, 1), phase !== "queued");
-    assert.deepEqual(next.journal.read().entries.map(e => e.updateId), phase === "release" ? [1] : []);
+    const after = source.read();
+    if (phase === "after first begin") {
+      assert.equal(after.entries[0]!.inputClaim?.phase, "running");
+      assert.deepEqual(after.entries[0]!.inputClaim?.owner, before.entries[0]!.inputClaim?.owner);
+      assert.deepEqual(after.entries[1], before.entries[1]);
+    } else assert.deepEqual(after, before);
   } finally { await runtimeBinding.onSessionShutdown(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test("Admission lifecycle forwards append authority to the journal", async () => {
-  await withLiveInputWorker(1, async f => {
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => ({ runtimeKey: "append-runtime", recoveryKey: f.scope.binding, journal: f.journal }),
-      createWorker: () => f.worker,
-    });
-    try {
-      await lifecycle.onSessionStart(TEST_CONTEXT);
-      await f.worker.waitForDrain();
-      assert.throws(() => lifecycle.appendBatch([{ update_id: 1 }], 1, () => false), /append authority/);
-      assert.deepEqual(f.journal.read().entries, []);
-      assert.deepEqual(lifecycle.appendBatch([{ update_id: 1 }], 1, () => true).nonExcludedUpdateIds, [1]);
-    } finally {
-      await lifecycle.onSessionShutdown();
-    }
-  });
-});
-
-test("Admission live preparation uses a retained source reference without pausing ordinary work or adopting leader originals", async () => {
-  await withLiveInputWorker(1, async f => {
-    let references = 0;
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => ({ runtimeKey: "live-runtime", recoveryKey: f.scope.binding, journal: f.journal }),
-      acquireSourceReference() { references++; return () => { references--; }; }, createWorker: () => f.worker,
-    });
-    await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain();
-    assert.equal(references, 1);
-    f.setHandler(update => ({ kind: update.update_id === 1 ? "deferred" : "complete" }));
-    lifecycle.appendBatch([{ update_id: 1 }]); lifecycle.signal(); await f.worker.waitForDrain();
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [1]), undefined, "Leader deferred original keeps its original carrier");
-    const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2, 3])!; assert.ok(held);
-    lifecycle.appendBatch([{ update_id: 2 }, { update_id: 3 }, { update_id: 4 }]);
-    assert.equal(held.confirmSaved(), true); lifecycle.signal(); await f.worker.waitForDrain();
-    assert.deepEqual(f.executed, [1, 4]);
-    assert.equal(held.release(() => true), true); await f.worker.waitForDrain();
-    assert.deepEqual(f.executed, [1, 4, 2, 3]);
-    assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [1]);
-    await lifecycle.onSessionShutdown(); assert.equal(references, 0);
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [5]), undefined, "Stopped retained observations cannot grant preparation");
-  });
-});
-
 for (const change of ["runtime", "missing", "authority", "renewal", "shutdown", "resume", "session"] as const) {
-  test(`Admission live preparation refuses old carriers across binding/source lifetime changes (${change})`, async () => {
-    await withLiveInputWorker(1, async f => {
-      let runtimeKey = "live-runtime", present = true, authorized = true, references = 0;
-      const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-        resolveBinding: () => present ? { runtimeKey, recoveryKey: f.scope.binding, journal: f.journal, hasAuthority: () => authorized } : undefined,
-        acquireSourceReference() { references++; return () => { references--; }; }, createWorker: () => f.worker,
-      });
-      await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain();
-      const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2])!;
-      lifecycle.appendBatch([{ update_id: 2 }]); assert.equal(held.confirmSaved(), true);
-      if (change === "runtime") runtimeKey = "replacement";
-      if (change === "missing") present = false;
-      if (change === "authority") authorized = false;
-      // Replace with the very same worker object: old source-reference identity still must not become a grant.
-      if (change === "renewal") { await lifecycle.onTransportChanged(TEST_CONTEXT); await f.worker.waitForDrain(); }
-      if (change === "shutdown") await lifecycle.onSessionShutdown();
-      if (change === "resume") { await lifecycle.onSessionShutdown(); await lifecycle.onSessionStart(TEST_CONTEXT); await f.worker.waitForDrain(); }
-      if (change === "session") { await lifecycle.onSessionStart("other-context"); await f.worker.waitForDrain(); }
-      assert.equal(held.confirmSaved(), false);
-      assert.equal(held.release(() => true), false);
-      assert.equal(held.cancelEmpty(), false);
-      assert.equal(held.discardSaved(() => true), "protected");
-      assert.equal(f.getRemovalCount(), 0);
-      assert.deepEqual(f.executed, []);
-      assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [2]);
-      await lifecycle.onSessionShutdown(); assert.equal(references, 0);
+  test(`Admission pins a selected polling original only for the current source lifetime (${change})`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "live-selected-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = forwardingSource<string>(dir, "recipient", "manual:recipient", () => assert.fail("Unexpected wake"));
+    const update = source.select(2), selected = source.read();
+    let runtimeKey = source.binding.runtimeKey, present = true, authorized = true, references = 0;
+    let startupProbe: unknown = "not-probed";
+    const worker = createTelegramUpdateWorkerRuntime<string>({
+      journal: source.binding.journal, getJournalBindingKey: () => source.binding.recoveryKey,
+      getQueueOwnerIdentity: source.getOwner, hasAuthority: () => true,
+      executeUpdate: () => assert.fail("A held original cannot execute"),
     });
+    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+      resolveBinding: () => present ? { ...source.binding, runtimeKey, hasAuthority: () => authorized } : undefined,
+      acquireSourceReference() { references++; return () => { references--; }; },
+      createWorker: () => worker,
+    });
+    const prepare = () => lifecycle.prepareLiveInput!(TEST_CONTEXT, [2], () => true, [update]);
+    const start = worker.start;
+    worker.start = ctx => { start(ctx); startupProbe = prepare(); };
+    assert.equal(prepare(), undefined);
+    await lifecycle.onSessionStart(TEST_CONTEXT); await worker.waitForDrain();
+    assert.equal(startupProbe, undefined);
+    assert.equal(references, 1);
+    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [3], () => true, [update]), undefined);
+    const held = prepare()!;
+    assert.equal(held.confirmSaved(), true);
+    if (change === "runtime") runtimeKey = "replacement";
+    if (change === "missing") present = false;
+    if (change === "authority") authorized = false;
+    // Reusing the worker cannot renew a released source reference.
+    if (change === "renewal") { await lifecycle.onTransportChanged(TEST_CONTEXT); await worker.waitForDrain(); }
+    if (change === "shutdown") await lifecycle.onSessionShutdown();
+    if (change === "resume") { await lifecycle.onSessionShutdown(); await lifecycle.onSessionStart(TEST_CONTEXT); await worker.waitForDrain(); }
+    if (change === "session") { await lifecycle.onSessionStart("other-context"); await worker.waitForDrain(); }
+    assert.equal(held.confirmSaved(), false);
+    assert.equal(held.release(() => assert.fail("Stale release"), { chatId: 7, threadId: 42 }), false);
+    assert.equal(held.discardSaved(() => true), "protected");
+    assert.deepEqual(source.read(), selected);
+    await lifecycle.onSessionShutdown();
+    assert.equal(references, 0);
+    assert.equal(prepare(), undefined);
   });
 }
-
-test("Admission live preparation refuses startup readiness and fences parent binding changes during publication", async () => {
-  await withLiveInputWorker(1, async f => {
-    let runtimeKey = "live-runtime", startupProbe: unknown = "not-probed", workerProbe: unknown = "not-probed";
-    await f.worker.stop();
-    const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => ({ runtimeKey, recoveryKey: f.scope.binding, journal: f.journal }),
-      createWorker: () => ({ ...f.worker, start(ctx) {
-        f.worker.start(ctx);
-        workerProbe = f.worker.prepareLiveInput!(ctx, [2]);
-        startupProbe = lifecycle.prepareLiveInput!(ctx, [2]);
-      } }),
-    });
-    assert.equal(lifecycle.prepareLiveInput!(TEST_CONTEXT, [2]), undefined);
-    await lifecycle.onSessionStart(TEST_CONTEXT);
-    assert.equal(workerProbe, undefined, "Initial drain must establish the ordinary startup baseline");
-    assert.equal(startupProbe, undefined, "Starting source has not published execution context yet");
-    await f.worker.waitForDrain();
-    const held = lifecycle.prepareLiveInput!(TEST_CONTEXT, [2])!;
-    lifecycle.appendBatch([{ update_id: 2 }]); assert.equal(held.confirmSaved(), true);
-    f.setPublicationHook(stage => { if (stage === "after-write-before-rename") runtimeKey = "replacement"; });
-    assert.equal(held.discardSaved(() => true), "unknown");
-    assert.equal(f.getRemovalCount(), 1);
-    assert.deepEqual(f.journal.read().entries.map(entry => entry.updateId), [2]);
-    assert.equal(held.release(() => true), false);
-    await lifecycle.onSessionShutdown();
-  });
-});
 
 test("Admission lifecycle reuses only the active runtime identity without resetting queued authority", async () => {
   const storage = createTestUpdateWorkerJournal([]);
@@ -5913,10 +5822,7 @@ test("Admission lifecycle reuses only the active runtime identity without resett
     resolveBinding: () => ({
       runtimeKey,
       recoveryKey,
-      journal: {
-        ...storage.journal,
-        appendBatch: () => ({ nonExcludedUpdateIds: [] }),
-      },
+      journal: storage.journal,
     }),
     createWorker(journal) {
       createCount += 1;
@@ -5974,7 +5880,6 @@ test("Admission replacement selects only a fresh descriptor with unchanged origi
               journal: {
                 ...storage.journal,
                 read() { checkPort("read"); return storage.journal.read(); },
-                appendBatch() { checkPort("append"); return { nonExcludedUpdateIds: [] }; },
                 applyOperatorDisposition() { checkPort("retry"); assert.fail("empty journal has no failures"); },
                 recoverDeadQueueOwner() { checkPort("cleanup"); assert.fail("empty journal has no receipts"); },
               },
@@ -6011,22 +5916,23 @@ test("Admission replacement selects only a fresh descriptor with unchanged origi
           assert.deepEqual(events, before, "refusal must precede create/read/retry/cleanup");
           assert.equal(lifecycle.getState(), undefined);
           assert.equal(lifecycle.getJournalBindingKey(), undefined);
-          assert.throws(() => lifecycle.appendBatch([]), /not active/);
+          assert.throws(() => lifecycle.getJournalEntryCount(), /not active/);
           present = true;
           await lifecycle.onSessionStart("retry");
         } else {
           await replacing;
         }
-        lifecycle.appendBatch([]);
+        const priorReads = events.length;
+        assert.equal(lifecycle.getJournalEntryCount(), 0);
+        assert.deepEqual(events.slice(priorReads), ["read:1"]);
         await new Promise<void>((resolve) => setImmediate(resolve));
         assert.equal(lifecycle.getJournalBindingKey(), recoveryKey);
         assert.equal(events.filter((event) => event.startsWith("create:")).length, 2);
         assert.ok(events.slice(before.length).includes("read:1"));
-        assert.ok(events.slice(before.length).includes("append:1"));
         assert.equal(lifecycle.getState()?.blockedReason, undefined);
         await lifecycle.onTransportChanged();
         assert.equal(lifecycle.getState(), undefined);
-        assert.throws(() => lifecycle.appendBatch([]), /not active/);
+        assert.throws(() => lifecycle.getJournalEntryCount(), /not active/);
       });
     }
   }
@@ -6050,7 +5956,6 @@ test("Admission lifecycle resumes legacy terminal authority automatically", asyn
       recoveryKey: "legacy-terminal",
       journal: {
         ...storage.journal,
-        appendBatch: () => ({ nonExcludedUpdateIds: [] }),
         read() {
           const snapshot = storage.journal.read();
           return {
@@ -6097,6 +6002,37 @@ test("Admission lifecycle resumes legacy terminal authority automatically", asyn
   await lifecycle.onSessionShutdown();
 });
 
+test("Stopped admission scopes entry observations without falling back after refusal", async () => {
+  const storage = createTestUpdateWorkerJournal([1]);
+  let references = 0, refuse = false;
+  const lifecycle = createTelegramUpdateAdmissionLifecycleRuntime<string>({
+    resolveBinding: () => ({
+      runtimeKey: "recipient", recoveryKey: "source",
+      journal: {
+        ...storage.journal,
+        readEntries() {
+          assert.equal(references, 1);
+          if (refuse) throw new Error("Observation refused");
+          return storage.getEntries();
+        },
+      },
+    }),
+    acquireSourceReference() { references++; return () => { references--; }; },
+    createWorker: journal => createTelegramUpdateWorkerRuntime({
+      journal, hasAuthority: () => false, executeUpdate: () => assert.fail("Observation cannot execute input"),
+    }),
+  });
+  await lifecycle.onSessionStart("session");
+  await lifecycle.onSessionShutdown();
+  const reads = storage.getReadCount();
+  assert.equal(lifecycle.getJournalEntryCount(), 1);
+  assert.equal(references, 0);
+  refuse = true;
+  assert.throws(() => lifecycle.hasPendingQueueMutationForItem({ chatId: 7, replyToMessageId: 1 }), /Observation refused/);
+  assert.equal(references, 0);
+  assert.equal(storage.getReadCount(), reads);
+});
+
 test("Admission lifecycle scopes failed reaction dependencies to their queued target", async () => {
   const storage = createTestUpdateWorkerJournal([
     {
@@ -6130,7 +6066,6 @@ test("Admission lifecycle scopes failed reaction dependencies to their queued ta
           const snapshot = storage.journal.read();
           return { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, preApprovalExcluded: exclusion })) };
         },
-        appendBatch: () => ({ nonExcludedUpdateIds: [] }),
       },
     }),
     createWorker(journal) {
@@ -6142,6 +6077,9 @@ test("Admission lifecycle scopes failed reaction dependencies to their queued ta
     },
   });
   await lifecycle.onSessionStart("session");
+  const admission = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: () => false });
+  admission.bind(lifecycle);
+  assert.equal(admission.getActive(), undefined);
   const governed = {
     chatId: 7,
     replyToMessageId: 100,
@@ -6149,7 +6087,7 @@ test("Admission lifecycle scopes failed reaction dependencies to their queued ta
   };
   for (const value of [undefined, false, true, undefined]) {
     exclusion = value;
-    assert.equal(lifecycle.hasPendingQueueMutationForItem(governed), value !== true,
+    assert.equal(admission.hasPendingQueueMutationForItem(governed), value !== true,
       "Only explicit immutable exclusion removes a dependency; unknown legacy evidence remains protective");
   }
   assert.equal(
@@ -6321,7 +6259,6 @@ test("Admission lifecycle recovers confirmed-dead queue authority before worker 
       recoveryKey: "dead-owner-profile",
       journal: {
         ...storage.journal,
-        appendBatch: () => ({ nonExcludedUpdateIds: [] }),
         recoverDeadQueueOwner(input) {
           recoveryCalls += 1;
           const entry = storage.getEntries()[0]!;
@@ -6433,15 +6370,16 @@ test(`Donor reconciliation pins queue and source through State waits (${fault})`
     const sibling = replacement.read();
     const cancelled = !["accepted", "cancel-lost", "corrupt"].includes(fault);
     const reconcile = createTelegramQueueHandoffReconciler<string>({
-      donorInstanceId: owner.instanceId, ownsDirect: () => true, isFollowerRegistered: () => false,
+      donorInstanceId: owner.instanceId, isFollowerRegistered: () => true,
       isBusEnabled: () => true, captureDonorAuthority: () => key => key === recoveryKey,
       hasPendingDispatch: () => pending, getQueuedItems: store.getQueuedItems,
-      listFollowers: () => [{ instanceId: "peer", pid: 42, processBirthId: "42:peer", sessionGeneration: 1,
-        target, registrationGeneration: "reg", connectedAtMs: 1, lastHeartbeatMs: 1 }],
+      discoverTarget: async () => ({ recipient: { instanceId: "peer", pid: 42, processBirthId: "42:peer", sessionGeneration: 1,
+        target, registrationGeneration: "reg", routeProof: "a".repeat(64), protocol: createTelegramBusProtocolIdentity({
+          runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF] }) }, assertCurrent() {}, assertRoute() {} }),
       createRecipientJournalBindingKey: () => "destination", getReceiptOwner: lifecycle.getQueueReceiptOwner,
-      getLifecycleForReceipt: () => lifecycle, createHandoffToken: () => "x".repeat(32), createRequestId: () => "attempt",
-      stageThroughFollower: async () => assert.fail("Leader expected"), removeDonorItem: () => assert.fail("No ACK"),
-      async routeThroughLeader() {
+      getLifecycleForReceipt: () => lifecycle, createHandoffToken: () => "x".repeat(32),
+      removeDonorItem: () => assert.fail("No ACK"),
+      async stageThroughFollower() {
         stages++;
         assert.equal(refs.list().length, 2);
         if (remote) {
@@ -6487,8 +6425,8 @@ test(`Donor reconciliation pins queue and source through State waits (${fault})`
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-for (const role of ["leader", "follower", "leader-shutdown", "leader-successor"] as const)
-test(`Leader verifies the exact local ${role} offer without following the payload path`, async () => {
+for (const role of ["host", "peer", "host-shutdown", "host-successor"] as const)
+test(`Worker verifies the exact registered ${role} handoff without following the payload path`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "handoff-proof-"));
   try {
     const root = resolveTelegramTempDir(dir), inbox = resolveTelegramSessionPollingJournalPath("host", dir);
@@ -6498,7 +6436,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
       getRuntimeDir: () => root, getLeaderJournalPath: () => inbox,
       getFollowerJournalPath: (key, profile, session) => resolveTelegramSessionJournalPath(session!, key, dir, profile),
       getActiveFollowerBindingKey: () => "manual:donor", getActiveFollowerSessionId: () => "donor",
-      isFollowerRegistered: () => role === "follower",
+      isFollowerRegistered: () => true,
     });
     const donor = { instanceId: "donor", pid: 101, processBirthId: "101:birth", sessionGeneration: 1,
       profileKey: "manual:donor", sessionId: "donor", connectedAtMs: 1, lastHeartbeatMs: 1 };
@@ -6506,35 +6444,35 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
       profileKey: "manual:recipient", sessionId: "recipient" };
     const owner = { instanceId: donor.instanceId, processId: donor.pid, processBirthId: donor.processBirthId, sessionGeneration: 1 };
     const recipientOwner = { ...owner, instanceId: recipient.instanceId, processId: recipient.pid, processBirthId: recipient.processBirthId };
-    let pointer = inbox, published = true;
+    let published = true;
     const verify = createTelegramQueueHandoffSourceVerifier({ journals, getLeaderEpoch: () => 1,
-      getLeaderOwner: () => owner, getPollingPath: () => pointer, hasPublishedSource: () => published,
-      getFollowerKey: peer => journals.createRecipientResolver(peer.profileKey!, peer.sessionId)()?.recoveryKey });
+      hasPublishedSource: () => published,
+      getFollowerKey: () => journals.resolveActive()?.recoveryKey });
     let source = journals.resolveActive()!.journal;
     source.appendBatch([{ update_id: 1 }, { update_id: 2 }], 2);
     const group = { queueKind: "prompt" as const, receiptId: "group", sourceUpdateIds: [1, 2] };
     const expectedOwner = source.markQueued({ ...group, owner }).queueOwner!;
     const handoffToken = "a".repeat(32), input = { ...group, expectedOwner, recipientOwner, handoffToken };
-    const receipt = { ...group, journalBindingKey: journals.createRecipientResolver(recipient.profileKey, recipient.sessionId)()!.recoveryKey };
+    const receipt = { ...group, journalBindingKey: journals.resolveActive()!.recoveryKey };
     const offer: Parameters<typeof verify>[2] = { requestId: "offer", sentAtMs: 1, recipientInstanceId: recipient.instanceId,
       recipientRegistrationGeneration: "registered", donorInstanceId: donor.instanceId, donorProcessId: donor.pid,
       donorProcessBirthId: donor.processBirthId, donorSessionGeneration: 1, donorAcquisitionId: expectedOwner.acquisitionId,
       donorAcquiredAtMs: expectedOwner.acquiredAtMs, handoffToken, payload: { kind: "prompt", chatId: 7, replyToMessageId: 1,
         queueOrder: 1, queueLane: "default", laneOrder: 1, statusSummary: "test", admissionReceipts: [receipt],
         sourceMessageIds: [1], queuedAttachments: [], content: [{ type: "text", text: "test" }], historyText: "test" } };
-    const peer = role === "follower" ? donor : undefined;
-    const check = () => verify(peer, recipient, offer);
+    const peer = role === "peer";
+    const check = () => verify(donor, recipient, offer);
     assert.equal(check(), false);
     source.offerQueuedHandoff(input);
     assert.equal(check(), true);
     for (const change of [{ handoffToken: "b".repeat(32) }, { donorAcquisitionId: "other" }, { donorSessionGeneration: 2 }])
-      assert.equal(verify(peer, recipient, { ...offer, ...change }), false);
-    assert.equal(verify(peer, { ...recipient, sessionGeneration: 2 }, offer), false);
-    for (const change of [{ sourceUpdateIds: [1] }, { journalBindingKey: journals.resolveActive()!.recoveryKey }])
-      assert.equal(verify(peer, recipient, { ...offer, payload: { ...offer.payload, admissionReceipts: [{ ...receipt, ...change }] } }), false);
-    published = false; pointer = join(root, "inbox.json");
+      assert.equal(verify(donor, recipient, { ...offer, ...change }), false);
+    assert.equal(verify(donor, { ...recipient, sessionGeneration: 2 }, offer), false);
+    for (const change of [{ sourceUpdateIds: [1] }, { journalBindingKey: "foreign" }])
+      assert.equal(verify(donor, recipient, { ...offer, payload: { ...offer.payload, admissionReceipts: [{ ...receipt, ...change }] } }), false);
+    published = false;
     assert.equal(check(), false);
-    published = true; pointer = inbox;
+    published = true;
     assert.equal(check(), true);
     let admission = delayedWorkspaceAdmission(dir, () => {}, "default", "123:proof", () => false).admission;
     const local = createTelegramUpdateJournalBindingRuntime({
@@ -6543,12 +6481,12 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
         withSourceSerialization: createTelegramJournalSourceSerialization(() => join(root, "runtime", "journals.mutex.sqlite")) },
       getRuntimeDir: () => root, getLeaderJournalPath: () => inbox,
       getFollowerJournalPath: (key, profile, session) => resolveTelegramSessionJournalPath(session!, key, dir, profile),
-      getActiveFollowerBindingKey: () => recipient.profileKey, getActiveFollowerSessionId: () => recipient.sessionId,
+      getActiveFollowerBindingKey: () => donor.profileKey, getActiveFollowerSessionId: () => donor.sessionId,
       isFollowerRegistered: () => true,
     });
     const lock = { instanceId: peer ? "host" : donor.instanceId, pid: peer ? 103 : donor.pid,
       leaderEpoch: 5, journalPath: inbox, busSecret: "fixture" };
-    const proof = (token: string) => telegramQueueRecipientProof("a".repeat(48), token);
+    const proof = (token: string) => telegramQueueRecipientProof("a".repeat(48), token, donor.sessionId, donor.profileKey);
     const frame = { ...offer, kind: "leader.offerQueueHandoff" as const, auth: lock.busSecret, recipientProof: proof(handoffToken),
       payload: { ...offer.payload, target: { chatId: 7, threadId: 12 } } };
     const path = join(dir, "state.json");
@@ -6559,7 +6497,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     const registered = { ...recipient, cwd: "/recipient", target: frame.payload.target, slot: "B" };
     const publish = async (sessionId = donor.sessionId, recipientSession = recipient.sessionId) => {
       const rows = [{ ...registered, sessionId: recipientSession }];
-      if (peer) rows.push({ ...donor, cwd: "/donor", sessionId, target: { chatId: 7, threadId: 11 }, slot: "A" });
+      rows.push({ ...donor, cwd: "/donor", sessionId, target: { chatId: 7, threadId: 11 }, slot: "A" });
       const workspace = { version: 1, source: "snapshot", writtenAtMs: 1, bot: { threadMode: "enabled" },
         threads: rows.map(({ instanceId, target, slot }) => ({ owner: { kind: "manual-follower", instanceId },
           instanceId, target, slot, status: "active", createdAtMs: 1, updatedAtMs: 1 })),
@@ -6574,7 +6512,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     const register = (id: string) => registration.setRegistered(true, frame.payload.target,
       { generation: "registered", apiRegistrationIncarnation: id.repeat(48) });
     register("a");
-    const selection: Parameters<typeof captureTelegramBusHandoffSource>[0] = { journals: local,
+    const selection: Parameters<typeof captureTelegramBusHandoffSource>[0] = { journals: local, resolveSharedSource: local.resolveFollower,
       capturePublicationRegistration: registration.capturePublicationRegistration!,
       getLeaderState: () => ({ kind: "active-elsewhere", lock }), getOwner: () => recipientOwner,
       getSessionId: () => recipient.sessionId, getAdmissionProfileKey: () => admissionProfile,
@@ -6588,19 +6526,19 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     assert.ok(selected && selected.isOfferCurrent());
     assert.equal(selected.receipt.journalBindingKey, journals.resolveActive()!.recoveryKey);
     assert.equal(frame.payload.admissionReceipts[0]!.journalBindingKey, local.resolveFollower()!.recoveryKey);
-    assert.notEqual(selected.receipt.journalBindingKey, receipt.journalBindingKey);
+    assert.deepEqual(selected.receipt, receipt);
     for (const change of [{ auth: "other" }, { donorProcessId: 999 }, { donorProcessBirthId: "foreign" },
       { recipientRegistrationGeneration: "stale" }, { handoffToken: "z".repeat(32) }]) assert.equal(select({ ...frame, ...change }), undefined);
-    assert.equal(select({ ...frame, payload: { ...frame.payload, admissionReceipts: [selected.receipt] } }), undefined);
-    active = selected.receipt.journalBindingKey;
+    assert.equal(select({ ...frame, payload: { ...frame.payload, admissionReceipts: [{ ...receipt, journalBindingKey: "foreign" }] } }), undefined);
+    assert.equal(select({ ...frame, recipientProof: telegramQueueRecipientProof("a".repeat(48), handoffToken,
+      donor.sessionId, "manual:replacement") }), undefined);
+    active = "foreign";
     assert.equal(select(), undefined);
     active = receipt.journalBindingKey;
-    if (peer) await publish("other");
-    else lock.journalPath = join(root, "inbox.json");
+    await publish("other");
     assert.equal(select(), undefined);
     assert.equal(selected.isOfferCurrent(), false);
-    if (peer) await publish();
-    lock.journalPath = inbox;
+    await publish();
     assert.equal(selected.isOfferCurrent(), false, "Restored names do not renew revoked source authority");
     await publish(donor.sessionId, "successor");
     assert.equal(select(), undefined, "A still-published donor cannot authorize a replaced recipient");
@@ -6630,23 +6568,21 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     await assert.rejects(() => prior.accept(ports), /Stale/);
     assert.deepEqual(registry.list(), []);
     const destination = local.resolveFollower()!;
-    destination.journal.appendBatch([{ update_id: 1 }]);
-    const sibling = { ...receipt, receiptId: "ordinary", sourceUpdateIds: [1] };
+    destination.journal.appendBatch([{ update_id: 3 }], 3);
+    const sibling = { ...receipt, receiptId: "ordinary", sourceUpdateIds: [3] };
     destination.journal.markQueued({ ...sibling, owner: recipientOwner });
-    const worker = createTelegramUpdateWorkerRuntime<string>({ journal: destination.journal,
+    const worker = createTelegramUpdateWorkerRuntime<string>({ journal: ordinaryRecipientView(destination.journal),
       getJournalBindingKey: () => destination.recoveryKey, getQueueOwnerIdentity: () => recipientOwner,
       hasAuthority: () => true, executeUpdate: () => assert.fail("No sibling replay") });
     const ordinary = createTelegramUpdateAdmissionLifecycleRuntime<string>({
       resolveBinding: () => destination, createWorker: () => worker, getQueueOwnerIdentity: () => recipientOwner,
     });
     const admissionBinding = createTelegramUpdateAdmissionRuntimeBinding<string>({ isFollowerRegistered: () => live });
-    admissionBinding.bind({ follower: ordinary, leader: createTelegramUpdateAdmissionLifecycleRuntime<string>({
-      resolveBinding: () => undefined, createWorker: () => assert.fail("No polling worker on recipient"),
-    }) });
+    admissionBinding.bind(ordinary);
     await ordinary.onSessionStart("peer"); await worker.waitForDrain();
     const store = createTelegramQueueStore<string>();
     const events: string[] = [];
-    let loseReply = !!peer, closeOnPublish = false, currentContext = true;
+    let loseReply = peer, closeOnPublish = false, currentContext = true;
     const staging = createTelegramQueueHandoffStagingRuntime<string>({
       liveStore: { getQueuedItems: store.getQueuedItems, setQueuedItems(items) {
         assert.ok(admissionBinding.getSettlement()!.isItemReady(items.at(-1)!), "Settlement must precede visibility");
@@ -6766,8 +6702,8 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     const accepting = session.receive(freshWire, "peer");
     await Promise.race([releasing.promise, accepting.then(() => assert.fail("Missing release wait"))]);
     const committed = source.read();
-    assert.equal(committed.entries.length, 2);
-    assert.ok(committed.entries.every(entry => entry.queueOwner?.instanceId === recipient.instanceId &&
+    assert.deepEqual(committed.entries.map(e => e.updateId), [1, 2, 3]);
+    assert.ok(committed.entries.slice(0, 2).every(entry => entry.queueOwner?.instanceId === recipient.instanceId &&
       entry.queueOwner.handoffId && !entry.queueHandoff));
     assert.deepEqual(events, []);
     assert.ok(staging.hasStaged(grant.receipt));
@@ -6790,13 +6726,13 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     assert.equal(ordinary.isItemReady(item), false);
     assert.ok(settlement.isItemReady({ admissionReceipts: [sibling] }));
     assert.ok(settlement.isItemReady(item));
-    assert.equal(settlement.isItemReady(frame.payload), false, "Destination identity is not source custody");
+    assert.ok(settlement.isItemReady(frame.payload), "The wire receipt still addresses the original group");
     // No acknowledgement reaches the donor. Transport and the donor binding disappear.
     assert.throws(() => source.cancelQueuedHandoff(fresh), /stale/);
     await rm(path); live = false; lock.leaderEpoch++;
     assert.equal(grant.isOfferCurrent(), false);
     assert.ok(settlement.isItemReady(item), "Transport loss must not revoke accepted recipient custody");
-    if (role === "leader-shutdown" || role === "leader-successor") {
+    if (role === "host-shutdown" || role === "host-successor") {
       admissionBinding.sealHandoffSession(1);
       assert.equal(admissionBinding.attachHandoffSession(() => assert.fail("Already sealed"), 1), false);
       assert.equal(admissionBinding.getSettlement(), settlement);
@@ -6817,7 +6753,7 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
       assert.deepEqual(source.read(), committed);
       assert.ok(settlement.isItemReady(item));
       assert.deepEqual(registry.list(), heldReference);
-      if (role === "leader-successor") {
+      if (role === "host-successor") {
         admissionBinding.beginHandoffSession(1);
         assert.deepEqual(registry.list(), heldReference, "Same-generation refresh cannot abandon a refused discard");
         admissionBinding.beginHandoffSession(2);
@@ -6835,8 +6771,8 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
         live = true; register("a"); await publish();
         await assert.rejects(admissionBinding.receiveHandoff(2, freshWire, "peer"), /source is unavailable/);
         assert.deepEqual(events, ["visible", "wake"]);
-        const next = { ...group, sourceUpdateIds: [3], receiptId: "successor" };
-        source.appendBatch([{ update_id: 3 }], 3);
+        const next = { ...group, sourceUpdateIds: [4], receiptId: "successor" };
+        source.appendBatch([{ update_id: 4 }], 4);
         const acquisition = source.markQueued({ ...next, owner }).queueOwner!;
         source.offerQueuedHandoff({ ...input, ...next, expectedOwner: acquisition, recipientOwner });
         await admissionBinding.receiveHandoff(2, { ...frame, donorAcquisitionId: acquisition.acquisitionId, donorAcquiredAtMs: acquisition.acquiredAtMs,
@@ -6884,18 +6820,18 @@ test(`Leader verifies the exact local ${role} offer without following the payloa
     assert.ok(settlement.onPromptHandedOff(item, "peer"));
     assert.deepEqual(registry.list(), []);
     assert.equal(settlement.isItemReady(item), false);
-    assert.deepEqual(source.read().entries, []);
+    assert.deepEqual(source.read().entries.map(e => e.updateId), [3]);
     assert.ok(settlement.isItemReady({ admissionReceipts: [sibling] }));
     assert.ok(settlement.onItemsDiscarded([{ admissionReceipts: [sibling] }], "peer"));
     const removed = sweep();
-    const originalPath = peer ? resolveTelegramSessionJournalPath(donor.sessionId, donor.profileKey, dir) : inbox;
-    assert.equal(removed.includes(originalPath), !!peer);
+    const originalPath = resolveTelegramSessionJournalPath(donor.sessionId, donor.profileKey, dir);
+    assert.ok(removed.includes(originalPath));
 
     register("a"); live = true; await publish();
     // The re-registered donor gets a new handle; it cannot reopen the swept generation.
-    if (peer) source = journals.resolveActive()!.journal;
+    source = journals.resolveActive()!.journal;
     for (const [index, reason] of (["release-close", "release-seal", "session", "profile", "close"] as const).entries()) {
-      const id = index + 3;
+      const id = index + 4;
       source.appendBatch([{ update_id: id }], id);
       const next = { ...group, sourceUpdateIds: [id], receiptId: `group-${id}` };
       const acquisition = source.markQueued({ ...next, owner }).queueOwner!;
@@ -7334,7 +7270,7 @@ test("Queue handoff coordinator surfaces post-acceptance donor removal failure",
 });
 
 test("Follower discovery pins the eligible item and confirms the same recipient before staging", async () => {
-  for (const mode of ["scope", "edit", "replace", "pending", "retarget", "peer", "lifetime", "late-edit", "lost", "same", "receipt", "expired"]) {
+  for (const mode of ["local", "continue", "scope", "edit", "replace", "pending", "retarget", "peer", "lifetime", "late-edit", "lost", "same", "receipt", "expired"]) {
     const receipt = Queue.createTelegramQueueAdmissionReceipt({ queueKind: "prompt", sourceUpdateIds: [1],
       scope: JSON.stringify({ version: 1, path: "/donor-journal", receiptScope: "donor" }) })!;
     const owner = { instanceId: "donor", processId: 10, processBirthId: "10:start", sessionGeneration: 1,
@@ -7347,19 +7283,22 @@ test("Follower discovery pins the eligible item and confirms the same recipient 
       target, registrationGeneration: "reg", routeProof: "a".repeat(64), protocol: createTelegramBusProtocolIdentity({ runtimeBuild: "test",
         capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF] }) };
     const events: string[] = [];
+    if (mode === "continue") item.queueLane = "control";
     let queued = item, pending = false, generation = 1;
     const overlap = mode === "receipt" || mode === "expired";
     const lifecycle = { canOfferQueueReceipt: () => mode !== "scope",
       offerQueueReceiptHandoff(input: TelegramUpdateJournalQueueHandoffInput) { events.push("offer"); return fixtureOffer(input); },
       cancelQueueReceiptHandoff() { events.push("cancel"); } };
     const reconcile = createTelegramQueueHandoffReconciler<string>({
-      donorInstanceId: "donor", ownsDirect: () => false, isFollowerRegistered: () => true, isBusEnabled: () => true,
+      donorInstanceId: "donor", isFollowerRegistered: () => true, isBusEnabled: () => true,
       captureDonorAuthority: () => {
         const original = generation;
         return () => original === generation;
       }, hasPendingDispatch: () => pending, getQueuedItems: () => [queued],
-      getReceiptOwner: () => owner, getLifecycleForReceipt: () => lifecycle as never,
-      listFollowers: () => assert.fail("No local roster"), createRecipientJournalBindingKey: () => "destination",
+      getRegisteredTarget: () => mode === "local" ? { ...target } : { chatId: 7, threadId: 19 },
+      getReceiptOwner: () => mode === "local" || mode === "continue" ? assert.fail(`Inspected ${mode} custody`) : owner,
+      getLifecycleForReceipt: () => lifecycle as never,
+      createRecipientJournalBindingKey: () => "destination",
       async discoverTarget(address, current) {
         assert.deepEqual(address, target); assert.ok(current());
         const late = events.includes("offer"); events.push("lookup");
@@ -7374,8 +7313,8 @@ test("Follower discovery pins the eligible item and confirms the same recipient 
         if (late && mode === "lost") return undefined;
         return { recipient: peer, assertCurrent() {}, assertRoute() {} };
       },
-      createHandoffToken: () => "x".repeat(32), createRequestId: () => "request",
-      routeThroughLeader: () => assert.fail("Not a leader"), removeDonorItem: () => assert.fail("No ACK"),
+      createHandoffToken: () => "x".repeat(32),
+      removeDonorItem: () => assert.fail("No ACK"),
       stageThroughFollower: async () => { events.push("stage"); throw new Error("refused"); },
       recordFailure(error) { throw error; },
     });
@@ -7400,7 +7339,7 @@ test("Follower discovery pins the eligible item and confirms the same recipient 
       assert.deepEqual(events, ["lookup", "offer", "lookup", ...(mode === "same" ? ["stage"] : []), "cancel"], mode);
     } else {
       await reconcile("ctx");
-      assert.deepEqual(events, mode === "scope" ? [] : ["lookup"], mode);
+      assert.deepEqual(events, ["scope", "local", "continue"].includes(mode) ? [] : ["lookup"], mode);
     }
   }
 });
@@ -7419,35 +7358,40 @@ test("Steer handoff reconciler gates custody before offer and rechecks negotiati
     const recipient = { instanceId: "recipient", pid: 20, processBirthId: "20:start:recipient", sessionGeneration: 2,
       profileKey: "recipient", registrationGeneration: "registration", target: item.target, connectedAtMs: 1, lastHeartbeatMs: 1 };
     const events: string[] = []; let capReads = 0;
-    const reconcile = createTelegramQueueHandoffReconciler<string>({
-      captureDonorAuthority: () => {
-        const source = receipt.journalBindingKey;
-        return key => mode !== "foreign-source" && key === source;
-      },
-      ownsDirect: () => true, isFollowerRegistered: () => false, isBusEnabled: () => true,
-      canHandoffSteerWithRecipient: () => { capReads += 1; return mode !== "legacy" && (mode !== "capability-lost" || capReads === 1); },
-      hasPendingDispatch: () => mode === "pending", listFollowers: () => [recipient],
-      getQueuedItems: () => [item], createRecipientJournalBindingKey: () => "recipient-journal",
-      getReceiptOwner: () => {
-        assert.ok(!["legacy", "frozen", "pending", "foreign-source"].includes(mode), "Unsupported/protected items never inspect or mutate custody");
-        return mode === "offered" ? undefined : owner;
-      },
-      getLifecycleForReceipt: () => ({ canOfferQueueReceipt: () => mode !== "scoped", offerQueueReceiptHandoff(input: TelegramUpdateJournalQueueHandoffInput) {
+    const lifecycle = {
+      canOfferQueueReceipt: () => mode !== "scoped",
+      offerQueueReceiptHandoff(input: TelegramUpdateJournalQueueHandoffInput) {
         if (mode === "retargeted") recipient.target!.threadId = 21;
         if (mode === "source-changed") receipt.journalBindingKey = "another-source";
         if (!input.isCurrent?.()) throw new Error("stale handoff authority");
         events.push("offer");
         return fixtureOffer(input);
       },
-        cancelQueueReceiptHandoff: () => { events.push("cancel"); } }) as never,
-      createHandoffToken: () => "x".repeat(32), createRequestId: () => "handoff", donorInstanceId: "donor",
-      stageThroughFollower: () => assert.fail("Direct donor uses leader routing"),
-      routeThroughLeader: async input => {
+      cancelQueueReceiptHandoff: () => { events.push("cancel"); },
+    };
+    const reconcile = createTelegramQueueHandoffReconciler<string>({
+      captureDonorAuthority: () => {
+        const source = receipt.journalBindingKey;
+        return key => mode !== "foreign-source" && key === source;
+      },
+      isFollowerRegistered: () => true, isBusEnabled: () => true,
+      canHandoffSteerWithRecipient: () => { capReads += 1; return mode !== "legacy" && (mode !== "capability-lost" || capReads === 1); },
+      hasPendingDispatch: () => mode === "pending",
+      discoverTarget: async () => ({ recipient: { ...recipient, routeProof: "a".repeat(64), protocol: createTelegramBusProtocolIdentity({
+        runtimeBuild: "fixture", capabilities: [TELEGRAM_BUS_CAPABILITY_QUEUE_HANDOFF] }) }, assertCurrent() {}, assertRoute() {} }),
+      getQueuedItems: () => [item], createRecipientJournalBindingKey: () => "recipient-journal",
+      getReceiptOwner: () => {
+        assert.ok(!["frozen", "pending", "foreign-source"].includes(mode), "Protected items never inspect or mutate custody");
+        return mode === "offered" ? undefined : owner;
+      },
+      getLifecycleForReceipt: () => lifecycle as never,
+      createHandoffToken: () => "x".repeat(32), donorInstanceId: "donor",
+      stageThroughFollower: async input => {
         events.push("stage"); assert.equal(input.payload.queueLane, "steer");
         assert.deepEqual(input.payload.admissionReceipts[0]!.sourceUpdateIds, [1, 2]);
-        return { kind: "bus.ack", requestId: input.requestId, ok: true, result: { status: "staged", receiptId: receipt.receiptId,
+        return { status: "staged", receiptId: receipt.receiptId,
           sourceUpdateIds: [1, 2], queueOwner: { ...owner, instanceId: "recipient", processId: 20,
-            processBirthId: "20:start:recipient", sessionGeneration: 2, acquisitionId: "new", handoffId: "handoff-id" } } };
+            processBirthId: "20:start:recipient", sessionGeneration: 2, acquisitionId: "new", handoffId: "handoff-id" } };
       },
       removeDonorItem: exact => { assert.deepEqual(exact.sourceUpdateIds, [1, 2]); events.push("remove"); return true; },
     });
@@ -7457,109 +7401,6 @@ test("Steer handoff reconciler gates custody before offer and rechecks negotiati
       mode === "capability-lost" ? ["offer", "cancel"] : []);
     assert.equal(item.queueLane, "steer"); assert.equal(item.queueOrder, 1);
   }
-});
-
-test("Queue handoff reconciler routes only exact target owners and removes accepted donor work", async () => {
-  const receipt = {
-    queueKind: "prompt" as const,
-    receiptId: "handoff-receipt",
-    sourceUpdateIds: [1],
-    journalBindingKey: JSON.stringify({
-      version: 1,
-      path: "/donor-journal",
-      receiptScope: "donor",
-    }),
-  };
-  const expectedOwner = {
-    instanceId: "donor",
-    processId: 10,
-    processBirthId: "10:start:donor",
-    sessionGeneration: 1,
-    acquisitionId: "donor-acquisition",
-    acquiredAtMs: 100,
-  };
-  const events: string[] = [];
-  const lifecycle = {
-    canOfferQueueReceipt: () => true,
-    getQueueReceiptOwner: () => expectedOwner,
-    offerQueueReceiptHandoff: (input: TelegramUpdateJournalQueueHandoffInput) => {
-      events.push("offer");
-      return fixtureOffer(input);
-    },
-    acceptQueueReceiptHandoff: () =>
-      assert.fail("recipient acknowledgement already carries acceptance"),
-    cancelQueueReceiptHandoff: () => assert.fail("must not cancel"),
-  };
-  const reconcile = createTelegramQueueHandoffReconciler<string>({
-    ownsDirect: () => true,
-    isFollowerRegistered: () => false,
-    isBusEnabled: () => true,
-    listFollowers: () => [{
-      instanceId: "recipient",
-      profileKey: "manual:recipient",
-      target: { chatId: 7, threadId: 20 },
-      registrationGeneration: "recipient-generation",
-      pid: 20,
-      processBirthId: "20:start:recipient",
-      sessionGeneration: 2,
-      connectedAtMs: 1,
-      lastHeartbeatMs: 1,
-    }],
-    createRecipientJournalBindingKey: () => "recipient-journal",
-    getQueuedItems: () => [{
-      kind: "prompt",
-      chatId: 7,
-      target: { chatId: 7, threadId: 20 },
-      replyToMessageId: 10,
-      queueOrder: 1,
-      queueLane: "default",
-      laneOrder: 1,
-      statusSummary: "handoff",
-      admissionReceipts: [receipt],
-      sourceMessageIds: [10],
-      queuedAttachments: [],
-      content: [{ type: "text", text: "handoff" }],
-      historyText: "handoff",
-    }],
-    getReceiptOwner: () => expectedOwner,
-    getLifecycleForReceipt: () => lifecycle as never,
-    createHandoffToken: () => "x".repeat(32),
-    createRequestId: () => "handoff:1",
-    donorInstanceId: "donor",
-    stageThroughFollower: () => assert.fail("leader path expected"),
-    async routeThroughLeader(input) {
-      events.push(`route:${input.recipientInstanceId}`);
-      assert.equal(
-        input.payload.admissionReceipts[0]?.journalBindingKey,
-        "recipient-journal",
-      );
-      return {
-        kind: "bus.ack",
-        requestId: input.requestId,
-        ok: true,
-        result: {
-          status: "staged",
-          receiptId: receipt.receiptId,
-          sourceUpdateIds: [1],
-          queueOwner: {
-            instanceId: "recipient",
-            processId: 20,
-            processBirthId: "20:start:recipient",
-            sessionGeneration: 2,
-            handoffId: "handoff-id",
-            acquisitionId: "recipient-acquisition",
-            acquiredAtMs: 200,
-          },
-        },
-      };
-    },
-    removeDonorItem: (_receipt, ctx) => {
-      events.push(`remove:${ctx}`);
-      return true;
-    },
-  });
-  await reconcile("ctx");
-  assert.deepEqual(events, ["offer", "route:recipient", "remove:ctx"]);
 });
 
 for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queue handoff requires a compatible recipient and exact session (${mode})`, async () => {
@@ -7608,15 +7449,14 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
     cancelQueueReceiptHandoff: () => assert.fail("must not cancel"),
   };
   const reconcile = createTelegramQueueHandoffReconciliationRuntimeAssembly({
-    captureDonorAuthority(ctx, role) {
+    captureDonorAuthority(ctx) {
       assert.equal(ctx, "ctx");
-      assert.equal(role, "follower");
       return () => true;
     },
-    ownsDirect: () => false,
     isFollowerRegistered: () => true,
     isBusEnabled: () => true,
-    listFollowers: () => [{
+    discoverTarget: async () => ({ assertCurrent() {}, assertRoute() {}, recipient: {
+      routeProof: "a".repeat(64),
       instanceId: "recipient",
       profileKey: "manual:recipient",
       sessionId: mode === "missing-session" ? undefined : "recipient-session",
@@ -7629,9 +7469,7 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
       pid: 20,
       processBirthId: "20:start:recipient",
       sessionGeneration: 2,
-      connectedAtMs: 1,
-      lastHeartbeatMs: 1,
-    }],
+    } }),
     createRecipientJournalResolver: (profileKey, recipientSessionId) => () => {
       assert.equal(recipientSessionId, "recipient-session");
       events.push(`binding:${profileKey}`);
@@ -7645,7 +7483,6 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
       getLifecycleForJournalBinding: () => lifecycle as never,
     },
     createHandoffToken: () => "x".repeat(32),
-    createRequestId: () => "handoff:1",
     donorInstanceId: "donor",
     stageThroughFollower: async (input) => {
       events.push(
@@ -7670,7 +7507,6 @@ for (const mode of ["current", "missing-session", "legacy"] as const) test(`Queu
         },
       };
     },
-    routeThroughLeader: async () => assert.fail("follower path expected"),
   });
 
   await reconcile("ctx");
@@ -7881,7 +7717,6 @@ test("Admission lifecycle exposes exact live queue handoff operations", async ()
       recoveryKey: "handoff-recovery",
       journal: {
         ...storage.journal,
-        appendBatch: () => ({ nonExcludedUpdateIds: [] }),
         offerQueuedHandoff({ isCurrent, ...input }) {
           assert.equal(typeof isCurrent, "function");
           assert.deepEqual(input, handoffInput);
@@ -8046,7 +7881,6 @@ test("Admission lifecycle preserves queue authority owned by another live proces
       recoveryKey: "profile-a",
       journal: {
         ...storage.journal,
-        appendBatch: () => ({ nonExcludedUpdateIds: [] }),
         recoverDeadQueueOwner(input) {
           recoveryCalls += 1;
           return {
@@ -8501,7 +8335,7 @@ for (const scenario of ["current", "clock-only", "cold", "port-before", "read-be
   });
 }
 
-for (const mode of ["current", "missing-native", "wrong-source", "no-readiness", "before-release", "refused-release", "discard", "port-change", "authority", "bind-refused", "consume-throw", "report-lost", "ack-lost", "changed", "neighbor", "bind-loss"] as const) {
+for (const mode of ["current", "missing-native", "wrong-source", "no-readiness", "before-release", "refused-release", "discard", "port-change", "authority", "bind-refused", "consume-throw", "report-lost", "ack-lost", "changed", "neighbor", "bind-loss", "bind-wait-loss", "admission-wait-change"] as const) {
   test(`Native held status consumption skips registry/handler and never falls back (${mode})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-native-status-consume-")), options = { path: join(dir, "journal.json"), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) };
     const journal = createTelegramUpdateJournalStore(options), binding = createTelegramUpdateJournalBindingKey(options);
@@ -8520,8 +8354,17 @@ for (const mode of ["current", "missing-native", "wrong-source", "no-readiness",
     const update = { update_id: 100, message: { message_id: 11, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "/status" } };
     journal.appendBatch([update]); worker.signal(); await worker.waitForDrain(); assert.equal(held.confirmSaved(), true);
     const readiness = mode === "no-readiness" ? undefined : held.prepareSourceCompletion?.();
+    let authorityChecks = 0;
     const consumer = { source: readiness?.snapshot.source ?? { updateId: 100, journalBindingKey: binding, sourceSha256: "f".repeat(64) },
-      assertCurrent() { if (!current) throw new Error("Recipient not released/current"); },
+      assertCurrent() {
+        if (!current) throw new Error("Recipient not released/current");
+        if (mode === "admission-wait-change") return Promise.resolve().then(() => {
+          journal.markExecutionFailure({ updateId: 100, expectedAttemptCount: 0, failedAtMs: 1, failureClass: "fixture",
+            summary: "changed", disposition: "retry-wait", nextRetryAtMs: Date.now() + 60000 });
+        });
+        if (mode === "bind-wait-loss" && authorityChecks++ === 1)
+          return Promise.resolve().then(() => { consumer.execute = async () => { executions++; return false; }; });
+      },
       bindCarrier(value: unknown) { binds++; completion = readiness?.bindCarrier(value); assert.ok(completion); if (mode === "bind-loss") current = false; return mode !== "bind-refused"; },
       async execute() { executions++; assert.ok(completion); if (mode === "consume-throw") throw new Error("Lost consumption result");
         assert.equal(completion.reportCompleted(), true); if (mode === "report-lost") throw new Error("Report return lost"); return true; } };
@@ -8541,14 +8384,14 @@ for (const mode of ["current", "missing-native", "wrong-source", "no-readiness",
       assert.equal(held.release(() => true), true);
       if (mode === "changed") journal.markExecutionFailure({ updateId: 100, expectedAttemptCount: 0, failedAtMs: 1, failureClass: "fixture", summary: "changed", disposition: "retry-wait", nextRetryAtMs: Date.now() + 60000 });
       await worker.waitForDrain(); await new Promise(resolve => setImmediate(resolve)); await worker.waitForDrain();
-      const refused = ["authority", "changed"].includes(mode), noReport = refused || ["bind-refused", "bind-loss", "consume-throw"].includes(mode);
+      const refused = ["authority", "changed", "bind-wait-loss", "admission-wait-change"].includes(mode), noReport = refused || ["bind-refused", "bind-loss", "consume-throw"].includes(mode);
       assert.equal(binds, refused ? 0 : 1); assert.equal(executions, refused || mode === "bind-refused" || mode === "bind-loss" ? 0 : 1);
       assert.equal(defaults, mode === "neighbor" ? 1 : 0); assert.equal(registryCalls, defaults);
       assert.equal(removals, noReport ? 0 : 1);
       assert.deepEqual(completion?.inspectCompletion(), noReport || mode === "ack-lost" ? undefined : readiness!.snapshot.source);
       const executionCount = executions, bindCount = binds; worker.signal(); await worker.waitForDrain();
       assert.equal(executions, executionCount); assert.equal(binds, bindCount); assert.equal(defaults, mode === "neighbor" ? 1 : 0);
-      if (noReport && mode !== "changed") assert.equal(await readFile(options.path, "utf8"), before);
+      if (noReport && mode !== "changed" && mode !== "admission-wait-change") assert.equal(await readFile(options.path, "utf8"), before);
       if (["authority", "bind-refused", "consume-throw", "report-lost"].includes(mode)) assert.ok(records.length);
     } finally { await worker.stop(); await rm(dir, { recursive: true, force: true }); }
   });
@@ -8935,36 +8778,6 @@ for (const scenario of ["immediate", "mixed", "late", "lost-ack", "no-result", "
     } finally { await worker.stop(); await rm(dir, { recursive: true, force: true }); }
   });
 }
-
-test("Ordinary queue receipts publish where strict journal source access is unavailable", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-queued-nonstrict-binding-"));
-  const journalSerialization = createTelegramJournalSourceSerialization(() => join(dir, "journals.mutex.sqlite"));
-  // Windows has no no-follow handles; readiness must still come from the ordinary journal instead of refusing every prompt.
-  const resolve = createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => undefined, getBotToken: () => "fixture",
-    getBotId: () => undefined, getJournalPath: () => join(dir, "inbox.json"), withSourceSerialization: journalSerialization,
-    strictSourceAccess: false });
-  const binding = resolve()!, journal = binding.journal;
-  journal.appendBatch([{ update_id: 1, message: { message_id: 1, chat: { id: 7, type: "private" }, text: "original" } }]);
-  const identity = { instanceId: "fixture-local", processId: 42, processBirthId: "fixture-birth", sessionGeneration: 1 };
-  const receipt = { receiptId: "nonstrict", queueKind: "prompt" as const, sourceUpdateIds: [1], journalBindingKey: binding.recoveryKey };
-  let carrier: unknown, published = 0;
-  const worker = createTelegramUpdateAdmissionWorkerRuntime<TelegramJournaledUpdate & TelegramUpdateFlow, string>({
-    journal, getJournalBindingKey: () => binding.recoveryKey, getQueueOwnerIdentity: () => identity, hasAuthority: () => true,
-    async defaultHandle(update) { carrier = update.message; reportTelegramUpdateDeferred(carrier); },
-    async beforeQueueReceiptPublished(actual, owner) {
-      assert.equal(journal.inspectQueuedReceipt!({ queueKind: actual.queueKind, receiptId: actual.receiptId,
-        sourceUpdateIds: [...actual.sourceUpdateIds], queueOwner: owner })?.receipt.receiptId, "nonstrict");
-    },
-    onQueueReceiptCommitted() { published++; },
-  });
-  try {
-    worker.start(TEST_CONTEXT); await worker.waitForDrain();
-    reportTelegramQueueAdmission([carrier], [receipt]);
-    await new Promise<void>(resolve => setImmediate(resolve)); await worker.waitForDrain();
-    assert.equal(published, 1);
-    assert.equal(worker.isQueueReceiptCommitted(receipt), true);
-  } finally { await worker.stop(); await rm(dir, { recursive: true, force: true }); }
-});
 
 for (const scenario of ["exact", "foreign-binding", "read-only", "completed-after", "corrupt-after"] as const) {
   test(`Production journal binding composes strict queued observation with publication readiness (${scenario})`, async () => {
@@ -9470,21 +9283,23 @@ for (const scenario of ["positive", "lost", "before-write", "no-result", "readba
 }
 
 for (const scenario of ["hold", "publisher-fails", "authority", "context", "binding", "identity", "receipt-after",
-  "reader-missing", "reader-throws", "detached", "capability-snapshot", "cold", "grouped", "observer-fails"] as const) {
+  "reader-missing", "reader-throws", "detached", "capability-snapshot", "cold", "grouped", "grouped-stop", "observer-fails"] as const) {
   test(`Queue readiness waits for prepared acceptance and exact post-await receipt authority (${scenario})`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "pi-queue-publication-"));
     const journal = createTelegramUpdateJournalStore({ path: join(dir, "inbox.json"), botIdentity: createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) });
-    const ids = scenario === "grouped" ? [1, 2] : [1];
+    const ids = scenario.startsWith("grouped") ? [1, 2] : [1];
     journal.appendBatch(ids.map(id => ({ update_id: id, message: { message_id: id, chat: { id: 7, type: "private" }, text: "fixture" } })));
     const identity = { instanceId: "queue-fixture", processId: 42, processBirthId: "fixture-birth", sessionGeneration: 1 };
     let binding = "fixture-binding", authoritative = true, contextCurrent = true, receiptCurrent = true;
     const carriers: unknown[] = [], observations: unknown[] = [], events: string[] = [];
-    let release!: () => void, entered!: () => void, publications = 0, inspections = 0;
+    let release!: () => void, entered!: () => void, publications = 0, inspections = 0, acquisitions = 0;
     const held = new Promise<void>(resolve => { release = resolve; });
     const reached = new Promise<void>(resolve => { entered = resolve; });
     const receipt = { receiptId: "fixture-queue", queueKind: "prompt" as const, sourceUpdateIds: ids, journalBindingKey: "fixture-binding" };
     if (scenario === "cold") journal.markQueued({ ...receipt, owner: identity });
-    const source = { ...journal, isQueueReceiptCurrent: scenario === "reader-missing" ? undefined :
+    const source = { ...journal,
+      markQueued(input: Parameters<typeof journal.markQueued>[0]) { acquisitions++; return journal.markQueued(input); },
+      isQueueReceiptCurrent: scenario === "reader-missing" ? undefined :
       (expected: Parameters<NonNullable<TelegramUpdateWorkerJournalPort["isQueueReceiptCurrent"]>>[0],
         owner: TelegramUpdateJournalQueueOwner) => {
         inspections++;
@@ -9520,7 +9335,8 @@ for (const scenario of ["hold", "publisher-fails", "authority", "context", "bind
         assert.equal(worker.isQueueReceiptCommitted(receipt), false);
         assert.equal(worker.getQueueReceiptOwner(receipt), undefined);
         assert.deepEqual(observations, []);
-        worker.signal();
+        if (scenario === "grouped-stop") await worker.stop();
+        else worker.signal();
         if (scenario === "authority") authoritative = false;
         if (scenario === "context") contextCurrent = false;
         if (scenario === "binding") binding = "another-binding";
@@ -9529,6 +9345,8 @@ for (const scenario of ["hold", "publisher-fails", "authority", "context", "bind
         if (scenario === "capability-snapshot") source.isQueueReceiptCurrent = () => { throw new Error("Replacement reader must not inherit publication"); };
         release(); await new Promise<void>(resolve => setImmediate(resolve)); await worker.waitForDrain();
         assert.equal(publications, 1, "grouped reports and snapshot refresh share one pending publication");
+        if (ids.length > 1) assert.equal(acquisitions, 1, "Sibling reports join the same journal acquisition");
+        if (scenario === "grouped-stop") assert.equal(worker.getState().phase, "stopped");
       }
       const positive = ["hold", "detached", "capability-snapshot", "cold", "grouped", "observer-fails"].includes(scenario);
       assert.deepEqual(events, positive ? ["acceptance", "ready"] : publications ? ["acceptance"] : []);
@@ -9676,70 +9494,60 @@ test("Explicit discard commits an exact grouped replay boundary", async () => {
   await replacement.stop();
 });
 
-test("Admission worker commits late grouped receipts once under the owner generation", async () => {
-  const storage = createTestUpdateWorkerJournal([1, 2]);
-  const boundMessages: unknown[] = [];
-  const committedReceipts: string[] = [];
-  const journal: TelegramUpdateWorkerJournalPort = {
-    ...storage.journal,
-    read() {
-      const snapshot = storage.journal.read();
-      return {
-        ...snapshot,
-        entries: snapshot.entries.map((entry) => ({
-          ...entry,
-          update: {
-            ...entry.update,
-            message: {
-              message_id: entry.updateId,
-              chat: { id: 5, type: "private" },
-              from: { id: 7, is_bot: false },
-            },
-          },
-        })),
-      };
-    },
-  };
+for (const timing of ["in handler", "returning", "after drain", "stopped"] as const)
+test(`Admission worker publishes a grouped receipt once under the original generation (${timing})`, async () => {
+  const storage = createTestUpdateWorkerJournal([1, 2].map(id => ({
+    update_id: id, message: { message_id: id, chat: { id: 5, type: "private" }, from: { id: 7, is_bot: false } },
+  })));
+  const boundMessages: unknown[] = [], committed: string[] = [];
+  const receipt = { queueKind: "prompt" as const, receiptId: "group-1", sourceUpdateIds: [1, 2] };
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const report = () => reportTelegramQueueAdmission(boundMessages, [receipt]);
   const worker = createTelegramUpdateAdmissionWorkerRuntime({
-    journal,
-    registry: {
-      version: 1,
-      add: () => () => {},
-      dispatch: async () => "pass",
-    },
+    journal: storage.journal,
     hasAuthority: () => true,
-    defaultHandle: async (update) => {
+    async defaultHandle(update) {
       boundMessages.push(update.message);
       reportTelegramUpdateDeferred(update.message);
+      if (update.update_id !== 2 || timing === "after drain") return;
+      if (timing === "returning") {
+        // Both bindings report late, but the drain has not installed the second claim yet.
+        queueMicrotask(() => queueMicrotask(report));
+        return;
+      }
+      report();
+      entered.resolve();
+      await finish.promise;
     },
-    onQueueReceiptCommitted(receipt) {
-      committedReceipts.push(receipt.receiptId);
-    },
+    onQueueReceiptCommitted(value) { committed.push(value.receiptId); },
   });
-  const receipt = {
-    queueKind: "prompt" as const,
-    receiptId: "group-1",
-    sourceUpdateIds: [1, 2],
-  };
-
   worker.start(TEST_CONTEXT);
-  await worker.waitForDrain();
-  assert.equal(worker.isQueueReceiptCommitted(receipt), false);
-  reportTelegramQueueAdmission(boundMessages, [receipt]);
-  await waitForUpdateWorkerCondition(
-    () => worker.isQueueReceiptCommitted(receipt),
-    "late grouped receipt did not commit",
-  );
-  assert.deepEqual(storage.getQueueReceipts(), [receipt]);
-  assert.deepEqual(committedReceipts, ["group-1"]);
-  assert.equal(worker.getState().queuedClaimCount, 2);
-
-  await worker.stop();
-  assert.equal(worker.isQueueReceiptCommitted(receipt), false);
-  reportTelegramQueueAdmission(boundMessages, [receipt]);
-  await Promise.resolve();
-  await Promise.resolve();
-  assert.deepEqual(storage.getQueueReceipts(), [receipt]);
+  try {
+    if (timing === "after drain") {
+      await worker.waitForDrain();
+      assert.equal(worker.isQueueReceiptCommitted(receipt), false);
+      report();
+    } else if (timing !== "returning") {
+      await entered.promise;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.deepEqual(storage.getQueueReceipts(), [], "A running handler is not a deferred claim");
+      assert.equal(worker.getState().blockedReason, undefined);
+      if (timing === "stopped") await worker.stop();
+      finish.resolve();
+    }
+    await worker.waitForDrain();
+    if (timing !== "stopped") {
+      assert.equal(worker.getState().blockedReason, undefined);
+      await waitForUpdateWorkerCondition(() => worker.isQueueReceiptCommitted(receipt), "group receipt not committed");
+      assert.equal(worker.getState().queuedClaimCount, 2);
+    }
+    await worker.stop();
+    assert.equal(worker.isQueueReceiptCommitted(receipt), false);
+    report();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(storage.getQueueReceipts(), timing === "stopped" ? [] : [receipt]);
+    assert.deepEqual(committed, timing === "stopped" ? [] : [receipt.receiptId]);
+  } finally { finish.resolve(); await worker.stop(); }
 });
 
 test("Late queue settlement keeps dispatch gated when durable commit fails", async () => {
@@ -10762,6 +10570,11 @@ test("Only an untouched, unexpired chooser clock with a recorded chooser is revi
   const chooser = { chatId: 7, threadId: 55, messageId: 501 };
   const waiting = { operatorUserId: 7, publishedAtMs: 1_000, expiresAtMs: 3_601_000, phase: "waiting" as const, chooser };
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending", routingInput: waiting }, 2_000), true);
+  assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending",
+    routingInput: { ...waiting, chooser: { ...chooser, allText: true } } }, 2_000), false, "A marker alone grants expiry only");
+  assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending",
+    routingInput: { ...waiting, chooser: { ...chooser, allText: { copyId: 500, proofSha256: "b".repeat(64) } } } },
+    2_000), false, "A Worker text proof does not authorize generic revival");
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending", routingInput: { ...waiting, phase: "selected" } }, 2_000), false,
     "a saved selection may already have effects");
   assert.equal(Updates.isRevivableTelegramRoutingInput({ state: "pending", routingInput: waiting }, 3_601_000), false, "the deadline is final");
@@ -10812,6 +10625,33 @@ test("evaluateTelegramUpdateAccess classifies private, group, guest, and callbac
   );
 });
 
+test("Only a paired Classic confirmation can reach Delivery without a publication record", () => {
+  const message = { chat: { id: 77, type: "private" }, message_id: 14 };
+  const query = { id: "tap", from: { id: 77, is_bot: false }, message, data: "tgconfirm:stale:yes" };
+  const route = (patch: Partial<Updates.TelegramCallbackQuery>, mode: "classic" | "threaded" = "classic") =>
+    Updates.selectTelegramRegisteredTransportRoute({ callback_query: { ...query, ...patch } }, 77, () => undefined, mode, () => false);
+  assert.deepEqual(route({}), { kind: "callback", query, target: { chatId: 77 } });
+  assert.equal(route({}, "threaded"), undefined);
+  for (const patch of [{ data: "foreign" }, { data: "tgbtn:other" }, { id: "" }, { from: { id: 88, is_bot: false } },
+    { from: { id: 77, is_bot: true } }, { message: { ...message, message_thread_id: 42 } },
+    { message: { ...message, business_connection_id: "other" } }, { message: { ...message, chat: { ...message.chat, id: 88 } } }])
+    assert.equal(route(patch), undefined);
+});
+
+test("Worker message retries honor retired ownership without spending unrelated or unauthorized input", () => {
+  const target = { chatId: 77, threadId: 42 };
+  const message: Updates.TelegramUpdateMessage = { chat: { id: 77, type: "private" }, from: { id: 77, is_bot: false }, message_id: 1 };
+  const select = (patch: Partial<Updates.TelegramUpdateMessage>, retired: boolean) =>
+    Updates.selectTelegramRegisteredTransportRoute({ edited_message: { ...message, ...patch } }, 77,
+      () => ({ instanceId: "old", target }), "threaded", value => retired && value.threadId === 42);
+  for (const patch of [{}, { message_thread_id: 43 }]) {
+    assert.deepEqual(select(patch, true), { kind: "retired", target });
+    assert.equal(select(patch, false), undefined);
+  }
+  assert.equal(select({ from: { id: 88, is_bot: false }, message_thread_id: 42 }, true), undefined);
+  assert.equal(select({ message_thread_id: 42 }, false)?.kind, "edited-message");
+});
+
 test("buildTelegramUpdateExecutionPlanFromUpdate enforces profile access across guest, group, and private surfaces", () => {
   const access = {
     allowUsers: [
@@ -10834,6 +10674,9 @@ test("buildTelegramUpdateExecutionPlanFromUpdate enforces profile access across 
   );
   assert.equal(guestAllowed.kind, "guest");
   assert.equal(guestAllowed.shouldDeny, false);
+  for (const id of [7, 43, 99]) assert.equal(buildTelegramUpdateExecutionPlanFromUpdate({
+    guest_message: { guest_query_id: "off", chat: { id: -500, type: "supergroup" }, from: { id, is_bot: false } },
+  }, 7, { ...access, guestEnabled: false }).kind, "ignore");
 
   // Blocked user denied in Guest Mode even if allowlisted
   const guestDenied = buildTelegramUpdateExecutionPlanFromUpdate(
@@ -10887,4 +10730,339 @@ test("buildTelegramUpdateExecutionPlanFromUpdate enforces profile access across 
   );
   assert.equal(privateDenied.kind, "message");
   assert.equal(privateDenied.shouldDeny, true);
+});
+
+test("Shared-host selection admits addressed group messages and edits without creating Workspace targets", () => {
+  const bot = { botId: 999, botUsername: "Actual_Bot" };
+  const access = {
+    allowUsers: [
+      { userId: 42, scope: "all" as const, addedAtMs: 1 },
+      { userId: 43, scope: "groups" as const, addedAtMs: 1 },
+      { userId: 44, scope: "guest" as const, addedAtMs: 1 },
+      { userId: 99, scope: "all" as const, addedAtMs: 1 },
+    ],
+    denyUsers: [{ userId: 99, addedAtMs: 2 }],
+    groups: [
+      { chatId: -1001, enabled: true, members: "allowlist" as const },
+      { chatId: -1002, enabled: false, members: "all-except-denied" as const },
+      { chatId: -1003, enabled: false, members: "all-except-denied" as const },
+      { chatId: -1004, enabled: false, members: "allowlist" as const },
+    ],
+  };
+  const base: Updates.TelegramUpdateMessage = {
+    message_id: 1,
+    chat: { id: -1001, type: "supergroup" },
+    from: { id: 42, is_bot: false },
+    text: "@actual_bot hello",
+  };
+  const group = (
+    key: "message" | "edited_message",
+    patch: Partial<Updates.TelegramUpdateMessage> = {},
+  ): Updates.TelegramUpdateFlow =>
+    key === "message"
+      ? { message: { ...base, ...patch } }
+      : { edited_message: { ...base, ...patch } };
+
+  const positives: Array<[
+    string,
+    "message" | "edited_message",
+    Partial<Updates.TelegramUpdateMessage>,
+    { chatId: number; threadId?: number },
+  ]> = [
+    ["owner", "message", { from: { id: 7, is_bot: false } }, { chatId: -1001 }],
+    ["allowed user", "message", { from: { id: 42, is_bot: false } }, { chatId: -1001 }],
+    ["groups-scope user", "message", { from: { id: 43, is_bot: false } }, { chatId: -1001 }],
+    [
+      "open-group requester",
+      "message",
+      { chat: { id: -1003, type: "supergroup" }, from: { id: 55, is_bot: false } },
+      { chatId: -1003 },
+    ],
+    [
+      "reply to actual bot id",
+      "message",
+      { text: "reply", reply_to_message: { message_id: 8, from: { id: 999, is_bot: true } } },
+      { chatId: -1001 },
+    ],
+    [
+      "reply to actual bot username",
+      "message",
+      {
+        text: "reply",
+        reply_to_message: { message_id: 8, from: { id: 555, is_bot: true, username: "actual_bot" } },
+      },
+      { chatId: -1001 },
+    ],
+    [
+      "mention entity",
+      "message",
+      {
+        text: "hi @ACTUAL_BOT!",
+        entities: [{ type: "mention", offset: 3, length: "@ACTUAL_BOT".length }],
+      },
+      { chatId: -1001 },
+    ],
+    [
+      "edited mention",
+      "edited_message",
+      {
+        text: "hi @ACTUAL_BOT!",
+        entities: [{ type: "mention", offset: 3, length: "@ACTUAL_BOT".length }],
+      },
+      { chatId: -1001 },
+    ],
+    [
+      "forum group",
+      "message",
+      { chat: { id: -1004, type: "supergroup", is_forum: true }, message_thread_id: 12 },
+      { chatId: -1004, threadId: 12 },
+    ],
+    [
+      "group caption mention entity",
+      "message",
+      {
+        chat: { id: -1001, type: "group" },
+        text: undefined,
+        caption: "@ACTUAL_BOT see photo",
+        caption_entities: [{ type: "mention", offset: 0, length: "@ACTUAL_BOT".length }],
+      },
+      { chatId: -1001 },
+    ],
+  ];
+  for (const [label, updateKind, patch, target] of positives) {
+    const route = Updates.selectTelegramSharedHostRoute(
+      group(updateKind, patch),
+      7,
+      { ...access, groups: access.groups.map(g => ({ ...g, enabled: g.chatId === target.chatId })) },
+      bot,
+    );
+    assert.equal(route?.kind, "shared-host", label);
+    assert.equal(route?.surface, "group", label);
+    if (route?.kind === "shared-host" && route.surface === "group") {
+      assert.equal(
+        route.updateKind,
+        updateKind === "edited_message" ? "edited-message" : "message",
+        label,
+      );
+      assert.deepEqual(route.target, target, label);
+    }
+  }
+
+  const negatives: Array<[
+    string,
+    Updates.TelegramUpdateFlow,
+    number | undefined,
+  ]> = [
+    ["unaddressed background chatter", group("message", { text: "background" }), 7],
+    ["other bot mention", group("message", { text: "@other_bot hello" }), 7],
+    [
+      "other bot reply",
+      group("message", {
+        text: "reply",
+        reply_to_message: {
+          message_id: 8,
+          from: { id: 555, is_bot: true, username: "other_bot" },
+        },
+      }),
+      7,
+    ],
+    [
+      "human reply",
+      group("message", {
+        text: "reply",
+        reply_to_message: { message_id: 8, from: { id: 42, is_bot: false } },
+      }),
+      7,
+    ],
+    ["denied user", group("message", { from: { id: 99, is_bot: false } }), 7],
+    ["guest-only scope in group", group("message", { from: { id: 44, is_bot: false } }), 7],
+    ["group nonmember", group("message", { from: { id: 55, is_bot: false } }), 7],
+    ["disabled group", group("message", { chat: { id: -1002, type: "supergroup" } }), 7],
+    ["unpaired group", group("message", { from: { id: 7, is_bot: false } }), undefined],
+    [
+      "business namespace",
+      group("message", { business_connection_id: "business" }),
+      7,
+    ],
+    [
+      "direct namespace",
+      group("message", { direct_messages_topic: { topic_id: 1 } }),
+      7,
+    ],
+    [
+      "malformed forum shape",
+      group("message", {
+        chat: { id: -1001, type: "supergroup" },
+        message_thread_id: 12,
+      }),
+      7,
+    ],
+    [
+      "guest namespace on group message",
+      { message: Object.assign({}, base, { guest_query_id: "gq-1" }) },
+      7,
+    ],
+    [
+      "private owner message",
+      {
+        message: {
+          ...base,
+          chat: { id: 7, type: "private" },
+          from: { id: 7, is_bot: false },
+        },
+      },
+      7,
+    ],
+    ["edited unaddressed", group("edited_message", { text: "background" }), 7],
+  ];
+  for (const [label, update, operator] of negatives)
+    assert.equal(
+      Updates.selectTelegramSharedHostRoute(update, operator, access, bot),
+      undefined,
+      label,
+    );
+
+  // Bot identity is the actual configured identity, not merely any bot-authored reply.
+  const mismatchedBot = Updates.selectTelegramSharedHostRoute(
+    group("message"),
+    7,
+    access,
+    { botId: 1000, botUsername: "other_bot" },
+  );
+  assert.equal(mismatchedBot, undefined);
+});
+
+test("Shared-host selection admits authorized guest queries and rejects bypass vectors", () => {
+  const bot = { botId: 999, botUsername: "Actual_Bot" };
+  const access = {
+    allowUsers: [
+      { userId: 42, scope: "all" as const, addedAtMs: 1 },
+      { userId: 43, scope: "groups" as const, addedAtMs: 1 },
+      { userId: 44, scope: "guest" as const, addedAtMs: 1 },
+      { userId: 99, scope: "all" as const, addedAtMs: 1 },
+    ],
+    denyUsers: [{ userId: 99, addedAtMs: 2 }],
+  };
+  const guest = (
+    patch: Partial<Updates.TelegramGuestMessage> = {},
+  ): Updates.TelegramUpdateFlow =>
+    ({
+      guest_message: {
+        guest_query_id: "gq-1",
+        chat: { id: -500, type: "supergroup" },
+        from: { id: 42, is_bot: false },
+        text: "hi",
+        ...patch,
+      },
+    }) as unknown as Updates.TelegramUpdateFlow;
+
+  const positives: Array<[
+    string,
+    Partial<Updates.TelegramGuestMessage>,
+    number,
+  ]> = [
+    ["owner", { from: { id: 7, is_bot: false } }, 7],
+    [
+      "owner in private chat with opaque id",
+      {
+        guest_query_id: " opaque gq / 1 ",
+        chat: { id: 7, type: "private" },
+        from: { id: 7, is_bot: false },
+      },
+      7,
+    ],
+    ["all scope", { from: { id: 42, is_bot: false } }, 7],
+    ["guest scope", { from: { id: 44, is_bot: false } }, 7],
+  ];
+  for (const [label, patch, operator] of positives) {
+    const route = Updates.selectTelegramSharedHostRoute(
+      guest(patch),
+      operator,
+      access,
+      bot,
+    );
+    assert.equal(route?.kind, "shared-host", label);
+    assert.equal(route?.surface, "guest", label);
+    if (route?.kind === "shared-host" && route.surface === "guest")
+      assert.equal(
+        route.guestMessage.guest_query_id,
+        patch.guest_query_id ?? "gq-1",
+        label,
+      );
+  }
+
+  const negatives: Array<[
+    string,
+    Updates.TelegramUpdateFlow,
+    number | undefined,
+  ]> = [
+    ["denied user", guest({ from: { id: 99, is_bot: false } }), 7],
+    ["groups-scope user in guest mode", guest({ from: { id: 43, is_bot: false } }), 7],
+    ["non-allowlisted requester", guest({ from: { id: 55, is_bot: false } }), 7],
+    ["unpaired guest query", guest(), undefined],
+    ["bot sender", guest({ from: { id: 42, is_bot: true } }), 7],
+    ["business namespace", guest({ business_connection_id: "business" }), 7],
+    ["direct namespace", guest({ direct_messages_topic: { topic_id: 1 } }), 7],
+    ["empty guest query id", guest({ guest_query_id: "" }), 7],
+    ["whitespace guest query id", guest({ guest_query_id: " \t " }), 7],
+    ["non-string guest query id", guest({ guest_query_id: 123 as unknown as string }), 7],
+    [
+      "missing guest query id",
+      {
+        guest_message: {
+          chat: { id: -500, type: "supergroup" },
+          from: { id: 42, is_bot: false },
+          text: "hi",
+        },
+      } as unknown as Updates.TelegramUpdateFlow,
+      7,
+    ],
+  ];
+  for (const [label, update, operator] of negatives)
+    assert.equal(
+      Updates.selectTelegramSharedHostRoute(update, operator, access, bot),
+      undefined,
+      label,
+    );
+});
+
+test("Shared-host selection leaves private registered routes unchanged in both modes", () => {
+  const bot = { botId: 999, botUsername: "Actual_Bot" };
+  const message: Updates.TelegramUpdateMessage = {
+    message_id: 1,
+    chat: { id: 77, type: "private" },
+    from: { id: 77, is_bot: false },
+    text: "hello",
+  };
+  for (const mode of ["classic", "threaded"] as const) {
+    const update = {
+      message:
+        mode === "threaded"
+          ? { ...message, message_thread_id: 42 }
+          : message,
+    };
+    assert.equal(
+      Updates.selectTelegramRegisteredTransportRoute(
+        update,
+        77,
+        () => undefined,
+        mode,
+        () => false,
+      )?.kind,
+      "message",
+    );
+    assert.equal(
+      Updates.selectTelegramSharedHostRoute(update, 77, undefined, bot),
+      undefined,
+    );
+  }
+  assert.equal(
+    Updates.selectTelegramSharedHostRoute(
+      { message: { ...message, from: { id: 77, is_bot: false }, chat: { id: 7, type: "private" } } },
+      undefined,
+      undefined,
+      bot,
+    ),
+    undefined,
+  );
 });

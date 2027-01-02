@@ -77,7 +77,7 @@ test("Storage admission keeps early and refused diagnostics in memory without pu
   const dir = await mkdtemp(join(tmpdir(), "pt-admit-")), previous = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = dir;
-    const root = join(dir, "tmp", "pi-telegram"), gate = createTelegramRuntimeStorageGate(() => root);
+    const root = join(dir, "tmp", "tg-0.75.0"), gate = createTelegramRuntimeStorageGate(() => root);
     const f = createScopedDiagnosticsFixture(gate.isReady);
     const denied = async () => {
       f.diagnostics.recordRuntimeEvent("telegram", "memory-only");
@@ -183,9 +183,9 @@ test("Explicit status cannot bypass diagnostics shutdown ownership", async () =>
 });
 
 test("Shared log generations live together in runtime", () => {
-  assert.equal(resolveTelegramRuntimeLogPath("/agent"), join("/agent", "tmp", "pi-telegram", "runtime", "logs.jsonl"));
-  assert.equal(resolveTelegramPreviousSharedRuntimeLogPath("/agent"), join("/agent", "tmp", "pi-telegram", "runtime", "logs._prev.jsonl"));
-  assert.equal(resolveTelegramRuntimeDir("/agent"), join("/agent", "tmp", "pi-telegram", "runtime"));
+  assert.equal(resolveTelegramRuntimeLogPath("/agent"), join("/agent", "tmp", "tg-0.75.0", "runtime", "logs.jsonl"));
+  assert.equal(resolveTelegramPreviousSharedRuntimeLogPath("/agent"), join("/agent", "tmp", "tg-0.75.0", "runtime", "logs._prev.jsonl"));
+  assert.equal(resolveTelegramRuntimeDir("/agent"), join("/agent", "tmp", "tg-0.75.0", "runtime"));
 });
 
 test("Reentrant session replacement cannot project an old diagnostic into the new session", async () => {
@@ -264,7 +264,7 @@ test("Shared JSONL cannot recreate a storage root invalidated before batch entry
   const dir = await mkdtemp(join(tmpdir(), "pt-log-invalidated-")), previous = process.env.PI_CODING_AGENT_DIR;
   try {
     process.env.PI_CODING_AGENT_DIR = dir;
-    let root = join(dir, "tmp", "pi-telegram");
+    let root = join(dir, "tmp", "tg-0.75.0");
     const gate = createTelegramRuntimeStorageGate(() => root);
     await gate.prepare();
     const diagnostics = createTelegramRuntimeDiagnosticsRuntime({ isStorageReady: gate.isReady });

@@ -83,6 +83,10 @@ export function createTelegramFollowerSelectedCommandBinding(deps) {
         },
     });
     const rendered = Replies.createTelegramRenderedMessageDeliveryRuntime({
+        selectedSend: boundedRecipient && {
+            assertAuthority: assertRecipientCurrent,
+            observe: assertCurrent => boundedRecipient(undefined, assertCurrent),
+        },
         sendMessage: api.sendMessage,
         editMessage: api.editMessageText,
         recordOwnership,
@@ -125,11 +129,11 @@ export function createTelegramFollowerSelectedCommandBinding(deps) {
         }, boundedRecipient ? {
             assertAuthority: assertRecipientCurrent,
             isCurrent: current,
-            observe: boundedRecipient,
+            observe: check => boundedRecipient(undefined, check),
         } : undefined);
     const effects = {
         sendTextReply: rendered.sendTextReply,
-        ...(menus ? { showStatus: menus.sendStatusMessage, assertStatusPublicationCurrent: boundedRecipient } : {}),
+        ...(menus ? { showStatus: menus.sendStatusMessage, observeStatusRecipient: boundedRecipient } : {}),
     };
     if (!canPrepare.call(command, name, effects) || !current())
         return undefined;
@@ -179,16 +183,32 @@ export function createTelegramQueueBindingRuntime(deps) {
         updateStatus: deps.updateStatus,
         recordRuntimeEvent: deps.recordRuntimeEvent,
     });
-    const acquireActiveTurnProtection = (target) => {
+    const capturePacketAuthority = (target, prompts) => {
         const ports = deps.followerTurnProtection;
-        if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target) || ports.ownsDirect())
+        if (!ports || target.chatId <= 0 || !isTelegramThreadTarget(target))
             return;
-        const isRegistrationCurrent = ports.captureRegistrationAuthority(target);
-        const ledger = ports.getLedger();
-        if (!ledger || !isRegistrationCurrent) {
+        const isRegistrationCurrent = ports.captureRegistrationAuthority(target, prompts);
+        if (!isRegistrationCurrent)
+            throw new Error("Telegram active turn requires exact follower registration.");
+        return {
+            target,
+            assertCurrent() {
+                if (!isRegistrationCurrent()) {
+                    throw new Error("Telegram follower registration is no longer published for the active turn.");
+                }
+            },
+        };
+    };
+    const acquireActiveTurnProtection = (target, prompts) => {
+        const authority = capturePacketAuthority(target, prompts);
+        if (!authority)
+            return;
+        const { assertCurrent } = authority;
+        const ledger = deps.followerTurnProtection?.getLedger();
+        if (!ledger) {
             throw new Error("Telegram active turn requires exact follower registration and Workspace admission.");
         }
-        const admission = ledger.acquireActiveTurn(target);
+        const admission = ledger.acquireActiveTurn(authority.target);
         if (admission.kind !== "acquired") {
             throw new Error(`Telegram Workspace admission refused active-turn protection: ${admission.reason}.`);
         }
@@ -204,11 +224,6 @@ export function createTelegramQueueBindingRuntime(deps) {
             }
             catch (error) {
                 reportRelease(error);
-            }
-        };
-        const assertCurrent = () => {
-            if (!isRegistrationCurrent()) {
-                throw new Error("Telegram follower registration is no longer published for the active turn.");
             }
         };
         try {
@@ -284,6 +299,7 @@ export function createTelegramQueueBindingRuntime(deps) {
     const steer = Queue.createTelegramSteerBoundaryRuntime({
         ...deps.store,
         acquireActiveTurnProtection,
+        capturePacketAuthority: (target, packet) => capturePacketAuthority(target, packet)?.assertCurrent,
         getGeneration: deps.deferredDispatch.getGeneration,
         isContextCurrent: (ctx) => !deps.isShutdownRequested?.() && deps.isContextCurrent?.(ctx) === true,
         isBlocked: (ctx) => deps.isShutdownRequested?.() === true || deps.isContextAborted?.(ctx) !== false || !deps.deferredDispatch.isBound() ||
@@ -664,7 +680,7 @@ export function createTelegramLiveTargetWorkObserver(deps) {
         };
     };
 }
-export function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isStorageReady, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, groupHistory, }) {
+export function registerTelegramCommandsAndTools({ pi, handleInternalAction, agentDir, configStore, persistConfig, setup, activeTurnRuntime, lockedPollingRuntime, stopPolling, getDisconnectThreadName, onTransportChanged, refreshProfileStateAfterReset, getStatusLines, buttonActionStore, sendMarkdownReply, sendChannelMarkdownMessage, sendChannelMediaMessage, listChannelPosts, mutateChannelPost, callMultipart, getDefaultChatId, getDefaultTarget, resolveAgentTarget, routeAgentMessage, canSendDirect, authorizeOutboundTarget, authorizeOutboundChannel, setGenerativeAppLiveSurfaceRuntime, recordRuntimeEvent, updateStatus, isStorageReady, isContextCurrent, getSessionGeneration, connectionIntent, connectThreadName, leadership, groupHistory, }) {
     GenerativeApps.registerTelegramBindTool(pi, {
         agentDir,
         onOwnerObserved: buttonActionStore.observeAppOwner,
@@ -819,6 +835,7 @@ export function registerTelegramCommandsAndTools({ pi, handleInternalAction, age
         isContextCurrent,
         getSessionGeneration,
         connectionIntent,
+        ...leadership,
         ...(connectThreadName ? { connectThreadName } : {}),
         getProfileNames: () => Config.getTelegramProfileNames(configStore.getStoredConfig()),
         getActiveProfileName: configStore.getActiveProfileName,

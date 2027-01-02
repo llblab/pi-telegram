@@ -55,10 +55,11 @@ import * as ThreadDisplay from "../lib/thread-display.ts";
 import * as Turns from "../lib/turns.ts";
 import * as Queue from "../lib/queue.ts";
 import * as Routing from "../lib/routing.ts";
-import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerDurableAdmissionRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
+import { createTelegramBusFollowerLiveRebindRuntime, createTelegramBusFollowerRegistrationState, createTelegramBusFollowerLiveRebindTarget,
   createTelegramBusForwardedUpdateReceiverRuntime } from "../lib/bus-follower.ts";
 import { delayedWorkspaceAdmission, withWorkspaceRestoreFixture as fixture, restoreFixtureRecipient as recipient } from "./fixtures/workspace.ts";
-import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector, waitForCondition } from "./fixtures/shared.ts";
+import { forwardingSource, historicalLiveLifecycle } from "./fixtures/forwarding-source.ts";
+import { acceptedForeignUpdateSettlement, createTestSourceAbandonmentInspector, setTestFetch, waitForCondition } from "./fixtures/shared.ts";
 
 /** Advance only the unbound album's quiet period. The chooser takes a fresh, asynchronous
  * Workspace admission; worker drain alone says nothing about its completion. */
@@ -215,7 +216,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         cap !== (fault === "chooser-capability" ? Bus.TELEGRAM_BUS_CAPABILITY_LIVE_REBIND_COMMAND_SET : selectedName === "start" ? Bus.TELEGRAM_BUS_CAPABILITY_SELECTED_MENU_DELIVERY : Bus.TELEGRAM_BUS_CAPABILITY_HELD_MENU_ALIASES));
       const registration = createTelegramBusFollowerRegistrationState(); registration.setRegistered(true, f.request.binding.target, { slot: "A", generation, leaderProtocol: protocol });
       let worker!: Updates.TelegramUpdateWorkerRuntime<typeof ctx>;
-      const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({ resolveBinding: () => ({ runtimeKey: "status", recoveryKey: recipientKey,
+      const admission = historicalLiveLifecycle(ctx, { resolveBinding: () => ({ runtimeKey: "status", recoveryKey: recipientKey,
         journal: { ...targetJournal, appendBatch(batch) { appends++; return targetJournal.appendBatch(batch); }, removeCompletedExact(...args) {
           recipientRemovals++; const result = targetJournal.removeCompletedExact(...args);
           if (fault === "chooser-integrated-ack-lost") throw new Error("Native recipient ACK lost after CAS"); return result;
@@ -421,7 +422,7 @@ for (const fault of ["current", "release-only", "unknown-ack", "complete-no-ack"
         }, durableAdmission: { async admit() { assert.fail("No generic forwarding"); } } });
       let nonce = 0;
       const control = Bus.createTelegramBusLiveRebindController({ getFollower: () => ({ instanceId: "old", sessionId: "session", slot: "A", cwd: "/repo",
-        registrationGeneration: generation, target: registration.getTarget(), busSocketPath: socketPath, pid: process.pid, processBirthId: `${process.pid}:status`, sessionGeneration: 1,
+        registrationGeneration: generation, registrationIncarnation: "a".repeat(48), target: registration.getTarget(), busSocketPath: socketPath, pid: process.pid, processBirthId: `${process.pid}:status`, sessionGeneration: 1,
         protocol, connectedAtMs: 1, lastHeartbeatMs: 1 }), localProtocolIdentity: protocol, getAuthSecret: () => "secret", createRequestId: () => `status-${++nonce}` });
       const follower = { selectedCommand: { name: selectedName, target: { ...f.request.target } }, async run(action: Parameters<typeof control>[0]) {
         assert.equal(this, follower, "Captured run preserves its callable owner");
@@ -995,7 +996,7 @@ for (const role of ["leader", "follower"] as const) {
         const recipientJournal = Journal.createTelegramUpdateJournalStore({ path: recipientPath, profileName: "default", botIdentity });
         let recipientWorker!: Updates.TelegramUpdateWorkerRuntime<{ cwd: string }>;
         const ctx = { cwd: "/repo" };
-        const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({
+        const admission = historicalLiveLifecycle(ctx, {
           resolveBinding: () => ({ runtimeKey: "recipient", recoveryKey: recipientKey, journal: { ...recipientJournal,
             appendBatch(batch) { appends++; return recipientJournal.appendBatch(batch); } } }),
           createWorker(journal) { return recipientWorker = Updates.createTelegramUpdateWorkerRuntime({ journal,
@@ -1033,7 +1034,7 @@ for (const role of ["leader", "follower"] as const) {
         });
         let requestId = 0;
         const busControl = Bus.createTelegramBusLiveRebindController({ getFollower: () => ({ instanceId: "old", sessionId: "session", slot: "A",
-          registrationGeneration: recipientGeneration, target: registration.getTarget(), busSocketPath: socketPath, protocol, connectedAtMs: 1, lastHeartbeatMs: 1 }),
+          registrationGeneration: recipientGeneration, registrationIncarnation: "a".repeat(48), target: registration.getTarget(), busSocketPath: socketPath, protocol, connectedAtMs: 1, lastHeartbeatMs: 1 }),
           localProtocolIdentity: protocol, getAuthSecret: () => "secret", createRequestId: () => `coordinator-${++requestId}`, timeoutMs: 1000 });
         try {
           sourceWorker.start("ctx"); await sourceWorker.waitForDrain(); sourceJournal.appendBatch(updates); sourceWorker.signal(); await sourceWorker.waitForDrain();
@@ -1698,6 +1699,31 @@ for (const scenario of ["pre-dispatch-template", "pre-dispatch-template-busy", "
   });
 }
 
+function createLiveChooserCallbacks(
+  journal: Pick<Journal.TelegramUpdateJournalStore, "appendBatch">,
+  worker: Pick<Updates.TelegramUpdateWorkerRuntime<TestContext>, "signal" | "waitForDrain">,
+  prefix: string,
+) {
+  let callbackId = 200;
+  return {
+    async click(data: string, messageId = 500) {
+      journal.appendBatch([{
+        update_id: callbackId++,
+        callback_query: {
+          id: `${prefix}-${callbackId}`, from: { id: 7, is_bot: false }, data,
+          message: { message_id: messageId, message_thread_id: 42, chat: { id: 7, type: "private" } },
+        },
+      }]);
+      worker.signal();
+      await worker.waitForDrain();
+    },
+    // Detached effects can outlive the drain. Each scenario controls when to yield.
+    async flush() {
+      for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve));
+    },
+  };
+}
+
 for (const fault of ["idle", "local", "telegram", "all-source", "context-loss", "operator-loss", "canonical-loss", "local-loss",
   "response-loss", "transport-failed", "lost-before", "lost-after", "wrong-ack", "abort-loss", "abort-throw", "source", "follower", "inactive", "apply-after"] as const) {
   test(`Admitted live abort chooser preserves command semantics and separates exact disposal from reply (${fault})`, async () => {
@@ -1779,13 +1805,7 @@ for (const fault of ["idle", "local", "telegram", "all-source", "context-loss", 
           await harness.routeRuntime.handleUpdate(update, current, execution);
         }, onQueueReceiptCommitted() { admissions++; },
       });
-      let callbackId = 200;
-      const click = async (data: string) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `abort-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, "abort");
       try {
         worker.start(ctx); await worker.waitForDrain();
         journal.appendBatch([{ update_id: 100, message: { message_id: 100, ...(fault === "all-source" ? {} : { message_thread_id: 42 }),
@@ -1941,13 +1961,7 @@ for (const mode of ["idle", "empty", "empty-all-source", "busy-no-abort", "teleg
           await harness.routeRuntime.handleUpdate(update, value, execution);
         }, onQueueReceiptCommitted() { admissions++; },
       });
-      let callbackId = 200;
-      const click = async (data: string) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `next-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, "next");
       try {
         worker.start(ctx); await worker.waitForDrain();
         journal.appendBatch([{ update_id: 100, message: { message_id: 100, ...(allSource ? {} : { message_thread_id: 42 }),
@@ -2125,13 +2139,7 @@ for (const mode of ["idle", "busy-telegram", "busy-local", "empty", "all-source"
         }, onQueueReceiptCommitted() { admissions++; },
       });
       settlement = Updates.createTelegramQueueAdmissionSettlementMuxRuntime([Updates.createTelegramQueueAdmissionSettlementRuntime(worker)]);
-      let callbackId = 200;
-      const click = async (data: string) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `stop-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, "stop");
       try {
         worker.start(ctx); await worker.waitForDrain();
         if (!empty) {
@@ -2262,7 +2270,7 @@ for (const fault of ["current", "all-source", "source-before", "source-held", "n
         async editInteractiveMessage(...args) { cancellationEdits++; return rendered.editInteractiveMessage(...args); },
         async sendInteractiveMessage(...args) {
           if (!selecting) { choosers.push(JSON.stringify(args[3])); return 500; }
-          effectGuard = args[4]?.assertAuthority; return rendered.sendInteractiveMessage(...args);
+          effectGuard = args[4]?.assertLocalAuthority; return rendered.sendInteractiveMessage(...args);
         }, async callApi(method) {
           if (fault === "all-source" && method === "createForumTopic") return { message_thread_id: 42 } as never;
           if (method === "editForumTopic") return true as never;
@@ -2290,13 +2298,7 @@ for (const fault of ["current", "all-source", "source-before", "source-held", "n
           await harness.routeRuntime.handleUpdate(update, value, execution);
         }, onQueueReceiptCommitted() { admissions++; },
       });
-      let callbackId = 200;
-      const click = async (data: string, messageId = 500) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `dialog-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: messageId, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, "dialog");
       try {
         worker.start(ctx); await worker.waitForDrain();
         journal.appendBatch([{ update_id: 100, message: { message_id: 100,
@@ -2471,13 +2473,7 @@ for (const fault of ["current", "selected-clock", "clock-source", "clock-native"
         if (fault === "clock-ack-lost") throw new Error("Selected clock ACK lost");
         return result;
       };
-      let callbackId = 200;
-      const click = async (data: string) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `producer-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, "producer");
       try {
         worker.start(ctx); await worker.waitForDrain();
         journal.appendBatch([{ update_id: 100, message: { message_id: 100, ...(fault === "all-source" ? {} : { message_thread_id: 42 }),
@@ -2750,7 +2746,7 @@ for (const fault of ["wait-current", "wait-acquire", "wait-release", "clear", "l
   "publication", "logical-delivery", "api-chat", "api-other-thread", "command-render", "command-api", "command-unknown", "unstarted", "missing-collector", "context-before", "profile-before", "wrong-old-target", "follower",
   "admission-work", "admission-context", "after-context", "after-generation", "after-session", "after-epoch", "after-operator", "after-profile", "after-local", "after-canonical", "after-port", "malformed", "target-mutated", "getter-loss", "caller-mutated", "source-stopped", "chooser-expired",
   ...(mode !== "work" ? ["after-work", "after-delivery", "after-claim", "admission-claim", "after-veto-port", "missing-veto", "veto-unknown", "after-provision"] as const : []),
-  ...(mode === "issue" ? ["delete-absent", "delete-rejected", "delete-lost", "schedule-clear", "schedule-busy", "schedule-settled", "schedule-drain-publication", "schedule-drain-activity", "schedule-drain-delivery", "schedule-drain-api", "schedule-running-hint", "schedule-first-delay", "schedule-stale-scope", "schedule-drain-lost", "schedule-drain-busy-stream", "schedule-running-busy", "schedule-drain-idle-unknown", "prelaunch-clear", "prelaunch-lost", "prelaunch-rejected", "prelaunch-busy", "prelaunch-source-stop", "prelaunch-voice", "prelaunch-file", "prelaunch-album"] as const : [])] as const) {
+  ...(mode === "issue" ? ["delete-absent", "delete-rejected", "delete-lost", "schedule-clear", "schedule-busy", "schedule-expiry-replaced", "schedule-settled", "schedule-drain-publication", "schedule-drain-activity", "schedule-drain-delivery", "schedule-drain-api", "schedule-running-hint", "schedule-first-delay", "schedule-stale-scope", "schedule-drain-lost", "schedule-drain-busy-stream", "schedule-running-busy", "schedule-drain-idle-unknown", "prelaunch-clear", "prelaunch-lost", "prelaunch-rejected", "prelaunch-busy", "prelaunch-source-stop", "prelaunch-voice", "prelaunch-file", "prelaunch-album"] as const : [])] as const) {
   test(`Released leader ${mode === "work" ? "work observation" : mode === "cleanup" ? "cleanup preparation" : "cleanup issuance"} fences fresh existing owners independently of source (${fault})`, async () => {
     await withLiveChooserProfileFixture(async f => {
       const ctx = { cwd: "/repo" }, path = join(dirname(f.path), "work-original.json"), commandCase = fault.startsWith("command-"), prelaunchCase = fault.startsWith("prelaunch-");
@@ -2810,7 +2806,7 @@ for (const fault of ["wait-current", "wait-acquire", "wait-release", "clear", "l
         ...(prelaunchCase ? { liveRebindCleanupSchedule: { delaysMs: [25], intervalMs: 60_000, windowMs: 600_000 } } : {}),
         ...(fault.startsWith("schedule-") ? { liveRebindCleanupSchedule: fault === "schedule-settled" || drainCase
           ? { delaysMs: [400], intervalMs: 60_000, windowMs: 600_000 }
-          : { delaysMs: [400], intervalMs: 50, windowMs: fault === "schedule-busy" ? 800 : 60_000 } } : {}),
+          : { delaysMs: [400], intervalMs: 50, windowMs: fault === "schedule-busy" ? 800 : fault === "schedule-expiry-replaced" ? 1 : 60_000 } } : {}),
         beginCommandEffectWork: commandCase ? publication.beginWork : undefined,
         async sendStatusMessage(...args) { if (args[3] === 10 && commandCase) await oldMenus.sendStatusMessage(...args); },
         recordRuntimeEvent(_category, _error, details) {
@@ -2868,6 +2864,14 @@ for (const fault of ["wait-current", "wait-acquire", "wait-release", "clear", "l
       };
       let atRelease: Threads.TelegramWorkspaceLiveRebindIntent | undefined;
       let pendingPublication: Activity.TelegramActivityPublicationWork | undefined;
+      let expiryCurrent: boolean | undefined;
+      if (fault === "schedule-expiry-replaced") {
+        harness.routingDeps.enterState = async (_commit, isCurrent) => {
+          await Promise.resolve();
+          generation++;
+          expiryCurrent = isCurrent();
+        };
+      }
       if (fault.startsWith("schedule-")) {
         const advance = f.store.advanceLiveRebind;
         f.store.advanceLiveRebind = (...args) => {
@@ -2877,7 +2881,7 @@ for (const fault of ["wait-current", "wait-acquire", "wait-release", "clear", "l
             releasedAt = performance.now();
             atRelease = structuredClone(result);
             if (drainCase) pendingPublication = publication.beginWork();
-            if (fault === "schedule-busy" || fault === "schedule-settled") harness.bridgeRuntime.lifecycle.setActiveToolExecutions(1);
+            if (fault === "schedule-busy" || fault === "schedule-expiry-replaced" || fault === "schedule-settled") harness.bridgeRuntime.lifecycle.setActiveToolExecutions(1);
           }
           return result;
         };
@@ -3066,6 +3070,15 @@ for (const fault of ["wait-current", "wait-acquire", "wait-release", "clear", "l
         }
         if (fault.startsWith("schedule-")) {
           // The confirmed chooser release schedules bounded attempts; only a running attempt joins settlement.
+          if (fault === "schedule-expiry-replaced") {
+            await firstCleanup.promise;
+            await harness.routeRuntime.waitForRestoreSettlement();
+            assert.equal(expiryCurrent, false);
+            assert.deepEqual(f.store.listLiveRebindings()[0], atRelease);
+            assert.deepEqual(deletions, []);
+            assert.deepEqual(ledger.read().leases, []);
+            return;
+          }
           if (fault === "schedule-settled") {
             // The busy first attempt leaves a minute-long wait; the settled session wakes it instead.
             await firstCleanup.promise; await harness.routeRuntime.waitForRestoreSettlement();
@@ -3325,13 +3338,7 @@ for (const scenario of ["pre-dispatch", "pre-dispatch-protected", "current", "al
           await harness.routeRuntime.handleUpdate(update, value, execution);
         }, onQueueReceiptCommitted() { admissions++; },
       });
-      let callbackId = 200;
-      const click = async (data: string, messageId = 500) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `${commandName}-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: messageId, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, commandName);
       try {
         worker.start(ctx); await worker.waitForDrain();
         journal.appendBatch([{ update_id: 100, message: { message_id: 100,
@@ -3486,13 +3493,7 @@ for (const fault of ["current", "source", "journal-source", "owner-source", "own
           await harness.routeRuntime.handleUpdate(update, value, execution);
         }, onQueueReceiptCommitted() { admissions++; },
       });
-      let callbackId = 200;
-      const click = async (data: string) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `name-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, "name");
       try {
         worker.start(ctx); await worker.waitForDrain();
         journal.appendBatch([{ update_id: 100, message: { message_id: 100, ...(fault === "all-source" ? {} : { message_thread_id: 42 }),
@@ -3650,13 +3651,7 @@ for (const fault of ["normal", "busy", "all-source", "source", "journal-source",
           await harness.routeRuntime.handleUpdate(update, value, execution);
         }, onQueueReceiptCommitted() { admissions++; },
       });
-      let callbackId = 200;
-      const click = async (data: string) => {
-        journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `start-${callbackId}`, from: { id: 7, is_bot: false }, data,
-          message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-        worker.signal(); await worker.waitForDrain();
-      };
-      const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+      const { click, flush } = createLiveChooserCallbacks(journal, worker, "start");
       try {
         worker.start(ctx); await worker.waitForDrain();
         journal.appendBatch([{ update_id: 100, message: { message_id: 100, ...(fault === "all-source" ? {} : { message_thread_id: 42 }),
@@ -3848,13 +3843,7 @@ for (const command of ["model", "thinking", "queue", "settings"] as const) {
             await harness.routeRuntime.handleUpdate(update, current, execution);
           }, onQueueReceiptCommitted() { admissions++; },
         });
-        let callbackId = 200;
-        const click = async (data: string) => {
-          journal.appendBatch([{ update_id: callbackId++, callback_query: { id: `menu-${callbackId}`, from: { id: 7, is_bot: false }, data,
-            message: { message_id: 500, message_thread_id: 42, chat: { id: 7, type: "private" } } } }]);
-          worker.signal(); await worker.waitForDrain();
-        };
-        const flush = async () => { for (let i = 0; i < 12; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+        const { click, flush } = createLiveChooserCallbacks(journal, worker, "menu");
         try {
           worker.start(ctx); await worker.waitForDrain();
           journal.appendBatch([{ update_id: 100, message: { message_id: 100, ...(fault === "all-source" ? {} : { message_thread_id: 42 }),
@@ -3921,17 +3910,30 @@ for (const command of ["model", "thinking", "queue", "settings"] as const) {
 
 for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost", "donor-before", "donor-after", "donor-ack",
   "missing-key", "profile-alias", "missing-cap", "legacy-restore-only", "registration", "journal-replaced", "payload-projection", "wrong-ack", "canonical-after-apply",
-  "isolation-binding", "isolation-binding-late", "isolation-claim", "isolation-neighbor", "profile-neighbor", "profile-registration",
+  "isolation-binding", "isolation-binding-late", "isolation-claim", "isolation-neighbor", "profile-neighbor", "profile-registration", "same-generation-registration",
   "group", "group-busy", "group-release-lost", "group-donor-before", "group-donor-after",
   "cleanup-clear", "cleanup-old-work", "cleanup-tools", "cleanup-publication", "cleanup-unknown", "cleanup-after-work", "cleanup-after-claim",
-  "cleanup-registration", "cleanup-profile", "cleanup-journal", "cleanup-canonical", "cleanup-session", "cleanup-context", "cleanup-epoch",
+  "cleanup-registration", "cleanup-reregister", "cleanup-profile", "cleanup-journal", "cleanup-canonical", "cleanup-session", "cleanup-context", "cleanup-epoch",
   "cleanup-capability", "cleanup-port", "cleanup-wrong-ack", "cleanup-lost-ack", "cleanup-missing-carrier", "cleanup-source-stopped",
   "cleanup-chooser-expired", "cleanup-target-mutated", "cleanup-before-claim", "cleanup-after-second-work", "cleanup-after-second-claim",
   "cleanup-unknown-flag", "cleanup-missing-peer", "cleanup-missing-journal", "cleanup-profile-alias", "cleanup-command-render", "cleanup-command-api", "cleanup-command-unknown",
   "cleanup-issue-clear", "cleanup-issue-busy", "cleanup-issue-lost", "prelaunch-peer-clear", "prelaunch-peer-busy", "prelaunch-peer-lost", "prelaunch-peer-release-lost", "prelaunch-peer-observe-lost", "prelaunch-peer-teardown-running", "prelaunch-peer-registration", "prelaunch-peer-group", "prelaunch-peer-legacy", "guard-model", "guard-pending", "guard-compaction", "guard-dispatch",
-  "display-current", "display-response-lost", "display-context", "display-generation", "display-mode", "display-binding", "display-persist-lost", "display-publication", "all-peer-text", "all-peer-voice", "all-peer-album", "all-peer-donor-before", "all-peer-donor-after", "all-peer-donor-ack", "all-peer-group-donor-ack", "all-peer-donor-context"] as const) {
+  "display-current", "display-response-lost", "display-context", "display-generation", "display-mode", "display-binding", "display-persist-lost", "display-publication", "all-peer-text", "all-peer-voice", "all-peer-album", "all-peer-accepted-busy", "all-peer-accepted-entered", "all-peer-donor-before", "all-peer-donor-after", "all-peer-donor-ack", "all-peer-group-donor-ack", "all-peer-donor-context"] as const) {
   test(`Admitted live chooser composes authenticated follower journal save/apply/release and exact donor disposal (${fault})`,
     async t => {
+    const acceptedProof = fault.startsWith("all-peer-accepted-"), lostProof = fault === "all-peer-accepted-entered";
+    let proving = false, proofAttempts = 0;
+    const stateTransaction: typeof withTelegramRuntimeStateTransaction = (path, operation, options) => {
+      if (!proving) return withTelegramRuntimeStateTransaction(path, operation, options);
+      if (++proofAttempts === 1) return withTelegramRuntimeStateTransaction(path, () =>
+        withTelegramRuntimeStateTransaction(path, operation, options));
+      proving = false;
+      return withTelegramRuntimeStateTransaction(path, () => {
+        const result = operation();
+        if (lostProof) throw new TelegramFileTransactionBusyError("Accepted observation lost after entry");
+        return result;
+      }, options);
+    };
     await withLiveChooserProfileFixture(async f => {
       const allPeer = fault.startsWith("all-peer-");
       const teardownProbe = fault === "prelaunch-peer-teardown-running";
@@ -3999,6 +4001,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         pid: process.pid, processBirthId: `${process.pid}:follower`, slot: "A", registrationGeneration: "registration",
         target: { ...f.request.binding.target, slot: "A", threadName: "Atlas" } as Bus.TelegramBusFollowerView["target"],
         protocol: remoteProtocol, busSocketPath: socketPath, connectedAtMs: 1 });
+      registry.heartbeat("old", 10_000);
       // Peer samples acquire their own leases on the same State file. Inject waits only at the parent's boundaries.
       const delayed = fault === "cleanup-clear" || fault.startsWith("cleanup-issue-")
         ? delayedWorkspaceAdmission(dirname(f.path), () => {}, "default", "admitted-live-follower", () => observing)
@@ -4057,7 +4060,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
       if (guard === "dispatch") recipientRoute.bridgeRuntime.lifecycle.setDispatchPending(true);
       let recipientWorker!: Updates.TelegramUpdateWorkerRuntime<TestContext>;
       let appends = 0, setters = 0, donorRemovals = 0, dropped = false, callbackId = 200, requestId = 0, recipientExecutions = 0;
-      const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<TestContext>({
+      const admission = historicalLiveLifecycle(recipientCtx, {
         resolveBinding: () => ({ ...recipientBinding, journal: { ...recipientJournal,
           appendBatch(batch) { appends++; return recipientJournal.appendBatch(batch); } } }),
         createWorker(journal) { return recipientWorker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
@@ -4132,7 +4135,11 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         getAuthSecret: () => "secret", createRequestId: () => `chooser-peer-${++requestId}`, timeoutMs: 1000 });
       const choosers: string[] = [], effects: string[] = [], originals = new Map<number, TestMessage>();
       let activeKey = recipientKey, assertIsolation = () => {};
-      const isolationStore: Threads.TelegramWorkspaceRestore = { ...f.store, async commitLiveRebind(...args) {
+      const isolationStore: Threads.TelegramWorkspaceRestore = { ...f.store, advanceLiveRebind(...args) {
+        const result = f.store.advanceLiveRebind(...args);
+        if (acceptedProof && args[1] === "accept-input" && result?.inputRelease === "accepted") proving = true;
+        return result;
+      }, async commitLiveRebind(...args) {
         if (fault === "isolation-binding-late") assertIsolation = await retainLiveChooserIsolation(f.threads, f.path, "isolation-binding");
         return f.store.commitLiveRebind(...args);
       } };
@@ -4158,10 +4165,13 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
                   "Peer save uses exact journal originals, not mutable projections");
               }
               const observed = await controller(action);
+              if (observing && fault === "cleanup-reregister" && observations === 2 && observed?.status === "observed")
+                registry.register(registry.get("old")!);
               if (observing && fault === "cleanup-journal") activeKey = "replaced-session-journal";
               if (observing && fault === "cleanup-port") harness.routingDeps.workspaceRestoreRecipient!.liveFollower = { getJournalBindingKey: () => recipientKey, run: controller };
               if (observing && fault === "cleanup-wrong-ack" && observed) return { ...observed, recipient: { ...observed.recipient, bindingKey: "foreign" } };
               if (fault === "registration" && observed?.status === "saved") registry.register({ ...registry.get("old")!, sessionGeneration: 2 });
+              if (fault === "same-generation-registration" && observed?.status === "saved") registry.register(registry.get("old")!, 10_000);
               if (fault === "profile-registration" && observed?.status === "saved") registry.register({ ...registry.get("old")!, profileKey: "manual:other-profile" });
               if (fault === "journal-replaced" && observed?.status === "saved") activeKey = "replacement-journal";
               if (fault === "canonical-after-apply" && observed?.status === "applied") f.store.advanceLiveRebind(f.store.listLiveRebindings()[0]!, "not-issued", f.auth);
@@ -4280,17 +4290,18 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         await click(rerouteId); await click(rerouteId);
         if (allPeer) {
           if (grouped) await drainRecipientAlbum();
-          assert.equal(harness.events.filter(event => event === "delete-message:7:500").length, fault.includes("donor-") ? 0 : 1,
+          if (acceptedProof) assert.equal(proofAttempts, 2, "Only pre-entry State contention may retry after peer acceptance");
+          assert.equal(harness.events.filter(event => event === "delete-message:7:500").length, lostProof || fault.includes("donor-") ? 0 : 1,
             "Exact donor removal ACK retires the selected routing menu, including its real All routing clock: " + JSON.stringify({ events: harness.events,
               donorRemovals, appends, setters, recipientExecutions, phases: f.store.listLiveRebindings().map(row => row.phase) }));
-          assert.equal(donorRemovals, 1); assert.equal(appends, 1); assert.equal(recipientExecutions, selectedIds.length);
+          assert.equal(donorRemovals, lostProof ? 0 : 1); assert.equal(appends, 1); assert.equal(recipientExecutions, selectedIds.length);
           const turn = recipientRoute.telegramQueueStore.getQueuedItems().find(item => item.kind === "prompt");
           assert.ok(turn, JSON.stringify({ events: recipientRoute.events, state: recipientWorker.getState(), mediaError }));
           assert.deepEqual(turn.target, { chatId: 7, threadId: 42 }, "Native queue and final reply belong to the rebound tab, not All");
           assert.equal(turn.replyToMessageId === undefined || turn.replyToMessageId === 0, true, "No All/old-tab reply anchor can redirect delivery");
           assert.equal(effects.filter(method => method === "deleteForumTopic").length, 1, "Only the old bound tab is deleted");
           assert.deepEqual(f.threads.getWorkspaceBindingByTarget(f.request.target, "session")?.target, f.request.target);
-          assert.equal(source.read().entries.some(entry => selectedIds.includes(entry.updateId)), donorBefore);
+          assert.equal(source.read().entries.some(entry => selectedIds.includes(entry.updateId)), donorBefore || lostProof);
           assert.deepEqual(recipientJournal.read().entries.filter(entry => selectedIds.includes(entry.updateId)).map(entry => entry.update), selected,
             "Retargeting the execution projection never rewrites journal originals or their receipt hash");
           f.assertOtherProfile(); return;
@@ -4325,7 +4336,11 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
             const displayed = (response.result as { displayTitle: string }).displayTitle;
             assert.equal(displayed, fault === "display-publication" ? requestedTitle : title ?? f.request.binding.threadName,
               "A known API ACK may remain warm after publication is fenced; it grants no source execution or durable write");
-            if (fault !== "display-generation") assert.equal(registration.setDisplayTitle(displayed, "registration"), true);
+            if (fault !== "display-generation") {
+              assert.equal(registration.getDisplayTitle(), title, "Release projects only the canonical title before heartbeat");
+              assert.equal(registration.setDisplayTitle(displayed, "registration"), title === undefined,
+                "Heartbeat fills a missing title without republishing an acknowledged one");
+            }
             const status = Threads.createTelegramCurrentThreadAssembly({ instanceId: "old", listRecords: () => [],
               getActiveTurnTarget: () => undefined, getFollowerTarget: registration.getTarget, isFollowerRegistered: registration.isRegistered,
               getFollowerSlot: registration.getSlot, getFollowerThreadName: registration.getThreadName,
@@ -4381,6 +4396,7 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
         assert.equal(recipientRoute.telegramQueueStore.getQueuedItems().length, (busy ? 1 : 0) + (released ? 1 : 0));
         if (released) {
           assert.deepEqual(registration.getTarget(), f.request.target); assert.deepEqual(registry.get("old")?.target, f.request.target);
+          assert.equal(registry.get("old")?.lastHeartbeatMs, 10_000, "Moving a live session cannot age it back to connection time");
           assert.equal(f.store.listLiveRebindings()[0]?.phase, "released");
           const turn = recipientRoute.telegramQueueStore.getQueuedItems().at(-1) as Queue.PendingTelegramTurn;
           assert.deepEqual(turn.target, f.request.target); assert.equal(turn.admissionReceipts?.[0]?.journalBindingKey, recipientKey);
@@ -4478,8 +4494,13 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
             assert.deepEqual(queued, queueSnapshot); assert.deepEqual(ledger.read().leases, []); f.assertOtherProfile();
             assert.equal(appends, 1); assert.equal(setters, 1); assert.equal(donorRemovals, 1); assert.equal(recipientExecutions, 1);
           } else {
+          const incarnation = registry.get("old")?.registrationIncarnation;
           const prepared = await harness.routeRuntime.prepareLiveRebindFollowerCleanup(structuredClone(f.store.listLiveRebindings()[0]!), ctx);
           if (delayed) assert.equal(delayed.attempts(), 4);
+          if (fault === "cleanup-reregister") {
+            assert.equal(observations, 2, "Replace only after the final authenticated sample");
+            assert.notEqual(registry.get("old")!.registrationIncarnation, incarnation);
+          }
           const positive = ["cleanup-clear", "cleanup-source-stopped", "cleanup-chooser-expired", "cleanup-after-second-work"].includes(fault);
           assert.equal(!!prepared, positive, JSON.stringify({ observations, events: harness.events }));
           if (prepared) {
@@ -4546,7 +4567,8 @@ for (const fault of ["normal", "busy", "save-lost", "apply-lost", "release-lost"
           ? new AggregateError([semanticFailure, ...cleanupErrors], "Routing assertion and fixture teardown failed")
           : cleanupErrors.length === 1 ? cleanupErrors[0] : new AggregateError(cleanupErrors, "Routing fixture teardown failed");
       }
-    }, "follower", fault.startsWith("cleanup-") || fault.startsWith("profile-") || fault.startsWith("display-") || fault.startsWith("all-peer-"));
+    }, "follower", fault.startsWith("cleanup-") || fault.startsWith("profile-") || fault.startsWith("display-") || fault.startsWith("all-peer-"),
+      acceptedProof ? stateTransaction : undefined);
   }, fault === "prelaunch-peer-teardown-running" ? 5000 : undefined);
 }
 
@@ -4655,7 +4677,7 @@ test("Inbound bus projection owns target authority and local labels", () => {
     protocol: {
       protocolVersion: 1 as const,
       runtimeBuild: "0.28.0",
-      capabilities: ["durable-follower-admission-v1"],
+      capabilities: ["durable-follower-admission-v3"],
     },
     target: { chatId: 7, threadId: 11 },
   };
@@ -4797,6 +4819,7 @@ test("Routing runtime forwards authorized text messages into prompt queueing", a
     },
     setMyCommands: async () => undefined,
     getCommands: () => [],
+    getPromptTemplateMenuEntries: () => [],
     downloadFile: async (_fileId, fileName) => `/tmp/${fileName}`,
     getThinkingLevel: () => "high",
     setThinkingLevel: () => undefined,
@@ -4991,31 +5014,45 @@ test("Routing executes bound generated-button actions before queue admission", a
   assert.equal(events.includes("dispatch"), false);
 });
 
-test("Private Thread first contact cannot reach fallback dispatch without pairing publication", async () => {
-  for (const failure of ["throw", "deny"] as const) {
-    let publications = 0;
+test("Private first contact waits for published ownership before routing or opening the /start menu", async () => {
+  for (const [surface, result] of [["thread", "error"], ["thread", "denied"], ["start", "denied"], ["start", "paired"]] as const) {
+    const entered = Promise.withResolvers<void>(), publish = Promise.withResolvers<void>();
+    let owner: number | undefined, publications = 0, commandSyncs = 0;
     const { routeRuntime, telegramQueueStore, events } = createRouteHarness({
       configStore: {
-        get: () => ({}), getAllowedUserId: () => undefined,
-        persist: async () => undefined,
-        async persistAllowedUserId() {
+        get: () => ({}), getAllowedUserId: () => owner, persist: async () => {},
+        async persistAllowedUserId(userId) {
+          assert.equal(userId, 7);
           publications++;
-          if (failure === "throw") throw new Error("pairing publication failed");
-          return false;
+          entered.resolve();
+          await publish.promise;
+          if (result === "error") throw new Error("pairing publication failed");
+          if (result !== "paired") return false;
+          owner = userId;
+          return true;
         },
       },
+      async setMyCommands() { commandSyncs++; },
     });
-    const handle = () => routeRuntime.handleUpdate({ message: {
-      message_id: 13, message_thread_id: 42,
-      chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "unpaired prompt",
+    const running = routeRuntime.handleUpdate({ message: {
+      message_id: 13, chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false },
+      ...(surface === "start" ? { text: "/start" } : { text: "unpaired prompt", message_thread_id: 42 }),
     } }, { cwd: "/repo" });
-    if (failure === "throw") await assert.rejects(handle(), /pairing publication failed/);
-    else await handle();
+    try {
+      await Promise.race([entered.promise, running.then(() => assert.fail("Pairing publication did not run"))]);
+      assert.equal(events.length, 0);
+      assert.equal(commandSyncs, 0);
+    } finally { publish.resolve(); }
+    if (result === "error") await assert.rejects(running, /pairing publication failed/);
+    else await running;
+    await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(publications, 1);
+    assert.equal(commandSyncs, result === "paired" ? 1 : 0);
+    assert.equal(events.filter(event => event === "status-menu").length, commandSyncs);
     assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
-    assert.equal(events.some((event) => event === "dispatch" || event.startsWith("user:")), false);
+    assert.equal(events.some(event => event === "dispatch" || event.startsWith("user:")), false);
   }
-});
+}, 5000);
 
 test("Routing answers bare and unknown slash text with the command catalogue instead of queueing it", async () => {
   const { routeRuntime, telegramQueueStore, events } = createRouteHarness({
@@ -5312,12 +5349,16 @@ for (const [status, caption, outcome] of [
   });
 });
 
-for (const mode of ["current", "wrong-thread", "unbound", "lost-success", "lost-failure"] as const)
-test(`Follower attachment queue requires its exact live registration (${mode})`, async () => {
+for (const classic of [false, true])
+for (const mode of ["current", "wrong-thread", "wrong-chat", "unbound", "lost-success", "lost-failure"] as const)
+test(`Follower attachment queue requires its exact live registration (${classic ? "Classic" : "Threaded"}/${mode})`, async () => {
+  const thread = classic ? {} : { message_thread_id: 42 };
   let current = true, calls = 0;
   const { routeRuntime, telegramQueueStore } = createRouteHarness({
     captureFollowerRegistrationAuthority: () => () => { if (!current) throw new Error("registration lost"); },
-    getRegisteredFollowerTarget: () => mode === "unbound" ? undefined : { chatId: 7, threadId: mode === "wrong-thread" ? 9 : 42 },
+    getRegisteredFollowerTarget: () => mode === "unbound" ? undefined : {
+      chatId: mode === "wrong-chat" ? 8 : 7, ...(mode === "wrong-thread" ? { threadId: 9 } : classic ? {} : { threadId: 42 }),
+    },
     async downloadFile() {
       calls++;
       if (mode.startsWith("lost")) current = false;
@@ -5325,7 +5366,7 @@ test(`Follower attachment queue requires its exact live registration (${mode})`,
       throw new TelegramApi.TelegramFileIdInvalidError();
     },
   });
-  const pending = routeRuntime.handleUpdate({ message: { message_id: 8, message_thread_id: 42, chat: { id: 7, type: "private" },
+  const pending = routeRuntime.handleUpdate({ message: { message_id: 8, ...thread, chat: { id: 7, type: "private" },
     from: { id: 7, is_bot: false }, document: { file_id: "file", file_name: "report.bin" } } }, { cwd: "/repo" });
   if (mode === "current") {
     await pending;
@@ -5334,7 +5375,7 @@ test(`Follower attachment queue requires its exact live registration (${mode})`,
     await assert.rejects(pending);
     assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
   }
-  assert.equal(calls, mode === "unbound" || mode === "wrong-thread" ? 0 : 1);
+  assert.equal(calls, mode === "unbound" || mode.startsWith("wrong-") ? 0 : 1);
 });
 
 for (const reply of [false, true]) test(`Private unavailable document enters the agent queue (reply=${reply})`, async () => {
@@ -6469,8 +6510,8 @@ test(`Native private ${kind} stays in its addressed Thread after interception ($
   });
 });
 
-for (const mode of ["current", "wrong-target", "same-cwd-peer", "lost", "unregistered", "promoted"] as const)
-  test(`First local follower input requires exact registration without Workspace publication (${mode})`, async t => {
+for (const mode of ["current", "host", "wrong-target", "same-cwd-peer", "lost", "unregistered", "host-unregistered", "promoted", "released-target", "released-registration"] as const)
+  test(`Local Thread input requires exact registration without Workspace publication (${mode})`, async t => {
     await withTopicStore(async (threadStore, path) => {
       const target = { chatId: 100, threadId: 42 };
       const options = { path: `${path}.inbox`, profileName: "default",
@@ -6483,15 +6524,22 @@ for (const mode of ["current", "wrong-target", "same-cwd-peer", "lost", "unregis
       await threadStore.refresh!();
       const before = threadStore.list();
       const persist = t.mock.method(threadStore, "persist", async () => { throw new Error("Leader-only publication"); });
-      let epoch: number | undefined;
-      const { routeRuntime, telegramQueueStore } = createRouteHarness({
+      let epoch = mode.startsWith("host") ? 1 : undefined;
+      let released = false;
+      const { routeRuntime, telegramQueueStore, routingDeps } = createRouteHarness({
         threadStore, instanceId: "local", getCurrentLeaderEpoch: () => epoch, getAdmissionJournalBinding: () => binding,
-        getRegisteredFollowerTarget: () => mode === "wrong-target" ? { ...target, threadId: 43 } : target,
-        captureFollowerRegistrationAuthority: () => mode === "unregistered" ? undefined : () => {
-          if (mode === "lost") throw new Error("Registration lost");
+        async runWorkspaceOperation(_, operation) {
+          const result = await operation();
+          released = true;
+          return result;
+        },
+        getRegisteredFollowerTarget: () => mode === "wrong-target" || (released && mode === "released-target") ? { ...target, threadId: 43 } : target,
+        captureFollowerRegistrationAuthority: () => mode.endsWith("unregistered") ? undefined : () => {
+          if (mode === "lost" || (released && mode === "released-registration")) throw new Error("Registration lost");
           if (mode === "promoted") epoch = 1;
         },
       });
+      routingDeps.isPublishedRecipientCurrent = () => true;
       const ctx = { cwd: "/repo" };
       const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
         journal, getJournalBindingKey: () => binding, hasAuthority: () => true, isContextCurrent: value => value === ctx,
@@ -6504,13 +6552,59 @@ for (const mode of ["current", "wrong-target", "same-cwd-peer", "lost", "unregis
         await worker.waitForDrain();
         assert.equal(persist.mock.callCount(), 0);
         assert.deepEqual(threadStore.list(), before, "A follower must not leave a dirty confirmation for replay");
-        const entries = journal.read().entries;
+        if (mode.startsWith("released-")) assert.ok(released);
+        const entries = journal.read().entries, accepted = mode === "current" || mode === "host";
         assert.deepEqual(entries.map(row => [row.updateId, row.state, row.failure?.attemptCount]),
-          [[100, mode === "current" ? "queued" : "retry-wait", mode === "current" ? undefined : 1]]);
-        assert.equal(telegramQueueStore.getQueuedItems().length, mode === "current" ? 1 : 0);
+          [[100, accepted ? "queued" : "retry-wait", accepted ? undefined : 1]]);
+        assert.equal(telegramQueueStore.getQueuedItems().length, accepted ? 1 : 0);
       } finally { await worker.stop(); }
     });
   });
+
+test("Registered routing refuses a durably retired slot despite an unchanged local registration", async () => {
+  await withTopicStore(async (_, path) => {
+    const lock = createTelegramLockRuntime({ statePath: path, key: "default", instanceId: "leader", pid: process.pid, isProcessAlive: () => true });
+    const ctx = { cwd: "/repo" };
+    assert.ok(lock.acquire(ctx).ok);
+    const open = () => Threads.createTelegramTopicTargetStore({ path, telegramProfile: "default", consolidated: {
+      captureAuthority: () => lock.owns, publishIfOwned: lock.publishStateSectionIfOwned!,
+    } });
+    const writer = open(), reader = open();
+    await writer.load();
+    const target = { chatId: 100, threadId: 42 }, slot = "B", sessionId = "old-session", instanceId = "local";
+    const owner = { kind: "manual-follower" as const, instanceId: "stable", telegramProfile: "default" };
+    const profileKey = Threads.getTelegramThreadOwnerKey(owner);
+    const expected = { instanceId, profileKey, sessionId, cwd: ctx.cwd, target, slot };
+    writer.upsert({ instanceId, profileKey, owner, target, slot, status: "active", createdAtMs: 1, updatedAtMs: 1 });
+    assert.ok(writer.upsertWorkspaceBinding({ ...Threads.createTelegramWorkspaceBindingIdentity(ctx.cwd, 0, sessionId)!, target, slot, updatedAtMs: 1 }));
+    await writer.persist();
+    await reader.load();
+    assert.ok(reader.hasPublishedFollowerBinding(expected));
+    const { routeRuntime, telegramQueueStore, routingDeps } = createRouteHarness({
+      threadStore: reader, instanceId, captureFollowerRegistrationAuthority: () => () => {}, getRegisteredFollowerTarget: () => target,
+      async runWorkspaceOperation(_, inspect) {
+        const result = await inspect();
+        const binding = writer.getWorkspaceBinding(ctx.cwd, "a", sessionId)!;
+        assert.ok(await writer.releaseWorkspaceSlot(binding, writer.getActiveByInstanceId(instanceId), "pressure", "fixture-profile", () => true));
+        assert.ok(writer.upsertWorkspaceBinding({ ...Threads.createTelegramWorkspaceBindingIdentity("/new", 0, "new-session")!,
+          target: { ...target, threadId: 43 }, slot, updatedAtMs: 2 }));
+        await writer.persist();
+        return result;
+      },
+    });
+    let checked = false;
+    routingDeps.isPublishedRecipientCurrent = (_, address) => {
+      assert.deepEqual(address, target);
+      checked = true;
+      return reader.hasPublishedFollowerBinding(expected, false, {});
+    };
+    await assert.rejects(routeRuntime.handleUpdate(unboundTopicUpdate(), ctx), { name: "TelegramApiAuthorityError" });
+    assert.ok(checked);
+    assert.deepEqual(reader.getActiveByInstanceId(instanceId)?.target, target);
+    assert.equal(writer.getWorkspaceBinding("/new", "a", "new-session")?.slot, slot);
+    assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
+  });
+});
 
 test("Routing runtime serves an active leader topic locally", async () => {
   await withTopicStore(async (threadStore) => {
@@ -6539,8 +6633,6 @@ test("Routing runtime serves an active leader topic locally", async () => {
     });
 
     assert.deepEqual(apiCalls, []);
-    const record = threadStore.getByProfileKey("cwd:/repo");
-    assert.equal(typeof record?.rerouteConfirmedAtMs, "number");
     const queued = telegramQueueStore.getQueuedItems()[0];
     assert.equal(queued?.kind, "prompt");
     assert.equal(
@@ -6581,7 +6673,7 @@ for (const fault of ["current", "response", "canonical", "local", "context", "un
       });
       const { routeRuntime, routingDeps } = createRouteHarness({ threadStore,
         sendInteractiveMessage: async (...args) => {
-          capturedGuards.push((args[4] as { assertAuthority?: () => void } | undefined)?.assertAuthority);
+          capturedGuards.push(args[4]?.assertLocalAuthority);
           return rendered.sendInteractiveMessage(...args);
         },
         configStore: { get: () => ({}), getAllowedUserId() {
@@ -6696,7 +6788,7 @@ for (const fault of ["current", "effect-loss", "effect-successor", "reply-loss",
             cwd: "/repo", botToken: "123:input", operatorUserId: 100, leaderEpoch: 1, ownsDirectDelivery: true,
             followerRegistered: false, localTarget: target, localSlot: "A" }) }).assertAuthority });
       routingDeps.sendTextReply = (chatId, anchor, text, options) => {
-        replyGuard = options?.assertAuthority;
+        replyGuard = options?.assertLocalAuthority;
         const pending = rendered.sendTextReply(chatId, anchor, text, options);
         deliveries.push(pending); void pending.catch(() => {});
         return pending;
@@ -6787,9 +6879,9 @@ for (const action of ["reset", "cancel"] as const) {
             if (fault === "owner-loss") { entered.resolve(); await response.promise; }
             ownerGuard?.(); return { ok: fault !== "failed-reset", threadName: "A" };
           },
-          editInteractiveMessage(...args) { editGuard = args[5]?.assertAuthority; return rendered.editInteractiveMessage(...args); },
+          editInteractiveMessage(...args) { editGuard = args[5]?.assertLocalAuthority; return rendered.editInteractiveMessage(...args); },
         });
-        routingDeps.answerCallbackQuery = (...args) => { answerGuard = args[2]?.assertAuthority; return direct.answerCallbackQuery(...args); };
+        routingDeps.answerCallbackQuery = (...args) => { answerGuard = args[2]?.assertLocalAuthority; return direct.answerCallbackQuery(...args); };
         Object.assign(routingDeps, { captureThreadNameRecipientAuthority: () =>
           Threads.createTelegramWorkspaceThreadRenameRecipient({ store: threadStore, instanceId: "leader-a", target,
             assertAuthority() {}, getAuthority: () => ({ context, sessionId: "dialog-session", sessionGeneration: 1,
@@ -7333,18 +7425,21 @@ for (const phase of ["edit", "answer", "success-answer"] as const) {
         threadStore.upsert({ profileKey: "cwd:/repo", target, status: "active", createdAtMs: 1,
           updatedAtMs: 1, instanceId: "leader-a", slot: "A", threadName: "Anchor" });
         const originalNow = Date.now, start = originalNow();
-        let now = start, sends = 0, resets = 0, renames = 0, editCalls = 0, answerCalls = 0;
+        let now = start, sends = 0, resets = 0, renames = 0, editCalls = 0;
+        const answers: (string | undefined)[] = [];
+        const resetFailed = phase === "answer";
         Date.now = () => now;
         const entered = Promise.withResolvers<void>(), delivery = Promise.withResolvers<void>();
-        const { routeRuntime, routingDeps } = createRouteHarness({ threadStore,
+        const { routeRuntime, routingDeps, telegramQueueStore } = createRouteHarness({ threadStore,
           sendInteractiveMessage: async () => ++sends === 1 ? 99 : 101,
           renameCurrentThread: async () => { renames++; return { ok: true }; },
-          resetCurrentThreadName: async () => { resets++; return { ok: phase !== "answer", threadName: "A" }; },
+          resetCurrentThreadName: async () => { resets++; return { ok: !resetFailed, threadName: "A" }; },
           editInteractiveMessage: async () => {
             editCalls++; if (phase === "edit" && editCalls === 1) { entered.resolve(); await delivery.promise; }
           } });
-        routingDeps.answerCallbackQuery = async () => {
-          answerCalls++; if (phase !== "edit" && answerCalls === 1) { entered.resolve(); await delivery.promise; }
+        routingDeps.answerCallbackQuery = async (_id, text) => {
+          answers.push(text);
+          if (phase !== "edit" && answers.length === 1) { entered.resolve(); await delivery.promise; }
         };
         try {
           await routeRuntime.handleUpdate(unboundTopicUpdate("/name"), ctx);
@@ -7355,18 +7450,22 @@ for (const phase of ["edit", "answer", "success-answer"] as const) {
           await entered.promise;
           if (fault === "replacement") await routeRuntime.handleUpdate(unboundTopicUpdate("/name"), ctx);
           if (fault === "expiry") now = start + 6 * 60_000;
-          if (fault === "port") routingDeps.answerCallbackQuery = async () => { answerCalls += 100; };
+          if (fault === "port") routingDeps.answerCallbackQuery = async () => { answers.push("replacement"); };
           if (fault === "error") delivery.reject(new Error("Callback delivery failed"));
           else delivery.resolve();
           const error = await settled;
-          assert.equal(!!error, phase === "answer" && fault === "error");
-          assert.equal(answerCalls, phase === "success-answer" && fault === "error" ? 2 :
-            phase !== "edit" || fault === "current" || fault === "error" ? 1 : 0);
+          assert.equal(!!error, resetFailed && fault === "error");
+          assert.equal(editCalls, resetFailed ? 0 : 1);
+          assert.equal(answers.length, phase === "edit" && fault !== "current" ? 0 : 1);
+          assert.equal(!!answers[0], resetFailed, "Only a refused reset warrants a failure toast");
           if (fault === "replacement") await routeRuntime.handleUpdate({ callback_query: { id: "old-cancel",
             from: { id: 7, is_bot: false }, data: "thread-name:cancel", message: { message_id: 99,
               message_thread_id: 42, chat: { id: 100, type: "private" } } } }, ctx);
           await routeRuntime.handleUpdate(unboundTopicUpdate("Successor"), ctx);
-          assert.equal(renames, fault === "replacement" || fault === "error" || (phase === "answer" && fault === "current") ? 1 : 0);
+          const retryable = resetFailed && (fault === "current" || fault === "error");
+          const expectsName = fault === "replacement" || retryable;
+          assert.equal(renames, expectsName ? 1 : 0);
+          assert.equal(telegramQueueStore.getQueuedItems().length, expectsName ? 0 : 1);
           assert.equal(resets, 1, "No automatic reset replay during settlement");
         } finally { Date.now = originalNow; delivery.resolve(); }
       });
@@ -9839,7 +9938,11 @@ function createAllCommandFixture(scenario: AllCommandScenario,
     getProfileKey: () => "profile-a:bot-a", listFollowers: followerRegistry.list });
   const forwardedSources: number[] = [];
   const followerSocket = Bus.getTelegramBusFollowerSocketPath("old", dirname(path));
-  const recipientJournal = Journal.createTelegramUpdateJournalStore({ ...options, path: `${path}.recipient` });
+  // Historical router tests drive a separate donor. The IPC end uses real polling
+  // grants; independent historical evidence remains available for expiry tests.
+  const historicalRecipient = Journal.createTelegramUpdateJournalStore({ ...options, path: `${path}.recipient` });
+  const polling = realIpc ? forwardingSource<TestContext>(dirname(path), "old", "manual:old", () => { followerWorker?.signal(); }) : undefined;
+  const recipientJournal = polling?.binding.journal ?? historicalRecipient;
   const followerRegistration = createTelegramBusFollowerRegistrationState();
   const ipcCtx: TestContext = { cwd: "/repo" };
   const ipcStore = Threads.createTelegramTopicTargetStore({ path, canPersist: () => false });
@@ -9848,7 +9951,7 @@ function createAllCommandFixture(scenario: AllCommandScenario,
   let releaseDeliveryReply: (() => void) | undefined;
   const deliveryReplyGate = new Promise<void>(resolve => { releaseDeliveryReply = resolve; });
   const followerHarness = drainRecipient ? createRouteHarness({ threadStore: ipcStore, instanceId: "old",
-    getAdmissionJournalBinding: () => Journal.createTelegramUpdateJournalBindingKey({ ...options, path: `${path}.recipient` }),
+    getAdmissionJournalBinding: () => polling!.binding.recoveryKey,
     isContextActive: () => true,
     ...(scenario.startsWith("visibility") ? { async downloadFile(_fileId: string, fileName: string) {
       const target = `${path}.${fileName}${fileName.endsWith(".jpg") ? ".png" : ""}`;
@@ -9860,20 +9963,22 @@ function createAllCommandFixture(scenario: AllCommandScenario,
   const followerWorker = followerHarness ? Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, TestContext>({
     journal: recipientJournal, hasAuthority: () => true,
     isContextCurrent: ctx => ctx === ipcCtx,
-    getJournalBindingKey: () => Journal.createTelegramUpdateJournalBindingKey({ ...options, path: `${path}.recipient` }),
-    getQueueOwnerIdentity: () => ({ instanceId: "old", processId: process.pid,
-      processBirthId: `${process.pid}:visibility-follower`, sessionGeneration: 1 }),
+    getJournalBindingKey: () => polling!.binding.recoveryKey,
+    getQueueOwnerIdentity: polling!.getOwner,
     async defaultHandle(update, ctx, execution) {
       if (update.message) followerExecutions.push(update.update_id);
       await followerHarness.routeRuntime.handleUpdate(update, ctx, execution);
     } }) : undefined;
   const forwardedIds = (): number[] => drainRecipient ? admittedIds : realIpc ? recipientJournal.read().entries.map(entry => entry.updateId).sort((left, right) => left - right) : forwardedSources;
-  const ipcAdmission = createTelegramBusFollowerDurableAdmissionRuntime({ journal: recipientJournal, signalWorker() { followerWorker?.signal(); } });
   const ipcReceiver = realIpc ? createTelegramBusForwardedUpdateReceiverRuntime({ socketPath: followerSocket, instanceId: "old",
     getAuthSecret: () => "ipc-secret", getRegistrationGeneration: followerRegistration.getGeneration,
     getRecipientBindingKey: () => "manual:old", getContext: () => ipcCtx,
-    durableAdmission: { async admit(envelope, context) {
-      const accepted = await ipcAdmission.admit(envelope, context);
+    durableAdmission: { async admit(envelope, context, current, recipient, observation) {
+      const ids = envelope.kind === "leader.forwardMessage" && Array.isArray(envelope.message)
+        ? envelope.message.map(member => Number(member.pi_telegram_source_update_id)) : [envelope.delivery!.sourceUpdateId];
+      const rows = journal.read().entries;
+      const preparedSources = polling!.publish(ids.map(id => rows.find(row => row.updateId === id)!.update));
+      const accepted = await polling!.input.admission.admit({ ...envelope, preparedSources }, context, current, recipient, observation);
       if (envelope.kind === "leader.forwardMessage") {
         admittedIds.push(accepted.sourceUpdateId);
         onFollowerAdmitted?.();
@@ -10430,6 +10535,7 @@ for (const mode of ["unselected", "restart", "cold-leader", "multiple-choosers",
           const authority = { executor: entry.executor, operatorUserId: 7, isCurrent: () => true };
           const member = f.store.recordTemporaryThreadInput(entry, group, authority)!;
           assert.ok(f.store.recordTemporaryThreadForwardIssued(member, group, authority));
+          assert.ok("appendBatch" in f.recipientJournal, "Only the independent historical recipient can be seeded");
           f.recipientJournal.appendBatch([{ update_id: 150, message: { message_id: 150, message_thread_id: 10,
             chat: { id: 7, type: "private" }, from: { id: 7, is_bot: false }, text: "accepted grouped member" } }]);
           f.journal.removeCompleted([150]);
@@ -10937,6 +11043,137 @@ const startupSeedingAuthority: Threads.TelegramWorkspaceRestoreAuthority = {
   operatorUserId: 7,
   isCurrent: () => true,
 };
+
+test("Unfamiliar Thread chooser requires an unclaimed target and its own acknowledged message", async () => {
+  await fixture(async ({ store, threads, auth, request, path }) => {
+    const snapshot = JSON.parse(await readFile(path, "utf8"));
+    const retired = { chatId: 7, threadId: 55 };
+    snapshot.syncObservations = [{ target: retired, syncStatus: "unknown", observedAtMs: 1, lastReconcileAction: "pressure-slot-released" }];
+    await writeFile(path, JSON.stringify(snapshot));
+    threads.reserveThread({ target: { chatId: 7, threadId: 56 }, slot: "B", reason: "replacement", createdAtMs: 1, updatedAtMs: 1 });
+    const before = await readFile(path, "utf8");
+    let sends = 0;
+    const offer = (unboundThreadId: number, patch: object = {}, albumIds?: number[]) => ThreadReroute.publishTelegramAllInputChooser({
+      kind: albumIds ? "attachment" : "text", albumIds, unboundThreadId, canRestore: true, store, authority: auth, phase: async run => run(auth), records: threads.list(),
+      group: { journalBindingKey: startupBindingKey, updateIds: albumIds ? [123, 124] : [123] }, messageId: 60, sourceSha256: "a".repeat(64),
+      record() {}, async callApi(method, body) {
+        sends++;
+        assert.equal(method, "sendMessage");
+        return { ...body, chat: { id: 7, type: "private" }, message_id: 61, ...patch } as never;
+      },
+    });
+    for (const id of [request.binding.target.threadId, retired.threadId, 56]) assert.equal(await offer(id), undefined);
+    for (const ids of [[60], [59, 60], [60, 61, 62]]) assert.equal(await offer(53, {}, ids), undefined);
+    assert.equal(sends, 0);
+    await assert.rejects(offer(53, {}, [60, 61]), /not acknowledged/, "The chooser cannot be another album member");
+    for (const patch of [{ message_id: 60 }, { chat: { id: 8, type: "private" } }, { message_thread_id: 54 }, { reply_markup: {} }])
+      await assert.rejects(offer(53, patch), /not acknowledged/);
+    const direct = await offer(53);
+    assert.equal(direct?.chooser.threadId, 53);
+    assert.equal(direct?.choices.initialRoot.canRestore, false, "A direct original has no confirmed All copy");
+    assert.equal(sends, 6);
+    assert.equal(await readFile(path, "utf8"), before, "Offering a route cannot reserve or adopt the tab");
+    delete snapshot.syncObservations[0].syncStatus;
+    await writeFile(path, JSON.stringify(snapshot));
+    await assert.rejects(offer(retired.threadId), /Invalid temporary Thread target evidence/);
+    assert.equal(sends, 6);
+  });
+});
+
+for (const mode of ["current", "stale", "overlap"] as const)
+test(`Temporary routing binds only the first chooser to confirmed copies (${mode})`, async () => {
+  await fixture(async ({ store, threads, auth }) => {
+    let current = true, phases = 0, sends = 0, deletes = 0, grants = 0;
+    const restore = setTestFetch(async () => {
+      sends++;
+      return Response.json({ ok: true, result: { message_id: 14 } });
+    });
+    try {
+      const publication = ThreadReroute.publishTelegramAllInputChooser({
+        kind: "attachment", store, authority: auth, phase: async run => run(auth), records: threads.list(),
+        group: { journalBindingKey: startupBindingKey, updateIds: [123, 124] },
+        messageId: 10, albumIds: [10, 11], sourceSha256: "a".repeat(64), record() {},
+        freshGuard: entry => ({
+          signal: new AbortController().signal, assertAuthority() {},
+          issueTemporaryRouting(_loan, issue) {
+            assert.ok(entry.target);
+            grants++;
+            if (current) issue();
+          },
+        }),
+        async callApi(method, body, options) {
+          if (method === "createForumTopic") return { message_thread_id: startupTarget.threadId } as never;
+          if (method === "forwardMessages") return [{ message_id: 12 }, { message_id: mode === "overlap" ? 11 : 13 }] as never;
+          if (method === "deleteMessage" || mode === "overlap") {
+            assert.equal(options?.initialRoutingChooser, undefined);
+            assert.equal(options?.issueTemporaryRouting, undefined);
+            if (method === "deleteMessage") deletes++;
+            else assert.equal(method, "sendMessage");
+            return { message_id: 14 } as never;
+          }
+          assert.equal(method, "sendMessage");
+          const send = (payload: Record<string, unknown>) => TelegramApi.callTelegram("123:fixture", method, payload, {
+            ...options, withRequestIssuance: issue => issue(),
+          }, async enter => {
+            phases++;
+            await Promise.resolve();
+            if (mode === "stale") current = false;
+            enter((_path, run) => run());
+          });
+          const refusal = { name: "TelegramApiAuthorityError", requestIssued: false };
+          await assert.rejects(send({ ...body, message_thread_id: 99 }), refusal);
+          await assert.rejects(send({ ...body, reply_parameters: { ...body.reply_parameters as object, message_id: 13 } }), refusal);
+          try { return await send(body) as never; }
+          finally { await assert.rejects(send(body), refusal); }
+        },
+      });
+      if (mode === "stale") await assert.rejects(publication, { name: "TelegramApiAuthorityError", requestIssued: false });
+      else {
+        const view = await publication;
+        assert.equal(view?.chooser.messageId, 14);
+        assert.equal(view?.copyId, 12);
+        await view?.afterArm?.();
+      }
+      assert.equal(phases, mode === "overlap" ? 0 : 1);
+      assert.equal(grants, phases);
+      assert.equal(sends, mode === "current" ? 1 : 0);
+      assert.equal(deletes, sends * 2);
+    } finally { restore(); }
+  });
+});
+
+test("Cold All text refuses a mismatched copy, source, chooser or clock before adopting the tab", async () => {
+  await fixture(async ({ store, threads, auth }) => {
+    const calls: string[] = [];
+    const input: Parameters<typeof ThreadReroute.publishTelegramAllInputChooser>[0] = {
+      kind: "text", store, authority: auth, phase: async run => run(auth), records: threads.list(),
+      group: { journalBindingKey: startupBindingKey, updateIds: [123] }, messageId: 10, sourceSha256: "a".repeat(64),
+      record: () => {},
+      async callApi(method, body) {
+        calls.push(method);
+        if (method === "createForumTopic") return { message_thread_id: startupTarget.threadId } as never;
+        if (method === "forwardMessage") return { message_id: 11 } as never;
+        return { ...body, chat: { id: 7, type: "private" }, message_id: 12 } as never;
+      },
+    };
+    const fresh = await ThreadReroute.publishTelegramAllInputChooser(input);
+    assert.ok(fresh && fresh.chooser.allText && fresh.chooser.allText !== true);
+    const { chooser, publishedAtMs } = fresh;
+    const recorded = { chooser, operatorUserId: 7, phase: "waiting" as const, publishedAtMs,
+      expiresAtMs: publishedAtMs + Journal.TELEGRAM_ROUTING_INPUT_TTL_MS };
+    const resume = { ...input, recorded, authority: startupSeedingAuthority,
+      phase: (async run => run(startupSeedingAuthority)) as typeof input.phase };
+    for (const patch of [{ sourceSha256: "b".repeat(64) }, { recorded: { ...recorded, publishedAtMs: publishedAtMs + 1, expiresAtMs: recorded.expiresAtMs + 1 } },
+      ...[{ allText: true as const }, { messageId: 13 }, { allText: { ...fresh.chooser.allText, copyId: 14 } }]
+        .map(fields => ({ recorded: { ...recorded, chooser: { ...chooser, ...fields } } }))]) {
+      assert.equal(await ThreadReroute.publishTelegramAllInputChooser({ ...resume, ...patch }), undefined);
+      assert.deepEqual(store.listTemporaryThreads(), [fresh.entry]);
+    }
+    assert.deepEqual(calls, ["createForumTopic", "forwardMessage", "sendMessage"]);
+    assert.equal((await ThreadReroute.publishTelegramAllInputChooser(resume))?.copyId, 11);
+    assert.deepEqual(calls.slice(3), ["editMessageText"]);
+  });
+});
 
 type RecordedDeletion = { method: string; body: Record<string, unknown>; options: unknown };
 type StartupCase = {
@@ -14090,7 +14327,7 @@ test("Routing completes already-deleted chooser cleanup without redispatch", asy
 test("Routing runtime retries stale-epoch and chooser cleanup without redispatch", async () => {
   await withTopicStore(async (threadStore) => {
     const apiCalls: unknown[] = [];
-    let epochReads = 0;
+    let epoch = 1;
     let chooserDeleteAttempts = 0;
     threadStore.upsert({
       profileKey: "cwd:/repo",
@@ -14102,12 +14339,9 @@ test("Routing runtime retries stale-epoch and chooser cleanup without redispatch
       slot: "A",
     });
     await threadStore.persist();
-    const { events, routeRuntime, telegramQueueStore } = createRouteHarness({
+    const { events, routeRuntime, routingDeps, telegramQueueStore } = createRouteHarness({
       threadStore,
-      getCurrentLeaderEpoch: () => {
-        epochReads += 1;
-        return epochReads === 1 ? 1 : 2;
-      },
+      getCurrentLeaderEpoch: () => epoch,
       callApi: async (method, body) => {
         apiCalls.push({ method, body });
         return {} as never;
@@ -14119,6 +14353,12 @@ test("Routing runtime retries stale-epoch and chooser cleanup without redispatch
         }
       },
     });
+
+    // Change ownership between planning and issuing cleanup, not during initial routing.
+    routingDeps.recordThreadReconciliationPlan = plan => {
+      if (plan.actions.some(action => action.kind === "close-delete-unbound-topic" && action.target.threadId === 42))
+        epoch = 2;
+    };
 
     await routeRuntime.handleUpdate(unboundTopicUpdate(), { cwd: "/repo" });
 
@@ -14165,6 +14405,9 @@ test("Routing runtime retries stale-epoch and chooser cleanup without redispatch
         : "",
       "[telegram|thread:Anchor] hello",
     );
+    assert.equal(epoch, 2);
+    assert.equal(apiCalls.length, 1, "A stale plan cannot close or delete the Thread");
+    assert.equal(chooserDeleteAttempts, 0);
     assert.equal(events.includes("delete-message:100:99"), false);
     assert.equal(
       events.includes(
@@ -15077,40 +15320,32 @@ test("Routing runtime keeps known-command unbound threads open with chooser", as
   });
 });
 
-test("Routing runtime skips stale-epoch unbound thread deletion", async () => {
+test("Routing refuses an unbound input when the election changes during Workspace load", async () => {
   await withTopicStore(async (threadStore) => {
-    const apiCalls: unknown[] = [];
-    let epochReads = 0;
-    threadStore.upsert({
-      profileKey: "cwd:/repo",
-      target: { chatId: 100, threadId: 7 },
-      status: "active",
-      createdAtMs: 1000,
-      updatedAtMs: 1000,
-      instanceId: "leader-a",
-      slot: "A",
-    });
+    threadStore.upsert({ profileKey: "cwd:/repo", target: { chatId: 100, threadId: 7 }, status: "active",
+      createdAtMs: 1000, updatedAtMs: 1000, instanceId: "leader-a", slot: "A" });
     await threadStore.persist();
-    const { routeRuntime } = createRouteHarness({
+    await threadStore.load();
+    const before = threadStore.list();
+    let epoch: number | undefined;
+    const load = threadStore.load.bind(threadStore);
+    threadStore.load = async () => {
+      await load();
+      if (epoch !== undefined) epoch = 2;
+    };
+    const calls: string[] = [];
+    const { routeRuntime, telegramQueueStore, events } = createRouteHarness({
       threadStore,
-      getCurrentLeaderEpoch: () => {
-        epochReads += 1;
-        return epochReads === 1 ? 1 : 2;
-      },
-      callApi: async (method, body) => {
-        apiCalls.push({ method, body });
-        return {} as never;
-      },
+      getCurrentLeaderEpoch: () => epoch ??= 1,
+      callApi: async method => { calls.push(method); return {} as never; },
     });
 
-    await routeRuntime.handleUpdate(unboundTopicUpdate(), { cwd: "/repo" });
-
-    assert.deepEqual(apiCalls, [
-      {
-        method: "sendChatAction",
-        body: { chat_id: 100, message_thread_id: 7, action: "typing" },
-      },
-    ]);
+    await assert.rejects(routeRuntime.handleUpdate(unboundTopicUpdate(), { cwd: "/repo" }), /routing authority changed/);
+    assert.equal(epoch, 2);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(telegramQueueStore.getQueuedItems(), []);
+    assert.equal(events.some(event => event.startsWith("interactive:")), false);
+    assert.deepEqual(threadStore.list(), before);
   });
 });
 
@@ -15226,7 +15461,7 @@ for (const name of ["abort", "stop", "next", "continue", "selected_template"] as
         getQueueOwnerIdentity: () => ({ instanceId: "leader", processId: process.pid, processBirthId: `${process.pid}:abort-donor`, sessionGeneration: 1 }),
         async defaultHandle(update, _context, execution) { await harness!.routeRuntime.handleUpdate(update as TestUpdate, ctx, execution); } });
       let worker!: Updates.TelegramUpdateWorkerRuntime<typeof ctx>, queuedHarness: ReturnType<typeof createRouteHarness> | undefined;
-      const admission = Updates.createTelegramUpdateAdmissionLifecycleRuntime<typeof ctx>({ resolveBinding: () => ({ runtimeKey: "abort", recoveryKey: recipientKey,
+      const admission = historicalLiveLifecycle(ctx, { resolveBinding: () => ({ runtimeKey: "abort", recoveryKey: recipientKey,
         journal: { ...targetJournal, removeCompletedExact(...args) { recipientRemovals++; return targetJournal.removeCompletedExact(...args); },
           completeQueuedExact(...args) { recipientRemovals++; const result = targetJournal.completeQueuedExact(...args);
             if (fault === "queue-ack-lost") throw new Error("Queued native ACK lost"); return result; } } }), createWorker(journal) {
@@ -15744,6 +15979,75 @@ test(`Native quit handles busy instances only after exact source removal (Thread
   } finally { harness.deliveryRuntime.shutdown(); await worker.stop(); await rm(dir, { recursive: true, force: true }); }
 });
 }
+
+test("Reload refuses foreign taps, busy queues and registration changes across feedback and settlement", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-native-reload-"));
+  const options = { path: join(dir, "journal.json"), botIdentity: Journal.createTelegramUpdateJournalBotIdentity({ botToken: "fixture" }) };
+  const journal = Journal.createTelegramUpdateJournalStore(options), binding = Journal.createTelegramUpdateJournalBindingKey(options);
+  const ctx = { cwd: "/repo" }, chat = { id: 7, type: "private" as const }, from = { id: 7, is_bot: false };
+  let registration = 1, dialog = 500, data = "", cut = "", issued = 0, scheduled = 0;
+  const feedback: string[] = [];
+  const actions = Commands.createTelegramSessionActionRuntime({
+    sendUserMessage() { issued++; }, notifyResult: async () => assert.fail(),
+  });
+  const requests = Commands.createTelegramSessionActionRequests({
+    getSessionGeneration: () => 1, getProfileName: () => "work", getOperatorId: () => 7,
+    getRegistrationGeneration: () => String(registration),
+    scheduleAfterUpdate(...args) { scheduled++; return actions.scheduleAfterUpdate(...args); },
+  });
+  const harness = createRouteHarness({
+    instanceTarget: { chatId: 7 },
+    async sendInteractiveMessage(_chat, _html, _mode, keyboard) {
+      data = keyboard!.inline_keyboard[0]![0]!.callback_data!;
+      return ++dialog;
+    },
+  });
+  harness.routingDeps.captureReload = requests.captureReload;
+  harness.routingDeps.editInteractiveMessage = async (_chat, _id, html, _mode, keyboard) => {
+    assert.deepEqual(keyboard, { inline_keyboard: [] });
+    feedback.push(html);
+    if (cut === "feedback") registration++;
+  };
+  const worker = Updates.createTelegramUpdateAdmissionWorkerRuntime<TestUpdate & Journal.TelegramJournaledUpdate, typeof ctx>({
+    journal, getJournalBindingKey: () => binding, hasAuthority: () => true,
+    getQueueOwnerIdentity: () => ({ instanceId: "reload", processId: process.pid, processBirthId: "fixture", sessionGeneration: 1 }),
+    defaultHandle: (update, context, execution) => harness.routeRuntime.handleUpdate(update, context, execution),
+    onUpdateCompleted(id, _context, key) {
+      if (cut === "settlement") registration++;
+      actions.onUpdateCompleted(id, key);
+    },
+  });
+  const send = async (update: TestUpdate & Journal.TelegramJournaledUpdate) => {
+    journal.appendBatch([update]);
+    worker.signal();
+    await worker.waitForDrain();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(journal.read().entries.map(row => row.updateId), []);
+  };
+  try {
+    worker.start(ctx);
+    let id = 100;
+    for (cut of ["busy", "feedback", "settlement", "current"]) {
+      await send({ update_id: ++id, message: { message_id: id, chat, from, text: "/reload" } });
+      assert.match(data, /^tgconfirm:[a-f0-9]{32}:yes$/);
+      const query = { data, from, message: { message_id: dialog, chat } };
+      feedback.length = issued = scheduled = 0;
+      await send({ update_id: ++id, callback_query: { ...query, id: "foreign", from: { ...from, id: 8 } } });
+      assert.deepEqual([feedback.length, scheduled, issued], [0, 0, 0]);
+      if (cut === "busy") harness.telegramQueueStore.setQueuedItems([{ kind: "prompt", chatId: 7, target: { chatId: 7 },
+        replyToMessageId: 10, queueOrder: 1, queueLane: "default", laneOrder: 1, statusSummary: "waiting", sourceMessageIds: [10],
+        queuedAttachments: [], content: [{ type: "text", text: "waiting" }], historyText: "waiting" }]);
+      await send({ update_id: ++id, callback_query: { ...query, id: "owner" } });
+      if (cut === "busy") {
+        assert.match(feedback[0]!, /empty queue/);
+        assert.equal(harness.telegramQueueStore.getQueuedItems().length, 1);
+        harness.telegramQueueStore.setQueuedItems([]);
+      }
+      await send({ update_id: ++id, callback_query: { ...query, id: "duplicate" } });
+      assert.deepEqual([feedback.length, scheduled, issued], [1, Number(cut === "settlement" || cut === "current"), Number(cut === "current")], cut);
+    }
+  } finally { harness.deliveryRuntime.shutdown(); await worker.stop(); await rm(dir, { recursive: true, force: true }); }
+});
 
 test("Quit refuses a source outside the current instance instead of retargeting its dialog", async () => {
   let sent = 0, requested = 0;

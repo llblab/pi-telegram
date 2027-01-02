@@ -134,6 +134,10 @@ export interface TelegramAccessGroupConfig {
  * Numeric user/chat IDs are authoritative; `denyUsers` always overrides allow rules.
  */
 export interface TelegramProfileAccessConfig {
+    /** Retain one stamp, not per-user tombstones, to invalidate absent-user cards after removal. */
+    userRevision?: number;
+    guestEnabled?: boolean;
+    guestRevision?: number;
     allowUsers?: TelegramAccessAllowUser[];
     denyUsers?: TelegramAccessDenyUser[];
     groups?: TelegramAccessGroupConfig[];
@@ -175,7 +179,7 @@ export type TelegramAccessDecision = {
 } | {
     kind: "deny";
     silent: boolean;
-    reason: "unpaired" | "denied-user" | "group-not-enabled" | "not-allowlisted" | "private-owner-only";
+    reason: "unpaired" | "denied-user" | "guest-disabled" | "group-not-enabled" | "not-allowlisted" | "private-owner-only";
 };
 export type TelegramAccessMutationResult<TValue = undefined> = {
     ok: true;
@@ -186,7 +190,7 @@ export type TelegramAccessMutationResult<TValue = undefined> = {
     autoDisabledGroupIds?: number[];
 } | {
     ok: false;
-    reason: "unpaired" | "is-owner" | "invalid-id" | "user-blocked" | "stale" | "not-found";
+    reason: "unpaired" | "is-owner" | "invalid-id" | "switch-required" | "user-blocked" | "stale" | "not-found";
 };
 /**
  * Per-profile bot identity, paired owner, and optional access lists.
@@ -211,6 +215,8 @@ export declare function isTelegramGroupDeliveryAllowed(config: TelegramConfig, p
 export declare const TELEGRAM_GROUP_HISTORY_TOOL_NAME = "telegram_group_history";
 /** Invalid IDs, grant scopes and flags never create access. */
 export declare function normalizeTelegramProfileAccessConfig(raw: unknown): TelegramProfileAccessConfig | undefined;
+export declare function telegramAccessContext(access: TelegramProfileAccessConfig, surface: "guest" | "group"): string | undefined;
+export declare function telegramGroupPolicyStamp(access: TelegramProfileAccessConfig, chatId: number): string;
 /**
  * Reconciles all opt-in group chat IDs known to one profile across `profiles.<name>.access.groups`
  * and companion delivery destinations (`groupReplies` / `groupMessages`) without conflating their grants.
@@ -260,7 +266,10 @@ export interface TelegramConfigStore {
     get: () => TelegramConfig;
     getStoredConfig: () => TelegramConfig;
     /** Read-only original config/profile/token lifetime; never pairing or transport authority. */
-    captureConnectionScope: (expectedProfile?: string) => () => boolean;
+    captureConnectionScope: (expectedProfile?: string, options?: {
+        allowCursorCutover?: true;
+        allowPairedOwnerObservation?: true;
+    }) => () => boolean;
     set: (config: TelegramConfig) => void;
     setProfile: (profileName: string, profile: TelegramBotProfile) => void;
     update: (mutate: (config: TelegramConfig) => void) => void;
@@ -274,7 +283,7 @@ export interface TelegramConfigStore {
     getLegacyPollingCursor: () => number | undefined;
     captureLegacyPollingCursor: (expected: number) => {
         withCursor: (publish: () => void) => void;
-        remove: (confirm: () => void) => Promise<void>;
+        remove: (confirm: () => void, guard?: (remove: () => void) => void) => Promise<void>;
     };
     getInboundHandlers: () => TelegramInboundHandlerConfig[] | undefined;
     getAttachmentHandlers: () => TelegramInboundHandlerConfig[] | undefined;
@@ -282,8 +291,12 @@ export interface TelegramConfigStore {
     setAllowedUserId: (userId: number) => void;
     /** Publish an unpaired profile owner atomically; true only for the resulting exact owner. */
     persistAllowedUserId: (userId: number, assertExecutionCurrent?: () => void, commitIfOwned?: (commit: () => void) => boolean) => Promise<boolean>;
+    /** Worker publication under the exact election. The synchronous source scope encloses the grant. */
+    publishPairing: (profileName: string, tokenSha256: string, userId: number, withSource: (publish: () => void) => void, assertPublication: () => void) => boolean;
     /** Trusted synchronous publication only; caller acquires Workspace admission before this config transaction. */
-    withPairingAdmission: <T>(profileName: string, tokenSha256: string, publish: (preApprovalExcluded: boolean) => T) => T;
+    withPairingAdmission: <T>(profileName: string, tokenSha256: string, publish: (preApprovalExcluded: boolean, owner: number | undefined, access?: TelegramProfileAccessConfig) => T, mode?: "try") => T;
+    /** Adopt the elected Worker's persisted grant after rechecking the captured host attempt. */
+    observePairedOwner: (profileName: string, tokenSha256: string, assertCurrent: () => void) => number | undefined;
     /** Observe an existing exact owner and refresh an unpaired cache; never create an owner. Callback must be synchronous. */
     withPairedUserAdmission: <T>(profileName: string, tokenSha256: string, userId: number, publish: () => T, assertExecutionCurrent?: () => void) => {
         admitted: false;
@@ -291,6 +304,19 @@ export interface TelegramConfigStore {
         admitted: true;
         value: T;
     };
+    /** Strict read-only current channel grant under the shared config transaction; never loads or repairs. */
+    authorizeCurrentGroupDelivery(profileName: string, tokenSha256: string, operator: number, kind: "group-reply" | "group-message", target: {
+        chatId: number;
+        threadId?: number;
+    }): boolean;
+    authorizeCurrentChannelDelivery: (input: {
+        profileName: string;
+        tokenSha256: string;
+        operatorUserId: number;
+        requestedChannel: number | string;
+        /** Journal-confirmed numeric destination, accepted only for already-published mutations. */
+        confirmedChannelId?: number;
+    }) => boolean;
     /** Atomically mutate `profiles.<active>.access` inside the shared config file transaction. */
     mutateProfileAccess: <T>(mutate: (current: TelegramProfileAccessConfig, profile: TelegramBotProfile) => {
         next: TelegramProfileAccessConfig | undefined;
@@ -323,6 +349,9 @@ export interface TelegramInvalidConfigRecovery {
 type TelegramMutableConfigStore = Pick<TelegramConfigStore, "get" | "set" | "persist"> & {
     load?: () => Promise<void>;
     didLastLoadRecoverInvalidConfig?: () => boolean;
+    withPairingAdmission?: TelegramConfigStore["withPairingAdmission"];
+    getActiveProfileName?: TelegramConfigStore["getActiveProfileName"];
+    getBotToken?: TelegramConfigStore["getBotToken"];
     mutateProfileAccess?: TelegramConfigStore["mutateProfileAccess"];
 };
 export declare function readTelegramConfig(configPath: string, options?: {
@@ -352,54 +381,78 @@ export declare function createTelegramProactivePushTargetGetter(deps: {
     getAllowedUserId: () => number | undefined;
 }): () => TelegramProactivePushTarget | undefined;
 declare function createTelegramProfileAccessControls(configStore: TelegramMutableConfigStore): {
-    getProfileAccess: () => TelegramProfileAccessConfig;
+    getProfileAccess: (fresh?: boolean) => TelegramProfileAccessConfig;
     allowAccessUser: (input: {
         userId: number;
         label?: string;
         scope?: TelegramAccessUserScope;
+        expectedRevision?: number | {
+            absentAt: number;
+        };
         autoEnableGroup?: {
             chatId: number;
             label?: string;
         };
-    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
-    revokeAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    }, assertCurrent?: () => void, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    revokeAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
     blockAccessUser: (input: {
         userId: number;
         label?: string;
-    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
-    unblockAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+        expectedRevision?: number | {
+            absentAt: number;
+        };
+    }, assertCurrent?: () => void, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    unblockAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    setAccessGuestEnabled: (input: {
+        enabled: boolean;
+        expectedRevision: number;
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult>;
     setAccessGroupEnabled: (input: {
         chatId: number;
         enabled: boolean;
         label?: string;
         members?: TelegramAccessGroupMembersPolicy;
-        expectedRevision?: number;
+        expectedRevision?: number | null;
+        expectedPolicy?: string;
+        confirmSwitch?: boolean;
     }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessGroupConfig>>;
 };
 export type TelegramProfileAccessControls = ReturnType<typeof createTelegramProfileAccessControls>;
 export declare function createTelegramConfigControls(configStore: TelegramMutableConfigStore): {
-    getProfileAccess: () => TelegramProfileAccessConfig;
+    getProfileAccess: (fresh?: boolean) => TelegramProfileAccessConfig;
     allowAccessUser: (input: {
         userId: number;
         label?: string;
         scope?: TelegramAccessUserScope;
+        expectedRevision?: number | {
+            absentAt: number;
+        };
         autoEnableGroup?: {
             chatId: number;
             label?: string;
         };
-    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
-    revokeAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    }, assertCurrent?: () => void, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
+    revokeAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessAllowUser>>;
     blockAccessUser: (input: {
         userId: number;
         label?: string;
-    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
-    unblockAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+        expectedRevision?: number | {
+            absentAt: number;
+        };
+    }, assertCurrent?: () => void, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    unblockAccessUser: (userId: number, assertCurrent?: () => void, expectedRevision?: number, context?: string) => Promise<TelegramAccessMutationResult<TelegramAccessDenyUser>>;
+    setAccessGuestEnabled: (input: {
+        enabled: boolean;
+        expectedRevision: number;
+    }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult>;
     setAccessGroupEnabled: (input: {
         chatId: number;
         enabled: boolean;
         label?: string;
         members?: TelegramAccessGroupMembersPolicy;
-        expectedRevision?: number;
+        expectedRevision?: number | null;
+        expectedPolicy?: string;
+        confirmSwitch?: boolean;
     }, assertCurrent?: () => void) => Promise<TelegramAccessMutationResult<TelegramAccessGroupConfig>>;
     areDraftPreviewsEnabled: () => boolean;
     setDraftPreviewsEnabled: (enabled: boolean) => Promise<void>;

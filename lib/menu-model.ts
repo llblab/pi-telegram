@@ -156,7 +156,7 @@ export interface TelegramMenuMessageRuntimeDeps {
 export interface TelegramMenuPublicationProof {
   assertAuthority: () => void;
   isCurrent: () => boolean;
-  observe: () => void | Promise<void>;
+  observe: (check?: () => void) => void | Promise<void>;
 }
 
 /** Per-open delivery lifetime; never retain this guard in stored callback state. */
@@ -200,16 +200,27 @@ export function createTelegramMenuDelivery<TModel extends MenuModel>(
         TelegramMenuMessageRuntimeDeps["sendInteractiveMessage"]
       >
     ) => {
-      assertCurrent();
-      const [chatId, text, mode, replyMarkup, sendOptions] = args;
+      if (selected) {
+        // Rendering can yield. Observe the original guard inside State, then send outside it.
+        let observed = false;
+        try {
+          const ready = selected.observe(() => {
+            assertCurrent();
+            observed = true;
+          });
+          if (ready) await ready;
+        } catch (cause) {
+          throw new TelegramApiAuthorityError(requestIssued, { cause });
+        }
+        if (!observed || !selected.isCurrent()) throw new TelegramApiAuthorityError(requestIssued);
+      } else assertCurrent();
+      const [, text, mode, replyMarkup, sendOptions] = args;
       const messageId = await sendInteractiveMessage(
-        assertAuthority ? capturedTarget.chatId : chatId,
+        capturedTarget.chatId,
         text,
         mode,
         replyMarkup,
-        assertAuthority
-          ? { ...sendOptions, target: { ...capturedTarget }, assertAuthority }
-          : sendOptions,
+        { ...sendOptions, target: { ...capturedTarget }, ...(assertAuthority ? { assertAuthority } : {}) },
       );
       requestIssued = true;
       const waiting = observePublished();

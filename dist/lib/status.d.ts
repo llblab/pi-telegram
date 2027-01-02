@@ -251,6 +251,7 @@ export interface TelegramBridgeStatusLineState {
     polling?: TelegramBridgePollingState;
     inboundWorker?: TelegramBridgeInboundWorkerState;
     lastUpdateId?: number;
+    orphanCleanupWarning?: string;
     activeSourceMessageIds?: number[];
     hasActiveTurn?: boolean;
     pendingDispatch: boolean;
@@ -299,6 +300,7 @@ export interface TelegramStatusRuntimeDeps<TContext extends TelegramStatusRuntim
     statusKey?: string;
     getStatusBarState: (ctx: TContext, error?: string) => TelegramStatusBarState;
     getBridgeStatusLineState: () => TelegramBridgeStatusLineState;
+    getOrphanCleanupWarning?: () => string | undefined;
     getAcceptedThroughUpdateId?: () => number | undefined;
 }
 export interface TelegramBridgeStatusConfig {
@@ -331,9 +333,10 @@ export interface TelegramBridgeStatusRuntimeDeps<TQueueItem extends {
         state: string;
         logs: string;
     };
-    isPollingActive: () => boolean;
+    isPollingActive: (polling?: TelegramBridgePollingState) => boolean;
     getPollingState?: () => TelegramBridgePollingState;
     getInboundWorkerState?: () => TelegramBridgeInboundWorkerState | undefined;
+    getOrphanCleanupWarning?: () => string | undefined;
     getAcceptedThroughUpdateId?: () => number | undefined;
     getActiveSourceMessageIds: () => number[] | undefined;
     hasActiveTurn: () => boolean;

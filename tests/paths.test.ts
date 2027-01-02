@@ -66,14 +66,14 @@ test("Storage path reference admission requires exact absolute spelling without 
   const agentDir = resolve("fixture-agent");
   const expected = resolveTelegramUpdateJournalPath(agentDir, "work");
   assert.equal(requireTelegramStoragePathReference(expected, expected), expected);
-  const relative = join("work", "tmp", "pi-telegram", "inbox.json");
-  const alias = `${agentDir}${sep}unused${sep}..${sep}tmp${sep}pi-telegram${sep}inbox.work.json`;
+  const relative = join("work", "tmp", "tg-0.75.0", "inbox.json");
+  const alias = `${agentDir}${sep}unused${sep}..${sep}tmp${sep}tg-0.75.0${sep}inbox.work.json`;
   for (const [actual, approved] of [
     [relative, expected], [relative, relative], [expected, relative],
     [alias, expected], [expected, alias], [alias, alias],
     [resolveTelegramUpdateJournalPath(agentDir), expected],
     [resolveTelegramUpdateJournalPath(agentDir, "other"), expected],
-    [join(agentDir, "tmp", "pi-telegram", "workspace-admission.work.json"), expected],
+    [join(agentDir, "tmp", "tg-0.75.0", "workspace-admission.work.json"), expected],
     [expected, ""], [undefined, expected], [expected, null],
   ]) {
     assert.throws(() => requireTelegramStoragePathReference(actual as string, approved as string),
@@ -128,15 +128,15 @@ await test("resolveTelegramConfigPath", () => {
 
 await test("resolveTelegramOwnersPath", () => {
   assert.ok(
-    resolveTelegramOwnersPath().endsWith(join("tmp", "pi-telegram", "owners.json")),
-    "owners path ends with the platform-native tmp/pi-telegram/owners.json suffix",
+    resolveTelegramOwnersPath().endsWith(join("tmp", "tg-0.75.0", "owners.json")),
+    "owners path ends with the platform-native tmp/tg-0.75.0/owners.json suffix",
   );
 });
 
 await test("resolveTelegramTempDir", () => {
   assert.ok(
-    resolveTelegramTempDir().endsWith(join("tmp", "pi-telegram")),
-    "temp dir ends with the platform-native tmp/pi-telegram suffix",
+    resolveTelegramTempDir().endsWith(join("tmp", "tg-0.75.0")),
+    "temp dir ends with the platform-native tmp/tg-0.75.0 suffix",
   );
 });
 
@@ -145,8 +145,8 @@ await test("resolveTelegramTempDir canonicalizes a symlinked agent directory for
   const link = `${real}-link`;
   try {
     symlinkSync(real, link, "dir");
-    assert.equal(resolveTelegramTempDir(link), join(real, "tmp", "pi-telegram"));
-    assert.equal(resolveTelegramTempDir(join(link, "missing", "agent")), join(real, "missing", "agent", "tmp", "pi-telegram"),
+    assert.equal(resolveTelegramTempDir(link), join(real, "tmp", "tg-0.75.0"));
+    assert.equal(resolveTelegramTempDir(join(link, "missing", "agent")), join(real, "missing", "agent", "tmp", "tg-0.75.0"),
       "Only the existing prefix is resolved; missing components are kept verbatim");
   } finally { rmSync(link, { force: true }); rmSync(real, { recursive: true, force: true }); }
 });
@@ -154,7 +154,7 @@ await test("resolveTelegramTempDir canonicalizes a symlinked agent directory for
 await test("resolveTelegramRuntimeLogPath", () => {
   assert.ok(
     resolveTelegramRuntimeLogPath().endsWith(
-      join("tmp", "pi-telegram", "runtime", "logs.jsonl"),
+      join("tmp", "tg-0.75.0", "runtime", "logs.jsonl"),
     ),
     "runtime log path ends with the platform-native logs.jsonl suffix",
   );
@@ -162,26 +162,26 @@ await test("resolveTelegramRuntimeLogPath", () => {
 
 await test("thread cleanup work paths are profile-scoped", () => {
   assert.equal(resolveTelegramThreadCleanupWorkPath("/agent", "default"),
-    join("/agent", "tmp", "pi-telegram", "thread-cleanup.json"));
+    join("/agent", "tmp", "tg-0.75.0", "thread-cleanup.json"));
   assert.equal(resolveTelegramThreadCleanupWorkPath("/agent", "work"),
-    join("/agent", "tmp", "pi-telegram", "thread-cleanup.work.json"));
+    join("/agent", "tmp", "tg-0.75.0", "thread-cleanup.work.json"));
 });
 
 test("channel post journal paths are profile-scoped", () => {
   assert.equal(resolveTelegramChannelPostJournalPath("/agent", "default"),
-    join("/agent", "tmp", "pi-telegram", "channel-posts.json"));
+    join("/agent", "tmp", "tg-0.75.0", "channel-posts.json"));
   assert.equal(resolveTelegramChannelPostJournalPath("/agent", "work"),
-    join("/agent", "tmp", "pi-telegram", "channel-posts.work.json"));
+    join("/agent", "tmp", "tg-0.75.0", "channel-posts.work.json"));
 });
 
 test("update journal paths are profile-scoped", () => {
   assert.equal(
     resolveTelegramUpdateJournalPath("/agent", "default"),
-    join("/agent", "tmp", "pi-telegram", "inbox.json"),
+    join("/agent", "tmp", "tg-0.75.0", "inbox.json"),
   );
   assert.equal(
     resolveTelegramUpdateJournalPath("/agent", "work"),
-    join("/agent", "tmp", "pi-telegram", "inbox.work.json"),
+    join("/agent", "tmp", "tg-0.75.0", "inbox.work.json"),
   );
 });
 
@@ -240,8 +240,8 @@ await test("explicit default profile keeps canonical unsuffixed paths", () => {
 await test("Diagnostic display paths are shared across default and named profiles", () => {
   const agentDir = join(homedir(), ".pi", "agent");
   const expected = {
-    state: "~/.pi/agent/tmp/pi-telegram/runtime/state.json",
-    logs: "~/.pi/agent/tmp/pi-telegram/runtime/logs.jsonl",
+    state: "~/.pi/agent/tmp/tg-0.75.0/runtime/state.json",
+    logs: "~/.pi/agent/tmp/tg-0.75.0/runtime/logs.jsonl",
   };
   for (const profile of [undefined, "default", "work"]) {
     assert.deepEqual(getTelegramDiagnosticsDisplayPaths(profile, agentDir), expected);
@@ -253,14 +253,14 @@ await test("Diagnostic display paths follow a non-default agent dir", () => {
   try {
     const display = getTelegramDiagnosticsDisplayPaths("work", dir);
     for (const path of [display.state, display.logs]) {
-      assert.ok(path.startsWith("~/") || path.startsWith(join(dir, "tmp", "pi-telegram")), path);
+      assert.ok(path.startsWith("~/") || path.startsWith(join(dir, "tmp", "tg-0.75.0")), path);
       assert.ok(!path.startsWith("~/.pi/agent/"), "never another profile's default files");
     }
     // Windows may resolve the temp directory outside the resolved home directory, so a display path is
     // compared separator-neutral: only the exact agent directory and file names are asserted.
     const normalizedDisplay = (value: string): string => value.split("\\").join("/");
-    assert.ok(normalizedDisplay(display.state).endsWith("tmp/pi-telegram/runtime/state.json"), display.state);
-    assert.ok(normalizedDisplay(display.logs).endsWith("tmp/pi-telegram/runtime/logs.jsonl"), display.logs);
+    assert.ok(normalizedDisplay(display.state).endsWith("tmp/tg-0.75.0/runtime/state.json"), display.state);
+    assert.ok(normalizedDisplay(display.logs).endsWith("tmp/tg-0.75.0/runtime/logs.jsonl"), display.logs);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -268,7 +268,7 @@ await test("Diagnostic display paths follow a non-default agent dir", () => {
 
 await test("The pre-0.52.0 directory is read-only legacy and never the runtime directory", () => {
   const agentDir = resolve("fixture-agent");
-  assert.equal(resolveTelegramTempDir(agentDir), join(agentDir, "tmp", "pi-telegram"));
+  assert.equal(resolveTelegramTempDir(agentDir), join(agentDir, "tmp", "tg-0.75.0"));
   assert.equal(resolveLegacyTelegramOwnersPath(agentDir), join(agentDir, "tmp", "telegram", "owners.json"));
   assert.notEqual(dirname(resolveLegacyTelegramOwnersPath(agentDir)), resolveTelegramTempDir(agentDir));
 });
@@ -298,13 +298,13 @@ await test("Session directory names keep real ids verbatim and encode everything
 await test("Session journals sit in their session folder named by the recipient hash without revealing a role", () => {
   const agentDir = resolve("fixture-agent");
   const id = "01a0da2f-942f-71a0-af1a-a63ec1c8ec18";
-  assert.equal(resolveTelegramSessionDir(id, agentDir), join(agentDir, "tmp", "pi-telegram", "sessions", id));
+  assert.equal(resolveTelegramSessionDir(id, agentDir), join(agentDir, "tmp", "tg-0.75.0", "sessions", id));
   const hash = getTelegramRecipientJournalHash("manual:old");
   assert.match(hash, /^[0-9a-f]{16}$/u);
   assert.equal(hash, resolveTelegramFollowerJournalPath("manual:old", agentDir).match(/follower-inbox-([0-9a-f]{16})\.json$/u)?.[1],
     "the recipient identity and its hash are unchanged");
-  assert.equal(resolveTelegramSessionJournalPath(id, "manual:old", agentDir), join(agentDir, "tmp", "pi-telegram", "sessions", id, `journal.${hash}.json`));
-  assert.equal(resolveTelegramSessionJournalPath(id, "manual:old", agentDir, "work"), join(agentDir, "tmp", "pi-telegram", "sessions", id, `journal.${hash}.work.json`));
+  assert.equal(resolveTelegramSessionJournalPath(id, "manual:old", agentDir), join(agentDir, "tmp", "tg-0.75.0", "sessions", id, `journal.${hash}.json`));
+  assert.equal(resolveTelegramSessionJournalPath(id, "manual:old", agentDir, "work"), join(agentDir, "tmp", "tg-0.75.0", "sessions", id, `journal.${hash}.work.json`));
   assert.notEqual(resolveTelegramSessionJournalPath(id, "manual:other", agentDir), resolveTelegramSessionJournalPath(id, "manual:old", agentDir));
   assert.throws(() => resolveTelegramSessionDir("", agentDir), /usable session id/u);
   assert.throws(() => resolveTelegramSessionJournalPath(id, "", agentDir), /binding key/u);

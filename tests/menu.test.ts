@@ -107,6 +107,35 @@ for (const revoke of [false, true]) {
     assert.deepEqual([sends, stored], revoke ? [0, 0] : [1, 1]);
   });
 }
+test("Selected status checks the original recipient inside bounded entry after rendering, before sending", async () => {
+  for (const mode of ["current", "replaced", "missing"] as const) {
+    const ready = Promise.withResolvers<void>();
+    let rendered = false, inFrame = false, current = true, sends = 0;
+    const assertAuthority = () => { if (rendered) assert.ok(inFrame); };
+    const delivery = createTelegramMenuDelivery({ chatId: 7, threadId: 41 }, { assertAuthority }, {
+      async sendInteractiveMessage() { assert.equal(inFrame, false); sends++; return 99; },
+      storeModelMenuState() { assert.fail(); },
+    }, {
+      assertAuthority, isCurrent: () => current,
+      async observe(check?: () => void) {
+        if (!check) return;
+        await ready.promise;
+        if (mode === "missing") return;
+        inFrame = true;
+        try { check(); } finally { inFrame = false; }
+        if (mode === "replaced") current = false;
+      },
+    });
+    rendered = true;
+    const result = delivery.sendInteractiveMessage(7, "menu", "html", { inline_keyboard: [] });
+    assert.equal(sends, 0);
+    ready.resolve();
+    if (mode === "current") assert.equal(await result, 99);
+    else await assert.rejects(result, { name: "TelegramApiAuthorityError", requestIssued: false });
+    assert.equal(sends, mode === "current" ? 1 : 0);
+  }
+});
+
 test("Selected status publication waits for the captured proof without replaying the send or adopting a successor", async () => {
   for (const replace of [false, true]) {
     const afterSend = Promise.withResolvers<void>(), beforeStore = Promise.withResolvers<void>();
@@ -118,7 +147,10 @@ test("Selected status publication waits for the captured proof without replaying
     }, {
       assertAuthority,
       isCurrent: () => current,
-      observe() { return [afterSend.promise, beforeStore.promise][proofs++]; },
+      observe(check?: () => void) {
+        if (check) return check();
+        return [afterSend.promise, beforeStore.promise][proofs++];
+      },
     });
     const reply = delivery.sendInteractiveMessage(7, "menu", "html", { inline_keyboard: [] });
     await Promise.resolve();
@@ -2270,6 +2302,17 @@ test("Steer menu selectors change only their axis and retain FIFO identity", asy
   assert.equal(fixture.getQueuedItems()[0]!.queueLane, "default");
   assert.deepEqual(fixture.markup.at(-1)!.inline_keyboard[1]!.map(cell => cell.text), ["🔵 Normal", "⚫️ Priority", "⚫️ Steer"]);
   assert.deepEqual(fixture.toasts, ["Steer selected", undefined, undefined, "Prioritized", "Normal priority"]);
+});
+
+test("Legacy priority toggle reads the current lane and preserves Skip", async () => {
+  const fixture = createSteerMenuFixture(createSteerMenuPrompt({ reactionSuppressionEmoji: "👎" }));
+  for (const lane of ["priority", "default"]) {
+    assert.equal(await fixture.click("queue:prio:1:10"), true);
+    const item = fixture.getQueuedItems()[0] as Queue.PendingTelegramTurn;
+    assert.equal(item.queueLane, lane);
+    assert.equal(item.reactionSuppressionEmoji, "👎");
+  }
+  assert.deepEqual(fixture.toasts, ["Prioritized", "Normal priority"]);
 });
 
 test("Steer menus expose capacity and frozen truth without granting protected mutations", async () => {

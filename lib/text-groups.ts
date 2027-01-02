@@ -10,6 +10,7 @@ import {
   createTelegramPendingGroups,
   extractTelegramMessageText,
   isTelegramForwardedMessage,
+  isTelegramReroutedMedia,
   type TelegramPendingGroup,
   type TelegramMessageForwardOrigin,
   type TelegramMessageUser,
@@ -289,6 +290,8 @@ export function createTelegramTextGroupController<
       else plannedForwardCommentEnds.add(identity);
     },
     queueMessage: ({ message, context, dispatchMessages }) => {
+      // A file selection is independent of adjacent text, even when its caption says /stop.
+      if (isTelegramReroutedMedia(message)) return false;
       const identity = getTelegramTextGroupMessageIdentity(message);
       const key = getTelegramTextGroupKey(message);
       const plannedStart = plannedForwardCommentStarts.delete(identity);

@@ -3,6 +3,8 @@
  * Zones: pi agent sdk boundary, shared adapters
  * Owns direct pi SDK imports and exposes narrow bridge-facing helpers/types for the extension composition layer
  */
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 function isPiRunMode(value) {
     return (value === "tui" || value === "rpc" || value === "json" || value === "print");
@@ -135,6 +137,13 @@ export function createExtensionApiRuntimePorts(api, commandProvider) {
         ports.captureCommandProvider = capture;
     }
     return ports;
+}
+// Only standalone source callers need native resolution. Pi exposes an import-only
+// package entry and both prompt menus read metadata synchronously.
+export function parsePromptFrontmatter(source) {
+    const entry = import.meta.resolve("@earendil-works/pi-coding-agent");
+    const sdk = createRequire(import.meta.url)(fileURLToPath(entry));
+    return sdk.parseFrontmatter(source);
 }
 function readEnabledModels(value) {
     if (value === undefined)

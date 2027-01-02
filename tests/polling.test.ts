@@ -12,10 +12,8 @@ import test from "node:test";
 
 import {
   admitTelegramPollingUpdateBatch,
-  applyTelegramThreadCapability,
   buildTelegramInitialSyncRequest,
   buildTelegramLongPollRequest,
-  canProbeTelegramThreadCapability,
   createTelegramDurablePollingRuntimeAssembly,
   createTelegramPollingActivityReader,
   createTelegramPollingAdmissionRuntime,
@@ -24,15 +22,10 @@ import {
   createTelegramPollingControllerState,
   createTelegramPollingStateReader,
   createTelegramPollLoopRunner,
-  createTelegramThreadAwarePollingPorts,
-  createTelegramThreadCapabilityMonitor,
-  createTelegramThreadCapabilityOrchestration,
   createTelegramThreadCapabilityStateRuntime,
-  type TelegramThreadCapabilityState,
   type TelegramPollingFirstObservation,
   type TelegramPollingLowCursorStopInput,
   type TelegramPollLoopDeps,
-  createTelegramThreadTargetObservationBinding,
   cutOverTelegramPollingCursor,
   getLatestTelegramUpdateId,
   getTelegramGetUpdatesRequestBudgetMs,
@@ -60,11 +53,9 @@ import { createTelegramConfigStore } from "../lib/config.ts";
 import { createTelegramBusAwareApiRuntime } from "../lib/bus-api.ts";
 import { createTelegramApiClient, createTelegramBridgeApiRuntime, setTelegramApiHttpsFetchForTesting, TelegramApiAuthorityError } from "../lib/telegram-api.ts";
 import { delayedWorkspaceAdmission } from "./fixtures/workspace.ts";
-import { createTelegramUpdateAdmissionLifecycleRuntime, createTelegramUpdateWorkerRuntime } from "../lib/updates.ts";
+import { createTelegramPollingCursorPreparation, createTelegramUpdateAdmissionLifecycleRuntime, createTelegramUpdateWorkerRuntime } from "../lib/updates.ts";
 import { createTelegramWorkspaceAdmissionLedger, createTelegramWorkspaceAdmissionProfileKey } from "../lib/workspace-admission.ts";
 import { createTelegramLockRuntime, TelegramFileTransactionBusyError, tryTelegramSqliteTransaction, withTelegramRuntimeStateTransaction } from "../lib/locks.ts";
-import { createPassthroughFailureLog } from "./fixtures/failure-log.ts";
-import { createTelegramFailureRunLog } from "../lib/logging.ts";
 
 const TEST_CONTEXT = "ctx";
 const NOOP_JOURNAL_ADMISSION = {
@@ -167,6 +158,35 @@ test(`Polling first observation reaches the native ${owner} without a new pollin
     } finally { await controller.stop(); }
   }
   assert.ok(h.scope); assert.throws(h.scope.assertCurrent); assert.deepEqual(h.errors, []);
+});
+
+for (const loss of ["generation", "transport", "replaced-port"] as const)
+test(`Ordinary polling retains both fences inside the request (${loss})`, async () => {
+  const h = firstObservationHarness();
+  let elected = true, entered = 0, localChecks = 0;
+  h.deps.onFirstUpdateBatch = undefined;
+  const request: typeof h.deps.getUpdates = async (_body, _signal, assertLocal) => {
+    entered++;
+    await Promise.resolve();
+    if (loss === "generation") h.deps.ctx = "successor";
+    else elected = false;
+    if (loss !== "replaced-port" && !elected) throw new Error("Transport revoked");
+    assertLocal!();
+    h.events.push("issued");
+    return h.raw;
+  };
+  h.deps.getUpdates = request;
+  h.deps.capturePollingAdmission = current => {
+    if (loss === "replaced-port") h.deps.getUpdates = (...args) => request(...args);
+    return {
+      current: () => current() && elected,
+      ordinaryGuard: { request, assertGeneration() { localChecks++; if (!current()) throw new Error("Generation revoked"); } },
+      assertBootstrap: () => assert.fail(), bootstrap: async () => assert.fail(), append: async () => assert.fail(),
+    };
+  };
+  await h.run();
+  assert.deepEqual([entered, localChecks, h.events.includes("issued"), h.events.includes("signal")],
+    [1, loss === "generation" ? 1 : 0, false, false]);
 });
 
 test("Polling first observation is closed before ordinary response and append callbacks", async () => {
@@ -562,7 +582,76 @@ test("Polling cursor cutover never removes config authority when journal publica
   assert.equal(removeCalls, 0);
 });
 
-for (const fault of ["none", "binding", "pending", "cancel", "release", "lost", "disk", "token", "profile", "existing", "early-disk", "early-token", "queued-before", "queued-after", "source-busy", "family-busy"] as const)
+for (const fault of ["clear", "named-occupied", "recipient", "other-cursor", "before-remove", "existing-occupied"] as const)
+test(`Unified legacy cursor transfer guards the named source and Config removal (${fault})`, async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pt-unified-cursor-")));
+  try {
+    const session = join(dir, "sessions", "named"), path = join(session, "inbox.work.json");
+    const configPath = join(dir, "telegram.json"), botToken = "123:test";
+    const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
+    const config = createTelegramConfigStore({ agentDir: dir, configPath });
+    fs.mkdirSync(session, { recursive: true });
+    fs.writeFileSync(configPath, JSON.stringify({ profiles: { work: { botToken, botId: 123, lastUpdateId: 5 } } }), { mode: 0o600 });
+    const before = fs.readFileSync(configPath);
+    await config.load();
+    assert.ok(config.activateProfile("work"));
+    const base = { version: 1, profile: "work", botIdentity, revision: 1, entries: [] };
+    const occupied = { ...base, entries: [{ updateId: 4, update: { update_id: 4 }, admittedAtMs: 1, state: "pending" }] };
+    const other = fault === "other-cursor" ? join(dir, "inbox.work.json") : join(session, "journal.aaaaaaaaaaaaaaaa.work.json");
+    const write = (target: string, value: unknown) => fs.writeFileSync(target, JSON.stringify(value), { mode: 0o600 });
+    if (fault === "named-occupied") write(path, occupied);
+    if (fault === "existing-occupied") write(path, { ...occupied, acceptedThroughUpdateId: 9 });
+    if (fault === "other-cursor") write(other, { ...base, acceptedThroughUpdateId: 17 });
+    const bytes = (target: string) => fs.existsSync(target) ? fs.readFileSync(target) : undefined;
+    let namedBytes = bytes(path), otherBytes = bytes(other), removals = 0;
+    const { admission } = delayedWorkspaceAdmission(dir, phase => {
+      if (phase === "acquire" && fault === "recipient") {
+        write(other, occupied);
+        otherBytes = bytes(other);
+      }
+    }, "work", botToken);
+    const references = Journal.createTelegramUpdateJournalReferenceRegistry();
+    const prepare = createTelegramPollingCursorPreparation({ unifiedInput: true, references,
+      config: { ...config, captureLegacyPollingCursor(expected) {
+        const cursor = config.captureLegacyPollingCursor(expected);
+        return { ...cursor, remove(confirm, guard) {
+          removals++;
+          if (fault === "before-remove") {
+            namedBytes = bytes(path);
+            assert.equal(JSON.parse(namedBytes!.toString()).acceptedThroughUpdateId, 5);
+            write(other, occupied);
+            otherBytes = bytes(other);
+          }
+          return cursor.remove(confirm, guard);
+        } };
+      } },
+      resolveBinding: Journal.createTelegramUpdateJournalRuntimeBindingResolver({ getProfileName: () => "work",
+        getBotToken: () => botToken, getBotId: () => 123, getJournalPath: () => path, getWorkspaceAdmission: () => admission,
+        withSourceSerialization: Journal.createTelegramJournalSourceSerialization(() =>
+          Journal.getTelegramJournalSourceMutexPath(join(dir, "runtime"))) }),
+      capturePollingOwner: () => () => true, onConfigChange() {}, onReleaseError(error) { throw error; },
+    });
+    const transfer = prepare(() => true, () => true, path);
+    if (fault === "clear") {
+      await transfer;
+      assert.equal(JSON.parse(fs.readFileSync(path, "utf8")).acceptedThroughUpdateId, 5);
+      assert.equal(config.getLegacyPollingCursor(), undefined);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).profiles.work.lastUpdateId, undefined);
+    } else {
+      await assert.rejects(transfer, /requires custody reconciliation/);
+      assert.deepEqual(bytes(configPath), before);
+      assert.equal(config.getLegacyPollingCursor(), 5);
+      assert.deepEqual(bytes(path), namedBytes);
+      assert.deepEqual(bytes(other), otherBytes);
+      if (fault === "recipient" || fault === "before-remove") assert.ok(otherBytes);
+    }
+    assert.equal(removals, Number(["clear", "before-remove", "existing-occupied"].includes(fault)));
+    assert.deepEqual(references.list(), []);
+    assert.deepEqual(admission.read().leases, []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const fault of ["none", "binding", "pending", "cancel", "owner", "release", "lost", "disk", "token", "profile", "existing", "early-disk", "early-token", "queued-before", "queued-after", "source-busy", "family-busy"] as const)
 test(`Legacy cursor transfer pins the journal through confirmed config cleanup (${fault})`, async () => {
   const dir = fs.mkdtempSync(join(tmpdir(), "pt-legacy-")), path = join(dir, "inbox.work.json"), configPath = join(dir, "telegram.json");
   const botToken = "123:test", botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken, botId: 123 });
@@ -571,7 +660,7 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
   const config = createTelegramConfigStore({ agentDir: dir, configPath });
   const registry = Journal.createTelegramUpdateJournalReferenceRegistry({ maxActive: 1 });
   const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity, profileName: "work" });
-  let pending = true, selected = path, cleanup = 0, publications = 0;
+  let pending = true, owned = true, selected = path, cleanup = 0, publications = 0, configChanges = 0;
   const phases: string[] = [], releaseErrors: unknown[] = [];
   let queued: Promise<void> | undefined;
   try {
@@ -587,6 +676,7 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
         if (fault === "binding") selected = join(dir, "foreign.work.json");
         if (fault === "pending") peer.appendBatch([{ update_id: 9 }]);
         if (fault === "cancel") pending = false;
+        if (fault === "owner") owned = false;
         if (fault === "early-disk" || fault === "early-token") {
           if (fault === "early-disk") disk.profiles.work.lastUpdateId = 12;
           else disk.profiles.work.botToken = "789:changed";
@@ -610,31 +700,30 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
         if (fault === "lost") throw new Error("lost cursor ACK");
         return result;
       } });
-    const recoveryKey = resolve()!.recoveryKey, profile = config.captureConnectionScope();
-    const cursor = config.captureLegacyPollingCursor(5);
-    const operation = Journal.withTelegramResolvedUpdateJournalReference({ registry, resolveBinding: resolve, referenceClass: "polling-cursor",
-      operation(binding) {
-        return cutOverTelegramPollingCursor({ getLegacyCursor: config.getLegacyPollingCursor,
-          ...Journal.captureTelegramLegacyCursorTransfer(binding, resolve, () => pending && profile(), () => pending, cursor.withCursor, error => releaseErrors.push(error)),
-          removeLegacyCursor(confirm) {
-            cleanup++;
-            const persist = () => config.persist({ ...config.get(), botUsername: "queued" });
-            if (fault === "queued-before") queued = persist();
-            const removal = cursor.remove(() => {
-              assert.equal(registry.list()[0]?.recoveryKey, recoveryKey);
-              confirm();
-            });
-            if (fault === "queued-after") queued = persist();
-            if (fault === "profile") { config.activateProfile("default"); config.activateProfile("work"); }
-            if (fault === "disk") disk.profiles.work.lastUpdateId = 12;
-            if (fault === "token") disk.profiles.work.botToken = "789:changed";
-            disk.profiles.default.lastUpdateId = 91;
-            fs.writeFileSync(configPath, JSON.stringify(disk));
-            return removal;
-          },
-        });
-      },
-    })!;
+    const recoveryKey = resolve()!.recoveryKey;
+    const prepare = createTelegramPollingCursorPreparation({ references: registry, resolveBinding: resolve,
+      capturePollingOwner: () => () => owned, onConfigChange: () => { configChanges++; }, onReleaseError: error => releaseErrors.push(error),
+      config: { ...config, captureLegacyPollingCursor(expected) {
+        const cursor = config.captureLegacyPollingCursor(expected);
+        return { ...cursor, remove(confirm) {
+          cleanup++;
+          const persist = () => config.persist({ ...config.get(), botUsername: "queued" });
+          if (fault === "queued-before") queued = persist();
+          const removal = cursor.remove(() => {
+            assert.equal(registry.list()[0]?.recoveryKey, recoveryKey);
+            confirm();
+          });
+          if (fault === "queued-after") queued = persist();
+          if (fault === "profile") { config.activateProfile("default"); config.activateProfile("work"); }
+          if (fault === "disk") disk.profiles.work.lastUpdateId = 12;
+          if (fault === "token") disk.profiles.work.botToken = "789:changed";
+          disk.profiles.default.lastUpdateId = 91;
+          fs.writeFileSync(configPath, JSON.stringify(disk));
+          return removal;
+        } };
+      } },
+    });
+    const operation = prepare(() => pending, () => pending);
     const success = fault === "none" || fault === "existing" || fault === "queued-after";
     if (success) await operation;
     else if (fault.endsWith("-busy")) await assert.rejects(operation,
@@ -645,7 +734,8 @@ test(`Legacy cursor transfer pins the journal through confirmed config cleanup (
     assert.deepEqual(releaseErrors, []);
     assert.deepEqual(admission.read().leases, []);
     assert.deepEqual(phases, fault === "existing" ? [] : fault === "cancel" ? ["acquire"] : ["acquire", "release"]);
-    const published = !["existing", "binding", "pending", "cancel", "early-disk", "early-token", "source-busy", "family-busy"].includes(fault);
+    assert.equal(configChanges, Number(success));
+    const published = !["existing", "binding", "pending", "cancel", "owner", "early-disk", "early-token", "source-busy", "family-busy"].includes(fault);
     assert.equal(publications, Number(published));
     assert.equal(cleanup, Number(success || ["disk", "token", "profile", "queued-before"].includes(fault)));
     assert.equal(peer.readPollingCursor(), fault === "existing" ? 8 : published ? 7 : undefined);
@@ -1046,962 +1136,17 @@ test("Polling activity reports lifecycle ownership without inventing health", ()
   assert.equal(isActive(), false);
 });
 
-test("Thread capability probes require direct or registered follower authority", () => {
-  assert.equal(
-    canProbeTelegramThreadCapability(TEST_CONTEXT, {
-      ownsLock: () => false,
-      isFollowerRegistered: () => false,
-    }),
-    false,
-  );
-  assert.equal(
-    canProbeTelegramThreadCapability(TEST_CONTEXT, {
-      ownsLock: () => true,
-      isFollowerRegistered: () => false,
-    }),
-    true,
-  );
-  assert.equal(
-    canProbeTelegramThreadCapability(TEST_CONTEXT, {
-      ownsLock: () => false,
-      isFollowerRegistered: () => true,
-    }),
-    true,
-  );
-});
-
-test("Thread capability monitor stays passive before transport authorization", async t => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  let calls = 0;
-  const monitor = createTelegramThreadCapabilityMonitor({
-    failureLog: createPassthroughFailureLog(),
-    getAllowedUserId: () => 7,
-    callApi: async <TResponse>() => {
-      calls += 1;
-      return {} as TResponse;
-    },
-    topicTargetStore: {
-      load: async () => {},
-      persist: async () => {},
-      getBotState: () => ({}),
-      setBotState: () => {},
-    },
-    ownsLock: () => false,
-    isFollowerRegistered: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus: () => {},
-    setTopicModeUnavailable: () => {},
-    stopFollowerRegistration: () => {},
-    startClassicPolling: () => {},
-    stopClassicPolling: () => {},
-    startBusPolling: () => {},
-    stopBusPolling: () => {},
-    startLeaderHealth: () => {},
-    stopLeaderHealth: () => {},
-    updateStatus: () => {},
-    recordEvent: () => {},
-    intervalMs: 1,
-  });
-
-  monitor.start(TEST_CONTEXT);
-  t.mock.timers.tick(10);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  monitor.stop();
-  assert.equal(calls, 0);
-});
-
-for (const scenario of ["relayed", "leader-probes", "stale-relay"] as const)
-test(`Thread capability monitor uses the leader relay only for a follower with a fresh value (${scenario})`, async t => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  let apiCalls = 0;
-  const monitor = createTelegramThreadCapabilityMonitor({
-    failureLog: createPassthroughFailureLog(),
-    getAllowedUserId: () => 7,
-    callApi: async <TResponse>() => { apiCalls += 1; return { has_topics_enabled: true } as TResponse; },
-    topicTargetStore: { load: async () => {}, persist: async () => {},
-      getBotState: () => ({ threadMode: "enabled" as const }), setBotState: () => {} },
-    ownsLock: () => scenario === "leader-probes",
-    isFollowerRegistered: () => scenario !== "leader-probes",
-    getRelayedThreadCapability: () => (scenario === "stale-relay" ? undefined : true),
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus: () => {}, setTopicModeUnavailable: () => {},
-    stopFollowerRegistration: () => {}, startClassicPolling: () => {},
-    stopClassicPolling: () => {}, startBusPolling: () => {}, stopBusPolling: () => {},
-    startLeaderHealth: () => {}, stopLeaderHealth: () => {}, updateStatus: () => {}, recordEvent: () => {},
-    intervalMs: 1,
-  });
-  monitor.start(TEST_CONTEXT);
-  t.mock.timers.tick(10);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  monitor.stop();
-  if (scenario === "relayed") assert.equal(apiCalls, 0, "A follower with a fresh relayed capability makes no getMe call");
-  else assert.ok(apiCalls > 0, "The leader and a follower without a fresh relay still probe Telegram");
-});
-
-test("Thread capability monitor stops after synchronous stale-context preflight", async t => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  let ownershipReads = 0;
-  let records = 0;
-  let apiCalls = 0;
-  const recordEvent = (_category: string, error: unknown) => {
-    assert.match(String(error), /ctx is stale/);
-    records += 1;
-    throw new Error("diagnostic sink failed");
-  };
-  const staleContext = { get cwd(): string {
-    ownershipReads += 1;
-    throw new Error("This extension ctx is stale after session replacement or reload.");
-  } };
-  const monitor = createTelegramThreadCapabilityMonitor({
-    failureLog: createPassthroughFailureLog((error) => recordEvent("bus", error)),
-    getAllowedUserId: () => 7,
-    callApi: async <TResponse>() => { apiCalls += 1; return {} as TResponse; },
-    topicTargetStore: { load: async () => {}, persist: async () => {},
-      getBotState: () => ({}), setBotState: () => {} },
-    ownsLock: (ctx: typeof staleContext) => ctx.cwd === "/project",
-    isFollowerRegistered: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus: () => {}, setTopicModeUnavailable: () => {},
-    stopFollowerRegistration: () => {}, startClassicPolling: () => {},
-    stopClassicPolling: () => {}, startBusPolling: () => {}, stopBusPolling: () => {},
-    startLeaderHealth: () => {}, stopLeaderHealth: () => {}, updateStatus: () => {},
-    recordEvent,
-    intervalMs: 1,
-  });
-  monitor.start(staleContext);
-  t.mock.timers.tick(10);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(ownershipReads, 1);
-  assert.equal(apiCalls, 0);
-  assert.equal(records, 1);
-  monitor.stop();
-});
-
-test("Thread capability monitor collapses a sustained probe failure and reports its recovery", async () => {
-  const events: Array<{ details?: Record<string, unknown> }> = [];
-  let failing = true;
-  let probes = 0;
-  const monitor = createTelegramThreadCapabilityMonitor({
-    failureLog: createTelegramFailureRunLog({
-      category: "bus",
-      failurePhase: "capability-monitor",
-      outcomePhase: "capability-monitor-recovered",
-      label: "Threaded Mode capability probe",
-      record: (_category, _errorOrMessage, details) => events.push({ details }),
-    }),
-    getAllowedUserId: () => 7,
-    callApi: async <TResponse>() => {
-      probes += 1;
-      if (failing) throw Object.assign(new Error("connect ENOENT"), { code: "ENOENT" });
-      return { has_topics_enabled: true } as TResponse;
-    },
-    topicTargetStore: { load: async () => {}, persist: async () => {},
-      getBotState: () => ({}), setBotState: () => {} },
-    ownsLock: () => true,
-    isFollowerRegistered: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus: () => {}, setTopicModeUnavailable: () => {},
-    stopFollowerRegistration: () => {}, startClassicPolling: () => {},
-    stopClassicPolling: () => {}, startBusPolling: () => {}, stopBusPolling: () => {},
-    startLeaderHealth: () => {}, stopLeaderHealth: () => {}, updateStatus: () => {},
-    recordEvent: (_category, _error, details) => events.push({ details }),
-    intervalMs: 5,
-  });
-  const failures = () => events.filter((event) => event.details?.phase === "capability-monitor");
-  const recovered = () => events.find((event) => event.details?.phase === "capability-monitor-recovered");
-  try {
-    monitor.start(TEST_CONTEXT);
-    for (let tick = 0; tick < 50 && (probes < 3 || failures().length === 0); tick += 1) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    assert.ok(probes >= 3, `expected repeated probes, saw ${probes}`);
-    assert.equal(failures().length, 1, "a repeated identical probe failure is logged once");
-    assert.equal(failures()[0]?.details?.failureSignature, "ENOENT");
-    failing = false;
-    for (let tick = 0; tick < 50 && !recovered(); tick += 1) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    assert.ok(recovered(), "a successful probe closes the failure run");
-    assert.ok(Number(recovered()?.details?.failedAttempts) >= 3);
-  } finally {
-    monitor.stop();
-  }
-});
-
-test("Thread capability monitor invalidates a replaced session before reading its context", async t => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  const reads = { old: 0, current: 0 };
-  let records = 0;
-  const oldContext = { session: "old" as const };
-  const currentContext = { session: "current" as const };
-  const monitor = createTelegramThreadCapabilityMonitor({
-    failureLog: createPassthroughFailureLog(),
-    getAllowedUserId: () => 7, callApi: async <TResponse>() => ({} as TResponse),
-    topicTargetStore: { load: async () => {}, persist: async () => {},
-      getBotState: () => ({}), setBotState: () => {} },
-    ownsLock: (ctx: typeof oldContext | typeof currentContext) => {
-      reads[ctx.session] += 1;
-      if (ctx.session === "old") throw new Error("old context was read");
-      return false;
-    },
-    isFollowerRegistered: () => false, getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus: () => {}, setTopicModeUnavailable: () => {},
-    stopFollowerRegistration: () => {}, startClassicPolling: () => {},
-    stopClassicPolling: () => {}, startBusPolling: () => {}, stopBusPolling: () => {},
-    startLeaderHealth: () => {}, stopLeaderHealth: () => {}, updateStatus: () => {},
-    recordEvent: () => { records += 1; }, intervalMs: 1,
-  });
-  monitor.start(oldContext);
-  monitor.start(currentContext);
-  t.mock.timers.tick(10);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  monitor.stop();
-  assert.equal(reads.old, 0);
-  assert.ok(reads.current > 0);
-  assert.equal(records, 0);
-});
-
-test("Thread capability monitor serializes probes across lifecycle generations", async t => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  let calls = 0;
-  let state: { threadMode?: "enabled" | "disabled" | "unknown" } = {};
-  const releases: Array<(value: unknown) => void> = [];
-  const monitor = createTelegramThreadCapabilityMonitor({
-    failureLog: createPassthroughFailureLog(),
-    getAllowedUserId: () => 7,
-    callApi: <TResponse>() =>
-      new Promise<TResponse>((resolve) => {
-        calls += 1;
-        releases.push(resolve as (value: unknown) => void);
-      }),
-    topicTargetStore: {
-      load: async () => {},
-      persist: async () => {},
-      getBotState: () => state,
-      setBotState: (next) => {
-        state = { ...state, ...next };
-      },
-    },
-    ownsLock: () => true,
-    isFollowerRegistered: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus: () => {},
-    setTopicModeUnavailable: () => {},
-    stopFollowerRegistration: () => {},
-    startClassicPolling: () => {},
-    stopClassicPolling: () => {},
-    startBusPolling: () => {},
-    stopBusPolling: () => {},
-    startLeaderHealth: () => {},
-    stopLeaderHealth: () => {},
-    updateStatus: () => {},
-    recordEvent: () => {},
-    intervalMs: 1,
-  });
-
-  const tick = async () => {
-    t.mock.timers.tick(5);
-    await new Promise<void>(resolve => setImmediate(resolve));
-  };
-  monitor.start(TEST_CONTEXT);
-  await tick();
-  assert.equal(calls, 1);
-  monitor.stop();
-  monitor.start(TEST_CONTEXT);
-  await tick();
-  assert.equal(calls, 1);
-  releases[0]?.({ id: 1, has_topics_enabled: true });
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await tick();
-  assert.equal(calls, 2);
-  assert.equal(state.threadMode, undefined);
-  releases[1]?.({ id: 1, has_topics_enabled: true });
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(state.threadMode, "enabled");
-  monitor.stop();
-});
-
-test("Thread target observation binding supports late runtime composition", async () => {
-  const events: string[] = [];
-  const binding = createTelegramThreadTargetObservationBinding<string>();
-
-  await binding.handle("before");
-  binding.set(async (ctx) => {
-    events.push(ctx);
-  });
-  await binding.handle("after");
-
-  assert.deepEqual(events, ["after"]);
-});
-
 test("Thread capability state runtime owns transition flags", () => {
   const state = createTelegramThreadCapabilityStateRuntime();
 
   assert.equal(state.isBusPollingStarted(), false);
-  assert.equal(state.isTopicModeUnavailable(), false);
-  assert.equal(state.shouldForceFreshLeaderThread(), false);
-  assert.equal(state.getRequestedThreadName(), undefined);
+  assert.equal(state.isBusRuntimeEnabled(), true);
 
   state.setBusPollingStarted(true);
   state.setTopicModeUnavailable(true);
-  state.setForceFreshLeaderThread(true);
-  state.setRequestedThreadName("Navigator");
 
   assert.equal(state.isBusPollingStarted(), true);
-  assert.equal(state.isTopicModeUnavailable(), true);
-  assert.equal(state.shouldForceFreshLeaderThread(), true);
-  assert.equal(state.getRequestedThreadName(), "Navigator");
-});
-
-function createCapabilityLifecycleFixture(hooks: {
-  getMe: () => Promise<boolean | undefined>;
-  initialBot?: TelegramThreadCapabilityState;
-  ownsLock?: () => boolean;
-  isFollowerRegistered?: () => boolean;
-  persist?: () => Promise<void>;
-  hasRememberedWorkspaceBinding?: () => boolean;
-  startBus?: (automaticStartup?: "same-cwd" | "exact-thread", explicitReconnect?: true) => Promise<void>;
-}) {
-  const state = createTelegramThreadCapabilityStateRuntime();
-  let bot: TelegramThreadCapabilityState = hooks.initialBot ?? {};
-  const calls: string[] = [];
-  const runtime = createTelegramThreadCapabilityOrchestration<string, unknown>({
-    failureLog: createPassthroughFailureLog(),
-    state, getAllowedUserId: () => 1,
-    callApi: async <TResponse,>() => ({ has_topics_enabled: await hooks.getMe() }) as TResponse,
-    topicTargetStore: {
-      load: async () => {},
-      persist: async () => { calls.push("persist"); await hooks.persist?.(); },
-      getBotState: () => bot,
-      setBotState: (value) => { bot = value; calls.push(`bot:${value.threadMode}`); },
-    },
-    ownsLock: hooks.ownsLock ?? (() => true), isFollowerRegistered: hooks.isFollowerRegistered,
-    isBusRuntimeEnabled: state.isBusRuntimeEnabled,
-    startClassicPolling: () => { calls.push("classic-start"); },
-    stopClassicPolling: async () => { calls.push("classic-stop"); },
-    hasRememberedWorkspaceBinding: hooks.hasRememberedWorkspaceBinding,
-    startBusLeaderPolling: async (_ctx, automaticStartup, explicitReconnect) => {
-      calls.push("bus-start");
-      await hooks.startBus?.(automaticStartup, explicitReconnect);
-    },
-    stopBusLeaderPolling: async () => { calls.push("bus-stop"); },
-    startLeaderHealth: () => { calls.push("health-start"); },
-    stopLeaderHealth: () => { calls.push("health-stop"); },
-    registerFollowerWithLeader: async () => false, stopFollowerRegistration: () => {},
-    isTopicModeUnavailableError: () => true,
-    updateStatus: () => { calls.push("status"); },
-    recordEvent: () => { calls.push("event"); },
-  });
-  return { runtime, state, calls, getBotState: () => bot };
-}
-
-test("Thread-aware leader polling forwards explicit reconnect only for that attempt", async () => {
-  const starts: unknown[] = [];
-  const { runtime } = createCapabilityLifecycleFixture({
-    getMe: async () => true,
-    hasRememberedWorkspaceBinding: () => true,
-    startBus: async (automaticStartup, explicitReconnect) => {
-      starts.push([automaticStartup, explicitReconnect]);
-    },
-  });
-  const { startPolling, stopPolling } = runtime.pollingPorts;
-  try {
-    await startPolling(TEST_CONTEXT, { forceFreshLeaderThread: true });
-    await stopPolling();
-    await startPolling(TEST_CONTEXT);
-    await stopPolling();
-    await startPolling(TEST_CONTEXT, { automaticStartup: "exact-thread", forceFreshLeaderThread: true });
-    assert.deepEqual(starts, [[undefined, true], [undefined, undefined], ["exact-thread", undefined]]);
-  } finally {
-    await stopPolling();
-  }
-});
-
-test("A fresh positive probe restores the bus after startup timeout with retained enabled mode", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  let probes = 0;
-  const fixture = createCapabilityLifecycleFixture({
-    initialBot: { threadMode: "enabled" },
-    getMe: async () => {
-      if (++probes === 1) throw new Error("connect ETIMEDOUT");
-      return probes === 2 ? undefined : true;
-    },
-  });
-  const { runtime, state, calls } = fixture;
-  const tick = async () => { t.mock.timers.tick(2500); await new Promise<void>(resolve => setImmediate(resolve)); };
-  try {
-    await runtime.pollingPorts.startPolling("ctx");
-    assert.equal(fixture.getBotState().threadMode, "enabled");
-    assert.equal(state.isBusPollingStarted(), false);
-    assert.equal(state.isTopicModeUnavailable(), true);
-    assert.ok(calls.includes("classic-start"));
-    runtime.monitor.start("ctx");
-    await tick();
-    assert.equal(state.isBusPollingStarted(), false, "An unknown response is not fresh capability proof");
-    await tick();
-    assert.equal(state.isBusPollingStarted(), true);
-    assert.equal(state.isTopicModeUnavailable(), false);
-    assert.equal(calls.filter(call => call === "bus-start").length, 1);
-    assert.ok(calls.indexOf("classic-stop") < calls.indexOf("bus-start"));
-    assert.equal(calls.filter(call => call === "health-start").length, 1);
-    await tick();
-    assert.equal(calls.filter(call => call === "bus-start").length, 1, "Healthy bus is not restarted");
-  } finally {
-    runtime.monitor.stop();
-    await runtime.pollingPorts.stopPolling();
-  }
-});
-
-test("An enabled-mode follower probe does not acquire or start a leader bus", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  let probes = 0;
-  const { runtime, state, calls } = createCapabilityLifecycleFixture({
-    initialBot: { threadMode: "enabled" }, ownsLock: () => false, isFollowerRegistered: () => true,
-    getMe: async () => { probes++; return true; },
-  });
-  try {
-    runtime.monitor.start("follower");
-    t.mock.timers.tick(2500);
-    await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(probes, 1);
-    assert.equal(state.isBusPollingStarted(), false);
-    assert.deepEqual(calls, []);
-  } finally {
-    runtime.monitor.stop();
-  }
-});
-
-test("Obsolete startup probes cannot overwrite a replacement after query or persistence awaits", async () => {
-  for (const boundary of ["query", "persist"] as const) {
-    for (const oldMode of [false, true]) {
-      let release!: () => void;
-      let entered!: () => void;
-      const gate = new Promise<void>((resolve) => { release = resolve; });
-      const waiting = new Promise<void>((resolve) => { entered = resolve; });
-      const pause = async () => { entered(); await gate; };
-      let queries = 0;
-      let writes = 0;
-      const fixture = createCapabilityLifecycleFixture({
-        getMe: async () => {
-          if (++queries !== 1) return !oldMode;
-          if (boundary === "query") await pause();
-          return oldMode;
-        },
-        persist: async () => { if (++writes === 1 && boundary === "persist") await pause(); },
-      });
-      const { runtime, state, calls } = fixture;
-      try {
-        const stale = runtime.pollingPorts.startPolling("old");
-        await waiting;
-        await runtime.pollingPorts.stopPolling();
-        await runtime.pollingPorts.startPolling("replacement");
-        const replacementCalls = [...calls];
-        release();
-        await stale;
-        assert.deepEqual(calls, replacementCalls, `${boundary}/${oldMode}`);
-        assert.equal(fixture.getBotState().threadMode, oldMode ? "disabled" : "enabled");
-        assert.equal(state.isTopicModeUnavailable(), oldMode);
-        assert.equal(state.isBusPollingStarted(), !oldMode);
-      } finally {
-        release();
-        runtime.monitor.stop();
-        await runtime.pollingPorts.stopPolling();
-      }
-    }
-  }
-});
-
-test("Stopped capability transitions cannot restart health, fall back, or mutate a replacement", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
-  for (const source of ["monitor", "observation"] as const) {
-    for (const outcome of ["resolve", "reject"] as const) {
-      for (const replace of [false, true]) {
-        let release!: () => void;
-        let entered!: () => void;
-        const gate = new Promise<void>((resolve) => { release = resolve; });
-        const waiting = new Promise<void>((resolve) => { entered = resolve; });
-        let queries = 0;
-        let busStarts = 0;
-        const fixture = createCapabilityLifecycleFixture({
-          getMe: async () => ++queries > 1,
-          startBus: async () => {
-            if (++busStarts !== 1) return;
-            entered();
-            await gate;
-            if (outcome === "reject") throw new Error("Old transition failed");
-          },
-        });
-        const { runtime, state, calls } = fixture;
-        try {
-          await runtime.pollingPorts.startPolling("ctx");
-          let observation: Promise<void> | undefined;
-          if (source === "monitor") {
-            runtime.monitor.start("ctx");
-            t.mock.timers.tick(2500);
-          } else {
-            observation = runtime.observeTarget("ctx");
-          }
-          await waiting;
-          runtime.monitor.stop();
-          await runtime.pollingPorts.stopPolling();
-          if (replace) await runtime.pollingPorts.startPolling("replacement");
-          const retainedCalls = [...calls];
-          const retainedBot = structuredClone(fixture.getBotState());
-          release();
-          await observation;
-          await new Promise<void>((resolve) => setImmediate(resolve));
-          assert.deepEqual(calls, retainedCalls, `${source}/${outcome}/${replace}`);
-          assert.deepEqual(fixture.getBotState(), retainedBot);
-          assert.equal(calls.filter((call) => call === "health-start").length, replace ? 1 : 0);
-          assert.equal(state.isBusPollingStarted(), replace);
-        } finally {
-          release();
-          runtime.monitor.stop();
-          await runtime.pollingPorts.stopPolling();
-        }
-      }
-    }
-  }
-});
-
-for (const mode of ["disabled", "unknown", "enabled", undefined] as const)
-test(`Thread-aware polling distinguishes pending mode from classic takeover (${mode ?? "missing"})`, async () => {
-  let registrations = 0;
-  const callApi = async <TResponse,>(): Promise<TResponse> => ({}) as TResponse;
-  const store = {
-    async load() {},
-    async persist() {},
-    getBotState() {
-      return { threadMode: mode };
-    },
-    setBotState() {},
-    list() {
-      return [
-        {
-          status: "active",
-          target: { chatId: 42, threadId: 7 },
-        },
-      ];
-    },
-  };
-  const ports = createTelegramThreadAwarePollingPorts({
-    getAllowedUserId: () => 42,
-    callApi,
-    topicTargetStore: store,
-    isBusRuntimeEnabled: () => false,
-    isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus() {},
-    setForceFreshLeaderThreadOnNextStart() {},
-    setTopicModeUnavailable() {},
-    startClassicPolling() {},
-    async stopClassicPolling() {},
-    async startBusLeaderPolling() {},
-    async stopBusLeaderPolling() {},
-    startLeaderHealth() {},
-    stopLeaderHealth() {},
-    registerFollowerWithLeader: async () => { registrations++; return true; },
-    stopFollowerRegistration() {},
-    recordEvent() {},
-  });
-
-  assert.equal(
-    await ports.registerFollowerWithOwner?.(TEST_CONTEXT, { pid: 1 }),
-    mode === "disabled" ? undefined : mode === "enabled" ? true : "pending",
-  );
-  assert.equal(registrations, mode === "enabled" ? 1 : 0, "Unknown capability cannot authorize registration from retained history");
-});
-
-for (const fault of ["none", "caller-loss", "stop", "superseded", "delegate-replaced", "lifecycle-loss", "reentry", "callback-replaced"] as const)
-test(`Follower refresh carries its original attempt to delegation (${fault})`, async () => {
-  let release!: () => void, entered!: () => void, refreshes = 0, registrations = 0, effects = 0, current = true, lifecycleCurrent = true;
-  let forwarded: (() => void) | undefined, reenter = false;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const waiting = new Promise<void>(resolve => { entered = resolve; });
-  const deps = {
-    getAllowedUserId: () => 42, callApi: async <TResponse,>() => ({}) as TResponse,
-    topicTargetStore: { async load() {}, async refresh() { if (++refreshes === 1) { entered(); await gate; } },
-      async persist() {}, getBotState: () => ({ threadMode: "enabled" as const }), setBotState() {} },
-    lifecycle: { capture: () => () => lifecycleCurrent, invalidate() { lifecycleCurrent = false; } },
-    isBusRuntimeEnabled: () => false, isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => false, setPollingStartedWithTelegramBus() {}, setForceFreshLeaderThreadOnNextStart() {}, setTopicModeUnavailable() {},
-    startClassicPolling() {}, async stopClassicPolling() {}, async startBusLeaderPolling() {}, async stopBusLeaderPolling() {}, startLeaderHealth() {}, stopLeaderHealth() {},
-    registerFollowerWithLeader: async (_ctx: typeof TEST_CONTEXT, _owner: { pid: number }, options?: { assertAuthority?: () => void }) => {
-      registrations++;
-      assert.ok(options?.assertAuthority, "Native registration must receive the original process-local guard");
-      if (fault === "reentry") { forwarded = options.assertAuthority; reenter = true; }
-      options.assertAuthority(); effects++; return true;
-    }, stopFollowerRegistration() {}, recordEvent() {},
-  };
-  const ports = createTelegramThreadAwarePollingPorts(deps);
-  const options = { recoverConnection: true, assertAuthority() {
-    if (reenter) { reenter = false; try { forwarded!(); } catch { /* Producer catches the original reentry refusal. */ } }
-    if (!current) throw new Error("Fixture original caller ended");
-  } };
-  const pending = ports.registerFollowerWithOwner(TEST_CONTEXT, { pid: 1 }, options).then(value => ({ value }), error => ({ error }));
-  try {
-    await waiting;
-    if (fault === "caller-loss") current = false;
-    if (fault === "callback-replaced") { current = false; options.assertAuthority = () => {}; }
-    if (fault === "stop") ports.stopFollowerRegistration();
-    if (fault === "lifecycle-loss") lifecycleCurrent = false;
-    if (fault === "delegate-replaced") deps.registerFollowerWithLeader = async () => { registrations++; return true; };
-    if (fault === "superseded") assert.equal(await ports.registerFollowerWithOwner(TEST_CONTEXT, { pid: 1 }), true);
-    release();
-    const outcome = await pending;
-    if (fault === "none") assert.deepEqual(outcome, { value: true });
-    else assert.ok("error" in outcome && outcome.error instanceof Error, "A stale refresh cannot delegate after its original scope ends");
-    assert.equal(registrations, fault === "none" || fault === "superseded" || fault === "reentry" ? 1 : 0);
-    assert.equal(effects, fault === "none" || fault === "superseded" ? 1 : 0, "Caught reentry cannot restore the original authority");
-  } finally { release(); await pending; }
-});
-
-for (const outcome of ["enabled", "classic", "timeout", "late-refresh", "long-ack", "rejected", "negative", "restore", "cancelled", "getter-replaced", "constant-clock", "logging"] as const)
-test(`Original readiness observation ends before one native registration (${outcome})`, async () => {
-  let now = 0, mode: "unknown" | "enabled" | "disabled" = "unknown", waits = 0, refreshes = 0, issues = 0, current = true;
-  const original = new Error("Fixture protected refusal");
-  const records: unknown[] = [];
-  const store = { async load() {}, async refresh() {
-    refreshes++;
-    if (waits && outcome === "restore") throw original;
-    if (waits && outcome === "late-refresh") { await Promise.resolve(); now = 600; mode = "enabled"; }
-  }, async persist() {}, getBotState: () => ({ threadMode: mode }), setBotState() {} };
-  const ports = createTelegramThreadAwarePollingPorts({
-    getAllowedUserId: () => 42, callApi: async <T,>() => ({}) as T, topicTargetStore: store,
-    isBusRuntimeEnabled: () => false, isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => false, setPollingStartedWithTelegramBus() {}, setForceFreshLeaderThreadOnNextStart() {}, setTopicModeUnavailable() {},
-    startClassicPolling() { assert.fail("Readiness cannot poll"); }, async stopClassicPolling() {}, async startBusLeaderPolling() { assert.fail("Readiness cannot lead"); },
-    async stopBusLeaderPolling() {}, startLeaderHealth() {}, stopLeaderHealth() {}, stopFollowerRegistration() {},
-    registerFollowerWithLeader: async (_ctx, _owner, options) => {
-      assert.equal(Object.hasOwn(options!, "readiness"), false, "The local readiness budget never enters native registration");
-      options?.assertAuthority?.(); issues++;
-      if (outcome === "long-ack") { now = 60_000; await Promise.resolve(); options?.assertAuthority?.(); }
-      if (outcome === "rejected") throw original;
-      return outcome !== "negative";
-    }, recordEvent(_category, _error, details) { records.push(details?.phase); if (outcome === "logging") throw original; },
-  });
-  const pending = ports.registerFollowerWithOwner(TEST_CONTEXT, { pid: 1 }, {
-    readiness: {
-      remainingMs: () => outcome === "constant-clock" ? 600 : 600 - now,
-      async wait() {
-        waits++; now += 150;
-        if (outcome === "cancelled") current = false;
-        if (outcome === "getter-replaced") store.getBotState = () => ({ threadMode: "enabled" });
-        if (!["timeout", "late-refresh", "restore", "constant-clock"].includes(outcome)) mode = outcome === "classic" ? "disabled" : "enabled";
-        return waits < 4;
-      },
-    },
-    assertAuthority() { if (!current) throw original; },
-  });
-  if (["rejected", "restore", "cancelled", "getter-replaced"].includes(outcome))
-    await assert.rejects(pending, error => outcome === "getter-replaced" ? error instanceof Error : error === original);
-  else assert.equal(await pending, ["timeout", "late-refresh", "constant-clock"].includes(outcome) ? "readiness-expired" : outcome === "classic" ? undefined : outcome !== "negative");
-  assert.equal(issues, ["enabled", "long-ack", "rejected", "negative", "logging"].includes(outcome) ? 1 : 0);
-  assert.equal(records.filter(phase => phase === "follower-readiness-wait").length, 1);
-  assert.ok(waits <= 4 && refreshes <= 5, "A frozen clock cannot extend the original observation count");
-});
-
-for (const loggingFails of [false, true])
-test(`Follower refresh refusal is local and preserves the original error (${loggingFails})`, async () => {
-  const original = new Error("Workspace Restore evidence fixture refusal");
-  const records: Array<{ error: unknown; details?: Record<string, unknown> }> = [];
-  let registrations = 0;
-  const ports = createTelegramThreadAwarePollingPorts({
-    getAllowedUserId: () => 42, callApi: async <TResponse,>() => ({}) as TResponse,
-    topicTargetStore: { async load() { throw original; }, async refresh() { throw original; }, async persist() {}, getBotState: () => ({ threadMode: "enabled" }), setBotState() {} },
-    isBusRuntimeEnabled: () => false, isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => false, setPollingStartedWithTelegramBus() {}, setForceFreshLeaderThreadOnNextStart() {}, setTopicModeUnavailable() {},
-    startClassicPolling() {}, async stopClassicPolling() {}, async startBusLeaderPolling() {}, async stopBusLeaderPolling() {}, startLeaderHealth() {}, stopLeaderHealth() {},
-    registerFollowerWithLeader: async () => { registrations++; return true; }, stopFollowerRegistration() {},
-    recordEvent(_category, error, details) { records.push({ error, details }); if (loggingFails) throw new Error("Fixture diagnostics failed"); },
-  });
-  await assert.rejects(ports.registerFollowerWithOwner(TEST_CONTEXT, { pid: 1 }), error => error === original);
-  assert.equal(registrations, 0, "Local view refusal cannot send a registration request");
-  assert.equal(records.length, 1);
-  assert.equal(records[0]?.error, original);
-  assert.deepEqual(records[0]?.details, { phase: "follower-readiness-refresh-refused", source: "local" });
-});
-
-test("Thread-aware polling refreshes owner-published enabled mode over stale local classic state", async () => {
-  let followerRegistrations = 0;
-  let threadMode: "disabled" | "enabled" = "disabled";
-  const store = {
-    async load() {},
-    async refresh() {
-      threadMode = "enabled";
-    },
-    async persist() {},
-    getBotState() {
-      return { threadMode };
-    },
-    setBotState() {},
-    list() {
-      return [];
-    },
-  };
-  const ports = createTelegramThreadAwarePollingPorts({
-    getAllowedUserId: () => 42,
-    callApi: async <TResponse,>(): Promise<TResponse> => ({}) as TResponse,
-    topicTargetStore: store,
-    isBusRuntimeEnabled: () => false,
-    isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus() {},
-    setForceFreshLeaderThreadOnNextStart() {},
-    setTopicModeUnavailable() {},
-    startClassicPolling() {},
-    async stopClassicPolling() {},
-    async startBusLeaderPolling() {},
-    async stopBusLeaderPolling() {},
-    startLeaderHealth() {},
-    stopLeaderHealth() {},
-    async registerFollowerWithLeader() {
-      followerRegistrations += 1;
-      return true;
-    },
-    stopFollowerRegistration() {},
-    recordEvent() {},
-  });
-
-  assert.equal(
-    await ports.registerFollowerWithOwner?.(TEST_CONTEXT, { pid: 1 }),
-    true,
-  );
-  assert.equal(followerRegistrations, 1);
-});
-
-for (const mode of ["enabled", "disabled", "unknown"] as const) for (const remembered of [false, true])
-for (const classicOmitted of mode === "disabled" ? [false, true] : [false])
-test(`Automatic leader eligibility requires remembered Thread continuity (${mode}, remembered=${remembered}, classicOmitted=${classicOmitted})`, async () => {
-  let bus = false, unavailable = false, starts = 0, classic = 0, binding = remembered, loseDuringProbe = false;
-  const ports = createTelegramThreadAwarePollingPorts({
-    getAllowedUserId: () => 7, callApi: async <T,>() => {
-      if (loseDuringProbe) binding = false;
-      return { has_topics_enabled: mode === "unknown" || classicOmitted ? undefined : mode === "enabled" } as T;
-    },
-    topicTargetStore: { async load() {}, async persist() {}, getBotState: () => ({ threadMode: mode }), setBotState() {} },
-    isBusRuntimeEnabled: () => !unavailable, isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => bus, setPollingStartedWithTelegramBus: value => { bus = value; },
-    setForceFreshLeaderThreadOnNextStart() {}, setTopicModeUnavailable: value => { unavailable = value; },
-    startClassicPolling() { classic++; }, async stopClassicPolling() {}, async startBusLeaderPolling() { starts++; }, async stopBusLeaderPolling() {},
-    startLeaderHealth() {}, stopLeaderHealth() {}, registerFollowerWithLeader: async () => true,
-    hasRememberedWorkspaceBinding: () => binding, stopFollowerRegistration() {}, recordEvent() {},
-  });
-  assert.equal(await ports.canAutoStartSession(TEST_CONTEXT), remembered || mode === "disabled");
-  assert.equal(await ports.canAutoStartSession(TEST_CONTEXT, "exact-thread"), remembered);
-  if (mode !== "enabled") {
-    await assert.rejects(ports.startPolling(TEST_CONTEXT, { automaticStartup: "exact-thread" }), /confirmed Threaded Mode/);
-    assert.equal(starts + classic, 0);
-  }
-  if (!remembered && mode !== "disabled") {
-    await assert.rejects(ports.startPolling(TEST_CONTEXT, { automaticStartup: "same-cwd" }), /remembered session binding/u);
-    assert.equal(starts, 0); assert.equal(classic, 0);
-  } else {
-    await ports.startPolling(TEST_CONTEXT, { automaticStartup: "same-cwd" });
-    assert.equal(starts + classic, 1);
-    await ports.stopPolling();
-  }
-  if (remembered && mode === "enabled") {
-    assert.equal(await ports.canAutoStartSession(TEST_CONTEXT), true);
-    loseDuringProbe = true;
-    await assert.rejects(ports.startPolling(TEST_CONTEXT, { automaticStartup: "same-cwd" }), /remembered session binding/u);
-    assert.equal(starts, 1, "Preflight cannot lend a later missing binding to provisioning");
-  }
-  await ports.stopPolling();
-});
-
-test("Thread-aware polling auto-restores followers only for remembered Workspaces", async () => {
-  let remembered = false;
-  let restores = 0;
-  let threadMode: "enabled" | "disabled" = "enabled";
-  const reasons: string[] = [];
-  const store = {
-    async load() {},
-    async refresh() {},
-    async persist() {},
-    getBotState() {
-      return { threadMode };
-    },
-    setBotState() {},
-    list() {
-      return [];
-    },
-  };
-  const ports = createTelegramThreadAwarePollingPorts({
-    getAllowedUserId: () => 42,
-    callApi: async <TResponse,>(): Promise<TResponse> => ({}) as TResponse,
-    topicTargetStore: store,
-    isBusRuntimeEnabled: () => false,
-    isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus() {},
-    setForceFreshLeaderThreadOnNextStart() {},
-    setTopicModeUnavailable() {},
-    startClassicPolling() {},
-    async stopClassicPolling() {},
-    async startBusLeaderPolling() {},
-    async stopBusLeaderPolling() {},
-    startLeaderHealth() {},
-    stopLeaderHealth() {},
-    registerFollowerWithLeader: async () => true,
-    hasRememberedWorkspaceBinding: () => remembered,
-    restoreFollowerWithLeader: async () => {
-      restores += 1;
-      return true;
-    },
-    stopFollowerRegistration() {},
-    recordEvent(_category, _message, details) {
-      if (typeof details?.reason === "string") reasons.push(details.reason);
-    },
-  });
-
-  assert.equal(
-    await ports.restoreFollowerWithOwner(TEST_CONTEXT, { pid: 1 }),
-    undefined,
-  );
-  threadMode = "disabled";
-  assert.equal(await ports.restoreFollowerWithOwner(TEST_CONTEXT, { pid: 1 }), undefined);
-  threadMode = "enabled";
-  remembered = true;
-  assert.equal(
-    await ports.restoreFollowerWithOwner(TEST_CONTEXT, { pid: 1 }),
-    true,
-  );
-  assert.equal(restores, 1);
-  assert.deepEqual(reasons, ["session-binding-unavailable", "thread-mode-unavailable"]);
-});
-
-test("Thread capability downgrade retries classic restore after failure", async () => {
-  let state: {
-    threadMode?: "enabled" | "disabled" | "unknown";
-    updatedAtMs?: number;
-    lastReconcileAction?: string;
-  } = {
-    threadMode: "enabled",
-    lastReconcileAction: "capability-monitor-enabled",
-  };
-  let pollingStartedWithBus = true;
-  let classicStarts = 0;
-  let suspendedTargets = 0;
-  let persisted = 0;
-  const events: Array<{ category: string; details?: Record<string, unknown> }> = [];
-  const store = {
-    async load() {},
-    async persist() {
-      persisted += 1;
-    },
-    getBotState() {
-      return state;
-    },
-    setBotState(next: typeof state) {
-      state = { ...state, ...next };
-    },
-    list() {
-      return [
-        {
-          status: "active",
-          target: { chatId: 42, threadId: 7 },
-        },
-      ];
-    },
-  };
-  const deps = {
-    failureLog: createPassthroughFailureLog(),
-    getAllowedUserId: () => 42,
-    callApi: async <TResponse,>(): Promise<TResponse> => ({}) as TResponse,
-    topicTargetStore: store,
-    ownsLock: () => true,
-    getPollingStartedWithTelegramBus: () => pollingStartedWithBus,
-    setPollingStartedWithTelegramBus(started: boolean) {
-      pollingStartedWithBus = started;
-    },
-    setTopicModeUnavailable() {},
-    suspendLiveThreadTarget() {
-      suspendedTargets += 1;
-    },
-    stopFollowerRegistration() {},
-    startClassicPolling() {
-      assert.equal(suspendedTargets, 1);
-      classicStarts += 1;
-      if (classicStarts === 1) throw new Error("classic unavailable");
-    },
-    async stopClassicPolling() {},
-    async startBusPolling() {},
-    async stopBusPolling() {},
-    startLeaderHealth() {},
-    stopLeaderHealth() {},
-    isTopicModeUnavailableError: () => false,
-    updateStatus() {},
-    recordEvent(category: string, _error: unknown, details?: Record<string, unknown>) {
-      events.push({ category, details });
-    },
-  };
-
-  await applyTelegramThreadCapability(
-    TEST_CONTEXT,
-    false,
-    "capability-monitor-disabled-confirmed",
-    deps,
-  );
-  assert.equal(classicStarts, 1);
-  assert.equal(
-    state.lastReconcileAction,
-    "capability-monitor-disabled-confirmed-classic-restore-failed",
-  );
-  assert.equal(pollingStartedWithBus, false);
-  assert.equal(suspendedTargets, 1);
-
-  await applyTelegramThreadCapability(
-    TEST_CONTEXT,
-    false,
-    "capability-monitor-disabled-confirmed",
-    deps,
-  );
-  assert.equal(classicStarts, 2);
-  assert.equal(suspendedTargets, 1);
-  assert.equal(state.lastReconcileAction, "capability-monitor-disabled-confirmed");
-  assert.equal(persisted >= 3, true);
-  assert.equal(events[0].details?.phase, "capability-monitor-disabled-confirmed-classic-restore");
-});
-
-test("Thread-aware polling still allows classic takeover path without thread bindings", async () => {
-  const callApi = async <TResponse,>(): Promise<TResponse> => ({}) as TResponse;
-  const store = {
-    async load() {},
-    async persist() {},
-    getBotState() {
-      return { threadMode: "disabled" as const };
-    },
-    setBotState() {},
-    list() {
-      return [];
-    },
-  };
-  const ports = createTelegramThreadAwarePollingPorts({
-    getAllowedUserId: () => 42,
-    callApi,
-    topicTargetStore: store,
-    isBusRuntimeEnabled: () => false,
-    isTopicModeUnavailableError: () => false,
-    getPollingStartedWithTelegramBus: () => false,
-    setPollingStartedWithTelegramBus() {},
-    setForceFreshLeaderThreadOnNextStart() {},
-    setTopicModeUnavailable() {},
-    startClassicPolling() {},
-    async stopClassicPolling() {},
-    async startBusLeaderPolling() {},
-    async stopBusLeaderPolling() {},
-    startLeaderHealth() {},
-    stopLeaderHealth() {},
-    registerFollowerWithLeader: async () => true,
-    stopFollowerRegistration() {},
-    recordEvent() {},
-  });
-
-  assert.equal(
-    await ports.registerFollowerWithOwner?.(TEST_CONTEXT, { pid: 1 }),
-    undefined,
-  );
+  assert.equal(state.isBusRuntimeEnabled(), false);
 });
 
 test("Polling helpers start only when a bot token exists and polling is idle", () => {
@@ -2368,7 +1513,7 @@ test("Durable polling assembly owns journal ports and cursor bootstrap validatio
       throw new DOMException("stop", "AbortError");
     },
     journal: {
-      appendBatch: () => ({ nonExcludedUpdateIds: [] }),
+      capturePollingAppend: current => ({ current, assertBootstrap() {}, async bootstrap() {}, async append() { assert.fail(); } }),
       getAcceptedThroughUpdateId: () => undefined,
       readLowCursorStop: () => undefined,
       recordLowCursorStop: () => { throw new Error("unexpected low-cursor stop write"); },
@@ -2417,14 +1562,17 @@ test("Durable polling prepares only admitted non-excluded runs before any microt
         throw new DOMException("stop", "AbortError");
       },
       journal: {
-        appendBatch(_updates, admittedCursor) {
-          events.push("append");
-          if (scenario === "publication-failure") throw new Error("fixture publication failed");
-          cursor = admittedCursor!;
-          // Models an already-draining consumer, not one started by signalWorker.
-          queueMicrotask(() => { observed = prepared.map((batch) => [...batch]); events.push("reader"); });
-          return { nonExcludedUpdateIds: included };
-        },
+        capturePollingAppend: current => ({
+          current, assertBootstrap() {}, async bootstrap() { assert.fail(); },
+          async append(_updates, polling) {
+            events.push("append");
+            if (scenario === "publication-failure") throw new Error("fixture publication failed");
+            cursor = polling.cursor;
+            // Models an already-draining consumer, not one started by signalWorker.
+            queueMicrotask(() => { observed = prepared.map(batch => [...batch]); events.push("reader"); });
+            polling.prepare({ nonExcludedUpdateIds: included });
+          },
+        }),
         getAcceptedThroughUpdateId: () => cursor,
         readLowCursorStop: () => undefined,
         recordLowCursorStop: () => { throw new Error("unexpected low-cursor stop write"); },
@@ -3004,7 +2152,6 @@ test(`Ordinary polling prepares committed input before readers across State wait
         captured = true;
         return lifecycle.capturePollingAppend(() => current && check());
       },
-      appendBatch: () => assert.fail("not bootstrap or cutover"),
       getPollingSnapshot: store.read, getAcceptedThroughUpdateId: store.readPollingCursor,
       readLowCursorStop: store.readLowCursorStop, recordLowCursorStop: store.recordLowCursorStop,
       getEntryCount: () => store.read().entries.length, getBootstrapEntryCount: () => 0,
@@ -3094,7 +2241,7 @@ test(`Ordinary polling distinguishes owner evidence before the next request (${f
         const owned = lock.capturePollingOwner({ get: () => ctx, getGeneration: () => 1, isCurrent: () => true });
         return lifecycle.capturePollingAppend(() => check() && owned());
       },
-      appendBatch: () => assert.fail("unexpected bootstrap"), getPollingSnapshot: store.read,
+      getPollingSnapshot: store.read,
       getAcceptedThroughUpdateId: store.readPollingCursor, readLowCursorStop: store.readLowCursorStop,
       recordLowCursorStop: store.recordLowCursorStop, getEntryCount: () => 0, getBootstrapEntryCount: () => 0,
       signalWorker() { signals++; }, onSessionStart: lifecycle.onSessionStart,
@@ -3127,7 +2274,7 @@ test(`Initial sync preserves original empty custody across State admission (${fa
   const botIdentity = Journal.createTelegramUpdateJournalBotIdentity({ botToken: "123:test" });
   const peer = Journal.createTelegramUpdateJournalStore({ path, botIdentity });
   const offsets: unknown[] = [], phases: string[] = [], state = createTelegramPollingControllerState();
-  let current = true, epoch = 1, staged = 0, failures = 0, prepared = 0, signals = 0, legacy = 0;
+  let current = true, epoch = 1, staged = 0, failures = 0, prepared = 0, signals = 0;
   const { admission } = delayedWorkspaceAdmission(dir, phase => {
     phases.push(phase);
     if (phase === "acquire") {
@@ -3164,7 +2311,6 @@ test(`Initial sync preserves original empty custody across State admission (${fa
         const original = epoch;
         return lifecycle.capturePollingAppend(() => current && epoch === original && check());
       },
-      appendBatch() { legacy++; throw new Error("unexpected synchronous bootstrap"); },
       getPollingSnapshot: store.read, getAcceptedThroughUpdateId: store.readPollingCursor,
       readLowCursorStop: store.readLowCursorStop, recordLowCursorStop: store.recordLowCursorStop,
       getEntryCount: () => store.read().entries.length, getBootstrapEntryCount: () => 0,
@@ -3178,7 +2324,7 @@ test(`Initial sync preserves original empty custody across State admission (${fa
     await state.pollingPromise;
     const stale = fault === "epoch" || fault === "webhook";
     assert.deepEqual(offsets, fault === "none" ? [-1, 11] : fault === "empty" ? [-1, undefined] : stale ? [] : [-1]);
-    assert.deepEqual([legacy, prepared, signals], [0, 0, 0]);
+    assert.deepEqual([prepared, signals], [0, 0]);
     assert.deepEqual(phases, stale || fault === "invalid" ? [] : ["acquire", "release"]);
     assert.deepEqual(admission.read().leases, []);
     assert.equal(staged, ["none", "uncertain", "release"].includes(fault) ? 1 : 0);
@@ -3235,7 +2381,7 @@ test(`Native initial sync never reissues or falls through on lost evidence (${fa
       catch (error) { if (error instanceof TelegramApiAuthorityError) issued.push(error.requestIssued); throw error; }
     },
     journal: {
-      capturePollingAppend: lifecycle.capturePollingAppend, appendBatch: () => assert.fail("unexpected sync publication"),
+      capturePollingAppend: lifecycle.capturePollingAppend,
       getPollingSnapshot: journal.read, getAcceptedThroughUpdateId: journal.readPollingCursor,
       readLowCursorStop: journal.readLowCursorStop, recordLowCursorStop: journal.recordLowCursorStop,
       getEntryCount: () => journal.read().entries.length, getBootstrapEntryCount: () => 0,
@@ -3317,7 +2463,7 @@ test(`Disjoint cutover revalidates the original packet after State wait (${fault
     filterEphemeralUpdates: batch => fault === "payload" ? [{ ...batch[0]!, text: "substituted" }] : batch.slice(0, 1),
     prepareUpdateBatch: batch => events.push(`prepare:${batch.map(update => update.text).join()}`),
     journal: {
-      capturePollingAppend: lifecycle.capturePollingAppend, appendBatch: () => assert.fail("unexpected synchronous cutover"),
+      capturePollingAppend: lifecycle.capturePollingAppend,
       getPollingSnapshot: store.read, getAcceptedThroughUpdateId: store.readPollingCursor,
       readLowCursorStop: store.readLowCursorStop, recordLowCursorStop(input) { stops++; return store.recordLowCursorStop(input); },
       getEntryCount: () => 0, getBootstrapEntryCount: () => 0, signalWorker: () => events.push("signal"),
@@ -3368,11 +2514,14 @@ test("Disjoint probe uses the durable filter, cutover CAS, preparation and worke
     prepareUpdateBatch: batch => events.push(`prepare:${batch[0]!.update_id}`),
     journal: {
       getPollingSnapshot: store.read,
-      appendBatch(batch, cursor, evidence, cutover) {
-        const result = store.appendBatch(batch, cursor, cutover?.current, evidence, cutover);
-        events.push(`commit:${open().read().acceptedThroughUpdateId}`);
-        return result;
-      },
+      capturePollingAppend: current => ({
+        current, assertBootstrap() {}, async bootstrap() { assert.fail(); },
+        async append(batch, { cursor, evidence, cutover, prepare }) {
+          const result = store.appendBatch(batch, cursor, cutover?.current, evidence, cutover);
+          events.push(`commit:${open().read().acceptedThroughUpdateId}`);
+          prepare(result);
+        },
+      }),
       getAcceptedThroughUpdateId: () => store.read().acceptedThroughUpdateId,
       readLowCursorStop: store.readLowCursorStop, recordLowCursorStop: store.recordLowCursorStop,
       getEntryCount: () => store.read().entries.length, getBootstrapEntryCount: () => 0,

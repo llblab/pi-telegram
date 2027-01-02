@@ -32,8 +32,11 @@ export interface TelegramSettingsMutationDeps extends TelegramSettingsStateDeps 
     setVoiceReplyMode: (mode: TelegramVoiceReplyMode | undefined) => Promise<void>;
     setTimeInjectionMode: (mode: TelegramTimeMode) => Promise<void>;
     setAutomaticThreadCleanupEnabled: (enabled: boolean) => Promise<void>;
+    allowAccessUser?: TelegramProfileAccessControls["allowAccessUser"];
+    blockAccessUser?: TelegramProfileAccessControls["blockAccessUser"];
     revokeAccessUser?: TelegramProfileAccessControls["revokeAccessUser"];
     unblockAccessUser?: TelegramProfileAccessControls["unblockAccessUser"];
+    setAccessGuestEnabled?: TelegramProfileAccessControls["setAccessGuestEnabled"];
     setAccessGroupEnabled?: TelegramProfileAccessControls["setAccessGroupEnabled"];
     assertCurrent?: () => void;
     reviewInactiveThreads?: () => Promise<TelegramInactiveThreadCleanupReview>;
@@ -90,7 +93,8 @@ export declare function buildAssistantRenderingSettingsText(mode: TelegramAssist
 export declare function buildActivityVerbositySettingsText(verbosity: TelegramActivityVerbosity): string;
 export declare function buildVoiceReplyModeSettingsText(mode: TelegramVoiceReplyMode, configured?: boolean): string;
 export declare function buildTimeInjectionModeSettingsText(mode: TelegramTimeMode): string;
-export declare function buildAccessSettingsPage(access: TelegramProfileAccessConfig, page?: number): {
+type AccessList = "groups" | "allowed" | "blocked";
+export declare function buildAccessSettingsPage(access: TelegramProfileAccessConfig, panel?: AccessList | "root" | number, page?: number, label?: string, publicGroup?: boolean, surface?: "group" | "guest"): {
     text: string;
     markup: {
         inline_keyboard: {
@@ -99,6 +103,19 @@ export declare function buildAccessSettingsPage(access: TelegramProfileAccessCon
         }[][];
     };
 };
+export declare function handleAccessPanel(data: string, deps: Pick<TelegramSettingsMutationDeps, "getProfileAccess" | "allowAccessUser" | "blockAccessUser" | "revokeAccessUser" | "unblockAccessUser" | "setAccessGroupEnabled" | "setAccessGuestEnabled" | "assertCurrent">, group?: {
+    id: number;
+    title?: string;
+}): Promise<{
+    text: string;
+    markup: {
+        inline_keyboard: {
+            text: string;
+            callback_data: string;
+        }[][];
+    };
+    feedback: string | undefined;
+} | undefined>;
 export declare function buildTelegramSettingsMenuReplyMarkup(draftPreviewsEnabled: boolean, assistantRenderingModeOrVoiceReplyMode: TelegramAssistantRenderingMode | TelegramVoiceReplyMode, voiceReplyModeOrTimeInjectionMode: TelegramVoiceReplyMode | TelegramTimeMode, timeInjectionModeOrSectionRegistry?: TelegramTimeMode | TelegramSectionRegistry, sectionRegistryOrVoiceReplyModeConfigured?: TelegramSectionRegistry | boolean, voiceReplyModeConfigured?: boolean, automaticThreadCleanupEnabled?: boolean, activityVerbosity?: TelegramActivityVerbosity, threadDisplayMode?: TelegramThreadDisplayMode, threadDisplayCustom?: boolean, profileAccess?: TelegramProfileAccessConfig): TelegramSettingsMenuReplyMarkup;
 export declare function buildThreadDisplaySettingsReplyMarkup(mode: TelegramThreadDisplayMode, custom?: boolean): TelegramSettingsMenuReplyMarkup;
 export declare function buildAutomaticThreadCleanupSettingsReplyMarkup(enabled: boolean, canReviewInactiveThreads?: boolean): TelegramSettingsMenuReplyMarkup;
@@ -109,3 +126,4 @@ export declare function buildTimeInjectionModeSettingsReplyMarkup(mode: Telegram
 export declare function buildVoiceReplyModeSettingsReplyMarkup(mode: TelegramVoiceReplyMode, configured?: boolean): TelegramSettingsMenuReplyMarkup;
 export declare function handleTelegramSettingsMenuCallbackAction(callbackQueryId: string, data: string | undefined, deps: TelegramSettingsMenuCallbackDeps): Promise<boolean>;
 export declare function createTelegramSettingsMenuRuntime<TContext, TModel extends MenuModel = MenuModel>(deps: TelegramSettingsMenuRuntimeDeps<TContext, TModel>, sectionRegistry?: TelegramSectionRegistry): TelegramSettingsMenuRuntime<TContext>;
+export {};

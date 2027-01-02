@@ -89,7 +89,6 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     recordMessageOwnership?: Updates.TelegramMessageOwnershipRecorder;
     getLocalThreadLabelForTarget?: (target: Queue.TelegramQueueTarget) => string | undefined;
     handleTelegramTopicLifecycleUpdate?: (lifecycle: Updates.TelegramTopicLifecycleUpdate<TMessage>, ctx: TContext) => Promise<void> | void;
-    handleTelegramThreadTargetObserved?: (target: Threads.TelegramTopicTargetRecord["target"], ctx: TContext) => Promise<void> | void;
     bridgeRuntime: TelegramBridgeRuntime;
     mediaGroupRuntime: Media.TelegramMediaGroupController<TMessage, TContext>;
     textGroupRuntime: TextGroups.TelegramTextGroupController<TMessage, TContext>;
@@ -140,9 +139,11 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     setMyCommands: Commands.TelegramBotCommandRegistrationDeps["setMyCommands"];
     validateThreadName?: (threadName: string) => string | undefined;
     getCommands: () => Parameters<typeof PromptTemplates.getTelegramPromptTemplateCommands>[0];
+    getPromptTemplateMenuEntries: ReturnType<typeof PromptTemplates.createTelegramPromptTemplateMenuGetter>;
     downloadFile: Media.DownloadTelegramMessageFilesDeps["downloadFile"];
     captureFollowerRegistrationAuthority?: () => (() => void) | undefined;
     getRegisteredFollowerTarget?: () => Queue.TelegramQueueTarget | undefined;
+    isPublishedRecipientCurrent?: (ctx: TContext, target: Queue.TelegramQueueTarget) => boolean;
     resolveTimeLine?: (chatId: number) => string | null;
     getThinkingLevel: () => Model.ThinkingLevel;
     setThinkingLevel: (level: Model.ThinkingLevel) => void;
@@ -150,7 +151,9 @@ export interface TelegramInboundRouteRuntimeDeps<TMessage extends TelegramRouted
     setModel: (model: TModel) => Promise<boolean>;
     sendUserMessage?: (message: string, options?: Queue.TelegramPromptDeliveryOptions) => void;
     hasPendingMessages: (ctx: TContext) => boolean;
+    requestLeadership?: (source: unknown) => boolean;
     requestNewSession?: (source: unknown) => void;
+    captureReload?: (source: unknown) => (() => void) | undefined;
     requestQuit?: (source: unknown) => void;
     confirmations?: Delivery.TelegramDeliveryConfirmationPort & Partial<Delivery.TelegramDeliveryChoicePort & Delivery.TelegramDeliveryTaskViewPort>;
     compact: (ctx: TContext, callbacks: {

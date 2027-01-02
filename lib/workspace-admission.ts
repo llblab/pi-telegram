@@ -339,6 +339,21 @@ export class TelegramWorkspaceAdmissionError extends Error {
   }
 }
 
+// Only read-only allocation checks can resample a replaced inode.
+// A decoded fence, a second interruption or any mutation outcome is final.
+export function readTelegramWorkspaceAllocationFence(
+  ledger: Pick<TelegramWorkspaceAdmissionLedger, "read">,
+  assertCurrent: () => void,
+): TelegramWorkspaceDestructiveFence | undefined {
+  try { return ledger.read().fence; }
+  catch (error) {
+    if (!(error instanceof TelegramWorkspaceAdmissionError && error.code === "invalid-state" &&
+        error.cause instanceof TelegramRuntimeStateError && error.cause.observedReplacement)) throw error;
+    assertCurrent();
+    return ledger.read().fence;
+  }
+}
+
 type AdmissionPorts = Pick<TelegramWorkspaceAdmissionLedger, "acquireAdmission" | "releaseAdmission">;
 const admissionPhase = Symbol("workspace-admission-phase");
 type AdmissionPhase = (run: (ports: AdmissionPorts) => void) => void | Promise<void>;
@@ -371,7 +386,7 @@ export interface TelegramWorkspaceAdmissionLedger {
   [admissionPhase]?: AdmissionPhase;
   getProfileKey: () => string;
   getOwner: () => TelegramWorkspaceAdmissionOwner;
-  listReservedSlots: () => string[];
+  listReservedSlots: (assertAllocationCurrent?: () => void) => string[];
   read: () => TelegramWorkspaceAdmissionLedgerSnapshot;
   acquireAdmission: (input: {
     operationId: string;
@@ -682,8 +697,19 @@ function cloneLease(
   };
 }
 
-const scopedAdmissionIssuer = randomUUID();
+let scopedAdmissionIssuer: string = randomUUID();
+const scopedAdmissionIssuerPattern = /^[a-f0-9-]{36}$/u;
 const scopedAdmissionId = /^admission:v2:([a-zA-Z0-9_-]{43}):([a-f0-9-]{36}):([a-f0-9-]{36}):(0|[1-9][0-9]*)$/u;
+
+/** The elected transport Worker shares its hosting module's issuer so same-generation leases stay process-local. */
+export function getTelegramWorkspaceAdmissionIssuer(): string {
+  return scopedAdmissionIssuer;
+}
+export function adoptTelegramWorkspaceAdmissionIssuer(issuer: unknown): void {
+  if (typeof issuer !== "string" || !scopedAdmissionIssuerPattern.test(issuer))
+    throw new Error("Telegram Workspace admission issuer is invalid.");
+  scopedAdmissionIssuer = issuer;
+}
 
 function assertScopedAdmissionIssuer(operationId: string): RegExpExecArray | null {
   const member = scopedAdmissionId.exec(operationId);
@@ -707,8 +733,9 @@ function pruneDeadLeases(
   const ownerIndexByKey = new Map<string, number>();
   const ownerIndexByLease: number[] = [];
   for (const [index, lease] of leases.entries()) {
-    // Stopping a process does not resolve a scoped invocation or identify a legacy group.
-    if (lease.operationId.startsWith("admission:")) continue;
+    // Death ends process-local protection, not a scoped invocation or an issued
+    // Bot API request. An unrelated writer cannot establish its remote outcome.
+    if (lease.operationId.startsWith("admission:") || lease.operationKind.startsWith("api.")) continue;
     const key = JSON.stringify([
       lease.owner.processId,
       lease.owner.processBirthId,
@@ -2535,8 +2562,10 @@ export function createTelegramWorkspaceAdmissionLedger(
     getOwner: () => ({
       ...(stateProfile === undefined ? options.owner : boundOwner),
     }),
-    listReservedSlots: () => {
-      const fence = read().fence;
+    listReservedSlots: assertAllocationCurrent => {
+      const fence = assertAllocationCurrent
+        ? readTelegramWorkspaceAllocationFence({ read }, assertAllocationCurrent)
+        : read().fence;
       return fence && isTelegramWorkspaceRetirementFence(fence) && fence.slot !== null
         ? [fence.slot]
         : [];

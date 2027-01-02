@@ -64,33 +64,9 @@ export interface TelegramObservedTopicLifecycleSyncDeps<TSyncState> extends Tele
     setSyncState: (state: TSyncState) => void;
     getNowMs?: () => number;
 }
-export interface TelegramLeaderHealthRuntimeDeps<TSyncState> {
-    getNowMs?: () => number;
-    intervalMs?: number;
-    callGetMe: () => Promise<unknown>;
-    getSyncState: () => TSyncState;
-    setSyncState: (state: TSyncState) => void;
-    recordEvent: (category: string, message: unknown, details?: Record<string, unknown>) => void;
-}
-export interface TelegramLeaderHealthRuntime {
-    start: () => void;
-    stop: () => void;
-}
 export interface TelegramManualThreadDisconnectDeps<TSyncState> {
-    instanceId: string;
-    getCurrentThreadRecord: () => {
-        target: TelegramTarget;
-        instanceId?: string;
-        profileKey?: string;
-        owner?: {
-            kind?: string;
-        };
-    } | undefined;
-    topicTargetStore: Pick<TelegramTopicTargetStore, "list" | "markStaleByTarget" | "persist" | "upsertPendingCleanup" | "removePendingCleanup">;
-    callApi: <TResponse>(method: string, body: Record<string, unknown>) => Promise<TResponse>;
-    getLeaderTarget: () => TelegramTarget | undefined;
+    getRegisteredTarget: () => TelegramTarget | undefined;
     getCurrentLeaderEpoch?: () => number | string | undefined;
-    clearLeaderTarget: () => void;
     disconnectFollowerThread?: () => Promise<boolean>;
     getSyncState: () => TSyncState;
     setSyncState: (state: TSyncState) => void;
@@ -129,7 +105,7 @@ export declare function createTelegramThreadDisconnectAssembly<TSyncState extend
     suspendPolling: () => Promise<void>;
 }): TelegramThreadDisconnectAssembly;
 export declare function createTelegramManualThreadDisconnectHandler<TSyncState extends TelegramSyncState>(deps: TelegramManualThreadDisconnectDeps<TSyncState>): () => Promise<string>;
-export declare function createTelegramLeaderHealthRuntime<TSyncState extends TelegramSyncState>(deps: TelegramLeaderHealthRuntimeDeps<TSyncState>): TelegramLeaderHealthRuntime;
+export declare const TELEGRAM_LEADER_HEALTH_INTERVAL_MS = 60000;
 export interface TelegramStaleTopicApiErrorRecoveryDeps<TSyncState> {
     topicTargetStore: Pick<TelegramTopicTargetStore, "load" | "markStaleByTarget" | "persist"> & Partial<Pick<TelegramTopicTargetStore, "invalidateTarget">>;
     getSyncState: () => TSyncState;
@@ -161,6 +137,11 @@ export interface TelegramSyncSliceState {
     lastReconcileAction?: string;
 }
 export type TelegramSyncState = Partial<Record<TelegramSyncSlice, TelegramSyncSliceState>>;
+/** Status only: a later local signal wins, and a failed probe does not erase the last verified identity. */
+export declare function projectTelegramLeaderHealth(state: TelegramSyncState, sample?: {
+    verifiedAtMs: number;
+    failedAtMs: number;
+}): TelegramSyncState;
 export declare function createUnknownTelegramSyncState(): TelegramSyncState;
 export interface TelegramSyncStateRuntime {
     getState(): TelegramSyncState;

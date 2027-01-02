@@ -1,5 +1,10 @@
+declare const workspacePathBrand: unique symbol;
+/** Canonical Workspace identity, not a filesystem access path or a realpath proof. */
+export type TelegramWorkspacePath = string & {
+    readonly [workspacePathBrand]: true;
+};
 export interface TelegramWorkspaceBindingIdentity {
-    cwd: string;
+    cwd: TelegramWorkspacePath;
     workspaceKey: string;
     /** Exact durable Pi session identity; absent only on legacy cwd-only bindings. */
     sessionId?: string;
@@ -14,7 +19,8 @@ export interface TelegramWorkspaceBindingIdentity {
 export declare const TELEGRAM_WORKSPACE_KEY_MAX_LENGTH = 180;
 export declare function normalizeTelegramSessionId(sessionId: string): string | undefined;
 export declare function createTelegramSessionKey(sessionId: string): string | undefined;
-export declare function normalizeTelegramWorkspacePath(cwd: string): string | undefined;
+export declare function normalizeTelegramWorkspacePath(cwd: string): TelegramWorkspacePath | undefined;
 export declare function createTelegramWorkspaceDirectoryKey(cwd: string): string | undefined;
-export declare function createTelegramWorkspaceBindingIdentityWithKey(cwd: string, workspaceKey: string, ordinal: number, sessionId?: string): TelegramWorkspaceBindingIdentity | undefined;
+export declare function createTelegramWorkspaceBindingIdentityWithKey(cwd: TelegramWorkspacePath, workspaceKey: string, ordinal: number, sessionId?: string): TelegramWorkspaceBindingIdentity | undefined;
 export declare function createTelegramWorkspaceBindingIdentity(cwd: string, ordinal?: number, sessionId?: string): TelegramWorkspaceBindingIdentity | undefined;
+export {};
